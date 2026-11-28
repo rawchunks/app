@@ -32,6 +32,42 @@ export function getSmartAccountAdminWallet(
 
 // Cached addresses support display and project reads. Signing requires the live account.
 
+export function canonicalAddress(address?: string | null): string {
+    if (!address) return '';
+    const trimmed = address.trim();
+    if (!trimmed) return '';
+    return /^0x[0-9a-f]{40}$/i.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
+export interface TimedCacheEntry<T> {
+    data: T;
+    updatedAt: number;
+}
+
+export function readTimedCache<T>(key: string): TimedCacheEntry<T> | null {
+    if (typeof window === "undefined" || !key) return null;
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as TimedCacheEntry<T> | null;
+        if (!parsed || typeof parsed !== "object" || typeof parsed.updatedAt !== "number" || !("data" in parsed)) {
+            return null;
+        }
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+export function writeTimedCache<T>(key: string, data: T): void {
+    if (typeof window === "undefined" || !key) return;
+    try {
+        localStorage.setItem(key, JSON.stringify({ data, updatedAt: Date.now() } satisfies TimedCacheEntry<T>));
+    } catch { }
+}
+
+// Cached addresses support display and project reads. Signing requires the live account.
+
 const LAST_ACCOUNT_KEY = "last_account";
 const PAYPAL_CONFIG_KEY = "paypal-config";
 
