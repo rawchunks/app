@@ -79,13 +79,15 @@ export function useCreditAccount() {
   const wallet = active?.getAuthToken ? active : (admin ?? active);
   const { userAddress, readAddress, accountId } = useSelectedUserAddress();
   const effectiveAddress = userAddress ?? readAddress ?? null;
-  const owner = accountId ?? effectiveAddress?.toLowerCase() ?? null;
+  const rawOwner = accountId ?? effectiveAddress ?? null;
+  const owner = rawOwner ? canonicalAddress(rawOwner) : null;
   const liveAuthToken = isExternalBrowserWallet ? null : (wallet?.getAuthToken?.() ?? null);
   if (owner && liveAuthToken) {
     writeCachedWalletAuthToken(owner, liveAuthToken);
   }
   const authToken = isExternalBrowserWallet ? null : (liveAuthToken ?? readCachedWalletAuthToken(owner));
-  const identity = `${owner ?? 'anon'}:${effectiveAddress ?? ''}`;
+  // Canonical owner identity so EIP-55 casing changes on wallet reconnect never trigger duplicate balance fetches
+  const identity = owner ?? 'anon';
   const latest = useRef({ identity, owner, effectiveAddress, authToken });
   latest.current = { identity, owner, effectiveAddress, authToken };
   const mutationGenRef = useRef(0);
@@ -145,9 +147,10 @@ export function useCreditAccount() {
 
   useEffect(() => {
     if (enabled) return;
+    if (lastPublicPromoAt > 0 && Date.now() - lastPublicPromoAt < PROMO_STALE_MS) return;
     let cancelled = false;
     setLoading(true);
-    void creditsApi<Partial<CreditBalance>>('promo')
+    void fetchSharedPublicPromo()
       .then((data) => {
         if (cancelled || latest.current.effectiveAddress !== null) return;
         const paypalClientId = data.paypalClientId || readCachedPayPalClientId()?.paypalClientId || DEFAULT_PAYPAL_CLIENT_ID;
@@ -176,31 +179,14 @@ export function useCreditAccount() {
     };
   }, [enabled]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = true) => {
     const { effectiveAddress: reqAddr, authToken: reqToken, owner: reqOwner } = latest.current;
     if (!reqOwner || !reqAddr) return;
     const gen = mutationGenRef.current;
     try {
-      const rawBalance = await creditsApi<CreditBalance>('balance', undefined, undefined, {
-        userAddress: reqAddr,
-        authToken: reqToken,
-      });
+      const balance = await fetchSharedBalance(reqOwner, reqAddr, reqToken, force);
       if (latest.current.identity !== identity || mutationGenRef.current !== gen) return;
-      const balance: CreditBalance = {
-        ...rawBalance,
-        packs: rawBalance.packs ?? [],
-        paypalClientId: rawBalance.paypalClientId || DEFAULT_PAYPAL_CLIENT_ID,
-      };
-      if (latest.current.owner) {
-        writeCachedCredits(latest.current.owner, balance);
-      }
-      writeCachedPayPalClientId(
-        balance.paypalClientId,
-        balance.environment || 'sandbox',
-        balance.packs,
-        balance.promo,
-      );
-      setState({ identity, owner: latest.current.owner, balance, error: null });
+      setState({ identity, owner: reqOwner, balance, error: null });
     } catch (error) {
       if (latest.current.identity === identity && mutationGenRef.current === gen) {
         const fallbackConfig = readCachedPayPalClientId();
@@ -223,14 +209,16 @@ export function useCreditAccount() {
   }, [identity]);
 
   useEffect(() => {
-    if (!enabled) return;
-    setLoading(true);
-    void refresh().finally(() => { if (latest.current.identity === identity) setLoading(false); });
-    const timer = setInterval(() => void refresh(), 15000);
-    const recover = () => void refresh();
-    window.addEventListener('focus', recover);
-    return () => { clearInterval(timer); window.removeEventListener('focus', recover); };
-  }, [refresh, identity, enabled]);
+    if (!enabled || !owner) return;
+    const cachedSnap = readCachedCredits(owner);
+    const isFresh = Boolean(cachedSnap && Date.now() - cachedSnap.updatedAt < CREDITS_STALE_MS);
+    if (!isFresh) {
+      setLoading(!cachedSnap);
+      void refresh(false).finally(() => { if (latest.current.identity === identity) setLoading(false); });
+    }
+    const timer = setInterval(() => void refresh(false), CREDITS_POLL_MS);
+    return () => { clearInterval(timer); };
+  }, [refresh, identity, enabled, owner]);
 
   const completePurchase = useCallback(async (operationId: string) => {
     const { effectiveAddress: reqAddr, authToken: reqToken } = latest.current;
