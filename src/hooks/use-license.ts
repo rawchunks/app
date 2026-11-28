@@ -7,7 +7,12 @@ import { prepareTempoTransaction, type Confirmation, type Order } from '../compo
 import { toast } from 'sonner';
 import type { SolanaNetworkId } from '@compose-market/sdk/chains';
 import { useSelectedUserAddress } from './use-address';
-import { getSmartAccountAdminWallet } from '../lib/cache';
+import {
+  canonicalAddress,
+  getSmartAccountAdminWallet,
+  readTimedCache,
+  writeTimedCache,
+} from '../lib/cache';
 import * as chainUtils from '../lib/chains';
 const { thirdwebClient, isEvmNetwork, getEvmChainObject, getNetworkRpcUrl } = chainUtils;
 import { buyLicense, getFactoryContract, requireEvmDeployment } from '../lib/contracts';
@@ -19,8 +24,72 @@ import { fetchFromIpfs } from '../lib/pinata';
 import { licenseSales } from '../lib/versions';
 import type { Song } from '../lib/schema';
 
-const licenseKey = (song: Song, evmAddress: string | null, svmAddress: string | null) =>
-  ['license', song.id, song.network, song.chain_song_id, song.metadata_cid, evmAddress, svmAddress];
+const LICENSE_STALE_MS = 5 * 60_000;
+const LICENSE_GC_MS = 30 * 60_000;
+
+interface LicenseReadResult {
+  owned: boolean;
+  price: bigint;
+  remaining: bigint;
+  available: boolean;
+}
+
+interface SerializedLicenseRead {
+  owned: boolean;
+  price: string;
+  remaining: string;
+  available: boolean;
+}
+
+const licenseKey = (song: Song, evmAddress: string | null, svmAddress: string | null) => [
+  'license',
+  song.id,
+  song.network,
+  song.chain_song_id,
+  song.metadata_cid,
+  evmAddress ? canonicalAddress(evmAddress) : null,
+  svmAddress,
+];
+
+function licenseStorageKey(song: Song, evmAddress: string | null, svmAddress: string | null): string {
+  return `lic:${song.id}:${song.network ?? ''}:${song.chain_song_id ?? ''}:${evmAddress ? canonicalAddress(evmAddress) : ''}:${svmAddress ?? ''}`;
+}
+
+function readCachedLicense(
+  song: Song,
+  evmAddress: string | null,
+  svmAddress: string | null,
+): { data: LicenseReadResult; updatedAt: number } | null {
+  const entry = readTimedCache<SerializedLicenseRead>(licenseStorageKey(song, evmAddress, svmAddress));
+  if (!entry) return null;
+  try {
+    return {
+      updatedAt: entry.updatedAt,
+      data: {
+        owned: Boolean(entry.data.owned),
+        price: BigInt(entry.data.price),
+        remaining: BigInt(entry.data.remaining),
+        available: Boolean(entry.data.available),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedLicense(
+  song: Song,
+  evmAddress: string | null,
+  svmAddress: string | null,
+  result: LicenseReadResult,
+): void {
+  writeTimedCache<SerializedLicenseRead>(licenseStorageKey(song, evmAddress, svmAddress), {
+    owned: result.owned,
+    price: result.price.toString(),
+    remaining: result.remaining.toString(),
+    available: result.available,
+  });
+}
 
 async function readLicense(song: Song, evmAddress: string | null, svmAddress: string | null) {
   if (song.source || song.is_remix) throw new Error('Remixes cannot be licensed');
