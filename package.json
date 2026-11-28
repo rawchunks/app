@@ -8,7 +8,7 @@
     "preview": "vite preview",
     "test:payments": "vitest run --config tests/payments/vitest.config.ts",
     "test:disclaimer": "vitest run tests/disclaimer-consent.test.ts tests/disclaimer-routing.test.ts",
-    "test:queue": "vitest run src/lib/queue.test.ts"
+    "test:queue": "vitest run tests/unit/queue-isolation.test.ts"
   },
   "dependencies": {
     "@compose-market/sdk": "^0.8.53",
@@ -26,24 +26,24 @@
     "ag-grid-enterprise": "^36.3.0",
     "ag-grid-react": "^36.3.0",
     "clsx": "^2.1.1",
-    "lucide-react": "^1.80.0",
+    "lucide-react": "^1.83.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "sonner": "^2.0.8",
     "thirdweb": "^5.122.1",
     "tone": "^15.1.22",
-    "viem": "^2.58.6",
+    "viem": "^2.58.8",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
-    "@types/node": "^26.6.10",
+    "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "jsdom": "^31.0.1",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
+    "vite": "^8.4.0",
     "vitest": "^5.1.2"
   }
 }

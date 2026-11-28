@@ -4,6 +4,13 @@ import path from 'path';
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
+  const apiProxy = {
+    target: (env.VITE_API_URL || 'http://api.rawchunks.space').replace(/^https:\/\/api\.rawchunks\.space/, 'http://api.rawchunks.space'),
+    changeOrigin: true,
+    secure: false,
+    timeout: 120000,
+    proxyTimeout: 120000,
+  };
 
   return {
     envPrefix: ['VITE_', 'NETWORK_MODE'],
@@ -21,13 +28,10 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 3001,
       proxy: {
-        '/api': {
-          target: (env.VITE_API_URL || 'http://api.rawchunks.space').replace(/^https:\/\/api\.rawchunks\.space/, 'http://api.rawchunks.space'),
-          changeOrigin: true,
-          secure: false,
-          timeout: 120000,
-          proxyTimeout: 120000,
-        },
+        '/api': apiProxy,
+        '/embed': apiProxy,
+        '/oembed': apiProxy,
+        '/unfurl': apiProxy,
       },
     },
   };
