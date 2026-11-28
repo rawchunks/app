@@ -488,7 +488,7 @@ export function writeSongs(songs: Song[], address = 'public'): void {
 }
 
 function voiceOwner(address: string): string {
-    return /^0x[0-9a-f]{40}$/i.test(address) ? address.toLowerCase() : address;
+    return canonicalAddress(address);
 }
 
 export function isVoice(value: unknown, address?: string): value is Voice {
@@ -520,19 +520,31 @@ export function isVoice(value: unknown, address?: string): value is Voice {
     });
 }
 
-export function readVoices(address: string): Voice[] | null {
+export function readVoicesWithTimestamp(address: string): TimedCacheEntry<Voice[]> | null {
     if (typeof window === 'undefined' || !address) return null;
     try {
-        const raw = localStorage.getItem(`voices:${voiceOwner(address)}`);
+        const owner = voiceOwner(address);
+        const raw = localStorage.getItem(`voices:${owner}`);
         if (!raw) return null;
         const voices: unknown = JSON.parse(raw);
-        return Array.isArray(voices) && voices.every(voice => isVoice(voice, address)) ? voices : null;
+        if (!Array.isArray(voices) || !voices.every(voice => isVoice(voice, address))) return null;
+        const tsRaw = localStorage.getItem(`voices_ts:${owner}`);
+        const updatedAt = tsRaw ? Number(tsRaw) || 0 : 0;
+        return { data: voices, updatedAt };
     } catch { return null; }
+}
+
+export function readVoices(address: string): Voice[] | null {
+    return readVoicesWithTimestamp(address)?.data ?? null;
 }
 
 export function writeVoices(voices: Voice[], address: string): void {
     if (typeof window === 'undefined' || !address || !voices.every(voice => isVoice(voice, address))) return;
-    try { localStorage.setItem(`voices:${voiceOwner(address)}`, JSON.stringify(voices)); }
+    try {
+        const owner = voiceOwner(address);
+        localStorage.setItem(`voices:${owner}`, JSON.stringify(voices));
+        localStorage.setItem(`voices_ts:${owner}`, String(Date.now()));
+    }
     catch { /* Storage may be unavailable or full. */ }
 }
 
