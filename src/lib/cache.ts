@@ -66,10 +66,49 @@ export function writeTimedCache<T>(key: string, data: T): void {
     } catch { }
 }
 
-// Cached addresses support display and project reads. Signing requires the live account.
-
 const LAST_ACCOUNT_KEY = "last_account";
 const PAYPAL_CONFIG_KEY = "paypal-config";
+const IDENTITY_COOKIE = "rc_identity";
+const IDENTITY_COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
+
+function isRawchunksProdHost(): boolean {
+    if (typeof window === "undefined") return false;
+    const host = window.location.hostname.toLowerCase();
+    return host === "rawchunks.space" || host.endsWith(".rawchunks.space");
+}
+
+export function writeIdentityCookie(identity: {
+    address: string;
+    evmAddress?: string | null;
+    svmAddress?: string | null;
+    nickname?: string | null;
+    avatar?: string | null;
+    isAdmin?: boolean;
+    isWriter?: boolean;
+}): void {
+    if (typeof document === "undefined" || !identity.address) return;
+    try {
+        const value = encodeURIComponent(JSON.stringify({
+            address: identity.address,
+            evmAddress: identity.evmAddress ?? (identity.address.startsWith("0x") ? identity.address.toLowerCase() : null),
+            svmAddress: identity.svmAddress ?? (!identity.address.startsWith("0x") ? identity.address : null),
+            nickname: identity.nickname ?? null,
+            avatar: identity.avatar ?? null,
+            isAdmin: Boolean(identity.isAdmin),
+            isWriter: Boolean(identity.isWriter),
+        }));
+        const domain = isRawchunksProdHost() ? "; Secure; Domain=.rawchunks.space" : "";
+        document.cookie = `${IDENTITY_COOKIE}=${value}; Path=/; Max-Age=${IDENTITY_COOKIE_MAX_AGE}; SameSite=Lax${domain}`;
+    } catch { }
+}
+
+export function clearIdentityCookie(): void {
+    if (typeof document === "undefined") return;
+    try {
+        const domain = isRawchunksProdHost() ? "; Secure; Domain=.rawchunks.space" : "";
+        document.cookie = `${IDENTITY_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax${domain}`;
+    } catch { }
+}
 
 export type FundingSource = 'usdc' | 'card' | 'promo';
 
