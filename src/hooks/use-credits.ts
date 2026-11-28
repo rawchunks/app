@@ -1,8 +1,75 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useActiveWallet, useAdminWallet } from 'thirdweb/react';
 import { useSelectedUserAddress } from './use-address';
-import { readCachedCredits, readCachedPayPalClientId, readCachedWalletAuthToken, writeCachedCredits, writeCachedPayPalClientId, writeCachedWalletAuthToken } from '../lib/cache';
+import {
+  canonicalAddress,
+  readCachedCredits,
+  readCachedPayPalClientId,
+  readCachedWalletAuthToken,
+  writeCachedCredits,
+  writeCachedPayPalClientId,
+  writeCachedWalletAuthToken,
+} from '../lib/cache';
 import { creditsApi, DEFAULT_PAYPAL_CLIENT_ID, purchaseCacheKey, zeroCredits, type CreditBalance } from '../lib/credits';
+
+const CREDITS_STALE_MS = 30_000;
+const CREDITS_POLL_MS = 60_000;
+const PROMO_STALE_MS = 5 * 60_000;
+
+const inFlightBalanceByOwner = new Map<string, Promise<CreditBalance>>();
+let inFlightPublicPromo: Promise<Partial<CreditBalance>> | null = null;
+let lastPublicPromoAt = 0;
+
+function fetchSharedBalance(
+  canonOwner: string,
+  reqAddr: string,
+  reqToken: string | null,
+  force = false,
+): Promise<CreditBalance> {
+  if (!force) {
+    const existing = inFlightBalanceByOwner.get(canonOwner);
+    if (existing) return existing;
+  }
+  const promise = creditsApi<CreditBalance>('balance', undefined, undefined, {
+    userAddress: reqAddr,
+    authToken: reqToken,
+  })
+    .then((rawBalance) => {
+      const balance: CreditBalance = {
+        ...rawBalance,
+        packs: rawBalance.packs ?? [],
+        paypalClientId: rawBalance.paypalClientId || DEFAULT_PAYPAL_CLIENT_ID,
+      };
+      writeCachedCredits(canonOwner, balance);
+      writeCachedPayPalClientId(
+        balance.paypalClientId,
+        balance.environment || 'sandbox',
+        balance.packs,
+        balance.promo,
+      );
+      return balance;
+    })
+    .finally(() => {
+      if (inFlightBalanceByOwner.get(canonOwner) === promise) {
+        inFlightBalanceByOwner.delete(canonOwner);
+      }
+    });
+  inFlightBalanceByOwner.set(canonOwner, promise);
+  return promise;
+}
+
+function fetchSharedPublicPromo(): Promise<Partial<CreditBalance>> {
+  if (inFlightPublicPromo) return inFlightPublicPromo;
+  inFlightPublicPromo = creditsApi<Partial<CreditBalance>>('promo')
+    .then((data) => {
+      lastPublicPromoAt = Date.now();
+      return data;
+    })
+    .finally(() => {
+      inFlightPublicPromo = null;
+    });
+  return inFlightPublicPromo;
+}
 
 export function useCreditAccount() {
   const admin = useAdminWallet(), active = useActiveWallet();
