@@ -569,6 +569,7 @@ export function writeCachedAccount(
     avatar?: string | null,
     bio?: string | null,
     adminAddress?: string | null,
+    roles?: { isAdmin?: boolean; isWriter?: boolean },
 ): void {
     try {
         const existing = readCachedAccount();
@@ -584,10 +585,13 @@ export function writeCachedAccount(
         const resolvedNickname = nickname !== undefined ? nickname : (profile?.nickname ?? (sameAccount ? existing?.nickname : null));
         const resolvedAvatar = avatar !== undefined ? avatar : (profile?.avatar ?? (sameAccount ? existing?.avatar : null));
         const resolvedBio = bio !== undefined ? bio : (profile?.bio ?? (sameAccount ? existing?.bio : null));
+        const resolvedIsAdmin = roles?.isAdmin !== undefined ? Boolean(roles.isAdmin) : (sameAccount ? Boolean(existing?.isAdmin) : false);
+        const resolvedIsWriter = roles?.isWriter !== undefined ? Boolean(roles.isWriter) : (sameAccount ? Boolean(existing?.isWriter) : false);
+        const primaryAddress = address || (sameAccount ? existing?.address || '' : '');
         localStorage.setItem(
             LAST_ACCOUNT_KEY,
             JSON.stringify({
-                address: address || (sameAccount ? existing?.address || '' : ''),
+                address: primaryAddress,
                 network,
                 updatedAt: Date.now(),
                 ...(resolvedAdminAddress ? { adminAddress: resolvedAdminAddress } : {}),
@@ -595,8 +599,21 @@ export function writeCachedAccount(
                 ...(resolvedNickname ? { nickname: resolvedNickname } : {}),
                 ...(resolvedAvatar ? { avatar: resolvedAvatar } : {}),
                 ...(resolvedBio ? { bio: resolvedBio } : {}),
+                ...(resolvedIsAdmin ? { isAdmin: true } : {}),
+                ...(resolvedIsWriter ? { isWriter: true } : {}),
             } satisfies CachedAccount),
         );
+        if (primaryAddress || resolvedSvmAddress) {
+            writeIdentityCookie({
+                address: primaryAddress || resolvedSvmAddress || '',
+                evmAddress: primaryAddress || null,
+                svmAddress: resolvedSvmAddress ?? null,
+                nickname: resolvedNickname,
+                avatar: resolvedAvatar,
+                isAdmin: resolvedIsAdmin,
+                isWriter: resolvedIsWriter,
+            });
+        }
     } catch {
         // Quota / private-mode failures are non-fatal: next reload just reconnects blind.
     }
@@ -605,6 +622,7 @@ export function writeCachedAccount(
 export function clearCachedAccount(): void {
     try {
         localStorage.removeItem(LAST_ACCOUNT_KEY);
+        clearIdentityCookie();
     } catch {
         // Ignore — nothing else to do.
     }
