@@ -422,7 +422,10 @@ export interface Project {
 
 export function readProject(songId: string, address: string): Project | null {
     try {
-        const raw = localStorage.getItem(`project:${address}:${songId}`);
+        const canon = canonicalAddress(address) || address;
+        const raw =
+            localStorage.getItem(`project:${canon}:${songId}`) ??
+            (canon !== address ? localStorage.getItem(`project:${address}:${songId}`) : null);
         if (!raw) return null;
         const project = JSON.parse(raw) as Project;
         if (!(project.song?.id === songId && Array.isArray(project.stems) && Array.isArray(project.takes) && Array.isArray(project.commits))) return null;
@@ -435,6 +438,7 @@ export function readProject(songId: string, address: string): Project | null {
 
 export function writeProject(project: Project, address: string): void {
     try {
+        const canon = canonicalAddress(address) || address;
         const sanitized: Project = project.session?.operations
             ? {
                 ...project,
@@ -444,22 +448,42 @@ export function writeProject(project: Project, address: string): void {
                 },
             }
             : project;
-        localStorage.setItem(`project:${address}:${project.song.id}`, JSON.stringify(sanitized));
+        localStorage.setItem(`project:${canon}:${project.song.id}`, JSON.stringify(sanitized));
+        if (canon !== address) {
+            localStorage.removeItem(`project:${address}:${project.song.id}`);
+        }
     }
     catch { /* Storage may be unavailable or full. */ }
 }
 
-export function readSongs(address = 'public'): Song[] | null {
+export function readSongsWithTimestamp(address = 'public'): TimedCacheEntry<Song[]> | null {
     try {
-        const raw = localStorage.getItem(`songs:${address}`);
+        const canon = address === 'public' ? 'public' : (canonicalAddress(address) || address);
+        const raw =
+            localStorage.getItem(`songs:${canon}`) ??
+            (canon !== address ? localStorage.getItem(`songs:${address}`) : null);
         if (!raw) return null;
         const songs = JSON.parse(raw);
-        return Array.isArray(songs) && songs.every(song => typeof song.id === 'string') ? songs : null;
+        if (!Array.isArray(songs) || !songs.every(song => typeof song.id === 'string')) return null;
+        const tsRaw = localStorage.getItem(`songs_ts:${canon}`);
+        const updatedAt = tsRaw ? Number(tsRaw) || 0 : 0;
+        return { data: songs, updatedAt };
     } catch { return null; }
 }
 
+export function readSongs(address = 'public'): Song[] | null {
+    return readSongsWithTimestamp(address)?.data ?? null;
+}
+
 export function writeSongs(songs: Song[], address = 'public'): void {
-    try { localStorage.setItem(`songs:${address}`, JSON.stringify(songs)); }
+    try {
+        const canon = address === 'public' ? 'public' : (canonicalAddress(address) || address);
+        localStorage.setItem(`songs:${canon}`, JSON.stringify(songs));
+        localStorage.setItem(`songs_ts:${canon}`, String(Date.now()));
+        if (canon !== address) {
+            localStorage.removeItem(`songs:${address}`);
+        }
+    }
     catch { /* Storage may be unavailable or full. */ }
 }
 
