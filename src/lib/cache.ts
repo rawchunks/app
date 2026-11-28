@@ -377,23 +377,33 @@ export function writeCachedProfile(
     } catch { }
 }
 
-export function readCachedGuides(address?: string | null): string[] | null {
+export function readCachedGuidesWithTimestamp(address?: string | null): TimedCacheEntry<string[]> | null {
     if (typeof window === "undefined" || !address) return null;
     try {
-        const raw = localStorage.getItem(`guides:${address.toLowerCase()}`);
+        const keyAddr = canonicalAddress(address).toLowerCase();
+        const raw = localStorage.getItem(`guides:${keyAddr}`);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) && parsed.every((id): id is string => typeof id === "string") ? parsed : null;
+        if (!Array.isArray(parsed) || !parsed.every((id): id is string => typeof id === "string")) return null;
+        const tsRaw = localStorage.getItem(`guides_ts:${keyAddr}`);
+        const updatedAt = tsRaw ? Number(tsRaw) || 0 : 0;
+        return { data: parsed, updatedAt };
     } catch {
         return null;
     }
 }
 
+export function readCachedGuides(address?: string | null): string[] | null {
+    return readCachedGuidesWithTimestamp(address)?.data ?? null;
+}
+
 export function writeCachedGuides(address: string, guides: string[]): void {
     if (typeof window === "undefined" || !address) return;
     try {
+        const keyAddr = canonicalAddress(address).toLowerCase();
         const unique = Array.from(new Set(guides.filter((id): id is string => typeof id === "string" && id.trim().length > 0)));
-        localStorage.setItem(`guides:${address.toLowerCase()}`, JSON.stringify(unique));
+        localStorage.setItem(`guides:${keyAddr}`, JSON.stringify(unique));
+        localStorage.setItem(`guides_ts:${keyAddr}`, String(Date.now()));
     } catch { }
 }
 
