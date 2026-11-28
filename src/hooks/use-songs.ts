@@ -1,13 +1,21 @@
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../lib/api';
-import { readSongs, writeSongs } from '../lib/cache';
+import {
+  canonicalAddress,
+  readSongsWithTimestamp,
+  readTimedCache,
+  writeSongs,
+  writeTimedCache,
+} from '../lib/cache';
 import type { Song, Folds, Page } from '../lib/schema';
 
 export function useSongs() {
+  const cached = readSongsWithTimestamp('public');
   return useQuery({
     queryKey: ['songs', 'public'],
-    initialData: () => readSongs() ?? undefined,
-    initialDataUpdatedAt: 0,
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
+    staleTime: 60_000,
     queryFn: async ({ signal }): Promise<Song[]> => {
       const response = await api.fetch('/api/songs', { signal });
       if (!response.ok) throw new Error('Could not load public songs');
@@ -22,23 +30,65 @@ export function useSongs() {
   });
 }
 
+export function useCreatorSongs(creatorAddress?: string | null, limit = 100) {
+  const canon = canonicalAddress(creatorAddress);
+  const cached = canon ? readSongsWithTimestamp(canon) : null;
+  return useQuery({
+    queryKey: ['songs', 'creator', canon, limit],
+    enabled: Boolean(canon),
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
+    staleTime: 60_000,
+    refetchOnMount: 'always',
+    queryFn: async ({ signal }): Promise<Song[]> => {
+      if (!canon) return [];
+      const res = await api.fetch(
+        `/api/songs?creator=${encodeURIComponent(canon)}&limit=${limit}&offset=0`,
+        { signal, userAddress: canon }
+      );
+      const dbSongs = await res.json();
+      if (!res.ok) throw new Error(dbSongs?.error || 'Could not load your songs');
+      if (!Array.isArray(dbSongs)) throw new Error('Invalid song collection');
+      const mapped: Song[] = dbSongs.map((s: any) => ({
+        ...s,
+        tags: s.tags ?? [],
+        public: s.public ?? false,
+        image: s.image || '',
+        licenses: s.licenses ?? 0,
+        stream_price: Number(s.stream_price),
+        license_price: Number(s.license_price),
+        url: s.url ?? '',
+      }));
+      writeSongs(mapped, canon);
+      return mapped;
+    },
+    retry: false,
+  });
+}
+
 export function useMarketFolds(
   foldLimit = 50,
   refetchIntervalMs: number | false = 60 * 60 * 1000,
   windowMinutes = 60
 ) {
+  const cacheKey = `market:folds:${foldLimit}:${windowMinutes}`;
+  const cached = readTimedCache<Folds>(cacheKey);
   return useQuery({
     queryKey: ['market', 'folds', foldLimit, windowMinutes],
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Folds> => {
       const response = await api.fetch(
         `/api/market/folds?limit=${foldLimit}&windowMinutes=${windowMinutes}`,
         { signal }
       );
       if (!response.ok) throw new Error('Could not load market folds');
-      return await response.json();
+      const folds = (await response.json()) as Folds;
+      writeTimedCache(cacheKey, folds);
+      return folds;
     },
     refetchInterval: refetchIntervalMs,
-    staleTime: 30_000,
+    staleTime: 60_000,
     retry: false,
   });
 }

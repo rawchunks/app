@@ -1,29 +1,40 @@
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../lib/api';
+import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
 import type { Playlist } from '../lib/schema';
 
 export function usePublicPlaylists(limit = 50) {
+  const cacheKey = `playlists:public:${limit}`;
+  const cached = readTimedCache<Playlist[]>(cacheKey);
   return useQuery({
     queryKey: ['playlists', 'public', limit],
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Playlist[]> => {
       try {
         const response = await api.fetch(`/api/playlists?limit=${limit}`, { signal });
         if (!response.ok) return [];
         const playlists = await response.json();
-        return Array.isArray(playlists) ? playlists : [];
+        const list = Array.isArray(playlists) ? playlists : [];
+        writeTimedCache(cacheKey, list);
+        return list;
       } catch {
         return [];
       }
     },
-    staleTime: 30_000,
+    staleTime: 60_000,
   });
 }
 
 export function useCreatorPlaylists(creatorAddress?: string | null) {
-  const addr = creatorAddress?.trim() || '';
+  const addr = canonicalAddress(creatorAddress);
+  const cacheKey = addr ? `playlists:creator:${addr}` : '';
+  const cached = cacheKey ? readTimedCache<Playlist[]>(cacheKey) : null;
   return useQuery({
     queryKey: ['playlists', 'creator', addr],
     enabled: Boolean(addr),
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Playlist[]> => {
       if (!addr) return [];
       const response = await api.fetch(`/api/playlists?creator=${encodeURIComponent(addr)}`, {
@@ -32,9 +43,11 @@ export function useCreatorPlaylists(creatorAddress?: string | null) {
       });
       if (!response.ok) return [];
       const playlists = await response.json();
-      return Array.isArray(playlists) ? playlists : [];
+      const list = Array.isArray(playlists) ? playlists : [];
+      if (cacheKey) writeTimedCache(cacheKey, list);
+      return list;
     },
-    staleTime: 15_000,
+    staleTime: 60_000,
   });
 }
 

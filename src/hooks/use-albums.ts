@@ -1,16 +1,22 @@
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../lib/api';
+import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
 import type { Album, AlbumReleaseConfig } from '../lib/schema';
 
 export function usePublicAlbums() {
+  const cached = readTimedCache<Album[]>('albums:public');
   return useQuery({
     queryKey: ['albums', 'public'],
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Album[]> => {
       try {
         const response = await api.fetch('/api/albums?public=true', { signal });
         if (!response.ok) return [];
         const albums = await response.json();
-        return Array.isArray(albums) ? albums : [];
+        const list = Array.isArray(albums) ? albums : [];
+        writeTimedCache('albums:public', list);
+        return list;
       } catch {
         return [];
       }
@@ -20,10 +26,14 @@ export function usePublicAlbums() {
 }
 
 export function useCreatorAlbums(creatorAddress?: string | null) {
-  const addr = creatorAddress?.trim() || '';
+  const addr = canonicalAddress(creatorAddress);
+  const cacheKey = addr ? `albums:creator:${addr}` : '';
+  const cached = cacheKey ? readTimedCache<Album[]>(cacheKey) : null;
   return useQuery({
     queryKey: ['albums', 'creator', addr],
     enabled: Boolean(addr),
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Album[]> => {
       if (!addr) return [];
       const response = await api.fetch(`/api/albums?creator=${encodeURIComponent(addr)}`, {
@@ -32,9 +42,11 @@ export function useCreatorAlbums(creatorAddress?: string | null) {
       });
       if (!response.ok) return [];
       const albums = await response.json();
-      return Array.isArray(albums) ? albums : [];
+      const list = Array.isArray(albums) ? albums : [];
+      if (cacheKey) writeTimedCache(cacheKey, list);
+      return list;
     },
-    staleTime: 15_000,
+    staleTime: 60_000,
   });
 }
 
