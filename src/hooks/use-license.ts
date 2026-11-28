@@ -91,10 +91,11 @@ function writeCachedLicense(
   });
 }
 
-async function readLicense(song: Song, evmAddress: string | null, svmAddress: string | null) {
+async function readLicense(song: Song, evmAddress: string | null, svmAddress: string | null): Promise<LicenseReadResult> {
   if (song.source || song.is_remix) throw new Error('Remixes cannot be licensed');
   if (!song.chain_song_id || !song.network || !song.metadata_cid) throw new Error('The song has not been minted');
   const id = BigInt(song.chain_song_id);
+  let result: LicenseReadResult;
   if (isEvmNetwork(song.network)) {
     const chain = getEvmChainObject(song.network);
     if (!chain) throw new Error('The song network is unavailable');
@@ -103,31 +104,41 @@ async function readLicense(song: Song, evmAddress: string | null, svmAddress: st
     if (data.isRemix) throw new Error('Remixes cannot be licensed');
     if (data.creator.toLowerCase() !== song.creator.toLowerCase() || data.metadataUri !== `ipfs://${song.metadata_cid}`) throw new Error('The song mint does not match the catalogue');
     const owned = evmAddress ? await readContract({ contract: factory, method: 'hasLicense', params: [id, evmAddress] }) : false;
-    return { owned, price: data.licensePrice, remaining: data.licenseAmount, available: data.remixable && !data.isRemix };
+    result = { owned, price: data.licensePrice, remaining: data.licenseAmount, available: data.remixable && !data.isRemix };
+  } else {
+    const args = { network: song.network as SolanaNetworkId, rpcUrl: getNetworkRpcUrl(song.network), songId: id };
+    const data = await fetchSolanaSong(args);
+    if (data.isRemix) throw new Error('Remixes cannot be licensed');
+    if (data.creator !== song.creator || data.metadataUri !== `ipfs://${song.metadata_cid}`) throw new Error('The song mint does not match the catalogue');
+    const owned = svmAddress ? await fetchSolanaHasLicense({ ...args, user: svmAddress }) : false;
+    result = { owned, price: data.licensePrice, remaining: data.licenseAmount, available: data.remixable && !data.isRemix };
   }
-  const args = { network: song.network as SolanaNetworkId, rpcUrl: getNetworkRpcUrl(song.network), songId: id };
-  const data = await fetchSolanaSong(args);
-  if (data.isRemix) throw new Error('Remixes cannot be licensed');
-  if (data.creator !== song.creator || data.metadataUri !== `ipfs://${song.metadata_cid}`) throw new Error('The song mint does not match the catalogue');
-  const owned = svmAddress ? await fetchSolanaHasLicense({ ...args, user: svmAddress }) : false;
-  return { owned, price: data.licensePrice, remaining: data.licenseAmount, available: data.remixable && !data.isRemix };
+  writeCachedLicense(song, evmAddress, svmAddress, result);
+  return result;
 }
 
-export function useLicensedSongs(songs: Song[]) {
+export function useLicensedSongs(songs: Song[], enabled = true) {
   const { readAddress, userAddress, evmAddress, svmAddress } = useSelectedUserAddress();
   const effectiveUser = userAddress || readAddress;
   const originals = songs.filter(song => !song.source && !song.is_remix && song.chain_song_id && song.network && song.metadata_cid);
   const results = useQueries({
-    queries: originals.map(song => ({
-      queryKey: licenseKey(song, evmAddress, svmAddress),
-      enabled: Boolean(effectiveUser),
-      retry: false,
-      queryFn: () => readLicense(song, evmAddress, svmAddress),
-    }))
+    queries: originals.map(song => {
+      const cached = readCachedLicense(song, evmAddress, svmAddress);
+      return {
+        queryKey: licenseKey(song, evmAddress, svmAddress),
+        enabled: Boolean(enabled && effectiveUser),
+        initialData: cached?.data,
+        initialDataUpdatedAt: cached?.updatedAt ?? 0,
+        staleTime: LICENSE_STALE_MS,
+        gcTime: LICENSE_GC_MS,
+        retry: false,
+        queryFn: () => readLicense(song, evmAddress, svmAddress),
+      };
+    })
   });
   return {
     songs: effectiveUser ? originals.filter((_, index) => results[index].data?.owned) : [],
-    loading: Boolean(effectiveUser) && results.some(result => result.isPending),
+    loading: Boolean(enabled && effectiveUser) && results.some(result => result.isPending),
     error: results.find(result => result.error)?.error ?? null,
   };
 }
@@ -139,26 +150,34 @@ export interface LiveSongLicenseMetrics {
   priceUsd?: number;
 }
 
-export function useCatalogLicenseSales(songs: Song[]): Record<string, LiveSongLicenseMetrics> {
+export function useCatalogLicenseSales(songs: Song[], enabled = true): Record<string, LiveSongLicenseMetrics> {
   const { evmAddress, svmAddress } = useSelectedUserAddress();
   const eligible = songs.filter(
     song => !song.source && !song.is_remix && Boolean(song.chain_song_id && song.network && song.metadata_cid),
   );
 
   const licenseResults = useQueries({
-    queries: eligible.map(song => ({
-      queryKey: licenseKey(song, evmAddress, svmAddress),
-      enabled: Boolean(song.chain_song_id && song.network),
-      retry: false,
-      queryFn: () => readLicense(song, evmAddress, svmAddress),
-    })),
+    queries: eligible.map(song => {
+      const cached = readCachedLicense(song, evmAddress, svmAddress);
+      return {
+        queryKey: licenseKey(song, evmAddress, svmAddress),
+        enabled: Boolean(enabled && song.chain_song_id && song.network),
+        initialData: cached?.data,
+        initialDataUpdatedAt: cached?.updatedAt ?? 0,
+        staleTime: LICENSE_STALE_MS,
+        gcTime: LICENSE_GC_MS,
+        retry: false,
+        queryFn: () => readLicense(song, evmAddress, svmAddress),
+      };
+    }),
   });
 
   const allocationResults = useQueries({
     queries: eligible.map(song => ({
       queryKey: ['allocation', song.metadata_cid],
-      enabled: Boolean(song.chain_song_id && song.metadata_cid),
+      enabled: Boolean(enabled && song.chain_song_id && song.metadata_cid),
       staleTime: Infinity,
+      gcTime: LICENSE_GC_MS,
       retry: false,
       queryFn: async () => {
         const metadata = await fetchFromIpfs<Song>(song.metadata_cid!);
@@ -212,9 +231,14 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
   const { userAddress, evmAddress, svmAddress, paymentNetwork, captureSolanaOperation, assertCurrent } = useSelectedUserAddress();
   const [pending, setPending] = useState(false);
   const queryClient = useQueryClient();
+  const cachedSingle = readCachedLicense(song, evmAddress, svmAddress);
   const query = useQuery({
     queryKey: licenseKey(song, evmAddress, svmAddress),
     enabled: Boolean(readOnMount && !song.source && !song.is_remix && song.chain_song_id && song.network),
+    initialData: cachedSingle?.data,
+    initialDataUpdatedAt: cachedSingle?.updatedAt ?? 0,
+    staleTime: LICENSE_STALE_MS,
+    gcTime: LICENSE_GC_MS,
     retry: false,
     queryFn: () => readLicense(song, evmAddress, svmAddress),
   });
