@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { isVoice, readVoices, writeVoices } from '@/lib/cache';
+import { isVoice, readVoicesWithTimestamp, writeVoices } from '@/lib/cache';
 import type { Voice } from '@/lib/schema';
 import { api, watch } from '@/lib/api';
 
@@ -134,23 +134,25 @@ function observe(client: QueryClient, address: string, listener: (message: strin
 
 export function useVoices(address: string | null) {
   const client = useQueryClient();
+  const canon = address ? identity(address) : null;
+  const cached = canon ? readVoicesWithTimestamp(canon) : null;
   const [streamError, setStreamError] = useState<{ address: string; message: string } | null>(null);
   const query = useQuery({
-    queryKey: address ? key(address) : ['voices', null],
-    enabled: Boolean(address),
-    initialData: () => address ? readVoices(address) ?? undefined : undefined,
-    initialDataUpdatedAt: 0,
+    queryKey: canon ? key(canon) : ['voices', null],
+    enabled: Boolean(canon),
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Voice[]> => {
-      if (!address) return [];
-      const response = await api.fetch(`/api/voices?creator=${encodeURIComponent(address)}`, { signal, userAddress: address });
+      if (!canon) return [];
+      const response = await api.fetch(`/api/voices?creator=${encodeURIComponent(canon)}`, { signal, userAddress: canon });
       const result = await response.json();
       if (!response.ok) throw new Error(result?.error || 'Could not load your voices');
       const voices: unknown = result.voices;
-      if (!Array.isArray(voices) || !voices.every(voice => isVoice(voice, address))) throw new Error('Invalid voice collection');
-      writeVoices(voices, address);
+      if (!Array.isArray(voices) || !voices.every(voice => isVoice(voice, canon))) throw new Error('Invalid voice collection');
+      writeVoices(voices, canon);
       return voices;
     },
-    staleTime: 15_000,
+    staleTime: 60_000,
   });
 
   useEffect(() => {

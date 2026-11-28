@@ -2,50 +2,61 @@ import { useCallback, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { api } from '../lib/api';
+import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
 import type { Comment, Social, Song } from '../lib/schema';
 
-function readLocalList(key: string): string[] {
+function readLocalListWithTs(key: string): { data: string[]; updatedAt: number } | null {
+  const timed = readTimedCache<string[]>(key);
+  if (timed && Array.isArray(timed.data)) {
+    return {
+      data: timed.data.filter((x): x is string => typeof x === 'string'),
+      updatedAt: timed.updatedAt,
+    };
+  }
   try {
     const raw = localStorage.getItem(key);
-    if (!raw) return [];
+    if (!raw) return null;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    if (Array.isArray(parsed)) {
+      return {
+        data: parsed.filter((x): x is string => typeof x === 'string'),
+        updatedAt: 0,
+      };
+    }
+    return null;
   } catch {
-    return [];
+    return null;
   }
 }
 
 function writeLocalList(key: string, items: string[]): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(items));
-  } catch {
-    // Ignore storage quota errors
-  }
+  writeTimedCache(key, items);
 }
 
 export function useLikes(userAddress?: string | null) {
-  const addr = userAddress?.trim() || '';
+  const addr = canonicalAddress(userAddress);
   const cacheKey = addr ? `likes:${addr.toLowerCase()}` : '';
   const queryClient = useQueryClient();
+  const cached = cacheKey ? readLocalListWithTs(cacheKey) : null;
 
   const query = useQuery({
     queryKey: ['social', 'likes', addr.toLowerCase()],
     enabled: Boolean(addr),
-    initialData: () => (cacheKey ? readLocalList(cacheKey) : []),
-    initialDataUpdatedAt: 0,
+    initialData: () => cached?.data ?? [],
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<string[]> => {
       if (!addr) return [];
       const res = await api.fetch(`/api/likes?user=${encodeURIComponent(addr)}`, {
         signal,
         userAddress: addr,
       });
-      if (!res.ok) return cacheKey ? readLocalList(cacheKey) : [];
+      if (!res.ok) return cacheKey ? (readLocalListWithTs(cacheKey)?.data ?? []) : [];
       const data = await res.json();
       const ids = Array.isArray(data?.songIds) ? data.songIds : [];
       if (cacheKey) writeLocalList(cacheKey, ids);
       return ids;
     },
-    staleTime: 15_000,
+    staleTime: 60_000,
   });
 
   const likedSongIds = query.data ?? [];
@@ -144,22 +155,23 @@ export function useLikes(userAddress?: string | null) {
 }
 
 export function useFollows(userAddress?: string | null) {
-  const addr = userAddress?.trim() || '';
+  const addr = canonicalAddress(userAddress);
   const cacheKey = addr ? `follows:${addr.toLowerCase()}` : '';
   const queryClient = useQueryClient();
+  const cached = cacheKey ? readLocalListWithTs(cacheKey) : null;
 
   const query = useQuery({
     queryKey: ['social', 'follows', addr.toLowerCase()],
     enabled: Boolean(addr),
-    initialData: () => (cacheKey ? readLocalList(cacheKey) : []),
-    initialDataUpdatedAt: 0,
+    initialData: () => cached?.data ?? [],
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<string[]> => {
       if (!addr) return [];
       const res = await api.fetch(`/api/follows?user=${encodeURIComponent(addr)}`, {
         signal,
         userAddress: addr,
       });
-      if (!res.ok) return cacheKey ? readLocalList(cacheKey) : [];
+      if (!res.ok) return cacheKey ? (readLocalListWithTs(cacheKey)?.data ?? []) : [];
       const data = await res.json();
       const creators: string[] = Array.isArray(data?.creators)
         ? data.creators.map((c: string) => c.toLowerCase())
@@ -167,7 +179,7 @@ export function useFollows(userAddress?: string | null) {
       if (cacheKey) writeLocalList(cacheKey, creators);
       return creators;
     },
-    staleTime: 15_000,
+    staleTime: 60_000,
   });
 
   const followedCreators = query.data ?? [];

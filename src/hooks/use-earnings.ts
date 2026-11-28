@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import type { FacilitatorChain } from '@compose-market/sdk/chains';
 import { api } from '../lib/api';
+import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
 import { networkLogo } from '../contexts/Network';
 import { getChainByNetwork, getChains, isSolanaNetwork, isTestnet } from '../lib/chains';
 import type {
@@ -397,11 +398,19 @@ export function computeAggregatedEarnings(
 
 export type NetworkFilter = 'all' | 'base' | 'tempo' | 'solana';
 
-export function useCreatorEarnings(creatorAddress?: string | null, _networkFilter?: NetworkFilter) {
-  const addr = creatorAddress?.trim() || '';
+export function useCreatorEarnings(
+  creatorAddress?: string | null,
+  _networkFilter?: NetworkFilter,
+  enabled = true,
+) {
+  const addr = canonicalAddress(creatorAddress);
+  const cacheKey = addr ? `earnings:${addr}` : '';
+  const cached = cacheKey ? readTimedCache<CreatorEarningsResponse>(cacheKey) : null;
   return useQuery({
     queryKey: ['earnings', 'creator', addr],
-    enabled: Boolean(addr),
+    enabled: Boolean(addr && enabled),
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<CreatorEarningsResponse | null> => {
       if (!addr) return null;
       const response = await api.fetch(`/api/earnings?creator=${encodeURIComponent(addr)}`, {
@@ -409,10 +418,12 @@ export function useCreatorEarnings(creatorAddress?: string | null, _networkFilte
         headers: { 'x-user-address': addr },
       });
       if (!response.ok) return null;
-      return (await response.json()) as CreatorEarningsResponse;
+      const data = (await response.json()) as CreatorEarningsResponse;
+      if (cacheKey) writeTimedCache(cacheKey, data);
+      return data;
     },
-    staleTime: 10_000,
-    refetchInterval: 15_000,
-    refetchOnWindowFocus: true,
+    staleTime: 60_000,
+    refetchInterval: enabled ? 60_000 : false,
+    refetchOnWindowFocus: false,
   });
 }
