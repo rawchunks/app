@@ -259,8 +259,14 @@ export function purgeUserCaches(): void {
             if (!k) continue;
             if (
                 (k.startsWith("songs:") && k !== "songs:public") ||
+                (k.startsWith("songs_ts:") && k !== "songs_ts:public") ||
                 k.startsWith("project:") ||
                 k.startsWith("voices:") ||
+                k.startsWith("voices_ts:") ||
+                k.startsWith("albums:creator:") ||
+                k.startsWith("playlists:creator:") ||
+                k.startsWith("earnings:") ||
+                k.startsWith("lic:") ||
                 k.startsWith("credits:") ||
                 k.startsWith("funding-source:") ||
                 k.startsWith("wallet-token:") ||
@@ -276,6 +282,7 @@ export function purgeUserCaches(): void {
         for (const k of keysToRemove) {
             localStorage.removeItem(k);
         }
+        clearIdentityCookie();
     } catch { }
 }
 
@@ -292,6 +299,8 @@ export interface CachedAccount {
     nickname?: string | null;
     avatar?: string | null;
     bio?: string | null;
+    isAdmin?: boolean;
+    isWriter?: boolean;
 }
 
 export type SocialPlatform =
@@ -323,13 +332,15 @@ export interface CachedProfile {
     bio?: string | null;
     banner?: string | null;
     socials?: SocialLinkRecord[];
+    evmAddress?: string | null;
+    svmAddress?: string | null;
     updatedAt: number;
 }
 
 export function readCachedProfile(address?: string | null): CachedProfile | null {
     if (typeof window === "undefined" || !address) return null;
     try {
-        const raw = localStorage.getItem(`profile:${address.toLowerCase()}`);
+        const raw = localStorage.getItem(`profile:${canonicalAddress(address).toLowerCase()}`);
         if (!raw) return null;
         return JSON.parse(raw) as CachedProfile;
     } catch {
@@ -345,17 +356,22 @@ export function writeCachedProfile(
         bio?: string | null;
         banner?: string | null;
         socials?: SocialLinkRecord[];
+        evmAddress?: string | null;
+        svmAddress?: string | null;
     },
 ): void {
     if (typeof window === "undefined" || !address) return;
     try {
+        const keyAddr = canonicalAddress(address).toLowerCase();
         const existing = readCachedProfile(address);
-        localStorage.setItem(`profile:${address.toLowerCase()}`, JSON.stringify({
+        localStorage.setItem(`profile:${keyAddr}`, JSON.stringify({
             nickname: profile.nickname !== undefined ? profile.nickname : (existing?.nickname ?? null),
             avatar: profile.avatar !== undefined ? profile.avatar : (existing?.avatar ?? null),
             bio: profile.bio !== undefined ? profile.bio : (existing?.bio ?? null),
             banner: profile.banner !== undefined ? profile.banner : (existing?.banner ?? null),
             socials: profile.socials !== undefined ? profile.socials : (existing?.socials ?? []),
+            ...(profile.evmAddress !== undefined ? { evmAddress: profile.evmAddress } : existing?.evmAddress ? { evmAddress: existing.evmAddress } : {}),
+            ...(profile.svmAddress !== undefined ? { svmAddress: profile.svmAddress } : existing?.svmAddress ? { svmAddress: existing.svmAddress } : {}),
             updatedAt: Date.now(),
         }));
     } catch { }
