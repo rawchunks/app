@@ -1,24 +1,54 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useActiveAccount, useActiveWallet, useActiveWalletConnectionStatus, useAdminWallet } from "thirdweb/react";
-import { useQueryClient } from '@tanstack/react-query';
+import { QueryClientContext } from '@tanstack/react-query';
 import { useChain } from "@/contexts/Network";
 import { isEvmNetwork } from "@/lib/chains";
 import { getSmartAccountAdminWallet, useSolanaSmartAccount } from "@/hooks/use-svm";
 import { isSolanaBrowserAccount } from "@/lib/svm/wallet";
-import { cachedAddress, clearCachedAccount, purgeUserCaches, readCachedAccount, writeCachedAccount, writeCachedProfile } from '@/lib/cache';
-import { api } from '@/lib/api';
+import { cachedAddress, clearCachedAccount, purgeUserCaches, readCachedAccount, readCachedWalletAuthToken, writeCachedAccount, writeCachedProfile } from '@/lib/cache';
+import { api, RAWCHUNKS_API_URL } from '@/lib/api';
 import { bus } from '@/lib/bus';
 import { store } from '@/lib/store';
 import { useDawStore } from '@/lib/daw/store';
 
+const SYNC_TTL_MS = 30 * 60_000;
 const syncedWalletPairs = new Set<string>();
+const syncedSessionCookies = new Set<string>();
+
+function isFreshSessionSync(prefix: string, key: string): boolean {
+    try {
+        const raw = sessionStorage.getItem(`${prefix}:${key}`);
+        if (!raw) return false;
+        const ts = Number(raw);
+        return Number.isFinite(ts) && Date.now() - ts < SYNC_TTL_MS;
+    } catch {
+        return false;
+    }
+}
+
+function markSessionSync(prefix: string, key: string): void {
+    try {
+        sessionStorage.setItem(`${prefix}:${key}`, String(Date.now()));
+    } catch { }
+}
+
+function clearSessionSyncs(): void {
+    syncedWalletPairs.clear();
+    syncedSessionCookies.clear();
+    try {
+        const toRemove: string[] = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+            const k = sessionStorage.key(i);
+            if (k && (k.startsWith('rc_sync_pair:') || k.startsWith('rc_sync_cookie:'))) {
+                toRemove.push(k);
+            }
+        }
+        for (const k of toRemove) sessionStorage.removeItem(k);
+    } catch { }
+}
 
 function useOptionalQueryClient() {
-    try {
-        return useQueryClient();
-    } catch {
-        return null;
-    }
+    return useContext(QueryClientContext) ?? null;
 }
 
 function useIdentityState(isRootProvider: boolean) {
@@ -117,11 +147,14 @@ function useIdentityState(isRootProvider: boolean) {
         store.setUserAddress(activeAddress, evmAddress, svmAddress);
     }, [isRootProvider, userAddress, readAddress, evmAddress, svmAddress]);
 
-    // Sync identity and wallet pair (EVM-only, SVM-only, or dual-wallet) to backend once
+    // Sync identity and wallet pair (EVM-only, SVM-only, or dual-wallet) to backend once per session TTL
     useEffect(() => {
         if (!liveEvmAddress && !liveSvmAddress) return;
         const key = `${(liveEvmAddress ?? '').toLowerCase()}:${liveSvmAddress ?? ''}`;
-        if (syncedWalletPairs.has(key)) return;
+        if (syncedWalletPairs.has(key) || isFreshSessionSync('rc_sync_pair', key)) {
+            syncedWalletPairs.add(key);
+            return;
+        }
         syncedWalletPairs.add(key);
         writeCachedAccount(liveEvmAddress ?? '', paymentNetwork ?? '', liveSvmAddress, undefined, undefined, undefined, evmSignerAddress);
         const sessionAddr = liveEvmAddress || liveSvmAddress || '';
@@ -137,7 +170,11 @@ function useIdentityState(isRootProvider: boolean) {
             }),
         })
             .then(async (res) => {
-                if (!res.ok) return;
+                if (!res.ok) {
+                    syncedWalletPairs.delete(key);
+                    return;
+                }
+                markSessionSync('rc_sync_pair', key);
                 const data = await res.json();
                 const resolvedEvm = typeof data?.evmAddress === 'string' && data.evmAddress ? data.evmAddress : liveEvmAddress;
                 const resolvedSvm = typeof data?.svmAddress === 'string' && data.svmAddress ? data.svmAddress : liveSvmAddress;
@@ -162,6 +199,7 @@ function useIdentityState(isRootProvider: boolean) {
                     profile.avatar,
                     profile.bio,
                     evmSignerAddress,
+                    { isAdmin: Boolean(data?.isAdmin), isWriter: Boolean(data?.isWriter) },
                 );
                 setCached(readCachedAccount());
             })
@@ -169,6 +207,39 @@ function useIdentityState(isRootProvider: boolean) {
                 syncedWalletPairs.delete(key);
             });
     }, [liveEvmAddress, liveSvmAddress, paymentNetwork, evmSignerAddress]);
+
+    // Establish first-party cross-subdomain session cookie (.rawchunks.space) once per embedded wallet login
+    useEffect(() => {
+        if (!isRootProvider) return;
+        const sessionAddr = liveEvmAddress || liveSvmAddress;
+        if (!sessionAddr) return;
+        const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
+        const authToken = tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr);
+        if (!authToken) return;
+        const sessionKey = `${sessionAddr.toLowerCase()}:${authToken.slice(-12)}`;
+        if (syncedSessionCookies.has(sessionKey) || isFreshSessionSync('rc_sync_cookie', sessionKey)) {
+            syncedSessionCookies.add(sessionKey);
+            return;
+        }
+        syncedSessionCookies.add(sessionKey);
+        void fetch(`${RAWCHUNKS_API_URL}/api/auth/session`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+                'content-type': 'application/json',
+                'x-session-user-address': sessionAddr,
+                'x-wallet-auth-token': authToken,
+            },
+            body: '{}',
+        })
+            .then((res) => {
+                if (res.ok) markSessionSync('rc_sync_cookie', sessionKey);
+                else syncedSessionCookies.delete(sessionKey);
+            })
+            .catch(() => {
+                syncedSessionCookies.delete(sessionKey);
+            });
+    }, [isRootProvider, liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, accountId]);
 
     // Root identity lifecycle & cross-tab security enforcement
     const canonicalIdentity = (liveEvmAddress || liveSvmAddress || (isReconnecting ? (cached?.address || cached?.svmAddress) : null))?.toLowerCase() ?? null;
@@ -184,7 +255,7 @@ function useIdentityState(isRootProvider: boolean) {
                 clearCachedAccount();
                 setCached(null);
             }
-            syncedWalletPairs.clear();
+            clearSessionSyncs();
             useDawStore.getState().resetDaw();
             store.clearUserWorkspace(!isSwitch);
             queryClient?.clear();
@@ -200,7 +271,7 @@ function useIdentityState(isRootProvider: boolean) {
         if (!isRootProvider) return;
 
         const wipeRemoteSession = () => {
-            syncedWalletPairs.clear();
+            clearSessionSyncs();
             setPairedAddresses({ evmAddress: null, svmAddress: null });
             setCached(readCachedAccount());
             try { void activeWallet?.disconnect(); } catch {}
@@ -252,11 +323,15 @@ function useIdentityState(isRootProvider: boolean) {
     }, [isRootProvider, activeWallet, rawAdminWallet, liveEvmAddress, liveSvmAddress, queryClient]);
 
     const disconnect = useCallback(() => {
-        syncedWalletPairs.clear();
+        clearSessionSyncs();
         setPairedAddresses({ evmAddress: null, svmAddress: null });
         purgeUserCaches();
         clearCachedAccount();
         setCached(null);
+        void fetch(`${RAWCHUNKS_API_URL}/api/auth/logout`, {
+            method: 'POST',
+            credentials: 'include',
+        }).catch(() => {});
         useDawStore.getState().resetDaw();
         store.clearUserWorkspace(true);
         queryClient?.clear();
