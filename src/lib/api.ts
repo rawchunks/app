@@ -21,7 +21,7 @@ export const API_BASE_URL = RAWCHUNKS_API_URL;
 
 const retry = { maxRetries: 2, initialDelayMs: 400, maxDelayMs: 6_000, jitter: true };
 
-const EVICTABLE_PREFIXES = ["songs:", "project:", "wip:", "waveform:"];
+const EVICTABLE_PREFIXES = ["waveform:", "video-bundle:", "video:", "project:", "wip:", "songs:"];
 
 export function evictNonEssentialLocalStorage(storage: Storage): void {
   try {
@@ -114,6 +114,59 @@ function isStreamAuthPath(pathname: string): boolean {
     return true;
   }
   if (segs.length === 2 && segs[0] === "stream") {
+    return true;
+  }
+  return false;
+}
+
+export function isPublicReadRequest(
+  url: URL,
+  init?: Parameters<ComposeSDK["fetch"]>[1]
+): boolean {
+  const method = (init?.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (init?.userAddress) return false;
+  if (init?.headers) {
+    const h = new Headers(init.headers);
+    if (
+      h.has("authorization") ||
+      h.has("x-user-address") ||
+      h.has("x-session-user-address") ||
+      h.has("x-wallet-auth-token") ||
+      h.has("x-credit-source")
+    ) {
+      return false;
+    }
+  }
+  const segs = normalizePathSegments(url.pathname);
+  if (segs.length === 0) return false;
+  const root = segs[0];
+  if (root === "options" || root === "users" || root === "blog" || root === "showcase") return true;
+  if (root === "market" && segs[1] === "folds") return true;
+  if (root === "genres" && segs[1] === "covers") return true;
+  if (root === "user" && segs.length >= 2) return true;
+  if (root === "songs") {
+    if (segs.length === 1) {
+      const hasCreator = url.searchParams.has("creator");
+      const isPublicQuery =
+        url.searchParams.get("paginated") === "true" ||
+        url.searchParams.has("sort") ||
+        url.searchParams.has("genre") ||
+        url.searchParams.has("search") ||
+        url.searchParams.has("sinceMinutes");
+      return !hasCreator || isPublicQuery;
+    }
+    if (segs.length === 2 && (segs[1] === "new" || segs[1] === "popular")) return true;
+    if (segs.length === 3 && segs[2] === "comments") return true;
+    return false;
+  }
+  if (root === "albums") {
+    return segs.length === 1 && url.searchParams.get("public") === "true" && !url.searchParams.has("creator");
+  }
+  if (root === "playlists") {
+    return !url.searchParams.has("creator");
+  }
+  if (root === "creators" && segs.length === 3 && segs[2] === "social") {
     return true;
   }
   return false;
@@ -276,6 +329,17 @@ async function rawchunksFetch(
 
   if (!isRawchunksOrigin) {
     return compose.fetch(target, init);
+  }
+
+  // Public unauthenticated GET/HEAD reads omit custom auth/billing headers so browsers issue
+  // simple CORS requests (zero OPTIONS preflight round-trips) and reuse HTTP Cache-Control.
+  if (isPublicReadRequest(url, init)) {
+    const method = (init?.method || "GET").toUpperCase();
+    return globalThis.fetch(target, {
+      method,
+      signal: init?.signal,
+      ...(init?.cache ? { cache: init.cache } : {}),
+    });
   }
 
   const currentWallet = compose.wallets.current();

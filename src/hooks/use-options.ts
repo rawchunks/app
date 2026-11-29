@@ -1,8 +1,15 @@
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../lib/api';
+import { readTimedCache, writeTimedCache } from '../lib/cache';
 import type { Task } from '../lib/schema';
 
-export interface Choice { id: string; label: string }
+export interface Choice {
+  id: string;
+  label: string;
+  credits?: number;
+  eta?: string;
+  description?: string;
+}
 export interface TagItem {
   id: string;
   label: string;
@@ -80,6 +87,7 @@ export interface Parameter {
 }
 export interface Options {
   generation: {
+    variations?: number;
     modes: Choice[];
     languages: Choice[];
     genres?: TagCategory[];
@@ -119,10 +127,14 @@ export interface Options {
 export function useOptions() {
   return useQuery({
     queryKey: ['music-options'],
+    initialData: () => readTimedCache<Options>('music:options')?.data,
+    initialDataUpdatedAt: 0,
     queryFn: async (): Promise<Options> => {
-      const response = await api.fetch('/api/options');
+      const response = await api.fetch('/api/options', { cache: 'no-store' });
       if (!response.ok) throw new Error('AI options are unavailable, try again in a minute.');
-      return response.json();
+      const data = (await response.json()) as Options;
+      writeTimedCache('music:options', data);
+      return data;
     },
     staleTime: 60_000,
   });
