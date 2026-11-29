@@ -12,6 +12,7 @@ export interface Props {
   headerMeta?: React.ReactNode;
   children: React.ReactNode;
   size?: 'sm' | 'md' | 'lg' | 'xl';
+  role?: 'dialog' | 'alertdialog';
   className?: string;
   keepMounted?: boolean;
   guideOwner?: string;
@@ -28,6 +29,7 @@ export const Modal: React.FC<Props> = ({
   headerMeta,
   children,
   size = 'md',
+  role = 'dialog',
   className = '',
   keepMounted = false,
   guideOwner,
@@ -89,7 +91,7 @@ export const Modal: React.FC<Props> = ({
     >
       <div
         className={`modal-container modal-size-${size} ${className}`.trim()}
-        role="dialog"
+        role={role}
         aria-modal={isOpen || undefined}
         aria-labelledby={titleId}
         data-guide={guideAnchor}
@@ -101,7 +103,7 @@ export const Modal: React.FC<Props> = ({
           <div className={`modal-header-row ${headerMeta ? 'has-header-meta' : ''}`.trim()}>
             <h3 id={titleId} className="modal-title-text">{title}</h3>
             {headerMeta && <div className="modal-header-meta">{headerMeta}</div>}
-            <Tooltip title="Close" description="ESC" position="bottom">
+            <Tooltip title="Close" shortcut="ESC" position="bottom">
               <Button
                 variant="ghost"
                 size="xs"

@@ -522,10 +522,23 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
       <div
         className={`creator-card-banner ${isEditorPreview ? 'is-interactive' : ''}`}
         onClick={isEditorPreview ? onUploadBanner : undefined}
+        onKeyDown={
+          isEditorPreview
+            ? (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onUploadBanner?.();
+                }
+              }
+            : undefined
+        }
+        role={isEditorPreview ? 'button' : undefined}
+        tabIndex={isEditorPreview ? 0 : undefined}
+        aria-label={isEditorPreview ? 'Upload profile banner' : undefined}
         style={
           banner
             ? {
-              backgroundImage: `linear-gradient(90deg, rgba(6, 6, 10, 0.92) 0%, rgba(6, 6, 10, 0.64) 52%, rgba(6, 6, 10, 0.88) 100%), url(${banner})`,
+              backgroundImage: `linear-gradient(90deg, rgba(0, 0, 0, 0.86) 0%, rgba(0, 0, 0, 0.44) 55%, rgba(0, 0, 0, 0.2) 100%), url(${banner})`,
             }
             : undefined
         }

@@ -517,7 +517,7 @@ export function AccountChip({ className }: AccountChipProps) {
                   </>
                 )}
               </button>
-              <Button variant="outline" size="sm" className="btn-danger" onClick={handleDisconnect}>
+              <Button variant="danger" size="sm" onClick={handleDisconnect}>
                 <LogOut size={13} />
                 DISCONNECT
               </Button>
