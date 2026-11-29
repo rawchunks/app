@@ -3,7 +3,17 @@ if (typeof window !== 'undefined') {
 }
 
 import * as Tone from 'tone';
-import { type DAWTrack, type DSPFxConfig, useDawStore } from './store';
+import {
+  type DAWTrack,
+  type DSPFxConfig,
+  type SectionEditRegion,
+  isRangeCoveredByIntervals,
+  isSectionEditModified,
+  isTrackFxModified,
+  isTrackMixerModified,
+  mergeIntervals,
+  useDawStore,
+} from './store';
 import { masterArrangement } from './takes';
 
 const ENGINE_DEFAULT_FX: DSPFxConfig = {
@@ -24,11 +34,92 @@ import {
   clearMemoryAudioCaches,
   composeWaveSculpts,
   fetchAudioArrayBuffer,
+  getCachedDecodedAudioBuffer,
   getDecodedAudioBuffer,
   getTrackOwnSculpt,
   isIdentityWaveSculpt,
   type WaveSculptState,
 } from './peaks';
+
+export function resolveClipOffset(bufferDuration: number, offset = 0): number {
+  const rawOffset = Math.max(0, offset || 0);
+  if (!(bufferDuration > 0) || rawOffset === 0) return rawOffset;
+  if (rawOffset >= bufferDuration - 0.05) {
+    return 0;
+  }
+  return rawOffset;
+}
+
+function measureGatedRmsAndPeak(
+  buffer: AudioBuffer,
+  startSec: number,
+  durationSec: number
+): { rms: number; peak: number } {
+  const sr = buffer.sampleRate || 44100;
+  const totalLen = buffer.length;
+  if (totalLen === 0 || buffer.numberOfChannels === 0) return { rms: 0, peak: 0 };
+  const s0 = Math.max(0, Math.min(totalLen, Math.floor(Math.max(0, startSec) * sr)));
+  const s1 = Math.max(s0, Math.min(totalLen, Math.floor(Math.max(0, startSec + durationSec) * sr)));
+  const span = s1 - s0;
+  if (span <= 0) return { rms: 0, peak: 0 };
+  const stride = Math.max(1, Math.floor(span / 48000));
+  const gate = 0.00316; // -50 dBFS noise floor gate
+  let sumSq = 0;
+  let activeCount = 0;
+  let peak = 0;
+  const channels = Math.min(2, buffer.numberOfChannels);
+  for (let ch = 0; ch < channels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = s0; i < s1; i += stride) {
+      const a = Math.abs(data[i]);
+      if (a > peak) peak = a;
+      if (a >= gate) {
+        sumSq += a * a;
+        activeCount++;
+      }
+    }
+  }
+  return {
+    rms: activeCount > 0 ? Math.sqrt(sumSq / activeCount) : 0,
+    peak,
+  };
+}
+
+/**
+ * Computes exact peak-safe loudness makeup gain for an AI-generated take relative to Master
+ * over the active clip window. Newly loudness-matched backend takes evaluate to 1.0,
+ * while quieter existing takes automatically match Master loudness in live playback and merge.
+ */
+export function computeTakeMakeupGain(
+  takeBuf: AudioBuffer | undefined,
+  masterBuf: AudioBuffer | undefined,
+  clipStart: number,
+  clipOffset: number,
+  clipDuration?: number
+): number {
+  if (!takeBuf || !masterBuf) return 1.0;
+  const effOffset = resolveClipOffset(takeBuf.duration, clipOffset);
+  const span = Math.max(
+    0.1,
+    Math.min(
+      clipDuration ?? Math.max(0.1, takeBuf.duration - effOffset),
+      Math.max(0.1, takeBuf.duration - effOffset)
+    )
+  );
+  const takeStats = measureGatedRmsAndPeak(takeBuf, effOffset, span);
+  if (takeStats.rms <= 0.005) return 1.0;
+
+  let refStats = measureGatedRmsAndPeak(masterBuf, clipStart, span);
+  if (refStats.rms <= 0.005) {
+    refStats = measureGatedRmsAndPeak(masterBuf, 0, masterBuf.duration);
+  }
+  if (refStats.rms <= 0.005) return 1.0;
+
+  const ratio = refStats.rms / takeStats.rms;
+  if (ratio <= 1.12) return 1.0;
+  const maxPeakSafe = takeStats.peak > 0.001 ? 0.96 / takeStats.peak : 2.5;
+  return Math.max(1.0, Math.min(2.5, ratio, maxPeakSafe));
+}
 
 export interface TrackAudioNodes {
   input: Tone.Gain;
