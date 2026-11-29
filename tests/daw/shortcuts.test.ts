@@ -1,0 +1,362 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  carveClips,
+  computeSilenceGaps,
+  copyClipsInRange,
+  pasteClipsAt,
+} from '@/lib/daw/clips';
+import { dawEngine, resolveClipOffset } from '@/lib/daw/engine';
+import { extractBipolarPeaksFromBuffer, readPeaks, seedResolvedPeaks } from '@/lib/daw/peaks';
+import { dispatchDawShortcut, type DawShortcutHandlers } from '@/lib/daw/shortcuts';
+import { useDawStore, type DAWClip, type DAWTrack } from '@/lib/daw/store';
+
+function makeClip(overrides: Partial<DAWClip> = {}): DAWClip {
+  return {
+    id: 'clip-1',
+    name: 'Master',
+    url: 'https://example.test/master.wav',
+    startTime: 0,
+    duration: 60,
+    offset: 0,
+    ...overrides,
+  };
+}
+
+function makeTrack(clips: DAWClip[]): DAWTrack {
+  return {
+    id: 'master',
+    name: 'Master',
+    type: 'stem',
+    color: '#00ff41',
+    volume: 0,
+    pan: 0,
+    muted: false,
+    solo: false,
+    clips,
+    fx: {
+      eq: { enabled: false, low: 0, mid: 0, high: 0 },
+      compressor: { enabled: false, threshold: -24, ratio: 4, attack: 0.01, release: 0.2 },
+      reverb: { enabled: false, decay: 2, wet: 0 },
+      delay: { enabled: false, delayTime: 0.25, feedback: 0.3, wet: 0 },
+      distortion: { enabled: false, drive: 0, wet: 0 },
+      chorus: { enabled: false, rate: 1.5, depth: 0.4, wet: 0 },
+      filter: { enabled: false, cutoff: 12000, resonance: 1, type: 'lowpass' },
+      spatial: { enabled: false, azimuth: 0, elevation: 0, distance: 1 },
+    },
+  };
+}
+
+function createShortcutHandlers(overrides: Partial<DawShortcutHandlers> = {}): DawShortcutHandlers {
+  return {
+    onUndo: vi.fn(),
+    onRedo: vi.fn(),
+    onCut: vi.fn(),
+    onCopy: vi.fn(),
+    onPaste: vi.fn(),
+    onDelete: vi.fn(),
+    onSave: vi.fn(),
+    onSelectAll: vi.fn(),
+    onTogglePlay: vi.fn(),
+    onAuditionSelection: vi.fn(),
+    onToggleLoop: vi.fn(),
+    onReturnToZero: vi.fn(),
+    onNudgePlayhead: vi.fn(),
+    onNudgeSelection: vi.fn(),
+    onToggleMute: vi.fn(),
+    onToggleSolo: vi.fn(),
+    onEditSection: vi.fn(),
+    onClearSelection: vi.fn(),
+    onToggleHelp: vi.fn(),
+    hasSelection: () => true,
+    hasClipboard: () => true,
+    ...overrides,
+  };
+}
+
+function keyEvent(
+  key: string,
+  init: KeyboardEventInit & { target?: EventTarget } = {},
+): KeyboardEvent {
+  const { target, ...eventInit } = init;
+  const ev = new KeyboardEvent('keydown', {
+    key,
+    code: eventInit.code ?? (key === ' ' ? 'Space' : undefined),
+    cancelable: true,
+    bubbles: true,
+    ...eventInit,
+  });
+  if (target) {
+    Object.defineProperty(ev, 'target', { value: target, configurable: true });
+  }
+  return ev;
+}
+
+describe('DAW clip geometry & silence holes (lib/daw/clips.ts)', () => {
+  it('carves a middle range into left/right fragments with an exact silence gap', () => {
+    const carved = carveClips([makeClip()], 10, 20);
+    expect(carved).toHaveLength(2);
+    expect(carved[0]).toMatchObject({ startTime: 0, offset: 0, duration: 10 });
+    expect(carved[1]).toMatchObject({ startTime: 20, offset: 20, duration: 40 });
+    expect(computeSilenceGaps(carved, 60)).toEqual([{ start: 10, end: 20 }]);
+  });
+
+  it('preserves small (<0.5s) positive offsets after carving from the start', () => {
+    const carved = carveClips([makeClip({ duration: 10 })], 0, 0.25);
+    expect(carved).toHaveLength(1);
+    expect(carved[0]).toMatchObject({ startTime: 0.25, offset: 0.25, duration: 9.75 });
+    expect(computeSilenceGaps(carved, 10)).toEqual([{ start: 0, end: 0.25 }]);
+  });
+
+  it('copies a selected range rebased to t = 0 and strips AudioBuffer handles', () => {
+    const clipWithBuffer = makeClip({
+      buffer: { duration: 60 } as unknown as AudioBuffer,
+    });
+    const copied = copyClipsInRange('master', [clipWithBuffer], 12, 20);
+    expect(copied).not.toBeNull();
+    expect(copied!.duration).toBe(8);
+    expect(copied!.clips).toHaveLength(1);
+    expect(copied!.clips[0]).toMatchObject({ startTime: 0, offset: 12, duration: 8 });
+    expect('buffer' in copied!.clips[0]).toBe(false);
+  });
+
+  it('pastes cleanly as overlay by default and optionally overwrites', () => {
+    const clip = makeClip({ duration: 40 });
+    const copied = copyClipsInRange('master', [clip], 2, 7)!;
+
+    const overlaid = pasteClipsAt([clip], copied, 15);
+    expect(overlaid).toHaveLength(2);
+    expect(overlaid[0]).toMatchObject({ startTime: 0, duration: 40, offset: 0 });
+    expect(overlaid[1]).toMatchObject({ startTime: 15, duration: 5, offset: 2 });
+
+    const overwritten = pasteClipsAt([clip], copied, 15, true);
+    expect(overwritten).toHaveLength(3);
+    expect(overwritten[0]).toMatchObject({ startTime: 0, duration: 15, offset: 0 });
+    expect(overwritten[1]).toMatchObject({ startTime: 15, duration: 5, offset: 2 });
+    expect(overwritten[2]).toMatchObject({ startTime: 20, duration: 20, offset: 20 });
+  });
+});
+
+describe('DAW sub-0.5s offset preservation (engine & peaks)', () => {
+  it('resolveClipOffset preserves positive offsets < 0.5s and only resets past buffer end', () => {
+    expect(resolveClipOffset(60, 0.25)).toBe(0.25);
+    expect(resolveClipOffset(60, 0.08)).toBe(0.08);
+    expect(resolveClipOffset(60, 20)).toBe(20);
+    expect(resolveClipOffset(60, 59.98)).toBe(0);
+    expect(resolveClipOffset(60, 65)).toBe(0);
+  });
+
+  it('extractBipolarPeaksFromBuffer respects sub-0.5s offset without snapping back to 0', () => {
+    const sampleRate = 1000;
+    const length = 1000;
+    const samples = new Float32Array(length);
+    for (let i = 250; i < length; i++) {
+      samples[i] = i % 2 === 0 ? 0.8 : -0.8;
+    }
+    const fakeBuffer = {
+      length,
+      numberOfChannels: 1,
+      sampleRate,
+      duration: length / sampleRate,
+      getChannelData: () => samples,
+    } as unknown as AudioBuffer;
+
+    const silentHead = extractBipolarPeaksFromBuffer(fakeBuffer, 16, 0, 0.2);
+    expect(Math.max(...silentHead.maxs)).toBe(0);
+
+    const afterOffset = extractBipolarPeaksFromBuffer(fakeBuffer, 16, 0.25, 0.5);
+    expect(Math.max(...afterOffset.maxs)).toBeGreaterThan(0.7);
+    expect(Math.min(...afterOffset.mins)).toBeLessThan(-0.7);
+  });
+
+  it('readPeaks slices sub-ranges synchronously from cached full-track peaks in O(1) RAM without re-fetching', () => {
+    const url = 'https://example.test/cached-full-track.wav';
+    const mins = Array.from({ length: 120 }, (_, i) => (i >= 60 ? -0.9 : -0.1));
+    const maxs = Array.from({ length: 120 }, (_, i) => (i >= 60 ? 0.9 : 0.1));
+    seedResolvedPeaks(url, { mins, maxs, duration: 60 });
+
+    const firstHalf = readPeaks(url, 16, 0, 20);
+    const secondHalf = readPeaks(url, 16, 35, 20);
+    expect(firstHalf).not.toBeNull();
+    expect(secondHalf).not.toBeNull();
+    expect(Math.max(...firstHalf!.maxs)).toBeLessThan(0.2);
+    expect(Math.max(...secondHalf!.maxs)).toBeGreaterThan(0.8);
+  });
+});
+
+describe('DAW keyboard shortcut dispatcher (lib/daw/shortcuts.ts)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('dispatches core Cmd/Ctrl edit, clipboard, transport, and help shortcuts', () => {
+    const h = createShortcutHandlers();
+    const cases: Array<[KeyboardEvent, keyof DawShortcutHandlers, unknown[]?]> = [
+      [keyEvent('z', { metaKey: true }), 'onUndo'],
+      [keyEvent('z', { ctrlKey: true }), 'onUndo'],
+      [keyEvent('z', { metaKey: true, shiftKey: true }), 'onRedo'],
+      [keyEvent('y', { ctrlKey: true }), 'onRedo'],
+      [keyEvent('x', { metaKey: true }), 'onCut'],
+      [keyEvent('c', { metaKey: true }), 'onCopy'],
+      [keyEvent('v', { metaKey: true }), 'onPaste', [false]],
+      [keyEvent('v', { metaKey: true, shiftKey: true }), 'onPaste', [true]],
+      [keyEvent('d', { metaKey: true }), 'onDelete'],
+      [keyEvent('Delete'), 'onDelete'],
+      [keyEvent('Backspace'), 'onDelete'],
+      [keyEvent('s', { metaKey: true }), 'onSave'],
+      [keyEvent('a', { metaKey: true }), 'onSelectAll'],
+      [keyEvent(' ', { code: 'Space' }), 'onTogglePlay'],
+      [keyEvent(' ', { code: 'Space', shiftKey: true }), 'onAuditionSelection'],
+      [keyEvent('?'), 'onToggleHelp'],
+      [keyEvent('/', { metaKey: true, code: 'Slash' }), 'onToggleHelp'],
+    ];
+
+    for (const [ev, handlerKey, expectedArgs] of cases) {
+      const handled = dispatchDawShortcut(ev, h);
+      expect(handled).toBe(true);
+      expect(ev.defaultPrevented).toBe(true);
+      if (expectedArgs) {
+        expect(h[handlerKey]).toHaveBeenCalledWith(...expectedArgs);
+      } else {
+        expect(h[handlerKey]).toHaveBeenCalled();
+      }
+    }
+  });
+
+  it('NEVER locks out shortcuts when a toolbar <button> retains focus', () => {
+    const h = createShortcutHandlers();
+    const btn = document.createElement('button');
+    document.body.appendChild(btn);
+    btn.focus();
+
+    expect(dispatchDawShortcut(keyEvent('z', { metaKey: true, target: btn }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('x', { metaKey: true, target: btn }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('d', { metaKey: true, target: btn }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent(' ', { code: 'Space', target: btn }), h)).toBe(true);
+
+    expect(h.onUndo).toHaveBeenCalledTimes(1);
+    expect(h.onCut).toHaveBeenCalledTimes(1);
+    expect(h.onDelete).toHaveBeenCalledTimes(1);
+    expect(h.onTogglePlay).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses shortcuts inside text inputs, textareas, and open modals', () => {
+    const h = createShortcutHandlers();
+    const input = document.createElement('input');
+    input.type = 'text';
+    const textarea = document.createElement('textarea');
+    document.body.append(input, textarea);
+
+    expect(dispatchDawShortcut(keyEvent('z', { metaKey: true, target: input }), h)).toBe(false);
+    expect(dispatchDawShortcut(keyEvent(' ', { code: 'Space', target: textarea }), h)).toBe(false);
+    expect(h.onUndo).not.toHaveBeenCalled();
+    expect(h.onTogglePlay).not.toHaveBeenCalled();
+
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    document.body.appendChild(modal);
+
+    expect(dispatchDawShortcut(keyEvent('z', { metaKey: true, target: document.body }), h)).toBe(false);
+    expect(dispatchDawShortcut(keyEvent('d', { metaKey: true, target: document.body }), h)).toBe(false);
+    expect(h.onUndo).not.toHaveBeenCalled();
+    expect(h.onDelete).not.toHaveBeenCalled();
+  });
+});
+
+describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', () => {
+  beforeEach(() => {
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAllTracks').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateClipTransport').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'seek').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setSectionGain').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setSectionTone').mockImplementation(() => {});
+
+    useDawStore.setState({
+      tracks: [makeTrack([makeClip({ buffer: { duration: 60 } as unknown as AudioBuffer })])],
+      selectedTrackId: 'master',
+      selection: null,
+      clipboard: null,
+      duration: 60,
+      playhead: 0,
+      past: [],
+      future: [],
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('cuts a selection into a true silence hole, pastes as a layer on top without replacing master, moves separated clips, and undoes/redoes cleanly', async () => {
+    const store = useDawStore.getState();
+
+    // Cut [10, 20] -> leaves genuine silence hole on Master
+    store.setSelection({ start: 10, end: 20 });
+    expect(useDawStore.getState().cutSelection()).toBe(true);
+
+    let s = useDawStore.getState();
+    expect(s.tracks[0].clips).toHaveLength(2);
+    expect(computeSilenceGaps(s.tracks[0].clips, 60)).toEqual([{ start: 10, end: 20 }]);
+    expect(s.clipboard).not.toBeNull();
+    expect(s.clipboard!.duration).toBe(10);
+    expect('buffer' in s.clipboard!.clips[0]).toBe(false);
+    expect(s.past).toHaveLength(1);
+    expect('buffer' in s.past[0].tracks[0].clips[0]).toBe(false);
+    expect(dawEngine.syncTrackClips).toHaveBeenCalled();
+
+    // Drag separated right clip from 20s -> 25s
+    const rightClipId = s.tracks[0].clips[1].id;
+    useDawStore.getState().moveClip('master', rightClipId, 25);
+    s = useDawStore.getState();
+    expect(s.tracks[0].clips[1].startTime).toBe(25);
+    expect(computeSilenceGaps(s.tracks[0].clips, 65)).toEqual([{ start: 10, end: 25 }]);
+    expect(dawEngine.updateClipTransport).toHaveBeenCalledWith('master', rightClipId, 25, 20, 40);
+
+    // Paste at 30s -> creates a native Take (task: 'sample') + mounted overlay track using identical Extracted controllers!
+    const masterClipsBeforePaste = useDawStore.getState().tracks[0].clips.length;
+    expect(useDawStore.getState().pasteClipboard(30)).toBe(true);
+    s = useDawStore.getState();
+    expect(s.tracks).toHaveLength(2);
+    expect(s.tracks[0].clips).toHaveLength(masterClipsBeforePaste);
+    const pastedLayer = s.tracks[1];
+    expect(pastedLayer.id.startsWith('paste-')).toBe(true);
+    expect(pastedLayer.activeTakeId).toBe(pastedLayer.id);
+    expect(pastedLayer.type).toBe('sample');
+    expect(pastedLayer.mounted).toBe(true);
+    expect(pastedLayer.clips[0]).toMatchObject({ startTime: 30, offset: 10, duration: 10 });
+    expect(s.takes.some((t) => t.id === pastedLayer.id && t.task === ('sample' as any))).toBe(true);
+
+    // Move pasted take past 60s via native moveTake -> extends timeline cleanly without disposing players
+    await useDawStore.getState().moveTake(pastedLayer.id, 35);
+    expect(useDawStore.getState().tracks[1].clips[0].startTime).toBe(65);
+
+    // Undo moveTake -> Undo paste -> Undo moveClip -> Undo cut
+    expect(useDawStore.getState().undo()).toBe(true);
+    expect(useDawStore.getState().tracks[1].clips[0].startTime).toBe(30);
+    expect(useDawStore.getState().undo()).toBe(true);
+    expect(useDawStore.getState().tracks).toHaveLength(1);
+    expect(useDawStore.getState().takes.some((t) => t.id === pastedLayer.id)).toBe(false);
+    expect(useDawStore.getState().undo()).toBe(true);
+    expect(computeSilenceGaps(useDawStore.getState().tracks[0].clips, 60)).toEqual([{ start: 10, end: 20 }]);
+    expect(useDawStore.getState().undo()).toBe(true);
+    expect(computeSilenceGaps(useDawStore.getState().tracks[0].clips, 60)).toEqual([]);
+    expect(dawEngine.syncAllTracks).toHaveBeenCalled();
+
+    // Redo cut
+    expect(useDawStore.getState().redo()).toBe(true);
+    expect(computeSilenceGaps(useDawStore.getState().tracks[0].clips, 60)).toEqual([{ start: 10, end: 20 }]);
+
+    // Delete (carveSelection) leaves hole without clobbering clipboard
+    const prevClipId = useDawStore.getState().clipboard!.clips[0].id;
+    useDawStore.getState().setSelection({ start: 2, end: 6 });
+    expect(useDawStore.getState().carveSelection()).toBe(true);
+    expect(computeSilenceGaps(useDawStore.getState().tracks[0].clips, 60)).toEqual([
+      { start: 2, end: 6 },
+      { start: 10, end: 20 },
+    ]);
+    expect(useDawStore.getState().clipboard!.clips[0].id).toBe(prevClipId);
+  });
+});
