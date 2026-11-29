@@ -167,7 +167,7 @@ export function DisclaimerBody({ onSigned, onCancel, readOnly = false, compulsor
           : `Review and sign the generation pass-through terms (version ${DISCLAIMER_POLICY_VERSION}) before you create, edit, or publish on RawChunks.`}
       </p>
 
-      <div className="scrollable terms">
+      <div className="terms">
         {POINTS.map((point, index) => (
           <div key={point.term} className="spec">
             <span className="spec-num">{String(index + 1).padStart(2, "0")}</span>
@@ -213,7 +213,7 @@ export function DisclaimerBody({ onSigned, onCancel, readOnly = false, compulsor
         </p>
       ) : null}
 
-      <div className="actions dialog-actions">
+      <div className="modal-footer-row dialog-actions">
         <Button variant="outline" size="sm" onClick={onCancel} disabled={isSigning}>
           {compulsory ? (
             <>
@@ -226,7 +226,7 @@ export function DisclaimerBody({ onSigned, onCancel, readOnly = false, compulsor
         </Button>
 
         {!readOnly ? (
-          <Button disabled={!canSign} onClick={() => void signAndAccept()}>
+          <Button size="sm" disabled={!canSign} onClick={() => void signAndAccept()}>
             {isSigning ? (
               <>
                 <span className="spinner" aria-hidden="true" />

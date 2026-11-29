@@ -48,7 +48,7 @@ async function prepareTempoAccount(input: TempoAccountInput) {
   if (await rpc.getChainId() !== chain.id) throw new Error("The Tempo RPC returned another network");
   const factoryCode = await rpc.getCode({ address: TEMPO_ACCOUNT_FACTORY });
   check();
-  if (!factoryCode || factoryCode === "0x") throw new Error("The canonical Thirdweb account factory is not deployed on Tempo Moderato. It must be deployed before this universal account can be initialized.");
+  if (!factoryCode || factoryCode === "0x") throw new Error("Account factory is not deployed on Tempo Moderato");
   const predicted = await readContract({ contract: factory, method: "function getAddress(address, bytes) view returns (address)", params: [admin.address, "0x"] });
   check();
   if (predicted.toLowerCase() !== input.accountAddress.toLowerCase()) throw new Error("The derived Tempo smart account differs from the universal EVM address");
@@ -281,7 +281,7 @@ export function PayPalCardFields({
   disabled = false,
   error = null,
   notice = '1 Credit = $0.01 USD. Encrypted card checkout settles directly to your account.',
-  showBrand = true,
+  showBrand: _showBrand = true,
 }: PayPalCardFieldsProps) {
   const [{ isPending, isResolved, isRejected }] = usePayPalScriptReducer();
   const formRef = useRef<HTMLDivElement | null>(null);
@@ -317,7 +317,7 @@ export function PayPalCardFields({
 
     const cardFieldsFactory = window.paypal?.CardFields;
     if (!cardFieldsFactory) {
-      callbacksRef.current.onError('PayPal card checkout could not load.');
+      callbacksRef.current.onError('Card checkout could not load.');
       return;
     }
     try {
@@ -486,7 +486,7 @@ export function PayPalCardFields({
       )}
       {isRejected && (
         <div className="session-error-strip" role="alert">
-          PayPal card checkout could not load.
+          Card checkout could not load.
         </div>
       )}
       {error && (
@@ -495,12 +495,6 @@ export function PayPalCardFields({
         </div>
       )}
       <div className="session-actions-footer">
-        {showBrand && (
-          <div className="connector-paypal-brand">
-            <span>Powered by</span>
-            <img src="https://www.paypalobjects.com/digitalassets/c/website/logo/full-text/pp_fc_hl.svg" alt="PayPal" />
-          </div>
-        )}
         <div className="session-actions-btns">
           <Button variant="ghost" size="sm" onClick={onCancel} disabled={submitting || disabled}>
             {cancelLabel}
@@ -645,7 +639,7 @@ export function ThirdwebCard({
   disabled = false,
   error,
   notice = '1 Credit = $0.01 USD. Encrypted card checkout settles directly to your account.',
-  showBrand = true,
+  showBrand: _showBrand = true,
 }: {
   amountAtomics: bigint;
   receiverAddress: string | null;
@@ -801,9 +795,9 @@ export function ThirdwebCard({
                     onError(null);
                   }}
                 >
-                  <span className="session-pack-pill-top">{item.label}</span>
+                  <span className="session-pack-credits">{item.label}</span>
                   {item.currencyAmount > 0 && (
-                    <span className="session-pack-pill-sub">${item.currencyAmount.toFixed(2)}</span>
+                    <span className="session-pack-songs">${item.currencyAmount.toFixed(2)}</span>
                   )}
                 </button>
               ))}
@@ -823,11 +817,6 @@ export function ThirdwebCard({
         </div>
       )}
       <div className="session-actions-footer">
-        {showBrand && (
-          <div className="connector-paypal-brand">
-            <span>Secured by Thirdweb</span>
-          </div>
-        )}
         <div className="session-actions-btns">
           <Button variant="ghost" size="sm" onClick={onCancel} disabled={submitting || disabled}>
             {cancelLabel}
@@ -948,8 +937,8 @@ export function CardCheckout({
                   setError(null);
                 }}
               >
-                <span className="session-pack-pill-top">{creditLabel(value.amountAtomics)}</span>
-                <span className="session-pack-pill-sub">~{packSongs} songs</span>
+                <span className="session-pack-credits">{creditLabel(value.amountAtomics)}</span>
+                <span className="session-pack-songs">~{packSongs} songs</span>
               </button>
             );
           })}
@@ -1095,24 +1084,10 @@ export function CardCheckout({
           ) : (
             <div className="session-notice-strip">
               <ShieldCheck className="session-notice-icon" size={14} />
-              <span>
-                {mainnet
-                  ? 'Sign in with Google, Email, Passkey, or Wallet to purchase Credits with Card.'
-                  : 'Sign in with Google, Email, Passkey, or Wallet to purchase Credits with Card or PayPal.'}
-              </span>
+              <span>Sign in with Google, Email, Passkey, or Wallet to purchase Credits with Card.</span>
             </div>
           )}
           <div className="session-actions-footer">
-            <div className="connector-paypal-brand">
-              {mainnet ? (
-                <span>Secured by Thirdweb</span>
-              ) : (
-                <>
-                  <span>Powered by</span>
-                  <img src="https://www.paypalobjects.com/digitalassets/c/website/logo/full-text/pp_fc_hl.svg" alt="PayPal" />
-                </>
-              )}
-            </div>
             <div className="session-actions-btns">
               <Button variant="ghost" size="sm" onClick={onCancel}>{cancelLabel}</Button>
               <Button

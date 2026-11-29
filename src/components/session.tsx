@@ -878,18 +878,13 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
 
             {/* COMPARTMENT 2: CREDIT CARD */}
             <div
-              role="button"
-              tabIndex={0}
               className={cn(
                 'session-compartment session-compartment-interactive',
                 isCardSelected && 'is-active',
               )}
-              onClick={() => setStep('card')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  setStep('card');
-                }
+              onClick={(e) => {
+                if ((e.target as HTMLElement).closest('button, a, input, select')) return;
+                setStep('card');
               }}
             >
               <div className="session-compartment-head">
@@ -898,7 +893,7 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                   <span className="session-compartment-title">CREDIT CARD</span>
                   <span className="session-tab-icons" aria-hidden="true">
                     <span className="session-payment-badge">VISA</span>
-                    <img src="/icons/paypal.webp" alt="" className="session-payment-paypal" />
+                    <span className="session-payment-badge">MC</span>
                   </span>
                 </div>
 
@@ -909,19 +904,24 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                       ACTIVE · {formatCredits(totalCardAtomics)} CR
                     </span>
                   ) : hasAvailableCardCredits ? (
-                    <span onClick={(e) => e.stopPropagation()}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleSelectSource('card', 'Card Credits')}
-                      >
-                        USE ({formatCredits(totalCardAtomics)} CR)
-                      </Button>
-                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
+                        e.stopPropagation();
+                        handleSelectSource('card', 'Card Credits');
+                      }}
+                    >
+                      USE ({formatCredits(totalCardAtomics)} CR)
+                    </Button>
                   ) : null}
-                  <span className="session-compartment-cta">
+                  <button
+                    type="button"
+                    className="session-compartment-cta"
+                    onClick={() => setStep('card')}
+                  >
                     {hasAvailableCardCredits ? '+ ADD →' : 'BUY CREDITS →'}
-                  </span>
+                  </button>
                 </div>
               </div>
 
@@ -932,18 +932,13 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
 
             {/* COMPARTMENT 3: ON-CHAIN USDC */}
             <div
-              role="button"
-              tabIndex={0}
               className={cn(
                 'session-compartment session-compartment-interactive',
                 isUsdcSelected && 'is-active',
               )}
-              onClick={() => setStep('usdc')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  setStep('usdc');
-                }
+              onClick={(e) => {
+                if ((e.target as HTMLElement).closest('button, a, input, select')) return;
+                setStep('usdc');
               }}
             >
               <div className="session-compartment-head">
@@ -964,24 +959,29 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                       ACTIVE · {formatCredits(session.budgetRemaining)} CR
                     </span>
                   ) : isUsdcSession ? (
-                    <span onClick={(e) => e.stopPropagation()}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleSelectSource('usdc', 'On-Chain USDC Session')}
-                      >
-                        USE ({formatCredits(session.budgetRemaining)} CR)
-                      </Button>
-                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
+                        e.stopPropagation();
+                        handleSelectSource('usdc', 'On-Chain USDC Session');
+                      }}
+                    >
+                      USE ({formatCredits(session.budgetRemaining)} CR)
+                    </Button>
                   ) : null}
-                  <span className="session-compartment-cta">
+                  <button
+                    type="button"
+                    className="session-compartment-cta"
+                    onClick={() => setStep('usdc')}
+                  >
                     {session.active ? 'MANAGE →' : 'START SESSION →'}
-                  </span>
+                  </button>
                 </div>
               </div>
 
               <p className="session-compartment-desc">
-                Authorize a time-boxed x402 spending cap directly from your Base, Tempo, or Solana wallet. Funds stay in your wallet until spent.
+                Authorize a time-boxed spending cap directly from your Base, Tempo, or Solana wallet. Funds stay in your wallet until spent.
               </p>
             </div>
 
@@ -1122,7 +1122,7 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                       </Tooltip>
                     )}
                   </div>
-                  <span className="session-grid-item-sub">Compose authorization token</span>
+                  <span className="session-grid-item-sub">Active session authorization key</span>
                 </div>
               </div>
 
@@ -1132,9 +1132,8 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                 </Button>
                 <div className="session-actions-btns">
                   <Button
-                    variant="outline"
+                    variant="danger"
                     size="sm"
-                    className="btn-danger"
                     disabled={isEnding}
                     onClick={() => void handleEndSession()}
                   >
@@ -1366,7 +1365,13 @@ export function Session() {
             !activeDisplayAtomics && promoEligible && 'promo',
           )}
           onClick={handlePillClick}
-          aria-label="Session and Credits"
+          aria-label={
+            activeDisplayAtomics
+              ? `${formatCredits(activeDisplayAtomics)} CR — Session and Credits`
+              : promoEligible
+                ? `FREE $${formatDollars(promoAmountAtomics)} — Session and Credits`
+                : 'CREDITS — Session and Credits'
+          }
         >
           {activeDisplayAtomics ? (
             <>
