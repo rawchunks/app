@@ -608,6 +608,7 @@ class DAWEngine {
       }
     }
     this.updateTrackMixer('master');
+    this.syncSectionEdits(useDawStore.getState().sectionEdits);
 
     for (const [, entry] of this.clipLoads.entries()) {
       if (entry.buffer && !this.trackNodes.get(entry.trackId)?.players.get(entry.clipId)?.loaded) {
@@ -660,11 +661,13 @@ class DAWEngine {
         for (const t of tracks) {
           const isMuted = Boolean(t.mixer?.muted ?? t.muted) || t.mounted === false;
           const isSculpted = !isIdentityWaveSculpt(t.sculpt) || Boolean(t.clips?.some((c) => !isIdentityWaveSculpt(c.sculpt)));
+          const isClipEdited = this.hasClipEdits(t, state.duration);
           const hasActiveOverlay = Boolean(
             t.activeTakeId ||
             t.activeVersionId ||
             t.type === 'sample' ||
             isSculpted ||
+            isClipEdited ||
             (t.activeVersionTakeId && t.activeVersionTakeId !== 'ORG')
           );
           if (!isMuted && (hasActiveOverlay || (masterMuted && t.id !== 'master'))) {
@@ -712,7 +715,13 @@ class DAWEngine {
     this.targetTransportState = 'started';
     await this.resumeAudioContext();
     await this.init();
-    if (project !== this.project || startId !== this.transportStartId || this.targetTransportState !== 'started') return;
+    if (project !== this.project || startId !== this.transportStartId || this.targetTransportState !== 'started') {
+      if (project === this.project && this.isToneReady && Tone.getTransport().state === 'started') {
+        useDawStore.getState().setPlaying(true);
+        if (this.timeUpdateTimer === null) this.startTimeTracker();
+      }
+      return;
+    }
 
     const transport = Tone.getTransport();
     this.isAuditionLooping = transport.loop;
@@ -724,7 +733,13 @@ class DAWEngine {
     while (pending.length) {
       pending.forEach(load => waited.add(load));
       await Promise.all(pending);
-      if (project !== this.project || startId !== this.transportStartId || this.targetTransportState !== 'started') return;
+      if (project !== this.project || startId !== this.transportStartId || this.targetTransportState !== 'started') {
+        if (project === this.project && this.isToneReady && Tone.getTransport().state === 'started') {
+          useDawStore.getState().setPlaying(true);
+          if (this.timeUpdateTimer === null) this.startTimeTracker();
+        }
+        return;
+      }
       pending = this.getAudibleLoadingPromises().filter(load => !waited.has(load));
     }
     bus.request('daw');
@@ -734,6 +749,7 @@ class DAWEngine {
     }
     this.updateTrackMixer('master');
     this.syncOriginals();
+    this.syncSectionEdits(useDawStore.getState().sectionEdits);
 
     if (Tone.getTransport().state !== 'started') {
       Tone.getTransport().start();
@@ -751,13 +767,23 @@ class DAWEngine {
     this.originalScheduleIds = [];
     if (!nodes) return;
     const state = useDawStore.getState();
+    const master = state.tracks.find(track => track.id === 'master');
     const extendClips = state.tracks
       .filter(track => track.activeTakeId && !track.muted && track.mounted !== false && (state.takes ?? []).some(t => t.id === track.activeTakeId && t.task === 'extend'))
       .flatMap(track => track.clips.map(clip => ({ startTime: clip.startTime, duration: clip.duration })));
-    const layout = masterArrangement(state.duration, extendClips);
+    const layout = masterArrangement(state.duration, extendClips, master?.clips);
     const segKey = JSON.stringify(layout.segments);
     const mainPlayer = nodes.players?.get('clip-master');
-    if (mainPlayer?.loaded && segKey !== this.lastMasterSegmentsKey && (layout.segments.length > 1 || this.lastMasterSegmentsKey !== '')) {
+    if (extendClips.length === 0 && this.lastMasterSegmentsKey !== '') {
+      this.lastMasterSegmentsKey = '';
+      for (const [id, p] of [...nodes.players.entries()]) {
+        if (id.startsWith('clip-master-seg-')) {
+          this.safeDisposePlayer(p);
+          nodes.players.delete(id);
+        }
+      }
+      if (master) this.syncTrackClips(master);
+    } else if (extendClips.length > 0 && mainPlayer?.loaded && segKey !== this.lastMasterSegmentsKey) {
       this.lastMasterSegmentsKey = segKey;
       for (const [id, p] of [...nodes.players.entries()]) {
         if (id.startsWith('clip-master-seg-')) {
@@ -778,7 +804,6 @@ class DAWEngine {
         nodes.players.set(`clip-master-seg-${i}`, segPlayer);
       }
     }
-    const master = state.tracks.find(track => track.id === 'master');
     const muted = this.auditionLayerIds ? Boolean(master?.mixer?.muted ?? master?.muted) || !this.auditionLayerIds.includes('master') : this.auditionTrackId ? this.auditionTrackId !== 'master' :
       Boolean(master?.mixer?.muted ?? master?.muted) ||
       (state.tracks.some(track => track.mixer?.solo ?? track.solo) && !(master?.mixer?.solo ?? master?.solo));
@@ -792,14 +817,7 @@ class DAWEngine {
       if (coveringOverlays.length === 0) return true;
       return coveringOverlays.some((t) => !(t.mixer?.muted ?? t.muted) && t.mounted !== false);
     });
-    const regions = isAuditioningMaster
-      ? []
-      : [...activeOriginals].sort((a, b) => a.start - b.start).reduce<{ start: number; end: number }[]>((all, region) => {
-          const last = all[all.length - 1];
-          if (last && region.start <= last.end) last.end = Math.max(last.end, region.end);
-          else all.push({ ...region });
-          return all;
-        }, []);
+    const regions = isAuditioningMaster ? [] : mergeIntervals(activeOriginals);
     (nodes.source ?? nodes.input).gain.value = muted || regions.some(region => transport.seconds >= region.start && transport.seconds < region.end) ? 0 : 1;
     for (const region of regions) {
       this.originalScheduleIds.push(transport.schedule(time => (nodes.source ?? nodes.input).gain.setValueAtTime(0, time), region.start));
