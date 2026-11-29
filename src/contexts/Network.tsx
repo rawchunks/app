@@ -64,6 +64,7 @@ export { useNetwork as useChain };
 
 type RegistryStorage = Pick<Storage, "getItem" | "setItem">;
 export const REGISTRY_VERSION = 3;
+export const REGISTRY_FRESH_MS = 10 * 60_000;
 export const SELECTED_NETWORK_KEY = "selected_network";
 export const FETCH_CHAINS_TIMEOUT_MS = 8_000;
 
@@ -106,18 +107,28 @@ export function validateRegistry(
   return value;
 }
 
-export function readRegistry(
+export function readRegistryMeta(
   storage: RegistryStorage | undefined,
   apiUrl: string,
   mode: NetworkMode = getNetworkMode(),
-): FacilitatorChainsResponse | null {
+): { registry: FacilitatorChainsResponse; fetchedAt: number } | null {
   try {
     const raw = storage?.getItem(registryCacheKey(apiUrl, mode));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed.version !== REGISTRY_VERSION) return null;
-    return validateRegistry({ chains: parsed.chains }, mode);
+    const registry = validateRegistry({ chains: parsed.chains }, mode);
+    const fetchedAt = typeof parsed.fetchedAt === "number" ? parsed.fetchedAt : 0;
+    return { registry, fetchedAt };
   } catch { return null; }
+}
+
+export function readRegistry(
+  storage: RegistryStorage | undefined,
+  apiUrl: string,
+  mode: NetworkMode = getNetworkMode(),
+): FacilitatorChainsResponse | null {
+  return readRegistryMeta(storage, apiUrl, mode)?.registry ?? null;
 }
 
 export function writeRegistry(
@@ -168,6 +179,18 @@ export function ChainProvider({ children }: { children: ReactNode }) {
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    if (attempt === 0) {
+      const meta = readRegistryMeta(browserStorage(), COMPOSE_API_URL, mode);
+      if (meta && meta.fetchedAt > 0 && Date.now() - meta.fetchedAt < REGISTRY_FRESH_MS) {
+        try {
+          const visible = visibleRegistry(meta.registry, mode);
+          if (visible.chains.length > 0) {
+            setChainRegistry(visible.chains);
+            return;
+          }
+        } catch { /* Fall through to network discovery if cached networks don't match active mode. */ }
+      }
+    }
     let current = true;
     const controller = new AbortController();
     const timeout = globalThis.setTimeout(() => controller.abort(), FETCH_CHAINS_TIMEOUT_MS);

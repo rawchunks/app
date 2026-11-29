@@ -69,7 +69,12 @@ export function NetworkSelector({ className, guide = true }: NetworkSelectorProp
         <NetworkGlyph network={selectedNetwork} name={current?.name} />
         {current?.name ? <span className="account-network-name">{current.name}</span> : null}
       </SelectTrigger>
-      <SelectContent data-guide={guide ? "funding.network-menu" : undefined} className="account-network-content">
+      <SelectContent
+        data-guide={guide ? "funding.network-menu" : undefined}
+        className="account-network-content"
+        align="end"
+        sheetTitle="PAYMENT NETWORK"
+      >
         {chains.map((network) => {
           const balance = balances?.find((b) => b.network === network.network);
           return (
