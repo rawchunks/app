@@ -723,6 +723,31 @@ function upsertSectionEdit(
   return trimmed.sort((a, b) => a.region.start - b.region.start);
 }
 
+export function isMasterClipsModified(master: DAWTrack | undefined, duration: number): boolean {
+  if (!master) return false;
+  if (master.clips.length !== 1) return true;
+  const c = master.clips[0];
+  if (c.startTime > 0.02 || (c.offset ?? 0) > 0.02) return true;
+  if (duration > 0 && Math.abs(c.duration - duration) > 0.15) return true;
+  return false;
+}
+
+export function isMasterLocallyModified(
+  state: Pick<DAWState, 'tracks' | 'sectionEdits' | 'duration'>,
+): boolean {
+  const master = state.tracks.find((t) => t.id === 'master');
+  if (state.sectionEdits.some((e) => isSectionEditModified(e))) return true;
+  if (!master) return false;
+  const sculpted =
+    !isIdentityWaveSculpt(master.sculpt) ||
+    master.clips.some((c) => !isIdentityWaveSculpt(c.sculpt));
+  if (sculpted) return true;
+  if (isMasterClipsModified(master, state.duration)) return true;
+  if (isTrackFxModified(master)) return true;
+  if (isTrackMixerModified(master)) return true;
+  return false;
+}
+
 export function isTrackMixerModified(track?: DAWTrack | null): boolean {
   if (!track) return false;
   const defaultVol = track.id === 'master' || track.hasOriginalStem ? 1.0 : 0.9;
