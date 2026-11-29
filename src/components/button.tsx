@@ -1,7 +1,7 @@
 import React, { forwardRef, useState } from 'react';
 
 type StyleProps = {
-  variant?: 'primary' | 'secondary' | 'accent' | 'ghost' | 'default' | 'outline' | 'destructive' | 'warning';
+  variant?: 'primary' | 'secondary' | 'accent' | 'ghost' | 'default' | 'outline' | 'destructive' | 'danger' | 'warning';
   size?: 'xs' | 'sm' | 'md' | 'lg';
 };
 export type Props = StyleProps & React.ButtonHTMLAttributes<HTMLButtonElement> & { href?: string; target?: string; rel?: string };
@@ -11,8 +11,11 @@ export const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, Props | 
   children, variant = 'primary', size = 'md', className = '', disabled = false, href, ...native
 }, ref) {
   const [pressed, setPressed] = useState(false);
-  const resolvedVariant = variant === 'default' ? 'primary' : variant === 'outline' ? 'ghost' :
-    variant === 'destructive' || variant === 'warning' ? 'accent' : variant;
+  const resolvedVariant =
+    variant === 'default' ? 'primary' :
+    variant === 'outline' ? 'ghost' :
+    variant === 'destructive' ? 'danger' :
+    variant;
   const classes = ['btn-base', `btn-variant-${resolvedVariant}`, `btn-size-${size}`, pressed ? 'is-pressed' : '', className].filter(Boolean).join(' ');
   const content = <><div className="btn-glow-overlay" /><span className="btn-content-wrap">{children}</span></>;
   if (href) {
