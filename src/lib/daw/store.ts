@@ -1,5 +1,4 @@
 import { api } from '../api';
-import { compose } from '../compose';
 import { openGate } from '../gate';
 import { toast } from 'sonner';
 import { create } from 'zustand';
@@ -8,8 +7,129 @@ import { bus } from '../bus';
 import { isBase, preview, interval, source, clips, sourceInterval, retained, masterArrangement, pending, isLayerTake, layerTrackName, isFullSongRemixTake, isMasterTargetTake } from './takes';
 import type { Project } from '../cache';
 import { DRUM_STEPS } from './notes';
-import { type WaveSculptState, createDefaultWaveSculpt, seedResolvedPeaks } from './peaks';
+import {
+  type WaveSculptState,
+  createDefaultWaveSculpt,
+  extractPeaksFromUrl,
+  isIdentityWaveSculpt,
+  readPeaks,
+  seedResolvedPeaks,
+} from './peaks';
+import {
+  buildPastedLayerClips,
+  carveClips,
+  copyClipsInRange,
+  stripClipBuffer,
+  type ClipboardSegment,
+} from './clips';
 import type { AlignedLine, AlignedWord, LyricsAlignment } from '../lyrics';
+
+export interface SectionEditRegion {
+  id: string;
+  region: { start: number; end: number };
+  volume: number;       // linear 0.0 to 2.0 (1.0 = unity)
+  pan: number;          // -1.0 to 1.0
+  fx: DSPFxConfig;
+  sculpt?: WaveSculptState;
+}
+
+export interface HistorySnapshot {
+  tracks: DAWTrack[];
+  localTakes: Take[];
+  bpm: number;
+  originals: { start: number; end: number }[];
+  selection: { start: number; end: number } | null;
+  duration: number;
+  sectionEdits: SectionEditRegion[];
+  sectionGain: number;
+  sectionLow: number;
+  sectionMid: number;
+  sectionHigh: number;
+  serverMasterTakeId?: string | null;
+}
+
+export function mergeIntervals(intervals: { start: number; end: number }[]): { start: number; end: number }[] {
+  const valid = intervals
+    .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start + 0.005)
+    .map((r) => ({ start: Math.max(0, r.start), end: Math.max(0, r.end) }))
+    .sort((a, b) => a.start - b.start);
+  const merged: { start: number; end: number }[] = [];
+  for (const r of valid) {
+    const last = merged[merged.length - 1];
+    if (last && r.start <= last.end + 0.02) {
+      last.end = Math.max(last.end, r.end);
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+export function subtractInterval(
+  intervals: { start: number; end: number }[],
+  cut: { start: number; end: number },
+): { start: number; end: number }[] {
+  if (!(cut.end > cut.start + 0.005)) return mergeIntervals(intervals);
+  return mergeIntervals(
+    intervals.flatMap((item) => {
+      if (item.end <= cut.start + 0.005 || item.start >= cut.end - 0.005) return [item];
+      const out: { start: number; end: number }[] = [];
+      if (item.start < cut.start - 0.005) out.push({ start: item.start, end: cut.start });
+      if (item.end > cut.end + 0.005) out.push({ start: cut.end, end: item.end });
+      return out;
+    }),
+  );
+}
+
+export function isRangeCoveredByIntervals(
+  intervals: { start: number; end: number }[],
+  start: number,
+  end: number,
+  eps = 0.05,
+): boolean {
+  if (!(end > start + 0.01) || intervals.length === 0) return false;
+  const merged = mergeIntervals(intervals);
+  return merged.some((r) => r.start <= start + eps && r.end >= end - eps);
+}
+
+function getActiveMasterTakeId(state: Pick<DAWState, 'tracks' | 'takes'>): string | null {
+  const activeBase = state.takes.find((t) => isMasterTargetTake(t) && t.is_active);
+  if (activeBase) return activeBase.id;
+  const masterTrack = state.tracks.find((t) => t.id === 'master');
+  return masterTrack?.activeTakeId ?? null;
+}
+
+const MAX_HISTORY = 30;
+const PASTE_LAYER_COLORS = ['#ff00a0', '#00ccff', '#ffaa00', '#c084fc', '#00ff41'] as const;
+let pasteLayerSeq = 0;
+let sectionEditSeq = 0;
+let historyApplying = false;
+let historySkipNextPassive = false;
+let lastPassivePushAt = 0;
+
+function cloneTracksSafe(tracks: DAWTrack[]): DAWTrack[] {
+  return tracks.map((t) => {
+    const cleanClips = (t.clips ?? []).map(stripClipBuffer);
+    return structuredClone({ ...t, clips: cleanClips });
+  });
+}
+
+function captureHistorySnapshot(state: DAWState): HistorySnapshot {
+  return {
+    tracks: cloneTracksSafe(state.tracks),
+    localTakes: structuredClone(state.takes.filter((t) => t.id.startsWith('paste-'))),
+    bpm: state.bpm,
+    originals: mergeIntervals(state.originals),
+    selection: state.selection ? { ...state.selection } : null,
+    duration: state.duration,
+    sectionEdits: structuredClone(state.sectionEdits),
+    sectionGain: state.sectionGain,
+    sectionLow: state.sectionLow,
+    sectionMid: state.sectionMid,
+    sectionHigh: state.sectionHigh,
+    serverMasterTakeId: getActiveMasterTakeId(state),
+  };
+}
 
 export type { AlignedLine, AlignedWord, LyricsAlignment };
 
