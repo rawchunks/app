@@ -24,6 +24,8 @@ import {
 } from './clips';
 import type { AlignedLine, AlignedWord, LyricsAlignment } from '../lyrics';
 
+export type { AlignedLine, AlignedWord, LyricsAlignment, ClipboardSegment };
+
 export interface SectionEditRegion {
   id: string;
   region: { start: number; end: number };
@@ -183,8 +185,6 @@ function syncLocalSnapshotAfterServerSwitch(
     historyApplying = false;
   }
 }
-
-export type { AlignedLine, AlignedWord, LyricsAlignment };
 
 export type TrackType = 'stem' | 'sample' | 'sequencer' | 'pianoroll' | 'strudel';
 
@@ -750,7 +750,7 @@ export function isMasterLocallyModified(
 
 export function isTrackMixerModified(track?: DAWTrack | null): boolean {
   if (!track) return false;
-  const defaultVol = track.id === 'master' || track.hasOriginalStem ? 1.0 : 0.9;
+  const defaultVol = 1.0;
   const vol = track.mixer?.volume ?? track.volume ?? defaultVol;
   const pan = track.mixer?.pan ?? track.pan ?? 0;
   const muted = Boolean(track.mixer?.muted ?? track.muted);
@@ -967,7 +967,7 @@ function consolidateCanonicalTracks(tracks: DAWTrack[], resetSynthMount = false)
             muted: true,
             solo: false,
             mixer: {
-              volume: t.mixer?.volume ?? t.volume ?? 0.9,
+              volume: t.mixer?.volume ?? t.volume ?? 1.0,
               pan: t.mixer?.pan ?? t.pan ?? 0,
               muted: true,
               solo: false,
@@ -999,6 +999,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
   playhead: 0,
   duration: 60,
   bpm: 128,
+  bpmSource: 'unknown',
   timeSignature: [4, 4],
   loop: false,
   loopStart: 0,
@@ -1009,6 +1010,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
   setGridSnap: (gridSnap) => set({ gridSnap }),
 
   selection: null,
+  sectionEdits: [],
   sectionGain: 0,
   sectionLow: 0,
   sectionMid: 0,
@@ -1020,7 +1022,355 @@ export const useDawStore = create<DAWState>((set, get) => ({
   legoContextTrackIds: [],
   takes: [],
   commits: [],
+  past: [],
+  future: [],
+  clipboard: null,
   sequencerSteps: {} as Record<string, number>,
+
+  pushHistory: () => {
+    const snap = captureHistorySnapshot(get());
+    historySkipNextPassive = true;
+    set((state) => ({
+      past: [...state.past.slice(-(MAX_HISTORY - 1)), snap],
+      future: [],
+    }));
+  },
+
+  recordPassiveHistory: (previous) => {
+    if (historyApplying) return;
+    if (historySkipNextPassive) {
+      historySkipNextPassive = false;
+      return;
+    }
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const state = get();
+    if (now - lastPassivePushAt > 400 || state.past.length === 0) {
+      const snap = captureHistorySnapshot(previous);
+      set({
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), snap],
+        future: [],
+      });
+    } else if (state.future.length > 0) {
+      set({ future: [] });
+    }
+    lastPassivePushAt = now;
+  },
+
+  clearHistory: () => {
+    historySkipNextPassive = false;
+    lastPassivePushAt = 0;
+    set({ past: [], future: [] });
+  },
+
+  undo: () => {
+    const state = get();
+    if (state.past.length === 0) return false;
+    const prevSnap = state.past[state.past.length - 1];
+    const currentSnap = captureHistorySnapshot(state);
+    const currentMasterTakeId = getActiveMasterTakeId(state);
+    const targetMasterTakeId = prevSnap.serverMasterTakeId ?? null;
+    const isServerMasterSwitch = Boolean(
+      targetMasterTakeId &&
+      currentMasterTakeId &&
+      targetMasterTakeId !== currentMasterTakeId &&
+      state.takes.some((t) => t.id === targetMasterTakeId),
+    );
+
+    if (isServerMasterSwitch && targetMasterTakeId) {
+      historyApplying = true;
+      try {
+        set({
+          past: state.past.slice(0, -1),
+          future: [...state.future.slice(-(MAX_HISTORY - 1)), currentSnap],
+        });
+      } finally {
+        historyApplying = false;
+      }
+      void get().activateTake(targetMasterTakeId, 'base', true).then(() => {
+        syncLocalSnapshotAfterServerSwitch(prevSnap, get, set);
+      });
+      return true;
+    }
+
+    historyApplying = true;
+    try {
+      const serverTakes = state.takes.filter((t) => !t.id.startsWith('paste-'));
+      const restoredTakes = [...serverTakes, ...structuredClone(prevSnap.localTakes ?? [])];
+      const validTakeIds = new Set(restoredTakes.map((t) => t.id));
+      const restoredTracks = cloneTracksSafe(prevSnap.tracks).filter(
+        (t) => t.id === 'master' || t.id !== t.activeTakeId || validTakeIds.has(t.id),
+      );
+      const restoredSectionEdits = structuredClone(prevSnap.sectionEdits ?? []);
+      const restoredOriginals = mergeIntervals(prevSnap.originals);
+      set({
+        tracks: restoredTracks,
+        takes: restoredTakes,
+        bpm: prevSnap.bpm,
+        originals: restoredOriginals,
+        selection: prevSnap.selection ? { ...prevSnap.selection } : null,
+        duration: prevSnap.duration,
+        sectionEdits: restoredSectionEdits,
+        sectionGain: prevSnap.sectionGain,
+        sectionLow: prevSnap.sectionLow,
+        sectionMid: prevSnap.sectionMid,
+        sectionHigh: prevSnap.sectionHigh,
+        past: state.past.slice(0, -1),
+        future: [...state.future.slice(-(MAX_HISTORY - 1)), currentSnap],
+      });
+      dawEngine.syncAllTracks(restoredTracks, prevSnap.bpm);
+      dawEngine.syncOriginals();
+      dawEngine.syncSectionEdits(restoredSectionEdits);
+      dawEngine.applyTrackSculpt('master');
+    } finally {
+      historyApplying = false;
+    }
+    return true;
+  },
+
+  redo: () => {
+    const state = get();
+    if (state.future.length === 0) return false;
+    const nextSnap = state.future[state.future.length - 1];
+    const currentSnap = captureHistorySnapshot(state);
+    const currentMasterTakeId = getActiveMasterTakeId(state);
+    const targetMasterTakeId = nextSnap.serverMasterTakeId ?? null;
+    const isServerMasterSwitch = Boolean(
+      targetMasterTakeId &&
+      currentMasterTakeId &&
+      targetMasterTakeId !== currentMasterTakeId &&
+      state.takes.some((t) => t.id === targetMasterTakeId),
+    );
+
+    if (isServerMasterSwitch && targetMasterTakeId) {
+      historyApplying = true;
+      try {
+        set({
+          past: [...state.past.slice(-(MAX_HISTORY - 1)), currentSnap],
+          future: state.future.slice(0, -1),
+        });
+      } finally {
+        historyApplying = false;
+      }
+      void get().activateTake(targetMasterTakeId, 'base', true).then(() => {
+        syncLocalSnapshotAfterServerSwitch(nextSnap, get, set);
+      });
+      return true;
+    }
+
+    historyApplying = true;
+    try {
+      const serverTakes = state.takes.filter((t) => !t.id.startsWith('paste-'));
+      const restoredTakes = [...serverTakes, ...structuredClone(nextSnap.localTakes ?? [])];
+      const validTakeIds = new Set(restoredTakes.map((t) => t.id));
+      const restoredTracks = cloneTracksSafe(nextSnap.tracks).filter(
+        (t) => t.id === 'master' || t.id !== t.activeTakeId || validTakeIds.has(t.id),
+      );
+      const restoredSectionEdits = structuredClone(nextSnap.sectionEdits ?? []);
+      const restoredOriginals = mergeIntervals(nextSnap.originals);
+      set({
+        tracks: restoredTracks,
+        takes: restoredTakes,
+        bpm: nextSnap.bpm,
+        originals: restoredOriginals,
+        selection: nextSnap.selection ? { ...nextSnap.selection } : null,
+        duration: nextSnap.duration,
+        sectionEdits: restoredSectionEdits,
+        sectionGain: nextSnap.sectionGain,
+        sectionLow: nextSnap.sectionLow,
+        sectionMid: nextSnap.sectionMid,
+        sectionHigh: nextSnap.sectionHigh,
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), currentSnap],
+        future: state.future.slice(0, -1),
+      });
+      dawEngine.syncAllTracks(restoredTracks, nextSnap.bpm);
+      dawEngine.syncOriginals();
+      dawEngine.syncSectionEdits(restoredSectionEdits);
+      dawEngine.applyTrackSculpt('master');
+    } finally {
+      historyApplying = false;
+    }
+    return true;
+  },
+
+  carveSelection: (trackId) => {
+    const state = get();
+    const sel = state.selection;
+    if (!sel || sel.end <= sel.start + 0.01) return false;
+    const targetId = trackId || state.selectedTrackId || 'master';
+    const targetTrack = state.tracks.find((t) => t.id === targetId);
+    if (!targetTrack || targetTrack.clips.length === 0) return false;
+
+    const carved = carveClips(targetTrack.clips, sel.start, sel.end);
+    const nextSectionEdits =
+      targetId === 'master'
+        ? trimSectionEditsForRange(state.sectionEdits, sel.start, sel.end, state.duration)
+        : state.sectionEdits;
+    state.pushHistory();
+    set((s) => ({
+      tracks: s.tracks.map((t) => (t.id === targetId ? { ...t, clips: carved } : t)),
+      selection: null,
+      sectionEdits: nextSectionEdits,
+      playhead: sel.start,
+    }));
+    if (targetId === 'master') {
+      dawEngine.syncSectionEdits(nextSectionEdits);
+    }
+    const updated = get().tracks.find((t) => t.id === targetId);
+    if (updated) {
+      dawEngine.syncTrackClips(updated);
+      dawEngine.updateTrackMixer(updated.id);
+    }
+    dawEngine.seek(sel.start);
+    return true;
+  },
+
+  copySelection: (trackId) => {
+    const state = get();
+    const sel = state.selection;
+    if (!sel || sel.end <= sel.start + 0.01) return false;
+    const targetId = trackId || state.selectedTrackId || 'master';
+    const targetTrack = state.tracks.find((t) => t.id === targetId);
+    if (!targetTrack || targetTrack.clips.length === 0) return false;
+
+    const copied = copyClipsInRange(targetId, targetTrack.clips, sel.start, sel.end);
+    if (!copied) return false;
+    set({ clipboard: copied });
+    return true;
+  },
+
+  cutSelection: (trackId) => {
+    const state = get();
+    const sel = state.selection;
+    if (!sel || sel.end <= sel.start + 0.01) return false;
+    const targetId = trackId || state.selectedTrackId || 'master';
+    const targetTrack = state.tracks.find((t) => t.id === targetId);
+    if (!targetTrack || targetTrack.clips.length === 0) return false;
+
+    const copied = copyClipsInRange(targetId, targetTrack.clips, sel.start, sel.end);
+    const carved = carveClips(targetTrack.clips, sel.start, sel.end);
+    const nextSectionEdits =
+      targetId === 'master'
+        ? trimSectionEditsForRange(state.sectionEdits, sel.start, sel.end, state.duration)
+        : state.sectionEdits;
+    state.pushHistory();
+    set((s) => ({
+      clipboard: copied ?? s.clipboard,
+      tracks: s.tracks.map((t) => (t.id === targetId ? { ...t, clips: carved } : t)),
+      selection: null,
+      sectionEdits: nextSectionEdits,
+      playhead: sel.start,
+    }));
+    if (targetId === 'master') {
+      dawEngine.syncSectionEdits(nextSectionEdits);
+    }
+    const updated = get().tracks.find((t) => t.id === targetId);
+    if (updated) {
+      dawEngine.syncTrackClips(updated);
+      dawEngine.updateTrackMixer(updated.id);
+    }
+    dawEngine.seek(sel.start);
+    return true;
+  },
+
+  pasteClipboard: (targetTime, _trackId, _overlay = true) => {
+    const state = get();
+    const clipData = state.clipboard;
+    if (!clipData || clipData.clips.length === 0) return false;
+
+    const pasteAt = Math.max(
+      0,
+      targetTime !== undefined
+        ? targetTime
+        : state.selection
+          ? state.selection.start
+          : state.playhead,
+    );
+    const pastedClips = buildPastedLayerClips(clipData, pasteAt);
+    const pasteEnd = Number((pasteAt + clipData.duration).toFixed(4));
+    const firstClip = pastedClips[0];
+    if (!firstClip) return false;
+
+    const existingPasteCount = state.takes.filter((t) => t.id.startsWith('paste-')).length;
+    pasteLayerSeq += 1;
+    const nextTakeNumber =
+      Math.max(0, ...state.takes.map((t) => Number(t.take_number) || 0)) + 1;
+    const layerId = `paste-${Date.now().toString(36)}-${pasteLayerSeq}`;
+    const layerColor = PASTE_LAYER_COLORS[existingPasteCount % PASTE_LAYER_COLORS.length];
+
+    // Native Take + mounted overlay track: reuses 100% of Extracted AI layer selectors, dents, Play/ORG/TK#/Merge/Delete HUD & Matrix!
+    const newTake: Take = {
+      id: layerId,
+      song_id: state.songId,
+      take_number: nextTakeNumber,
+      model: 'sample',
+      task: 'sample' as Take['task'],
+      url: firstClip.url,
+      is_active: false,
+      created_at: new Date().toISOString(),
+      editing_start: pasteAt,
+      editing_end: pasteEnd,
+      provenance: {
+        target: 'master',
+        region: { start: pasteAt, end: pasteEnd },
+        audioOffset: firstClip.offset,
+      },
+    };
+
+    const newTrack: DAWTrack = {
+      id: layerId,
+      activeTakeId: layerId,
+      name: `Take #${nextTakeNumber}`,
+      type: 'sample',
+      color: layerColor,
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      mounted: true,
+      mixer: { volume: 1, pan: 0, muted: false, solo: false },
+      clips: pastedClips,
+      fx: JSON.parse(JSON.stringify(DEFAULT_FX)),
+    };
+
+    state.pushHistory();
+    set((s) => ({
+      takes: [...s.takes, newTake],
+      tracks: [...s.tracks, newTrack],
+      selection: { start: Number(pasteAt.toFixed(3)), end: Number(pasteEnd.toFixed(3)) },
+      playhead: pasteAt,
+    }));
+    dawEngine.syncTrackClips(newTrack);
+    dawEngine.updateTrackMixer(newTrack.id, newTrack.mixer as any);
+    dawEngine.seek(pasteAt);
+    return true;
+  },
+
+  moveClip: (trackId, clipId, newStartTime) => {
+    const state = get();
+    const targetTrack = state.tracks.find((t) => t.id === trackId);
+    const targetClip = targetTrack?.clips.find((c) => c.id === clipId);
+    if (!targetTrack || !targetClip || !Number.isFinite(newStartTime)) return;
+    const nextStart = Math.max(0, Number(newStartTime.toFixed(4)));
+    if (Math.abs(nextStart - targetClip.startTime) < 0.005) return;
+
+    state.pushHistory();
+    set((s) => ({
+      tracks: s.tracks.map((t) =>
+        t.id === trackId
+          ? {
+              ...t,
+              clips: t.clips
+                .map((c) => (c.id === clipId ? { ...c, startTime: nextStart } : c))
+                .sort((a, b) => a.startTime - b.startTime),
+            }
+          : t,
+      ),
+    }));
+    dawEngine.updateClipTransport(trackId, clipId, nextStart, targetClip.offset, targetClip.duration);
+    if (trackId === 'master') {
+      dawEngine.syncOriginals();
+    }
+  },
 
   setSequencerStep: (trackId, step) =>
     set((state) => ({
@@ -1078,8 +1428,12 @@ export const useDawStore = create<DAWState>((set, get) => ({
       tracks: [masterTrack],
       selectedTrackId: 'master',
       loopEnd: Math.min(30, dur),
-      selection: { start: 0, end: Math.min(15, dur) },
+      selection: null,
+      sectionEdits: [],
       sectionGain: 0,
+      sectionLow: 0,
+      sectionMid: 0,
+      sectionHigh: 0,
       originalMasterUrl: masterUrl || null,
       legoContextTrackIds: ['master'],
       takes: takesList,
@@ -1089,6 +1443,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
       pendingTake: null,
       originals: [], operations: [], auditionId: null,
       bpm: baseParams?.submitted?.bpm ?? baseParams?.resolved?.bpm ?? 128,
+      bpmSource: (baseParams?.submitted?.bpm ?? baseParams?.resolved?.bpm) ? 'song' : 'unknown',
       keyScale: resolvedKeyScale ? String(resolvedKeyScale) : undefined,
       stylePrompt: resolvedStylePrompt ? String(resolvedStylePrompt) : undefined,
       lyrics: resolvedLyrics ? String(resolvedLyrics) : undefined,
@@ -1102,7 +1457,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         ...project.session,
         tracks: saved,
         selectedTrackId: 'master',
-        selection: get().selection ?? { start: 0, end: Math.min(15, dur) },
+        selection: get().selection,
         operations: project.session.operations.filter(operation => operation.status !== 'submitting' && operation.status !== 'error'),
       });
       if (project.stems.length) get().syncStems(project.stems);
@@ -1125,15 +1480,379 @@ export const useDawStore = create<DAWState>((set, get) => ({
   setPlaying: (isPlaying) => set({ isPlaying }),
   setPlayhead: (playhead) => set({ playhead }),
   setDuration: (duration) => set({ duration }),
-  setBpm: (bpm) => set({ bpm }),
+  setBpm: (bpm, source = 'user') => set({ bpm, bpmSource: source }),
   setLoop: (loop) => set({ loop }),
   setLoopRange: (loopStart, loopEnd) => set({ loopStart, loopEnd }),
-  setSelection: (selection) => set({ selection }),
+  setSelection: (selection) => {
+    const matched = findSectionEditForRegion(get().sectionEdits, selection);
+    const vol = matched?.volume ?? 1.0;
+    const nextGainDb =
+      vol <= 0.001
+        ? -24
+        : Number(Math.max(-24, Math.min(12, 20 * Math.log10(vol))).toFixed(2));
+    set({
+      selection,
+      sectionGain: nextGainDb,
+      sectionLow: matched?.fx?.eq?.enabled ? matched.fx.eq.low : 0,
+      sectionMid: matched?.fx?.eq?.enabled ? matched.fx.eq.mid : 0,
+      sectionHigh: matched?.fx?.eq?.enabled ? matched.fx.eq.high : 0,
+    });
+  },
+
+  updateSectionMixer: (partial) => {
+    const state = get();
+    const region = state.selection;
+    if (!region || region.end <= region.start + 0.01) return;
+    let nextVolume = 1.0;
+    const nextEdits = upsertSectionEdit(state.sectionEdits, region, state.duration, (base) => {
+      nextVolume =
+        partial.volume !== undefined
+          ? Math.max(0, Math.min(2.0, Number(partial.volume.toFixed(3))))
+          : base.volume;
+      const nextPan =
+        partial.pan !== undefined
+          ? Math.max(-1, Math.min(1, Number(partial.pan.toFixed(3))))
+          : base.pan;
+      return {
+        ...base,
+        region: { start: region.start, end: region.end },
+        volume: nextVolume,
+        pan: nextPan,
+      };
+    });
+    const nextGainDb =
+      nextVolume <= 0.001
+        ? -24
+        : Number(Math.max(-24, Math.min(12, 20 * Math.log10(nextVolume))).toFixed(2));
+    set({ sectionEdits: nextEdits, sectionGain: nextGainDb });
+    dawEngine.syncSectionEdits(nextEdits);
+  },
+
+  updateSectionFx: (fxKey, partial) => {
+    const state = get();
+    const region = state.selection;
+    if (!region || region.end <= region.start + 0.01) return;
+    let nextEq: DSPFxConfig['eq'] | null = null;
+    const nextEdits = upsertSectionEdit(state.sectionEdits, region, state.duration, (base) => {
+      const currentFxObj = base.fx[fxKey] || DEFAULT_FX[fxKey];
+      const nextFx: DSPFxConfig = {
+        ...base.fx,
+        [fxKey]: {
+          ...currentFxObj,
+          ...partial,
+        },
+      };
+      if (fxKey === 'eq') {
+        nextEq = nextFx.eq;
+      }
+      return {
+        ...base,
+        region: { start: region.start, end: region.end },
+        fx: nextFx,
+      };
+    });
+    set({
+      sectionEdits: nextEdits,
+      ...(nextEq
+        ? {
+            sectionLow: (nextEq as DSPFxConfig['eq']).enabled ? (nextEq as DSPFxConfig['eq']).low : 0,
+            sectionMid: (nextEq as DSPFxConfig['eq']).enabled ? (nextEq as DSPFxConfig['eq']).mid : 0,
+            sectionHigh: (nextEq as DSPFxConfig['eq']).enabled ? (nextEq as DSPFxConfig['eq']).high : 0,
+          }
+        : {}),
+    });
+    dawEngine.syncSectionEdits(nextEdits);
+  },
+
+  updateSectionSculpt: (updater) => {
+    const state = get();
+    const region = state.selection;
+    if (!region || region.end <= region.start + 0.01) return;
+    const dur = state.duration > 0 ? state.duration : 60;
+    const normRegion: [number, number] = [
+      Math.max(0, Math.min(1, region.start / dur)),
+      Math.max(0, Math.min(1, region.end / dur)),
+    ];
+    const nextEdits = upsertSectionEdit(state.sectionEdits, region, state.duration, (base) => {
+      const prevSculpt = base.sculpt ?? createDefaultWaveSculpt();
+      const patch = typeof updater === 'function' ? updater(prevSculpt) : updater;
+      const nextSculpt: WaveSculptState = {
+        ...prevSculpt,
+        ...patch,
+        region: normRegion,
+        nodes: patch.nodes ? [...patch.nodes].sort((a, b) => a.position - b.position) : prevSculpt.nodes,
+        anchors: patch.anchors ? [...patch.anchors].sort((a, b) => a.position - b.position) : prevSculpt.anchors,
+      };
+      return {
+        ...base,
+        region: { start: region.start, end: region.end },
+        sculpt: isIdentityWaveSculpt(nextSculpt) ? undefined : nextSculpt,
+      };
+    });
+    set({ sectionEdits: nextEdits });
+    dawEngine.syncSectionEdits(nextEdits);
+    dawEngine.applyTrackSculpt('master', undefined, normRegion);
+  },
+
+  resetSectionEdit: (region) => {
+    const state = get();
+    if (region && region.end > region.start + 0.01) {
+      const affected = state.sectionEdits.filter(
+        (e) => e.region.end > region.start + 0.01 && e.region.start < region.end - 0.01,
+      );
+      if (affected.length === 0) return;
+      if (affected.some((e) => isSectionEditModified(e))) {
+        state.pushHistory();
+      }
+      const hadSculpt = affected.some((e) => Boolean(e.sculpt && !isIdentityWaveSculpt(e.sculpt)));
+      const nextEdits = trimSectionEditsForRange(state.sectionEdits, region.start, region.end, state.duration);
+      const matched = findSectionEditForRegion(nextEdits, state.selection);
+      const vol = matched?.volume ?? 1.0;
+      set({
+        sectionEdits: nextEdits,
+        sectionGain: vol <= 0.001 ? -24 : Number(Math.max(-24, Math.min(12, 20 * Math.log10(vol))).toFixed(2)),
+        sectionLow: matched?.fx?.eq?.enabled ? matched.fx.eq.low : 0,
+        sectionMid: matched?.fx?.eq?.enabled ? matched.fx.eq.mid : 0,
+        sectionHigh: matched?.fx?.eq?.enabled ? matched.fx.eq.high : 0,
+      });
+      dawEngine.syncSectionEdits(nextEdits);
+      if (hadSculpt) {
+        dawEngine.applyTrackSculpt('master');
+      }
+      return;
+    }
+    if (state.sectionEdits.some((e) => isSectionEditModified(e))) {
+      state.pushHistory();
+    }
+    const hadSculpt = state.sectionEdits.some((e) => Boolean(e.sculpt && !isIdentityWaveSculpt(e.sculpt)));
+    set({
+      sectionEdits: [],
+      sectionGain: 0,
+      sectionLow: 0,
+      sectionMid: 0,
+      sectionHigh: 0,
+    });
+    dawEngine.syncSectionEdits([]);
+    if (hadSculpt) {
+      dawEngine.applyTrackSculpt('master');
+    }
+  },
+
+  resetMasterEdits: () => {
+    const state = get();
+    if (!isMasterLocallyModified(state)) return;
+    state.pushHistory();
+    const dur = state.duration > 0 ? state.duration : 60;
+    const resetMixer = { volume: 1.0, pan: 0, muted: false, solo: false };
+    const resetFx: DSPFxConfig = JSON.parse(JSON.stringify(DEFAULT_FX));
+    let nextMasterTrack: DAWTrack | undefined;
+    const nextTracks = state.tracks.map((t) => {
+      if (t.id !== 'master') return t;
+      const baseUrl = t.originalUrl || state.originalMasterUrl || t.clips[0]?.url || '';
+      const cleanClips: DAWClip[] = baseUrl
+        ? [{ id: 'clip-master', name: 'Master Output', url: baseUrl, startTime: 0, offset: 0, duration: dur }]
+        : t.clips.map((c) => ({ ...c, sculpt: undefined }));
+      nextMasterTrack = {
+        ...t,
+        volume: 1.0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        mixer: resetMixer,
+        fx: resetFx,
+        sculpt: createDefaultWaveSculpt(),
+        clips: cleanClips,
+      };
+      return nextMasterTrack;
+    });
+    const nextOriginals = state.originals.filter((region) =>
+      state.tracks.some(
+        (t) =>
+          t.id !== 'master' &&
+          Boolean(t.activeTakeId) &&
+          !(t.mixer?.muted ?? t.muted) &&
+          t.mounted !== false &&
+          t.clips.some((c) => c.startTime < region.end && c.startTime + c.duration > region.start),
+      ),
+    );
+    set({
+      tracks: nextTracks,
+      sectionEdits: [],
+      originals: nextOriginals,
+      sectionGain: 0,
+      sectionLow: 0,
+      sectionMid: 0,
+      sectionHigh: 0,
+    });
+    dawEngine.syncSectionEdits([]);
+    if (nextMasterTrack) {
+      dawEngine.syncTrackClips(nextMasterTrack);
+      dawEngine.updateTrackFx('master', resetFx);
+      dawEngine.updateTrackMixer('master', resetMixer);
+      dawEngine.applyTrackSculpt('master');
+    }
+    dawEngine.syncOriginals();
+  },
+
+  mergeMasterEdits: async () => {
+    const state = get();
+    if (state.pendingTake || !isMasterLocallyModified(state)) return;
+    const master = state.tracks.find((t) => t.id === 'master');
+    const modifiedSections = state.sectionEdits.filter((e) => isSectionEditModified(e));
+    const hasWholeMasterEdits = Boolean(
+      master &&
+      (
+        !isIdentityWaveSculpt(master.sculpt) ||
+        master.clips.some((c) => !isIdentityWaveSculpt(c.sculpt)) ||
+        isMasterClipsModified(master, state.duration) ||
+        isTrackFxModified(master) ||
+        isTrackMixerModified(master)
+      ),
+    );
+    const isSingleSectionOnly = !hasWholeMasterEdits && modifiedSections.length === 1;
+    const totalDur = Math.max(
+      state.duration,
+      ...(master?.clips.map((c) => c.startTime + c.duration) ?? [0]),
+    );
+    const region = isSingleSectionOnly
+      ? modifiedSections[0].region
+      : { start: 0, end: totalDur > 0 ? totalDur : state.duration };
+    if (!region || region.end <= region.start + 0.01) return;
+    const songId = state.songId;
+    const prevMasterTakeId = getActiveMasterTakeId(state);
+    const preMergeSnap = captureHistorySnapshot(state);
+    set({ pendingTake: 'master-edits' });
+    try {
+      const rendered = await dawEngine.render(['master'], region.end, true, region.start);
+      const form = new FormData();
+      form.append('file', rendered, 'master.wav');
+      const upload = await api.fetch(`/api/editing/source?songId=${encodeURIComponent(songId)}`, {
+        method: 'POST',
+        body: form,
+      });
+      const data = await upload.json();
+      if (!upload.ok || !data.url) throw new Error(data.error || 'Could not save the master mix');
+      const response = await api.fetch('/api/editing/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          songId,
+          takeId: 'master',
+          action: 'merge',
+          composition: {
+            takeIds: [],
+            layerNames: [isSingleSectionOnly ? 'section_mix' : 'master_mix'],
+            placements: [],
+            region,
+            original: true,
+            commitId: state.commits[0]?.id ?? null,
+            srcAudioUrl: data.url,
+          },
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.error || 'Could not merge the master edits');
+      const history = await api.fetch(`/api/editing/history/${encodeURIComponent(songId)}`);
+      if (!history.ok) throw new Error('Could not refresh the saved master');
+      const project = await history.json();
+      if (get().songId !== songId) return;
+      const nextDuration = result.take.provenance?.outputDuration ?? state.duration;
+      const nextMasterUrl = result.take.url;
+      const resetMixer = { volume: 1.0, pan: 0, muted: false, solo: false };
+      const resetFx: DSPFxConfig = JSON.parse(JSON.stringify(DEFAULT_FX));
+      const serverUndoPast: HistorySnapshot[] =
+        prevMasterTakeId && prevMasterTakeId !== result.take.id
+          ? [{ ...preMergeSnap, serverMasterTakeId: prevMasterTakeId }]
+          : [];
+      historyApplying = true;
+      try {
+        set((current) => ({
+          takes: project.takes,
+          commits: project.commits,
+          duration: nextDuration,
+          originalMasterUrl: nextMasterUrl || current.originalMasterUrl,
+          sectionEdits: [],
+          sectionGain: 0,
+          sectionLow: 0,
+          sectionMid: 0,
+          sectionHigh: 0,
+          past: serverUndoPast,
+          future: [],
+          tracks: current.tracks.map((track) =>
+            track.id === 'master' && nextMasterUrl
+              ? {
+                  ...track,
+                  activeTakeId: result.take.id,
+                  activeVersionTakeId: null,
+                  originalUrl: nextMasterUrl,
+                  volume: 1.0,
+                  pan: 0,
+                  muted: false,
+                  solo: false,
+                  mixer: resetMixer,
+                  fx: resetFx,
+                  sculpt: undefined,
+                  clips: [
+                    {
+                      id: 'clip-master',
+                      name: 'Master Output',
+                      url: nextMasterUrl,
+                      startTime: 0,
+                      offset: 0,
+                      duration: nextDuration,
+                    },
+                  ],
+                }
+              : track
+          ),
+          selectedTrackId: 'master',
+          isPlaying: false,
+        }));
+        dawEngine.syncSectionEdits([]);
+        dawEngine.updateTrackFx('master', resetFx);
+        dawEngine.updateTrackMixer('master', resetMixer);
+        const updatedMaster = get().tracks.find((track) => track.id === 'master');
+        if (updatedMaster) {
+          dawEngine.syncTrackClips(updatedMaster);
+          dawEngine.applyTrackSculpt('master');
+        }
+        get().syncStems(project.stems);
+      } finally {
+        historyApplying = false;
+      }
+      if (nextMasterUrl) {
+        void extractPeaksFromUrl(nextMasterUrl, 256, 'high').catch(() => {});
+        await dawEngine.loadClip('master', 'clip-master', nextMasterUrl, 0, 0, nextDuration).catch(() => {});
+      }
+      toast.success(isSingleSectionOnly ? 'Section merged' : 'Master edits merged');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not merge the master edits');
+    } finally {
+      if (get().songId === songId) set({ pendingTake: null });
+    }
+  },
+
   setSectionGain: (sectionGain) => {
+    const linear = sectionGain <= -24 ? 0 : Math.max(0, Math.min(2.0, Math.pow(10, sectionGain / 20)));
+    const state = get();
+    if (state.selection) {
+      state.updateSectionMixer({ volume: linear });
+      return;
+    }
     set({ sectionGain });
     dawEngine.setSectionGain(sectionGain);
   },
   setSectionTone: (sectionLow, sectionMid, sectionHigh) => {
+    const state = get();
+    if (state.selection) {
+      state.updateSectionFx('eq', {
+        enabled: Math.abs(sectionLow) > 0.05 || Math.abs(sectionMid) > 0.05 || Math.abs(sectionHigh) > 0.05,
+        low: sectionLow,
+        mid: sectionMid,
+        high: sectionHigh,
+      });
+      return;
+    }
     set({ sectionLow, sectionMid, sectionHigh });
     dawEngine.setSectionTone(sectionLow, sectionMid, sectionHigh);
   },
@@ -1143,11 +1862,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const candidate = takes.find(take => take.id === selectedTrackId);
     const trackId = candidate ? source(candidate, tracks) : selectedTrackId;
     if (!tracks.some(track => track.id === trackId)) { toast.error('Select a track before extracting'); return null; }
-    const token = compose.keys.currentToken();
-    if (!token) {
-      if (!await openGate({ steps: ['login', 'funding'] })) return null;
-      if (!compose.keys.currentToken()) return null;
-    }
+    if (!await openGate({ steps: ['login', 'funding'] })) return null;
     const operation = crypto.randomUUID();
     set(state => ({ operations: [...state.operations, { id: operation, task: 'extract', status: 'submitting' }] }));
     try {
@@ -1183,9 +1898,16 @@ export const useDawStore = create<DAWState>((set, get) => ({
       return null;
     }
   },
-  revertToOriginalMaster: () => {
-    const original = get().takes.find(take => take.task === 'text2music');
-    if (original) void get().activateTake(original.id);
+  revertToOriginalMaster: async () => {
+    const state = get();
+    const original = state.takes.find((take) => take.task === 'text2music');
+    if (original && !isBase(original, state.tracks, state.takes)) {
+      await get().activateTake(original.id, 'base');
+      return;
+    }
+    if (isMasterLocallyModified(get())) {
+      get().resetMasterEdits();
+    }
   },
   setSelectedTrackId: (selectedTrackId) => set({ selectedTrackId }),
   setActiveView: (activeView) => set({ activeView }),
@@ -1764,11 +2486,11 @@ export const useDawStore = create<DAWState>((set, get) => ({
       name: canonicalName,
       type,
       color: trackColor,
-      volume: 0.9,
+      volume: 1.0,
       pan: 0,
       muted: false,
       solo: false,
-      mixer: { volume: 0.9, pan: 0, muted: false, solo: false },
+      mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
       fx: JSON.parse(JSON.stringify(DEFAULT_FX)),
       hasOriginalStem: false,
       mounted: true,
@@ -1833,7 +2555,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const nextMounted = true;
     const nextMuted = false;
     const nextMixer = {
-      volume: track.mixer?.volume ?? track.volume ?? 0.9,
+      volume: track.mixer?.volume ?? track.volume ?? 1.0,
       pan: track.mixer?.pan ?? track.pan ?? 0,
       muted: nextMuted,
       solo: track.mixer?.solo ?? track.solo ?? false,
@@ -1897,7 +2619,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const nextMounted = true;
     const nextMuted = false;
     const nextMixer = {
-      volume: track.mixer?.volume ?? track.volume ?? 0.9,
+      volume: track.mixer?.volume ?? track.volume ?? 1.0,
       pan: track.mixer?.pan ?? track.pan ?? 0,
       muted: nextMuted,
       solo: track.mixer?.solo ?? track.solo ?? false,
@@ -2011,7 +2733,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const nextMounted = explicitMounted !== undefined ? explicitMounted : !currentlyMounted;
     const nextMuted = !nextMounted;
     const nextMixer = {
-      volume: track.mixer?.volume ?? track.volume ?? 0.9,
+      volume: track.mixer?.volume ?? track.volume ?? 1.0,
       pan: track.mixer?.pan ?? track.pan ?? 0,
       muted: nextMuted,
       solo: nextMounted ? (track.mixer?.solo ?? track.solo ?? false) : false,
@@ -2101,12 +2823,14 @@ export const useDawStore = create<DAWState>((set, get) => ({
         fx: t.fx,
         sculpt: t.sculpt,
         clipSculpts,
+        clips: t.clips.map(stripClipBuffer),
       };
     }
 
     return {
       songId: state.songId,
-      bpm: state.bpm,
+      ...(state.bpmSource === 'user' ? { bpm: state.bpm } : {}),
+      sectionEdits: state.sectionEdits,
       sectionGain: state.sectionGain,
       sectionLow: state.sectionLow,
       sectionMid: state.sectionMid,
@@ -2136,6 +2860,22 @@ export const useDawStore = create<DAWState>((set, get) => ({
       const fx = edit.fx ? { ...DEFAULT_FX, ...edit.fx } : t.fx;
       const sculpt = edit.sculpt || t.sculpt;
       const clipSculpts = edit.clipSculpts && typeof edit.clipSculpts === 'object' ? edit.clipSculpts : {};
+      const restoredClips = Array.isArray(edit.clips)
+        ? edit.clips
+            .filter((c: any) => c && typeof c.url === 'string' && typeof c.duration === 'number' && c.duration > 0)
+            .map((c: any) => ({
+              id: String(c.id || `clip-${t.id}`),
+              name: String(c.name || t.name),
+              url: String(c.url),
+              startTime: Number(c.startTime || 0),
+              offset: Number(c.offset || 0),
+              duration: Number(c.duration),
+              ...(typeof c.origin === 'number' ? { origin: c.origin } : {}),
+              ...(typeof c.fadeIn === 'number' ? { fadeIn: c.fadeIn } : {}),
+              ...(typeof c.fadeOut === 'number' ? { fadeOut: c.fadeOut } : {}),
+              ...(c.sculpt ? { sculpt: c.sculpt } : clipSculpts[c.id] ? { sculpt: clipSculpts[c.id] } : {}),
+            }))
+        : t.clips.map((c) => (clipSculpts[c.id] ? { ...c, sculpt: clipSculpts[c.id] } : c));
       return {
         ...t,
         volume: vol,
@@ -2145,7 +2885,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         mixer: { volume: vol, pan, muted, solo },
         fx,
         sculpt,
-        clips: t.clips.map((c) => (clipSculpts[c.id] ? { ...c, sculpt: clipSculpts[c.id] } : c)),
+        clips: restoredClips,
       };
     });
 
@@ -2187,7 +2927,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         ];
       const activeVersionId = rawSynth.activeVersionId || versions[versions.length - 1].id;
       const activeVer = versions.find((v) => v.id === activeVersionId) || versions[versions.length - 1];
-      const vol = typeof rawSynth.volume === 'number' ? rawSynth.volume : 0.9;
+      const vol = typeof rawSynth.volume === 'number' ? rawSynth.volume : 1.0;
       const pan = typeof rawSynth.pan === 'number' ? rawSynth.pan : 0;
 
       if (existingIdx >= 0 && nextTracks[existingIdx].type === 'stem') {
@@ -2234,17 +2974,45 @@ export const useDawStore = create<DAWState>((set, get) => ({
 
     nextTracks = consolidateCanonicalTracks(nextTracks, true);
 
+    const rawSectionEdits: unknown[] = Array.isArray(wip.sectionEdits) ? wip.sectionEdits : [];
+    const restoredSectionEdits: SectionEditRegion[] = rawSectionEdits
+      .filter(
+        (item: any) =>
+          item &&
+          typeof item === 'object' &&
+          item.region &&
+          typeof item.region.start === 'number' &&
+          typeof item.region.end === 'number' &&
+          item.region.end > item.region.start + 0.01,
+      )
+      .map((item: any) => {
+        sectionEditSeq += 1;
+        return {
+          id: typeof item.id === 'string' && item.id ? item.id : `sec-${Date.now().toString(36)}-${sectionEditSeq}`,
+          region: { start: item.region.start, end: item.region.end },
+          volume: typeof item.volume === 'number' ? item.volume : 1.0,
+          pan: typeof item.pan === 'number' ? item.pan : 0,
+          fx: item.fx ? { ...DEFAULT_FX, ...item.fx } : JSON.parse(JSON.stringify(DEFAULT_FX)),
+          ...(item.sculpt ? { sculpt: item.sculpt } : {}),
+        };
+      })
+      .filter((entry) => isSectionEditModified(entry))
+      .sort((a, b) => a.region.start - b.region.start);
+
     set({
       tracks: nextTracks,
-      selectedTrackId: 'master',
-      ...(typeof wip.bpm === 'number' && wip.bpm > 0 ? { bpm: wip.bpm } : {}),
+      selectedTrackId: nextTracks.some(t => t.id === state.selectedTrackId) ? state.selectedTrackId : 'master',
+      sectionEdits: restoredSectionEdits,
+      ...(typeof wip.bpm === 'number' && wip.bpm > 0 ? { bpm: wip.bpm, bpmSource: 'user' as const } : {}),
       ...(typeof wip.sectionGain === 'number' ? { sectionGain: wip.sectionGain } : {}),
       ...(typeof wip.sectionLow === 'number' ? { sectionLow: wip.sectionLow } : {}),
       ...(typeof wip.sectionMid === 'number' ? { sectionMid: wip.sectionMid } : {}),
       ...(typeof wip.sectionHigh === 'number' ? { sectionHigh: wip.sectionHigh } : {}),
     });
 
-    // Apply live FX, Mixer, and WaveSculpt states to DAWEngine immediately
+    dawEngine.syncSectionEdits(restoredSectionEdits);
+
+    // Apply live FX, Mixer, Clips, and WaveSculpt states to DAWEngine immediately
     for (const track of nextTracks) {
       if (track.type === 'sequencer' && track.sequencerVoices) {
         dawEngine.scheduleSequencer(track);
@@ -2252,6 +3020,8 @@ export const useDawStore = create<DAWState>((set, get) => ({
         dawEngine.schedulePiano(track);
       } else if (track.type === 'strudel' && track.strudelCode) {
         dawEngine.scheduleStrudel(track.id, track.strudelCode);
+      } else {
+        dawEngine.syncTrackClips(track);
       }
       if (track.fx) {
         dawEngine.updateTrackFx(track.id, track.fx);
@@ -2294,7 +3064,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const cleanTracks = state.tracks
       .filter((t) => t.type !== 'pianoroll' && t.type !== 'sequencer' && t.type !== 'strudel')
       .map((t) => {
-        const defaultVol = t.id === 'master' || t.hasOriginalStem ? 1.0 : 0.9;
+        const defaultVol = 1.0;
         const resetMixer = { volume: defaultVol, pan: 0, muted: false, solo: false };
         const resetFx = JSON.parse(JSON.stringify(DEFAULT_FX));
         return {
@@ -2310,20 +3080,39 @@ export const useDawStore = create<DAWState>((set, get) => ({
           sequencerVoices: undefined,
           activeVersionTakeId: t.hasOriginalStem ? (t.id === 'master' ? 'MST' : 'ORG') : null,
           sculpt: createDefaultWaveSculpt(),
-          clips: t.clips.map((c) => ({ ...c, sculpt: undefined })),
+          clips: t.originalUrl
+            ? [
+                {
+                  id: t.id === 'master' ? 'clip-master' : `clip-${t.id}`,
+                  name: t.name,
+                  url: t.originalUrl,
+                  startTime: 0,
+                  offset: 0,
+                  duration: state.duration > 0 ? state.duration : 60,
+                },
+              ]
+            : t.clips.map((c) => ({ ...c, sculpt: undefined })),
         };
       });
 
     set({
       tracks: cleanTracks,
       selectedTrackId: 'master',
+      selection: null,
+      sectionEdits: [],
+      past: [],
+      future: [],
+      clipboard: null,
       sectionGain: 0,
       sectionLow: 0,
       sectionMid: 0,
       sectionHigh: 0,
     });
 
+    dawEngine.syncSectionEdits([]);
+
     for (const t of cleanTracks) {
+      dawEngine.syncTrackClips(t);
       dawEngine.updateTrackFx(t.id, t.fx);
       dawEngine.updateTrackMixer(t.id, t.mixer as any);
       dawEngine.applyTrackSculpt(t.id);
@@ -2336,6 +3125,9 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const removed = get().tracks.find((t) => t.id === trackId);
     const take = get().takes.find((tk) => tk.id === trackId);
     const isReplacement = Boolean(take && isMasterTargetTake(take) && ['edit', 'complete', 'remix'].includes(take.task));
+    if (removed && !take) {
+      get().pushHistory();
+    }
     dawEngine.disposeTrack(trackId);
     set((state) => {
       let nextOriginals = state.originals;
@@ -2508,7 +3300,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
                 other.smooth !== a.smooth ||
                 other.sharpen !== a.sharpen
               ) {
-                const baseR = Math.max(0.04, a.radius ?? 0.075, other?.radius ?? 0.075);
+                const baseR = Math.max(0.008, a.radius ?? 0.012, other?.radius ?? 0.012);
                 const maxBend = Math.max(Math.abs(a.bend || 0), Math.abs(other?.bend || 0));
                 const maxShift = Math.max(Math.abs(a.timeShift || 0), Math.abs(other?.timeShift || 0));
                 const r = baseR * (1 + maxBend * 0.7 + maxShift * 0.5) * 1.65;
@@ -2575,7 +3367,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
                   other.smooth !== a.smooth ||
                   other.sharpen !== a.sharpen
                 ) {
-                  const baseR = Math.max(0.04, a.radius ?? 0.075, other?.radius ?? 0.075);
+                  const baseR = Math.max(0.008, a.radius ?? 0.012, other?.radius ?? 0.012);
                   const maxBend = Math.max(Math.abs(a.bend || 0), Math.abs(other?.bend || 0));
                   const maxShift = Math.max(Math.abs(a.timeShift || 0), Math.abs(other?.timeShift || 0));
                   const r = baseR * (1 + maxBend * 0.7 + maxShift * 0.5) * 1.65;
@@ -2608,6 +3400,17 @@ export const useDawStore = create<DAWState>((set, get) => ({
   },
 
   resetTrackSculpt: (trackId, clipId) => {
+    const targetTrack = get().tracks.find((t) => t.id === trackId);
+    const hasSculpt = Boolean(
+      targetTrack &&
+      (
+        !isIdentityWaveSculpt(targetTrack.sculpt) ||
+        targetTrack.clips.some((c) => (!clipId || c.id === clipId) && !isIdentityWaveSculpt(c.sculpt))
+      ),
+    );
+    if (hasSculpt) {
+      get().pushHistory();
+    }
     set((state) => ({
       tracks: state.tracks.map((t) => {
         if (t.id !== trackId) return t;
@@ -2839,8 +3642,17 @@ export const useDawStore = create<DAWState>((set, get) => ({
   },
 
   pendingTake: null,
-  setTakes: (takes) => {
+  setTakes: (incomingTakes) => {
     const state = get();
+    const localPastes = state.takes.filter(
+      (t) => t.id.startsWith('paste-') && !incomingTakes.some((s) => s.id === t.id),
+    );
+    const takes = [...incomingTakes, ...localPastes];
+    for (const tk of takes) {
+      if (tk?.url && (tk as any).peaks) {
+        seedResolvedPeaks(tk.url, (tk as any).peaks);
+      }
+    }
     const tracks = retained(state.tracks, takes);
     for (const track of state.tracks) if (!tracks.includes(track)) dawEngine.disposeTrack(track.id);
     const baseTake = takes.find(take => take.task === 'text2music') ?? takes.find(take => take.is_active);
@@ -2861,10 +3673,8 @@ export const useDawStore = create<DAWState>((set, get) => ({
     set({
       takes,
       tracks,
-      ...(!state.takes.some(take => take.task === 'text2music')
-        ? {
-          bpm: baseParams?.submitted?.bpm ?? baseParams?.resolved?.bpm ?? state.bpm,
-        }
+      ...(state.bpmSource !== 'user' && (baseParams?.submitted?.bpm ?? baseParams?.resolved?.bpm)
+        ? { bpm: Number(baseParams?.submitted?.bpm ?? baseParams?.resolved?.bpm), bpmSource: 'song' as const }
         : {}),
       ...(resolvedKeyScale ? { keyScale: String(resolvedKeyScale) } : {}),
       ...(resolvedStylePrompt ? { stylePrompt: String(resolvedStylePrompt) } : {}),
@@ -2874,6 +3684,9 @@ export const useDawStore = create<DAWState>((set, get) => ({
     get().syncLayerTracks();
   },
   upsertTake: (take) => {
+    if (take?.url && (take as any).peaks) {
+      seedResolvedPeaks(take.url, (take as any).peaks);
+    }
     set(state => ({ takes: [...state.takes.filter(item => item.id !== take.id), take] }));
     get().syncLayerTracks(take.id);
   },
@@ -2883,50 +3696,75 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const take = get().takes.find(take => take.id === takeId);
     if (!track || !take || !track.clips.length) return;
     const isReplacement = isMasterTargetTake(take) && ['edit', 'complete', 'remix'].includes(take.task);
+    const wasOrgMuted = track.clips.some((clip) =>
+      isRangeCoveredByIntervals(get().originals, clip.startTime, clip.startTime + clip.duration),
+    );
+    const shouldMoveOriginals = isReplacement || wasOrgMuted;
     const original = clips(take, get().duration);
     const starts = track.clips.map((clip, index) => clip.origin ?? original[index]?.startTime ?? clip.startTime);
     const moved = Math.max(shift, -Math.min(...starts));
-    const next = track.clips.map((clip, index) => ({ ...clip, origin: starts[index], startTime: starts[index] + moved }));
-    dawEngine.pauseTransport();
-    dawEngine.disposeTrack(takeId);
+    const next = track.clips.map((clip, index) => ({ ...clip, origin: starts[index], startTime: Number((starts[index] + moved).toFixed(4)) }));
+    const nextStart = Math.min(...next.map(clip => clip.startTime));
+    const nextEnd = Math.max(...next.map(clip => clip.startTime + clip.duration));
+    get().pushHistory();
     set(state => {
       let nextOriginals = state.originals;
-      if (isReplacement) {
+      if (shouldMoveOriginals) {
         for (const clip of track.clips) {
-          const rStart = clip.startTime;
-          const rEnd = clip.startTime + clip.duration;
-          nextOriginals = nextOriginals.flatMap(item =>
-            item.end <= rStart || item.start >= rEnd
-              ? [item]
-              : [
-                ...(item.start < rStart ? [{ start: item.start, end: rStart }] : []),
-                ...(item.end > rEnd ? [{ start: rEnd, end: item.end }] : []),
-              ],
-          );
+          nextOriginals = subtractInterval(nextOriginals, {
+            start: clip.startTime,
+            end: clip.startTime + clip.duration,
+          });
         }
-        nextOriginals = [
+        nextOriginals = mergeIntervals([
           ...nextOriginals,
           ...next.map(clip => ({ start: clip.startTime, end: clip.startTime + clip.duration })),
-        ];
+        ]);
       }
+      const nextTakes = take.id.startsWith('paste-')
+        ? state.takes.map(item =>
+            item.id === takeId
+              ? {
+                  ...item,
+                  editing_start: nextStart,
+                  editing_end: nextEnd,
+                  provenance: {
+                    ...item.provenance,
+                    region: { start: nextStart, end: nextEnd },
+                  },
+                }
+              : item,
+          )
+        : state.takes;
       return {
+        takes: nextTakes,
         tracks: state.tracks.map(item => item.id === takeId ? { ...item, clips: next } : item),
         originals: nextOriginals,
-        selection: { start: Math.min(...next.map(clip => clip.startTime)), end: Math.max(...next.map(clip => clip.startTime + clip.duration)) },
+        selection: { start: nextStart, end: nextEnd },
       };
     });
-    if (isReplacement) dawEngine.syncOriginals();
-    try {
-      for (const clip of next) await dawEngine.loadClip(takeId, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
-    } catch (error) { toast.error(error instanceof Error ? error.message : 'Could not move the section'); }
+    if (shouldMoveOriginals) dawEngine.syncOriginals();
+    for (const clip of next) {
+      dawEngine.updateClipTransport(takeId, clip.id, clip.startTime, clip.offset, clip.duration);
+    }
   },
   toggleOriginal: (region) => {
-    set(state => ({ originals: state.originals.some(item => item.start <= region.start && item.end >= region.end) ? state.originals.flatMap(item => item.end <= region.start || item.start >= region.end ? [item] : [...(item.start < region.start ? [{ start: item.start, end: region.start }] : []), ...(item.end > region.end ? [{ start: region.end, end: item.end }] : [])]) : [...state.originals, region] }));
+    set((state) => ({
+      originals: isRangeCoveredByIntervals(state.originals, region.start, region.end)
+        ? subtractInterval(state.originals, region)
+        : mergeIntervals([...state.originals, region]),
+    }));
     dawEngine.syncOriginals();
   },
   mergeTakes: async (takeIds, selectedRegion) => {
     const state = get();
-    if (state.pendingTake || !takeIds.length) return;
+    if (state.pendingTake) return;
+    if (!takeIds.length) {
+      if (isMasterLocallyModified(state)) {
+        await get().mergeMasterEdits();
+      }
+      return;
+    }
     const takeCandidates = takeIds
       .map(id => state.takes.find(take => take.id === id))
       .filter((take): take is Take => Boolean(take));
@@ -2966,18 +3804,25 @@ export const useDawStore = create<DAWState>((set, get) => ({
       return { takeId: take.id, shift: clip ? clip.startTime - (clip.origin ?? clips(take, state.duration)[0].startTime) : 0 };
     });
     const ranges = takeCandidates.flatMap(take => state.tracks.find(track => track.id === take.id)?.clips.map(clip => ({ start: clip.startTime, end: clip.startTime + clip.duration })) ?? [interval(take, state.duration)]);
+    const hadMasterEdits = isMasterLocallyModified(state);
     const region = selectedRegion ?? (
-      takeCandidates.length > 0 && laneTracksToMerge.length === 0
+      takeCandidates.length > 0 && laneTracksToMerge.length === 0 && !hadMasterEdits
         ? { start: Math.min(...ranges.map(range => range.start)), end: Math.max(...ranges.map(range => range.end)) }
-        : { start: 0, end: state.duration }
+        : { start: 0, end: Math.max(state.duration, ...ranges.map(range => range.end)) }
     );
     const songId = state.songId;
+    const prevMasterTakeId = getActiveMasterTakeId(state);
+    const preMergeSnap = captureHistorySnapshot(state);
+    const masterTrack = state.tracks.find((track) => track.id === 'master');
+    const extendClips = takeCandidates
+      .filter(take => take.task === 'extend')
+      .flatMap(take => state.tracks.find(track => track.id === take.id)?.clips.map(clip => ({ startTime: clip.startTime, duration: clip.duration })) ?? []);
+    const includeMasterInRegion =
+      !masterTrack?.muted &&
+      (extendClips.length > 0 || !isRangeCoveredByIntervals(state.originals, region.start, region.end));
     set({ pendingTake: takeIds[0] });
     try {
-      const ids = ['master', ...takeIds];
-      const extendClips = takeCandidates
-        .filter(take => take.task === 'extend')
-        .flatMap(take => state.tracks.find(track => track.id === take.id)?.clips.map(clip => ({ startTime: clip.startTime, duration: clip.duration })) ?? []);
+      const ids = includeMasterInRegion ? ['master', ...takeIds] : [...takeIds];
       const renderDuration = extendClips.length > 0
         ? Math.max(masterArrangement(state.duration, extendClips).duration, region.end)
         : region.end;
@@ -2986,13 +3831,18 @@ export const useDawStore = create<DAWState>((set, get) => ({
       const upload = await api.fetch(`/api/editing/source?songId=${encodeURIComponent(songId)}`, { method: 'POST', body: form });
       const data = await upload.json();
       if (!upload.ok || !data.url) throw new Error(data.error || 'Could not save the selected section');
-      const layerNames = laneTracksToMerge.map(track => track.layerName || track.name.toLowerCase().replace(/\s+/g, '_'));
+      const backendTakeCandidates = takeCandidates.filter(t => !t.id.startsWith('paste-'));
+      const localPasteTakes = takeCandidates.filter(t => t.id.startsWith('paste-'));
+      const layerNames = [
+        ...laneTracksToMerge.map(track => track.layerName || track.name.toLowerCase().replace(/\s+/g, '_')),
+        ...localPasteTakes.map(() => 'sample'),
+      ];
       const compositionPayload = {
-        takeIds: takeCandidates.map(t => t.id),
+        takeIds: backendTakeCandidates.map(t => t.id),
         ...(layerNames.length > 0 ? { layerNames } : {}),
-        placements,
+        placements: placements.filter(p => !p.takeId.startsWith('paste-')),
         region,
-        original: !state.tracks.find(track => track.id === 'master')?.muted && !state.originals.some(item => item.start <= region.start && item.end >= region.end),
+        original: includeMasterInRegion,
         commitId: state.commits[0]?.id ?? null,
         srcAudioUrl: data.url,
       };
@@ -3001,7 +3851,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           songId,
-          takeId: takeCandidates[0]?.id ?? laneTracksToMerge[0]?.id ?? 'master',
+          takeId: backendTakeCandidates[0]?.id ?? laneTracksToMerge[0]?.id ?? 'master',
           action: 'merge',
           composition: compositionPayload,
         }),
@@ -3012,53 +3862,105 @@ export const useDawStore = create<DAWState>((set, get) => ({
       if (!history.ok) throw new Error('Could not refresh the saved master');
       const project = await history.json();
       if (get().songId !== songId) return;
-      for (const take of takeCandidates) {
-        const id = take.id;
-        const track = get().tracks.find(track => track.id === id);
-        const refreshedTake = project.takes.find((t: Take) => t.id === id);
-        if (!track) continue;
-        if (!refreshedTake || refreshedTake.provenance?.mergedInto) get().removeTrack(id);
-        else if (refreshedTake) {
-          const shift = placements.find(item => item.takeId === id)!.shift;
-          const pending = clips(refreshedTake, result.take.provenance.outputDuration).map(clip => ({ ...clip, origin: clip.startTime, startTime: clip.startTime + shift }));
-          dawEngine.disposeTrack(id);
-          set(current => ({ tracks: current.tracks.map(item => item.id === id ? { ...item, clips: pending } : item) }));
-          for (const clip of pending) await dawEngine.loadClip(id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
-        }
-      }
-      for (const lane of laneTracksToMerge) {
-        get().toggleTrackMounted(lane.id, false);
-        get().resetTrackSculpt(lane.id);
-      }
-      const nextDuration = result.take.provenance.outputDuration;
+      const nextDuration = result.take.provenance?.outputDuration ?? state.duration;
       const nextMasterUrl = result.take.url;
-      set(current => ({
-        takes: project.takes,
-        commits: project.commits,
-        duration: nextDuration,
-        originalMasterUrl: nextMasterUrl || current.originalMasterUrl,
-        tracks: current.tracks.map(track =>
-          track.id === 'master' && nextMasterUrl
-            ? {
-              ...track,
-              activeTakeId: result.take.id,
-              activeVersionTakeId: null,
-              originalUrl: nextMasterUrl,
-              clips: track.clips.length
-                ? track.clips.map((clip, idx) => idx === 0 ? { ...clip, url: nextMasterUrl, offset: 0, duration: nextDuration } : clip)
-                : [{ id: 'clip-master', name: 'Master Output', url: nextMasterUrl, startTime: 0, offset: 0, duration: nextDuration }],
-            }
-            : track
-        ),
-        originals: current.originals.flatMap(item => item.end <= region.start || item.start >= region.end ? [item] : [...(item.start < region.start ? [{ start: item.start, end: region.start }] : []), ...(item.end > region.end ? [{ start: region.end, end: item.end }] : [])]),
-        selectedTrackId: 'master',
-        isPlaying: false,
-      }));
-      if (nextMasterUrl) {
-        const masterClip = get().tracks.find(track => track.id === 'master')?.clips[0];
-        if (masterClip) void dawEngine.loadClip('master', masterClip.id, nextMasterUrl, masterClip.startTime, 0, nextDuration);
+      const resetMixer = { volume: 1.0, pan: 0, muted: false, solo: false };
+      const resetFx: DSPFxConfig = JSON.parse(JSON.stringify(DEFAULT_FX));
+      const coversWholeMaster = region.start <= 0.01 && region.end >= state.duration - 0.1;
+      const serverUndoPast: HistorySnapshot[] =
+        prevMasterTakeId && prevMasterTakeId !== result.take.id
+          ? [{ ...preMergeSnap, serverMasterTakeId: prevMasterTakeId }]
+          : [];
+      const mergedTakeIdsSet = new Set(takeIds);
+      const remainingTakes = [
+        ...project.takes,
+        ...get().takes.filter((t) => t.id.startsWith('paste-') && !mergedTakeIdsSet.has(t.id)),
+      ];
+      historyApplying = true;
+      try {
+        for (const take of takeCandidates) {
+          const id = take.id;
+          const track = get().tracks.find(track => track.id === id);
+          const refreshedTake = project.takes.find((t: Take) => t.id === id);
+          if (!track) continue;
+          if (!refreshedTake || refreshedTake.provenance?.mergedInto) get().removeTrack(id);
+          else if (refreshedTake) {
+            const shift = placements.find(item => item.takeId === id)!.shift;
+            const pendingClips = clips(refreshedTake, nextDuration).map(clip => ({ ...clip, origin: clip.startTime, startTime: clip.startTime + shift }));
+            dawEngine.disposeTrack(id);
+            set(current => ({ tracks: current.tracks.map(item => item.id === id ? { ...item, clips: pendingClips } : item) }));
+            for (const clip of pendingClips) await dawEngine.loadClip(id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+          }
+        }
+        for (const lane of laneTracksToMerge) {
+          get().toggleTrackMounted(lane.id, false);
+          get().resetTrackSculpt(lane.id);
+        }
+        set(current => {
+          const nextSectionEdits = coversWholeMaster
+            ? []
+            : trimSectionEditsForRange(current.sectionEdits, region.start, region.end, nextDuration);
+          return {
+            takes: remainingTakes,
+            commits: project.commits,
+            duration: nextDuration,
+            originalMasterUrl: nextMasterUrl || current.originalMasterUrl,
+            sectionEdits: nextSectionEdits,
+            sectionGain: 0,
+            sectionLow: 0,
+            sectionMid: 0,
+            sectionHigh: 0,
+            past: serverUndoPast,
+            future: [],
+            tracks: current.tracks.map(track =>
+              track.id === 'master' && nextMasterUrl
+                ? {
+                  ...track,
+                  activeTakeId: result.take.id,
+                  activeVersionTakeId: null,
+                  originalUrl: nextMasterUrl,
+                  volume: 1.0,
+                  pan: 0,
+                  muted: false,
+                  solo: false,
+                  mixer: resetMixer,
+                  fx: resetFx,
+                  sculpt: undefined,
+                  clips: [
+                    {
+                      id: 'clip-master',
+                      name: 'Master Output',
+                      url: nextMasterUrl,
+                      startTime: 0,
+                      offset: 0,
+                      duration: nextDuration,
+                    },
+                  ],
+                }
+                : track
+            ),
+            originals: subtractInterval(current.originals, region),
+            selectedTrackId: 'master',
+            isPlaying: false,
+          };
+        });
+        dawEngine.syncSectionEdits(get().sectionEdits);
+        dawEngine.updateTrackFx('master', resetFx);
+        dawEngine.updateTrackMixer('master', resetMixer);
+        const updatedMaster = get().tracks.find(track => track.id === 'master');
+        if (updatedMaster) {
+          dawEngine.syncTrackClips(updatedMaster);
+          dawEngine.applyTrackSculpt('master');
+        }
+        dawEngine.syncOriginals();
+        get().syncStems(project.stems);
+      } finally {
+        historyApplying = false;
       }
-      get().syncStems(project.stems);
+      if (nextMasterUrl) {
+        void extractPeaksFromUrl(nextMasterUrl, 256, 'high').catch(() => {});
+        await dawEngine.loadClip('master', 'clip-master', nextMasterUrl, 0, 0, nextDuration).catch(() => {});
+      }
       toast.success('Section merged');
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Could not merge the section'); }
     finally { if (get().songId === songId) set({ pendingTake: null }); }
@@ -3132,7 +4034,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     }
   },
 
-  activateTake: async (takeId, action = 'base') => {
+  activateTake: async (takeId, action = 'base', fromHistory = false) => {
     const target = get().takes.find(take => take.id === takeId);
     if (!target) return;
     if (action === 'merge' && !isLayerTake(target) && !isFullSongRemixTake(target) && isMasterTargetTake(target)) {
@@ -3140,6 +4042,8 @@ export const useDawStore = create<DAWState>((set, get) => ({
     }
     if ((action === 'base' && isBase(target, get().tracks, get().takes)) || get().pendingTake) return;
     const songId = get().songId;
+    const prevMasterTakeId = getActiveMasterTakeId(get());
+    const preSwitchSnap = captureHistorySnapshot(get());
     set({ pendingTake: takeId });
     try {
       const response = await api.fetch('/api/editing/activate', {
@@ -3153,34 +4057,113 @@ export const useDawStore = create<DAWState>((set, get) => ({
       const project = await history.json();
       if (get().songId !== songId) return;
       const nextMasterBase = project.takes.find((t: Take) => isMasterTargetTake(t) && t.is_active);
-      if (result.take?.provenance?.target === 'master' && nextMasterBase) {
-        const masterDuration = result.take?.provenance?.outputDuration ?? get().duration;
-        set(current => ({
-          duration: masterDuration,
-          tracks: current.tracks.map(track =>
-            track.id === 'master'
+      let loadedMasterUrl: string | null = null;
+      let loadedMasterDuration = get().duration;
+      let explicitDuration: number | null = null;
+      historyApplying = true;
+      try {
+        if ((isMasterTargetTake(result.take) || result.take?.task === 'text2music') && nextMasterBase) {
+          explicitDuration =
+            result.take?.provenance?.outputDuration ??
+            nextMasterBase.provenance?.outputDuration ??
+            null;
+          const cachedDur = readPeaks(nextMasterBase.url, 256)?.duration;
+          const masterDuration = explicitDuration ?? (cachedDur && cachedDur > 0 ? cachedDur : get().duration);
+          loadedMasterUrl = nextMasterBase.url;
+          loadedMasterDuration = masterDuration;
+          const resetMixer = { volume: 1.0, pan: 0, muted: false, solo: false };
+          const resetFx: DSPFxConfig = JSON.parse(JSON.stringify(DEFAULT_FX));
+          set(current => ({
+            duration: masterDuration,
+            originalMasterUrl: nextMasterBase.url || current.originalMasterUrl,
+            sectionEdits: [],
+            originals: [],
+            sectionGain: 0,
+            sectionLow: 0,
+            sectionMid: 0,
+            sectionHigh: 0,
+            ...(!fromHistory && prevMasterTakeId && prevMasterTakeId !== nextMasterBase.id
               ? {
-                ...track,
-                activeTakeId: nextMasterBase.id,
-                activeVersionTakeId: null,
-                originalUrl: nextMasterBase.url,
-                clips: track.clips.map((clip, idx) =>
-                  idx === 0 ? { ...clip, url: nextMasterBase.url, offset: 0, duration: masterDuration } : clip
+                  past: [...current.past.slice(-(MAX_HISTORY - 1)), { ...preSwitchSnap, serverMasterTakeId: prevMasterTakeId }],
+                  future: [],
+                }
+              : {}),
+            tracks: current.tracks.map(track =>
+              track.id === 'master'
+                ? {
+                  ...track,
+                  activeTakeId: nextMasterBase.id,
+                  activeVersionTakeId: null,
+                  originalUrl: nextMasterBase.url,
+                  volume: 1.0,
+                  pan: 0,
+                  muted: false,
+                  solo: false,
+                  mixer: resetMixer,
+                  fx: resetFx,
+                  sculpt: undefined,
+                  clips: [
+                    {
+                      id: 'clip-master',
+                      name: 'Master Output',
+                      url: nextMasterBase.url,
+                      startTime: 0,
+                      offset: 0,
+                      duration: masterDuration,
+                    },
+                  ],
+                }
+                : track
+            ),
+          }));
+          dawEngine.syncSectionEdits([]);
+          dawEngine.updateTrackFx('master', resetFx);
+          dawEngine.updateTrackMixer('master', resetMixer);
+          const updatedMaster = get().tracks.find(track => track.id === 'master');
+          if (updatedMaster) {
+            dawEngine.syncTrackClips(updatedMaster);
+            dawEngine.applyTrackSculpt('master');
+          }
+          dawEngine.syncOriginals();
+        }
+        set({ takes: project.takes, commits: project.commits, selectedTrackId: 'master', isPlaying: false });
+        dawEngine.stopAuditionTake();
+        if (get().tracks.some(track => track.id === target.id && track.activeTakeId === target.id)) get().removeTrack(target.id);
+        get().syncStems(project.stems);
+      } finally {
+        historyApplying = false;
+      }
+      if (loadedMasterUrl) {
+        void extractPeaksFromUrl(loadedMasterUrl, 256, 'high').catch(() => {});
+        await dawEngine.loadClip('master', 'clip-master', loadedMasterUrl, 0, 0, loadedMasterDuration).catch(() => {});
+        if (explicitDuration == null && get().songId === songId) {
+          const decoded = dawEngine.getClipAudioBuffer('master', 'clip-master');
+          if (decoded && decoded.duration > 0 && Math.abs(decoded.duration - get().duration) > 0.15) {
+            const exactDur = decoded.duration;
+            historyApplying = true;
+            try {
+              set((cur) => ({
+                duration: exactDur,
+                tracks: cur.tracks.map((tr) =>
+                  tr.id === 'master'
+                    ? {
+                        ...tr,
+                        clips: tr.clips.map((c, idx) => (idx === 0 ? { ...c, duration: exactDur } : c)),
+                      }
+                    : tr
                 ),
-              }
-              : track
-          ),
-        }));
-        const masterClip = get().tracks.find(track => track.id === 'master')?.clips[0];
-        if (masterClip) {
-          void dawEngine.loadClip('master', masterClip.id, nextMasterBase.url, masterClip.startTime, 0, masterDuration);
+              }));
+              const m = get().tracks.find((tr) => tr.id === 'master');
+              if (m) dawEngine.syncTrackClips(m);
+            } finally {
+              historyApplying = false;
+            }
+          }
         }
       }
-      set({ takes: project.takes, commits: project.commits, selectedTrackId: 'master', isPlaying: false });
-      dawEngine.stopAuditionTake();
-      if (get().tracks.some(track => track.id === target.id && track.activeTakeId === target.id)) get().removeTrack(target.id);
-      get().syncStems(project.stems);
-      toast.success(action === 'merge' ? 'Merged into track' : 'Base selected');
+      if (!fromHistory) {
+        toast.success(action === 'merge' ? 'Merged into track' : 'Base selected');
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Failed to select version');
     } finally { if (get().songId === songId) set({ pendingTake: null }); }
@@ -3190,6 +4173,18 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const target = get().takes.find(take => take.id === takeId);
     if (!target || get().pendingTake) return;
     if (target.is_active) { toast.error('Select another base before deleting this version'); return; }
+    if (target.id.startsWith('paste-')) {
+      get().pushHistory();
+      if (get().selectedTrackId === takeId) dawEngine.stopAuditionTake();
+      dawEngine.disposeTrack(takeId);
+      set(state => ({
+        takes: state.takes.filter(take => take.id !== takeId),
+        tracks: state.tracks.filter(track => track.id !== takeId),
+        selectedTrackId: state.selectedTrackId === takeId ? 'master' : state.selectedTrackId,
+        selection: null,
+      }));
+      return;
+    }
     const songId = get().songId;
     set({ pendingTake: takeId });
     try {
@@ -3207,24 +4202,53 @@ export const useDawStore = create<DAWState>((set, get) => ({
   },
 
   setCommits: (commits) => set({ commits }),
-  restoreSession: (commits) => {
+  restoreSession: (commits, interactive = false) => {
     const snapshot = commits.find(commit => Array.isArray(commit.timeline_snapshot?.tracks))?.timeline_snapshot;
     if (!snapshot) return;
+    if (interactive) {
+      get().pushHistory();
+    }
     const saved = retained(snapshot.tracks as DAWTrack[], get().takes);
     const current = get().tracks;
     const merged = current.map(track => {
       const restored = saved.find(item => item.id === track.id);
-      return restored ? { ...restored, clips: track.clips } : track;
+      if (!restored) return track;
+      const validRestoredClips =
+        interactive && Array.isArray(restored.clips) && restored.clips.length > 0
+          ? restored.clips
+          : track.clips;
+      return { ...restored, clips: validRestoredClips };
     });
     merged.push(...saved.filter(track => !current.some(item => item.id === track.id)));
     const tracks = consolidateCanonicalTracks(merged, true);
-    set({ tracks, originals: Array.isArray(snapshot.originals) ? snapshot.originals as { start: number; end: number }[] : [], ...(typeof snapshot.bpm === 'number' && snapshot.bpm > 0 ? { bpm: snapshot.bpm } : {}) });
-    for (const track of tracks) {
-      if (track.id === 'master') continue;
-      for (const clip of track.clips) if (clip.url) void dawEngine.loadClip(track.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
-    }
+    const nextBpm = typeof snapshot.bpm === 'number' && snapshot.bpm > 0 ? snapshot.bpm : get().bpm;
+    const rawSectionEdits = Array.isArray((snapshot as any).sectionEdits) ? (snapshot as any).sectionEdits : [];
+    const restoredSectionEdits: SectionEditRegion[] = rawSectionEdits
+      .filter((item: any) => item && item.region && typeof item.region.start === 'number' && typeof item.region.end === 'number' && item.region.end > item.region.start + 0.01)
+      .map((item: any) => {
+        sectionEditSeq += 1;
+        return {
+          id: typeof item.id === 'string' && item.id ? item.id : `sec-${Date.now().toString(36)}-${sectionEditSeq}`,
+          region: { start: item.region.start, end: item.region.end },
+          volume: typeof item.volume === 'number' ? item.volume : 1.0,
+          pan: typeof item.pan === 'number' ? item.pan : 0,
+          fx: item.fx ? structuredClone(item.fx) : JSON.parse(JSON.stringify(DEFAULT_FX)),
+          ...(item.sculpt ? { sculpt: structuredClone(item.sculpt) } : {}),
+        };
+      });
+    set({
+      tracks,
+      originals: Array.isArray(snapshot.originals) ? snapshot.originals as { start: number; end: number }[] : [],
+      bpm: nextBpm,
+      sectionEdits: restoredSectionEdits,
+    });
+    dawEngine.syncAllTracks(tracks, nextBpm);
+    dawEngine.syncSectionEdits(restoredSectionEdits);
+    dawEngine.applyTrackSculpt('master');
   },
   resetDaw: () => {
+    historySkipNextPassive = false;
+    lastPassivePushAt = 0;
     dawEngine.resetProject();
     set({
       songId: '',
@@ -3236,10 +4260,12 @@ export const useDawStore = create<DAWState>((set, get) => ({
       playhead: 0,
       duration: 60,
       bpm: 128,
+      bpmSource: 'unknown',
       loop: false,
       loopStart: 0,
       loopEnd: 30,
       selection: null,
+      sectionEdits: [],
       sectionGain: 0,
       sectionLow: 0,
       sectionMid: 0,
@@ -3251,6 +4277,9 @@ export const useDawStore = create<DAWState>((set, get) => ({
       legoContextTrackIds: [],
       takes: [],
       commits: [],
+      past: [],
+      future: [],
+      clipboard: null,
       pendingTake: null,
       pendingModalTrackId: null,
       sequencerSteps: {},
