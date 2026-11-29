@@ -361,6 +361,7 @@ export interface DAWState {
   playhead: number;
   duration: number;
   bpm: number;
+  bpmSource: 'unknown' | 'song' | 'user';
   keyScale?: string;
   stylePrompt?: string;
   lyrics?: string;
@@ -374,6 +375,7 @@ export interface DAWState {
 
   // Editing selection (range pincher)
   selection: { start: number; end: number } | null;
+  sectionEdits: SectionEditRegion[];
   sectionGain: number;
   sectionLow: number;
   sectionMid: number;
@@ -390,22 +392,43 @@ export interface DAWState {
   takes: Take[];
   commits: Commit[];
 
+  // Client-side Undo / Redo & Segment Clipboard
+  past: HistorySnapshot[];
+  future: HistorySnapshot[];
+  clipboard: ClipboardSegment | null;
+  pushHistory: () => void;
+  recordPassiveHistory: (previous: DAWState) => void;
+  clearHistory: () => void;
+  undo: () => boolean;
+  redo: () => boolean;
+  carveSelection: (trackId?: string) => boolean;
+  copySelection: (trackId?: string) => boolean;
+  cutSelection: (trackId?: string) => boolean;
+  pasteClipboard: (targetTime?: number, trackId?: string, overlay?: boolean) => boolean;
+  moveClip: (trackId: string, clipId: string, newStartTime: number) => void;
+
   // Actions
   initProject: (songId: string, songTitle: string, duration: number, masterUrl: string, project?: Pick<Project, 'stems' | 'takes' | 'commits' | 'session'>) => void;
   resetDaw: () => void;
   setPlaying: (isPlaying: boolean) => void;
   setPlayhead: (time: number) => void;
   setDuration: (duration: number) => void;
-  setBpm: (bpm: number) => void;
+  setBpm: (bpm: number, source?: 'unknown' | 'song' | 'user') => void;
   setLoop: (loop: boolean) => void;
   setLoopRange: (start: number, end: number) => void;
   setSnapToGrid: (snap: boolean) => void;
   setGridSnap: (grid: string) => void;
   setSelection: (selection: { start: number; end: number } | null) => void;
+  updateSectionMixer: (partial: Partial<Pick<SectionEditRegion, 'volume' | 'pan'>>) => void;
+  updateSectionFx: <K extends keyof DSPFxConfig>(fxKey: K, partial: Partial<DSPFxConfig[K]>) => void;
+  updateSectionSculpt: (updater: Partial<WaveSculptState> | ((prev: WaveSculptState) => WaveSculptState)) => void;
+  resetSectionEdit: (region?: { start: number; end: number }) => void;
+  resetMasterEdits: () => void;
+  mergeMasterEdits: () => Promise<void>;
   setSectionGain: (gain: number) => void;
   setSectionTone: (low: number, mid: number, high: number) => void;
   extractCurrentSection: (retry?: boolean) => Promise<Take | null>;
-  revertToOriginalMaster: () => void;
+  revertToOriginalMaster: () => Promise<void>;
   setSelectedTrackId: (trackId: string) => void;
   setActiveView: (view: DAWView) => void;
   setSculptMode: (mode: 'granular' | 'curve') => void;
@@ -465,11 +488,11 @@ export interface DAWState {
   toggleOriginal: (region: { start: number; end: number }) => void;
   mergeTakes: (takeIds: string[], region?: { start: number; end: number }) => Promise<void>;
   upsertTake: (take: Take) => void;
-  activateTake: (takeId: string, action?: 'base' | 'merge') => Promise<void>;
+  activateTake: (takeId: string, action?: 'base' | 'merge', fromHistory?: boolean) => Promise<void>;
   pendingTake: string | null;
   deleteTake: (takeId: string) => Promise<void>;
   setCommits: (commits: Commit[]) => void;
-  restoreSession: (commits: Commit[]) => void;
+  restoreSession: (commits: Commit[], interactive?: boolean) => void;
 }
 
 const STEM_COLORS: Record<string, string> = {
@@ -514,6 +537,191 @@ export const DEFAULT_FX: DSPFxConfig = {
   filter: { enabled: false, cutoff: 8000, resonance: 1.0, type: 'lowpass' },
   spatial: { enabled: false, azimuth: 0, elevation: 0, distance: 1 },
 };
+
+export function createDefaultSectionEdit(
+  region: { start: number; end: number },
+  id?: string,
+): SectionEditRegion {
+  sectionEditSeq += 1;
+  return {
+    id: id ?? `sec-${Date.now().toString(36)}-${sectionEditSeq}`,
+    region: {
+      start: Number(Math.max(0, region.start).toFixed(3)),
+      end: Number(Math.max(region.start, region.end).toFixed(3)),
+    },
+    volume: 1.0,
+    pan: 0,
+    fx: JSON.parse(JSON.stringify(DEFAULT_FX)),
+  };
+}
+
+export function isSectionEditMixerModified(sectionEdit?: SectionEditRegion | null): boolean {
+  if (!sectionEdit) return false;
+  return (
+    Math.abs((sectionEdit.volume ?? 1.0) - 1.0) > 0.015 ||
+    Math.abs(sectionEdit.pan ?? 0) > 0.015
+  );
+}
+
+export function isSectionEditFxModified(sectionEdit?: SectionEditRegion | null): boolean {
+  if (!sectionEdit) return false;
+  const fx = sectionEdit.fx;
+  const eqModified = Boolean(
+    fx?.eq?.enabled &&
+    (Math.abs(fx.eq.low) > 0.05 || Math.abs(fx.eq.mid) > 0.05 || Math.abs(fx.eq.high) > 0.05)
+  );
+  const dspModified = Boolean(
+    eqModified ||
+    fx?.compressor?.enabled ||
+    fx?.reverb?.enabled ||
+    fx?.delay?.enabled ||
+    fx?.distortion?.enabled ||
+    fx?.chorus?.enabled ||
+    fx?.filter?.enabled ||
+    fx?.spatial?.enabled
+  );
+  const sculptModified = Boolean(sectionEdit.sculpt && !isIdentityWaveSculpt(sectionEdit.sculpt));
+  return dspModified || sculptModified;
+}
+
+export function isSectionEditModified(sectionEdit?: SectionEditRegion | null): boolean {
+  return isSectionEditMixerModified(sectionEdit) || isSectionEditFxModified(sectionEdit);
+}
+
+export function findSectionEditForRegion(
+  sectionEdits: SectionEditRegion[],
+  region?: { start: number; end: number } | null,
+): SectionEditRegion | null {
+  if (!region || region.end <= region.start + 0.01 || sectionEdits.length === 0) return null;
+  const exact = sectionEdits.find(
+    (e) =>
+      Math.abs(e.region.start - region.start) <= 0.05 &&
+      Math.abs(e.region.end - region.end) <= 0.05,
+  );
+  if (exact) return exact;
+  const enclosing = sectionEdits.find(
+    (e) => e.region.start <= region.start + 0.05 && e.region.end >= region.end - 0.05,
+  );
+  return enclosing ?? null;
+}
+
+export function trimSectionEditsForRange(
+  sectionEdits: SectionEditRegion[],
+  cutStart: number,
+  cutEnd: number,
+  duration: number,
+): SectionEditRegion[] {
+  if (cutEnd <= cutStart + 0.01 || sectionEdits.length === 0) return sectionEdits;
+  const dur = duration > 0 ? duration : 60;
+  const result: SectionEditRegion[] = [];
+  for (const edit of sectionEdits) {
+    const { start, end } = edit.region;
+    if (end <= cutStart + 0.01 || start >= cutEnd - 0.01) {
+      result.push(edit);
+      continue;
+    }
+    if (start < cutStart - 0.05) {
+      const leftRegion = { start, end: Number(cutStart.toFixed(3)) };
+      const leftSculpt = edit.sculpt
+        ? {
+            ...structuredClone(edit.sculpt),
+            region: [
+              Math.max(0, Math.min(1, leftRegion.start / dur)),
+              Math.max(0, Math.min(1, leftRegion.end / dur)),
+            ] as [number, number],
+          }
+        : undefined;
+      result.push({
+        ...structuredClone(edit),
+        region: leftRegion,
+        ...(leftSculpt ? { sculpt: leftSculpt } : {}),
+      });
+    }
+    if (end > cutEnd + 0.05) {
+      sectionEditSeq += 1;
+      const rightRegion = { start: Number(cutEnd.toFixed(3)), end };
+      const rightSculpt = edit.sculpt
+        ? {
+            ...structuredClone(edit.sculpt),
+            region: [
+              Math.max(0, Math.min(1, rightRegion.start / dur)),
+              Math.max(0, Math.min(1, rightRegion.end / dur)),
+            ] as [number, number],
+          }
+        : undefined;
+      result.push({
+        ...structuredClone(edit),
+        id: `sec-${Date.now().toString(36)}-${sectionEditSeq}`,
+        region: rightRegion,
+        ...(rightSculpt ? { sculpt: rightSculpt } : {}),
+      });
+    }
+  }
+  return result.sort((a, b) => a.region.start - b.region.start);
+}
+
+function upsertSectionEdit(
+  sectionEdits: SectionEditRegion[],
+  selection: { start: number; end: number },
+  duration: number,
+  updater: (base: SectionEditRegion) => SectionEditRegion,
+): SectionEditRegion[] {
+  const start = Number(Math.max(0, selection.start).toFixed(3));
+  const end = Number(Math.max(start, selection.end).toFixed(3));
+  if (end <= start + 0.01) return sectionEdits;
+  const dur = duration > 0 ? duration : 60;
+
+  const exactIdx = sectionEdits.findIndex(
+    (e) => Math.abs(e.region.start - start) <= 0.05 && Math.abs(e.region.end - end) <= 0.05,
+  );
+  if (exactIdx >= 0) {
+    const existing = structuredClone(sectionEdits[exactIdx]);
+    const updated = updater({
+      ...existing,
+      region: { start, end },
+    });
+    const next = [...sectionEdits];
+    if (isSectionEditModified(updated)) {
+      next[exactIdx] = updated;
+    } else {
+      next.splice(exactIdx, 1);
+    }
+    return next.sort((a, b) => a.region.start - b.region.start);
+  }
+
+  const enclosing = sectionEdits.find(
+    (e) => e.region.start <= start + 0.05 && e.region.end >= end - 0.05,
+  );
+  const seedBase: SectionEditRegion = enclosing
+    ? (() => {
+        const cloned = structuredClone(enclosing);
+        sectionEditSeq += 1;
+        return {
+          ...cloned,
+          id: `sec-${Date.now().toString(36)}-${sectionEditSeq}`,
+          region: { start, end },
+          ...(cloned.sculpt
+            ? {
+                sculpt: {
+                  ...cloned.sculpt,
+                  region: [
+                    Math.max(0, Math.min(1, start / dur)),
+                    Math.max(0, Math.min(1, end / dur)),
+                  ] as [number, number],
+                },
+              }
+            : {}),
+        };
+      })()
+    : createDefaultSectionEdit({ start, end });
+
+  const updated = updater(seedBase);
+  const trimmed = trimSectionEditsForRange(sectionEdits, start, end, dur);
+  if (isSectionEditModified(updated)) {
+    trimmed.push(updated);
+  }
+  return trimmed.sort((a, b) => a.region.start - b.region.start);
+}
 
 export function isTrackMixerModified(track?: DAWTrack | null): boolean {
   if (!track) return false;
