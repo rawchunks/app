@@ -90,3 +90,199 @@ export function getDawShortcutGroups(): ShortcutGroup[] {
     },
   ];
 }
+
+function hasOpenModal(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(
+    document.querySelector(
+      '.modal-overlay:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]):not(.board-vault-popover), [role="alertdialog"]:not([aria-hidden="true"])',
+    ),
+  );
+}
+
+export function isTextInputTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.tagName !== 'string') return false;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = (el as HTMLInputElement).type?.toLowerCase() || 'text';
+    return type !== 'range' && type !== 'button' && type !== 'checkbox' && type !== 'radio';
+  }
+  return Boolean(el.isContentEditable);
+}
+
+/**
+ * Central DAW keyboard shortcut dispatcher.
+ * Crucially NEVER locks out shortcuts when a toolbar <button> retains focus.
+ */
+export function dispatchDawShortcut(
+  e: KeyboardEvent,
+  handlers: DawShortcutHandlers,
+): boolean {
+  if (e.defaultPrevented || e.isComposing) return false;
+  const el = e.target as HTMLElement | null;
+  if (el?.closest?.('[data-guide-navigation]')) return false;
+  if (isTextInputTarget(e.target)) return false;
+
+  const mod = e.metaKey || e.ctrlKey;
+  const key = e.key;
+  const lower = key.toLowerCase();
+
+  // Shortcuts help toggle works unless another modal is open (handled by Escape inside modal)
+  if ((key === '?' && !mod && !e.altKey) || (mod && !e.altKey && (key === '/' || e.code === 'Slash'))) {
+    e.preventDefault();
+    handlers.onToggleHelp();
+    return true;
+  }
+
+  if (hasOpenModal()) return false;
+
+  // Modifier shortcuts (Cmd/Ctrl + ...) always take priority even when buttons/sliders have focus
+  if (mod && !e.altKey) {
+    if (lower === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) handlers.onRedo();
+      else handlers.onUndo();
+      return true;
+    }
+    if (lower === 'y' && !e.shiftKey) {
+      e.preventDefault();
+      handlers.onRedo();
+      return true;
+    }
+    if (lower === 'x' && !e.shiftKey) {
+      if (handlers.hasSelection()) {
+        e.preventDefault();
+        handlers.onCut();
+        return true;
+      }
+      return false;
+    }
+    if (lower === 'c' && !e.shiftKey) {
+      const docSelection = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+      if (!docSelection && handlers.hasSelection()) {
+        e.preventDefault();
+        handlers.onCopy();
+        return true;
+      }
+      return false;
+    }
+    if (lower === 'v') {
+      if (handlers.hasClipboard()) {
+        e.preventDefault();
+        handlers.onPaste(e.shiftKey);
+        return true;
+      }
+      return false;
+    }
+    if (lower === 'd' && !e.shiftKey) {
+      if (handlers.hasSelection()) {
+        e.preventDefault();
+        handlers.onDelete();
+        return true;
+      }
+      return false;
+    }
+    if (lower === 's' && !e.shiftKey) {
+      e.preventDefault();
+      handlers.onSave();
+      return true;
+    }
+    if (lower === 'a' && !e.shiftKey) {
+      e.preventDefault();
+      handlers.onSelectAll();
+      return true;
+    }
+    return false;
+  }
+
+  if (e.altKey || mod) return false;
+
+  // Don't hijack navigation inside open menus / listboxes / sliders
+  const inMenu = Boolean(el?.closest?.('[role="menu"], [role="listbox"]'));
+  if (inMenu) return false;
+
+  const isRangeOrSlider =
+    (el?.tagName === 'INPUT' && (el as HTMLInputElement).type === 'range') ||
+    el?.getAttribute?.('role') === 'slider';
+
+  if (e.code === 'Space') {
+    if (el?.tagName === 'A' || el?.getAttribute?.('role') === 'tab' || isRangeOrSlider) {
+      return false;
+    }
+    e.preventDefault();
+    if (e.shiftKey) handlers.onAuditionSelection();
+    else handlers.onTogglePlay();
+    return true;
+  }
+
+  if (key === 'Delete' || key === 'Backspace') {
+    if (handlers.hasSelection()) {
+      e.preventDefault();
+      handlers.onDelete();
+      return true;
+    }
+    return false;
+  }
+
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    if (isRangeOrSlider) return false;
+    e.preventDefault();
+    handlers.onNudgePlayhead(key === 'ArrowLeft' ? -1 : 1, e.shiftKey);
+    return true;
+  }
+
+  if (lower === 'l') {
+    e.preventDefault();
+    handlers.onToggleLoop();
+    return true;
+  }
+
+  if (key === 'Home' || key === '0') {
+    e.preventDefault();
+    handlers.onReturnToZero();
+    return true;
+  }
+
+  if (lower === 'm') {
+    e.preventDefault();
+    handlers.onToggleMute();
+    return true;
+  }
+
+  if (lower === 's') {
+    e.preventDefault();
+    handlers.onToggleSolo();
+    return true;
+  }
+
+  if (lower === 'r') {
+    if (handlers.hasSelection()) {
+      e.preventDefault();
+      handlers.onEditSection();
+      return true;
+    }
+    return false;
+  }
+
+  if (key === '[' || key === ']' || key === '{' || key === '}') {
+    if (handlers.hasSelection()) {
+      e.preventDefault();
+      handlers.onNudgeSelection(key === '[' || key === '{' ? -1 : 1, e.shiftKey);
+      return true;
+    }
+    return false;
+  }
+
+  if (key === 'Escape') {
+    if (handlers.hasSelection()) {
+      e.preventDefault();
+      handlers.onClearSelection();
+      return true;
+    }
+    return false;
+  }
+
+  return false;
+}
