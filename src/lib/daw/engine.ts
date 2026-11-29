@@ -121,9 +121,7 @@ export function computeTakeMakeupGain(
   return Math.max(1.0, Math.min(2.5, ratio, maxPeakSafe));
 }
 
-export interface TrackAudioNodes {
-  input: Tone.Gain;
-  source?: Tone.Gain;
+interface FxChainContainer {
   eq: Tone.EQ3;
   filter: Tone.Filter;
   sectionGain?: Tone.Gain;
@@ -134,6 +132,15 @@ export interface TrackAudioNodes {
   compressor?: Tone.Compressor;
   panner3d?: Tone.Panner3D;
   fxChainSignature?: string;
+  spatialState?: DSPFxConfig['spatial'];
+  panner: Tone.Panner;
+}
+
+export interface TrackAudioNodes extends FxChainContainer {
+  input: Tone.Gain;
+  source?: Tone.Gain;
+  dryGate?: Tone.Gain;
+  makeupGain?: Tone.Gain;
   lastSynthSound?: string;
   lastPan?: number;
   lastFilterType?: string;
@@ -141,8 +148,6 @@ export interface TrackAudioNodes {
   lastRoomWet?: number;
   lastDelayWet?: number;
   pendingReverbInit?: boolean;
-  spatialState?: DSPFxConfig['spatial'];
-  panner: Tone.Panner;
   volume: Tone.Volume;
   meter: Tone.Meter;
   players: Map<string, Tone.Player>;
@@ -157,6 +162,13 @@ export interface TrackAudioNodes {
     crash: Tone.MetalSynth;
     disposeAll?: () => void;
   };
+}
+
+interface SectionAudioNodes extends FxChainContainer {
+  input: Tone.Gain;
+  volume: Tone.Volume;
+  wetGate: Tone.Gain;
+  meter: Tone.Meter;
 }
 
 interface ClipLoadEntry {
@@ -177,6 +189,9 @@ class DAWEngine {
   private trackNodes = new Map<string, TrackAudioNodes>();
   private masterCompressor: Tone.Compressor | null = null;
   private masterLimiter: Tone.Limiter | null = null;
+  private commitUnityBus: Tone.Gain | null = null;
+  private sectionNodesMap = new Map<string, SectionAudioNodes>();
+  private sectionScheduleIds: number[] = [];
   private sequencerScheduleIds = new Map<string, number>();
   private strudelScheduleIds = new Map<string, number>();
   private strudelScheduledKeys = new Map<string, string>();
@@ -204,6 +219,11 @@ class DAWEngine {
   private lastMasterSegmentsKey = '';
   private loading = new Map<string, Promise<void>>();
   private clipLoads = new Map<string, ClipLoadEntry>();
+  private decodedBuffersByUrl = new Map<string, AudioBuffer>();
+  private lastSyncedClipSig = new Map<string, string>();
+  private lastSyncedFxSig = new Map<string, string>();
+  private lastSyncedMixerSig = new Map<string, string>();
+  private lastSyncedSculptSig = new Map<string, string>();
   private sculptWorkingBuffers = new Map<string, AudioBuffer>();
   private sculptTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private sculptDirtyRanges = new Map<string, [number, number] | null>();
@@ -211,20 +231,26 @@ class DAWEngine {
   private transportStartId = 0;
   private project = 0;
 
-  constructor(private offline = false) {
+  constructor(private offline = false, private commitMode = false) {
     if (!offline) bus.registerDaw(() => {
       this.pauseTransport();
     });
   }
 
   private get isToneReady(): boolean {
-    if (typeof window === 'undefined' && typeof globalThis.AudioContext === 'undefined') {
+    if (typeof window === 'undefined' || typeof globalThis.AudioContext === 'undefined') {
       return false;
     }
     return this.isInitialized || this.offline || typeof OfflineAudioContext === 'undefined';
   }
 
-  private ensureMasterBus(): Tone.Compressor {
+  private ensureMasterBus(): Tone.ToneAudioNode {
+    if (this.commitMode) {
+      if (!this.commitUnityBus) {
+        this.commitUnityBus = new Tone.Gain(1).toDestination();
+      }
+      return this.commitUnityBus;
+    }
     if (!this.masterCompressor) {
       this.masterCompressor = new Tone.Compressor({
         threshold: -12,
@@ -244,7 +270,8 @@ class DAWEngine {
   }
 
   private getEffectiveClipSculpt(trackId: string, clipId: string): WaveSculptState | undefined {
-    const tracks = useDawStore.getState().tracks;
+    const state = useDawStore.getState();
+    const tracks = state.tracks;
     const track = tracks.find((t) => t.id === trackId);
     const clip = track?.clips?.find((c) => c.id === clipId);
     const ownSculpt =
@@ -254,12 +281,53 @@ class DAWEngine {
         ? track.sculpt
         : undefined;
     if (trackId === 'master') {
-      return ownSculpt;
+      let composedMaster: WaveSculptState | undefined = ownSculpt;
+      for (const edit of state.sectionEdits) {
+        if (edit.sculpt && !isIdentityWaveSculpt(edit.sculpt)) {
+          composedMaster = composeWaveSculpts(composedMaster, edit.sculpt);
+        }
+      }
+      return composedMaster && !isIdentityWaveSculpt(composedMaster) ? composedMaster : undefined;
     }
     const masterTrack = tracks.find((t) => t.id === 'master');
     const masterSculpt = getTrackOwnSculpt(masterTrack);
     const composed = composeWaveSculpts(masterSculpt, ownSculpt);
     return composed && !isIdentityWaveSculpt(composed) ? composed : undefined;
+  }
+
+  private getMasterReferenceBuffer(): AudioBuffer | undefined {
+    const masterClipEntry = this.clipLoads.get('master:clip-master');
+    if (masterClipEntry?.buffer) return masterClipEntry.buffer;
+    for (const [k, entry] of this.clipLoads.entries()) {
+      if (k.startsWith('master:') && entry.buffer) return entry.buffer;
+    }
+    const masterTrack = useDawStore.getState().tracks.find((t) => t.id === 'master');
+    const url = masterTrack?.originalUrl ?? masterTrack?.clips[0]?.url;
+    if (!url) return undefined;
+    return this.decodedBuffersByUrl.get(url) ?? getCachedDecodedAudioBuffer(url) ?? undefined;
+  }
+
+  private calibrateTakeMakeupGain(trackId: string) {
+    if (trackId === 'master' || trackId.startsWith('paste-')) return;
+    const track = useDawStore.getState().tracks.find((t) => t.id === trackId);
+    if (!track || !track.activeTakeId || track.id !== track.activeTakeId) return;
+    const nodes = this.trackNodes.get(trackId);
+    if (!nodes?.makeupGain) return;
+    const masterBuf = this.getMasterReferenceBuffer();
+    if (!masterBuf) return;
+    const firstClip = track.clips[0];
+    if (!firstClip) return;
+    const takeEntry = this.clipLoads.get(`${trackId}:${firstClip.id}`);
+    const takeBuf = takeEntry?.buffer ?? this.decodedBuffersByUrl.get(firstClip.url);
+    if (!takeBuf) return;
+    const gain = computeTakeMakeupGain(
+      takeBuf,
+      masterBuf,
+      firstClip.startTime,
+      firstClip.offset,
+      firstClip.duration
+    );
+    nodes.makeupGain.gain.value = gain;
   }
 
   private safeDisposePlayer(player?: Tone.Player) {
@@ -310,16 +378,19 @@ class DAWEngine {
     return created;
   }
 
-  private resolveClipOffset(bufferDuration: number, offset = 0, duration?: number): number {
-    const rawOffset = Math.max(0, offset || 0);
-    if (!(bufferDuration > 0) || rawOffset === 0) return rawOffset;
-    if (duration !== undefined && duration > 0 && bufferDuration <= duration + 0.5) {
-      return 0;
-    }
-    if (rawOffset >= bufferDuration - 0.05) {
-      return 0;
-    }
-    return rawOffset;
+  private resolveClipOffset(bufferDuration: number, offset = 0, _duration?: number): number {
+    return resolveClipOffset(bufferDuration, offset);
+  }
+
+  private hasClipEdits(track: DAWTrack | undefined, totalDuration: number): boolean {
+    if (!track || !Array.isArray(track.clips)) return false;
+    if (track.clips.length === 0) return Boolean(track.originalUrl);
+    if (track.clips.length > 1) return true;
+    const only = track.clips[0];
+    if (!only) return false;
+    if ((only.startTime || 0) > 0.02 || (only.offset || 0) > 0.02) return true;
+    if (totalDuration > 0 && only.duration > 0 && only.duration < totalDuration - 0.1) return true;
+    return false;
   }
 
   private attachClipPlayer(
@@ -356,6 +427,15 @@ class DAWEngine {
 
     const effectiveOffset = this.resolveClipOffset(effectiveBuffer?.duration ?? 0, offset, duration);
     const nodes = this.getOrCreateTrackNodes(trackId);
+    if (trackId === 'master') {
+      for (const t of useDawStore.getState().tracks) {
+        if (t.activeTakeId && t.id === t.activeTakeId) {
+          this.calibrateTakeMakeupGain(t.id);
+        }
+      }
+    } else {
+      this.calibrateTakeMakeupGain(trackId);
+    }
     const existing = nodes.players.get(clipId);
     if (
       existing &&
@@ -363,7 +443,10 @@ class DAWEngine {
       existing.buffer &&
       typeof existing.buffer.set === 'function'
     ) {
-      existing.buffer.set(effectiveBuffer);
+      const currentRawBuf = typeof (existing.buffer as any).get === 'function' ? (existing.buffer as any).get() : null;
+      if (currentRawBuf !== effectiveBuffer) {
+        existing.buffer.set(effectiveBuffer);
+      }
       if (existing.buffer.loaded || (existing as any).loaded) {
         const activeSources: Set<any> | undefined = (existing as any)._activeSources;
         if (activeSources && typeof activeSources.forEach === 'function') {
