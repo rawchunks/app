@@ -180,3 +180,52 @@ export function pasteClipsAt(
 
   return [...base, ...pasted].sort((a, b) => a.startTime - b.startTime);
 }
+
+/**
+ * Computes empty silence-hole intervals across [0, totalDuration] where no clip exists.
+ */
+export function computeSilenceGaps(
+  clips: Array<{ startTime: number; duration: number }>,
+  totalDuration: number,
+): SilenceGap[] {
+  if (!(totalDuration > 0)) return [];
+  if (clips.length === 0) {
+    return [{ start: 0, end: totalDuration }];
+  }
+
+  const intervals = clips
+    .filter((c) => Number.isFinite(c.startTime) && Number.isFinite(c.duration) && c.duration > 0)
+    .map((c) => ({
+      start: Math.max(0, c.startTime),
+      end: Math.min(totalDuration, c.startTime + c.duration),
+    }))
+    .filter((i) => i.end > i.start)
+    .sort((a, b) => a.start - b.start);
+
+  if (intervals.length === 0) {
+    return [{ start: 0, end: totalDuration }];
+  }
+
+  const merged: SilenceGap[] = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.start <= last.end + EPS) {
+      last.end = Math.max(last.end, iv.end);
+    } else {
+      merged.push({ ...iv });
+    }
+  }
+
+  const gaps: SilenceGap[] = [];
+  let cursor = 0;
+  for (const iv of merged) {
+    if (iv.start - cursor > 0.04) {
+      gaps.push({ start: cursor, end: iv.start });
+    }
+    cursor = Math.max(cursor, iv.end);
+  }
+  if (totalDuration - cursor > 0.04) {
+    gaps.push({ start: cursor, end: totalDuration });
+  }
+  return gaps;
+}
