@@ -131,6 +131,59 @@ function captureHistorySnapshot(state: DAWState): HistorySnapshot {
   };
 }
 
+function syncLocalSnapshotAfterServerSwitch(
+  snap: HistorySnapshot,
+  getState: () => DAWState,
+  setState: (partial: Partial<DAWState>) => void,
+) {
+  const cur = getState();
+  const hadLocalPaste = cur.tracks.some((t) => t.id.startsWith('paste-')) || cur.takes.some((t) => t.id.startsWith('paste-'));
+  const hasLocalPasteRestore = (snap.localTakes?.length ?? 0) > 0;
+  const hasSectionEditsRestore = (snap.sectionEdits?.length ?? 0) > 0 || cur.sectionEdits.length > 0;
+  if (!hadLocalPaste && !hasLocalPasteRestore && !hasSectionEditsRestore) return;
+  historyApplying = true;
+  try {
+    const localTakes = structuredClone(snap.localTakes ?? []);
+    const localIds = new Set(localTakes.map((t) => t.id));
+    const restoredLocalTracks = cloneTracksSafe(snap.tracks).filter((t) => localIds.has(t.id));
+    for (const stale of cur.tracks) {
+      if (stale.id.startsWith('paste-') && !localIds.has(stale.id)) {
+        dawEngine.disposeTrack(stale.id);
+      }
+    }
+    const restoredSectionEdits = structuredClone(snap.sectionEdits ?? []);
+    const localOriginals = hasLocalPasteRestore
+      ? mergeIntervals(snap.originals).filter((r) =>
+          restoredLocalTracks.some((t) =>
+            !(t.mixer?.muted ?? t.muted) &&
+            t.clips.some((c) => c.startTime < r.end && c.startTime + c.duration > r.start),
+          ),
+        )
+      : [];
+    const nextTracks = [
+      ...cur.tracks.filter((t) => !t.id.startsWith('paste-')),
+      ...restoredLocalTracks,
+    ];
+    setState({
+      takes: [...cur.takes.filter((t) => !t.id.startsWith('paste-')), ...localTakes],
+      tracks: nextTracks,
+      originals: localOriginals,
+      sectionEdits: restoredSectionEdits,
+    });
+    for (const lt of restoredLocalTracks) {
+      dawEngine.syncTrackClips(lt);
+      dawEngine.updateTrackMixer(lt.id, lt.mixer as any);
+    }
+    dawEngine.syncOriginals();
+    dawEngine.syncSectionEdits(restoredSectionEdits);
+    if (restoredSectionEdits.some((e) => Boolean(e.sculpt)) || cur.sectionEdits.some((e) => Boolean(e.sculpt))) {
+      dawEngine.applyTrackSculpt('master');
+    }
+  } finally {
+    historyApplying = false;
+  }
+}
+
 export type { AlignedLine, AlignedWord, LyricsAlignment };
 
 export type TrackType = 'stem' | 'sample' | 'sequencer' | 'pianoroll' | 'strudel';
