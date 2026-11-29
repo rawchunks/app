@@ -138,3 +138,45 @@ export function copyClipsInRange(
     clips: extracted,
   };
 }
+
+/**
+ * Builds overlay clips positioned at targetTime for non-destructive layering on top.
+ */
+export function buildPastedLayerClips(
+  clipboard: ClipboardSegment,
+  targetTime: number,
+): DAWClip[] {
+  const safeTarget = Math.max(0, Number(targetTime.toFixed(4)));
+  return clipboard.clips.map((clip) => {
+    const start = Number((safeTarget + clip.startTime).toFixed(4));
+    return {
+      ...stripClipBuffer(clip as DAWClip),
+      id: nextClipId(clip.id, 'P'),
+      startTime: start,
+      origin: start,
+      offset: Number(clip.offset.toFixed(4)),
+      duration: Number(clip.duration.toFixed(4)),
+    };
+  });
+}
+
+/**
+ * Pastes a clipboard segment at targetTime. Defaults to non-destructive overlay (layering on top
+ * without removing underlying clips); pass overwrite = true only for explicit destructive splice.
+ */
+export function pasteClipsAt(
+  existingClips: DAWClip[],
+  clipboard: ClipboardSegment,
+  targetTime: number,
+  overwrite = false,
+): DAWClip[] {
+  const safeTarget = Math.max(0, Number(targetTime.toFixed(4)));
+  const pasteEnd = Number((safeTarget + clipboard.duration).toFixed(4));
+  const base = overwrite
+    ? carveClips(existingClips, safeTarget, pasteEnd)
+    : existingClips.map((c) => ({ ...c }));
+
+  const pasted = buildPastedLayerClips(clipboard, safeTarget);
+
+  return [...base, ...pasted].sort((a, b) => a.startTime - b.startTime);
+}
