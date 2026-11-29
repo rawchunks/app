@@ -1,37 +1,51 @@
+export type Side = 'top' | 'bottom' | 'left' | 'right';
+export type Align = 'center' | 'start' | 'end';
+
 export interface PopoverOptions {
-  /** Which side of the anchor the popover prefers before flipping. */
-  placement?: 'top' | 'bottom';
-  /** Horizontal relationship to the anchor. */
-  align?: 'center' | 'start' | 'end';
-  /** Gap between anchor edge and popover. */
+  /** Preferred side of the anchor before flipping to the opposite side. */
+  placement?: Side;
+  /** Cross-axis alignment relative to the anchor. */
+  align?: Align;
+  /** Gap between anchor edge and floating layer in pixels. */
   gap?: number;
-  /** Viewport edge padding the popover must respect. */
+  /** Minimum margin kept from every viewport edge in pixels. */
   padding?: number;
+  /** Optional minimum width derived from the anchor. */
+  matchAnchorWidth?: boolean;
   fallbackWidth?: number;
   fallbackHeight?: number;
+  /** Optional explicit viewport dimensions (for deterministic tests or visualViewport). */
+  viewport?: { width: number; height: number };
 }
 
 export interface PopoverPosition {
   top: number;
   left: number;
+  maxHeight: number;
+  maxWidth: number;
+  placement: Side;
+  minWidth?: number;
+}
+
+export interface RectLike {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
 }
 
 /**
- * Single source of truth for anchoring a floating layer to a trigger and
- * keeping it inside the viewport. Shared by the DAW Tooltip (top/center) and
- * the Select dropdown (bottom/start|end) so positioning is never rebuilt.
- *
- * `left` follows the `align` contract: for `center` it is the popover's centre
- * x (pair with `transform: translateX(-50%)`); for `start`/`end` it is the
- * popover's left edge.
+ * Pure 4-side viewport-clamping geometry shared by Popover, Select, and Tooltip.
+ * Flips to the opposite side when the preferred side overflows and the opposite
+ * side has more room, then clamps cleanly inside the viewport bounds.
  */
-export function computePopoverPosition(
-  anchor: HTMLElement | null,
-  content: HTMLElement | null,
+export function computeRectPosition(
+  rect: RectLike,
+  contentSize: { width: number; height: number },
   opts: PopoverOptions = {},
 ): PopoverPosition | null {
-  if (!anchor || !content) return null;
-  const rect = anchor.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) return null;
 
   const {
@@ -39,35 +53,102 @@ export function computePopoverPosition(
     align = 'start',
     gap = 8,
     padding = 12,
+    matchAnchorWidth = false,
     fallbackWidth = 220,
     fallbackHeight = 44,
+    viewport = typeof window !== 'undefined'
+      ? {
+          width: window.visualViewport?.width ?? window.innerWidth,
+          height: window.visualViewport?.height ?? window.innerHeight,
+        }
+      : { width: 1440, height: 900 },
   } = opts;
 
-  const width = content.offsetWidth || fallbackWidth;
-  const height = content.offsetHeight || fallbackHeight;
+  const vw = Math.max(160, viewport.width);
+  const vh = Math.max(160, viewport.height);
+  const maxWidth = Math.max(120, vw - padding * 2);
+  const rawWidth = Math.max(
+    contentSize.width || fallbackWidth,
+    matchAnchorWidth ? rect.width : 0,
+  );
+  const width = Math.min(rawWidth, maxWidth);
+  const height = contentSize.height || fallbackHeight;
 
-  let top = placement === 'top' ? rect.top - height - gap : rect.bottom + gap;
-  if (placement === 'top' && top < padding) top = rect.bottom + gap;
-  if (placement === 'bottom' && top + height > window.innerHeight - padding) {
-    top = rect.top - height - gap;
-  }
+  const spaceAbove = Math.max(0, rect.top - padding - gap);
+  const spaceBelow = Math.max(0, vh - rect.bottom - padding - gap);
+  const spaceLeft = Math.max(0, rect.left - padding - gap);
+  const spaceRight = Math.max(0, vw - rect.right - padding - gap);
 
-  let left: number;
-  if (align === 'center') {
-    left = rect.left + rect.width / 2;
-    const half = width / 2;
-    if (left - half < padding) left = padding + half;
-    else if (left + half > window.innerWidth - padding) left = window.innerWidth - padding - half;
-  } else if (align === 'end') {
-    left = rect.right - width;
-    if (left < padding) left = padding;
-    else if (left + width > window.innerWidth - padding) left = window.innerWidth - padding - width;
+  let resolved: Side = placement;
+  let top = 0;
+  let left = 0;
+  let maxHeight = Math.max(120, vh - padding * 2);
+
+  if (placement === 'top' || placement === 'bottom') {
+    if (placement === 'top' && height > spaceAbove && spaceBelow > spaceAbove) {
+      resolved = 'bottom';
+    } else if (placement === 'bottom' && height > spaceBelow && spaceAbove > spaceBelow) {
+      resolved = 'top';
+    }
+
+    const availableVertical = resolved === 'top' ? spaceAbove : spaceBelow;
+    maxHeight = Math.max(96, Math.min(vh - padding * 2, availableVertical));
+    const effectiveHeight = Math.min(height, maxHeight);
+
+    top = resolved === 'top'
+      ? rect.top - effectiveHeight - gap
+      : rect.bottom + gap;
+    top = Math.max(padding, Math.min(top, vh - effectiveHeight - padding));
+
+    if (align === 'center') {
+      left = rect.left + rect.width / 2 - width / 2;
+    } else if (align === 'end') {
+      left = rect.right - width;
+    } else {
+      left = rect.left;
+    }
+    left = Math.max(padding, Math.min(left, vw - width - padding));
   } else {
-    left = rect.left;
-    if (left < padding) left = padding;
-    else if (left + width > window.innerWidth - padding) left = window.innerWidth - padding - width;
+    if (placement === 'left' && width > spaceLeft && spaceRight > spaceLeft) {
+      resolved = 'right';
+    } else if (placement === 'right' && width > spaceRight && spaceLeft > spaceRight) {
+      resolved = 'left';
+    }
+
+    const effectiveHeight = Math.min(height, maxHeight);
+    left = resolved === 'left' ? rect.left - width - gap : rect.right + gap;
+    left = Math.max(padding, Math.min(left, vw - width - padding));
+
+    if (align === 'center') {
+      top = rect.top + rect.height / 2 - effectiveHeight / 2;
+    } else if (align === 'end') {
+      top = rect.bottom - effectiveHeight;
+    } else {
+      top = rect.top;
+    }
+    top = Math.max(padding, Math.min(top, vh - effectiveHeight - padding));
   }
 
-  top = Math.max(padding, Math.min(top, window.innerHeight - height - padding));
-  return { top, left };
+  return {
+    top: Math.round(top),
+    left: Math.round(left),
+    maxHeight: Math.round(maxHeight),
+    maxWidth: Math.round(maxWidth),
+    placement: resolved,
+    minWidth: matchAnchorWidth ? Math.round(Math.min(rect.width, maxWidth)) : undefined,
+  };
+}
+
+export function computePopoverPosition(
+  anchor: HTMLElement | null,
+  content: HTMLElement | null,
+  opts: PopoverOptions = {},
+): PopoverPosition | null {
+  if (!anchor || !content) return null;
+  const rect = anchor.getBoundingClientRect();
+  return computeRectPosition(
+    rect,
+    { width: content.offsetWidth, height: content.offsetHeight },
+    opts,
+  );
 }
