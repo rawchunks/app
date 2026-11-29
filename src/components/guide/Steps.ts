@@ -87,8 +87,8 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   },
   "S6": {
     "id": "S6",
-    "title": "Choose Fast or Master",
-    "description": "Choose a generation mode. Its price is shown beside the name.",
+    "title": "Choose generation mode",
+    "description": "Choose a generation mode. Its credit price is shown beside the name.",
     "target": "studio.model-menu",
     "owner": "studio"
   },
@@ -109,7 +109,7 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "W1": {
     "id": "W1",
     "title": "Your songs",
-    "description": "Open MY SONGS for your tracks. Licenses, albums and voices have their own sections below.",
+    "description": "Browse your tracks in MY SONGS. Scroll or tap stages for Licenses, Albums, Playlists and Voices.",
     "target": "workspace.songs-heading",
     "owner": "workspace"
   },
@@ -451,14 +451,14 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "K1": {
     "id": "K1",
     "title": "Your songs",
-    "description": "Open MY SONGS for your tracks. Licenses, albums and voices have their own sections below.",
+    "description": "Browse your tracks in MY SONGS. Scroll or tap stages for Licenses, Albums, Playlists and Voices.",
     "target": "workspace.songs-heading",
     "owner": "workspace"
   },
   "K2": {
     "id": "K2",
     "title": "Your licenses",
-    "description": "MY LICENSES holds tracks you licensed. Use AUDIO EDITOR on a licensed copy to make your remix.",
+    "description": "MY LICENSES holds tracks you licensed. Open AUDIO EDITOR on a licensed copy to start a remix.",
     "target": "workspace.licenses-heading",
     "owner": "workspace"
   },
@@ -744,7 +744,7 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "N1": {
     "id": "N1",
     "title": "Open Code",
-    "description": "Open the full REPL to write a Strudel pattern.",
+    "description": "Open the full live-code editor to write a musical pattern.",
     "target": "code.repl",
     "owner": "code",
     "alternate": [

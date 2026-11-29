@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { api } from '@/lib/api';
-import { readCachedGuides, writeCachedGuides } from '@/lib/cache';
+import { readCachedGuides, readCachedGuidesWithTimestamp, writeCachedGuides } from '@/lib/cache';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useDisclaimerConsent } from '@/hooks/use-disclaimer';
 import { ownEscape } from '@/hooks/dismissal';
@@ -58,8 +58,11 @@ export function GuideProvider({ activePage, children }: { activePage: GuidePageI
   const dismissedPage = useRef<string | null>(null);
   const opener = useRef<HTMLElement | null>(null);
 
+  const cachedGuidesEntry = readCachedGuidesWithTimestamp(scope);
   const guidesQuery = useQuery({
-    queryKey: ['user-guides', scope], initialData: () => normalizeGuides(readCachedGuides(scope) ?? []), initialDataUpdatedAt: 0,
+    queryKey: ['user-guides', scope],
+    initialData: () => normalizeGuides(cachedGuidesEntry?.data ?? []),
+    initialDataUpdatedAt: cachedGuidesEntry?.updatedAt ?? 0,
     queryFn: async () => {
       if (!accountId) return normalizeGuides(readCachedGuides(scope));
       const epoch = epochs.get(scope) ?? 0;
@@ -210,44 +213,67 @@ export function GuideProvider({ activePage, children }: { activePage: GuidePageI
     };
   }, [step, prepared.target, prepared.focus, prepared.entity, prepared.rect, registry, runRevision]);
 
-  const navigate = (direction: number) => {
+  const navigate = useCallback((direction: number) => {
     if (!leave(false, steps[stepIndex + direction])) return;
     if (direction > 0 && stepIndex === steps.length - 1) {
       if (guestOnly) setBrowserFlag(CONNECT_DISMISSED);
       else if (activeFlow) void persist(setGuideStatus(readCachedGuides(scope) ?? [], activeFlow, 'completed')).catch(() => { });
       dismissedPage.current = activePage; stop(true);
     } else { setPrepared({}); setRect(null); setStepIndex(index => Math.max(0, index + direction)); }
-  };
-  useEffect(() => { if (activeFlow && !paused) return ownEscape(closeGuide, 10); }, [activeFlow, paused, closeGuide]);
+  }, [activeFlow, activePage, guestOnly, leave, persist, scope, stepIndex, steps, stop]);
+
+  useEffect(() => (activeFlow && !paused ? ownEscape(closeGuide, 10) : undefined), [activeFlow, paused, closeGuide]);
+
+  useEffect(() => {
+    if (!activeFlow || paused) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+      if (event.key === 'ArrowRight') { event.preventDefault(); navigate(1); }
+      else if (event.key === 'ArrowLeft' && stepIndex > 0) { event.preventDefault(); navigate(-1); }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeFlow, paused, stepIndex, navigate]);
+
   const width = Math.min(360, viewport.w - 24);
   const gap = 12;
   const targetRect = rect;
-  const left = Math.max(viewport.x + 12, Math.min(viewport.x + viewport.w - width - 12, targetRect ? targetRect.left : viewport.x + (viewport.w - width) / 2));
-  let top = targetRect && targetRect.bottom + cardHeight + gap < viewport.y + viewport.h ? targetRect.bottom + gap : targetRect ? targetRect.top - cardHeight - gap : viewport.y + viewport.h - cardHeight - 16;
-  if (targetRect && top < viewport.y + 12 && targetRect.right + width + gap < viewport.x + viewport.w) top = targetRect.top;
+  const fitsRight = Boolean(targetRect && targetRect.right + width + gap <= viewport.x + viewport.w - 12);
+  const fitsLeft = Boolean(targetRect && targetRect.left - width - gap >= viewport.x + 12);
+  const tallTarget = Boolean(targetRect && targetRect.height > viewport.h * 0.5);
+  const baseLeft = Math.max(viewport.x + 12, Math.min(viewport.x + viewport.w - width - 12, targetRect ? targetRect.left : viewport.x + (viewport.w - width) / 2));
+  const cardLeft = tallTarget && fitsRight
+    ? targetRect!.right + gap
+    : tallTarget && fitsLeft
+      ? targetRect!.left - width - gap
+      : baseLeft;
+  let top = targetRect && targetRect.bottom + cardHeight + gap < viewport.y + viewport.h
+    ? targetRect.bottom + gap
+    : targetRect
+      ? targetRect.top - cardHeight - gap
+      : viewport.y + viewport.h - cardHeight - 16;
+  if (targetRect && top < viewport.y + 12 && (fitsRight || fitsLeft)) {
+    top = targetRect.top;
+  }
   top = Math.max(viewport.y + 12, Math.min(viewport.y + viewport.h - cardHeight - 12, top));
-  const cardLeft = targetRect && targetRect.right + width + gap < viewport.x + viewport.w && targetRect.height > viewport.h / 2 ? targetRect.right + gap : left;
   const context = useMemo(() => ({ activeFlow, stepIndex, activePage, startFlow, closeGuide }), [activeFlow, stepIndex, activePage, startFlow, closeGuide]);
   return <RegistryContext.Provider value={registry}><GuideContext.Provider value={context}>
     {children}
     {step && !paused && host && createPortal(<>
       {rect && <div className="guide-spotlight-ring" aria-hidden style={{ left: rect.x - 4, top: rect.y - 4, width: rect.width + 8, height: rect.height + 8 }} />}
       <div ref={cardRef} className="guide-card" data-guide-navigation data-guide-step={step.id}
-        role="region" aria-label={`${flow!.label} guide`} style={{ left: cardLeft, top, width, maxHeight: viewport.h - 24 }}
-        onKeyDown={event => {
-          if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-          if (event.key === 'ArrowRight') { event.preventDefault(); navigate(1); }
-          if (event.key === 'ArrowLeft' && stepIndex) { event.preventDefault(); navigate(-1); }
-        }}>
+        role="region" aria-label={`${flow!.label} guide`} style={{ left: cardLeft, top, width }}>
         <div className="guide-card-header"><span className="guide-flow-label">{flow!.label}</span>
-          <button className="guide-close-btn" aria-label="Close guide" onClick={closeGuide}><X size={14} /></button></div>
+          <button type="button" className="guide-close-btn" aria-label="Close guide" onClick={closeGuide}><X size={14} /></button></div>
         <h3 className="guide-card-title">{prepared.title ?? step.title}</h3>
         <p className="guide-card-desc">{!rect && missing ? prepared.unavailable ?? 'This control is not available in the current view.' : prepared.description ?? step.description}</p>
         {draftBlocked && <p className="guide-card-desc" role="status">Use this dialog's Save, Done or Cancel action before leaving.</p>}
         <div className="guide-card-footer"><span className="guide-step-counter">{stepIndex + 1} / {steps.length}</span>
           <div className="guide-nav-btns"><button type="button" className="guide-skip-btn" onClick={closeGuide}>Skip</button>
-            <button className="guide-arrow-btn" aria-label="Previous step" disabled={!stepIndex} onClick={() => navigate(-1)}><ChevronLeft size={14} /></button>
-            <button className="guide-next-btn" onClick={() => navigate(1)}>{stepIndex === steps.length - 1 ? 'Done' : 'Next'}<ChevronRight size={14} /></button></div></div>
+            <button type="button" className="guide-arrow-btn" aria-label="Previous step" disabled={!stepIndex} onClick={() => navigate(-1)}><ChevronLeft size={14} /></button>
+            <button type="button" className="guide-next-btn" onClick={() => navigate(1)}>{stepIndex === steps.length - 1 ? 'Done' : 'Next'}<ChevronRight size={14} /></button></div></div>
       </div>
     </>, host)}
   </GuideContext.Provider></RegistryContext.Provider>;
