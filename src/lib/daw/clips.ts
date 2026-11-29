@@ -93,3 +93,48 @@ export function carveClips(clips: DAWClip[], rawStart: number, rawEnd: number): 
 
   return next.sort((a, b) => a.startTime - b.startTime);
 }
+
+/**
+ * Extracts all audio slices intersecting [start, end] rebased to t = 0
+ * for non-destructive clipboard copy/cut operations.
+ */
+export function copyClipsInRange(
+  sourceTrackId: string,
+  clips: DAWClip[],
+  rawStart: number,
+  rawEnd: number,
+): ClipboardSegment | null {
+  const start = Math.max(0, Math.min(rawStart, rawEnd));
+  const end = Math.max(rawStart, rawEnd);
+  const span = Number((end - start).toFixed(4));
+  if (span < MIN_CLIP_DUR) return null;
+
+  const extracted: Array<Omit<DAWClip, 'buffer'>> = [];
+
+  for (const clip of clips) {
+    const cStart = Math.max(0, clip.startTime || 0);
+    const cEnd = cStart + Math.max(0, clip.duration || 0);
+    const overlapStart = Math.max(start, cStart);
+    const overlapEnd = Math.min(end, cEnd);
+    const overlapDur = Number((overlapEnd - overlapStart).toFixed(4));
+    if (overlapDur < MIN_CLIP_DUR) continue;
+
+    const baseOffset = Math.max(0, clip.offset || 0);
+    const offsetDelta = overlapStart - cStart;
+    extracted.push({
+      ...stripClipBuffer(clip),
+      id: nextClipId(clip.id, 'C'),
+      startTime: Number((overlapStart - start).toFixed(4)),
+      offset: Number((baseOffset + offsetDelta).toFixed(4)),
+      duration: overlapDur,
+    });
+  }
+
+  if (extracted.length === 0) return null;
+  extracted.sort((a, b) => a.startTime - b.startTime);
+  return {
+    sourceTrackId,
+    duration: span,
+    clips: extracted,
+  };
+}
