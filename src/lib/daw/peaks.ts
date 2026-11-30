@@ -956,6 +956,8 @@ export interface WaveSculptState {
   /** Alias for granular peak-sculpting anchors */
   granularAnchors?: GranularPeakAnchor[];
   nodes: SculptNode[];
+  /** Optional normalized region bounds [start, end] in [0, 1] restricting macro sculpt params */
+  region?: [number, number] | null;
   /** Global transient crest factor [-1 = soften/compress extremes, 0 = neutral, +1 = spike extremes] */
   crest: number;
   /** Harmonic soft-clip saturation drive [0 = clean, 1 = heavy tanh saturation] */
@@ -1093,12 +1095,12 @@ export function composeWaveSculpts(
         ...ma,
         id: oa.id || ma.id,
         position: oa.position ?? ma.position,
-        radius: oa.radius || ma.radius || 0.075,
+        radius: oa.radius || ma.radius || 0.012,
         polarity: oa.polarity ?? ma.polarity ?? 'both',
         gainDb: Math.max(-24, Math.min(18, Number(((ma.gainDb || 0) + (oa.gainDb || 0)).toFixed(2)))),
         timeShift: Math.max(
-          -0.25,
-          Math.min(0.25, Number(((ma.timeShift || 0) + (oa.timeShift || 0)).toFixed(3)))
+          -0.65,
+          Math.min(0.65, Number(((ma.timeShift || 0) + (oa.timeShift || 0)).toFixed(3)))
         ),
         bend: Math.max(-1, Math.min(1, Number(((ma.bend || 0) + (oa.bend || 0)).toFixed(2)))),
         smash: Math.max(0, Math.min(1, Math.max(ma.smash || 0, oa.smash || 0))),
@@ -1137,6 +1139,26 @@ export interface GranularFieldSample {
   smash: number;
   smooth: number;
   sharpen: number;
+}
+
+export function evaluateRegionMask(region: [number, number] | null | undefined, t: number): number {
+  if (!region) return 1;
+  const rStart = Math.max(0, Math.min(1, Math.min(region[0], region[1])));
+  const rEnd = Math.max(0, Math.min(1, Math.max(region[0], region[1])));
+  const span = rEnd - rStart;
+  if (span <= 1e-5) return 0;
+  if (t <= rStart || t >= rEnd) return 0;
+  const taper = Math.min(span * 0.12, 0.004);
+  if (taper <= 1e-6) return 1;
+  if (t < rStart + taper) {
+    const u = (t - rStart) / taper;
+    return 0.5 * (1 - Math.cos(Math.PI * u));
+  }
+  if (t > rEnd - taper) {
+    const u = (rEnd - t) / taper;
+    return 0.5 * (1 - Math.cos(Math.PI * u));
+  }
+  return 1;
 }
 
 export function evaluateGranularField(sculpt: WaveSculptState, t: number): GranularFieldSample {
