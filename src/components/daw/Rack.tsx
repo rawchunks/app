@@ -1,8 +1,16 @@
 import { useGuideOwner } from '../guide/owners';
 import { FX_STEPS } from '../guide/Steps';
 import React, { useState, useRef } from 'react';
-import { useDawStore, DAWTrack, DSPFxConfig, DEFAULT_FX, isTrackFxModified } from '../../lib/daw/store';
-import { DEFAULT_WAVE_SCULPT, isIdentityWaveSculpt } from '../../lib/daw/peaks';
+import {
+  useDawStore,
+  DAWTrack,
+  DSPFxConfig,
+  DEFAULT_FX,
+  isTrackFxModified,
+  isSectionEditFxModified,
+  findSectionEditForRegion,
+} from '../../lib/daw/store';
+import { DEFAULT_WAVE_SCULPT, createDefaultWaveSculpt, isIdentityWaveSculpt } from '../../lib/daw/peaks';
 import { getStemColor, formatTrackBadgeCode } from '../../lib/daw/palette';
 import { Power, RotateCcw } from 'lucide-react';
 import { Tooltip } from './Tooltip';
@@ -31,9 +39,13 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
   const tracks = useDawStore((s) => s.tracks);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
+  const selection = useDawStore((s) => s.selection);
+  const sectionEdits = useDawStore((s) => s.sectionEdits);
   const updateTrackFx = useDawStore((s) => s.updateTrackFx);
   const updateTrackSculpt = useDawStore((s) => s.updateTrackSculpt);
   const resetTrackSculpt = useDawStore((s) => s.resetTrackSculpt);
+  const updateSectionFx = useDawStore((s) => s.updateSectionFx);
+  const updateSectionSculpt = useDawStore((s) => s.updateSectionSculpt);
   const [activeFxKey, setActiveFxKey] = useState<RackModuleKey>('sculpt');
   const currentTrack = track ?? tracks.find((t) => t.id === selectedTrackId) ?? tracks[0];
   const guideFxRef = useRef(activeFxKey); guideFxRef.current = activeFxKey;
@@ -47,7 +59,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
   } });
   if (!currentTrack) return <div className="dsp-rack-wrap">Select a lane to edit its effects.</div>;
 
-  const rawFx = currentTrack.fx || ({} as Partial<DSPFxConfig>);
+  const isSectionMode = Boolean(currentTrack.id === 'master' && selection);
+  const activeSectionEdit = isSectionMode ? findSectionEditForRegion(sectionEdits, selection) : null;
+  const rawFx = (isSectionMode ? activeSectionEdit?.fx : currentTrack.fx) || ({} as Partial<DSPFxConfig>);
   const fx: DSPFxConfig = {
     eq: { ...DEFAULT_FX.eq, ...(rawFx.eq || {}) },
     filter: { ...DEFAULT_FX.filter, ...(rawFx.filter || {}) },
@@ -58,11 +72,13 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
     compressor: { ...DEFAULT_FX.compressor, ...(rawFx.compressor || {}) },
     spatial: { ...DEFAULT_FX.spatial, ...(rawFx.spatial || {}) },
   };
-  const sculpt = currentTrack.sculpt || DEFAULT_WAVE_SCULPT;
+  const sculpt = (isSectionMode ? activeSectionEdit?.sculpt : currentTrack.sculpt) || DEFAULT_WAVE_SCULPT;
   const isSculptActive = !isIdentityWaveSculpt(sculpt);
-  const isAnyFxModified = isTrackFxModified(currentTrack);
+  const isAnyFxModified = isSectionMode
+    ? isSectionEditFxModified(activeSectionEdit)
+    : isTrackFxModified(currentTrack);
   const trackColor = currentTrack.id === 'master' ? 'var(--accent)' : getStemColor(currentTrack.name);
-  const trackShortCode = formatTrackBadgeCode(currentTrack);
+  const trackShortCode = isSectionMode ? 'MST•SEC' : formatTrackBadgeCode(currentTrack);
 
   const cycleTargetTrack = () => {
     if (tracks.length <= 1) return;
@@ -73,7 +89,27 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
 
   const handleFxChange = <K extends keyof DSPFxConfig>(fxKey: K, partial: Partial<DSPFxConfig[K]>) => {
     const nextPartial = 'enabled' in partial ? partial : ({ ...partial, enabled: true } as Partial<DSPFxConfig[K]>);
+    if (isSectionMode) {
+      updateSectionFx(fxKey, nextPartial);
+      return;
+    }
     updateTrackFx(currentTrack.id, fxKey, nextPartial);
+  };
+
+  const handleSculptChange = (patch: Partial<typeof DEFAULT_WAVE_SCULPT>) => {
+    if (isSectionMode) {
+      updateSectionSculpt(patch);
+      return;
+    }
+    updateTrackSculpt(currentTrack.id, patch);
+  };
+
+  const handleSculptReset = () => {
+    if (isSectionMode) {
+      updateSectionSculpt(createDefaultWaveSculpt());
+      return;
+    }
+    resetTrackSculpt(currentTrack.id);
   };
 
   return (
@@ -81,7 +117,11 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
       {/* Single-Row FX Chain Bar (allows instant 1-row module switching on mobile & quick bypass overview) */}
       <div data-guide="fx.modules" className="dsp-chain-bar">
         <Tooltip
-          title={`FX Target: ${currentTrack.name}`}
+          title={
+            isSectionMode && selection
+              ? `FX Target: Master Section (${selection.start.toFixed(1)}s–${selection.end.toFixed(1)}s)`
+              : `FX Target: ${currentTrack.name}`
+          }
           description="Click to cycle FX target channel across Master & Lanes"
         >
           <button
@@ -129,7 +169,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             <Tooltip title="Reset Wave-Design & Peak-Sculpting">
               <button
                 type="button"
-                data-guide="fx.wave-reset" onClick={() => resetTrackSculpt(currentTrack.id)}
+                data-guide="fx.wave-reset" onClick={handleSculptReset}
                 className={`dsp-power-btn ${isSculptActive ? 'active' : ''}`}
                 disabled={!isSculptActive}
               >
@@ -145,7 +185,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               step={0.05}
               value={sculpt.crest}
               defaultValue={0}
-              onChange={(val) => updateTrackSculpt(currentTrack.id, { crest: val })}
+              onChange={(val) => handleSculptChange({ crest: val })}
               unit=""
               isPercent
             />
@@ -156,7 +196,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               step={0.05}
               value={sculpt.texture}
               defaultValue={0}
-              onChange={(val) => updateTrackSculpt(currentTrack.id, { texture: val })}
+              onChange={(val) => handleSculptChange({ texture: val })}
               unit=""
               isPercent
             />
@@ -167,7 +207,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               step={0.05}
               value={sculpt.drive}
               defaultValue={0}
-              onChange={(val) => updateTrackSculpt(currentTrack.id, { drive: val })}
+              onChange={(val) => handleSculptChange({ drive: val })}
               unit=""
               isPercent
             />
@@ -178,7 +218,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               step={0.01}
               value={sculpt.fadeIn}
               defaultValue={0}
-              onChange={(val) => updateTrackSculpt(currentTrack.id, { fadeIn: val })}
+              onChange={(val) => handleSculptChange({ fadeIn: val })}
               unit=""
               isPercent
             />
@@ -189,7 +229,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               step={0.01}
               value={sculpt.fadeOut}
               defaultValue={0}
-              onChange={(val) => updateTrackSculpt(currentTrack.id, { fadeOut: val })}
+              onChange={(val) => handleSculptChange({ fadeOut: val })}
               unit=""
               isPercent
             />
@@ -513,7 +553,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
 
         {/* 8. 3D BINAURAL SPATIAL PANNER (HRTF) */}
         <div
-          data-guide="fx.module.spatial" className={`dsp-module-card ${fx.spatial.enabled ? 'enabled' : ''} ${activeFxKey === 'spatial' ? 'active-module' : ''}`}
+          data-guide="fx.module.spatial" className={`dsp-module-card ${!fx.spatial.enabled ? 'disabled' : ''} ${activeFxKey === 'spatial' ? 'active-module' : ''}`}
           onClick={() => setActiveFxKey('spatial')}
         >
           <div className="dsp-module-header">

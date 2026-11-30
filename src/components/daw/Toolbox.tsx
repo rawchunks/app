@@ -5,10 +5,12 @@ import {
   isTrackMixerModified,
   isTrackFxModified,
   isTrackSynthModified,
+  isSectionEditMixerModified,
+  isSectionEditFxModified,
 } from '../../lib/daw/store';
 import { dawEngine } from '../../lib/daw/engine';
 import { mounted, preview, taskLabel } from '../../lib/daw/takes';
-import { useDismiss } from '../../hooks/use-dismiss';
+import { Popover } from '../popover';
 import { toast } from 'sonner';
 import {
   Sliders,
@@ -228,7 +230,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({
   const [mruTool, setMruTool] = useState<ManualToolId>('mixer');
   const prevToolRef = useRef<ManualToolId>(resolvedActiveTool);
   const [isOverflowOpen, setIsOverflowOpen] = useState(false);
-  const overflowRef = useRef<HTMLDivElement | null>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (resolvedActiveTool !== prevToolRef.current) {
@@ -237,9 +239,8 @@ export const Toolbox: React.FC<ToolboxProps> = ({
     }
   }, [resolvedActiveTool]);
 
-  useDismiss(isOverflowOpen, () => setIsOverflowOpen(false), overflowRef);
-
   const [historyTab, setHistoryTab] = useState<'takes' | 'commits'>('takes');
+  const [historyPage, setHistoryPage] = useState(0);
   const [displayTakeId, setDisplayTakeId] = useState<string | null>(null);
   const [selectedCommitId, setSelectedCommitId] = useState<string | null>(null);
 
@@ -249,10 +250,11 @@ export const Toolbox: React.FC<ToolboxProps> = ({
     if (resolvedActiveTool === 'strudel' || resolvedActiveTool === 'sample' || resolvedActiveTool === 'dsp') setVisitedDraftTools(previous => previous.includes(resolvedActiveTool) ? previous : [...previous, resolvedActiveTool]);
   }, [resolvedActiveTool]);
 
+  const sectionEdits = useDawStore((s) => s.sectionEdits);
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) || tracks[0];
 
-  const isMixerDirty = tracks.some((t) => isTrackMixerModified(t));
-  const isDspDirty = tracks.some((t) => isTrackFxModified(t));
+  const isMixerDirty = tracks.some((t) => isTrackMixerModified(t)) || sectionEdits.some((e) => isSectionEditMixerModified(e));
+  const isDspDirty = tracks.some((t) => isTrackFxModified(t)) || sectionEdits.some((e) => isSectionEditFxModified(e));
   const isKeysDirty = tracks.some((t) => t.type === 'pianoroll' && isTrackSynthModified(t));
   const isDrumsDirty = tracks.some((t) => t.type === 'sequencer' && isTrackSynthModified(t));
   const isStrudelDirty = tracks.some((t) => t.type === 'strudel' && isTrackSynthModified(t));
@@ -275,7 +277,6 @@ export const Toolbox: React.FC<ToolboxProps> = ({
       { id: 'history', label: 'HISTORY', meta: `${takes.length}·${commits.length}`, desc: `Session takes (${takes.length}) and saved snapshots (${commits.length})`, icon: History, className: 'tab-history', dirty: false },
     ];
 
-  const activeToolDef = manualTools.find((t) => t.id === resolvedActiveTool) || manualTools[0];
   const mruToolDef =
     manualTools.find((t) => t.id === mruTool && t.id !== resolvedActiveTool) ||
     manualTools.find((t) => t.id !== resolvedActiveTool) ||
@@ -287,7 +288,6 @@ export const Toolbox: React.FC<ToolboxProps> = ({
   );
   const primaryDockTools = dockCandidates.slice(0, 2);
   const overflowDockTools = dockCandidates.slice(2);
-  const isOverflowToolActive = false;
 
   const guideView = { isOverflowOpen, historyTab, selectedCommitId, displayTakeId };
   const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
@@ -331,12 +331,16 @@ export const Toolbox: React.FC<ToolboxProps> = ({
           {(resolvedActiveTool === 'strudel' || visitedDraftTools.includes('strudel')) && <div hidden={resolvedActiveTool !== 'strudel'} inert={resolvedActiveTool !== 'strudel'}><Strudel track={selectedTrack} active={resolvedActiveTool === 'strudel'} /></div>}
           {(resolvedActiveTool === 'sample' || visitedDraftTools.includes('sample')) && <div hidden={resolvedActiveTool !== 'sample'} inert={resolvedActiveTool !== 'sample'}><Sampler active={resolvedActiveTool === 'sample'} onImportComplete={() => handlePickTool('dsp')} /></div>}
           {resolvedActiveTool === 'history' && (() => {
+            const pageSize = 8;
             const sortedTakes = [...takes].sort((a, b) => (a.take_number ?? 0) - (b.take_number ?? 0));
-            const visibleTakes = sortedTakes;
-
             const sortedCommits = [...commits].sort(
               (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
             );
+            const totalItems = historyTab === 'takes' ? sortedTakes.length : sortedCommits.length;
+            const pageCount = Math.max(1, Math.ceil(totalItems / pageSize));
+            const safePage = Math.max(0, Math.min(pageCount - 1, historyPage));
+            const visibleTakes = sortedTakes.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
             const commitChronoNumMap = new Map<string, number>();
             sortedCommits.forEach((c, idx) => {
               commitChronoNumMap.set(c.id, idx + 1);
@@ -356,7 +360,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({
               if (msg.includes('remix')) return 'REMIX';
               return 'SESSION';
             };
-            const visibleCommits = sortedCommits;
+            const visibleCommits = sortedCommits.slice(safePage * pageSize, (safePage + 1) * pageSize);
             const resolvedSelectedCommitId =
               selectedCommitId && visibleCommits.some((c) => c.id === selectedCommitId)
                 ? selectedCommitId
@@ -369,18 +373,49 @@ export const Toolbox: React.FC<ToolboxProps> = ({
                     <button
                       type="button"
                       className={`toolbox-mode-btn ${historyTab === 'takes' ? 'active' : ''}`}
-                      onClick={() => setHistoryTab('takes')}
+                      onClick={() => {
+                        setHistoryTab('takes');
+                        setHistoryPage(0);
+                      }}
                     >
                       TAKES ({takes.length})
                     </button>
                     <button
                       type="button"
                       className={`toolbox-mode-btn ${historyTab === 'commits' ? 'active' : ''}`}
-                      onClick={() => setHistoryTab('commits')}
+                      onClick={() => {
+                        setHistoryTab('commits');
+                        setHistoryPage(0);
+                      }}
                     >
                       SNAPSHOTS ({commits.length})
                     </button>
                   </div>
+                  {pageCount > 1 && (
+                    <div className="toolbox-history-pager">
+                      <button
+                        type="button"
+                        className="toolbox-mode-btn"
+                        disabled={safePage <= 0}
+                        aria-label="Previous history page"
+                        onClick={() => setHistoryPage((p) => Math.max(0, p - 1))}
+                      >
+                        ‹
+                      </button>
+                      <span className="toolbox-history-page-indicator">
+                        {safePage + 1}/{pageCount}
+                      </span>
+                      <button
+                        type="button"
+                        className="toolbox-mode-btn"
+                        disabled={safePage >= pageCount - 1}
+                        aria-label="Next history page"
+                        onClick={() => setHistoryPage((p) => Math.min(pageCount - 1, p + 1))}
+                      >
+                        ›
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {historyTab === 'takes' ? (
@@ -518,10 +553,23 @@ export const Toolbox: React.FC<ToolboxProps> = ({
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       if (Array.isArray(c.timeline_snapshot?.tracks)) {
-                                        useDawStore.getState().restoreSession([c]);
+                                        useDawStore.getState().restoreSession([c], true);
                                         toast.success(`Restored snapshot: ${c.message}`);
                                       } else if (snapTakeId) {
-                                        void toggleTake(snapTakeId);
+                                        const snapTake = takes.find((t) => t.id === snapTakeId);
+                                        const isBaseCommit = Boolean(
+                                          snapTake &&
+                                          (snapTake.task === 'text2music' ||
+                                            snapTake.task === 'merge' ||
+                                            (snapTake.provenance?.target === 'master' &&
+                                              !snapTake.provenance?.region &&
+                                              snapTake.editing_start == null))
+                                        );
+                                        if (isBaseCommit) {
+                                          void useDawStore.getState().activateTake(snapTakeId, 'base');
+                                        } else {
+                                          void toggleTake(snapTakeId);
+                                        }
                                       } else {
                                         toast.success(`Selected snapshot: ${c.message}`);
                                       }
@@ -589,52 +637,61 @@ export const Toolbox: React.FC<ToolboxProps> = ({
           })}
 
           {/* 3. [+N] — Overflow Manual Tools Drawer with Live Graphical Previews */}
-          <div className="toolbox-overflow-wrap" ref={overflowRef}>
+          <div className="toolbox-overflow-wrap">
             <Tooltip
               title="More Tools"
               description={overflowDockTools.map((t) => t.label).join(' • ')}
             >
               <button
+                ref={overflowBtnRef}
                 type="button"
-                className={`toolbox-dock-more-btn ${isOverflowToolActive ? 'active' : ''} ${isOverflowOpen ? 'open' : ''}`}
+                className={`toolbox-dock-more-btn ${isOverflowOpen ? 'open' : ''}`}
                 aria-expanded={isOverflowOpen}
+                aria-haspopup="menu"
                 aria-label={`More manual tools (+${overflowDockTools.length})`}
                 onClick={() => setIsOverflowOpen((prev) => !prev)}
               >
                 <span className="toolbox-more-count">+{overflowDockTools.length}</span>
-                {isOverflowToolActive && (
-                  <span className="toolbox-more-active-tag">{activeToolDef.label}</span>
-                )}
               </button>
             </Tooltip>
 
-            {isOverflowOpen && (
-              <div data-guide="toolbox.overflow" className="toolbox-overflow-popover" role="menu" aria-label="Additional Manual Tools">
-                {overflowDockTools.map((tool) => {
-                  const Icon = tool.icon;
-                  const isActive = resolvedActiveTool === tool.id;
-                  return (
-                    <button
-                      key={tool.id}
-                      type="button"
-                      role="menuitem"
-                      className={`toolbox-overflow-item ${isActive ? 'active' : ''}`}
-                      onClick={() => handlePickTool(tool.id)}
-                    >
-                      <div className="toolbox-overflow-item-head">
-                        <Icon size={13} />
-                        <span className="toolbox-overflow-item-label">{tool.label}</span>
-                        <span className="toolbox-overflow-item-meta">{tool.meta}</span>
-                        {tool.dirty && <span className="toolbox-tab-dirty-dot" />}
-                      </div>
-                      <div className="toolbox-overflow-item-preview">
-                        <ToolMicroPreview toolId={tool.id} />
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            <Popover
+              open={isOverflowOpen}
+              onClose={() => setIsOverflowOpen(false)}
+              anchorRef={overflowBtnRef}
+              placement="top"
+              align="end"
+              mobileSheet
+              sheetTitle="MANUAL TOOLS"
+              guideAnchor="toolbox.overflow"
+              className="toolbox-overflow-popover"
+              role="menu"
+              ariaLabel="Additional Manual Tools"
+            >
+              {overflowDockTools.map((tool) => {
+                const Icon = tool.icon;
+                const isActive = resolvedActiveTool === tool.id;
+                return (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    role="menuitem"
+                    className={`toolbox-overflow-item ${isActive ? 'active' : ''}`}
+                    onClick={() => handlePickTool(tool.id)}
+                  >
+                    <div className="toolbox-overflow-item-head">
+                      <Icon size={13} />
+                      <span className="toolbox-overflow-item-label">{tool.label}</span>
+                      <span className="toolbox-overflow-item-meta">{tool.meta}</span>
+                      {tool.dirty && <span className="toolbox-tab-dirty-dot" />}
+                    </div>
+                    <div className="toolbox-overflow-item-preview">
+                      <ToolMicroPreview toolId={tool.id} />
+                    </div>
+                  </button>
+                );
+              })}
+            </Popover>
           </div>
         </div>
       </div>
