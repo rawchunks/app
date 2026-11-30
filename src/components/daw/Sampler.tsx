@@ -7,7 +7,8 @@ import { decodeAudioFile, extractPeaksFromBuffer } from '../../lib/daw/peaks';
 import { api } from '../../lib/api';
 import { Button } from '../button';
 import { Tooltip } from './Tooltip';
-import { Upload, Play, Pause, Plus, Mic, Square, RefreshCw } from 'lucide-react';
+import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
+import { Upload, Play, Pause, Plus, Mic, Square, RefreshCw, ChevronDown } from 'lucide-react';
 
 interface SamplerProps {
   active?: boolean;
@@ -170,21 +171,29 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
         <div className="sample-header-actions">
           {audioBuffer && (
             <>
-              <select
-                className="toolbox-text-input toolbox-select-compact"
-                aria-label="Slice count"
-                data-guide="sample.slices" value={numSlices}
-                onChange={(e) => {
-                  setNumSlices(parseInt(e.target.value, 10));
+              <Select
+                value={String(numSlices)}
+                onValueChange={(v) => {
+                  setNumSlices(parseInt(v, 10));
                   setActiveSlice(null);
                 }}
               >
-                {[2, 4, 8, 16].map((count) => (
-                  <option key={count} value={count}>
-                    {count} SLICES
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger
+                  className="toolbox-text-input toolbox-select-compact select-field-trigger"
+                  aria-label="Slice count"
+                  data-guide="sample.slices"
+                >
+                  <span>{numSlices} SLICES</span>
+                  <ChevronDown size={11} aria-hidden="true" />
+                </SelectTrigger>
+                <SelectContent sheetTitle="SLICE COUNT">
+                  {[2, 4, 8, 16].map((count) => (
+                    <SelectItem key={count} value={String(count)}>
+                      {count} SLICES
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
 
               <Tooltip title={previewing && isPlaying ? 'Stop Preview' : 'Preview Sample'}>
                 <Button size="sm" variant="outline" onClick={() => handlePreviewSample()}>

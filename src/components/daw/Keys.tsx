@@ -10,6 +10,7 @@ import {
 import { Button } from '../button';
 import { Modal } from '../modal';
 import { Tooltip } from './Tooltip';
+import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
 import { Plus, Trash2, ChevronUp, ChevronDown, Magnet, Maximize2, Disc } from 'lucide-react';
 import { createLucideIcon } from 'lucide-react';
 
@@ -257,34 +258,43 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
 
         {/* Tempo / Division Dropdown */}
         <Tooltip title="Step Division" description="Grid note length and quantization division">
-          <select
-            className="toolbox-text-input toolbox-select-compact pianoroll-grid-select daw-select daw-ui-select"
-            data-guide="keys.note-options" aria-label="Note division"
-            value={selectedGrid}
-            onChange={(e) => setSelectedGrid(parseFloat(e.target.value))}
-          >
-            {GRID_DIVISIONS.map((g) => (
-              <option key={g.label} value={g.steps}>
-                {g.label}
-              </option>
-            ))}
-          </select>
+          <Select value={String(selectedGrid)} onValueChange={(v) => setSelectedGrid(parseFloat(v))}>
+            <SelectTrigger
+              className="toolbox-text-input toolbox-select-compact pianoroll-grid-select daw-select daw-ui-select select-field-trigger"
+              data-guide="keys.note-options"
+              aria-label="Note division"
+            >
+              <span>{GRID_DIVISIONS.find((g) => g.steps === selectedGrid)?.label ?? '1/16'}</span>
+              <ChevronDown size={11} aria-hidden="true" />
+            </SelectTrigger>
+            <SelectContent sheetTitle="NOTE DIVISION">
+              {GRID_DIVISIONS.map((g) => (
+                <SelectItem key={g.label} value={String(g.steps)}>
+                  {g.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </Tooltip>
 
         {/* Velocity Dropdown */}
         <Tooltip title="Note Velocity (Keys: C / V)" description="Default velocity for newly placed notes">
-          <select
-            className="toolbox-text-input toolbox-select-compact pianoroll-vel-select daw-select daw-ui-select"
-            aria-label="Note velocity"
-            value={velocity}
-            onChange={(e) => setVelocity(parseFloat(e.target.value))}
-          >
-            {[0.25, 0.5, 0.75, 0.85, 0.9, 1.0].map((v) => (
-              <option key={v} value={v}>
-                VEL {Math.round(v * 100)}%
-              </option>
-            ))}
-          </select>
+          <Select value={String(velocity)} onValueChange={(v) => setVelocity(parseFloat(v))}>
+            <SelectTrigger
+              className="toolbox-text-input toolbox-select-compact pianoroll-vel-select daw-select daw-ui-select select-field-trigger"
+              aria-label="Note velocity"
+            >
+              <span>VEL {Math.round(velocity * 100)}%</span>
+              <ChevronDown size={11} aria-hidden="true" />
+            </SelectTrigger>
+            <SelectContent sheetTitle="NOTE VELOCITY">
+              {[0.25, 0.5, 0.75, 0.85, 0.9, 1.0].map((v) => (
+                <SelectItem key={v} value={String(v)}>
+                  VEL {Math.round(v * 100)}%
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </Tooltip>
 
         {inModal && (
@@ -402,8 +412,8 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
           {renderToolbar(true)}
 
           <div className="pianoroll-body">
-            {/* Left Keys Gutter with QWERTY Keycap Badges */}
-            <div className="pianoroll-keys-gutter">
+            {/* Left Keys Gutter with QWERTY Keycap Badges (scroll-synced with note grid) */}
+            <div className="pianoroll-keys-gutter" data-keys-gutter="true">
               {pitches.map((pitch) => {
                 const isAccidental = pitch.includes('#');
                 const isAuditioning = activeAuditionPitch === pitch || heldPitches.has(pitch);
@@ -427,7 +437,13 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
             </div>
 
             {/* Right Scrollable Step Grid */}
-            <div className="pianoroll-grid-scroll">
+            <div
+              className="pianoroll-grid-scroll"
+              onScroll={(e) => {
+                const gutter = e.currentTarget.previousElementSibling as HTMLElement | null;
+                if (gutter) gutter.scrollTop = e.currentTarget.scrollTop;
+              }}
+            >
               <div data-guide="keys.note-grid" className="pianoroll-grid-content">
                 {pitches.map((pitch) => {
                   const isAccidental = pitch.includes('#');

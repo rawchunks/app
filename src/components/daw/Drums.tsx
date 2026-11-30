@@ -11,7 +11,8 @@ import { Button } from '../button';
 import { Badge } from '../badge';
 import { Modal } from '../modal';
 import { Tooltip } from './Tooltip';
-import { Drum, Plus, Volume2, Trash2, Shuffle, Maximize2, Disc } from 'lucide-react';
+import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
+import { Drum, Plus, Volume2, Trash2, Shuffle, Maximize2, Disc, ChevronDown } from 'lucide-react';
 
 interface DrumsProps {
   track?: DAWTrack;
@@ -199,22 +200,31 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
         <Badge variant="outline">{DRUM_STEPS} STEPS</Badge>
         {showVoiceSelect && voices.length > 0 && (
           <Tooltip title="Quick Lane Selector" description="Select drum voice lane for inline 16-step editing">
-            <select
-              className="toolbox-text-input toolbox-select-compact daw-select daw-ui-select"
-              aria-label="Drum voice lane"
-              value={safeVoiceIdx}
-              onChange={(e) => {
-                const idx = parseInt(e.target.value, 10);
+            <Select
+              value={String(safeVoiceIdx)}
+              onValueChange={(v) => {
+                const idx = parseInt(v, 10);
                 setPreviewVoiceIdx(idx);
                 handleVoiceAudition(idx);
               }}
             >
-              {voices.map((v, idx) => (
-                <option key={v.name} value={idx}>
-                  {v.name.toUpperCase()} ({v.steps.filter(Boolean).length})
-                </option>
-              ))}
-            </select>
+              <SelectTrigger
+                className="toolbox-text-input toolbox-select-compact daw-select daw-ui-select select-field-trigger"
+                aria-label="Drum voice lane"
+              >
+                <span>
+                  {voices[safeVoiceIdx]?.name.toUpperCase()} ({voices[safeVoiceIdx]?.steps.filter(Boolean).length ?? 0})
+                </span>
+                <ChevronDown size={11} aria-hidden="true" />
+              </SelectTrigger>
+              <SelectContent sheetTitle="DRUM VOICE LANE">
+                {voices.map((v, idx) => (
+                  <SelectItem key={v.name} value={String(idx)}>
+                    {v.name.toUpperCase()} ({v.steps.filter(Boolean).length})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </Tooltip>
         )}
       </div>
