@@ -43,6 +43,17 @@ export interface Edit {
   seed?: number;
 }
 
+export interface Snippet {
+  url: string;
+  video?: string | null;
+  image?: string | null;
+  start: number;
+  end: number;
+  duration: number;
+  peaks: number[];
+  source: string;
+}
+
 /**
  * Persistent Song Entity with Metadata and Marketplace Pricing
  */
@@ -65,6 +76,7 @@ export interface Song {
   public: boolean;       // isPublic
   image?: string;        // optional URL
   video?: string | null; // saved silent background video URL (R2)
+  snippet?: Snippet | null;
   album_id?: string | null; // associated album ID
   album_title?: string | null;
   licenses: number;      // amount of licenses
@@ -312,6 +324,7 @@ export interface Voice {
 
 export interface Track {
   id: string;
+  batchId?: string;
   song: Song;
   variation: 1 | 2;
   status: 'queued' | 'generating' | 'ready' | 'error';

@@ -40,6 +40,8 @@ export interface State {
   isPlaying: boolean;
   playhead: number;
   duration: number;
+  volume: number;
+  muted: boolean;
   selection: { start: number; end: number } | null;
   isGenerating: boolean;
   userAddress: string;
@@ -70,6 +72,8 @@ const STORAGE_KEYS = {
   autoplay: 'autoplay',
   queue: 'queue',
   sleepTimerExpired: 'sleep-timer-expired',
+  volume: 'volume',
+  muted: 'muted',
 };
 
 interface StoredQueuePayload {
@@ -145,6 +149,8 @@ class Store {
     let initialPlaybackContext: PlaybackContext | null = null;
     let initialSleepTimerPrompt: SleepTimerPrompt | null = null;
     let initialAccountKey = 'guest';
+    let initialVolume = 0.85;
+    let initialMuted = false;
 
     if (typeof window !== 'undefined') {
       try {
@@ -192,6 +198,17 @@ class Store {
         const savedAutoplay = localStorage.getItem(STORAGE_KEYS.autoplay);
         if (savedAutoplay !== null) {
           initialAutoplay = savedAutoplay === 'true';
+        }
+        const savedVolume = localStorage.getItem(STORAGE_KEYS.volume);
+        if (savedVolume !== null) {
+          const parsedVol = Number(savedVolume);
+          if (Number.isFinite(parsedVol)) {
+            initialVolume = Math.max(0, Math.min(1, parsedVol));
+          }
+        }
+        const savedMuted = localStorage.getItem(STORAGE_KEYS.muted);
+        if (savedMuted !== null) {
+          initialMuted = savedMuted === 'true';
         }
         const savedQueue = localStorage.getItem(`${STORAGE_KEYS.queue}:${initialAccountKey}`);
         if (savedQueue) {
@@ -276,6 +293,8 @@ class Store {
       isPlaying: false,
       playhead: 0,
       duration: initialDuration,
+      volume: initialVolume,
+      muted: initialMuted,
       selection: null,
       isGenerating: false,
       userAddress: '',
@@ -296,6 +315,8 @@ class Store {
       sleepTimer: null,
       sleepTimerPrompt: initialSleepTimerPrompt,
     };
+
+    audio.setVolume?.(initialMuted ? 0 : initialVolume);
 
     bus.registerPlayer(() => {
       if (this.state.isPlaying) {
@@ -1974,6 +1995,32 @@ class Store {
     audio.seek(time);
     this.lastPlayhead = time;
     this.notify();
+  }
+
+  public setVolume(volume: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85));
+    const nextMuted = clamped === 0 ? true : false;
+    this.state = { ...this.state, volume: clamped, muted: nextMuted };
+    audio.setVolume?.(nextMuted ? 0 : clamped);
+    try {
+      localStorage.setItem(STORAGE_KEYS.volume, String(clamped));
+      localStorage.setItem(STORAGE_KEYS.muted, String(nextMuted));
+    } catch { }
+    this.notify();
+  }
+
+  public setMuted(muted: boolean) {
+    const nextMuted = Boolean(muted);
+    this.state = { ...this.state, muted: nextMuted };
+    audio.setVolume?.(nextMuted ? 0 : this.state.volume);
+    try {
+      localStorage.setItem(STORAGE_KEYS.muted, String(nextMuted));
+    } catch { }
+    this.notify();
+  }
+
+  public toggleMuted() {
+    this.setMuted(!this.state.muted);
   }
 
   public setSelection(selection: { start: number; end: number } | null) {

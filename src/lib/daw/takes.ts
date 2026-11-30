@@ -11,6 +11,8 @@ interface Version {
 }
 
 export interface MasterSegment {
+  id?: string;
+  url?: string;
   startTime: number;
   offset: number;
   duration: number;
@@ -23,6 +25,7 @@ const TASK_LABELS: Record<string, string> = {
   complete: 'ACCOMPANY',
   remix: 'REMIX',
   extract: 'EXTRACT',
+  sample: 'SAMPLES',
   merge: 'MERGED',
   text2music: 'MASTER',
 };
@@ -34,6 +37,7 @@ const TASK_BADGE_LABELS: Record<string, string> = {
   complete: 'ACC',
   remix: 'RMX',
   extract: 'EXR',
+  sample: 'SMP',
 };
 
 export function taskLabel(task?: string | null): string {
@@ -89,14 +93,27 @@ export function pending(take: Version): boolean {
 
 export function masterArrangement(
   duration: number,
-  extendClips: { startTime: number; duration: number }[]
+  extendClips: { startTime: number; duration: number }[],
+  baseClips?: { id?: string; url?: string; startTime: number; offset: number; duration: number }[],
 ): { segments: MasterSegment[]; duration: number } {
   if (!(duration > 0)) return { segments: [], duration: 0 };
   const sorted = [...extendClips]
     .filter(clip => Number.isFinite(clip.startTime) && Number.isFinite(clip.duration) && clip.duration > 0)
     .sort((a, b) => a.startTime - b.startTime);
-  let segments: MasterSegment[] = [{ startTime: 0, offset: 0, duration }];
-  let total = duration;
+  let segments: MasterSegment[] =
+    baseClips !== undefined
+      ? baseClips
+          .filter(c => Number.isFinite(c.startTime) && Number.isFinite(c.duration) && c.duration > 0)
+          .map(c => ({
+            id: c.id,
+            url: c.url,
+            startTime: Math.max(0, c.startTime),
+            offset: Math.max(0, c.offset || 0),
+            duration: c.duration,
+          }))
+          .sort((a, b) => a.startTime - b.startTime)
+      : [{ startTime: 0, offset: 0, duration }];
+  let total = Math.max(duration, ...segments.map(s => s.startTime + s.duration));
   for (const ext of sorted) {
     const gapStart = Math.max(0, ext.startTime);
     const gapDur = ext.duration;
@@ -114,10 +131,10 @@ export function masterArrangement(
         const beforeDur = gapStart - seg.startTime;
         const afterDur = seg.duration - beforeDur;
         if (beforeDur > 1e-4) {
-          next.push({ startTime: seg.startTime, offset: seg.offset, duration: beforeDur });
+          next.push({ ...seg, startTime: seg.startTime, offset: seg.offset, duration: beforeDur });
         }
         if (afterDur > 1e-4) {
-          next.push({ startTime: gapStart + gapDur, offset: seg.offset + beforeDur, duration: afterDur });
+          next.push({ ...seg, startTime: gapStart + gapDur, offset: seg.offset + beforeDur, duration: afterDur });
         }
       }
     }
@@ -226,5 +243,7 @@ export function sourceInterval(take: Version, tracks: Lane[], region: { start: n
   const track = tracks.find(track => track.id === take.id && track.activeTakeId === take.id);
   const part = track?.clips.find(clip => clip.startTime !== undefined && clip.duration !== undefined && region.start >= clip.startTime && region.end <= clip.startTime + clip.duration) ?? track?.clips[0];
   const shift = part ? part.startTime! - (part.origin ?? part.startTime!) : 0;
-  return { start: region.start - shift, end: region.end - shift };
+  const range = preview(take);
+  const delta = range.start - range.timelineStart;
+  return { start: Math.max(0, region.start - shift + delta), end: Math.max(0, region.end - shift + delta) };
 }
