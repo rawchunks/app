@@ -1774,6 +1774,17 @@ class DAWEngine {
   }
 
   public level(trackId: string): number {
+    if (trackId === 'master' && this.sectionNodesMap.size > 0) {
+      const edits = useDawStore.getState().sectionEdits;
+      const t = this.getCurrentTime();
+      const activeEdit = edits.find(
+        (e) => isSectionEditModified(e) && t >= e.region.start && t <= e.region.end,
+      );
+      if (activeEdit) {
+        const wetVal = this.sectionNodesMap.get(activeEdit.id)?.meter.getValue();
+        if (typeof wetVal === 'number') return wetVal;
+      }
+    }
     const value = this.trackNodes.get(trackId)?.meter.getValue();
     return typeof value === 'number' ? value : -Infinity;
   }
@@ -1891,6 +1902,17 @@ class DAWEngine {
     const signature = JSON.stringify([url, startTime, offset, duration]);
     const previous = this.clipLoads.get(key);
     if (previous?.signature === signature) return previous.promise;
+    if (previous && previous.url !== url) {
+      const existingNodes = this.trackNodes.get(trackId);
+      if (existingNodes) {
+        const stalePlayer = existingNodes.players.get(clipId);
+        if (stalePlayer) {
+          this.safeDisposePlayer(stalePlayer);
+          existingNodes.players.delete(clipId);
+        }
+      }
+      this.sculptWorkingBuffers.delete(key);
+    }
     const project = this.project;
     const entry: ClipLoadEntry = {
       trackId,
@@ -1928,6 +1950,7 @@ class DAWEngine {
           : 'normal';
       const audioBuffer = await getDecodedAudioBuffer(url, priority);
       if (project !== this.project || this.clipLoads.get(key) !== entry) return;
+      this.decodedBuffersByUrl.set(url, audioBuffer);
       entry.buffer = audioBuffer;
       this.attachClipPlayer(
         entry.trackId,
@@ -1971,6 +1994,10 @@ class DAWEngine {
       existing.duration = duration;
       existing.signature = JSON.stringify([existing.url, startTime, offset, duration]);
     }
+    this.lastSyncedClipSig.delete(trackId);
+    if (trackId === 'master') {
+      this.lastMasterSegmentsKey = '';
+    }
     const trackNode = this.trackNodes.get(trackId);
     if (!trackNode) return;
     const player = trackNode.players.get(clipId);
@@ -1978,6 +2005,174 @@ class DAWEngine {
       const effectiveOffset = this.resolveClipOffset(player.buffer?.duration ?? 0, offset, duration);
       player.unsync();
       player.sync().start(startTime, effectiveOffset, duration);
+    }
+  }
+
+  /**
+   * Synchronizes Tone.Player instances for a single track against its current clip list
+   * using URL-keyed decoded AudioBuffer reuse (0ms synchronous re-attach, zero re-decode).
+   */
+  public syncTrackClips(track: DAWTrack, skipOriginals = false) {
+    const trackId = track.id;
+    const clipsList = track.clips ?? [];
+    const clipSig = clipsList
+      .map((c) => `${c.id}|${c.url}|${c.startTime}|${c.offset}|${c.duration}`)
+      .join(';');
+    const nodes = this.trackNodes.get(trackId);
+    if (
+      this.lastSyncedClipSig.get(trackId) === clipSig &&
+      clipsList.every((c) => !c.url || Boolean(this.clipLoads.get(`${trackId}:${c.id}`)))
+    ) {
+      return;
+    }
+
+    const wantedIds = new Set(clipsList.map((c) => c.id));
+
+    // Preserve decoded AudioBuffers before pruning obsolete clip IDs
+    for (const [key, entry] of [...this.clipLoads.entries()]) {
+      if (entry.buffer && entry.url) {
+        this.decodedBuffersByUrl.set(entry.url, entry.buffer);
+      }
+      if (!key.startsWith(`${trackId}:`)) continue;
+      const clipId = key.slice(trackId.length + 1);
+      if (!wantedIds.has(clipId)) {
+        this.clipLoads.delete(key);
+        this.loading.delete(key);
+        this.sculptWorkingBuffers.delete(key);
+      }
+    }
+
+    if (nodes) {
+      for (const [clipId, player] of [...nodes.players.entries()]) {
+        if (!wantedIds.has(clipId)) {
+          this.safeDisposePlayer(player);
+          nodes.players.delete(clipId);
+        }
+      }
+    }
+
+    for (const clip of clipsList) {
+      if (!clip.url) continue;
+      const key = `${trackId}:${clip.id}`;
+      const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration]);
+      const existing = this.clipLoads.get(key);
+      if (existing && existing.signature === signature && existing.buffer) {
+        continue;
+      }
+      const sameUrlExisting = existing && existing.url === clip.url ? existing : undefined;
+      if (existing && existing.url !== clip.url) {
+        if (nodes) {
+          const stalePlayer = nodes.players.get(clip.id);
+          if (stalePlayer) {
+            this.safeDisposePlayer(stalePlayer);
+            nodes.players.delete(clip.id);
+          }
+        }
+        this.clipLoads.delete(key);
+        this.loading.delete(key);
+        this.sculptWorkingBuffers.delete(key);
+      }
+      const cachedBuffer =
+        sameUrlExisting?.buffer ??
+        this.decodedBuffersByUrl.get(clip.url) ??
+        getCachedDecodedAudioBuffer(clip.url);
+
+      if (cachedBuffer) {
+        this.decodedBuffersByUrl.set(clip.url, cachedBuffer);
+        const entry: ClipLoadEntry = sameUrlExisting ?? {
+          trackId,
+          clipId: clip.id,
+          url: clip.url,
+          startTime: clip.startTime,
+          offset: clip.offset,
+          duration: clip.duration,
+          signature,
+          buffer: cachedBuffer,
+          promise: Promise.resolve(),
+        };
+        entry.url = clip.url;
+        entry.startTime = clip.startTime;
+        entry.offset = clip.offset;
+        entry.duration = clip.duration;
+        entry.signature = signature;
+        entry.buffer = cachedBuffer;
+        this.clipLoads.set(key, entry);
+        this.attachClipPlayer(trackId, clip.id, cachedBuffer, clip.startTime, clip.offset, clip.duration);
+      } else {
+        void this.loadClip(trackId, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+      }
+    }
+
+    this.lastSyncedClipSig.set(trackId, clipSig);
+
+    if (trackId === 'master') {
+      this.lastMasterSegmentsKey = '';
+      if (!skipOriginals && this.isToneReady) {
+        this.syncOriginals();
+      }
+    }
+
+    if (!skipOriginals && this.isToneReady && !this.offline && Tone.getTransport().state === 'started') {
+      try {
+        Tone.getTransport().seconds = Tone.getTransport().seconds;
+      } catch {}
+    }
+  }
+
+  /**
+   * Surgical diff-only engine reconciliation for Undo / Redo / Restore Snapshot.
+   * Never rebuilds unchanged tracks, players, FX chains, or sculpt buffers.
+   */
+  public syncAllTracks(tracks: DAWTrack[], bpm: number) {
+    if (bpm > 0 && Math.abs(this.pendingBpm - bpm) > 0.01) {
+      this.setBpm(bpm);
+    }
+    const wantedTrackIds = new Set(tracks.map((t) => t.id));
+    for (const existingId of [...this.trackNodes.keys()]) {
+      if (existingId !== 'master' && !wantedTrackIds.has(existingId)) {
+        this.disposeTrack(existingId);
+      }
+    }
+    for (const track of tracks) {
+      if (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel') {
+        this.scheduleTrack(track);
+      } else {
+        this.syncTrackClips(track, true);
+      }
+      if (track.fx) {
+        const fxSig = JSON.stringify(track.fx);
+        if (this.lastSyncedFxSig.get(track.id) !== fxSig) {
+          this.lastSyncedFxSig.set(track.id, fxSig);
+          this.updateTrackFx(track.id, track.fx);
+        }
+      }
+      const mixerObj = track.mixer ?? {
+        volume: track.volume,
+        pan: track.pan,
+        muted: track.muted,
+        solo: track.solo,
+      };
+      const mixerSig = JSON.stringify([mixerObj.volume, mixerObj.pan, mixerObj.muted, mixerObj.solo, track.mounted]);
+      if (this.lastSyncedMixerSig.get(track.id) !== mixerSig) {
+        this.lastSyncedMixerSig.set(track.id, mixerSig);
+        this.updateTrackMixer(track.id, mixerObj);
+      }
+      const sculptSig = JSON.stringify([track.sculpt ?? null, track.clips.map((c) => c.sculpt ?? null)]);
+      const prevSculptSig = this.lastSyncedSculptSig.get(track.id);
+      if (prevSculptSig !== sculptSig) {
+        this.lastSyncedSculptSig.set(track.id, sculptSig);
+        const hasSculptNow = !isIdentityWaveSculpt(track.sculpt) || track.clips.some((c) => !isIdentityWaveSculpt(c.sculpt));
+        const hadSculptWorkingBuf = [...this.sculptWorkingBuffers.keys()].some((k) => k.startsWith(`${track.id}:`));
+        if (hasSculptNow || hadSculptWorkingBuf || prevSculptSig !== undefined) {
+          this.applyTrackSculpt(track.id);
+        }
+      }
+    }
+    this.syncOriginals();
+    if (this.isToneReady && !this.offline && Tone.getTransport().state === 'started') {
+      try {
+        Tone.getTransport().seconds = Tone.getTransport().seconds;
+      } catch {}
     }
   }
 
