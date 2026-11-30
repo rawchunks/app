@@ -123,10 +123,7 @@ function envelope(length: number, channels: number, rate: number, read: (frame: 
   const count = Math.min(2048, Math.floor(bins));
   const bufferDuration = rate > 0 ? length / rate : 0;
   const effectiveOffset =
-    offset > 0 &&
-    bufferDuration > 0 &&
-    ((duration !== undefined && duration > 0 && bufferDuration <= duration + 0.5) ||
-      offset >= bufferDuration - 0.05)
+    offset > 0 && bufferDuration > 0 && offset >= bufferDuration - 0.05
       ? 0
       : offset;
   const first = Math.min(length, Math.floor(effectiveOffset * rate));
@@ -261,7 +258,7 @@ export type AudioLoadPriority = 'high' | 'normal';
 
 const MAX_BACKGROUND_CONCURRENCY = 3;
 const MAX_PEAK_CACHE_ENTRIES = 512;
-const MAX_DECODED_BUFFER_CACHE_ENTRIES = 5;
+const MAX_DECODED_BUFFER_CACHE_ENTRIES = 24;
 const PEAKS_API_BASE_URL = String(
   (import.meta as any).env?.VITE_API_URL || 'https://api.rawchunks.space'
 ).replace(/\/+$/, '');
@@ -284,9 +281,21 @@ const inFlightFetches = new Map<string, InFlightFetch>();
 const canonicalPeakCache = new Map<string, Promise<BipolarPeaks>>();
 const resolvedCanonicalPeaks = new Map<string, BipolarPeaks>();
 const decodedBufferCache = new Map<string, Promise<AudioBuffer>>();
+const resolvedDecodedBuffers = new Map<string, AudioBuffer>();
+
+export function getCachedDecodedAudioBuffer(url: string): AudioBuffer | null {
+  if (!url) return null;
+  const cached = resolvedDecodedBuffers.get(url);
+  if (!cached) return null;
+  // Refresh LRU order
+  resolvedDecodedBuffers.delete(url);
+  resolvedDecodedBuffers.set(url, cached);
+  return cached;
+}
 
 export function clearMemoryAudioCaches() {
   decodedBufferCache.clear();
+  resolvedDecodedBuffers.clear();
 }
 
 function roundPeakVal(v: number): number {
@@ -301,6 +310,8 @@ function canonicalCacheKey(url: string, offset = 0, duration?: number): string {
 function peakStorageKey(url: string, bins = 512, offset = 0, duration?: number): string {
   return `waveform:${JSON.stringify([url, bins, offset, duration])}`;
 }
+
+const MAX_LOCALSTORAGE_WAVEFORMS = 24;
 
 function persistPeakToLocalStorage(
   url: string,
@@ -324,6 +335,18 @@ function persistPeakToLocalStorage(
     return;
   }
   try {
+    // Cap waveform cache entries in localStorage so songs/profile caches are never starved
+    const waveformKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('waveform:') && k !== key) waveformKeys.push(k);
+    }
+    if (waveformKeys.length >= MAX_LOCALSTORAGE_WAVEFORMS) {
+      const excess = waveformKeys.length - MAX_LOCALSTORAGE_WAVEFORMS + 1;
+      for (let i = 0; i < excess; i++) {
+        localStorage.removeItem(waveformKeys[i]);
+      }
+    }
     localStorage.setItem(key, payload);
   } catch {
     try {
@@ -332,7 +355,7 @@ function persistPeakToLocalStorage(
         const k = localStorage.key(i);
         if (k && k.startsWith('waveform:')) waveformKeys.push(k);
       }
-      const evictCount = Math.max(1, Math.ceil(waveformKeys.length * 0.35));
+      const evictCount = Math.max(1, Math.ceil(waveformKeys.length * 0.5));
       for (let i = 0; i < evictCount && i < waveformKeys.length; i++) {
         localStorage.removeItem(waveformKeys[i]);
       }
@@ -501,13 +524,7 @@ export function fetchAudioArrayBuffer(url: string, priority: AudioLoadPriority =
     if (cachedBuf && cachedBuf.byteLength > 0) {
       return cachedBuf;
     }
-    const isTransientStemUrl = url.includes('.r2.dev/stems/') || url.includes('/stems/');
-    const maxAttempts = isTransientStemUrl ? 14 : 1;
-    let response = await fetch(url, { signal: controller.signal });
-    for (let attempt = 1; attempt < maxAttempts && response.status === 404; attempt++) {
-      await new Promise((r) => setTimeout(r, 500));
-      response = await fetch(url, { signal: controller.signal });
-    }
+    const response = await fetch(url, { signal: controller.signal });
     if (!response.ok) throw new Error(`Failed to load waveform (${response.status})`);
     const buf = await response.arrayBuffer();
     void writeCachedAudioBuffer(url, buf, response.headers?.get?.('content-type') || 'audio/wav');
@@ -586,6 +603,11 @@ export function getDecodedAudioBuffer(url: string, priority: AudioLoadPriority =
       }
     }
     const decoded = await decodeAudioBuffer(raw);
+    if (resolvedDecodedBuffers.size >= MAX_DECODED_BUFFER_CACHE_ENTRIES) {
+      const oldest = resolvedDecodedBuffers.keys().next().value;
+      if (oldest !== undefined) resolvedDecodedBuffers.delete(oldest);
+    }
+    resolvedDecodedBuffers.set(url, decoded);
     if (!resolvedCanonicalPeaks.has(key)) {
       const bufPeaks = extractBipolarPeaksFromBuffer(decoded, 512, 0, undefined);
       storeResolvedPeak(key, bufPeaks);
