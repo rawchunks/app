@@ -1185,16 +1185,21 @@ export function evaluateGranularField(sculpt: WaveSculptState, t: number): Granu
 
   for (let i = 0; i < anchors.length; i++) {
     const a = anchors[i];
-    const r = Math.max(0.015, Math.min(0.35, a.radius || 0.075));
-    const center = Math.max(0.002, Math.min(0.998, (a.position || 0) + (a.timeShift || 0) * r * 0.45));
+    // True localized acoustic crest radius [0.002 .. 0.12] (default 0.012 instead of bloated 0.075)
+    const r = Math.max(0.002, Math.min(0.12, a.radius || 0.012));
+    // Anchor timeShift expressed in normalized radius units [-0.65 .. +0.65] for real Doppler elastic strain
+    const strain = Math.max(-0.65, Math.min(0.65, a.timeShift || 0));
+    const center = Math.max(0.001, Math.min(0.999, (a.position || 0) + strain * r * 0.55));
     const rawDelta = t - center;
-    const skew = Math.max(-0.68, Math.min(0.68, (a.bend || 0) * 0.65));
+    const skew = Math.max(-0.62, Math.min(0.62, (a.bend || 0) * 0.58));
     const sideRadius = rawDelta < 0 ? r * (1 + skew) : r * (1 - skew);
     const dist = Math.abs(rawDelta);
     if (dist >= sideRadius) continue;
-    // C2-continuous raised-cosine window for ultra-smooth organic peak sculpting
+    // C2-continuous localized cos^4(pi*u/2) bell: concentrates energy tightly on the picked crest/beacon
+    // with zero value and zero derivative at the radius edge so neighboring peaks stay untouched
     const u = dist / Math.max(1e-5, sideRadius);
-    const w = Math.pow(0.5 * (1 + Math.cos(Math.PI * u)), 1.35);
+    const hann = 0.5 * (1 + Math.cos(Math.PI * u));
+    const w = hann * hann;
     const pol = a.polarity ?? 'both';
     const gainDb = a.gainDb || 0;
     if (pol === 'both' || pol === 'upper') {
@@ -1203,15 +1208,16 @@ export function evaluateGranularField(sculpt: WaveSculptState, t: number): Granu
     if (pol === 'both' || pol === 'lower') {
       lowerDb += gainDb * w;
     }
-    timeShift += (a.timeShift || 0) * r * 0.45 * w;
+    // Scale displacement proportionally to anchor radius so local time Jacobian J(t) = 1 - d(tau)/dt stays > 0.28
+    timeShift += strain * r * 0.55 * w;
     bend += (a.bend || 0) * w;
     smash = Math.max(smash, (a.smash || 0) * w);
     smooth = Math.max(smooth, (a.smooth || 0) * w);
     sharpen = Math.max(sharpen, (a.sharpen || 0) * w);
   }
 
-  upperDb = Math.max(-28, Math.min(16, upperDb));
-  lowerDb = Math.max(-28, Math.min(16, lowerDb));
+  upperDb = Math.max(-28, Math.min(18, upperDb));
+  lowerDb = Math.max(-28, Math.min(18, lowerDb));
   const meanGainDb = 0.5 * (upperDb + lowerDb);
 
   return {
@@ -1307,13 +1313,28 @@ export function evaluateSculptField(sculpt: WaveSculptState, t: number): {
   let fadeMultiplier = 1;
   const fadeIn = sculpt.fadeIn || 0;
   const fadeOut = sculpt.fadeOut || 0;
-  if (fadeIn > 0.001 && clampedT < fadeIn) {
-    const u = clampedT / fadeIn;
-    fadeMultiplier *= Math.sin(u * (Math.PI / 2));
-  }
-  if (fadeOut > 0.001 && clampedT > 1 - fadeOut) {
-    const u = (1 - clampedT) / fadeOut;
-    fadeMultiplier *= Math.sin(Math.max(0, u) * (Math.PI / 2));
+  if (sculpt.region) {
+    const rStart = Math.max(0, Math.min(1, Math.min(sculpt.region[0], sculpt.region[1])));
+    const rEnd = Math.max(0, Math.min(1, Math.max(sculpt.region[0], sculpt.region[1])));
+    const rSpan = Math.max(1e-5, rEnd - rStart);
+    if (clampedT >= rStart && clampedT <= rEnd) {
+      const localT = (clampedT - rStart) / rSpan;
+      if (fadeIn > 0.001 && localT < fadeIn) {
+        fadeMultiplier *= Math.sin((localT / fadeIn) * (Math.PI / 2));
+      }
+      if (fadeOut > 0.001 && localT > 1 - fadeOut) {
+        fadeMultiplier *= Math.sin(Math.max(0, (1 - localT) / fadeOut) * (Math.PI / 2));
+      }
+    }
+  } else {
+    if (fadeIn > 0.001 && clampedT < fadeIn) {
+      const u = clampedT / fadeIn;
+      fadeMultiplier *= Math.sin(u * (Math.PI / 2));
+    }
+    if (fadeOut > 0.001 && clampedT > 1 - fadeOut) {
+      const u = (1 - clampedT) / fadeOut;
+      fadeMultiplier *= Math.sin(Math.max(0, u) * (Math.PI / 2));
+    }
   }
 
   const gainDb = curveGainDb + gran.meanGainDb;
@@ -1439,6 +1460,11 @@ export function sculptBipolarPeaks(source: BipolarPeaks, sculpt?: WaveSculptStat
       sharpen,
     } = evaluateSculptField(sculpt, t);
 
+    const regionW = evaluateRegionMask(sculpt.region, t);
+    const localDrive = driveAmount * regionW;
+    const localCrest = crestAmount * regionW;
+    const localTexture = textureAmount * regionW;
+
     const rawMinSample = sampleArray(source.mins, warpedTime);
     const rawMaxSample = sampleArray(source.maxs, warpedTime);
     const rawRmsSample = sampleArray(source.rms, warpedTime);
@@ -1458,7 +1484,7 @@ export function sculptBipolarPeaks(source: BipolarPeaks, sculpt?: WaveSculptStat
     const detailMin = Math.abs(rawMinSample) - avgMinMag;
     const detailMax = Math.abs(rawMaxSample) - avgMaxMag;
 
-    const detailGain = Math.max(0.12, (1 - smooth * 0.82) * (1 + sharpen * 1.45 + Math.max(0, crestAmount) * 0.6));
+    const detailGain = Math.max(0.12, (1 - smooth * 0.82) * (1 + sharpen * 1.45 + Math.max(0, localCrest) * 0.6));
     const upGain = upperGainLinear * fadeMultiplier;
     const loGain = lowerGainLinear * fadeMultiplier;
 
@@ -1471,7 +1497,7 @@ export function sculptBipolarPeaks(source: BipolarPeaks, sculpt?: WaveSculptStat
     let nextMax = Math.max(0, bodyMax + detailMax * detailGain * Math.min(2.6, effUpGain));
     let nextMin = -Math.max(0, bodyMin + detailMin * detailGain * Math.min(2.6, effLoGain));
 
-    const textureFactor = Math.max(0.2, Math.min(1.85, 1 + (textureAmount + bend * 0.35) * 0.45));
+    const textureFactor = Math.max(0.2, Math.min(1.85, 1 + (localTexture + bend * 0.35) * 0.45));
     let nextRms = (rawRmsSample * (1 - smooth * 0.65) + avgRms * (smooth * 0.65)) * gainLinear * fadeMultiplier * textureFactor;
 
     // Sinusoidal wavefolding when Granular Smash > 0
@@ -1484,8 +1510,8 @@ export function sculptBipolarPeaks(source: BipolarPeaks, sculpt?: WaveSculptStat
       nextRms = Math.min(Math.max(Math.abs(nextMin), Math.abs(nextMax)), nextRms * (1 + smash * 0.25));
     }
 
-    if (driveAmount > 0.001) {
-      const k = 1 + driveAmount * 3.5;
+    if (localDrive > 0.001) {
+      const k = 1 + localDrive * 3.5;
       const norm = Math.tanh(k);
       nextMin = Math.tanh(nextMin * k) / norm;
       nextMax = Math.tanh(nextMax * k) / norm;
@@ -1499,19 +1525,19 @@ export function sculptBipolarPeaks(source: BipolarPeaks, sculpt?: WaveSculptStat
     if (low && mid && high && source.low && source.mid && source.high) {
       const wLow = Math.max(
         0,
-        sampleArray(source.low, warpedTime) * (1 - driveAmount * 0.25 + smooth * 0.35)
+        sampleArray(source.low, warpedTime) * (1 - localDrive * 0.25 + smooth * 0.35)
       );
       const wMid = Math.max(
         0,
         sampleArray(source.mid, warpedTime) *
-          (1 + textureAmount * 0.25 + driveAmount * 0.2 + Math.abs(bend) * 0.35)
+          (1 + localTexture * 0.25 + localDrive * 0.2 + Math.abs(bend) * 0.35)
       );
       const wHigh = Math.max(
         0,
         sampleArray(source.high, warpedTime) *
           (1 +
-            Math.max(0, crestAmount) * 0.35 +
-            driveAmount * 0.45 +
+            Math.max(0, localCrest) * 0.35 +
+            localDrive * 0.45 +
             smash * 0.65 +
             sharpen * 0.75 -
             smooth * 0.45)
@@ -1582,8 +1608,8 @@ export function applyWaveSculptToAudioBuffer(
   const crestAmount = Math.max(-1, Math.min(1, sculpt.crest || 0));
   const textureAmount = Math.max(-1, Math.min(1, sculpt.texture || 0));
 
-  // Precompute envelope, granular parameters & time-warp lookup table across 4096 control slices
-  const LUT_SIZE = 4096;
+  // High-resolution 16384-slice control LUT (~11ms precision on a 3-min track for crisp single-crest physics)
+  const LUT_SIZE = 16384;
   const upperGainLut = new Float32Array(LUT_SIZE);
   const lowerGainLut = new Float32Array(LUT_SIZE);
   const warpLut = new Float32Array(LUT_SIZE);
@@ -1592,6 +1618,7 @@ export function applyWaveSculptToAudioBuffer(
   const smashLut = new Float32Array(LUT_SIZE);
   const smoothLut = new Float32Array(LUT_SIZE);
   const sharpenLut = new Float32Array(LUT_SIZE);
+  const regionLut = sculpt.region ? new Float32Array(LUT_SIZE) : null;
 
   const lutStart = dirtyRange
     ? Math.max(0, Math.floor(Math.min(dirtyRange[0], dirtyRange[1]) * (LUT_SIZE - 1)) - 2)
@@ -1603,6 +1630,7 @@ export function applyWaveSculptToAudioBuffer(
   let hasWarp = false;
   let hasGainBoost = false;
   let hasGainCut = false;
+  let hasAsymmetry = false;
   let hasBend = false;
   let hasSmash = false;
   let hasSmooth = false;
@@ -1617,13 +1645,15 @@ export function applyWaveSculptToAudioBuffer(
     lowerGainLut[i] = lGain;
     warpLut[i] = field.warpedTime;
     bendLut[i] = field.bend;
-    gammaLut[i] = Math.abs(field.bend) > 0.005 ? Math.pow(2, -field.bend * 1.25) : 1;
+    gammaLut[i] = Math.abs(field.bend) > 0.005 ? Math.pow(2, -field.bend * 1.15) : 1;
     smashLut[i] = field.smash;
     smoothLut[i] = field.smooth;
     sharpenLut[i] = field.sharpen;
+    if (regionLut) regionLut[i] = evaluateRegionMask(sculpt.region, t);
     if (Math.abs(field.warpedTime - t) > 1e-6) hasWarp = true;
     if (uGain > 1.005 || lGain > 1.005) hasGainBoost = true;
     if (uGain < 0.995 || lGain < 0.995) hasGainCut = true;
+    if (Math.abs(uGain - lGain) > 0.01) hasAsymmetry = true;
     if (Math.abs(field.bend) > 0.005) hasBend = true;
     if (field.smash > 0.005) hasSmash = true;
     if (field.smooth > 0.005) hasSmooth = true;
@@ -1634,12 +1664,14 @@ export function applyWaveSculptToAudioBuffer(
   const hasCrestOrTexture = Math.abs(crestAmount) > 0.002 || Math.abs(textureAmount) > 0.002;
   const needsEnvelopeAndCrossover = hasCrestOrTexture || hasGainBoost || hasSharpen;
 
-  // 2.2 kHz detail-preserving crossover coefficient (Newfangled Elevate style)
-  const alphaCrossover = 1 - Math.exp((-2 * Math.PI * 2200) / Math.max(8000, sampleRate));
-  // Smooth LPF coefficient (1.1 kHz)
-  const alphaSmoothLp = 1 - Math.exp((-2 * Math.PI * 1100) / Math.max(8000, sampleRate));
-  // Cut-ducking LPF coefficient (780 Hz)
-  const alphaCutLp = 1 - Math.exp((-2 * Math.PI * 780) / Math.max(8000, sampleRate));
+  const safeSr = Math.max(8000, sampleRate);
+  // 2.2 kHz acoustic presence crossover (models wavefront steepening & upper-harmonic radiation)
+  const alphaCrossover = 1 - Math.exp((-2 * Math.PI * 2200) / safeSr);
+  // Two-stage viscothermal acoustic damping low-pass (~620 Hz core, Stokes' law alpha(w) ~ w^2)
+  const alphaDampLp = 1 - Math.exp((-2 * Math.PI * 620) / safeSr);
+  const alphaSmoothLp = 1 - Math.exp((-2 * Math.PI * 1050) / safeSr);
+  // 18 Hz DC blocker pole for clean asymmetric half-cycle even-harmonic generation
+  const dcBlockR = Math.exp((-2 * Math.PI * 18) / safeSr);
 
   const startSample = dirtyRange
     ? Math.max(0, Math.floor(Math.min(dirtyRange[0], dirtyRange[1]) * (length - 1)))
@@ -1656,7 +1688,12 @@ export function applyWaveSculptToAudioBuffer(
     let slowEnv = 0;
     let crossoverLp = startSample > 0 ? srcData[startSample - 1] : 0;
     let smoothLp = crossoverLp;
-    let cutLp = crossoverLp;
+    let dampLp1 = crossoverLp;
+    let dampLp2 = crossoverLp;
+    let apPrevX = crossoverLp;
+    let apPrevY = crossoverLp;
+    let dcPrevX = 0;
+    let dcPrevY = 0;
     let prevOut = startSample > 0 ? dstData[startSample - 1] : 0;
     let prevDriveU = crossoverLp;
     let prevDriveF1 = hasDrive ? adaaTanhAntideriv(prevDriveU) : 0;
@@ -1671,8 +1708,11 @@ export function applyWaveSculptToAudioBuffer(
 
       const uGain = upperGainLut[lutIdx] * (1 - lutFrac) + upperGainLut[lutIdx + 1] * lutFrac;
       const lGain = lowerGainLut[lutIdx] * (1 - lutFrac) + lowerGainLut[lutIdx + 1] * lutFrac;
+      const regionW = regionLut
+        ? regionLut[lutIdx] * (1 - lutFrac) + regionLut[lutIdx + 1] * lutFrac
+        : 1;
 
-      // Fast-path direct read when time-warp is identity; otherwise 4-point Cubic Hermite interpolation
+      // Fast-path direct read when time-warp is identity; otherwise 4-point Cubic Hermite elastic Doppler warp
       let rawSample: number;
       if (!hasWarp) {
         rawSample = srcData[i];
@@ -1714,39 +1754,62 @@ export function applyWaveSculptToAudioBuffer(
         crossoverLp += alphaCrossover * (rawSample - crossoverLp);
         const highBand = rawSample - crossoverLp;
 
-        const effectiveCrest = crestAmount + sharpen * 1.45 - smooth * 0.75;
+        const effCrestParam = crestAmount * regionW;
+        const effTextureParam = textureAmount * regionW;
+        const effectiveCrest = effCrestParam + sharpen * 1.45 - smooth * 0.75;
         const crestFactor = Math.max(0.15, 1 + effectiveCrest * (transientRatio * 1.1 + 0.25));
-        const bodyFactor = 1 + textureAmount * (1 - transientRatio) * 0.55;
+        const bodyFactor = 1 + effTextureParam * (1 - transientRatio) * 0.55;
 
         sample = rawSample * polarityGain * crestFactor * bodyFactor;
 
+        // Nonlinear acoustic wavefront steepening (Burgers' equation):
+        // Lifting a crest excites crisp high-frequency transient radiation + warm 2nd/3rd harmonics
         if (polarityGain > 1.005) {
-          const boostAmount = polarityGain - 1;
-          sample += highBand * boostAmount * (0.55 + transientRatio * 0.85);
+          const boostAmount = Math.min(2.2, polarityGain - 1);
+          const exciter = highBand * boostAmount * (0.65 + transientRatio * 0.95);
+          const harmDrive = Math.min(0.45, boostAmount * 0.22);
+          const harmonics = harmDrive * (sample * Math.abs(sample) * 0.85 + 0.35 * sample * sample * sample);
+          sample += exciter + harmonics;
         }
         if (sharpen > 0.005) {
-          sample += highBand * polarityGain * sharpen * (1.35 + transientRatio * 1.65);
+          sample += highBand * polarityGain * sharpen * (1.4 + transientRatio * 1.7);
         }
       } else {
         sample = rawSample * polarityGain;
       }
 
-      if (hasGainCut) {
-        cutLp += alphaCutLp * (sample - cutLp);
+      // Viscothermal acoustic damping (2-pole 12 dB/oct rolloff when pressing/dumping a crest down)
+      if (hasGainCut || hasSmooth) {
+        dampLp1 += alphaDampLp * (sample - dampLp1);
+        dampLp2 += alphaDampLp * (dampLp1 - dampLp2);
         if (polarityGain < 0.995) {
-          const cutDepth = Math.min(1, (1 - polarityGain) * 0.85);
-          sample = sample * (1 - cutDepth * 0.55) + cutLp * (cutDepth * 0.55);
+          const cutDepth = Math.min(1, (1 - polarityGain) * 0.95);
+          // Blend progressively into 2-pole damped wave so pulled-down crests soften acoustically
+          const wetDamp = cutDepth * 0.68;
+          sample = sample * (1 - wetDamp) + dampLp2 * wetDamp;
         }
       }
 
+      // Physical acoustic bending: 1st-order All-Pass phase dispersion + nonlinear wave-cycle curvature
       if (hasBend) {
         const bend = bendLut[lutIdx] * (1 - lutFrac) + bendLut[lutIdx + 1] * lutFrac;
-        if (Math.abs(bend) > 0.005) {
+        const absBend = Math.abs(bend);
+        if (absBend > 0.005) {
+          const apCoeff = Math.max(-0.72, Math.min(0.72, bend * 0.68));
+          const apOut = apCoeff * (sample - apPrevY) + apPrevX;
+          apPrevX = sample;
+          apPrevY = apOut;
+          const dispersed = sample * (1 - absBend * 0.72) + apOut * (absBend * 0.72);
           const gamma = gammaLut[lutIdx] * (1 - lutFrac) + gammaLut[lutIdx + 1] * lutFrac;
-          const mag = Math.abs(sample);
+          const mag = Math.abs(dispersed);
           if (mag > 1e-6) {
-            sample = (sample >= 0 ? 1 : -1) * Math.pow(mag, gamma);
+            sample = (dispersed >= 0 ? 1 : -1) * Math.pow(mag, gamma);
+          } else {
+            sample = dispersed;
           }
+        } else {
+          apPrevX = sample;
+          apPrevY = sample;
         }
       }
 
@@ -1779,8 +1842,9 @@ export function applyWaveSculptToAudioBuffer(
         }
       }
 
-      if (hasDrive) {
-        const k = 1 + driveAmount * 5.5;
+      const localDrive = driveAmount * regionW;
+      if (hasDrive && localDrive > 0.002) {
+        const k = 1 + localDrive * 5.5;
         const u = sample * k;
         const f1Val = adaaTanhAntideriv(u);
         const du = u - prevDriveU;
@@ -1788,7 +1852,18 @@ export function applyWaveSculptToAudioBuffer(
           Math.abs(du) > 1e-5 ? (f1Val - prevDriveF1) / du : Math.tanh(0.5 * (u + prevDriveU));
         prevDriveU = u;
         prevDriveF1 = f1Val;
-        sample = (sat / Math.tanh(k)) * (1 + driveAmount * 0.35);
+        sample = (sat / Math.tanh(k)) * (1 + localDrive * 0.35);
+      } else if (hasDrive) {
+        prevDriveU = sample;
+        prevDriveF1 = adaaTanhAntideriv(sample);
+      }
+
+      // DC block asymmetric half-cycle sculpting so upper/lower crest edits yield clean 2nd-order harmonics
+      if (hasAsymmetry) {
+        const dcOut = sample - dcPrevX + dcBlockR * dcPrevY;
+        dcPrevX = sample;
+        dcPrevY = dcOut;
+        sample = dcOut;
       }
 
       const absOut = Math.abs(sample);
