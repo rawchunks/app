@@ -2553,35 +2553,83 @@ class DAWEngine {
     }
     const sampleRate = buffers.values().next().value?.sampleRate || original.sampleRate || 44100;
     const context = new Tone.OfflineContext(2, duration, sampleRate);
-    const engine = new DAWEngine(true);
+    const engine = new DAWEngine(true, commit);
     const solo = state.tracks.some(track => track.solo);
+    const activeSectionEdits = state.sectionEdits.filter(
+      (e) => isSectionEditModified(e) && e.region.end > e.region.start + 0.01,
+    );
+    let composedSectionSculpt: WaveSculptState | undefined;
+    for (const edit of activeSectionEdits) {
+      if (edit.sculpt && !isIdentityWaveSculpt(edit.sculpt)) {
+        composedSectionSculpt = composeWaveSculpts(composedSectionSculpt, edit.sculpt);
+      }
+    }
+    const masterTrackForRef = state.tracks.find(t => t.id === 'master');
+    const masterRefUrl = masterTrackForRef?.originalUrl ?? masterTrackForRef?.clips[0]?.url;
+    let masterRefBuf = masterRefUrl ? buffers.get(masterRefUrl) : undefined;
+    if (!masterRefBuf && masterRefUrl && tracks.some(t => t.activeTakeId && t.id === t.activeTakeId && !t.id.startsWith('paste-'))) {
+      masterRefBuf = await getDecodedAudioBuffer(masterRefUrl, 'high');
+    }
     try {
       Tone.setContext(context);
       context.transport.bpm.value = state.bpm;
-      if (commit && !tracks.some(t => t.id === 'master')) {
-        const masterBusNodes = engine.getOrCreateTrackNodes('master');
-        masterBusNodes.volume.mute = false;
-        masterBusNodes.input.disconnect();
-        masterBusNodes.input.toDestination();
-      }
       for (const track of tracks) {
         const nodes = engine.getOrCreateTrackNodes(track);
         engine.updateTrackFx(track.id, track.fx);
         nodes.volume.mute = (track.id === 'master' || commit) ? false : (track.muted || (solo && !track.solo));
+        if (track.activeTakeId && track.id === track.activeTakeId && !track.id.startsWith('paste-') && nodes.makeupGain && masterRefBuf && track.clips[0]) {
+          const takeBuf = buffers.get(track.clips[0].url);
+          nodes.makeupGain.gain.value = computeTakeMakeupGain(
+            takeBuf,
+            masterRefBuf,
+            track.clips[0].startTime,
+            track.clips[0].offset,
+            track.clips[0].duration
+          );
+        }
         if (commit && track.id === 'master') {
-          nodes.input.disconnect();
-          nodes.input.toDestination();
+          const masterWholeModified = isTrackFxModified(track) || isTrackMixerModified(track);
+          if (!masterWholeModified) {
+            if (activeSectionEdits.length > 0) {
+              nodes.dryGate?.disconnect();
+              nodes.dryGate?.connect(engine.ensureMasterBus());
+              engine.syncSectionEdits(activeSectionEdits);
+            } else {
+              nodes.input.disconnect();
+              nodes.input.connect(engine.ensureMasterBus());
+            }
+          } else if (activeSectionEdits.length > 0) {
+            engine.syncSectionEdits(activeSectionEdits);
+          }
+        } else if (commit && track.id !== 'master' && !isTrackFxModified(track) && !isTrackMixerModified(track)) {
+          // Bypass untouched EQ3/Filter/Panner on commit so unmodified layers merge at exact unity gain (preserving makeupGain).
+          nodes.makeupGain?.disconnect();
+          nodes.makeupGain?.connect(engine.ensureMasterBus());
+        } else if (!commit && track.id === 'master' && activeSectionEdits.length > 0) {
+          engine.syncSectionEdits(activeSectionEdits);
         }
-        if (!commit && track.id === 'master' && state.selection) {
-          const sectionGainLinear = state.sectionGain <= -24 ? 0 : Math.max(0, Math.min(2.0, Tone.dbToGain(state.sectionGain)));
-          nodes.sectionGain?.gain.setValueAtTime(sectionGainLinear, state.selection.start);
-          nodes.sectionGain?.gain.setValueAtTime(1, state.selection.end);
-        }
+        let masterSilentForRender = false;
         if (track.id === 'master') {
-          const muted = track.muted || (solo && !track.solo);
-          (nodes.source ?? nodes.input).gain.setValueAtTime(muted ? 0 : 1, 0);
-          const boundaries = [...new Set(state.originals.flatMap(region => [region.start, region.end]))].sort((a,b) => a-b);
-          for (const time of boundaries) (nodes.source ?? nodes.input).gain.setValueAtTime(muted || state.originals.some(region => time >= region.start && time < region.end) ? 0 : 1, time);
+          const muted = commit ? Boolean(track.muted) : (track.muted || (solo && !track.solo));
+          const mutedMasterRanges = mergeIntervals(state.originals);
+          masterSilentForRender =
+            muted || isRangeCoveredByIntervals(mutedMasterRanges, startTime, duration);
+          if (masterSilentForRender) {
+            (nodes.source ?? nodes.input).gain.setValueAtTime(0, 0);
+          } else {
+            const mutedAtZero = mutedMasterRanges.some((r) => r.start <= 0.002 && r.end > 0.002);
+            (nodes.source ?? nodes.input).gain.setValueAtTime(mutedAtZero ? 0 : 1, 0);
+            const boundaries = [...new Set(mutedMasterRanges.flatMap((r) => [r.start, r.end]))]
+              .filter((t) => t > 0.002)
+              .sort((a, b) => a - b);
+            for (const time of boundaries) {
+              const isMutedAtBoundary = mutedMasterRanges.some((r) => time >= r.start - 0.001 && time < r.end - 0.001);
+              (nodes.source ?? nodes.input).gain.setValueAtTime(isMutedAtBoundary ? 0 : 1, time);
+            }
+          }
+        }
+        if (masterSilentForRender) {
+          continue;
         }
         const extendClips = track.id === 'master'
           ? state.tracks
@@ -2593,11 +2641,14 @@ class DAWEngine {
           : null;
         if (masterSegs && masterSegs.length > 1 && track.clips[0]) {
           const clip = track.clips[0];
-          const clipSculpt = clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
+          const ownSculpt = clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
             ? clip.sculpt
             : (track.sculpt && !isIdentityWaveSculpt(track.sculpt) ? track.sculpt : undefined);
+          const clipSculpt = composeWaveSculpts(ownSculpt, composedSectionSculpt);
           const rawBuf = buffers.get(clip.url)!;
-          const effectiveBuf = clipSculpt ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt) : rawBuf;
+          const effectiveBuf = clipSculpt && !isIdentityWaveSculpt(clipSculpt)
+            ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
+            : rawBuf;
           masterSegs.forEach((seg, idx) => {
             const player = new Tone.Player(effectiveBuf);
             player.connect(nodes.source ?? nodes.input);
@@ -2612,7 +2663,7 @@ class DAWEngine {
               ? clip.sculpt
               : (track.sculpt && !isIdentityWaveSculpt(track.sculpt) ? track.sculpt : undefined);
             const clipSculpt = track.id === 'master'
-              ? ownSculpt
+              ? composeWaveSculpts(ownSculpt, composedSectionSculpt)
               : composeWaveSculpts(masterSculpt, ownSculpt);
             const rawBuf = buffers.get(clip.url)!;
             const effectiveBuf = clipSculpt && !isIdentityWaveSculpt(clipSculpt)
@@ -2628,7 +2679,10 @@ class DAWEngine {
         engine.scheduleTrack(track);
       }
       context.transport.start(0);
-      await Promise.all([...engine.trackNodes.values()].map(nodes => nodes.reverb?.ready));
+      await Promise.all([
+        ...[...engine.trackNodes.values()].map(nodes => nodes.reverb?.ready),
+        ...[...engine.sectionNodesMap.values()].map(sec => sec.reverb?.ready),
+      ]);
       const result = await context.render();
       const startSample = startTime > 0 ? Math.max(0, Math.min(result.length, Math.round(startTime * result.sampleRate))) : 0;
       const numSamples = result.length - startSample;
@@ -2639,9 +2693,11 @@ class DAWEngine {
       if (!channels.some(channel => channel.some(value => Math.abs(value) > 0))) throw new Error('Selected reference lanes contain no audible sound');
       return this.encodeWavBlob(channels, result.sampleRate, numSamples, commit);
     } finally {
+      engine.disposeSectionNodes(context.transport);
       for (const id of [...engine.trackNodes.keys()]) engine.disposeTrack(id, context.transport);
       engine.masterCompressor?.dispose();
       engine.masterLimiter?.dispose();
+      engine.commitUnityBus?.dispose();
       Tone.setContext(original);
       context.dispose();
     }
