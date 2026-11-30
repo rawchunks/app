@@ -844,7 +844,7 @@ export const Clip: React.FC<ClipProps> = ({
     }
 
     // GRANULAR WAVE SHAPE DESIGN MODE: Direct finger/cursor peak manipulation
-    const hitDistRatio = Math.max(0.014, 16 / Math.max(60, rect.width * zoomFactor));
+    const hitDistRatio = Math.max(0.007, 12 / Math.max(60, rect.width * zoomFactor));
     const existing = findNearestAnchor(xRatio, hitDistRatio);
     const ownAnchors = [...(ownSculpt.anchors ?? [])];
     const ownExisting = existing ? ownAnchors.find((a) => a.id === existing.id) : undefined;
@@ -894,7 +894,7 @@ export const Clip: React.FC<ClipProps> = ({
       targetAnchor = {
         id: `pk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         position: Number(snappedRatio.toFixed(4)),
-        radius: Number(Math.max(0.035, Math.min(0.12, 0.075 / Math.sqrt(zoomFactor))).toFixed(3)),
+        radius: Number(Math.max(0.004, Math.min(0.016, 0.012 / Math.sqrt(zoomFactor))).toFixed(4)),
         polarity,
         gainDb: 0,
         timeShift: 0,
@@ -1009,14 +1009,16 @@ export const Clip: React.FC<ClipProps> = ({
       const isTouchPointer =
         e.pointerType === 'touch' ||
         (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches);
-      // On touch: direct finger drag on the waveform always sculpts the wave peaks (never hijacked into region drawer).
-      // On desktop mouse: horizontal drag without holding draws a region; vertical or held drag sculpts peaks.
+      // On touch or when re-dragging an existing beacon: always sculpt in full 2D.
+      // On desktop mouse: horizontal drag on un-anchored wave without holding draws a selection;
+      // vertical, diagonal, or held drag sculpts the acoustic crest in full 2D.
       const shouldDrawSelection = Boolean(
         !isTouchPointer &&
           enableSelection &&
           drag.mode === 'anchor' &&
+          drag.isNewAnchor &&
           !drag.held &&
-          Math.abs(dx) >= Math.abs(dy) * 0.85
+          Math.abs(dx) >= Math.abs(dy) * 1.15
       );
       if (shouldDrawSelection) {
         drag.mode = 'range';
@@ -1141,7 +1143,10 @@ export const Clip: React.FC<ClipProps> = ({
     if (drag.mode === 'anchor' && drag.anchorId) {
       const anchors = drag.anchorsSnapshot ?? ownSculpt.anchors ?? [];
       const normDy = -dy / Math.max(18, rect.height * 0.36);
-      const normDx = dx / Math.max(36, rect.width * zoomFactor);
+      // Express horizontal drag in local acoustic crest-width units so elastic Doppler compression
+      // and all-pass phase bending respond tangibly regardless of tight anchor radius
+      const anchorPxSpan = Math.max(24, drag.initialRadius * rect.width * zoomFactor * 2.2);
+      const localNormDx = dx / anchorPxSpan;
 
       const nextAnchors = anchors.map((anchor) => {
         if (anchor.id !== drag.anchorId) return anchor;
@@ -1153,21 +1158,21 @@ export const Clip: React.FC<ClipProps> = ({
           Math.min(18, Number((drag.initialGainDb + signedVertical * 16).toFixed(1)))
         );
         const nextTimeShift = Math.max(
-          -0.25,
-          Math.min(0.25, Number((drag.initialTimeShift + normDx * 0.75).toFixed(3)))
+          -0.65,
+          Math.min(0.65, Number((drag.initialTimeShift + localNormDx * 0.55).toFixed(3)))
         );
         const nextBend = Math.max(
           -1,
-          Math.min(1, Number((drag.initialBend + normDx * 1.35).toFixed(2)))
+          Math.min(1, Number((drag.initialBend + localNormDx * 0.85).toFixed(2)))
         );
         const nextSharpen =
           signedVertical > 0
-            ? Math.max(0, Math.min(1, Number((drag.initialSharpen + signedVertical * 0.55).toFixed(2))))
-            : drag.initialSharpen;
+            ? Math.max(0, Math.min(1, Number((drag.initialSharpen + signedVertical * 0.65).toFixed(2))))
+            : Math.max(0, Number((drag.initialSharpen + signedVertical * 0.35).toFixed(2)));
         const nextSmooth =
           signedVertical < 0
-            ? Math.max(0, Math.min(1, Number((drag.initialSmooth + Math.abs(signedVertical) * 0.55).toFixed(2))))
-            : drag.initialSmooth;
+            ? Math.max(0, Math.min(1, Number((drag.initialSmooth + Math.abs(signedVertical) * 0.65).toFixed(2))))
+            : Math.max(0, Number((drag.initialSmooth - signedVertical * 0.35).toFixed(2)));
         const nextSmash = e.altKey
           ? Math.max(0, Math.min(1, Number((drag.initialSmash + Math.abs(normDy) * 0.9).toFixed(2))))
           : drag.initialSmash;
@@ -1245,7 +1250,7 @@ export const Clip: React.FC<ClipProps> = ({
     if (canvas && sculptMode === 'granular') {
       const rect = canvas.getBoundingClientRect();
       const xRatio = localXToRatio(e.clientX - rect.left, rect.width);
-      const hitAnchor = findNearestAnchor(xRatio, 0.035 / zoomFactor);
+      const hitAnchor = findNearestAnchor(xRatio, 0.016 / zoomFactor);
       if (hitAnchor) {
         const ownAnchors = ownSculpt.anchors ?? [];
         if (ownAnchors.some((a) => a.id === hitAnchor.id)) {
@@ -1369,31 +1374,42 @@ export const Clip: React.FC<ClipProps> = ({
         onPointerDown={trackId || enableSelection ? handlePointerDown : undefined}
         onDoubleClick={trackId ? handleDoubleClick : undefined}
       />
-      {enableSelection && clipRatioSelection && (
-        <div className="waveform-selection">
-          {(['start', 'end', 'pan'] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              className={`waveform-range ${mode}`}
-              aria-label={mode === 'pan' ? 'Move selection' : `Selection ${mode}`}
-              style={
-                {
-                  '--range-left': `${clipRatioSelection[mode === 'end' ? 'end' : 'start'] * 100}%`,
-                  ...(mode === 'pan'
-                    ? { '--range-width': `${(clipRatioSelection.end - clipRatioSelection.start) * 100}%` }
-                    : {}),
-                } as React.CSSProperties
-              }
-              onPointerDown={(event) => handleClipRangeDown(event, mode)}
-              onPointerMove={handleClipRangeMove}
-              onPointerUp={handleClipRangeUp}
-              onPointerCancel={handleClipRangeUp}
-              onClick={(event) => event.stopPropagation()}
-            />
-          ))}
-        </div>
-      )}
+      {enableSelection && clipRatioSelection && (() => {
+        const startPct = (clipRatioSelection.start - panOffset) * zoomFactor * 100;
+        const endPct = (clipRatioSelection.end - panOffset) * zoomFactor * 100;
+        if (endPct < 0 || startPct > 100) return null;
+        const clampedStart = Math.max(0, Math.min(100, startPct));
+        const clampedEnd = Math.max(clampedStart, Math.min(100, endPct));
+        return (
+          <div className="waveform-selection">
+            {(['start', 'end', 'pan'] as const).map((mode) => {
+              if (mode === 'start' && (startPct < -2 || startPct > 102)) return null;
+              if (mode === 'end' && (endPct < -2 || endPct > 102)) return null;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`waveform-range ${mode}`}
+                  aria-label={mode === 'pan' ? 'Move selection' : `Selection ${mode}`}
+                  style={
+                    {
+                      '--range-left': `${mode === 'end' ? clampedEnd : clampedStart}%`,
+                      ...(mode === 'pan'
+                        ? { '--range-width': `${clampedEnd - clampedStart}%` }
+                        : {}),
+                    } as React.CSSProperties
+                  }
+                  onPointerDown={(event) => handleClipRangeDown(event, mode)}
+                  onPointerMove={handleClipRangeMove}
+                  onPointerUp={handleClipRangeUp}
+                  onPointerCancel={handleClipRangeUp}
+                  onClick={(event) => event.stopPropagation()}
+                />
+              );
+            })}
+          </div>
+        );
+      })()}
     </div>
   );
 };

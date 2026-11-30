@@ -246,6 +246,7 @@ const LyricsHighlightedCanvas: React.FC<LyricsHighlightedCanvasProps> = ({
       const timer = setTimeout(() => scrollLineIntoContainer(firstSungIdx), 40);
       return () => clearTimeout(timer);
     }
+    return undefined;
   }, [selection, alignment.lines, isPlaying, clipStart, clipDuration, activeSculpt]);
 
   const handleSeek = (sec: number | null | undefined) => {
