@@ -861,9 +861,28 @@ class DAWEngine {
     if (isNaN(seconds)) return;
     const target = Math.max(0, seconds);
     this.pendingSeekSeconds = target;
+
+    // If seeking outside an active non-looping audition range, clear stale audition bounds & layer filter
+    if (
+      !this.loopEnabled &&
+      this.auditionEnd !== null &&
+      (target < (this.auditionStart ?? 0) - 0.05 || target >= this.auditionEnd - 0.05)
+    ) {
+      const hadFilter = Boolean(this.auditionLayerIds || this.auditionTrackId);
+      this.auditionStart = null;
+      this.auditionEnd = null;
+      this.auditionLayerIds = null;
+      this.auditionTrackId = null;
+      this.isAuditionLooping = false;
+      if (hadFilter && this.isToneReady) {
+        this.updateTrackMixer('master');
+      }
+    }
+
     if (this.isToneReady) {
       Tone.getTransport().seconds = target;
       this.syncOriginals();
+      this.applySectionGateAtTime(target, useDawStore.getState().sectionEdits);
     }
 
     if (this.auditionTakeAudio && this.auditionTakeAudio.readyState >= 1) {
@@ -973,20 +992,99 @@ class DAWEngine {
   }
 
   public stopAuditionTake(restoreMixer = true) {
+    const transportRunning = this.isToneReady && Tone.getTransport().state === 'started';
     if (restoreMixer && (this.auditionTrackId || this.auditionLayerIds)) {
       this.auditionTrackId = null;
       this.auditionLayerIds = null;
+      if (!this.loopEnabled) {
+        this.auditionStart = null;
+        this.auditionEnd = null;
+        this.isAuditionLooping = false;
+      }
       this.updateTrackMixer('master');
+      this.syncOriginals();
     }
     this.cancelAuditionReady();
     if (this.auditionTakeAudio) {
       this.auditionTakeAudio.pause();
       this.auditionTakeAudio.currentTime = 0;
     }
-    this.stopTimeTracker();
-    useDawStore.getState().setPlaying(false);
     if (restoreMixer) {
       useDawStore.setState({ auditionId: null });
+    }
+    if (transportRunning) {
+      useDawStore.getState().setPlaying(true);
+      if (this.timeUpdateTimer === null) {
+        this.startTimeTracker();
+      }
+    } else {
+      this.stopTimeTracker();
+      useDawStore.getState().setPlaying(false);
+    }
+  }
+
+  /**
+   * Clears audition solo/layer filters and standalone take preview WITHOUT stopping
+   * Tone.Transport or killing the playhead tracker.
+   */
+  public clearAuditionFilter() {
+    const hadFilter = Boolean(
+      this.auditionTrackId ||
+      this.auditionLayerIds ||
+      this.auditionStart !== null ||
+      this.auditionEnd !== null
+    );
+    this.auditionTrackId = null;
+    this.auditionLayerIds = null;
+    if (!this.loopEnabled) {
+      this.auditionStart = null;
+      this.auditionEnd = null;
+      this.isAuditionLooping = false;
+    }
+    this.cancelAuditionReady();
+    if (this.auditionTakeAudio) {
+      this.auditionTakeAudio.pause();
+      this.auditionTakeAudio.currentTime = 0;
+    }
+    useDawStore.setState({ auditionId: null });
+    if (hadFilter && this.isToneReady) {
+      this.updateTrackMixer('master');
+      this.syncOriginals();
+    }
+    if (this.isToneReady && Tone.getTransport().state === 'started') {
+      useDawStore.getState().setPlaying(true);
+      if (this.timeUpdateTimer === null) {
+        this.startTimeTracker();
+      }
+    }
+  }
+
+  /**
+   * Updates active ORG / TK#* audition layers in place WITHOUT seeking or restarting transport.
+   */
+  public updateAuditionLayers(ids: string[]) {
+    if (this.auditionLayerIds !== null) {
+      this.auditionLayerIds = [...ids];
+      const tracks = useDawStore.getState().tracks;
+      for (const id of ids) {
+        const track = tracks.find((t) => t.id === id);
+        if (!track || !Array.isArray(track.clips)) continue;
+        for (const clip of track.clips) {
+          if (!clip.url) continue;
+          const key = `${id}:${clip.id}`;
+          const loaded = this.trackNodes.get(id)?.players.get(clip.id)?.loaded;
+          if (!loaded && !this.loading.has(key)) {
+            void this.loadClip(id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+          }
+        }
+      }
+    }
+    if (this.isToneReady) {
+      this.updateTrackMixer('master');
+      this.syncOriginals();
+      if (Tone.getTransport().state === 'started' && this.timeUpdateTimer === null) {
+        this.startTimeTracker();
+      }
     }
   }
 
@@ -1037,6 +1135,8 @@ class DAWEngine {
       useDawStore.setState({ auditionId: selectedId });
     }
 
+    this.auditionStart = null;
+    this.auditionEnd = null;
     this.seek(safeStart);
     await this.startTransport(isLaneSelected || Boolean(this.auditionTrackId || this.auditionLayerIds));
     this.auditionStart = safeStart;
@@ -1047,7 +1147,9 @@ class DAWEngine {
   public async auditionLayer(ids: string[], start: number, end: number) {
     if (!ids.length) throw new Error('Select original or take audio to play');
     this.auditionTrackId = null;
-    this.auditionLayerIds = ids;
+    this.auditionLayerIds = [...ids];
+    this.auditionStart = null;
+    this.auditionEnd = null;
     this.seek(start);
     await this.startTransport(true);
     this.auditionStart = start;
