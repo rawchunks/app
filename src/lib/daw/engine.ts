@@ -2737,11 +2737,11 @@ class DAWEngine {
 
     const tracksToEval = storeTracks.length > 0 ? storeTracks : Array.from(this.trackNodes.keys()).map((id) => ({
       id,
-      volume: id === trackId && volumeVal !== undefined ? volumeVal : 0.9,
+      volume: id === trackId && volumeVal !== undefined ? volumeVal : 1.0,
       pan: id === trackId && panVal !== undefined ? panVal : 0,
       muted: id === trackId && mutedVal !== undefined ? mutedVal : false,
       solo: id === trackId && soloVal !== undefined ? soloVal : false,
-      mixer: id === trackId ? { volume: volumeVal ?? 0.9, pan: panVal ?? 0, muted: mutedVal ?? false, solo: soloVal ?? false } : undefined,
+      mixer: id === trackId ? { volume: volumeVal ?? 1.0, pan: panVal ?? 0, muted: mutedVal ?? false, solo: soloVal ?? false } : undefined,
     }));
 
     const hasSolo = tracksToEval.some((t: any) => {
@@ -2770,12 +2770,14 @@ class DAWEngine {
         : Boolean(trackObj?.mixer?.solo ?? trackObj?.solo ?? false);
 
       const isSculpted = !isIdentityWaveSculpt(trackObj?.sculpt) || Boolean(trackObj?.clips?.some((c: any) => !isIdentityWaveSculpt(c.sculpt)));
+      const isClipEdited = this.hasClipEdits(trackObj, useDawStore.getState().duration);
       const isUnmodifiedOrgStem =
         trackObj?.type === 'stem' &&
         !trackObj?.activeTakeId &&
         !trackObj?.activeVersionId &&
         (!trackObj?.activeVersionTakeId || trackObj?.activeVersionTakeId === 'ORG') &&
-        !isSculpted;
+        !isSculpted &&
+        !isClipEdited;
 
       const shouldBeMuted = this.auditionLayerIds
         ? isMuted || !this.auditionLayerIds.includes(id)
@@ -2807,7 +2809,7 @@ class DAWEngine {
 
       const vol = id === trackId && volumeVal !== undefined
         ? volumeVal
-        : trackObj?.mixer?.volume ?? trackObj?.volume ?? 0.9;
+        : trackObj?.mixer?.volume ?? trackObj?.volume ?? 1.0;
 
       const pan = id === trackId && panVal !== undefined
         ? panVal
@@ -2835,10 +2837,17 @@ class DAWEngine {
     this.pauseTransport();
     this.stopAuditionTake();
     if (this.isToneReady) {
-      for (const id of this.originalScheduleIds) Tone.getTransport().clear(id);
+      const transport = Tone.getTransport?.();
+      for (const id of this.originalScheduleIds) transport?.clear?.(id);
     }
     this.originalScheduleIds = [];
+    this.disposeSectionNodes();
     this.lastMasterSegmentsKey = '';
+    this.decodedBuffersByUrl.clear();
+    this.lastSyncedClipSig.clear();
+    this.lastSyncedFxSig.clear();
+    this.lastSyncedMixerSig.clear();
+    this.lastSyncedSculptSig.clear();
     for (const timer of this.sculptTimers.values()) clearTimeout(timer);
     this.sculptTimers.clear();
     this.sculptDirtyRanges.clear();
@@ -2855,8 +2864,9 @@ class DAWEngine {
     }
     this.pendingSeekSeconds = 0;
     if (this.isToneReady) {
-      Tone.getTransport().stop();
-      Tone.getTransport().seconds = 0;
+      const transport = Tone.getTransport?.();
+      transport?.stop?.();
+      if (transport) transport.seconds = 0;
     }
 
     // Reset master DSP nodes
@@ -2874,7 +2884,7 @@ class DAWEngine {
       } catch {}
     }
 
-    if (this.isToneReady) {
+    if (this.isToneReady && Tone.getDestination?.()) {
       Tone.getDestination().mute = false;
     }
     this.isAuditionLooping = false;
@@ -2907,7 +2917,7 @@ class DAWEngine {
     useDawStore.setState({ auditionId: trackId });
   }
 
-  private applySpatialParams(nodes: TrackAudioNodes, spatial: DSPFxConfig['spatial']) {
+  private applySpatialParams(nodes: FxChainContainer, spatial: DSPFxConfig['spatial']) {
     nodes.spatialState = { ...spatial };
     if (!spatial.enabled) {
       if (nodes.panner3d) {
@@ -2932,31 +2942,7 @@ class DAWEngine {
     }
   }
 
-  /**
-   * Update DSP effects parameters in real-time
-   */
-  public updateTrackFx(trackId: string, fx: DSPFxConfig): void;
-  public updateTrackFx<K extends keyof DSPFxConfig>(trackId: string, fxKey: K, partial: Partial<DSPFxConfig[K]>): void;
-  public updateTrackFx(trackId: string, fxOrKey: any, partial?: any) {
-    if (!this.isToneReady) return;
-    const nodes = this.getOrCreateTrackNodes(trackId);
-    const storeTrack = useDawStore.getState().tracks.find((t: DAWTrack) => t.id === trackId);
-    const currentFx = storeTrack?.fx || ENGINE_DEFAULT_FX;
-
-    let fx: DSPFxConfig;
-    if (typeof fxOrKey === 'string') {
-      const fxKey = fxOrKey as keyof DSPFxConfig;
-      fx = {
-        ...currentFx,
-        [fxKey]: {
-          ...currentFx[fxKey],
-          ...(partial || {}),
-        },
-      };
-    } else {
-      fx = fxOrKey || currentFx;
-    }
-
+  private applyFxParamsToNodes(nodes: FxChainContainer, fx: DSPFxConfig, timerKey: string) {
     this.syncTrackFxChain(nodes, fx);
 
     // EQ3
@@ -3000,12 +2986,12 @@ class DAWEngine {
           if (this.offline) {
             nodes.reverb.decay = targetDecay;
           } else {
-            const existingTimer = this.reverbTimers.get(trackId);
+            const existingTimer = this.reverbTimers.get(timerKey);
             if (existingTimer) clearTimeout(existingTimer);
             this.reverbTimers.set(
-              trackId,
+              timerKey,
               setTimeout(() => {
-                this.reverbTimers.delete(trackId);
+                this.reverbTimers.delete(timerKey);
                 if (nodes.reverb && Math.abs(Number(nodes.reverb.decay) - targetDecay) > 0.01) {
                   nodes.reverb.decay = targetDecay;
                 }
@@ -3029,6 +3015,34 @@ class DAWEngine {
     if (fx.spatial) {
       this.applySpatialParams(nodes, fx.spatial);
     }
+  }
+
+  /**
+   * Update DSP effects parameters in real-time
+   */
+  public updateTrackFx(trackId: string, fx: DSPFxConfig): void;
+  public updateTrackFx<K extends keyof DSPFxConfig>(trackId: string, fxKey: K, partial: Partial<DSPFxConfig[K]>): void;
+  public updateTrackFx(trackId: string, fxOrKey: any, partial?: any) {
+    if (!this.isToneReady) return;
+    const nodes = this.getOrCreateTrackNodes(trackId);
+    const storeTrack = useDawStore.getState().tracks.find((t: DAWTrack) => t.id === trackId);
+    const currentFx = storeTrack?.fx || ENGINE_DEFAULT_FX;
+
+    let fx: DSPFxConfig;
+    if (typeof fxOrKey === 'string') {
+      const fxKey = fxOrKey as keyof DSPFxConfig;
+      fx = {
+        ...currentFx,
+        [fxKey]: {
+          ...currentFx[fxKey],
+          ...(partial || {}),
+        },
+      };
+    } else {
+      fx = fxOrKey || currentFx;
+    }
+
+    this.applyFxParamsToNodes(nodes, fx, trackId);
   }
 
   /**
@@ -3081,6 +3095,10 @@ class DAWEngine {
 
   public disposeTrack(trackId: string, transport?: ReturnType<typeof Tone.getTransport>) {
     this.clearTrackSources(trackId, transport);
+    this.lastSyncedClipSig.delete(trackId);
+    this.lastSyncedFxSig.delete(trackId);
+    this.lastSyncedMixerSig.delete(trackId);
+    this.lastSyncedSculptSig.delete(trackId);
     const revTimer = this.reverbTimers.get(trackId);
     if (revTimer) {
       clearTimeout(revTimer);
@@ -3103,7 +3121,12 @@ class DAWEngine {
         nodes.drumSynths.crash.dispose();
       }
     }
+    if (trackId === 'master') {
+      this.disposeSectionNodes(transport);
+    }
     nodes.source?.dispose();
+    nodes.dryGate?.dispose();
+    nodes.makeupGain?.dispose();
     nodes.input.dispose();
     nodes.sectionGain?.dispose();
     nodes.eq.dispose();
