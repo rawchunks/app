@@ -8,8 +8,9 @@ import { addSongToAlbumApi, removeSongFromAlbumApi } from '@/hooks/use-albums';
 import { useOptions, type TagCategory } from '@/hooks/use-options';
 import { openGate } from '@/lib/gate';
 import { toast } from 'sonner';
-import { Upload, Sparkles } from 'lucide-react';
+import { Upload, Sparkles, ChevronDown } from 'lucide-react';
 import { Tooltip } from './daw/Tooltip';
+import { Select, SelectContent, SelectItem, SelectTrigger } from './ui/select';
 
 export function resolveCanonicalGenres(raw: string[], categories: TagCategory[]): string[] {
   const canonicalByLower = new Map<string, string>();
@@ -492,18 +493,22 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
 
           <div className="cyber-input-wrap">
             <label className="cyber-input-label">ALBUM</label>
-            <select
-              className="cyber-input-field"
-              value={albumId}
-              onChange={(e) => setAlbumId(e.target.value)}
-            >
-              <option value="">SINGLE (NO ALBUM)</option>
-              {albums.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.title.toUpperCase()}
-                </option>
-              ))}
-            </select>
+            <Select value={albumId} onValueChange={setAlbumId}>
+              <SelectTrigger className="cyber-input-field select-field-trigger" aria-label="Album">
+                <span className="select-field-label">
+                  {(albums.find((a) => a.id === albumId)?.title ?? 'SINGLE (NO ALBUM)').toUpperCase()}
+                </span>
+                <ChevronDown size={13} aria-hidden="true" />
+              </SelectTrigger>
+              <SelectContent sheetTitle="ASSIGN ALBUM">
+                <SelectItem value="">SINGLE (NO ALBUM)</SelectItem>
+                {albums.map((a) => (
+                  <SelectItem key={a.id} value={a.id}>
+                    {a.title.toUpperCase()}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         </div>
 
@@ -629,11 +634,11 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
         </div>
 
         {/* Action Buttons */}
-        <div className="publish-actions">
-          <Button variant="ghost" onClick={onClose} disabled={saving}>
+        <div className="modal-footer-row publish-actions">
+          <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
             CANCEL
           </Button>
-          <Button variant="primary" onClick={handleSave} disabled={saving}>
+          <Button variant="primary" size="sm" onClick={handleSave} disabled={saving}>
             {saving ? 'SAVING…' : 'SAVE DETAILS'}
           </Button>
         </div>

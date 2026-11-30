@@ -48,11 +48,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   const [description, setDescription] = useState('');
   const [concept, setConcept] = useState('');
   const [cover, setCover] = useState<string | null>(null);
-  const [gallery, setGallery] = useState<string[]>([]);
-  const [isPublic, setIsPublic] = useState(false);
-  const [targetNetwork, setTargetNetwork] = useState<'base' | 'tempo' | 'solana'>('base');
-  const [bundlePrice, setBundlePrice] = useState('45');
-  const [editionSize, setEditionSize] = useState('100');
   const [selectedSongIds, setSelectedSongIds] = useState<Set<string>>(new Set());
 
   const [albumTab, setAlbumTab] = useState<'details' | 'tracks'>('details');
@@ -61,7 +56,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   const [saving, setSaving] = useState(false);
 
   const coverInputRef = useRef<HTMLInputElement>(null);
-  const galleryInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!isOpen) {
@@ -77,15 +71,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       setDescription(album.description || '');
       setConcept(album.concept || '');
       setCover(album.cover && album.cover.trim() !== '' ? album.cover : null);
-      setGallery(Array.isArray(album.gallery) ? album.gallery : []);
-      setIsPublic(Boolean(album.public));
-      const rc = album.release_config;
-      const net = rc?.network?.toLowerCase() || '';
-      setTargetNetwork(
-        net.includes('solana') ? 'solana' : net.includes('tempo') || net.includes('42') ? 'tempo' : 'base'
-      );
-      setBundlePrice(rc?.bundle_price != null ? String(rc.bundle_price) : '45');
-      setEditionSize(rc?.edition_size != null ? String(rc.edition_size) : '100');
       const assigned = new Set(
         songs.filter((s) => s.album_id === album.id).map((s) => s.id)
       );
@@ -96,7 +81,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       setDescription('');
       setConcept('');
       setCover(null);
-      setGallery([]);
       setSelectedSongIds(new Set());
     }
   }, [isOpen, album?.id]);
@@ -192,14 +176,15 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
 
     setSaving(true);
     try {
-      const parsedBundle = parseFloat(bundlePrice);
-      const parsedEdition = parseInt(editionSize, 10);
+      const existingConfig = album?.release_config;
       const releaseConfig: AlbumReleaseConfig = {
         ready: Boolean(title.trim() && cover && selectedSongIds.size > 0),
-        network: targetNetwork,
-        bundle_price: Number.isFinite(parsedBundle) && parsedBundle >= 0 ? parsedBundle : 45,
-        edition_size: Number.isFinite(parsedEdition) && parsedEdition > 0 ? parsedEdition : 100,
+        network: existingConfig?.network || 'base',
+        bundle_price: existingConfig?.bundle_price ?? 45,
+        edition_size: existingConfig?.edition_size ?? 100,
       };
+      const existingGallery = Array.isArray(album?.gallery) ? album.gallery : [];
+      const existingPublic = Boolean(album?.public);
 
       const genreString = genres.join(', ');
       let targetAlbum: Album;
@@ -212,9 +197,9 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
             description: description.trim(),
             concept: concept.trim(),
             cover: cover || '',
-            gallery,
+            gallery: existingGallery,
             release_config: releaseConfig,
-            public: isPublic,
+            public: existingPublic,
           },
           activeAddress
         );
@@ -227,9 +212,9 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
             description: description.trim(),
             concept: concept.trim(),
             cover: cover || '',
-            gallery,
+            gallery: [],
             release_config: releaseConfig,
-            public: isPublic,
+            public: false,
           },
           activeAddress
         );
@@ -297,12 +282,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
             }
             if (coverInputRef.current) coverInputRef.current.value = '';
           }}
-        />
-        <input
-          type="file"
-          ref={galleryInputRef}
-          accept="image/*"
-          className="hidden-file-input"
         />
 
         {/* Studio-style Mode Switcher Tabs */}
@@ -402,7 +381,8 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                       </Tooltip>
                     </>
                   ) : (
-                    <div
+                    <button
+                      type="button"
                       className="studio-avatar-upload-trigger"
                       onClick={() => coverInputRef.current?.click()}
                     >
@@ -412,7 +392,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                       <span className="studio-avatar-label">
                         {uploadingCover ? 'UPLOADING...' : 'PICK IMAGE'}
                       </span>
-                    </div>
+                    </button>
                   )}
                 </div>
 

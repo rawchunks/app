@@ -1,5 +1,5 @@
 import { useGuideOwner } from '../guide/owners';
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Play,
   Pause,
@@ -21,6 +21,7 @@ import { store } from '../../lib/store';
 import { Button } from '../button';
 import { Badge } from '../badge';
 import { Tooltip } from '../daw/Tooltip';
+import { Popover } from '../popover';
 import { Versions } from './versions';
 import { Licenses } from './licenses';
 import {
@@ -113,6 +114,7 @@ export const Draft: React.FC<DraftProps> = ({
     },
   });
 
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const tags = normalizeTags(song.tags);
   const coverSrc =
     song.image && song.image.trim() !== ''
@@ -123,72 +125,94 @@ export const Draft: React.FC<DraftProps> = ({
   const isFallbackCover = coverSrc === '/branding/mark.svg';
 
   const renderMenuDropdown = () => {
-    if (isRemixLicensed || !isMenuOpen) return null;
+    if (isRemixLicensed) return null;
     return (
-      <div className="profile-menu-dropdown" onClick={(e) => e.stopPropagation()}>
+      <Popover
+        open={isMenuOpen}
+        onClose={() => {
+          if (isMenuOpen) onToggleMenu?.();
+        }}
+        anchorRef={menuTriggerRef}
+        placement="bottom"
+        align="end"
+        mobileSheet
+        sheetTitle={song.title}
+        className="profile-menu-dropdown"
+        role="menu"
+        ariaLabel={`Options for ${song.title}`}
+      >
         {onEditDetails && (
           <button
             type="button"
+            role="menuitem"
             className="profile-menu-item profile-item-details"
             data-guide="card.details-item"
             onClick={() => onEditDetails(song)}
           >
-            <Sliders size={12} />
+            <Sliders size={13} />
             <span>SONG DETAILS</span>
           </button>
         )}
         {onAddToAlbum && (
           <button
             type="button"
-            className="profile-menu-item"
+            role="menuitem"
+            className="profile-menu-item profile-item-album"
             onClick={() => onAddToAlbum(song)}
           >
-            <Disc3 size={12} />
+            <Disc3 size={13} />
             <span>ADD TO ALBUM</span>
           </button>
         )}
         {onEditInStudio && (
           <button
             type="button"
-            className="profile-menu-item profile-item-edit"
+            role="menuitem"
+            className="profile-menu-item profile-item-audio"
             data-guide="card.editor-item"
             onClick={() => onEditInStudio(song)}
           >
-            <Pencil size={12} />
+            <Pencil size={13} />
             <span>AUDIO EDITOR</span>
           </button>
         )}
         {onDirectVideo && (
           <button
             type="button"
-            className="profile-menu-item profile-item-edit"
+            role="menuitem"
+            className="profile-menu-item profile-item-video"
             onClick={() => onDirectVideo(song)}
           >
-            <Film size={12} />
+            <Film size={13} />
             <span>{song.video ? 'VIDEO DIRECTOR ✓' : 'VIDEO DIRECTOR'}</span>
           </button>
         )}
         {onDownload && (
           <button
             type="button"
+            role="menuitem"
             className="profile-menu-item profile-item-download"
             onClick={() => onDownload(song)}
           >
-            <Download size={12} />
+            <Download size={13} />
             <span>DOWNLOAD</span>
           </button>
         )}
         {onDelete && (
-          <button
-            type="button"
-            className="profile-menu-item profile-item-delete"
-            onClick={() => onDelete(song.id)}
-          >
-            <Trash2 size={12} />
-            <span>DELETE</span>
-          </button>
+          <>
+            <div className="profile-menu-divider" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="profile-menu-item profile-item-delete"
+              onClick={() => onDelete(song.id)}
+            >
+              <Trash2 size={13} />
+              <span>DELETE</span>
+            </button>
+          </>
         )}
-      </div>
+      </Popover>
     );
   };
 
@@ -334,9 +358,12 @@ export const Draft: React.FC<DraftProps> = ({
             <div className="profile-menu-wrap">
               <Tooltip title="Draft Options" description="Details, album, editor, download, or delete">
                 <button
+                  ref={menuTriggerRef}
                   type="button"
                   className="profile-card-more-btn"
                   data-guide="profile-card-menu"
+                  aria-haspopup="menu"
+                  aria-expanded={isMenuOpen}
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggleMenu();
@@ -384,9 +411,12 @@ export const Draft: React.FC<DraftProps> = ({
             <div className="profile-menu-wrap">
               <Tooltip title="Draft Options" description="Details, album, editor, download, or delete">
                 <button
+                  ref={menuTriggerRef}
                   type="button"
                   className="profile-card-more-btn"
                   data-guide="profile-card-menu"
+                  aria-haspopup="menu"
+                  aria-expanded={isMenuOpen}
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggleMenu();
