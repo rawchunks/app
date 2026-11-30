@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Play,
   Pause,
@@ -12,6 +12,7 @@ import {
   Film,
 } from 'lucide-react';
 import { Tooltip } from '../daw/Tooltip';
+import { Popover } from '../popover';
 import { useLicense } from '../../hooks/use-license';
 import {
   classifySongNetwork,
@@ -67,6 +68,7 @@ export const Asset: React.FC<AssetProps> = ({
   onShare,
   onDelete,
 }) => {
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const { data: liveLicense, sold: liveSold } = useLicense(song);
 
   const effectiveNetwork = song.network || earning?.network || null;
@@ -251,11 +253,14 @@ export const Asset: React.FC<AssetProps> = ({
       >
         {onToggleMenu && (
           <div className="profile-menu-wrap">
-            <Tooltip title="Release Options" description="Share or download audio">
+            <Tooltip title="Release Options" description="Share, video director, download, or delete">
               <button
+                ref={menuTriggerRef}
                 type="button"
                 className="profile-card-more-btn"
                 data-guide="profile-card-menu"
+                aria-haspopup="menu"
+                aria-expanded={isMenuOpen}
                 onClick={(e) => {
                   e.stopPropagation();
                   onToggleMenu();
@@ -266,51 +271,69 @@ export const Asset: React.FC<AssetProps> = ({
               </button>
             </Tooltip>
 
-            {isMenuOpen && (
-              <div className="profile-menu-dropdown" onClick={(e) => e.stopPropagation()}>
-                {onShare && (
+            <Popover
+              open={isMenuOpen}
+              onClose={() => {
+                if (isMenuOpen) onToggleMenu();
+              }}
+              anchorRef={menuTriggerRef}
+              placement="bottom"
+              align="end"
+              mobileSheet
+              sheetTitle={song.title}
+              className="profile-menu-dropdown"
+              role="menu"
+              ariaLabel={`Options for ${song.title}`}
+            >
+              {onShare && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-menu-item profile-item-share"
+                  onClick={() => onShare(song)}
+                >
+                  <Share2 size={13} />
+                  <span>SHARE</span>
+                </button>
+              )}
+              {onDirectVideo && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-menu-item profile-item-video"
+                  onClick={() => onDirectVideo(song)}
+                >
+                  <Film size={13} />
+                  <span>{song.video ? 'VIDEO DIRECTOR ✓' : 'VIDEO DIRECTOR'}</span>
+                </button>
+              )}
+              {onDownload && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-menu-item profile-item-download"
+                  onClick={() => onDownload(song)}
+                >
+                  <Download size={13} />
+                  <span>DOWNLOAD</span>
+                </button>
+              )}
+              {onDelete && (
+                <>
+                  <div className="profile-menu-divider" role="separator" />
                   <button
                     type="button"
-                    className="profile-menu-item profile-item-edit"
-                    onClick={() => onShare(song)}
-                  >
-                    <Share2 size={12} />
-                    <span>SHARE</span>
-                  </button>
-                )}
-                {onDirectVideo && (
-                  <button
-                    type="button"
-                    className="profile-menu-item profile-item-edit"
-                    onClick={() => onDirectVideo(song)}
-                  >
-                    <Film size={12} />
-                    <span>{song.video ? 'VIDEO DIRECTOR ✓' : 'VIDEO DIRECTOR'}</span>
-                  </button>
-                )}
-                {onDownload && (
-                  <button
-                    type="button"
-                    className="profile-menu-item profile-item-download"
-                    onClick={() => onDownload(song)}
-                  >
-                    <Download size={12} />
-                    <span>DOWNLOAD</span>
-                  </button>
-                )}
-                {onDelete && (
-                  <button
-                    type="button"
+                    role="menuitem"
                     className="profile-menu-item profile-item-delete"
                     data-guide="profile-delete"
                     onClick={() => onDelete(song.id)}
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={13} />
                     <span>DELETE</span>
                   </button>
-                )}
-              </div>
-            )}
+                </>
+              )}
+            </Popover>
           </div>
         )}
       </div>

@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   Play,
   Pause,
@@ -15,6 +14,7 @@ import {
 import { toast } from 'sonner';
 import { useQueryClient } from '@tanstack/react-query';
 import { Tooltip } from '../daw/Tooltip';
+import { Popover } from '../popover';
 import { Licenses } from './licenses';
 import { formatDuration, normalizeTags } from './card';
 import { store } from '../../lib/store';
@@ -54,7 +54,13 @@ export const LikeButton: React.FC<LikeButtonProps> = ({
         type="button"
         className={`social-like-btn ${liked ? 'is-liked' : ''} ${className}`.trim()}
         onClick={(e) => toggleLike(songId, e)}
-        aria-label={liked ? 'Unlike track' : 'Like track'}
+        aria-label={
+          showCount && displayCount > 0
+            ? `${liked ? 'Unlike track' : 'Like track'} (${displayCount})`
+            : liked
+              ? 'Unlike track'
+              : 'Like track'
+        }
         aria-pressed={liked}
       >
         <Heart size={13} fill={liked ? 'currentColor' : 'none'} />
@@ -85,54 +91,8 @@ export const PlaylistAdder: React.FC<PlaylistAdderProps> = ({
   const [newTitle, setNewTitle] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const [coords, setCoords] = useState<{ top: number; left: number; openUp: boolean }>({
-    top: 0,
-    left: 0,
-    openUp: false,
-  });
 
   const btnRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const updatePosition = () => {
-      const rect = btnRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const menuWidth = 228;
-      const menuEstHeight = 250;
-      const openUp = window.innerHeight - rect.bottom < menuEstHeight && rect.top > menuEstHeight;
-      const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
-      const top = openUp ? rect.top - 6 : rect.bottom + 6;
-      setCoords({ top, left, openUp });
-    };
-    updatePosition();
-
-    const handleOutside = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(target) &&
-        btnRef.current &&
-        !btnRef.current.contains(target)
-      ) {
-        setOpen(false);
-      }
-    };
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', handleOutside);
-    window.addEventListener('keydown', handleEsc);
-    window.addEventListener('resize', updatePosition);
-    window.addEventListener('scroll', updatePosition, true);
-    return () => {
-      document.removeEventListener('mousedown', handleOutside);
-      window.removeEventListener('keydown', handleEsc);
-      window.removeEventListener('resize', updatePosition);
-      window.removeEventListener('scroll', updatePosition, true);
-    };
-  }, [open]);
 
   const inAnyPlaylist = myPlaylists.some((pl) => pl.song_ids?.includes(song.id));
 
@@ -209,112 +169,110 @@ export const PlaylistAdder: React.FC<PlaylistAdderProps> = ({
         </button>
       </Tooltip>
 
-      {open &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            ref={menuRef}
-            className={`social-playlist-popover ${coords.openUp ? 'open-up' : ''}`}
-            style={{
-              top: `${coords.top}px`,
-              left: `${coords.left}px`,
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={btnRef}
+        placement="bottom"
+        align="end"
+        mobileSheet
+        sheetTitle={song.title}
+        className="social-playlist-popover"
+        role="dialog"
+        ariaLabel="Add to playlist or queue"
+      >
+        <div className="social-popover-quick-row">
+          <button
+            type="button"
+            className="social-popover-quick-btn"
+            onClick={() => {
+              store.playNext(song);
+              setOpen(false);
             }}
-            onClick={(e) => e.stopPropagation()}
           >
-            <div className="social-popover-quick-row">
-              <button
-                type="button"
-                className="social-popover-quick-btn"
-                onClick={() => {
-                  store.playNext(song);
-                  setOpen(false);
-                }}
-              >
-                <ListStart size={12} />
-                <span>NEXT</span>
-              </button>
-              <button
-                type="button"
-                className="social-popover-quick-btn"
-                onClick={() => {
-                  store.addToQueue(song);
-                  setOpen(false);
-                }}
-              >
-                <ListPlus size={12} />
-                <span>QUEUE</span>
-              </button>
-              {onShare && (
-                <button
-                  type="button"
-                  className="social-popover-quick-btn"
-                  onClick={() => {
-                    setOpen(false);
-                    onShare(song);
-                  }}
-                >
-                  <Share2 size={12} />
-                  <span>SHARE</span>
-                </button>
+            <ListStart size={12} />
+            <span>NEXT</span>
+          </button>
+          <button
+            type="button"
+            className="social-popover-quick-btn"
+            onClick={() => {
+              store.addToQueue(song);
+              setOpen(false);
+            }}
+          >
+            <ListPlus size={12} />
+            <span>QUEUE</span>
+          </button>
+          {onShare && (
+            <button
+              type="button"
+              className="social-popover-quick-btn"
+              onClick={() => {
+                setOpen(false);
+                onShare(song);
+              }}
+            >
+              <Share2 size={12} />
+              <span>SHARE</span>
+            </button>
+          )}
+        </div>
+
+        <div className="social-popover-divider" />
+        <div className="social-popover-section-label">PLAYLISTS</div>
+
+        {!readAddress ? (
+          <div className="social-popover-empty">Connect account to save playlists</div>
+        ) : (
+          <>
+            <div className="social-popover-list">
+              {myPlaylists.length === 0 ? (
+                <div className="social-popover-empty">No playlists yet</div>
+              ) : (
+                myPlaylists.map((pl) => {
+                  const hasSong = Boolean(pl.song_ids?.includes(song.id));
+                  const isBusy = busyId === pl.id;
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      disabled={isBusy}
+                      className={`social-popover-item ${hasSong ? 'checked' : ''}`}
+                      onClick={() => void handleToggleSongInPlaylist(pl.id, hasSong)}
+                    >
+                      <span className="social-popover-check">
+                        {hasSong ? <Check size={11} /> : <Plus size={11} />}
+                      </span>
+                      <span className="social-popover-title">{pl.title}</span>
+                      <span className="social-popover-count">{pl.song_ids?.length ?? 0}</span>
+                    </button>
+                  );
+                })
               )}
             </div>
 
-            <div className="social-popover-divider" />
-            <div className="social-popover-section-label">PLAYLISTS</div>
-
-            {!readAddress ? (
-              <div className="social-popover-empty">Connect account to save playlists</div>
-            ) : (
-              <>
-                <div className="social-popover-list">
-                  {myPlaylists.length === 0 ? (
-                    <div className="social-popover-empty">No playlists yet</div>
-                  ) : (
-                    myPlaylists.map((pl) => {
-                      const hasSong = Boolean(pl.song_ids?.includes(song.id));
-                      const isBusy = busyId === pl.id;
-                      return (
-                        <button
-                          key={pl.id}
-                          type="button"
-                          disabled={isBusy}
-                          className={`social-popover-item ${hasSong ? 'checked' : ''}`}
-                          onClick={() => void handleToggleSongInPlaylist(pl.id, hasSong)}
-                        >
-                          <span className="social-popover-check">
-                            {hasSong ? <Check size={11} /> : <Plus size={11} />}
-                          </span>
-                          <span className="social-popover-title">{pl.title}</span>
-                          <span className="social-popover-count">{pl.song_ids?.length ?? 0}</span>
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-
-                <form className="social-popover-create" onSubmit={handleCreatePlaylist}>
-                  <input
-                    type="text"
-                    className="social-popover-input"
-                    placeholder="+ New playlist..."
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                    maxLength={60}
-                  />
-                  <button
-                    type="submit"
-                    className="social-popover-submit"
-                    disabled={creating || !newTitle.trim()}
-                    aria-label="Create playlist"
-                  >
-                    <Plus size={12} />
-                  </button>
-                </form>
-              </>
-            )}
-          </div>,
-          document.body
+            <form className="social-popover-create" onSubmit={handleCreatePlaylist}>
+              <input
+                type="text"
+                className="social-popover-input"
+                placeholder="+ New playlist..."
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                maxLength={60}
+              />
+              <button
+                type="submit"
+                className="social-popover-submit"
+                disabled={creating || !newTitle.trim()}
+                aria-label="Create playlist"
+              >
+                <Plus size={12} />
+              </button>
+            </form>
+          </>
         )}
+      </Popover>
     </>
   );
 };
@@ -405,38 +363,42 @@ export const Row: React.FC<RowProps> = ({
       {/* Track Title + Creator + Genre Pill */}
       <div className="market-row-info">
         <div className="market-row-title-line">
-          <button
-            type="button"
-            className="market-row-title song-title-link"
-            onClick={(e) => {
-              e.stopPropagation();
-              navigateToSong(nickname?.trim() || song.creator, song.title, song.id);
-            }}
-            title={`Open ${song.title}`}
-          >
-            {song.title}
-          </button>
+          <Tooltip title={song.title} description="Open track page">
+            <button
+              type="button"
+              className="market-row-title song-title-link"
+              onClick={(e) => {
+                e.stopPropagation();
+                navigateToSong(nickname?.trim() || song.creator, song.title, song.id);
+              }}
+            >
+              {song.title}
+            </button>
+          </Tooltip>
           {typeof song.plays === 'number' && song.plays > 0 && (
-            <span className="market-row-plays" title={`${song.plays} streams`}>
-              <Headphones size={10} />
-              <span>{song.plays >= 1000 ? `${(song.plays / 1000).toFixed(1)}k` : song.plays}</span>
-            </span>
+            <Tooltip title={`${song.plays} streams`}>
+              <span className="market-row-plays">
+                <Headphones size={10} />
+                <span>{song.plays >= 1000 ? `${(song.plays / 1000).toFixed(1)}k` : song.plays}</span>
+              </span>
+            </Tooltip>
           )}
         </div>
         <div className="market-row-subline">
-          <button
-            type="button"
-            className="market-row-creator-btn"
-            onClick={handleCreatorClick}
-            title={`Open ${displayCreator}`}
-          >
-            {avatar ? (
-              <img src={avatar} alt="" className="market-row-creator-avatar" />
-            ) : (
-              <User size={10} className="market-row-creator-icon" />
-            )}
-            <span>{displayCreator}</span>
-          </button>
+          <Tooltip title={displayCreator} description="Open creator studio">
+            <button
+              type="button"
+              className="market-row-creator-btn"
+              onClick={handleCreatorClick}
+            >
+              {avatar ? (
+                <img src={avatar} alt="" className="market-row-creator-avatar" />
+              ) : (
+                <User size={10} className="market-row-creator-icon" />
+              )}
+              <span>{displayCreator}</span>
+            </button>
+          </Tooltip>
 
           {primaryGenre && (
             <button

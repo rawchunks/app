@@ -1,5 +1,5 @@
 import { useGuideOwner } from '../guide/owners';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Play,
   Pause,
@@ -7,10 +7,7 @@ import {
   Disc3,
   User,
   Tag,
-  ListPlus,
-  FolderPlus,
   Headphones,
-  Share2,
   GitFork,
 } from 'lucide-react';
 import { Button } from '../button';
@@ -283,10 +280,12 @@ export const CoverArt: React.FC<{
 
         {/* Top Left: Verified Plays Counter (when > 0) */}
         {typeof plays === 'number' && plays > 0 && (
-          <div className="market-card-plays-badge" title={`${plays} stream${plays === 1 ? '' : 's'}`}>
-            <Headphones size={12} />
-            <span>{plays >= 1000 ? `${(plays / 1000).toFixed(1)}k` : plays}</span>
-          </div>
+          <Tooltip title={`${plays} stream${plays === 1 ? '' : 's'}`}>
+            <div className="market-card-plays-badge">
+              <Headphones size={12} />
+              <span>{plays >= 1000 ? `${(plays / 1000).toFixed(1)}k` : plays}</span>
+            </div>
+          </Tooltip>
         )}
 
         {/* Top Right: Network logo link (to mint tx) + custom actions */}
@@ -393,23 +392,9 @@ export const Card: React.FC<CardProps> = ({
   selectedGenres,
   onSelectGenre,
   onSelectCreator,
-  onAddToPlaylist,
   onShare,
 }) => {
-  const [marketMenuOpen, setMarketMenuOpen] = useState(false);
-  const marketMenuRef = useRef<HTMLDivElement>(null);
   const { nickname: creatorNickname } = useProfile(song.creator);
-
-  useEffect(() => {
-    if (!marketMenuOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (marketMenuRef.current && !marketMenuRef.current.contains(e.target as Node)) {
-        setMarketMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, [marketMenuOpen]);
 
   useGuideOwner({
     id: 'card',
@@ -436,7 +421,6 @@ export const Card: React.FC<CardProps> = ({
   return (
     <div
       data-guide-entity={song.id}
-      ref={marketMenuRef}
       className={`market-card ${isPlayingThis ? 'playing' : ''}`}
     >
       {/* 1. Artwork Media Container */}
@@ -461,49 +445,6 @@ export const Card: React.FC<CardProps> = ({
           </div>
         }
       />
-
-      {/* Market Streaming & Curation Menu */}
-      {marketMenuOpen && (
-        <div className="profile-menu-dropdown market-discovery-dropdown" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className="profile-menu-item"
-            onClick={() => {
-              store.addToQueue(song);
-              setMarketMenuOpen(false);
-            }}
-          >
-            <ListPlus size={12} />
-            <span>QUEUE</span>
-          </button>
-          {onAddToPlaylist && (
-            <button
-              type="button"
-              className="profile-menu-item"
-              onClick={() => {
-                setMarketMenuOpen(false);
-                onAddToPlaylist(song);
-              }}
-            >
-              <FolderPlus size={12} />
-              <span>PLAYLIST</span>
-            </button>
-          )}
-          {onShare && (
-            <button
-              type="button"
-              className="profile-menu-item"
-              onClick={() => {
-                setMarketMenuOpen(false);
-                onShare(song);
-              }}
-            >
-              <Share2 size={12} />
-              <span>SHARE</span>
-            </button>
-          )}
-        </div>
-      )}
 
       {/* 2. Structured Proportional Information Body */}
       <div className="market-card-body">
