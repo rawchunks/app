@@ -712,28 +712,60 @@ export function seedResolvedPeaks(url: string, raw: any): void {
   });
 }
 
+function sliceBipolarPeaks(
+  source: BipolarPeaks,
+  offset: number,
+  duration: number | undefined,
+  targetBins: number,
+): BipolarPeaks | null {
+  if (!(source.duration > 0) || source.bins <= 0) return null;
+  const safeOffset = Math.max(0, offset || 0);
+  const startSec = safeOffset >= source.duration - 0.05 ? 0 : safeOffset;
+  const endSec =
+    duration !== undefined && duration > 0
+      ? Math.min(source.duration, startSec + duration)
+      : source.duration;
+  const startRatio = Math.max(0, Math.min(1, startSec / source.duration));
+  const endRatio = Math.max(startRatio, Math.min(1, endSec / source.duration));
+  const startIdx = Math.max(0, Math.min(source.bins - 1, Math.floor(startRatio * source.bins)));
+  const endIdx = Math.max(startIdx + 1, Math.min(source.bins, Math.ceil(endRatio * source.bins)));
+  const sliced: BipolarPeaks = {
+    mins: source.mins.subarray(startIdx, endIdx),
+    maxs: source.maxs.subarray(startIdx, endIdx),
+    rms: source.rms.subarray(startIdx, endIdx),
+    low: source.low ? source.low.subarray(startIdx, endIdx) : undefined,
+    mid: source.mid ? source.mid.subarray(startIdx, endIdx) : undefined,
+    high: source.high ? source.high.subarray(startIdx, endIdx) : undefined,
+    bins: endIdx - startIdx,
+    duration: Math.max(0.01, endSec - startSec),
+  };
+  return resampleBipolarPeaks(sliced, targetBins);
+}
+
 export function readPeaks(url: string, bins = 512, offset = 0, duration?: number): BipolarPeaks | null {
   if (!url) return null;
   const key = canonicalCacheKey(url, offset, duration);
   const direct = resolvedCanonicalPeaks.get(key);
   if (direct) return resampleBipolarPeaks(direct, bins);
 
+  const fullKey = canonicalCacheKey(url, 0, undefined);
+  let full = resolvedCanonicalPeaks.get(fullKey) ?? null;
+  if (!full) {
+    full = readPeakFromLocalStorage(url, 512, 0, undefined);
+    if (full) storeResolvedPeak(fullKey, full);
+  }
+  if (full) {
+    if (offset === 0 && (duration === undefined || (full.duration > 0 && duration >= full.duration - 1.5))) {
+      return resampleBipolarPeaks(full, bins);
+    }
+    const sliced = sliceBipolarPeaks(full, offset, duration, bins);
+    if (sliced) return sliced;
+  }
+
   const exactLs = readPeakFromLocalStorage(url, bins, offset, duration);
   if (exactLs) {
     storeResolvedPeak(key, exactLs);
     return resampleBipolarPeaks(exactLs, bins);
-  }
-
-  if (offset === 0) {
-    const fullKey = canonicalCacheKey(url, 0, undefined);
-    let full = resolvedCanonicalPeaks.get(fullKey) ?? null;
-    if (!full) {
-      full = readPeakFromLocalStorage(url, 512, 0, undefined);
-      if (full) storeResolvedPeak(fullKey, full);
-    }
-    if (full && (duration === undefined || duration >= 30 || Math.abs(duration - full.duration) <= 1.5)) {
-      return resampleBipolarPeaks(full, bins);
-    }
   }
   return null;
 }
@@ -758,106 +790,96 @@ export async function extractBipolarPeaksFromUrl(
   const syncCached = readPeaks(url, bins, offset, duration);
   if (syncCached) return syncCached;
 
-  const isFullTrack = offset === 0 && (duration === undefined || duration >= 30);
-  const effectiveOffset = isFullTrack ? 0 : offset;
-  const effectiveDuration = isFullTrack ? undefined : duration;
-  const key = canonicalCacheKey(url, effectiveOffset, effectiveDuration);
-
-  if (offset === 0 && canonicalPeakCache.has(canonicalCacheKey(url, 0, undefined))) {
-    const fullPeaks = await canonicalPeakCache.get(canonicalCacheKey(url, 0, undefined))!;
-    if (duration === undefined || duration >= 30 || Math.abs(duration - fullPeaks.duration) <= 1.5) {
-      const resampled = resampleBipolarPeaks(fullPeaks, bins);
-      persistPeakToLocalStorage(url, bins, offset, duration, resampled);
-      return resampled;
+  const fullKey = canonicalCacheKey(url, 0, undefined);
+  if (canonicalPeakCache.has(fullKey)) {
+    const fullPeaks = await canonicalPeakCache.get(fullKey)!;
+    if (offset === 0 && (duration === undefined || (fullPeaks.duration > 0 && duration >= fullPeaks.duration - 1.5))) {
+      return resampleBipolarPeaks(fullPeaks, bins);
     }
+    const sliced = sliceBipolarPeaks(fullPeaks, offset, duration, bins);
+    if (sliced) return sliced;
   }
 
+  // Always load/cache canonical full-track peaks once per URL and slice sub-ranges in O(1) RAM
+  const isFullTrack = offset === 0 && duration === undefined;
+  const key = fullKey;
+
   if (!canonicalPeakCache.has(key)) {
-    const canonicalBins = Math.max(512, Math.min(1024, bins));
+    const canonicalBins = 512;
     const pending = (async () => {
-      if (isFullTrack) {
-        const persisted = await readPersistedPeaks(key);
-        if (persisted) {
-          const hydrated = hydratePeakRecord(persisted);
-          if (hydrated) {
-            storeResolvedPeak(key, hydrated);
-            persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(hydrated, 512));
-            return hydrated;
-          }
+      const persisted = await readPersistedPeaks(key);
+      if (persisted) {
+        const hydrated = hydratePeakRecord(persisted);
+        if (hydrated) {
+          storeResolvedPeak(key, hydrated);
+          persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(hydrated, 512));
+          return hydrated;
         }
-        // In browser environment, query lightweight backend precomputed peaks (~3 KB) before downloading 40 MB WAV
-        if (
-          typeof window !== 'undefined' &&
-          /^https?:\/\//i.test(url)
-        ) {
-          try {
-            const resp = await fetch(
-              `${PEAKS_API_BASE_URL}/api/editing/peaks?url=${encodeURIComponent(url)}&bins=${canonicalBins}`
-            );
-            if (resp.ok) {
-              const data = await resp.json();
-              const remotePeaks = hydratePeakRecord(data);
-              if (remotePeaks) {
-                storeResolvedPeak(key, remotePeaks);
-                persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(remotePeaks, 512));
-                void writePersistedPeaks(key, {
-                  mins: Array.from(remotePeaks.mins, roundPeakVal),
-                  maxs: Array.from(remotePeaks.maxs, roundPeakVal),
-                  duration: roundPeakVal(remotePeaks.duration),
-                  updatedAt: Date.now(),
-                });
-                return remotePeaks;
-              }
+      }
+      // In browser environment, query lightweight backend precomputed peaks (~3 KB) before downloading 40 MB WAV
+      if (
+        typeof window !== 'undefined' &&
+        /^https?:\/\//i.test(url)
+      ) {
+        try {
+          const resp = await fetch(
+            `${PEAKS_API_BASE_URL}/api/editing/peaks?url=${encodeURIComponent(url)}&bins=${canonicalBins}`
+          );
+          if (resp.ok) {
+            const data = await resp.json();
+            const remotePeaks = hydratePeakRecord(data);
+            if (remotePeaks) {
+              storeResolvedPeak(key, remotePeaks);
+              persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(remotePeaks, 512));
+              void writePersistedPeaks(key, {
+                mins: Array.from(remotePeaks.mins, roundPeakVal),
+                maxs: Array.from(remotePeaks.maxs, roundPeakVal),
+                duration: roundPeakVal(remotePeaks.duration),
+                updatedAt: Date.now(),
+              });
+              return remotePeaks;
             }
-          } catch {
-            // Fall back to direct audio fetch if peak endpoint is unreachable
           }
+        } catch {
+          // Fall back to direct audio fetch if peak endpoint is unreachable
         }
       }
 
       const raw = await fetchAudioArrayBuffer(url, priority);
-      const wav = extractBipolarPeaksFromWav(raw, canonicalBins, effectiveOffset, effectiveDuration);
+      const wav = extractBipolarPeaksFromWav(raw, canonicalBins, 0, undefined);
       if (wav) {
         storeResolvedPeak(key, wav);
-        if (isFullTrack) {
-          persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(wav, 512));
-          void writePersistedPeaks(key, {
-            mins: Array.from(wav.mins),
-            maxs: Array.from(wav.maxs),
-            duration: wav.duration,
-            updatedAt: Date.now(),
-          });
-        }
-        return wav;
-      }
-      const decoded = await decodeAudioBuffer(raw);
-      const result = extractBipolarPeaksFromBuffer(decoded, canonicalBins, effectiveOffset, effectiveDuration);
-      storeResolvedPeak(key, result);
-      if (isFullTrack) {
-        persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(result, 512));
+        persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(wav, 512));
         void writePersistedPeaks(key, {
-          mins: Array.from(result.mins),
-          maxs: Array.from(result.maxs),
-          duration: result.duration,
+          mins: Array.from(wav.mins),
+          maxs: Array.from(wav.maxs),
+          duration: wav.duration,
           updatedAt: Date.now(),
         });
+        return wav;
       }
-      return result;
+      const decoded = await getDecodedAudioBuffer(url, priority);
+      const buf = extractBipolarPeaksFromBuffer(decoded, canonicalBins, 0, undefined);
+      storeResolvedPeak(key, buf);
+      persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(buf, 512));
+      void writePersistedPeaks(key, {
+        mins: Array.from(buf.mins),
+        maxs: Array.from(buf.maxs),
+        duration: buf.duration,
+        updatedAt: Date.now(),
+      });
+      return buf;
     })();
-    if (canonicalPeakCache.size >= MAX_PEAK_CACHE_ENTRIES) {
-      const oldestKey = canonicalPeakCache.keys().next().value;
-      if (oldestKey !== undefined) canonicalPeakCache.delete(oldestKey);
-    }
     canonicalPeakCache.set(key, pending);
     pending.catch(() => canonicalPeakCache.delete(key));
-  } else if (priority === 'high') {
-    void fetchAudioArrayBuffer(url, 'high').catch(() => {});
   }
 
-  const canonical = await canonicalPeakCache.get(key)!;
-  const resampled = resampleBipolarPeaks(canonical, bins);
-  persistPeakToLocalStorage(url, bins, offset, duration, resampled);
-  return resampled;
+  const fullPeaks = await canonicalPeakCache.get(key)!;
+  if (isFullTrack || (offset === 0 && fullPeaks.duration > 0 && duration !== undefined && duration >= fullPeaks.duration - 1.5)) {
+    return resampleBipolarPeaks(fullPeaks, bins);
+  }
+  const sliced = sliceBipolarPeaks(fullPeaks, offset, duration, bins);
+  return sliced ?? resampleBipolarPeaks(fullPeaks, bins);
 }
 
 
