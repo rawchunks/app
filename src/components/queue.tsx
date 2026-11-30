@@ -194,9 +194,11 @@ export const Queue: React.FC<QueueProps> = ({
               </span>
             </Tooltip>
           )}
-          <span className="queue-origin-label" title={originLabel}>
-            {originLabel}
-          </span>
+          <Tooltip title={originLabel}>
+            <span className="queue-origin-label">
+              {originLabel}
+            </span>
+          </Tooltip>
           <span className="queue-count-pill">{upcomingCount}</span>
         </div>
 
@@ -365,15 +367,28 @@ export const Queue: React.FC<QueueProps> = ({
                   }}
                   className={`player-queue-item ${isDragging ? 'dragging' : ''}`}
                 >
-                  <span
-                    className="player-queue-grip"
-                    onPointerDown={(e) => handleGripPointerDown(e, item.queueIdx, slotIdx)}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`Reorder ${item.song.title}`}
-                  >
-                    <GripVertical size={12} />
-                  </span>
+                  <Tooltip title="Reorder" description="Drag or press ↑ / ↓">
+                    <span
+                      className="player-queue-grip"
+                      onPointerDown={(e) => handleGripPointerDown(e, item.queueIdx, slotIdx)}
+                      onKeyDown={(e) => {
+                        const minIdx = indexOffset;
+                        const maxIdx = indexOffset + upcomingItems.length - 1;
+                        if (e.key === 'ArrowUp' && item.queueIdx > minIdx) {
+                          e.preventDefault();
+                          store.moveQueueItem(item.queueIdx, item.queueIdx - 1);
+                        } else if (e.key === 'ArrowDown' && item.queueIdx < maxIdx) {
+                          e.preventDefault();
+                          store.moveQueueItem(item.queueIdx, item.queueIdx + 1);
+                        }
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Reorder ${item.song.title} with up or down arrows`}
+                    >
+                      <GripVertical size={12} />
+                    </span>
+                  </Tooltip>
 
                   <button
                     type="button"

@@ -1,7 +1,7 @@
 import { useGuideOwner } from './guide/owners';
 import { visibleRect } from './guide/registry';
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
-import { useDawStore, type DAWTrack } from '../lib/daw/store';
+import { useDawStore, isSectionEditModified, type DAWTrack } from '../lib/daw/store';
 import { dawEngine } from '../lib/daw/engine';
 import {
   extractPeaksFromUrl,
@@ -13,6 +13,7 @@ import {
   getTrackOwnSculpt,
   composeWaveSculpts,
   evaluateSculptField,
+  evaluateRegionMask,
   type WaveSculptState,
   type GranularPeakAnchor,
   type GranularTool,
@@ -20,6 +21,7 @@ import {
 } from '../lib/daw/peaks';
 import { synthesizeStrudelBipolarPeaks } from '../lib/daw/strudel';
 import { getStemColor } from '../lib/daw/palette';
+import { computeSilenceGaps } from '../lib/daw/clips';
 
 export interface Props {
   height?: number;
@@ -27,7 +29,7 @@ export interface Props {
   showSelection?: boolean;
   audioUrl?: string;
   timelineDuration?: number;
-  segments?: { startTime: number; offset: number; duration: number }[];
+  segments?: { id?: string; url?: string; startTime: number; offset: number; duration: number }[];
   lanes?: DAWTrack[];
   selectedTrackId?: string;
   highlighted?: string[];
@@ -43,13 +45,20 @@ export interface Props {
 
 type DragMode = 'none' | 'pinch' | 'start' | 'end' | 'pan' | 'create' | 'sculpt' | 'anchor' | 'fadeIn' | 'fadeOut';
 
-function transformMagnitudeArray(values: number[], sculpt?: WaveSculptState): number[] {
-  if (!sculpt || isIdentityWaveSculpt(sculpt) || values.length === 0) return values;
+function transformMagnitudeArray(
+  values: number[],
+  sculpt?: WaveSculptState,
+  sectionVolumes?: Array<{ region: [number, number]; volume: number }>
+): number[] {
+  const hasSculptTransform = Boolean(sculpt && !isIdentityWaveSculpt(sculpt));
+  const hasSecVols = Boolean(sectionVolumes && sectionVolumes.some((sv) => Math.abs(sv.volume - 1.0) > 0.01));
+  if ((!hasSculptTransform && !hasSecVols) || values.length === 0) return values;
   const n = values.length;
   const out = new Array<number>(n);
-  const driveAmount = Math.max(0, Math.min(1, sculpt.drive ?? 0));
-  const crestAmount = Math.max(-1, Math.min(1, sculpt.crest ?? 0));
-  const textureAmount = Math.max(-1, Math.min(1, sculpt.texture ?? 0));
+  const driveAmount = hasSculptTransform ? Math.max(0, Math.min(1, sculpt!.drive ?? 0)) : 0;
+  const crestAmount = hasSculptTransform ? Math.max(-1, Math.min(1, sculpt!.crest ?? 0)) : 0;
+  const textureAmount = hasSculptTransform ? Math.max(-1, Math.min(1, sculpt!.texture ?? 0)) : 0;
+  const sculptRegion = hasSculptTransform ? sculpt!.region : undefined;
 
   const sampleAt = (normT: number): number => {
     if (n <= 1) return values[0] ?? 0;
@@ -75,43 +84,66 @@ function transformMagnitudeArray(values: number[], sculpt?: WaveSculptState): nu
 
   for (let i = 0; i < n; i++) {
     const t = n > 1 ? i / (n - 1) : 0;
-    const {
-      gainLinear,
-      warpedTime,
-      fadeMultiplier,
-      bend,
-      smash,
-      smooth,
-      sharpen,
-    } = evaluateSculptField(sculpt, t);
+    let p: number;
+    if (hasSculptTransform) {
+      const regionMask = evaluateRegionMask(sculptRegion, t);
+      const {
+        gainLinear,
+        warpedTime,
+        fadeMultiplier,
+        bend,
+        smash,
+        smooth,
+        sharpen,
+      } = evaluateSculptField(sculpt!, t);
 
-    const rawVal = sampleAt(warpedTime);
-    const prevVal = span > 0 ? sampleAt(warpedTime - span) : rawVal;
-    const nextVal = span > 0 ? sampleAt(warpedTime + span) : rawVal;
-    const avgVal = 0.25 * prevVal + 0.5 * rawVal + 0.25 * nextVal;
-    const detail = rawVal - avgVal;
+      const rawVal = sampleAt(warpedTime);
+      const prevVal = span > 0 ? sampleAt(warpedTime - span) : rawVal;
+      const nextVal = span > 0 ? sampleAt(warpedTime + span) : rawVal;
+      const avgVal = 0.25 * prevVal + 0.5 * rawVal + 0.25 * nextVal;
+      const detail = rawVal - avgVal;
 
-    const totalGain = gainLinear * fadeMultiplier * Math.max(0.4, 1 + (textureAmount + bend * 0.25) * 0.22);
-    const detailGain = Math.max(
-      0.12,
-      (1 - smooth * 0.85) * (1 + sharpen * 1.55 + Math.max(0, crestAmount) * 0.65)
-    );
+      const effFade = 1 - regionMask + regionMask * fadeMultiplier;
+      const effTexture = textureAmount * regionMask;
+      const effCrest = crestAmount * regionMask;
+      const effDrive = driveAmount * regionMask;
 
-    const effectiveGain = totalGain * (1 - smooth * 0.14);
+      const totalGain = gainLinear * effFade * Math.max(0.4, 1 + (effTexture + bend * 0.25) * 0.22);
+      const detailGain = Math.max(
+        0.12,
+        (1 - smooth * 0.85) * (1 + sharpen * 1.55 + Math.max(0, effCrest) * 0.65)
+      );
 
-    const body = avgVal * effectiveGain;
-    let p = Math.max(0, body + detail * detailGain * Math.min(2.6, effectiveGain));
+      const effectiveGain = totalGain * (1 - smooth * 0.14);
 
-    if (smash > 0.001) {
-      const foldFreq = 1 + smash * 3.8;
-      const folded = Math.abs(Math.sin(p * foldFreq * (Math.PI * 0.5)));
-      p = p * (1 - smash * 0.72) + folded * (smash * 0.72);
+      const body = avgVal * effectiveGain;
+      p = Math.max(0, body + detail * detailGain * Math.min(2.6, effectiveGain));
+
+      if (smash > 0.001) {
+        const foldFreq = 1 + smash * 3.8;
+        const folded = Math.abs(Math.sin(p * foldFreq * (Math.PI * 0.5)));
+        p = p * (1 - smash * 0.72) + folded * (smash * 0.72);
+      }
+
+      if (effDrive > 0.001) {
+        const k = 1 + effDrive * 3.5;
+        p = Math.tanh(p * k) / Math.tanh(k);
+      }
+    } else {
+      p = values[i] ?? 0;
     }
 
-    if (driveAmount > 0.001) {
-      const k = 1 + driveAmount * 3.5;
-      p = Math.tanh(p * k) / Math.tanh(k);
+    if (hasSecVols && sectionVolumes) {
+      for (const sv of sectionVolumes) {
+        if (Math.abs(sv.volume - 1.0) <= 0.01) continue;
+        const volMask = evaluateRegionMask(sv.region, t);
+        if (volMask > 0) {
+          const volMult = 1 - volMask + volMask * sv.volume;
+          p *= volMult;
+        }
+      }
     }
+
     out[i] = Math.min(1.52, Math.max(0, p));
   }
   return out;
@@ -214,6 +246,7 @@ export const Waveform: React.FC<Props> = ({
   const updateTrackSculpt = useDawStore(state => state.updateTrackSculpt);
   const resetTrackSculpt = useDawStore(state => state.resetTrackSculpt);
   const globalSculptMode = useDawStore(state => state.sculptMode);
+  const sectionEdits = useDawStore(state => state.sectionEdits);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const staticCacheRef = useRef<{
@@ -231,6 +264,8 @@ export const Waveform: React.FC<Props> = ({
     highlightedKey: string;
     editId?: string;
     duration: number;
+    silenceGapsKey: string;
+    sectionEditsKey: string;
   } | null>(null);
 
   const targetSculptTrackId = 'master';
@@ -243,6 +278,41 @@ export const Waveform: React.FC<Props> = ({
     () => masterSculpt ?? createDefaultWaveSculpt(),
     [masterSculpt]
   );
+  const visualMasterSculpt = useMemo<WaveSculptState>(() => {
+    let acc: WaveSculptState | undefined = effectiveSculpt;
+    for (const edit of sectionEdits) {
+      if (edit.sculpt && !isIdentityWaveSculpt(edit.sculpt)) {
+        acc = composeWaveSculpts(acc, edit.sculpt);
+      }
+    }
+    return acc ?? effectiveSculpt;
+  }, [effectiveSculpt, sectionEdits]);
+  const sectionVolumesVisual = useMemo<
+    Array<{ region: [number, number]; volume: number }>
+  >(() => {
+    if (!interactive || duration <= 0 || sectionEdits.length === 0) {
+      return [];
+    }
+    return sectionEdits
+      .filter((edit) => Math.abs(edit.volume - 1.0) > 0.01 && edit.region.end > edit.region.start + 0.01)
+      .map((edit) => ({
+        region: [
+          Math.max(0, Math.min(1, edit.region.start / duration)),
+          Math.max(0, Math.min(1, edit.region.end / duration)),
+        ] as [number, number],
+        volume: edit.volume,
+      }));
+  }, [interactive, sectionEdits, duration]);
+  const pinnedSectionOverlays = useMemo<Array<{ start: number; end: number }>>(() => {
+    if (!interactive || duration <= 0 || sectionEdits.length === 0) return [];
+    return sectionEdits
+      .filter((edit) => isSectionEditModified(edit) && edit.region.end > edit.region.start + 0.01)
+      .map((edit) => ({ start: edit.region.start, end: edit.region.end }));
+  }, [interactive, sectionEdits, duration]);
+  const sectionEditsKey = useMemo(
+    () => pinnedSectionOverlays.map((r) => `${r.start.toFixed(2)}-${r.end.toFixed(2)}`).join(','),
+    [pinnedSectionOverlays],
+  );
   const activeLaneSculptsKey = useMemo(
     () => JSON.stringify(
       tracks
@@ -253,29 +323,60 @@ export const Waveform: React.FC<Props> = ({
     [tracks]
   );
   const composedMasterVisualSculpt = useMemo<WaveSculptState>(() => {
-    let acc: WaveSculptState | undefined = effectiveSculpt;
+    let acc: WaveSculptState | undefined = visualMasterSculpt;
     const entries = JSON.parse(activeLaneSculptsKey) as Array<{ id: string; sculpt?: WaveSculptState }>;
     for (const entry of entries) {
       if (entry.sculpt) {
         acc = composeWaveSculpts(acc, entry.sculpt);
       }
     }
-    return acc ?? effectiveSculpt;
-  }, [effectiveSculpt, activeLaneSculptsKey]);
+    return acc ?? visualMasterSculpt;
+  }, [visualMasterSculpt, activeLaneSculptsKey]);
   const hasAnyLaneSculpt = useMemo(
     () => activeLaneSculptsKey !== '[]',
     [activeLaneSculptsKey]
   );
   const sculptMode: WaveSculptMode = globalSculptMode ?? effectiveSculpt.mode ?? 'granular';
   const hasSculpt = useMemo(
-    () => interactive && !isIdentityWaveSculpt(composedMasterVisualSculpt),
-    [interactive, composedMasterVisualSculpt]
+    () => interactive && (!isIdentityWaveSculpt(composedMasterVisualSculpt) || sectionVolumesVisual.length > 0),
+    [interactive, composedMasterVisualSculpt, sectionVolumesVisual]
   );
   const [activeSculptNodeId, setActiveSculptNodeId] = useState<string | null>(null);
   const [activeAnchorId, setActiveAnchorId] = useState<string | null>(null);
   const hoverPeakRef = useRef<{ ratio: number; peakY: number } | null>(null);
 
   const [loadedPeaks, setLoadedPeaks] = useState<number[]>(() => customPeaks?.length ? customPeaks : magnitudes(audioUrl));
+  const [segmentPeaksMap, setSegmentPeaksMap] = useState<Record<string, { peaks: number[]; duration: number }>>({});
+
+  useEffect(() => {
+    const extraUrls = Array.from(
+      new Set(
+        (segments ?? [])
+          .map((s) => s.url)
+          .filter((u): u is string => Boolean(u) && u !== audioUrl),
+      ),
+    );
+    if (extraUrls.length === 0) return;
+    let isMounted = true;
+    for (const url of extraUrls) {
+      const sync = readPeaks(url, 256);
+      if (sync) {
+        const mags = Array.from(sync.maxs, (v, idx) => Math.max(v, -sync.mins[idx]));
+        setSegmentPeaksMap((prev) => (prev[url] ? prev : { ...prev, [url]: { peaks: mags, duration: sync.duration || duration || 60 } }));
+        continue;
+      }
+      extractBipolarPeaksFromUrl(url, 256, 0, undefined, 'normal')
+        .then((res) => {
+          if (!isMounted) return;
+          const mags = Array.from(res.maxs, (v, idx) => Math.max(v, -res.mins[idx]));
+          setSegmentPeaksMap((prev) => ({ ...prev, [url]: { peaks: mags, duration: res.duration || duration || 60 } }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      isMounted = false;
+    };
+  }, [segments, audioUrl, duration]);
 
   useEffect(() => {
     if (customPeaks && customPeaks.length > 0) {
@@ -312,6 +413,7 @@ export const Waveform: React.FC<Props> = ({
         if (retryTimer) clearTimeout(retryTimer);
       };
     }
+    return undefined;
   }, [customPeaks, audioUrl]);
 
   const laneKey = useMemo(
@@ -470,27 +572,59 @@ export const Waveform: React.FC<Props> = ({
   });
 
   const sourcePeaks = customPeaks && customPeaks.length > 0 ? customPeaks : loadedPeaks;
+  const silenceGaps = useMemo(() => {
+    if (!segments || duration <= 0) return [];
+    return computeSilenceGaps(segments, duration);
+  }, [segments, duration]);
+  const silenceGapsKey = useMemo(
+    () => silenceGaps.map((g) => `${g.start.toFixed(2)}-${g.end.toFixed(2)}`).join(','),
+    [silenceGaps],
+  );
+  const sourcePeakDuration = useMemo(() => {
+    if (!audioUrl) return 0;
+    const p = readPeaks(audioUrl, 256);
+    return p && p.duration > 0 ? p.duration : 0;
+  }, [audioUrl, loadedPeaks]);
   const rawActivePeaks = useMemo(() => {
     if (!interactive && (!segments || segments.length === 0)) {
       return sourcePeaks;
     }
-    const baseDuration = savedDuration > 0 ? savedDuration : (duration > 0 ? duration : 60);
-    if (segments && segments.length > 0 && baseDuration > 0 && duration > 0) {
+    const baseDuration =
+      sourcePeakDuration > 0
+        ? sourcePeakDuration
+        : savedDuration > 0
+          ? savedDuration
+          : duration > 0
+            ? duration
+            : 60;
+    if (segments !== undefined && baseDuration > 0 && duration > 0) {
+      if (segments.length === 0) {
+        return new Array<number>(Math.max(1, sourcePeaks.length || 256)).fill(0);
+      }
       if (
         segments.length === 1 &&
         segments[0].startTime === 0 &&
         segments[0].offset === 0 &&
         segments[0].duration >= baseDuration &&
+        (!segments[0].url || segments[0].url === audioUrl) &&
         (timelineDuration === undefined || duration <= baseDuration)
       ) {
         return sourcePeaks;
       }
-      return sourcePeaks.map((_, index) => {
-        const time = (index / sourcePeaks.length) * duration;
+      const binLen = Math.max(256, sourcePeaks.length);
+      return Array.from({ length: binLen }, (_, index) => {
+        const time = (index / binLen) * duration;
         const seg = segments.find(s => time >= s.startTime && time < s.startTime + s.duration);
         if (!seg) return 0;
         const sourceTime = seg.offset + (time - seg.startTime);
-        return sourceTime < baseDuration
+        if (seg.url && seg.url !== audioUrl && segmentPeaksMap[seg.url]) {
+          const entry = segmentPeaksMap[seg.url];
+          const segBase = entry.duration > 0 ? entry.duration : baseDuration;
+          return sourceTime < segBase && entry.peaks.length > 0
+            ? entry.peaks[Math.min(entry.peaks.length - 1, Math.floor((sourceTime / segBase) * entry.peaks.length))]
+            : 0;
+        }
+        return sourceTime < baseDuration && sourcePeaks.length > 0
           ? sourcePeaks[Math.min(sourcePeaks.length - 1, Math.floor((sourceTime / baseDuration) * sourcePeaks.length))]
           : 0;
       });
@@ -500,17 +634,17 @@ export const Waveform: React.FC<Props> = ({
       const time = index / sourcePeaks.length * duration;
       return time < baseDuration ? sourcePeaks[Math.min(sourcePeaks.length - 1, Math.floor(time / baseDuration * sourcePeaks.length))] : 0;
     });
-  }, [interactive, sourcePeaks, segments, timelineDuration, duration, savedDuration]);
+  }, [interactive, sourcePeaks, segments, audioUrl, segmentPeaksMap, timelineDuration, duration, savedDuration]);
 
   const activePeaks = useMemo(() => {
     if (!interactive) {
       return rawActivePeaks;
     }
     if (!hasAnyLaneSculpt) {
-      return transformMagnitudeArray(rawActivePeaks, effectiveSculpt);
+      return transformMagnitudeArray(rawActivePeaks, visualMasterSculpt, sectionVolumesVisual);
     }
     if (rawLayers.length > 0 && rawActivePeaks.length > 0) {
-      const masterOnlyPeaks = transformMagnitudeArray(rawActivePeaks, effectiveSculpt);
+      const masterOnlyPeaks = transformMagnitudeArray(rawActivePeaks, visualMasterSculpt, sectionVolumesVisual);
       const masterOnlyLayers = rawLayers.map(layer =>
         transformMagnitudeArray(layer.values, masterSculpt)
       );
@@ -526,8 +660,8 @@ export const Waveform: React.FC<Props> = ({
         return Math.min(1.52, Math.max(0, peak * ratio));
       });
     }
-    return transformMagnitudeArray(rawActivePeaks, composedMasterVisualSculpt);
-  }, [interactive, rawActivePeaks, effectiveSculpt, hasAnyLaneSculpt, rawLayers, masterSculpt, layers, composedMasterVisualSculpt]);
+    return transformMagnitudeArray(rawActivePeaks, composedMasterVisualSculpt, sectionVolumesVisual);
+  }, [interactive, rawActivePeaks, visualMasterSculpt, sectionVolumesVisual, hasAnyLaneSculpt, rawLayers, masterSculpt, layers, composedMasterVisualSculpt]);
 
   const boundaries = useMemo(() => {
     if (!layers.length) return [];
@@ -600,7 +734,9 @@ export const Waveform: React.FC<Props> = ({
       prevStatic.selectedTrackId !== selectedTrackId ||
       prevStatic.highlightedKey !== highlightedKey ||
       prevStatic.editId !== editId ||
-      prevStatic.duration !== duration;
+      prevStatic.duration !== duration ||
+      prevStatic.silenceGapsKey !== silenceGapsKey ||
+      prevStatic.sectionEditsKey !== sectionEditsKey;
 
     if (needsStaticRebuild && typeof document !== 'undefined') {
       if (!staticCanvasRef.current) {
@@ -654,7 +790,67 @@ export const Waveform: React.FC<Props> = ({
 
           sCtx.fillStyle = '#00ffff';
           sCtx.font = '700 11px monospace';
-          sCtx.fillText(`TAKE ${activeEditedTake.take_number}: EDITED`, editStartX + 4, 14);
+          const takeLabel = `TAKE ${activeEditedTake.take_number}: EDITED`;
+          const labelW = sCtx.measureText(takeLabel).width;
+          const labelX = Math.max(4, Math.min(virtualW - labelW - 4, editStartX + 4));
+          sCtx.fillText(takeLabel, labelX, 14);
+        }
+
+        // Pinned Master section edit regions (stay visibly marked even after moving/clearing selector)
+        if (pinnedSectionOverlays.length > 0 && duration > 0) {
+          for (const overlay of pinnedSectionOverlays) {
+            const px0 = (overlay.start / duration) * virtualW;
+            const px1 = (overlay.end / duration) * virtualW;
+            const pw = Math.max(2, px1 - px0);
+            sCtx.save();
+            sCtx.fillStyle = 'rgba(0, 240, 255, 0.065)';
+            sCtx.fillRect(px0, 0, pw, h);
+            sCtx.fillStyle = 'rgba(0, 240, 255, 0.72)';
+            sCtx.fillRect(px0, 0, pw, 2);
+            sCtx.fillRect(px0, h - 2, pw, 2);
+            sCtx.strokeStyle = 'rgba(0, 240, 255, 0.28)';
+            sCtx.lineWidth = 1;
+            sCtx.beginPath();
+            sCtx.moveTo(px0, 0);
+            sCtx.lineTo(px0, h);
+            sCtx.moveTo(px1, 0);
+            sCtx.lineTo(px1, h);
+            sCtx.stroke();
+            sCtx.restore();
+          }
+        }
+
+        // Carved silence holes: recessed pure-black band + subtle diagonal hatch + cut edges
+        if (silenceGaps.length > 0 && duration > 0) {
+          for (const gap of silenceGaps) {
+            const gx0 = (gap.start / duration) * virtualW;
+            const gx1 = (gap.end / duration) * virtualW;
+            const gw = Math.max(1, gx1 - gx0);
+            sCtx.save();
+            sCtx.fillStyle = '#000000';
+            sCtx.fillRect(gx0, 0, gw, h);
+            sCtx.beginPath();
+            sCtx.rect(gx0, 0, gw, h);
+            sCtx.clip();
+            sCtx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+            sCtx.lineWidth = 1;
+            for (let sx = gx0 - h; sx < gx1 + h; sx += 10) {
+              sCtx.beginPath();
+              sCtx.moveTo(sx, h);
+              sCtx.lineTo(sx + h, 0);
+              sCtx.stroke();
+            }
+            sCtx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+            sCtx.setLineDash([3, 3]);
+            sCtx.beginPath();
+            sCtx.moveTo(gx0, 0);
+            sCtx.lineTo(gx0, h);
+            sCtx.moveTo(gx1, 0);
+            sCtx.lineTo(gx1, h);
+            sCtx.stroke();
+            sCtx.setLineDash([]);
+            sCtx.restore();
+          }
         }
 
         // Center zero baseline
@@ -778,6 +974,8 @@ export const Waveform: React.FC<Props> = ({
           highlightedKey,
           editId,
           duration,
+          silenceGapsKey,
+          sectionEditsKey,
         };
       }
     }
@@ -893,17 +1091,19 @@ export const Waveform: React.FC<Props> = ({
       ctx.lineTo(selEndX, h);
       ctx.stroke();
 
-      // Left Draggable Handle Grip
+      // Left Draggable Handle Grip (clamped within canvas so edges never clip off-screen)
+      const leftGripX = Math.max(5, Math.min(virtualW - 5, selStartX));
       ctx.fillStyle = '#00ffff';
-      ctx.fillRect(selStartX - 5, h / 2 - 18, 10, 36);
+      ctx.fillRect(leftGripX - 5, h / 2 - 18, 10, 36);
       ctx.fillStyle = '#09090b';
-      ctx.fillRect(selStartX - 1, h / 2 - 10, 2, 20);
+      ctx.fillRect(leftGripX - 1, h / 2 - 10, 2, 20);
 
-      // Right Draggable Handle Grip
+      // Right Draggable Handle Grip (clamped within canvas so edges never clip off-screen)
+      const rightGripX = Math.max(5, Math.min(virtualW - 5, selEndX));
       ctx.fillStyle = '#ff0055';
-      ctx.fillRect(selEndX - 5, h / 2 - 18, 10, 36);
+      ctx.fillRect(rightGripX - 5, h / 2 - 18, 10, 36);
       ctx.fillStyle = '#09090b';
-      ctx.fillRect(selEndX - 1, h / 2 - 10, 2, 20);
+      ctx.fillRect(rightGripX - 1, h / 2 - 10, 2, 20);
     }
 
     // 4. Dual-Mode Wave-Sculpt Overlay: Granular Peak Anchors (default) vs Speed / Median Curve
@@ -1033,6 +1233,10 @@ export const Waveform: React.FC<Props> = ({
     boundaries,
     zoomFactor,
     viewOffset,
+    silenceGaps,
+    silenceGapsKey,
+    pinnedSectionOverlays,
+    sectionEditsKey,
   ]);
 
   useEffect(() => {
@@ -1127,7 +1331,7 @@ export const Waveform: React.FC<Props> = ({
       let best: GranularPeakAnchor | null = null;
       let bestDist = Infinity;
       for (const a of anchors) {
-        const effPos = Math.max(0, Math.min(1, a.position + (a.timeShift ?? 0) * 0.35));
+        const effPos = Math.max(0, Math.min(1, a.position + (a.timeShift ?? 0) * Math.max(0.002, a.radius ?? 0.012) * 0.55));
         const d = Math.abs(effPos - xRatio);
         if (d < bestDist) {
           bestDist = d;
@@ -1147,11 +1351,11 @@ export const Waveform: React.FC<Props> = ({
     const cursorRatio = localXToRatio(e.clientX - rect.left, rect.width);
 
     if (e.altKey && sculptMode === 'granular') {
-      const hitAnchor = findNearestAnchor(cursorRatio, 0.04 / zoomFactor);
+      const hitAnchor = findNearestAnchor(cursorRatio, 0.02 / zoomFactor);
       if (hitAnchor) {
         e.preventDefault();
-        const deltaR = e.deltaY < 0 ? 0.006 : -0.006;
-        const nextRadius = Math.max(0.006, Math.min(0.22, Number(((hitAnchor.radius || 0.04) + deltaR).toFixed(3))));
+        const deltaR = e.deltaY < 0 ? 0.003 : -0.003;
+        const nextRadius = Math.max(0.003, Math.min(0.08, Number(((hitAnchor.radius || 0.012) + deltaR).toFixed(4))));
         const nextAnchors = (effectiveSculpt.anchors ?? []).map((a) =>
           a.id === hitAnchor.id ? { ...a, radius: nextRadius } : a
         );
@@ -1380,7 +1584,7 @@ export const Waveform: React.FC<Props> = ({
       }
     } else {
       // GRANULAR WAVE SHAPE DESIGN MODE: Direct finger/cursor peak manipulation on the waveform
-      const hitDistRatio = Math.max(0.014, 16 / Math.max(60, w * zoomFactor));
+      const hitDistRatio = Math.max(0.007, 12 / Math.max(60, w * zoomFactor));
       const existingAnchor = findNearestAnchor(ratio, hitDistRatio);
       const midY = h / 2;
 
@@ -1411,7 +1615,7 @@ export const Waveform: React.FC<Props> = ({
         targetAnchor = {
           id: `pk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
           position: Number(snappedRatio.toFixed(4)),
-          radius: Number(Math.max(0.035, Math.min(0.12, 0.075 / Math.sqrt(zoomFactor))).toFixed(3)),
+          radius: Number(Math.max(0.004, Math.min(0.016, 0.012 / Math.sqrt(zoomFactor))).toFixed(4)),
           polarity: 'both',
           gainDb: 0,
           timeShift: 0,
@@ -1617,11 +1821,12 @@ export const Waveform: React.FC<Props> = ({
           clearTimeout(holdTimerRef.current);
           holdTimerRef.current = null;
         }
-        // On touch: direct finger drag on the waveform always sculpts peaks (never hijacked into region drawer).
-        // On desktop mouse: horizontal drag without holding draws a region; vertical or held drag sculpts peaks.
+        // On touch or existing anchor: direct drag always sculpts in full 2D (vertical energy + horizontal Doppler/phase bend).
+        // On desktop mouse grabbing fresh empty wave: horizontal drag without holding draws a selection range; vertical or held drag sculpts.
         const shouldCreateRegion = Boolean(
           !isTouchPointer &&
           !dragRef.current.held &&
+          dragRef.current.isNewAnchor &&
           showSelection &&
           Math.abs(deltaX) >= Math.abs(deltaY) * 0.85
         );
@@ -1650,34 +1855,36 @@ export const Waveform: React.FC<Props> = ({
       }
 
       const normDy = -deltaY / Math.max(18, h * 0.36);
-      const normDx = deltaX / Math.max(45, w * zoomFactor);
 
       const baseAnchors = dragRef.current.anchorsSnapshot ?? effectiveSculpt.anchors ?? [];
       const grabSide = dragRef.current.grabSide ?? 1;
       const nextAnchors = baseAnchors.map((anchor) => {
         if (anchor.id !== anchorId) return anchor;
         const signedVertical = normDy * grabSide;
+        // Scale horizontal strain relative to this beacon's localized pixel width so elastic Doppler bend feels crisp at any zoom
+        const anchorPxSpan = Math.max(22, (anchor.radius || 0.012) * w * zoomFactor * 2.5);
+        const localNormDx = deltaX / anchorPxSpan;
 
         const nextGainDb = Math.max(
           -24,
           Math.min(18, Number(((initialGainDb ?? 0) + signedVertical * 16).toFixed(1)))
         );
         const nextTimeShift = Math.max(
-          -0.25,
-          Math.min(0.25, Number(((initialTimeShift ?? 0) + normDx * 0.75).toFixed(3)))
+          -0.65,
+          Math.min(0.65, Number(((initialTimeShift ?? 0) + localNormDx * 0.48).toFixed(3)))
         );
         const nextBend = Math.max(
           -1,
-          Math.min(1, Number(((initialBend ?? 0) + normDx * 1.35).toFixed(2)))
+          Math.min(1, Number(((initialBend ?? 0) + localNormDx * 0.72).toFixed(2)))
         );
         const nextSharpen =
           signedVertical > 0
-            ? Math.max(0, Math.min(1, Number(((initialSharpen ?? 0) + signedVertical * 0.55).toFixed(2))))
-            : (initialSharpen ?? 0);
+            ? Math.max(0, Math.min(1, Number(((initialSharpen ?? 0) + signedVertical * 0.65).toFixed(2))))
+            : Math.max(0, Number(((initialSharpen ?? 0) * Math.max(0, 1 + signedVertical * 0.6)).toFixed(2)));
         const nextSmooth =
           signedVertical < 0
-            ? Math.max(0, Math.min(1, Number(((initialSmooth ?? 0) + Math.abs(signedVertical) * 0.55).toFixed(2))))
-            : (initialSmooth ?? 0);
+            ? Math.max(0, Math.min(1, Number(((initialSmooth ?? 0) + Math.abs(signedVertical) * 0.65).toFixed(2))))
+            : Math.max(0, Number(((initialSmooth ?? 0) * Math.max(0, 1 - signedVertical * 0.6)).toFixed(2)));
         const nextSmash = e.altKey
           ? Math.max(0, Math.min(1, Number(((initialSmash ?? 0) + Math.abs(normDy) * 0.9).toFixed(2))))
           : (initialSmash ?? 0);
@@ -1813,7 +2020,7 @@ export const Waveform: React.FC<Props> = ({
       const y = e.clientY - rect.top;
       if (sculptMode === 'granular') {
         const ratio = localXToRatio(x, rect.width);
-        const hitAnchor = findNearestAnchor(ratio, 0.035 / zoomFactor);
+        const hitAnchor = findNearestAnchor(ratio, 0.016 / zoomFactor);
         if (hitAnchor) {
           e.stopPropagation();
           const remaining = (effectiveSculpt.anchors ?? []).filter((a) => a.id !== hitAnchor.id);
@@ -1915,20 +2122,49 @@ export const Waveform: React.FC<Props> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       />
-      {interactive && showSelection && effectiveRatioSelection && <div className="waveform-selection">
-        {(['start', 'end', 'pan'] as const).map(mode => <button
-          key={mode} type="button" className={`waveform-range ${mode}`}
-          aria-label={mode === 'pan' ? 'Move selection' : `Selection ${mode}`}
-          style={
-            {
-              '--range-left': `${effectiveRatioSelection[mode === 'end' ? 'end' : 'start'] * 100}%`,
-              ...(mode === 'pan' ? { '--range-width': `${(effectiveRatioSelection.end - effectiveRatioSelection.start) * 100}%` } : {}),
-            } as React.CSSProperties
-          }
-          onPointerDown={event => handleRangeDown(event, mode)} onPointerMove={handleRangeMove}
-          onPointerUp={handleRangeUp} onPointerCancel={handleRangeUp} onClick={event => event.stopPropagation()}
-        />)}
-      </div>}
+      {interactive && zoomFactor > 1.02 && (
+        <button
+          type="button"
+          className="waveform-zoom-reset"
+          aria-label="Reset waveform zoom"
+          onClick={(e) => {
+            e.stopPropagation();
+            setZoomFactor(1);
+            setViewOffset(0);
+          }}
+        >
+          {zoomFactor.toFixed(1)}× ↺
+        </button>
+      )}
+      {interactive && showSelection && effectiveRatioSelection && (() => {
+        const startPct = (effectiveRatioSelection.start - viewOffset) * zoomFactor * 100;
+        const endPct = (effectiveRatioSelection.end - viewOffset) * zoomFactor * 100;
+        if (endPct < 0 || startPct > 100) return null;
+        const clampedStart = Math.max(0, Math.min(100, startPct));
+        const clampedEnd = Math.max(clampedStart, Math.min(100, endPct));
+        return (
+          <div className="waveform-selection waveform-selection-master">
+            {(['start', 'end', 'pan'] as const).map(mode => {
+              if (mode === 'start' && (startPct < -2 || startPct > 102)) return null;
+              if (mode === 'end' && (endPct < -2 || endPct > 102)) return null;
+              return (
+                <button
+                  key={mode} type="button" className={`waveform-range ${mode}`}
+                  aria-label={mode === 'pan' ? 'Move selection' : `Selection ${mode}`}
+                  style={
+                    {
+                      '--range-left': `${mode === 'end' ? clampedEnd : clampedStart}%`,
+                      ...(mode === 'pan' ? { '--range-width': `${clampedEnd - clampedStart}%` } : {}),
+                    } as React.CSSProperties
+                  }
+                  onPointerDown={event => handleRangeDown(event, mode)} onPointerMove={handleRangeMove}
+                  onPointerUp={handleRangeUp} onPointerCancel={handleRangeUp} onClick={event => event.stopPropagation()}
+                />
+              );
+            })}
+          </div>
+        );
+      })()}
     </div>
   );
 };

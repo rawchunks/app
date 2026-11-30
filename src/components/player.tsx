@@ -2,10 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Button } from './button';
 import { Slider } from './slider';
 import { Tooltip } from './daw/Tooltip';
+import { Popover } from './popover';
 import { Queue } from './queue';
 import { store, State, RepeatMode, SleepTimerMode } from '../lib/store';
-import { audio } from '../lib/audio';
-import { useDismiss } from '../hooks/use-dismiss';
 import { useProfile } from '../hooks/use-profile';
 import { readCachedProfile } from '../lib/cache';
 import { navigateToCreator, navigateToSong } from '../lib/routes';
@@ -49,8 +48,14 @@ const formatTime = (secs: number) => {
 };
 
 const PlayerScrubber: React.FC = () => {
+  const scrubberRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
   const selectionRef = useRef<HTMLDivElement>(null);
+  const draggingRef = useRef(false);
+  const [ariaState, setAriaState] = useState(() => {
+    const s = store.getState();
+    return { now: Math.round(s.playhead), max: Math.max(0, Math.round(s.duration)) };
+  });
 
   useEffect(() => {
     const sync = (s: State) => {
@@ -73,24 +78,88 @@ const PlayerScrubber: React.FC = () => {
           selectionRef.current.style.display = 'none';
         }
       }
+      const nextNow = Math.round(s.playhead);
+      const nextMax = Math.max(0, Math.round(s.duration));
+      setAriaState((prev) =>
+        prev.now === nextNow && prev.max === nextMax ? prev : { now: nextNow, max: nextMax },
+      );
     };
     sync(store.getState());
     return store.subscribe(sync);
   }, []);
 
-  const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
+  const seekAtClientX = (clientX: number) => {
+    const el = scrubberRef.current;
     const s = store.getState();
-    if (s.duration <= 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const pct = Math.max(0, Math.min(1, x / rect.width));
+    if (!el || s.duration <= 0) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     store.setPlayhead(pct * s.duration);
   };
 
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    draggingRef.current = true;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch { }
+    seekAtClientX(e.clientX);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    seekAtClientX(e.clientX);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch { }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const s = store.getState();
+    if (s.duration <= 0) return;
+    const step = e.shiftKey ? 15 : 5;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      store.setPlayhead(Math.min(s.duration, s.playhead + step));
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      store.setPlayhead(Math.max(0, s.playhead - step));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      store.setPlayhead(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      store.setPlayhead(s.duration);
+    }
+  };
+
   return (
-    <div className="player-scrubber" onClick={handleSeek}>
-      <div ref={progressRef} className="player-scrubber-progress" />
-      <div ref={selectionRef} className="player-scrubber-selection" style={{ display: 'none' }} />
+    <div
+      ref={scrubberRef}
+      className="player-scrubber"
+      role="slider"
+      tabIndex={0}
+      aria-label="Seek track position"
+      aria-valuemin={0}
+      aria-valuemax={ariaState.max}
+      aria-valuenow={ariaState.now}
+      aria-valuetext={`${formatTime(ariaState.now)} of ${ariaState.max > 0 ? formatTime(ariaState.max) : '--:--'}`}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onKeyDown={handleKeyDown}
+    >
+      <div className="player-scrubber-track">
+        <div ref={progressRef} className="player-scrubber-progress" />
+        <div ref={selectionRef} className="player-scrubber-selection" style={{ display: 'none' }} />
+      </div>
     </div>
   );
 };
@@ -129,28 +198,17 @@ const PlayerTimeReadout: React.FC = () => {
 
 export const Player: React.FC<Props> = ({ className = '', headless = false }) => {
   const [state, setState] = useState<State>(store.getState());
-  const [volume, setVolume] = useState(0.85);
-  const [muted, setMuted] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [sleepOpen, setSleepOpen] = useState(false);
   const [sleepNowMs, setSleepNowMs] = useState(() => Date.now());
   const [isTitleOverflowing, setIsTitleOverflowing] = useState(false);
 
-  const queueRef = useRef<HTMLDivElement>(null);
+  const queueTriggerRef = useRef<HTMLDivElement>(null);
   const titleViewportRef = useRef<HTMLDivElement>(null);
   const titleMeasureRef = useRef<HTMLSpanElement>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const activeCreatorProfile = useProfile(state.activeSong?.creator);
-
-  useDismiss(
-    queueOpen && !headless,
-    () => {
-      setQueueOpen(false);
-      setSleepOpen(false);
-    },
-    queueRef,
-  );
 
   useEffect(() => {
     if (headless) {
@@ -175,6 +233,8 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
           prev.activeSong === next.activeSong &&
           prev.isPlaying === next.isPlaying &&
           prev.duration === next.duration &&
+          prev.volume === next.volume &&
+          prev.muted === next.muted &&
           prev.queue === next.queue &&
           prev.userQueue === next.userQueue &&
           prev.contextQueue === next.contextQueue &&
@@ -219,10 +279,6 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
     return () => ro.disconnect();
   }, [state.activeSong?.title, headless]);
 
-  useEffect(() => {
-    audio.setVolume(muted ? 0 : volume);
-  }, [volume, muted]);
-
   // MediaSession API for lock screen & OS media keys (stays active even when headless on /song)
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -254,9 +310,10 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
     });
   }, [state.activeSong, state.isPlaying, activeCreatorProfile.nickname]);
 
-  // Global keyboard shortcuts when not typing in inputs
+  // Global keyboard shortcuts when not typing in inputs or interacting with modals/controls
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -267,7 +324,17 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
       ) {
         return;
       }
+      if (document.querySelector('.modal-overlay, [role="dialog"], [role="alertdialog"]')) {
+        return;
+      }
       if (e.code === 'Space' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (
+          target?.closest(
+            'button, a, summary, [role="button"], [role="slider"], [role="tab"], [role="menuitem"], [role="option"]',
+          )
+        ) {
+          return;
+        }
         if (store.getState().activeSong) {
           e.preventDefault();
           void store.setPlaying(!store.getState().isPlaying);
@@ -279,7 +346,7 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
         e.preventDefault();
         void store.playPreviousTrack();
       } else if ((e.key === 'm' || e.key === 'M') && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        setMuted((prev) => !prev);
+        store.toggleMuted();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -370,7 +437,8 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
       {state.sleepTimerPrompt && !state.sleepTimer && (
         <div
           className="player-sleep-reactivate-prompt"
-          role="dialog"
+          role="status"
+          aria-live="polite"
           aria-label="Reactivate Sleep timer?"
         >
           <div className="player-sleep-reactivate-info">
@@ -479,7 +547,7 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
         </div>
 
         <div className="player-controls">
-          <Tooltip title="Previous" description="Shift + ←" position="top">
+          <Tooltip title="Previous" shortcut="SHIFT+←" position="top">
             <Button
               size="xs"
               variant="ghost"
@@ -492,7 +560,7 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
             </Button>
           </Tooltip>
 
-          <Tooltip title={state.isPlaying ? 'Pause' : 'Play'} description="Space" position="top">
+          <Tooltip title={state.isPlaying ? 'Pause' : 'Play'} shortcut="SPACE" position="top">
             <Button
               size="sm"
               variant={state.isPlaying ? 'secondary' : 'primary'}
@@ -505,7 +573,7 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
             </Button>
           </Tooltip>
 
-          <Tooltip title="Next" description="Shift + →" position="top">
+          <Tooltip title="Next" shortcut="SHIFT+→" position="top">
             <Button
               size="xs"
               variant="ghost"
@@ -521,8 +589,8 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
           <PlayerTimeReadout />
         </div>
 
-        <div className="player-right-cluster" ref={queueRef}>
-          <div className="player-queue-trigger-wrap">
+        <div className="player-right-cluster">
+          <div className="player-queue-trigger-wrap" ref={queueTriggerRef}>
             <Tooltip title="Queue" description={upcomingCount > 0 ? `${upcomingCount} upcoming` : 'Manage queue & playback modes'} position="top">
               <Button
                 size="xs"
@@ -535,7 +603,7 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
                     return next;
                   });
                 }}
-                aria-label="Queue"
+                aria-label={upcomingCount > 0 ? `Queue (${upcomingCount})` : 'Queue'}
                 aria-expanded={queueOpen}
               >
                 <ListMusic size={13} />
@@ -543,139 +611,144 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
               </Button>
             </Tooltip>
 
-            {queueOpen && (
-              <div
-                className="player-queue-drawer"
-                role="dialog"
-                aria-label={sleepOpen ? 'Sleep Timer' : 'Queue'}
-              >
-                {sleepOpen ? (
-                  <>
-                    <div className="player-queue-header">
+            <Popover
+              open={queueOpen && !headless}
+              onClose={() => {
+                setQueueOpen(false);
+                setSleepOpen(false);
+              }}
+              anchorRef={queueTriggerRef}
+              placement="top"
+              align="end"
+              mobileSheet
+              sheetTitle={sleepOpen ? 'SLEEP TIMER' : 'QUEUE'}
+              className="player-queue-drawer"
+              role="dialog"
+              ariaLabel={sleepOpen ? 'Sleep Timer' : 'Queue'}
+            >
+              {sleepOpen ? (
+                <>
+                  <div className="player-queue-header">
+                    <button
+                      type="button"
+                      className="player-sleep-back-btn"
+                      onClick={() => setSleepOpen(false)}
+                      aria-label="Back to Queue"
+                    >
+                      <ArrowLeft size={12} />
+                      <span className="player-queue-title">SLEEP TIMER</span>
+                    </button>
+                    {state.sleepTimer && sleepRemainingText && (
+                      <div className="player-queue-sleep-status">
+                        <span className="player-sleep-remaining-badge">{sleepRemainingText}</span>
+                        <button
+                          type="button"
+                          className="player-queue-sleep-off-btn"
+                          onClick={() => {
+                            store.setSleepTimer(null);
+                            setSleepOpen(false);
+                          }}
+                        >
+                          OFF
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="player-sleep-step-body" role="region" aria-label="Sleep Timer Options">
+                    {sleepPresets.map((opt) => {
+                      const isSelected = state.sleepTimer?.mode === opt.mode;
+                      return (
+                        <button
+                          key={opt.mode}
+                          type="button"
+                          className={`player-queue-sleep-pill player-sleep-step-option ${isSelected ? 'active' : ''}`}
+                          onClick={() => {
+                            store.setSleepTimer(opt.mode);
+                            setSleepOpen(false);
+                          }}
+                        >
+                          <span>{opt.label}</span>
+                          {isSelected && <Check size={12} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="player-queue-modebar">
+                    <Tooltip title={state.shuffle ? 'Shuffle: ON' : 'Shuffle: OFF'} position="top">
                       <button
                         type="button"
-                        className="player-sleep-back-btn"
-                        onClick={() => setSleepOpen(false)}
-                        aria-label="Back to Queue"
+                        className={`player-mode-btn ${state.shuffle ? 'active' : ''}`}
+                        onClick={() => store.setShuffle(!state.shuffle)}
+                        aria-label="Shuffle"
                       >
-                        <ArrowLeft size={12} />
-                        <span className="player-queue-title">SLEEP TIMER</span>
+                        <Shuffle size={12} />
                       </button>
-                      {state.sleepTimer && sleepRemainingText && (
-                        <div className="player-queue-sleep-status">
-                          <span className="player-sleep-remaining-badge">{sleepRemainingText}</span>
-                          <button
-                            type="button"
-                            className="player-queue-sleep-off-btn"
-                            onClick={() => {
-                              store.setSleepTimer(null);
-                              setSleepOpen(false);
-                            }}
-                          >
-                            OFF
-                          </button>
-                        </div>
-                      )}
-                    </div>
+                    </Tooltip>
 
-                    <div className="player-sleep-step-body" role="region" aria-label="Sleep Timer Options">
-                      {sleepPresets.map((opt) => {
-                        const isSelected = state.sleepTimer?.mode === opt.mode;
-                        return (
-                          <button
-                            key={opt.mode}
-                            type="button"
-                            className={`player-queue-sleep-pill player-sleep-step-option ${isSelected ? 'active' : ''}`}
-                            onClick={() => {
-                              store.setSleepTimer(opt.mode);
-                              setSleepOpen(false);
-                            }}
-                          >
-                            <span>{opt.label}</span>
-                            {isSelected && <Check size={12} />}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="player-queue-modebar">
-                      <Tooltip title={state.shuffle ? 'Shuffle: ON' : 'Shuffle: OFF'} position="top">
-                        <button
-                          type="button"
-                          className={`player-mode-btn ${state.shuffle ? 'active' : ''}`}
-                          onClick={() => store.setShuffle(!state.shuffle)}
-                          aria-label="Shuffle"
-                        >
-                          <Shuffle size={12} />
-                        </button>
-                      </Tooltip>
-
-                      <Tooltip
-                        title={
-                          state.repeatMode === 'one'
-                            ? 'Repeat One'
-                            : state.repeatMode === 'all'
-                              ? 'Repeat Context'
-                              : 'Repeat Off'
-                        }
-                        position="top"
+                    <Tooltip
+                      title={
+                        state.repeatMode === 'one'
+                          ? 'Repeat One'
+                          : state.repeatMode === 'all'
+                            ? 'Repeat Context'
+                            : 'Repeat Off'
+                      }
+                      position="top"
+                    >
+                      <button
+                        type="button"
+                        className={`player-mode-btn ${state.repeatMode !== 'off' ? 'active' : ''}`}
+                        onClick={cycleRepeatMode}
+                        aria-label="Repeat"
                       >
-                        <button
-                          type="button"
-                          className={`player-mode-btn ${state.repeatMode !== 'off' ? 'active' : ''}`}
-                          onClick={cycleRepeatMode}
-                          aria-label="Repeat"
-                        >
-                          {state.repeatMode === 'one' ? <Repeat1 size={12} /> : <Repeat size={12} />}
-                        </button>
-                      </Tooltip>
+                        {state.repeatMode === 'one' ? <Repeat1 size={12} /> : <Repeat size={12} />}
+                      </button>
+                    </Tooltip>
 
-                      <Tooltip title={state.sleepTimer ? `Sleep: ${state.sleepTimer.label}` : 'Sleep Timer'} position="top">
-                        <button
-                          type="button"
-                          className={`player-mode-btn ${state.sleepTimer ? 'active' : ''}`}
-                          onClick={() => setSleepOpen(true)}
-                          aria-label="Sleep Timer"
-                        >
-                          <Timer size={12} />
-                        </button>
-                      </Tooltip>
-                    </div>
+                    <Tooltip title={state.sleepTimer ? `Sleep: ${state.sleepTimer.label}` : 'Sleep Timer'} position="top">
+                      <button
+                        type="button"
+                        className={`player-mode-btn ${state.sleepTimer ? 'active' : ''}`}
+                        onClick={() => setSleepOpen(true)}
+                        aria-label="Sleep Timer"
+                      >
+                        <Timer size={12} />
+                      </button>
+                    </Tooltip>
+                  </div>
 
-                    <Queue
-                      state={state}
-                      variant="popover"
-                      pageSize={6}
-                      onClose={() => setQueueOpen(false)}
-                    />
-                  </>
-                )}
-              </div>
-            )}
+                  <Queue
+                    state={state}
+                    variant="popover"
+                    pageSize={6}
+                    onClose={() => setQueueOpen(false)}
+                  />
+                </>
+              )}
+            </Popover>
           </div>
 
           <div className="player-volume-wrap">
-            <Tooltip title={muted ? 'Unmute (M)' : 'Mute (M)'} position="top">
+            <Tooltip title={state.muted ? 'Unmute' : 'Mute'} shortcut="M" position="top">
               <button
                 type="button"
                 className="player-mute-btn"
-                onClick={() => setMuted((prev) => !prev)}
-                aria-label={muted ? 'Unmute' : 'Mute'}
+                onClick={() => store.toggleMuted()}
+                aria-label={state.muted ? 'Unmute' : 'Mute'}
               >
-                {muted || volume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                {state.muted || state.volume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
               </button>
             </Tooltip>
             <Slider
               min={0}
               max={1}
               step={0.05}
-              value={muted ? 0 : volume}
-              onChange={(v) => {
-                setMuted(false);
-                setVolume(v);
-              }}
+              value={state.muted ? 0 : state.volume}
+              onChange={(v) => store.setVolume(v)}
               label="VOL"
             />
           </div>
