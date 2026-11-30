@@ -1,9 +1,11 @@
-import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useId } from 'react';
 import { createPortal } from 'react-dom';
+import { computePopoverPosition } from '@/hooks/use-popover';
 
 export interface TooltipProps {
   title: string;
   description?: string;
+  shortcut?: string;
   position?: 'top' | 'bottom' | 'left' | 'right';
   children: React.ReactNode;
   className?: string;
@@ -13,139 +15,137 @@ export interface TooltipProps {
 export const Tooltip: React.FC<TooltipProps> = ({
   title,
   description,
+  shortcut,
   position = 'top',
   children,
   className = '',
   style,
 }) => {
+  const tooltipId = useId();
   const [isVisible, setIsVisible] = useState(false);
+  const [triggerMode, setTriggerMode] = useState<'hover' | 'focus'>('hover');
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
-  const showTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const hideTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const longPressTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const isTouchShowingRef = useRef(false);
+  const showTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const clearAllTimers = () => {
+  const clearTimers = () => {
     if (showTimerRef.current) {
       clearTimeout(showTimerRef.current);
       showTimerRef.current = null;
     }
-    if (hideTimerRef.current) {
-      clearTimeout(hideTimerRef.current);
-      hideTimerRef.current = null;
-    }
-    if (longPressTimerRef.current) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
   };
 
   const calculatePosition = () => {
-    if (!wrapperRef.current || !bubbleRef.current) return;
-    const rect = wrapperRef.current.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) {
+    const anchor = wrapperRef.current;
+    const bubble = bubbleRef.current;
+    if (!anchor || !bubble) return;
+    const pos = computePopoverPosition(anchor, bubble, {
+      placement: position,
+      align: 'center',
+      gap: 8,
+      padding: 12,
+      fallbackWidth: 220,
+      fallbackHeight: 40,
+    });
+    if (!pos) {
       setIsVisible(false);
       return;
     }
-    const tooltipWidth = bubbleRef.current.offsetWidth || 220;
-    const tooltipHeight = bubbleRef.current.offsetHeight || 44;
-    const padding = 12;
-
-    let left = rect.left + rect.width / 2;
-    let top = rect.top - tooltipHeight - 8;
-
-    // Flip to bottom if clipping top of viewport
-    if (top < padding || position === 'bottom') {
-      top = rect.bottom + 8;
-    }
-
-    // Clamp horizontally so tooltip stays entirely within viewport
-    const halfWidth = tooltipWidth / 2;
-    if (left - halfWidth < padding) {
-      left = padding + halfWidth;
-    } else if (left + halfWidth > window.innerWidth - padding) {
-      left = window.innerWidth - padding - halfWidth;
-    }
-
-    // Clamp vertically
-    top = Math.max(padding, Math.min(top, window.innerHeight - tooltipHeight - padding));
-
-    bubbleRef.current.style.setProperty('--tooltip-top', `${top}px`);
-    bubbleRef.current.style.setProperty('--tooltip-left', `${left}px`);
+    bubble.style.setProperty('--tooltip-top', `${pos.top}px`);
+    bubble.style.setProperty('--tooltip-left', `${pos.left}px`);
   };
 
   const hasTitle = Boolean(title && title.trim());
 
-  const showTooltip = () => {
+  const showHover = () => {
     if (!hasTitle) return;
     if (typeof window !== 'undefined' && window.matchMedia('(hover: none)').matches) {
       return;
     }
-    clearAllTimers();
+    clearTimers();
     showTimerRef.current = setTimeout(() => {
       const el = wrapperRef.current;
       if (el && el.matches(':hover') && !el.querySelector('.daw-tooltip-wrapper:hover')) {
-        isTouchShowingRef.current = false;
+        setTriggerMode('hover');
         setIsVisible(true);
       }
     }, 100);
   };
 
-  const hideTooltipImmediate = () => {
-    clearAllTimers();
-    isTouchShowingRef.current = false;
+  const hideImmediate = () => {
+    clearTimers();
     setIsVisible(false);
   };
 
-  const handleTouchStart = () => {
+  const handleFocusCapture = (e: React.FocusEvent) => {
     if (!hasTitle) return;
-    if (typeof window !== 'undefined' && window.matchMedia('(hover: none)').matches) {
-      clearAllTimers();
-      longPressTimerRef.current = setTimeout(() => {
-        isTouchShowingRef.current = true;
-        setIsVisible(true);
-      }, 450);
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    let isKeyboardFocus = false;
+    try {
+      isKeyboardFocus = target.matches(':focus-visible');
+    } catch {
+      isKeyboardFocus = false;
     }
+    if (!isKeyboardFocus) return;
+    const nested = target.closest('.daw-tooltip-wrapper');
+    if (nested && nested !== wrapperRef.current) return;
+    clearTimers();
+    setTriggerMode('focus');
+    setIsVisible(true);
   };
 
-  const handleTouchEnd = () => {
-    if (longPressTimerRef.current) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-    if (isVisible) {
-      hideTimerRef.current = setTimeout(() => {
-        isTouchShowingRef.current = false;
-        setIsVisible(false);
-      }, 900);
-    }
+  const handleBlurCapture = (e: React.FocusEvent) => {
+    const next = e.relatedTarget as Node | null;
+    if (next && wrapperRef.current?.contains(next)) return;
+    hideImmediate();
   };
 
-  const handlePointerDownCapture = (e: React.PointerEvent) => {
-    if (e.pointerType !== 'touch') {
-      hideTooltipImmediate();
-    }
+  const handlePointerDownCapture = () => {
+    hideImmediate();
   };
 
   useLayoutEffect(() => {
     if (isVisible) {
       calculatePosition();
     }
-  }, [isVisible]);
+  }, [isVisible, title, description, shortcut, position]);
+
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper) return;
+    const target = wrapper.firstElementChild as HTMLElement | null;
+    if (!target) return;
+    if (isVisible) {
+      const prev = target.getAttribute('aria-describedby');
+      if (!prev) {
+        target.setAttribute('aria-describedby', tooltipId);
+        return () => {
+          if (target.getAttribute('aria-describedby') === tooltipId) {
+            target.removeAttribute('aria-describedby');
+          }
+        };
+      }
+    }
+    return undefined;
+  }, [isVisible, tooltipId]);
 
   useEffect(() => {
     if (!isVisible) return;
 
-    const handleGlobalDismiss = () => {
-      hideTooltipImmediate();
+    const handleDismiss = () => hideImmediate();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || triggerMode === 'hover') {
+        hideImmediate();
+      }
     };
 
-    const handleGlobalPointerMove = (e: PointerEvent) => {
-      if (isTouchShowingRef.current) return;
+    const handlePointerMove = (e: PointerEvent) => {
+      if (triggerMode === 'focus') return;
       const el = wrapperRef.current;
       if (!el) {
-        hideTooltipImmediate();
+        hideImmediate();
         return;
       }
       const rect = el.getBoundingClientRect();
@@ -155,61 +155,47 @@ export const Tooltip: React.FC<TooltipProps> = ({
         e.clientY >= rect.top &&
         e.clientY <= rect.bottom;
       if (!inside || !el.matches(':hover') || el.querySelector('.daw-tooltip-wrapper:hover')) {
-        hideTooltipImmediate();
+        hideImmediate();
       }
     };
 
-    const handleGlobalPointerDown = (e: PointerEvent) => {
-      if (isTouchShowingRef.current && wrapperRef.current?.contains(e.target as Node)) {
-        return;
-      }
-      hideTooltipImmediate();
-    };
-
-    window.addEventListener('pointermove', handleGlobalPointerMove, { passive: true, capture: true });
-    window.addEventListener('pointerdown', handleGlobalPointerDown, true);
-    window.addEventListener('click', handleGlobalDismiss, true);
-    window.addEventListener('keydown', handleGlobalDismiss, true);
-    window.addEventListener('scroll', handleGlobalDismiss, true);
-    window.addEventListener('wheel', handleGlobalDismiss, { passive: true, capture: true });
-    window.addEventListener('resize', handleGlobalDismiss);
-    window.addEventListener('popstate', handleGlobalDismiss);
-    window.addEventListener('blur', handleGlobalDismiss);
+    window.addEventListener('pointermove', handlePointerMove, { passive: true, capture: true });
+    window.addEventListener('pointerdown', handleDismiss, true);
+    window.addEventListener('click', handleDismiss, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('scroll', handleDismiss, true);
+    window.addEventListener('wheel', handleDismiss, { passive: true, capture: true });
+    window.addEventListener('resize', handleDismiss);
+    window.addEventListener('popstate', handleDismiss);
+    window.addEventListener('blur', handleDismiss);
 
     return () => {
-      window.removeEventListener('pointermove', handleGlobalPointerMove, true);
-      window.removeEventListener('pointerdown', handleGlobalPointerDown, true);
-      window.removeEventListener('click', handleGlobalDismiss, true);
-      window.removeEventListener('keydown', handleGlobalDismiss, true);
-      window.removeEventListener('scroll', handleGlobalDismiss, true);
-      window.removeEventListener('wheel', handleGlobalDismiss, true);
-      window.removeEventListener('resize', handleGlobalDismiss);
-      window.removeEventListener('popstate', handleGlobalDismiss);
-      window.removeEventListener('blur', handleGlobalDismiss);
+      window.removeEventListener('pointermove', handlePointerMove, true);
+      window.removeEventListener('pointerdown', handleDismiss, true);
+      window.removeEventListener('click', handleDismiss, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('scroll', handleDismiss, true);
+      window.removeEventListener('wheel', handleDismiss, true);
+      window.removeEventListener('resize', handleDismiss);
+      window.removeEventListener('popstate', handleDismiss);
+      window.removeEventListener('blur', handleDismiss);
     };
-  }, [isVisible]);
+  }, [isVisible, triggerMode]);
 
-  useEffect(() => {
-    return () => {
-      clearAllTimers();
-    };
-  }, []);
+  useEffect(() => clearTimers, []);
 
   return (
     <div
       ref={wrapperRef}
-      className={`daw-tooltip-wrapper ${className}`}
+      className={`daw-tooltip-wrapper ${className}`.trim()}
       style={style}
-      onMouseEnter={showTooltip}
-      onMouseLeave={hideTooltipImmediate}
-      onPointerLeave={hideTooltipImmediate}
+      onMouseEnter={showHover}
+      onMouseLeave={hideImmediate}
+      onPointerLeave={hideImmediate}
       onPointerDownCapture={handlePointerDownCapture}
-      onClickCapture={hideTooltipImmediate}
-      onBlur={hideTooltipImmediate}
-      onTouchStart={handleTouchStart}
-      onTouchEnd={handleTouchEnd}
-      onTouchCancel={ hideTooltipImmediate }
-      onTouchMove={ hideTooltipImmediate }
+      onClickCapture={hideImmediate}
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
     >
       {children}
       {isVisible &&
@@ -217,13 +203,17 @@ export const Tooltip: React.FC<TooltipProps> = ({
         createPortal(
           <div
             ref={bubbleRef}
+            id={tooltipId}
             className="daw-tooltip-bubble daw-tooltip-portal"
             role="tooltip"
           >
-            <div className="daw-tooltip-title">{title}</div>
+            <div className="daw-tooltip-head">
+              <span className="daw-tooltip-title">{title}</span>
+              {shortcut && <kbd className="daw-tooltip-kbd">{shortcut}</kbd>}
+            </div>
             {description && <div className="daw-tooltip-desc">{description}</div>}
           </div>,
-          document.body
+          document.body,
         )}
     </div>
   );

@@ -11,7 +11,8 @@ import { Badge } from '../badge';
 import { Modal } from '../modal';
 import { Slider } from '../slider';
 import { Tooltip } from './Tooltip';
-import { Terminal, Play, Trash2, Plus, Maximize2, Sparkles } from 'lucide-react';
+import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
+import { Terminal, Play, Trash2, Plus, Maximize2, Sparkles, ChevronDown } from 'lucide-react';
 
 interface StrudelProps {
   active?: boolean;
@@ -420,20 +421,27 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
             title="Reference Track"
             description={`Lock groove, chords, and mix context to ${resolvedRefTrack?.name || 'Master'}`}
           >
-            <select
-              className="toolbox-select-compact daw-ui-btn strudel-ref-select"
-              value={refTrackId}
-              onChange={(e) => setRefTrackId(e.target.value)}
-              data-guide="code.reference" aria-label="Reference track for AI Strudel context"
-              disabled={isGenerating}
-            >
-              <option value="auto">REF: AUTO</option>
-              {audioTracks.map((t) => (
-                <option key={t.id} value={t.id}>
-                  REF: {t.id === 'master' ? 'MASTER' : t.name.toUpperCase()}
-                </option>
-              ))}
-            </select>
+            <Select value={refTrackId} onValueChange={setRefTrackId}>
+              <SelectTrigger
+                className="toolbox-select-compact daw-ui-btn strudel-ref-select select-field-trigger"
+                data-guide="code.reference"
+                aria-label="Reference track for live code context"
+                disabled={isGenerating}
+              >
+                <span>
+                  REF: {refTrackId === 'auto' ? 'AUTO' : refTrackId === 'master' ? 'MASTER' : (audioTracks.find((t) => t.id === refTrackId)?.name || 'AUTO').toUpperCase()}
+                </span>
+                <ChevronDown size={11} aria-hidden="true" />
+              </SelectTrigger>
+              <SelectContent sheetTitle="REFERENCE TRACK">
+                <SelectItem value="auto">REF: AUTO</SelectItem>
+                {audioTracks.map((t) => (
+                  <SelectItem key={t.id} value={t.id}>
+                    REF: {t.id === 'master' ? 'MASTER' : t.name.toUpperCase()}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </Tooltip>
         )}
 

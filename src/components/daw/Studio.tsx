@@ -546,19 +546,10 @@ export const Studio: React.FC<StudioProps> = ({
                     {/* Row 1: Context, Parameter Trigger, Inline Presets & Engine Mode */}
                     <div className="studio-selected-header">
                       <div className="studio-context-cluster">
-                        <Tooltip
-                          title={action.label}
-                          description={`${action.description} (${activeSummary.tag}: ${activeSummary.value})`}
-                        >
-                          <button
-                            type="button"
-                            className="studio-active-op-pill"
-                            onClick={() => setIsParamModalOpen(true)}
-                          >
-                            <ActionIcon size={13} />
-                            <span>{shortName}</span>
-                          </button>
-                        </Tooltip>
+                        <span className="studio-active-op-pill" aria-label={action.label}>
+                          <ActionIcon size={13} />
+                          <span>{shortName}</span>
+                        </span>
 
                         <Tooltip title="Active target track and timeline region" className="studio-target-chip-wrap">
                           <span className="studio-target-chip">
@@ -688,31 +679,15 @@ export const Studio: React.FC<StudioProps> = ({
                               {preset.label}
                             </button>
                           ))}
-                        {task === 'extract' &&
-                          stemList.slice(0, 5).map((stem) => (
-                            <button
-                              key={stem.id}
-                              type="button"
-                              className={`studio-inline-chip ${stemType === stem.id ? 'active' : ''}`}
-                              onClick={() => onStemTypeChange(stem.id)}
-                            >
-                              {stem.label}
-                            </button>
-                          ))}
                       </div>
-                      <Tooltip title="Click to adjust operation parameters" className="studio-open-visual-wrap">
-                        <div
-                          className="studio-open-visual"
-                          onClick={() => setIsParamModalOpen(true)}
-                        >
-                          <StudioMicroPreview
-                            task={task}
-                            peaks={activePeaks}
-                            selectionRatio={selectionRatio}
-                            intensity={visualIntensity}
-                          />
-                        </div>
-                      </Tooltip>
+                      <div className="studio-open-visual" aria-hidden="true">
+                        <StudioMicroPreview
+                          task={task}
+                          peaks={activePeaks}
+                          selectionRatio={selectionRatio}
+                          intensity={visualIntensity}
+                        />
+                      </div>
                     </div>
 
                     {/* Row 3: Prompt / Isolation Bar + Action Controls */}
@@ -1007,16 +982,6 @@ export const Studio: React.FC<StudioProps> = ({
                     </button>
                   );
                 })}
-              </div>
-              <div className="toolbox-param-custom-row">
-                <span className="daw-field-label">CUSTOM INSTRUMENT TARGET</span>
-                <input
-                  type="text"
-                  className="toolbox-param-text-input"
-                  value={instrument}
-                  onChange={(e) => onInstrumentChange(e.target.value)}
-                  placeholder="e.g., cello, sax, 808 sub, choir..."
-                />
               </div>
             </div>
           )}
