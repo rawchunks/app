@@ -338,10 +338,10 @@
   flex-shrink: 0;
 }
 
-/* Row 2: Proportional Horizontal Parameter Matrix */
+/* Row 2: Proportional Horizontal Parameter Matrix (3 EQ + 2 Tone/Pan balanced on 6-track grid) */
 .mixer-horiz-matrix {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   grid-auto-rows: 1fr;
   align-items: stretch;
   gap: clamp(0.28rem, 0.65cqi, 0.48rem);
@@ -363,7 +363,6 @@
   }
 
   .mixer-horiz-matrix {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 4px 6px;
   }
 
@@ -406,8 +405,14 @@
 }
 
 .mixer-horiz-matrix > .daw-tooltip-wrapper {
+  grid-column: span 2;
   align-items: stretch;
   min-width: 0;
+}
+
+.mixer-horiz-matrix > .daw-tooltip-wrapper:nth-child(4),
+.mixer-horiz-matrix > .daw-tooltip-wrapper:nth-child(5) {
+  grid-column: span 3;
 }
 
 .mixer-horiz-matrix > .daw-tooltip-wrapper > .mixer-param-cell {
