@@ -1,23 +1,24 @@
 import { useGuideOwner, prepareViews, draftCanLeave } from '../components/guide/owners';
 import { api, watch } from '@/lib/api';
 import React, { useState, useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Glitch } from '../components/glitch';
 import { Button } from '../components/button';
 import { Badge } from '../components/badge';
 import { store, State } from '../lib/store';
 import { Song, Track, Album } from '../lib/schema';
-import { readSongs, writeSongs } from '../lib/cache';
+import { canonicalAddress, readSongs, writeSongs } from '../lib/cache';
 import { useSelectedUserAddress } from '../hooks/use-address';
 import { usePublic } from '../hooks/use-public';
 import { useSession } from '../components/session';
 import { openGate } from '@/lib/gate';
 import { toast } from 'sonner';
 import { Modal } from '../components/modal';
+import { Popover } from '../components/popover';
 import { PublishModal } from '../components/songs/publish';
 import { GenresModal, formatTagSummary } from '../components/options';
 import { Languages } from '../components/studio/languages';
 import { Tooltip } from '../components/daw/Tooltip';
-import { useDismiss } from '../hooks/use-dismiss';
 import { Mic2, UploadCloud, FileAudio, Play, Pause, Sliders, Globe, Lock, ListMusic, ListStart, ArrowLeft, ChevronLeft, ChevronRight, FolderOpen, Check, X, Loader2, Sparkles } from 'lucide-react';
 import { useOptions } from '@/hooks/use-options';
 import { useVoices, voiceReady, voiceStatus } from '@/hooks/use-voices';
@@ -52,6 +53,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const [activeVocals, setActiveVocals] = useState<string[]>([]);
   const [tagDimension, setTagDimension] = useState<'genres' | 'production' | 'mood' | 'vocal'>('genres');
   const [model, setModel] = useState('turbo');
+  const queryClient = useQueryClient();
   const options = useOptions();
   const generation = options.data?.generation;
   useEffect(() => { if (generation && !generation.modes.some(mode => mode.id === model)) setModel(generation.modes[0].id); }, [generation, model]);
@@ -67,6 +69,8 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const scopeRef = useRef(0);
   const generationStreamsRef = useRef<Map<string, AbortController>>(new Map());
   const activeGenerationsRef = useRef(0);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const beginGeneration = () => {
     activeGenerationsRef.current += 1;
     store.setGenerating(true);
@@ -76,8 +80,11 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     store.setGenerating(activeGenerationsRef.current > 0);
   };
   const [streamPrice, setStreamPrice] = useState(0.01);
+  const [streamPriceInput, setStreamPriceInput] = useState('0.01');
   const [licensePrice, setLicensePrice] = useState(5.0);
+  const [licensePriceInput, setLicensePriceInput] = useState('5');
   const [licenses, setLicenses] = useState(20);
+  const [licensesInput, setLicensesInput] = useState('20');
   const [mobilePocket, setMobilePocket] = useState<'create' | 'feed'>('create');
   const [feedPage, setFeedPage] = useState(0);
 
@@ -92,8 +99,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const [newAlbumTitle, setNewAlbumTitle] = useState('');
   const [creatingAlbum, setCreatingAlbum] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const modelMenuRef = useRef<HTMLDivElement>(null);
-  useDismiss(modelMenuOpen, () => setModelMenuOpen(false), modelMenuRef, ['.guide-card', '.guide-portal-root']);
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
 
   // Accordion sections: primary workspace ('details' | 'params') + compact financials drawer
   const [activeSection, setActiveSection] = useState<'details' | 'params'>('details');
@@ -320,10 +326,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       if (userAddr) {
         const cached = readSongs(userAddr);
         if (cached && cached.some((s) => s.id === id)) {
-          writeSongs(
-            cached.map((s) => (s.id === id ? { ...s, image: imageUrl } : s)),
-            userAddr
-          );
+          const nextCached = cached.map((s) => (s.id === id ? { ...s, image: imageUrl } : s));
+          writeSongs(nextCached, userAddr);
+          const canon = canonicalAddress(userAddr);
+          if (canon) queryClient.setQueriesData<Song[]>({ queryKey: ['songs', 'creator', canon] }, () => nextCached);
         }
         void api.fetch(`/api/songs/${encodeURIComponent(id)}`, {
           method: 'PATCH',
@@ -949,25 +955,46 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   };
 
   const handleGenerate = async () => {
-    if (isVibing || !canSubmitGeneration) return;
+    if (submittingRef.current || isVibing || !canSubmitGeneration) return;
 
     if (!userAddr) {
       void openGate({ steps: ['login', 'terms', 'funding'] });
       return;
     }
 
-    if (!await openGate({ steps: ['terms', 'funding'] })) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    let handedOff = false;
+    try {
+      if (!await openGate({ steps: ['terms', 'funding'] })) return;
 
-    if (useVoice && !canUseVoice) {
-      toast.error(voiceMode === 'trained' ? `This voice is not ready for ${voiceOutput === 'turbo' ? 'Fast' : 'Master'}` : 'Choose a voice sample');
-      return;
+      if (useVoice && !canUseVoice) {
+        const modeLabel = generation?.modes.find((m) => m.id === voiceOutput)?.label ?? voiceOutput;
+        toast.error(voiceMode === 'trained' ? `This voice is not ready for ${modeLabel}` : 'Choose a voice sample');
+        return;
+      }
+
+      handedOff = true;
+      void executeGenerate();
+    } finally {
+      if (!handedOff) {
+        submittingRef.current = false;
+        setIsSubmitting(false);
+      }
     }
-
-    void executeGenerate();
   };
 
   const executeGenerate = async (retry = false) => {
     if (!userAddr) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    let submitted = false;
+    const releaseSubmit = () => {
+      if (submitted) return;
+      submitted = true;
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    };
     const scope = scopeRef.current;
     const genTitle = title.trim();
     const genAlbumId = selectedAlbumId || null;
@@ -988,7 +1015,8 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       let voiceId: string | undefined;
       if (useVoice) {
         if (voiceMode === 'trained') {
-          if (!selectedVoice || !voiceReady(selectedVoice, voiceOutput)) throw new Error(`This voice is not ready for ${voiceOutput === 'turbo' ? 'Fast' : 'Master'}`);
+          const modeLabel = generation.modes.find((m) => m.id === voiceOutput)?.label ?? voiceOutput;
+          if (!selectedVoice || !voiceReady(selectedVoice, voiceOutput)) throw new Error(`This voice is not ready for ${modeLabel}`);
           voiceId = selectedVoice.id;
         } else {
           if (!voiceFile) throw new Error('Choose a voice sample');
@@ -1002,6 +1030,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             formData.append('file', voiceFile);
             const response = await api.fetch('/api/voices/upload', { method: 'POST', body: formData, userAddress: userAddr });
             if (response.status === 402) {
+              releaseSubmit();
               finishGeneration();
               if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return executeGenerate(true);
               return;
@@ -1054,6 +1083,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
       if (!res.ok) {
         if (res.status === 402) {
+          releaseSubmit();
           finishGeneration();
           if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return executeGenerate(true);
           return;
@@ -1062,80 +1092,140 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         throw new Error(err.error || 'Failed to dispatch generation task');
       }
 
-      const { taskId, songId } = await res.json();
-      if (coverPendingAtStart && songId) {
-        pendingCoverSongIdsRef.current.add(songId);
-      }
+      const payload = await res.json();
+      const { taskId, songId, songBId, songs: createdSlots, title: serverTitle } = payload as {
+        taskId: string;
+        songId: string;
+        songBId?: string;
+        songs?: Array<{ id: string; variation: 1 | 2; title: string }>;
+        title?: string;
+      };
       const now = Date.now();
       const liveState = store.getState();
-      const untitledIds = new Set<string>();
-      for (const s of liveState.songs || []) if (s.title?.startsWith('Untitled')) untitledIds.add(s.id);
-      for (const t of liveState.tracks || []) if (t.song?.title?.startsWith('Untitled')) untitledIds.add(t.song.id);
-      const baseTitle = genTitle || `Untitled #${untitledIds.size + 1}`;
+      const untitledBaseSet = new Set<string>();
+      for (const s of liveState.songs || []) if (s.title?.startsWith('Untitled')) untitledBaseSet.add(s.title.replace(/\s*\(#\d+\)$/, ''));
+      for (const t of liveState.tracks || []) if (t.song?.title?.startsWith('Untitled')) untitledBaseSet.add(t.song.title.replace(/\s*\(#\d+\)$/, ''));
+      const baseTitle = serverTitle?.trim() || genTitle || `Untitled #${untitledBaseSet.size + 1}`;
       const resolvedTrackCover = (coverPendingAtStart ? (latestCoverUrlRef.current || coverUrl) : initialCover) || '';
 
-      const songA: Song = {
-        id: songId,
-        title: baseTitle,
-        duration: audioDurationSeconds || undefined,
-        tags: allSelectedTags,
-        creator: userAddr,
-        public: false,
-        image: resolvedTrackCover,
-        album_id: genAlbumId,
-        licenses: licenses,
-        stream_price: streamPrice,
-        license_price: licensePrice,
-        url: '',
-      };
+      const pairSlots: Array<{ id: string; variation: 1 | 2; title: string }> =
+        Array.isArray(createdSlots) && createdSlots.length
+          ? createdSlots
+          : [
+              { id: songId, variation: 1, title: `${baseTitle} (#1)` },
+              ...(songBId ? [{ id: songBId, variation: 2 as const, title: `${baseTitle} (#2)` }] : []),
+            ];
 
-      const trackAId = `trk-${now}-${Math.random().toString(36).slice(2, 6)}-1`;
+      if (coverPendingAtStart) {
+        for (const slot of pairSlots) {
+          if (slot.id) pendingCoverSongIdsRef.current.add(slot.id);
+        }
+      }
 
-      store.addTracks([
-        { id: trackAId, song: songA, variation: 1, status: 'generating', progress: 15 },
-      ]);
-      if (coverPendingAtStart && resolvedTrackCover && songId) {
-        void api.fetch(`/api/songs/${encodeURIComponent(songId)}`, {
-          method: 'PATCH',
-          userAddress: userAddr,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image: resolvedTrackCover }),
-        }).catch(() => { });
+      const placeholders: Track[] = pairSlots.map((slot) => {
+        const draftSong: Song = {
+          id: slot.id,
+          title: slot.title,
+          duration: audioDurationSeconds || undefined,
+          tags: allSelectedTags,
+          genres: activeGenres,
+          production: activeProduction,
+          mood: activeMoods,
+          vocal: instrumental ? [] : activeVocals,
+          creator: userAddr,
+          public: false,
+          image: resolvedTrackCover,
+          album_id: genAlbumId,
+          licenses,
+          stream_price: streamPrice,
+          license_price: licensePrice,
+          url: '',
+          created_at: new Date(now).toISOString(),
+        };
+        return {
+          id: `trk-${now}-${Math.random().toString(36).slice(2, 6)}-${slot.variation}`,
+          batchId: taskId,
+          song: draftSong,
+          variation: slot.variation,
+          status: 'generating',
+          progress: 15,
+        };
+      });
+
+      store.addTracks(placeholders);
+      setFeedPage(0);
+      releaseSubmit();
+      if (coverPendingAtStart && resolvedTrackCover) {
+        for (const slot of pairSlots) {
+          if (!slot.id) continue;
+          void api.fetch(`/api/songs/${encodeURIComponent(slot.id)}`, {
+            method: 'PATCH',
+            userAddress: userAddr,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ image: resolvedTrackCover }),
+          }).catch(() => { });
+        }
       }
       setMobilePocket('feed');
 
       toast.info(activeGenerationsRef.current > 1 ? `Queued ${baseTitle}` : 'Generating tracks...');
 
       const controller = new AbortController();
-      generationStreamsRef.current.set(trackAId, controller);
+      const streamKey = placeholders[0].id;
+      generationStreamsRef.current.set(streamKey, controller);
       try {
         await watch(`/api/generation/events/${encodeURIComponent(taskId)}?songId=${encodeURIComponent(songId)}`, controller.signal, async result => {
           if (scope !== scopeRef.current) return true;
           if (!result.status) return false;
           if (result.status === 'ready') {
-            if (!Array.isArray(result.audioUrls) || !result.audioUrls.length || result.audioUrls.some((url: unknown) => typeof url !== 'string' || !url)) throw new Error('Generation returned no audio');
+            const returnedSongs: Array<{ id: string; variation: 1 | 2; title: string; url: string; duration?: number }> =
+              Array.isArray(result.songs) && result.songs.length
+                ? result.songs
+                : Array.isArray(result.audioUrls)
+                  ? result.audioUrls.map((url: string, idx: number) => ({
+                      id: idx === 0 ? result.songAId : result.songBId,
+                      variation: (idx + 1) as 1 | 2,
+                      title: pairSlots[idx]?.title || `${baseTitle} (#${idx + 1})`,
+                      url,
+                      duration: result.durations?.[idx],
+                    }))
+                  : [];
+            if (!returnedSongs.length || returnedSongs.some((item) => !item.id || typeof item.url !== 'string' || !item.url)) {
+              throw new Error('Generation returned no audio');
+            }
             const finalCover = (coverPendingAtStart ? (latestCoverUrlRef.current || coverUrl) : resolvedTrackCover) || '';
-            const songs: Song[] = [];
-            for (let index = 0; index < result.audioUrls.length; index++) {
-              const id = index === 0 ? result.songAId : result.songBId;
-              if (!id) throw new Error('Generation returned no song ID');
+            const finalizedSongs: Song[] = [];
+            for (let index = 0; index < returnedSongs.length; index++) {
+              const item = returnedSongs[index];
               if (coverPendingAtStart && !finalCover) {
-                pendingCoverSongIdsRef.current.add(id);
+                pendingCoverSongIdsRef.current.add(item.id);
               }
-              const song = {
-                ...songA,
-                id,
-                url: result.audioUrls[index],
-                duration: result.durations?.[index],
-                title: `${baseTitle}${result.audioUrls.length > 1 ? ` (Var ${index + 1})` : ''}`,
+              const targetPlaceholder = placeholders[index];
+              const song: Song = {
+                ...(targetPlaceholder?.song ?? placeholders[0].song),
+                id: item.id,
+                url: item.url,
+                duration: item.duration ?? result.durations?.[index],
+                title: item.title || `${baseTitle} (#${index + 1})`,
                 image: finalCover,
                 album_id: genAlbumId,
               };
-              store.addSong(song); songs.push(song);
-              if (index === 0) store.updateTrack(trackAId, { status: 'ready', progress: 100, song });
-              else store.addTracks([{ id: `${trackAId}-${index}`, song, variation: 2, status: 'ready', progress: 100 }]);
+              store.addSong(song);
+              finalizedSongs.push(song);
+              if (targetPlaceholder) {
+                store.updateTrack(targetPlaceholder.id, { status: 'ready', progress: 100, song });
+              } else {
+                store.addTracks([{
+                  id: `${streamKey}-${index + 1}`,
+                  batchId: taskId,
+                  song,
+                  variation: (index + 1) as 1 | 2,
+                  status: 'ready',
+                  progress: 100,
+                }]);
+              }
               if (coverPendingAtStart && finalCover) {
-                void api.fetch(`/api/songs/${encodeURIComponent(id)}`, {
+                void api.fetch(`/api/songs/${encodeURIComponent(item.id)}`, {
                   method: 'PATCH',
                   userAddress: userAddr,
                   headers: { 'Content-Type': 'application/json' },
@@ -1144,23 +1234,33 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
               }
             }
             const cached = readSongs(userAddr) ?? [];
-            writeSongs([...songs, ...cached.filter(song => !songs.some(result => result.id === song.id))], userAddr);
+            const nextSongs = [...finalizedSongs, ...cached.filter(song => !finalizedSongs.some(done => done.id === song.id))];
+            writeSongs(nextSongs, userAddr);
+            const canon = canonicalAddress(userAddr);
+            if (canon) {
+              queryClient.setQueriesData<Song[]>({ queryKey: ['songs', 'creator', canon] }, () => nextSongs);
+              void queryClient.invalidateQueries({ queryKey: ['songs', 'creator', canon] });
+            }
             toast.success(`${baseTitle} ready`);
             return true;
           } else if (result.status === 'error') {
             throw new Error(result.error || 'Generation failed');
           } else {
-            store.updateTrack(trackAId, { progress: result.progress ?? 0 });
+            for (const p of placeholders) {
+              store.updateTrack(p.id, { progress: result.progress ?? 0 });
+            }
           }
           return false;
         });
       } catch (error) {
         if (scope !== scopeRef.current || controller.signal.aborted) return;
-        store.updateTrack(trackAId, { status: 'error', progress: 0 });
+        for (const p of placeholders) {
+          store.updateTrack(p.id, { status: 'error', progress: 0 });
+        }
         toast.error(error instanceof Error ? error.message : 'Could not follow generation');
       } finally {
-        if (generationStreamsRef.current.get(trackAId) === controller) {
-          generationStreamsRef.current.delete(trackAId);
+        if (generationStreamsRef.current.get(streamKey) === controller) {
+          generationStreamsRef.current.delete(streamKey);
         }
       }
 
@@ -1168,6 +1268,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       if (scope !== scopeRef.current) return;
       toast.error(err.message || 'Generation error');
     } finally {
+      releaseSubmit();
       finishGeneration();
     }
   };
@@ -1233,36 +1334,50 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           </div>
 
           <div className="studio-panel-header-right">
-            <div className="studio-model-dropdown" ref={modelMenuRef} data-guide="studio-modes">
-              <button
-                type="button"
-                className={`studio-model-trigger ${model === 'turbo' ? 'mode-fast' : 'mode-master'}`}
-                aria-haspopup="listbox"
-                aria-expanded={modelMenuOpen}
-                onClick={() => setModelMenuOpen((v) => !v)}
-              >
-                <span className="studio-model-trigger-name">
-                  {model === 'turbo' ? 'FAST' : 'MASTER'}
-                </span>
-                <span className="studio-model-trigger-meta">
-                  · {model === 'turbo' ? 5 : 10} CR
-                </span>
-                <span className="studio-model-trigger-caret">▾</span>
-              </button>
-              {modelMenuOpen && (
-                <div
-                  data-guide="studio.model-menu" className="studio-dropdown-popover studio-model-popover"
-                  role="listbox"
-                  aria-label="Generation model"
-                >
-                  {(generation?.modes
-                    .slice()
-                    .sort((a, b) => Number(b.id === 'turbo') - Number(a.id === 'turbo')) ?? [
-                      { id: 'turbo' },
-                      { id: 'sft' },
-                    ]).map((mode) => {
+            {(() => {
+              const availableModes = (generation?.modes ?? [])
+                .slice()
+                .sort((a, b) => Number(b.id === 'turbo') - Number(a.id === 'turbo'));
+              const activeModeObj = availableModes.find((m) => m.id === model);
+              if (!activeModeObj) return null;
+              return (
+                <div className="studio-model-dropdown" data-guide="studio-modes">
+                  <button
+                    ref={modelTriggerRef}
+                    type="button"
+                    className={`studio-model-trigger ${model === 'turbo' ? 'mode-fast' : 'mode-master'}`}
+                    aria-haspopup="listbox"
+                    aria-expanded={modelMenuOpen}
+                    onClick={() => setModelMenuOpen((v) => !v)}
+                  >
+                    <span className="studio-model-trigger-name">{activeModeObj.label}</span>
+                    {typeof activeModeObj.credits === 'number' && (
+                      <span className="studio-model-trigger-meta">· {activeModeObj.credits} CR</span>
+                    )}
+                    <span className="studio-model-trigger-caret">▾</span>
+                  </button>
+                  <Popover
+                    open={modelMenuOpen}
+                    onClose={() => setModelMenuOpen(false)}
+                    anchorRef={modelTriggerRef}
+                    placement="bottom"
+                    align="end"
+                    mobileSheet
+                    sheetTitle="GENERATION MODE"
+                    guideAnchor="studio.model-menu"
+                    className="studio-dropdown-popover studio-model-popover"
+                    role="listbox"
+                    ariaLabel="Generation model"
+                    ignoreSelectors={['.guide-card', '.guide-portal-root']}
+                  >
+                    {availableModes.map((mode) => {
                       const isFast = mode.id === 'turbo';
                       const isActive = model === mode.id;
+                      const detailParts = [
+                        mode.eta,
+                        typeof mode.credits === 'number' ? `${mode.credits} credits` : null,
+                      ].filter(Boolean);
+                      const detailLine = mode.description || (detailParts.length > 0 ? detailParts.join(' · ') : '');
                       return (
                         <button
                           key={mode.id}
@@ -1276,22 +1391,17 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                           }}
                         >
                           <div className="studio-model-option-head">
-                            <span className="studio-model-option-title">
-                              {isFast ? 'FAST' : 'MASTER'}
-                            </span>
+                            <span className="studio-model-option-title">{mode.label}</span>
                             {isActive && <span className="studio-model-option-check">✓</span>}
                           </div>
-                          <span className="studio-model-option-sub">
-                            {isFast
-                              ? '~10 sec generation @ 5 credits. Raw, experimental and blazing fast.'
-                              : '~40 sec generation @ 10 credits. Professional studio quality.'}
-                          </span>
+                          {detailLine && <span className="studio-model-option-sub">{detailLine}</span>}
                         </button>
                       );
                     })}
+                  </Popover>
                 </div>
-              )}
-            </div>
+              );
+            })()}
 
             <Tooltip
               title="Variations Feed"
@@ -1513,8 +1623,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             <>
               {/* 1. DETAILS Section */}
               <div className={`studio-card-section details ${activeSection === 'details' ? 'active' : ''}`}>
-                <div
+                <button
+                  type="button"
                   className="studio-card-header"
+                  aria-expanded={activeSection === 'details'}
                   onClick={() => setActiveSection('details')}
                 >
                   <div className="studio-card-header-left">
@@ -1536,7 +1648,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                     <span className="studio-card-badge">CORE</span>
                   </div>
                   <span className="studio-card-chevron">▲</span>
-                </div>
+                </button>
 
                 {activeSection === 'details' && (
                   <div className="studio-card-body">
@@ -1681,7 +1793,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                           </span>
                         </label>
                         <div className="studio-lyrics-toggles">
-                          <label className={`studio-checkbox-label ${instrumental ? 'disabled' : ''}`}>
+                          <label className={`studio-checkbox-label ${instrumental ? 'active' : ''}`}>
                             <input
                               type="checkbox"
                               data-guide="studio.instrumental" aria-label="Instrumental" checked={instrumental}
@@ -1770,8 +1882,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
               {/* 2. PARAMETERS Section */}
               <div className={`studio-card-section params ${activeSection === 'params' ? 'active' : ''}`}>
-                <div
+                <button
+                  type="button"
                   className="studio-card-header"
+                  aria-expanded={activeSection === 'params'}
                   onClick={() => setActiveSection('params')}
                 >
                   <div className="studio-card-header-left">
@@ -1792,7 +1906,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                     <span className="studio-card-badge">{allSelectedTags.length} TAGS</span>
                   </div>
                   <span className="studio-card-chevron">▲</span>
-                </div>
+                </button>
 
                 {activeSection === 'params' && (
                   <div className="studio-card-body">
@@ -1942,8 +2056,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
               {/* 3. FINANCIALS Section */}
               <div className={`studio-card-section financials ${financialsOpen ? 'active' : ''}`}>
-                <div
+                <button
+                  type="button"
                   className="studio-card-header"
+                  aria-expanded={financialsOpen}
                   onClick={() => setFinancialsOpen((v) => !v)}
                 >
                   <div className="studio-card-header-left">
@@ -1958,7 +2074,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                     <span className="studio-card-badge">RATES</span>
                   </div>
                   <span className="studio-card-chevron">▲</span>
-                </div>
+                </button>
 
                 {financialsOpen && (
                   <div className="studio-card-body">
@@ -1970,10 +2086,19 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         <input
                           type="number"
                           step="0.01"
-                          value={streamPrice.toString()}
+                          min="0.01"
+                          value={streamPriceInput}
                           onChange={(e) => {
-                            const parsed = parseFloat(e.target.value);
-                            if (!isNaN(parsed) && parsed > 0) setStreamPrice(parsed);
+                            const raw = e.target.value;
+                            setStreamPriceInput(raw);
+                            const parsed = parseFloat(raw);
+                            if (Number.isFinite(parsed) && parsed > 0) setStreamPrice(parsed);
+                          }}
+                          onBlur={() => {
+                            const parsed = parseFloat(streamPriceInput);
+                            const next = Number.isFinite(parsed) && parsed > 0 ? parsed : 0.01;
+                            setStreamPrice(next);
+                            setStreamPriceInput(String(next));
                           }}
                           className="cyber-input-field"
                         />
@@ -1985,10 +2110,19 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         <input
                           type="number"
                           step="1"
-                          value={licensePrice.toString()}
+                          min="1"
+                          value={licensePriceInput}
                           onChange={(e) => {
-                            const parsed = parseFloat(e.target.value);
-                            if (!isNaN(parsed) && parsed > 0) setLicensePrice(parsed);
+                            const raw = e.target.value;
+                            setLicensePriceInput(raw);
+                            const parsed = parseFloat(raw);
+                            if (Number.isFinite(parsed) && parsed > 0) setLicensePrice(parsed);
+                          }}
+                          onBlur={() => {
+                            const parsed = parseFloat(licensePriceInput);
+                            const next = Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
+                            setLicensePrice(next);
+                            setLicensePriceInput(String(next));
                           }}
                           className="cyber-input-field"
                         />
@@ -2000,11 +2134,19 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         <input
                           type="number"
                           step="1"
-                          min="1"
-                          value={licenses.toString()}
+                          min="0"
+                          value={licensesInput}
                           onChange={(e) => {
-                            const parsed = parseInt(e.target.value, 10);
-                            if (!isNaN(parsed) && parsed >= 0) setLicenses(parsed);
+                            const raw = e.target.value;
+                            setLicensesInput(raw);
+                            const parsed = parseInt(raw, 10);
+                            if (Number.isFinite(parsed) && parsed >= 0) setLicenses(parsed);
+                          }}
+                          onBlur={() => {
+                            const parsed = parseInt(licensesInput, 10);
+                            const next = Number.isFinite(parsed) && parsed >= 0 ? parsed : 20;
+                            setLicenses(next);
+                            setLicensesInput(String(next));
                           }}
                           className="cyber-input-field"
                         />
@@ -2033,7 +2175,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             <Button
               variant="primary"
               size="lg"
-              disabled={isVibing || !canSubmitGeneration || !generation || !model}
+              disabled={isSubmitting || isVibing || !canSubmitGeneration || !generation || !model}
               onClick={() => handleGenerate()}
               data-guide="studio.generate" className="studio-generate-btn"
             >
@@ -2153,7 +2295,9 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         </button>
                       </Tooltip>
                       <div className="variation-card-text">
-                        <div className="variation-card-title" title={t.song.title}>{t.song.title}</div>
+                        <Tooltip title={t.song.title}>
+                          <div className="variation-card-title">{t.song.title}</div>
+                        </Tooltip>
                         <Tooltip
                           title="Track Tags"
                           description={`${t.song.tags.join(' · ')}${t.song.duration ? ` • ${t.song.duration}s` : ''}`}
@@ -2286,7 +2430,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         size="sm"
       >
         <div className="studio-param-modal-content">
-          <div data-guide="voice.saved-list" className="studio-voice-list">
+          <div data-guide="studio.collection-options" className="studio-voice-list">
             <button
               type="button"
               className={`studio-voice-card ${!selectedAlbumId ? 'active' : ''}`}
@@ -3079,20 +3223,18 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                               {block.tags.map((tag, tIdx) => {
                                 const cat = getTagCategory(tag);
                                 return (
-                                  <Tooltip key={`${tag}-${tIdx}`} title={getTagDescription(tag)}>
-                                    <span className={`studio-lyrics-badge ${cat}`}>
+                                  <span key={`${tag}-${tIdx}`} className={`studio-lyrics-badge ${cat}`}>
+                                    <Tooltip title={getTagDescription(tag)}>
                                       <span>{tag}</span>
-                                      <Tooltip title="Remove tag">
-                                        <button
-                                          type="button"
-                                          className="studio-lyrics-badge-close"
-                                          aria-label="Remove tag" data-guide-draft-action onClick={() => handleRemoveTag(block.id, tIdx)}
-                                        >
-                                          ✕
-                                        </button>
-                                      </Tooltip>
-                                    </span>
-                                  </Tooltip>
+                                    </Tooltip>
+                                    <button
+                                      type="button"
+                                      className="studio-lyrics-badge-close"
+                                      aria-label={`Remove ${tag}`} data-guide-draft-action onClick={() => handleRemoveTag(block.id, tIdx)}
+                                    >
+                                      ✕
+                                    </button>
+                                  </span>
                                 );
                               })}
 
