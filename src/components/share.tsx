@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, ExternalLink, Mail, Share2 } from 'lucide-react';
+import { Check, Code2, Copy, ExternalLink, Mail, Share2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Modal } from './modal';
 import { Button } from './button';
 import { Tooltip } from './daw/Tooltip';
-import { SocialPlatformGlyph } from './profile';
+import { formatCreatorShortAddress, SocialPlatformGlyph } from './profile';
 import {
+  buildEmbedCode,
+  buildEmbedPreviewUrl,
   buildShareCopy,
   buildShareDisplayUrl,
   buildShareIntentUrl,
@@ -14,6 +16,17 @@ import {
   renderShareCardPng,
   type MintShareData,
 } from '../lib/share';
+
+function splitDisplayUrl(displayUrl: string): [string, string] {
+  const lastSlash = displayUrl.lastIndexOf('/');
+  if (lastSlash > 0 && displayUrl.length - lastSlash <= 18) {
+    return [displayUrl.slice(0, lastSlash), displayUrl.slice(lastSlash)];
+  }
+  if (displayUrl.length > 22) {
+    return [displayUrl.slice(0, -10), displayUrl.slice(-10)];
+  }
+  return [displayUrl, ''];
+}
 
 export interface ShareUrlModalProps {
   isOpen: boolean;
@@ -30,15 +43,29 @@ export const ShareUrlModal: React.FC<ShareUrlModalProps> = ({
   songTitle,
   title = 'SHARE',
 }) => {
-  const [copied, setCopied] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    if (!isOpen) setCopied(false);
-  }, [isOpen]);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+  }, []);
 
   const cleanUrl = buildShareUrl(creator, songTitle);
   const displayUrl = buildShareDisplayUrl(creator, songTitle);
+  const [linkHead, linkTail] = splitDisplayUrl(displayUrl);
   const encodedUrl = encodeURIComponent(cleanUrl);
+  const copied = isOpen && copiedUrl === cleanUrl;
+
+  const handleClose = () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedUrl(null);
+    onClose();
+  };
 
   const socialTargets = [
     {
@@ -90,16 +117,22 @@ export const ShareUrlModal: React.FC<ShareUrlModalProps> = ({
   const handleCopyLink = async () => {
     try {
       await navigator.clipboard.writeText(cleanUrl);
-      setCopied(true);
+      setCopiedUrl(cleanUrl);
       toast.success('Link copied');
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedUrl((prev) => (prev === cleanUrl ? null : prev));
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       toast.error('Could not copy link');
     }
   };
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title={title} size="sm">
+    <Modal isOpen={isOpen} onClose={handleClose} title={title} size="sm">
       <div className="publish-content">
         <div className="cyber-input-wrap">
           <span className="cyber-input-label">SHARE TO</span>
@@ -137,9 +170,12 @@ export const ShareUrlModal: React.FC<ShareUrlModalProps> = ({
         <div className="cyber-input-wrap">
           <span className="cyber-input-label">COPY LINK</span>
           <div className="share-copy-link-row">
-            <span className="share-copy-link-url" title={cleanUrl}>
-              {displayUrl}
-            </span>
+            <Tooltip title="Full Link" description={cleanUrl} className="share-copy-link-url-wrap">
+              <span className="share-copy-link-url">
+                <span className="share-spec-copy-head">{linkHead}</span>
+                {linkTail}
+              </span>
+            </Tooltip>
             <Button variant="primary" size="sm" onClick={() => void handleCopyLink()}>
               {copied ? <Check size={12} /> : <Copy size={12} />}
               <span>{copied ? 'COPIED' : 'COPY LINK'}</span>
@@ -156,6 +192,8 @@ export interface ShareModalProps {
   onClose: () => void;
   data: MintShareData | null;
 }
+
+type CopyField = 'url' | 'post' | 'embed' | 'tx' | 'cid' | 'card';
 
 function shortenHash(value: string): string {
   if (value.length <= 14) return value;
