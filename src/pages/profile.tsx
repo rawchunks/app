@@ -45,6 +45,8 @@ import { Tooltip } from '../components/daw/Tooltip';
 import { Glitch } from '../components/glitch';
 import { Button } from '../components/button';
 import { Badge } from '../components/badge';
+import { Modal } from '../components/modal';
+import { Popover } from '../components/popover';
 import { Draft, type FinderViewMode } from '../components/songs/draft';
 import { Asset } from '../components/songs/asset';
 import { Earn } from '../components/dashboard';
@@ -73,7 +75,7 @@ import { Song, Album, Playlist, Voice } from '../lib/schema';
 import { useSelectedUserAddress } from '../hooks/use-address';
 import { usePublic } from '../hooks/use-public';
 import { useProfile } from '../hooks/use-profile';
-import { useSongs } from '../hooks/use-songs';
+import { useSongs, useCreatorSongs } from '../hooks/use-songs';
 import { useLicensedSongs, useCatalogLicenseSales } from '../hooks/use-license';
 import { useVoices, voiceStatus } from '../hooks/use-voices';
 import {
@@ -101,9 +103,8 @@ import { navigateToCreator } from '../lib/routes';
 import { EditSongModal } from '../components/options';
 import { PublishModal } from '../components/songs/publish';
 import { ShareModal } from '../components/share';
-import { readSongs, writeSongs } from '../lib/cache';
+import { canonicalAddress, readSongs, writeSongs } from '../lib/cache';
 import { groupSongs } from '../lib/versions';
-import { useDismiss } from '../hooks/use-dismiss';
 import { openGate } from '@/lib/gate';
 import {
   getMintSuccessForShare,
@@ -112,17 +113,6 @@ import {
   songToShareData,
   type MintShareData,
 } from '../lib/share';
-
-const MENU_IGNORE_SELECTORS = [
-  '.profile-menu-wrap',
-  '.profile-menu-dropdown',
-  '.market-view-select-wrap',
-  '.guide-card',
-  '.guide-portal-root',
-  '.guide-layer',
-  '.guide-popover',
-  '.guide-overlay-root',
-];
 
 const voiceOnsetCache = new Map<string, number>();
 
@@ -279,15 +269,19 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   }, [activeTab]);
   const [finderView, setFinderView] = useState<FinderViewMode>('grid');
   const [viewDropdownOpen, setViewDropdownOpen] = useState(false);
+  const viewDropdownRef = useRef<HTMLButtonElement | null>(null);
   const [columnFolder, setColumnFolder] = useState<string>('all');
   const [columnFolderDropdownOpen, setColumnFolderDropdownOpen] = useState(false);
+  const columnFolderRef = useRef<HTMLButtonElement | null>(null);
   const [inspectedFamilyKey, setInspectedFamilyKey] = useState<string | null>(null);
 
   // EARN Tab State (Aggregated Analytics + Network Filter + Sort + View)
   const [earnNetworkFilter, setEarnNetworkFilter] = useState<NetworkFilter>('all');
   const [earnNetDropdownOpen, setEarnNetDropdownOpen] = useState(false);
+  const earnNetRef = useRef<HTMLButtonElement | null>(null);
   const [earnSort, setEarnSort] = useState<'profit' | 'sold' | 'plays' | 'recent'>('profit');
   const [earnSortDropdownOpen, setEarnSortDropdownOpen] = useState(false);
+  const earnSortRef = useRef<HTMLButtonElement | null>(null);
   const [earnView, setEarnView] = useState<'list' | 'charts'>(() => {
     try {
       const saved = sessionStorage.getItem('profile:earnView');
@@ -303,17 +297,29 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
       // Ignore storage write errors
     }
   }, [earnView]);
-  const [earnViewDropdownOpen, setEarnViewDropdownOpen] = useState(false);
   const [earnSourceFilter, setEarnSourceFilter] = useState<RevenueSourceFilter>('all');
   const [earnSourceDropdownOpen, setEarnSourceDropdownOpen] = useState(false);
+  const earnSourceRef = useRef<HTMLButtonElement | null>(null);
   const [earnDateWindow, setEarnDateWindow] = useState<DateWindow>('30d');
   const [earnDateDropdownOpen, setEarnDateDropdownOpen] = useState(false);
+  const earnDateRef = useRef<HTMLButtonElement | null>(null);
   const [earnSelectedStat, setEarnSelectedStat] = useState<StatId>('profit');
-  const [earnStatDropdownOpen, setEarnStatDropdownOpen] = useState(false);
+  const [earnOverflowStatOpen, setEarnOverflowStatOpen] = useState(false);
+  const earnOverflowStatRef = useRef<HTMLButtonElement | null>(null);
+  const [earnMobileStatOpen, setEarnMobileStatOpen] = useState(false);
+  const earnMobileStatRef = useRef<HTMLButtonElement | null>(null);
+  const [earnSearch, setEarnSearch] = useState('');
+  const [earnMobileSearchOpen, setEarnMobileSearchOpen] = useState(false);
+  const earnSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Workspace Snap-Deck & Stage Navigation State
   const [workspaceStage, setWorkspaceStage] = useState<'songs' | 'licenses' | 'catalog'>('songs');
   const [licenseSearch, setLicenseSearch] = useState('');
+  const [licenseSearchOpen, setLicenseSearchOpen] = useState(false);
+  const licenseSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const [confirmDeleteAlbum, setConfirmDeleteAlbum] = useState<Album | null>(null);
+  const [confirmDeletePlaylist, setConfirmDeletePlaylist] = useState<Playlist | null>(null);
+  const [deletingCatalogItem, setDeletingCatalogItem] = useState(false);
   const [catalogMobileTab, setCatalogMobileTab] = useState<'albums' | 'playlists' | 'voices'>('albums');
   const workspaceDeckRef = useRef<HTMLDivElement | null>(null);
   const stageSongsRef = useRef<HTMLElement | null>(null);
@@ -421,6 +427,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   const [songSearch, setSongSearch] = useState('');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [sortDropdownOpen, setSortDropdownOpen] = useState(false);
+  const sortDropdownRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [collapsedHorizons, setCollapsedHorizons] = useState<Record<string, boolean>>({});
   const [hasMoreSongs, setHasMoreSongs] = useState(false);
@@ -442,12 +449,15 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   const [togglingPlaylistId, setTogglingPlaylistId] = useState<string | null>(null);
   const [loadingVoiceId, setLoadingVoiceId] = useState<string | null>(null);
 
-  const activeAddress = readAddress;
+  const activeAddress = readAddress ? canonicalAddress(readAddress) : null;
   const queryClient = useQueryClient();
   const { data: publicSongs = [], error: publicSongsError } = useSongs();
   const { data: albums = [], isLoading: loadingAlbums } = useCreatorAlbums(activeAddress);
   const { data: myPlaylists = [], isLoading: loadingPlaylists } = useCreatorPlaylists(activeAddress);
-  const licensed = useLicensedSongs(publicSongs);
+  const licensed = useLicensedSongs(
+    publicSongs,
+    activeTab === 'workspace' && (workspaceStage === 'licenses' || licensesOpen),
+  );
   const {
     voices,
     loading: loadingVoices,
@@ -467,7 +477,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
     data: earningsData,
     isLoading: loadingEarnings,
     refetch: refetchEarnings,
-  } = useCreatorEarnings(activeAddress, 'all');
+  } = useCreatorEarnings(activeAddress, 'all', activeTab === 'earn');
 
   // Fast album lookup map
   const albumsMap = useMemo(() => {
@@ -604,7 +614,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
 
   const draftsCount = workspaceFamilies.length;
   const publishedCount = publishedSongsList.length;
-  const liveLicenseSales = useCatalogLicenseSales(publishedSongsList);
+  const liveLicenseSales = useCatalogLicenseSales(publishedSongsList, activeTab === 'earn');
 
   const earnAnalytics = useMemo(
     () =>
@@ -668,7 +678,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   }, [filteredSortedFamilies, inspectedFamilyKey]);
 
   const searchSortedEarnSongs = useMemo(() => {
-    const q = songSearch.trim().toLowerCase();
+    const q = earnSearch.trim().toLowerCase();
     const filtered = publishedSongsList.filter((song) => {
       if (q) {
         const albumTitle = (song.album_id ? albumsMap.get(song.album_id)?.title : song.album_title) || '';
@@ -697,7 +707,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
       const modB = new Date(b.created_at || 0).getTime() || 0;
       return modB - modA;
     });
-  }, [publishedSongsList, earnAnalytics.allSongMetrics, songSearch, earnSort, albumsMap]);
+  }, [publishedSongsList, earnAnalytics.allSongMetrics, earnSearch, earnSort, albumsMap]);
 
   const filteredEarnSongs = useMemo(() => {
     const allowedIds = new Set(earnAnalytics.filteredSongs.map((s) => s.id));
@@ -770,7 +780,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
 
   const handleSelectEarnStat = (statId: StatId) => {
     setEarnSelectedStat(statId);
-    setEarnStatDropdownOpen(false);
+    setEarnOverflowStatOpen(false);
+    setEarnMobileStatOpen(false);
     if (statId === 'profit' || statId === 'plays') {
       setEarnSort(statId);
     } else if (statId === 'licenses') {
@@ -836,36 +847,6 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
         (s.tags || []).some((t) => t.toLowerCase().includes(q))
     );
   }, [unforkedLicensedSongs, licenseSearch]);
-
-  // Close dropdowns when clicking outside (guide overlays excluded)
-  useDismiss(
-    Boolean(
-      menuOpenId ||
-      viewDropdownOpen ||
-      sortDropdownOpen ||
-      columnFolderDropdownOpen ||
-      earnNetDropdownOpen ||
-      earnSortDropdownOpen ||
-      earnViewDropdownOpen ||
-      earnSourceDropdownOpen ||
-      earnDateDropdownOpen ||
-      earnStatDropdownOpen
-    ),
-    () => {
-      setMenuOpenId(null);
-      setViewDropdownOpen(false);
-      setSortDropdownOpen(false);
-      setColumnFolderDropdownOpen(false);
-      setEarnNetDropdownOpen(false);
-      setEarnSortDropdownOpen(false);
-      setEarnViewDropdownOpen(false);
-      setEarnSourceDropdownOpen(false);
-      setEarnDateDropdownOpen(false);
-      setEarnStatDropdownOpen(false);
-    },
-    undefined,
-    MENU_IGNORE_SELECTORS
-  );
 
   const guideView = { activeTab, finderView, earnView, songsOpen, licensesOpen, albumsOpen, voicesOpen, menuOpenId, editingDetailsSong, publishConfirmSong, profileModalOpen };
   const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
@@ -945,59 +926,45 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
       setState(next);
       if (next.songs !== songs) {
         songs = next.songs;
-        if (activeAddress) writeSongs(songs, activeAddress);
+        if (activeAddress) {
+          writeSongs(songs, activeAddress);
+          queryClient.setQueriesData<Song[]>({ queryKey: ['songs', 'creator', activeAddress] }, (prev) => (prev === songs ? prev : songs));
+        }
       }
     });
-  }, [activeAddress, isReconnecting]);
+  }, [activeAddress, isReconnecting, queryClient]);
 
-  // Fetch Songs (paginated batch of 100, with loadMore support for 1000+ songs)
+  // Fetch Songs via React Query hydrated from canonical localStorage cache (instant 0ms warm loads, zero flash)
   const PAGE_LIMIT = 100;
+  const creatorSongsQuery = useCreatorSongs(activeAddress, PAGE_LIMIT);
+
   useEffect(() => {
     if (!activeAddress) {
       setLoading(false);
       setHasMoreSongs(false);
+      setError(null);
       return;
     }
-    let current = true;
-    setLoading(true);
-    setError(null);
-    const load = async () => {
-      try {
-        const res = await api.fetch(
-          `/api/songs?creator=${encodeURIComponent(activeAddress)}&limit=${PAGE_LIMIT}&offset=0`,
-          { userAddress: activeAddress }
-        );
-        const dbSongs = await res.json();
-        if (!current) return;
-        if (!res.ok) throw new Error(dbSongs?.error || 'Could not load your songs');
-        if (!Array.isArray(dbSongs)) throw new Error('Invalid song collection');
-        const mapped: Song[] = dbSongs.map((s: any) => ({
-          ...s,
-          tags: s.tags ?? [],
-          public: s.public ?? false,
-          image: s.image || '',
-          licenses: s.licenses ?? 0,
-          stream_price: Number(s.stream_price),
-          license_price: Number(s.license_price),
-          url: s.url ?? '',
-        }));
-        store.setSongs(mapped);
-        setHasMoreSongs(mapped.length >= PAGE_LIMIT);
-        if (!userToggledSongs.current) {
-          setSongsOpen(mapped.some((s) => !s.is_remix && !s.source));
-        }
-      } catch (err) {
-        if (current)
-          setError(err instanceof Error ? err.message : 'Could not load your songs');
-      } finally {
-        if (current) setLoading(false);
+    if (creatorSongsQuery.data) {
+      const currentSongs = store.getState().songs;
+      const incoming = creatorSongsQuery.data;
+      // Preserve any additional paginated songs loaded via "Load More"
+      if (currentSongs.length <= incoming.length || currentSongs.slice(0, incoming.length).some((s, i) => s.id !== incoming[i]?.id)) {
+        store.setSongs(incoming);
       }
-    };
-    void load();
-    return () => {
-      current = false;
-    };
-  }, [activeAddress]);
+      setHasMoreSongs(incoming.length >= PAGE_LIMIT);
+      if (!userToggledSongs.current) {
+        setSongsOpen(incoming.some((s) => !s.is_remix && !s.source));
+      }
+      setLoading(false);
+      setError(null);
+    } else if (creatorSongsQuery.isError) {
+      setError(creatorSongsQuery.error instanceof Error ? creatorSongsQuery.error.message : 'Could not load your songs');
+      setLoading(false);
+    } else {
+      setLoading(creatorSongsQuery.isPending);
+    }
+  }, [activeAddress, creatorSongsQuery.data, creatorSongsQuery.isError, creatorSongsQuery.error, creatorSongsQuery.isPending]);
 
   const handleLoadMoreSongs = async () => {
     if (!activeAddress || loadingMoreSongs || !hasMoreSongs) return;
@@ -1445,7 +1412,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
         }}
         isMenuOpen={menuOpenId === song.id}
         onToggleMenu={() => {
-          setEarnStatDropdownOpen(false);
+          setEarnOverflowStatOpen(false);
+          setEarnMobileStatOpen(false);
           setEarnNetDropdownOpen(false);
           setEarnSortDropdownOpen(false);
           setEarnSourceDropdownOpen(false);
@@ -1515,7 +1483,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
         isPlayingThis={isPlayingThis}
         isMenuOpen={menuOpenId === song.id}
         onToggleMenu={() => {
-          setEarnStatDropdownOpen(false);
+          setEarnOverflowStatOpen(false);
+          setEarnMobileStatOpen(false);
           setEarnNetDropdownOpen(false);
           setEarnSortDropdownOpen(false);
           setEarnSourceDropdownOpen(false);
@@ -1562,7 +1531,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
       <div className="profile-header">
         <div className="profile-header-left">
           <div className="profile-title-cluster">
-            <Glitch text="MY_PAGE" className="profile-title-text" />
+            <Glitch text="PROFILE" className="profile-title-text" />
             <Tooltip
               title="Preview Public Creator Profile"
               description="Open your public /creator studio page"
@@ -1821,6 +1790,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                     {finderView === 'columns' && (
                       <div className="market-view-select-wrap profile-mobile-col-filter">
                         <button
+                          ref={columnFolderRef}
                           type="button"
                           className={`profile-header-trigger ${columnFolderDropdownOpen ? 'open' : ''}`}
                           onClick={() => {
@@ -1857,126 +1827,139 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                           <ChevronDown size={11} className="market-popover-chevron" />
                         </button>
 
-                        {columnFolderDropdownOpen && (
-                          <div className="market-popover-menu profile-header-popover">
-                            <div className="market-popover-list" role="listbox">
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={columnFolder === 'all'}
-                                className={`market-popover-option ${columnFolder === 'all' ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setColumnFolder('all');
-                                  setColumnFolderDropdownOpen(false);
-                                }}
-                              >
-                                <Folder size={12} />
-                                <span>ALL DRAFTS ({workspaceFamilies.length})</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={columnFolder === 'multi'}
-                                className={`market-popover-option ${columnFolder === 'multi' ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setColumnFolder('multi');
-                                  setColumnFolderDropdownOpen(false);
-                                }}
-                              >
-                                <GitBranch size={12} />
-                                <span>
-                                  MULTI-VERSION ({workspaceFamilies.filter((v) => v.length > 1).length})
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={columnFolder === 'unassigned'}
-                                className={`market-popover-option ${columnFolder === 'unassigned' ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setColumnFolder('unassigned');
-                                  setColumnFolderDropdownOpen(false);
-                                }}
-                              >
-                                <Music size={12} />
-                                <span>
-                                  UNASSIGNED (
-                                  {
-                                    workspaceFamilies.filter((v) => {
-                                      const f = v[0].family ?? v[0].id;
-                                      const h = v.find((s) => s.id === selected[f]) ?? v[0];
-                                      return !h.album_id;
-                                    }).length
-                                  }
-                                  )
-                                </span>
-                              </button>
-                              {albums.map((alb) => {
-                                const folderKey = `album:${alb.id}`;
-                                const count = workspaceFamilies.filter((v) => {
-                                  const f = v[0].family ?? v[0].id;
-                                  const h = v.find((s) => s.id === selected[f]) ?? v[0];
-                                  return h.album_id === alb.id;
-                                }).length;
-                                return (
-                                  <button
-                                    key={alb.id}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={columnFolder === folderKey}
-                                    className={`market-popover-option ${columnFolder === folderKey ? 'selected' : ''}`}
-                                    onClick={() => {
-                                      setColumnFolder(folderKey);
-                                      setColumnFolderDropdownOpen(false);
-                                    }}
-                                  >
-                                    <Disc3 size={12} />
-                                    <span>
-                                      {alb.title} ({count})
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
+                        <Popover
+                          open={columnFolderDropdownOpen}
+                          onClose={() => setColumnFolderDropdownOpen(false)}
+                          anchorRef={columnFolderRef}
+                          placement="bottom"
+                          align="start"
+                          mobileSheet
+                          sheetTitle="COLLECTION"
+                          className="market-popover-menu profile-header-popover"
+                          role="listbox"
+                          ariaLabel="Filter collection folder"
+                        >
+                          <div className="market-popover-list">
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={columnFolder === 'all'}
+                              className={`market-popover-option ${columnFolder === 'all' ? 'selected' : ''}`}
+                              onClick={() => {
+                                setColumnFolder('all');
+                                setColumnFolderDropdownOpen(false);
+                              }}
+                            >
+                              <Folder size={12} />
+                              <span>ALL DRAFTS ({workspaceFamilies.length})</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={columnFolder === 'multi'}
+                              className={`market-popover-option ${columnFolder === 'multi' ? 'selected' : ''}`}
+                              onClick={() => {
+                                setColumnFolder('multi');
+                                setColumnFolderDropdownOpen(false);
+                              }}
+                            >
+                              <GitBranch size={12} />
+                              <span>
+                                MULTI-VERSION ({workspaceFamilies.filter((v) => v.length > 1).length})
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={columnFolder === 'unassigned'}
+                              className={`market-popover-option ${columnFolder === 'unassigned' ? 'selected' : ''}`}
+                              onClick={() => {
+                                setColumnFolder('unassigned');
+                                setColumnFolderDropdownOpen(false);
+                              }}
+                            >
+                              <Music size={12} />
+                              <span>
+                                UNASSIGNED (
+                                {
+                                  workspaceFamilies.filter((v) => {
+                                    const f = v[0].family ?? v[0].id;
+                                    const h = v.find((s) => s.id === selected[f]) ?? v[0];
+                                    return !h.album_id;
+                                  }).length
+                                }
+                                )
+                              </span>
+                            </button>
+                            {albums.map((alb) => {
+                              const folderKey = `album:${alb.id}`;
+                              const count = workspaceFamilies.filter((v) => {
+                                const f = v[0].family ?? v[0].id;
+                                const h = v.find((s) => s.id === selected[f]) ?? v[0];
+                                return h.album_id === alb.id;
+                              }).length;
+                              return (
+                                <button
+                                  key={alb.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={columnFolder === folderKey}
+                                  className={`market-popover-option ${columnFolder === folderKey ? 'selected' : ''}`}
+                                  onClick={() => {
+                                    setColumnFolder(folderKey);
+                                    setColumnFolderDropdownOpen(false);
+                                  }}
+                                >
+                                  <Disc3 size={12} />
+                                  <span>
+                                    {alb.title} ({count})
+                                  </span>
+                                </button>
+                              );
+                            })}
                           </div>
-                        )}
+                        </Popover>
                       </div>
                     )}
 
                     {/* Desktop Segmented macOS Finder View Switcher (GRID | LIST | COLUMNS) */}
                     <div className="finder-segmented-bar" role="group" aria-label="Finder view mode">
-                      <button
-                        type="button"
-                        className={`finder-segmented-btn ${finderView === 'grid' ? 'active' : ''}`}
-                        onClick={() => setFinderView('grid')}
-                        title="Icon Grid View"
-                      >
-                        <LayoutGrid size={11} />
-                        <span>GRID</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`finder-segmented-btn ${finderView === 'list' ? 'active' : ''}`}
-                        onClick={() => setFinderView('list')}
-                        title="Ledger List View"
-                      >
-                        <List size={11} />
-                        <span>LIST</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`finder-segmented-btn ${finderView === 'columns' ? 'active' : ''}`}
-                        onClick={() => setFinderView('columns')}
-                        title="Miller Column Browser"
-                      >
-                        <Columns3 size={11} />
-                        <span>COLUMNS</span>
-                      </button>
+                      <Tooltip title="Icon Grid View" position="top">
+                        <button
+                          type="button"
+                          className={`finder-segmented-btn ${finderView === 'grid' ? 'active' : ''}`}
+                          onClick={() => setFinderView('grid')}
+                        >
+                          <LayoutGrid size={11} />
+                          <span>GRID</span>
+                        </button>
+                      </Tooltip>
+                      <Tooltip title="Ledger List View" position="top">
+                        <button
+                          type="button"
+                          className={`finder-segmented-btn ${finderView === 'list' ? 'active' : ''}`}
+                          onClick={() => setFinderView('list')}
+                        >
+                          <List size={11} />
+                          <span>LIST</span>
+                        </button>
+                      </Tooltip>
+                      <Tooltip title="Miller Column Browser" position="top">
+                        <button
+                          type="button"
+                          className={`finder-segmented-btn ${finderView === 'columns' ? 'active' : ''}`}
+                          onClick={() => setFinderView('columns')}
+                        >
+                          <Columns3 size={11} />
+                          <span>COLUMNS</span>
+                        </button>
+                      </Tooltip>
                     </div>
 
                     {/* Mobile Finder View Dropdown (GRID | LIST | COLUMNS) */}
                     <div className="market-view-select-wrap finder-mobile-view-select">
                       <button
+                        ref={viewDropdownRef}
                         type="button"
                         className={`profile-header-trigger ${viewDropdownOpen ? 'open' : ''}`}
                         onClick={() => {
@@ -2005,56 +1988,66 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                         <ChevronDown size={11} className="market-popover-chevron" />
                       </button>
 
-                      {viewDropdownOpen && (
-                        <div className="market-popover-menu profile-header-popover">
-                          <div className="market-popover-list" role="listbox">
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={finderView === 'grid'}
-                              className={`market-popover-option ${finderView === 'grid' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setFinderView('grid');
-                                setViewDropdownOpen(false);
-                              }}
-                            >
-                              <LayoutGrid size={12} />
-                              <span>GRID</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={finderView === 'list'}
-                              className={`market-popover-option ${finderView === 'list' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setFinderView('list');
-                                setViewDropdownOpen(false);
-                              }}
-                            >
-                              <List size={12} />
-                              <span>LIST</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={finderView === 'columns'}
-                              className={`market-popover-option ${finderView === 'columns' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setFinderView('columns');
-                                setViewDropdownOpen(false);
-                              }}
-                            >
-                              <Columns3 size={12} />
-                              <span>COLUMNS</span>
-                            </button>
-                          </div>
+                      <Popover
+                        open={viewDropdownOpen}
+                        onClose={() => setViewDropdownOpen(false)}
+                        anchorRef={viewDropdownRef}
+                        placement="bottom"
+                        align="end"
+                        mobileSheet
+                        sheetTitle="VIEW MODE"
+                        className="market-popover-menu profile-header-popover"
+                        role="listbox"
+                        ariaLabel="Finder view mode"
+                      >
+                        <div className="market-popover-list">
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={finderView === 'grid'}
+                            className={`market-popover-option ${finderView === 'grid' ? 'selected' : ''}`}
+                            onClick={() => {
+                              setFinderView('grid');
+                              setViewDropdownOpen(false);
+                            }}
+                          >
+                            <LayoutGrid size={12} />
+                            <span>GRID</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={finderView === 'list'}
+                            className={`market-popover-option ${finderView === 'list' ? 'selected' : ''}`}
+                            onClick={() => {
+                              setFinderView('list');
+                              setViewDropdownOpen(false);
+                            }}
+                          >
+                            <List size={12} />
+                            <span>LIST</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={finderView === 'columns'}
+                            className={`market-popover-option ${finderView === 'columns' ? 'selected' : ''}`}
+                            onClick={() => {
+                              setFinderView('columns');
+                              setViewDropdownOpen(false);
+                            }}
+                          >
+                            <Columns3 size={12} />
+                            <span>COLUMNS</span>
+                          </button>
                         </div>
-                      )}
+                      </Popover>
                     </div>
 
                     {/* Sort Dropdown (RECENT | BY DATE | ADDED | EDITS) */}
                     <div className="market-view-select-wrap">
                       <button
+                        ref={sortDropdownRef}
                         type="button"
                         className={`profile-header-trigger ${sortDropdownOpen ? 'open' : ''}`}
                         onClick={() => {
@@ -2086,64 +2079,73 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                         <ChevronDown size={11} className="market-popover-chevron" />
                       </button>
 
-                      {sortDropdownOpen && (
-                        <div className="market-popover-menu profile-header-popover">
-                          <div className="market-popover-list" role="listbox">
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={songSort === 'recent'}
-                              className={`market-popover-option ${songSort === 'recent' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setSongSort('recent');
-                                setSortDropdownOpen(false);
-                              }}
-                            >
-                              <Clock size={12} />
-                              <span>RECENT</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={songSort === 'date'}
-                              className={`market-popover-option ${songSort === 'date' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setSongSort('date');
-                                setSortDropdownOpen(false);
-                              }}
-                            >
-                              <Calendar size={12} />
-                              <span>BY DATE</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={songSort === 'added'}
-                              className={`market-popover-option ${songSort === 'added' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setSongSort('added');
-                                setSortDropdownOpen(false);
-                              }}
-                            >
-                              <Sparkles size={12} />
-                              <span>ADDED</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={songSort === 'edits'}
-                              className={`market-popover-option ${songSort === 'edits' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setSongSort('edits');
-                                setSortDropdownOpen(false);
-                              }}
-                            >
-                              <GitBranch size={12} />
-                              <span>EDITS</span>
-                            </button>
-                          </div>
+                      <Popover
+                        open={sortDropdownOpen}
+                        onClose={() => setSortDropdownOpen(false)}
+                        anchorRef={sortDropdownRef}
+                        placement="bottom"
+                        align="end"
+                        mobileSheet
+                        sheetTitle="SORT TRACKS"
+                        className="market-popover-menu profile-header-popover"
+                        role="listbox"
+                        ariaLabel="Sort tracks"
+                      >
+                        <div className="market-popover-list">
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={songSort === 'recent'}
+                            className={`market-popover-option ${songSort === 'recent' ? 'selected' : ''}`}
+                            onClick={() => {
+                              setSongSort('recent');
+                              setSortDropdownOpen(false);
+                            }}
+                          >
+                            <Clock size={12} />
+                            <span>RECENT</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={songSort === 'date'}
+                            className={`market-popover-option ${songSort === 'date' ? 'selected' : ''}`}
+                            onClick={() => {
+                              setSongSort('date');
+                              setSortDropdownOpen(false);
+                            }}
+                          >
+                            <Calendar size={12} />
+                            <span>BY DATE</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={songSort === 'added'}
+                            className={`market-popover-option ${songSort === 'added' ? 'selected' : ''}`}
+                            onClick={() => {
+                              setSongSort('added');
+                              setSortDropdownOpen(false);
+                            }}
+                          >
+                            <Sparkles size={12} />
+                            <span>ADDED</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={songSort === 'edits'}
+                            className={`market-popover-option ${songSort === 'edits' ? 'selected' : ''}`}
+                            onClick={() => {
+                              setSongSort('edits');
+                              setSortDropdownOpen(false);
+                            }}
+                          >
+                            <GitBranch size={12} />
+                            <span>EDITS</span>
+                          </button>
                         </div>
-                      )}
+                      </Popover>
                     </div>
                   </div>
                 )}
@@ -2422,26 +2424,39 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => e.stopPropagation()}
                   >
-                    <div className={`profile-header-search ${licenseSearch ? 'expanded' : ''}`}>
+                    <div className={`profile-header-search ${licenseSearchOpen || Boolean(licenseSearch) ? 'expanded' : ''}`}>
                       <button
                         type="button"
                         className="profile-header-search-toggle"
+                        onClick={() => {
+                          setLicenseSearchOpen((prev) => {
+                            const next = !prev;
+                            if (next) {
+                              setTimeout(() => licenseSearchInputRef.current?.focus(), 0);
+                            }
+                            return next;
+                          });
+                        }}
                         aria-label="Search licenses"
                       >
                         <Search size={12} />
                       </button>
                       <input
+                        ref={licenseSearchInputRef}
                         type="text"
                         className="profile-header-search-input"
                         placeholder="Search licenses..."
                         value={licenseSearch}
                         onChange={(e) => setLicenseSearch(e.target.value)}
                       />
-                      {licenseSearch && (
+                      {(licenseSearch || licenseSearchOpen) && (
                         <button
                           type="button"
                           className="profile-header-search-clear"
-                          onClick={() => setLicenseSearch('')}
+                          onClick={() => {
+                            setLicenseSearch('');
+                            setLicenseSearchOpen(false);
+                          }}
                           aria-label="Clear search"
                         >
                           <X size={11} />
@@ -2630,17 +2645,11 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                             <div
                               key={album.id}
                               className="market-collection-card"
-                              onClick={() => setExpandedAlbumId(isExpanded ? null : album.id)}
-                              role="button"
-                              tabIndex={0}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  setExpandedAlbumId(isExpanded ? null : album.id);
-                                }
-                              }}
                             >
-                              <div className={`market-collection-media ${!cover ? 'is-logo' : ''}`}>
+                              <div
+                                className={`market-collection-media ${!cover ? 'is-logo' : ''}`}
+                                onClick={() => setExpandedAlbumId(isExpanded ? null : album.id)}
+                              >
                                 <img
                                   src={cover || '/branding/mark.svg'}
                                   alt={album.title}
@@ -2648,50 +2657,53 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                                   decoding="async"
                                 />
 
-                                <button
-                                  type="button"
-                                  className={`market-collection-vis-btn ${album.public ? 'public' : 'private'}`}
-                                  disabled={isToggling}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleToggleAlbumPublic(album);
-                                  }}
-                                  title={
-                                    album.public
-                                      ? 'Public · Click to make Private'
-                                      : 'Private · Click to make Public'
-                                  }
-                                  aria-label={`Toggle visibility, currently ${album.public ? 'Public' : 'Private'}`}
+                                <Tooltip
+                                  title={album.public ? 'Public Album' : 'Private Album'}
+                                  description={album.public ? 'Click to make Private' : 'Click to make Public'}
+                                  position="top"
                                 >
-                                  {album.public ? <Globe size={11} /> : <Lock size={11} />}
-                                </button>
+                                  <button
+                                    type="button"
+                                    className={`market-collection-vis-btn ${album.public ? 'public' : 'private'}`}
+                                    disabled={isToggling}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleToggleAlbumPublic(album);
+                                    }}
+                                    aria-label={`Toggle visibility, currently ${album.public ? 'Public' : 'Private'}`}
+                                  >
+                                    {album.public ? <Globe size={11} /> : <Lock size={11} />}
+                                  </button>
+                                </Tooltip>
 
-                                <button
-                                  type="button"
-                                  className="market-collection-edit-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setEditingAlbum(album);
-                                    setAlbumStudioOpen(true);
-                                  }}
-                                  title="Edit Album Studio (Cover, Concept, Booklet)"
-                                  aria-label={`Edit album ${album.title}`}
-                                >
-                                  <Pencil size={11} />
-                                </button>
+                                <Tooltip title="Edit Album" description="Cover, concept & tracklist" position="top">
+                                  <button
+                                    type="button"
+                                    className="market-collection-edit-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setEditingAlbum(album);
+                                      setAlbumStudioOpen(true);
+                                    }}
+                                    aria-label={`Edit album ${album.title}`}
+                                  >
+                                    <Pencil size={11} />
+                                  </button>
+                                </Tooltip>
 
-                                <button
-                                  type="button"
-                                  className="market-collection-delete-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleDeleteAlbum(album);
-                                  }}
-                                  title="Delete Album"
-                                  aria-label={`Delete album ${album.title}`}
-                                >
-                                  <Trash2 size={11} />
-                                </button>
+                                <Tooltip title="Delete Album" description="Remove album (tracks kept)" position="top">
+                                  <button
+                                    type="button"
+                                    className="market-collection-delete-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setConfirmDeleteAlbum(album);
+                                    }}
+                                    aria-label={`Delete album ${album.title}`}
+                                  >
+                                    <Trash2 size={11} />
+                                  </button>
+                                </Tooltip>
 
                                 <button
                                   type="button"
@@ -2710,35 +2722,42 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                               </div>
 
                               <div className="market-collection-body">
-                                <div className="market-collection-title" title={album.title}>
-                                  {album.title}
-                                </div>
+                                <button
+                                  type="button"
+                                  className="profile-album-expand-btn"
+                                  onClick={() => setExpandedAlbumId(isExpanded ? null : album.id)}
+                                  aria-expanded={isExpanded}
+                                >
+                                  <div className="market-collection-title">
+                                    {album.title}
+                                  </div>
 
-                                <div className="market-collection-meta">
-                                  <Music size={10} />
-                                  <span>{resolvedSongs.length}</span>
-                                  {album.genre && (
-                                    <>
-                                      <span>•</span>
-                                      <GenreBadges
-                                        genres={album.genre
-                                          .split(',')
-                                          .map((g) => g.trim())
-                                          .filter(Boolean)}
-                                      />
-                                    </>
-                                  )}
-                                  {galleryCount > 0 && (
-                                    <>
-                                      <span>•</span>
-                                      <ImageIcon size={10} />
-                                      <span>{galleryCount}</span>
-                                    </>
-                                  )}
-                                  {resolvedSongs.length > 0 && (
-                                    <ChevronDown size={11} className="market-popover-chevron" />
-                                  )}
-                                </div>
+                                  <div className="market-collection-meta">
+                                    <Music size={10} />
+                                    <span>{resolvedSongs.length}</span>
+                                    {album.genre && (
+                                      <>
+                                        <span>•</span>
+                                        <GenreBadges
+                                          genres={album.genre
+                                            .split(',')
+                                            .map((g) => g.trim())
+                                            .filter(Boolean)}
+                                        />
+                                      </>
+                                    )}
+                                    {galleryCount > 0 && (
+                                      <>
+                                        <span>•</span>
+                                        <ImageIcon size={10} />
+                                        <span>{galleryCount}</span>
+                                      </>
+                                    )}
+                                    {resolvedSongs.length > 0 && (
+                                      <ChevronDown size={11} className="market-popover-chevron" />
+                                    )}
+                                  </div>
+                                </button>
 
                                 {isExpanded && (
                                   <div
@@ -2902,37 +2921,32 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                       <div className="profile-liked-crate-wrap">
                         <div
                           className={`market-liked-crate ${state.isPlaying && state.activeContextId === 'liked-crate' && !state.activePlaylistId ? 'is-playing' : ''}`}
-                          onClick={() =>
-                            setExpandedPlaylistId(
-                              expandedPlaylistId === 'liked-tracks' ? null : 'liked-tracks'
-                            )
-                          }
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
+                        >
+                          <button
+                            type="button"
+                            className="market-liked-crate-hit"
+                            aria-expanded={expandedPlaylistId === 'liked-tracks'}
+                            onClick={() =>
                               setExpandedPlaylistId(
                                 expandedPlaylistId === 'liked-tracks' ? null : 'liked-tracks'
-                              );
+                              )
                             }
-                          }}
-                        >
-                          <div className="market-liked-crate-icon">
-                            <Heart size={18} fill="currentColor" />
-                          </div>
-                          <div className="market-liked-crate-info">
-                            <span className="market-liked-crate-title">LIKED TRACKS</span>
-                            <span className="market-liked-crate-meta">
-                              {likedSongs.length} SAVED
-                            </span>
-                          </div>
+                          >
+                            <div className="market-liked-crate-icon">
+                              <Heart size={18} fill="currentColor" />
+                            </div>
+                            <div className="market-liked-crate-info">
+                              <span className="market-liked-crate-title">LIKED TRACKS</span>
+                              <span className="market-liked-crate-meta">
+                                {likedSongs.length} SAVED
+                              </span>
+                            </div>
+                          </button>
                           <button
                             type="button"
                             className={`market-collection-play-btn ${state.isPlaying && state.activeContextId === 'liked-crate' && !state.activePlaylistId ? 'playing' : ''}`}
                             disabled={likedSongs.length === 0}
-                            onClick={(e) => {
-                              e.stopPropagation();
+                            onClick={() => {
                               if (likedSongs.length > 0) {
                                 void store.playCollection(likedSongs, 'liked-crate', null);
                               }
@@ -2965,27 +2979,24 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                                 <div
                                   key={`${s.id}-${idx}`}
                                   className={`finder-col-item ${isPlayingTrack ? 'playing' : ''}`}
-                                  onClick={() => {
-                                    void store.playSong(s, likedSongs, null, 'liked-crate');
-                                  }}
-                                  role="button"
-                                  tabIndex={0}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter' || e.key === ' ') {
-                                      e.preventDefault();
-                                      void store.playSong(s, likedSongs, null, 'liked-crate');
-                                    }
-                                  }}
                                 >
-                                  <img
-                                    src={thumbSrc}
-                                    alt={s.title}
-                                    className={`finder-col-thumb ${isFallbackThumb ? 'fallback' : ''}`}
-                                    loading="lazy"
-                                  />
-                                  <span className="finder-col-title" title={s.title}>
-                                    {s.title}
-                                  </span>
+                                  <button
+                                    type="button"
+                                    className="finder-col-play-hit"
+                                    onClick={() => {
+                                      void store.playSong(s, likedSongs, null, 'liked-crate');
+                                    }}
+                                  >
+                                    <img
+                                      src={thumbSrc}
+                                      alt={s.title}
+                                      className={`finder-col-thumb ${isFallbackThumb ? 'fallback' : ''}`}
+                                      loading="lazy"
+                                    />
+                                    <span className="finder-col-title">
+                                      {s.title}
+                                    </span>
+                                  </button>
                                   <button
                                     type="button"
                                     className="market-playlist-track-remove-btn"
@@ -3035,72 +3046,63 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                             <div
                               key={playlist.id}
                               className={`market-crate-playlist-card ${isExpanded ? 'is-expanded' : ''}`}
-                              onClick={() => setExpandedPlaylistId(isExpanded ? null : playlist.id)}
-                              role="button"
-                              tabIndex={0}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  setExpandedPlaylistId(isExpanded ? null : playlist.id);
-                                }
-                              }}
                             >
                               <div className="market-crate-playlist-top">
-                                <img
-                                  src={cover}
-                                  alt={playlist.title}
-                                  className="market-crate-playlist-cover"
-                                  loading="lazy"
-                                  decoding="async"
-                                />
-                                <div className="market-crate-playlist-info">
-                                  <span className="market-crate-playlist-title" title={playlist.title}>
-                                    {playlist.title}
-                                  </span>
-                                  <span className="market-crate-playlist-meta">
-                                    {(playlist.song_ids || []).length} TRACKS • {playlist.plays ?? 0} PLAYS
-                                  </span>
-                                </div>
+                                <button
+                                  type="button"
+                                  className="market-crate-playlist-hit"
+                                  aria-expanded={isExpanded}
+                                  onClick={() => setExpandedPlaylistId(isExpanded ? null : playlist.id)}
+                                >
+                                  <img
+                                    src={cover}
+                                    alt={playlist.title}
+                                    className="market-crate-playlist-cover"
+                                    loading="lazy"
+                                    decoding="async"
+                                  />
+                                  <div className="market-crate-playlist-info">
+                                    <span className="market-crate-playlist-title">
+                                      {playlist.title}
+                                    </span>
+                                    <span className="market-crate-playlist-meta">
+                                      {(playlist.song_ids || []).length} TRACKS • {playlist.plays ?? 0} PLAYS
+                                    </span>
+                                  </div>
+                                </button>
                                 <div className="market-crate-playlist-actions">
-                                  <button
-                                    type="button"
-                                    className={`market-crate-vis-btn ${playlist.public ? 'public' : 'private'}`}
-                                    disabled={isToggling}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleTogglePlaylistPublic(playlist);
-                                    }}
-                                    title={
-                                      playlist.public
-                                        ? 'Public · Click to make Private'
-                                        : 'Private · Click to make Public'
-                                    }
-                                    aria-label={`Toggle visibility, currently ${playlist.public ? 'Public' : 'Private'}`}
+                                  <Tooltip
+                                    title={playlist.public ? 'Public Playlist' : 'Private Playlist'}
+                                    description={playlist.public ? 'Click to make Private' : 'Click to make Public'}
+                                    position="top"
                                   >
-                                    {playlist.public ? <Globe size={11} /> : <Lock size={11} />}
-                                  </button>
+                                    <button
+                                      type="button"
+                                      className={`market-crate-vis-btn ${playlist.public ? 'public' : 'private'}`}
+                                      disabled={isToggling}
+                                      onClick={() => void handleTogglePlaylistPublic(playlist)}
+                                      aria-label={`Toggle visibility, currently ${playlist.public ? 'Public' : 'Private'}`}
+                                    >
+                                      {playlist.public ? <Globe size={11} /> : <Lock size={11} />}
+                                    </button>
+                                  </Tooltip>
 
-                                  <button
-                                    type="button"
-                                    className="market-crate-delete-btn"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleDeletePlaylist(playlist);
-                                    }}
-                                    title="Delete Playlist"
-                                    aria-label={`Delete playlist ${playlist.title}`}
-                                  >
-                                    <Trash2 size={11} />
-                                  </button>
+                                  <Tooltip title="Delete Playlist" description="Permanently delete this playlist" position="top">
+                                    <button
+                                      type="button"
+                                      className="market-crate-delete-btn"
+                                      onClick={() => setConfirmDeletePlaylist(playlist)}
+                                      aria-label={`Delete playlist ${playlist.title}`}
+                                    >
+                                      <Trash2 size={11} />
+                                    </button>
+                                  </Tooltip>
 
                                   <button
                                     type="button"
                                     className={`market-collection-play-btn ${isPlayingPl ? 'playing' : ''}`}
                                     disabled={resolvedSongs.length === 0}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handlePlayMyPlaylist(playlist);
-                                    }}
+                                    onClick={() => handlePlayMyPlaylist(playlist)}
                                     aria-label={
                                       isPlayingPl
                                         ? `Pause ${playlist.title}`
@@ -3132,37 +3134,29 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                                       <div
                                         key={`${s.id}-${idx}`}
                                         className={`finder-col-item ${isPlayingTrack ? 'playing' : ''}`}
-                                        onClick={() => {
-                                          void store.playSong(
-                                            s,
-                                            resolvedSongs,
-                                            playlist.id,
-                                            `playlist:${playlist.id}`
-                                          );
-                                        }}
-                                        role="button"
-                                        tabIndex={0}
-                                        onKeyDown={(e) => {
-                                          if (e.key === 'Enter' || e.key === ' ') {
-                                            e.preventDefault();
+                                      >
+                                        <button
+                                          type="button"
+                                          className="finder-col-play-hit"
+                                          onClick={() => {
                                             void store.playSong(
                                               s,
                                               resolvedSongs,
                                               playlist.id,
                                               `playlist:${playlist.id}`
                                             );
-                                          }
-                                        }}
-                                      >
-                                        <img
-                                          src={thumbSrc}
-                                          alt={s.title}
-                                          className={`finder-col-thumb ${isFallbackThumb ? 'fallback' : ''}`}
-                                          loading="lazy"
-                                        />
-                                        <span className="finder-col-title" title={s.title}>
-                                          {s.title}
-                                        </span>
+                                          }}
+                                        >
+                                          <img
+                                            src={thumbSrc}
+                                            alt={s.title}
+                                            className={`finder-col-thumb ${isFallbackThumb ? 'fallback' : ''}`}
+                                            loading="lazy"
+                                          />
+                                          <span className="finder-col-title">
+                                            {s.title}
+                                          </span>
+                                        </button>
                                         <button
                                           type="button"
                                           className="market-playlist-track-remove-btn"
@@ -3335,13 +3329,13 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
           </section>
         </div>
       ) : (
-        /* EARN TAB: Published Catalog, Licenses & On-Chain x402 Streaming Analytics */
+        /* EARN TAB: Published Catalog, Licenses & On-Chain Streaming Analytics */
         <div className="earn-dashboard" data-guide="profile-sections">
           {/* Unified Top Filter & KPI Bar (persistent across LIST <> CHARTS transitions) */}
           {publishedSongsList.length > 0 && (
             <>
               <div
-                className={`earn-toolbar ${mobileSearchOpen || Boolean(songSearch) ? 'search-open' : ''}`}
+                className={`earn-toolbar ${earnMobileSearchOpen || Boolean(earnSearch) ? 'search-open' : ''}`}
               >
                 {/* Network Filter Dropdown (ALL | BASE | SOLANA | TEMPO) - Pinned Far Left */}
                 <div className="market-view-select-wrap">
@@ -3354,14 +3348,15 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                     }
                   >
                     <button
+                      ref={earnNetRef}
                       type="button"
                       className={`profile-header-trigger ${earnNetDropdownOpen ? 'open' : ''}`}
                       onClick={() => {
                         setEarnSortDropdownOpen(false);
-                        setEarnViewDropdownOpen(false);
                         setEarnSourceDropdownOpen(false);
                         setEarnDateDropdownOpen(false);
-                        setEarnStatDropdownOpen(false);
+                        setEarnOverflowStatOpen(false);
+                        setEarnMobileStatOpen(false);
                         setEarnNetDropdownOpen((prev) => !prev);
                       }}
                       aria-haspopup="listbox"
@@ -3386,46 +3381,55 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                     </button>
                   </Tooltip>
 
-                  {earnNetDropdownOpen && (
-                    <div className="market-popover-menu profile-header-popover">
-                      <div className="market-popover-list" role="listbox">
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={earnNetworkFilter === 'all'}
-                          className={`market-popover-option ${earnNetworkFilter === 'all' ? 'selected' : ''}`}
-                          onClick={() => {
-                            setEarnNetworkFilter('all');
-                            setEarnNetDropdownOpen(false);
-                          }}
-                        >
-                          <Globe size={12} />
-                          <span>ALL</span>
-                        </button>
-                        {activeNetworkFilters(activeChains).map((item) => {
-                          const netKey = item.family;
-                          const label = item.label.toUpperCase();
-                          const logo = item.logoUrl;
-                          return (
-                            <button
-                              key={netKey}
-                              type="button"
-                              role="option"
-                              aria-selected={earnNetworkFilter === netKey}
-                              className={`market-popover-option ${earnNetworkFilter === netKey ? 'selected' : ''}`}
-                              onClick={() => {
-                                setEarnNetworkFilter(netKey);
-                                setEarnNetDropdownOpen(false);
-                              }}
-                            >
-                              {logo && <img src={logo} alt="" className="earn-net-logo" />}
-                              <span>{label}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                  <Popover
+                    open={earnNetDropdownOpen}
+                    onClose={() => setEarnNetDropdownOpen(false)}
+                    anchorRef={earnNetRef}
+                    placement="bottom"
+                    align="start"
+                    mobileSheet
+                    sheetTitle="NETWORK"
+                    className="market-popover-menu profile-header-popover"
+                    role="listbox"
+                    ariaLabel="Filter revenue by network"
+                  >
+                    <div className="market-popover-list">
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={earnNetworkFilter === 'all'}
+                        className={`market-popover-option ${earnNetworkFilter === 'all' ? 'selected' : ''}`}
+                        onClick={() => {
+                          setEarnNetworkFilter('all');
+                          setEarnNetDropdownOpen(false);
+                        }}
+                      >
+                        <Globe size={12} />
+                        <span>ALL</span>
+                      </button>
+                      {activeNetworkFilters(activeChains).map((item) => {
+                        const netKey = item.family;
+                        const label = item.label.toUpperCase();
+                        const logo = item.logoUrl;
+                        return (
+                          <button
+                            key={netKey}
+                            type="button"
+                            role="option"
+                            aria-selected={earnNetworkFilter === netKey}
+                            className={`market-popover-option ${earnNetworkFilter === netKey ? 'selected' : ''}`}
+                            onClick={() => {
+                              setEarnNetworkFilter(netKey);
+                              setEarnNetDropdownOpen(false);
+                            }}
+                          >
+                            {logo && <img src={logo} alt="" className="earn-net-logo" />}
+                            <span>{label}</span>
+                          </button>
+                        );
+                      })}
                     </div>
-                  )}
+                  </Popover>
                 </div>
 
                 {/* Progressive Responsive KPI Strip (Desktop: all 5 inline; Intermediate: 3 inline + overflow; Mobile: compact dropdown) */}
@@ -3471,18 +3475,19 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                         description={activeSecondary.tooltip}
                       >
                         <button
+                          ref={earnOverflowStatRef}
                           type="button"
-                          className={`profile-header-trigger earn-kpi-trigger ${isSecondaryActive ? 'active' : ''} ${earnStatDropdownOpen ? 'open' : ''}`}
+                          className={`profile-header-trigger earn-kpi-trigger ${isSecondaryActive ? 'active' : ''} ${earnOverflowStatOpen ? 'open' : ''}`}
                           onClick={() => {
                             setEarnNetDropdownOpen(false);
                             setEarnSortDropdownOpen(false);
-                            setEarnViewDropdownOpen(false);
                             setEarnSourceDropdownOpen(false);
                             setEarnDateDropdownOpen(false);
-                            setEarnStatDropdownOpen((prev) => !prev);
+                            setEarnMobileStatOpen(false);
+                            setEarnOverflowStatOpen((prev) => !prev);
                           }}
                           aria-haspopup="listbox"
-                          aria-expanded={earnStatDropdownOpen}
+                          aria-expanded={earnOverflowStatOpen}
                           aria-label="More earnings stats"
                         >
                           <SecIcon size={11} className="earn-kpi-icon" />
@@ -3494,49 +3499,59 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                     );
                   })()}
 
-                  {earnStatDropdownOpen && (
-                    <div className="market-popover-menu profile-header-popover earn-kpi-popover">
-                      <div className="market-popover-list" role="listbox">
-                        {secondaryEarnKpis.map((item) => {
-                          const ItemIcon = item.icon;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              role="option"
-                              aria-selected={earnSelectedStat === item.id}
-                              className={`market-popover-option earn-kpi-option ${earnSelectedStat === item.id ? 'selected' : ''}`}
-                              onClick={() => handleSelectEarnStat(item.id)}
-                            >
-                              <span className="earn-kpi-opt-left">
-                                <ItemIcon size={12} />
-                                <span>{item.label}</span>
-                              </span>
-                              <span className="earn-kpi-opt-val">{item.value}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                  <Popover
+                    open={earnOverflowStatOpen}
+                    onClose={() => setEarnOverflowStatOpen(false)}
+                    anchorRef={earnOverflowStatRef}
+                    placement="bottom"
+                    align="start"
+                    mobileSheet
+                    sheetTitle="MORE STATS"
+                    className="market-popover-menu profile-header-popover earn-kpi-popover"
+                    role="listbox"
+                    ariaLabel="More earnings stats"
+                  >
+                    <div className="market-popover-list">
+                      {secondaryEarnKpis.map((item) => {
+                        const ItemIcon = item.icon;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="option"
+                            aria-selected={earnSelectedStat === item.id}
+                            className={`market-popover-option earn-kpi-option ${earnSelectedStat === item.id ? 'selected' : ''}`}
+                            onClick={() => handleSelectEarnStat(item.id)}
+                          >
+                            <span className="earn-kpi-opt-left">
+                              <ItemIcon size={12} />
+                              <span>{item.label}</span>
+                            </span>
+                            <span className="earn-kpi-opt-val">{item.value}</span>
+                          </button>
+                        );
+                      })}
                     </div>
-                  )}
+                  </Popover>
                 </div>
 
                 {/* Compact KPI Stat Selector for Mobile & Small Tablet (<= 860px) */}
                 <div className="market-view-select-wrap earn-kpi-select-wrap">
                   <Tooltip title={activeEarnKpi.label} description={activeEarnKpi.tooltip}>
                     <button
+                      ref={earnMobileStatRef}
                       type="button"
-                      className={`profile-header-trigger earn-kpi-trigger ${earnStatDropdownOpen ? 'open' : ''}`}
+                      className={`profile-header-trigger earn-kpi-trigger ${earnMobileStatOpen ? 'open' : ''}`}
                       onClick={() => {
                         setEarnNetDropdownOpen(false);
                         setEarnSortDropdownOpen(false);
-                        setEarnViewDropdownOpen(false);
                         setEarnSourceDropdownOpen(false);
                         setEarnDateDropdownOpen(false);
-                        setEarnStatDropdownOpen((prev) => !prev);
+                        setEarnOverflowStatOpen(false);
+                        setEarnMobileStatOpen((prev) => !prev);
                       }}
                       aria-haspopup="listbox"
-                      aria-expanded={earnStatDropdownOpen}
+                      aria-expanded={earnMobileStatOpen}
                       aria-label={`Selected metric: ${activeEarnKpi.label} ${activeEarnKpi.value}. Click for more stats`}
                     >
                       {(() => {
@@ -3549,31 +3564,40 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                     </button>
                   </Tooltip>
 
-                  {earnStatDropdownOpen && (
-                    <div className="market-popover-menu profile-header-popover earn-kpi-popover">
-                      <div className="market-popover-list" role="listbox">
-                        {otherEarnKpis.map((item) => {
-                          const ItemIcon = item.icon;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              role="option"
-                              aria-selected={earnSelectedStat === item.id}
-                              className="market-popover-option earn-kpi-option"
-                              onClick={() => handleSelectEarnStat(item.id)}
-                            >
-                              <span className="earn-kpi-opt-left">
-                                <ItemIcon size={12} />
-                                <span>{item.label}</span>
-                              </span>
-                              <span className="earn-kpi-opt-val">{item.value}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                  <Popover
+                    open={earnMobileStatOpen}
+                    onClose={() => setEarnMobileStatOpen(false)}
+                    anchorRef={earnMobileStatRef}
+                    placement="bottom"
+                    align="start"
+                    mobileSheet
+                    sheetTitle="METRICS"
+                    className="market-popover-menu profile-header-popover earn-kpi-popover"
+                    role="listbox"
+                    ariaLabel="Creator metrics"
+                  >
+                    <div className="market-popover-list">
+                      {otherEarnKpis.map((item) => {
+                        const ItemIcon = item.icon;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="option"
+                            aria-selected={earnSelectedStat === item.id}
+                            className="market-popover-option earn-kpi-option"
+                            onClick={() => handleSelectEarnStat(item.id)}
+                          >
+                            <span className="earn-kpi-opt-left">
+                              <ItemIcon size={12} />
+                              <span>{item.label}</span>
+                            </span>
+                            <span className="earn-kpi-opt-val">{item.value}</span>
+                          </button>
+                        );
+                      })}
                     </div>
-                  )}
+                  </Popover>
                 </div>
 
                 {/* CHARTS Mode Filters: Revenue Source & Date Window */}
@@ -3589,13 +3613,14 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                         }
                       >
                         <button
+                          ref={earnSourceRef}
                           type="button"
                           className={`profile-header-trigger ${earnSourceDropdownOpen ? 'open' : ''}`}
                           onClick={() => {
                             setEarnNetDropdownOpen(false);
                             setEarnDateDropdownOpen(false);
-                            setEarnViewDropdownOpen(false);
-                            setEarnStatDropdownOpen(false);
+                            setEarnOverflowStatOpen(false);
+                            setEarnMobileStatOpen(false);
                             setEarnSourceDropdownOpen((prev) => !prev);
                           }}
                           aria-haspopup="listbox"
@@ -3617,34 +3642,43 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                         </button>
                       </Tooltip>
 
-                      {earnSourceDropdownOpen && (
-                        <div className="market-popover-menu profile-header-popover">
-                          <div className="market-popover-list" role="listbox">
-                            {SOURCE_OPTIONS.map((opt) => (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                role="option"
-                                aria-selected={earnSourceFilter === opt.value}
-                                className={`market-popover-option ${earnSourceFilter === opt.value ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setEarnSourceFilter(opt.value);
-                                  setEarnSourceDropdownOpen(false);
-                                }}
-                              >
-                                {opt.value === 'streams' ? (
-                                  <Headphones size={12} />
-                                ) : opt.value === 'licenses' ? (
-                                  <KeyRound size={12} />
-                                ) : (
-                                  <Layers size={12} />
-                                )}
-                                <span>{opt.label}</span>
-                              </button>
-                            ))}
-                          </div>
+                      <Popover
+                        open={earnSourceDropdownOpen}
+                        onClose={() => setEarnSourceDropdownOpen(false)}
+                        anchorRef={earnSourceRef}
+                        placement="bottom"
+                        align="start"
+                        mobileSheet
+                        sheetTitle="REVENUE SOURCE"
+                        className="market-popover-menu profile-header-popover"
+                        role="listbox"
+                        ariaLabel="Filter revenue source"
+                      >
+                        <div className="market-popover-list">
+                          {SOURCE_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              role="option"
+                              aria-selected={earnSourceFilter === opt.value}
+                              className={`market-popover-option ${earnSourceFilter === opt.value ? 'selected' : ''}`}
+                              onClick={() => {
+                                setEarnSourceFilter(opt.value);
+                                setEarnSourceDropdownOpen(false);
+                              }}
+                            >
+                              {opt.value === 'streams' ? (
+                                <Headphones size={12} />
+                              ) : opt.value === 'licenses' ? (
+                                <KeyRound size={12} />
+                              ) : (
+                                <Layers size={12} />
+                              )}
+                              <span>{opt.label}</span>
+                            </button>
+                          ))}
                         </div>
-                      )}
+                      </Popover>
                     </div>
 
                     {/* Date Window Dropdown (LAST 24H | LAST 7D | LAST 30D | LAST 6M) */}
@@ -3657,13 +3691,14 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                         }
                       >
                         <button
+                          ref={earnDateRef}
                           type="button"
                           className={`profile-header-trigger ${earnDateDropdownOpen ? 'open' : ''}`}
                           onClick={() => {
                             setEarnNetDropdownOpen(false);
                             setEarnSourceDropdownOpen(false);
-                            setEarnViewDropdownOpen(false);
-                            setEarnStatDropdownOpen(false);
+                            setEarnOverflowStatOpen(false);
+                            setEarnMobileStatOpen(false);
                             setEarnDateDropdownOpen((prev) => !prev);
                           }}
                           aria-haspopup="listbox"
@@ -3679,28 +3714,37 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                         </button>
                       </Tooltip>
 
-                      {earnDateDropdownOpen && (
-                        <div className="market-popover-menu profile-header-popover">
-                          <div className="market-popover-list" role="listbox">
-                            {DATE_WINDOW_OPTIONS.map((opt) => (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                role="option"
-                                aria-selected={earnDateWindow === opt.value}
-                                className={`market-popover-option ${earnDateWindow === opt.value ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setEarnDateWindow(opt.value);
-                                  setEarnDateDropdownOpen(false);
-                                }}
-                              >
-                                <Calendar size={12} />
-                                <span>{opt.label}</span>
-                              </button>
-                            ))}
-                          </div>
+                      <Popover
+                        open={earnDateDropdownOpen}
+                        onClose={() => setEarnDateDropdownOpen(false)}
+                        anchorRef={earnDateRef}
+                        placement="bottom"
+                        align="start"
+                        mobileSheet
+                        sheetTitle="TIME HORIZON"
+                        className="market-popover-menu profile-header-popover"
+                        role="listbox"
+                        ariaLabel="Select chart time window"
+                      >
+                        <div className="market-popover-list">
+                          {DATE_WINDOW_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              role="option"
+                              aria-selected={earnDateWindow === opt.value}
+                              className={`market-popover-option ${earnDateWindow === opt.value ? 'selected' : ''}`}
+                              onClick={() => {
+                                setEarnDateWindow(opt.value);
+                                setEarnDateDropdownOpen(false);
+                              }}
+                            >
+                              <Calendar size={12} />
+                              <span>{opt.label}</span>
+                            </button>
+                          ))}
                         </div>
-                      )}
+                      </Popover>
                     </div>
                   </>
                 )}
@@ -3710,17 +3754,17 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                     <>
                       {/* Search inside Earn List */}
                       <div
-                        className={`profile-header-search ${mobileSearchOpen || Boolean(songSearch) ? 'expanded' : ''}`}
+                        className={`profile-header-search ${earnMobileSearchOpen || Boolean(earnSearch) ? 'expanded' : ''}`}
                       >
                         <Tooltip title="Search Releases">
                           <button
                             type="button"
                             className="profile-header-search-toggle"
                             onClick={() => {
-                              setMobileSearchOpen((prev) => {
+                              setEarnMobileSearchOpen((prev) => {
                                 const next = !prev;
                                 if (next) {
-                                  setTimeout(() => searchInputRef.current?.focus(), 0);
+                                  setTimeout(() => earnSearchInputRef.current?.focus(), 0);
                                 }
                                 return next;
                               });
@@ -3731,20 +3775,20 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                           </button>
                         </Tooltip>
                         <input
-                          ref={searchInputRef}
+                          ref={earnSearchInputRef}
                           type="text"
                           className="profile-header-search-input"
                           placeholder="Search releases..."
-                          value={songSearch}
-                          onChange={(e) => setSongSearch(e.target.value)}
+                          value={earnSearch}
+                          onChange={(e) => setEarnSearch(e.target.value)}
                         />
-                        {(songSearch || mobileSearchOpen) && (
+                        {(earnSearch || earnMobileSearchOpen) && (
                           <button
                             type="button"
                             className="profile-header-search-clear"
                             onClick={() => {
-                              setSongSearch('');
-                              setMobileSearchOpen(false);
+                              setEarnSearch('');
+                              setEarnMobileSearchOpen(false);
                             }}
                             aria-label="Clear search"
                           >
@@ -3768,12 +3812,13 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                           }
                         >
                           <button
+                            ref={earnSortRef}
                             type="button"
                             className={`profile-header-trigger ${earnSortDropdownOpen ? 'open' : ''}`}
                             onClick={() => {
                               setEarnNetDropdownOpen(false);
-                              setEarnViewDropdownOpen(false);
-                              setEarnStatDropdownOpen(false);
+                              setEarnOverflowStatOpen(false);
+                              setEarnMobileStatOpen(false);
                               setEarnSortDropdownOpen((prev) => !prev);
                             }}
                             aria-haspopup="listbox"
@@ -3802,64 +3847,73 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
                           </button>
                         </Tooltip>
 
-                        {earnSortDropdownOpen && (
-                          <div className="market-popover-menu profile-header-popover">
-                            <div className="market-popover-list" role="listbox">
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={earnSort === 'profit'}
-                                className={`market-popover-option ${earnSort === 'profit' ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setEarnSort('profit');
-                                  setEarnSortDropdownOpen(false);
-                                }}
-                              >
-                                <DollarSign size={12} />
-                                <span>PROFIT</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={earnSort === 'sold'}
-                                className={`market-popover-option ${earnSort === 'sold' ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setEarnSort('sold');
-                                  setEarnSortDropdownOpen(false);
-                                }}
-                              >
-                                <Disc3 size={12} />
-                                <span>LICENSES SOLD</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={earnSort === 'plays'}
-                                className={`market-popover-option ${earnSort === 'plays' ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setEarnSort('plays');
-                                  setEarnSortDropdownOpen(false);
-                                }}
-                              >
-                                <Headphones size={12} />
-                                <span>PLAYS</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={earnSort === 'recent'}
-                                className={`market-popover-option ${earnSort === 'recent' ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setEarnSort('recent');
-                                  setEarnSortDropdownOpen(false);
-                                }}
-                              >
-                                <Clock size={12} />
-                                <span>RECENT</span>
-                              </button>
-                            </div>
+                        <Popover
+                          open={earnSortDropdownOpen}
+                          onClose={() => setEarnSortDropdownOpen(false)}
+                          anchorRef={earnSortRef}
+                          placement="bottom"
+                          align="end"
+                          mobileSheet
+                          sheetTitle="SORT RELEASES"
+                          className="market-popover-menu profile-header-popover"
+                          role="listbox"
+                          ariaLabel="Sort published releases"
+                        >
+                          <div className="market-popover-list">
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={earnSort === 'profit'}
+                              className={`market-popover-option ${earnSort === 'profit' ? 'selected' : ''}`}
+                              onClick={() => {
+                                setEarnSort('profit');
+                                setEarnSortDropdownOpen(false);
+                              }}
+                            >
+                              <DollarSign size={12} />
+                              <span>PROFIT</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={earnSort === 'sold'}
+                              className={`market-popover-option ${earnSort === 'sold' ? 'selected' : ''}`}
+                              onClick={() => {
+                                setEarnSort('sold');
+                                setEarnSortDropdownOpen(false);
+                              }}
+                            >
+                              <Disc3 size={12} />
+                              <span>LICENSES SOLD</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={earnSort === 'plays'}
+                              className={`market-popover-option ${earnSort === 'plays' ? 'selected' : ''}`}
+                              onClick={() => {
+                                setEarnSort('plays');
+                                setEarnSortDropdownOpen(false);
+                              }}
+                            >
+                              <Headphones size={12} />
+                              <span>PLAYS</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={earnSort === 'recent'}
+                              className={`market-popover-option ${earnSort === 'recent' ? 'selected' : ''}`}
+                              onClick={() => {
+                                setEarnSort('recent');
+                                setEarnSortDropdownOpen(false);
+                              }}
+                            >
+                              <Clock size={12} />
+                              <span>RECENT</span>
+                            </button>
                           </div>
-                        )}
+                        </Popover>
                       </div>
                     </>
                   )}
@@ -4025,19 +4079,14 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
       />
 
       {/* 1-Click Album Assignment Modal */}
-      {albumTargetSong && (
-        <div className="market-modal-backdrop" onClick={() => setAlbumTargetSong(null)}>
-          <div className="market-playlist-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="market-playlist-modal-header">
-              <div className="market-playlist-modal-title-wrap">
-                <Disc3 size={14} />
-                <span>ALBUM</span>
-              </div>
-              <Button size="xs" variant="ghost" onClick={() => setAlbumTargetSong(null)} aria-label="Close">
-                <X size={13} />
-              </Button>
-            </div>
-
+      <Modal
+        isOpen={Boolean(albumTargetSong)}
+        onClose={() => setAlbumTargetSong(null)}
+        title="ALBUM"
+        size="sm"
+      >
+        {albumTargetSong && (
+          <div className="profile-modal-body">
             <div className="market-playlist-modal-target">{albumTargetSong.title}</div>
 
             <div className="market-playlist-modal-list">
@@ -4091,8 +4140,94 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
               </Button>
             </form>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
+
+      {/* Delete Album Confirmation */}
+      <Modal
+        isOpen={Boolean(confirmDeleteAlbum)}
+        onClose={() => !deletingCatalogItem && setConfirmDeleteAlbum(null)}
+        title="DELETE ALBUM"
+        size="sm"
+        role="alertdialog"
+      >
+        {confirmDeleteAlbum && (
+          <div className="profile-modal-body">
+            <p className="profile-empty-desc">
+              Delete album <strong>{confirmDeleteAlbum.title}</strong>? Tracks inside will remain in your workspace.
+            </p>
+            <div className="profile-modal-actions">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setConfirmDeleteAlbum(null)}
+                disabled={deletingCatalogItem}
+              >
+                CANCEL
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={deletingCatalogItem}
+                onClick={async () => {
+                  setDeletingCatalogItem(true);
+                  try {
+                    await handleDeleteAlbum(confirmDeleteAlbum);
+                    setConfirmDeleteAlbum(null);
+                  } finally {
+                    setDeletingCatalogItem(false);
+                  }
+                }}
+              >
+                {deletingCatalogItem ? 'DELETING...' : 'DELETE ALBUM'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Delete Playlist Confirmation */}
+      <Modal
+        isOpen={Boolean(confirmDeletePlaylist)}
+        onClose={() => !deletingCatalogItem && setConfirmDeletePlaylist(null)}
+        title="DELETE PLAYLIST"
+        size="sm"
+        role="alertdialog"
+      >
+        {confirmDeletePlaylist && (
+          <div className="profile-modal-body">
+            <p className="profile-empty-desc">
+              Permanently delete playlist <strong>{confirmDeletePlaylist.title}</strong>?
+            </p>
+            <div className="profile-modal-actions">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setConfirmDeletePlaylist(null)}
+                disabled={deletingCatalogItem}
+              >
+                CANCEL
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={deletingCatalogItem}
+                onClick={async () => {
+                  setDeletingCatalogItem(true);
+                  try {
+                    await handleDeletePlaylist(confirmDeletePlaylist);
+                    setConfirmDeletePlaylist(null);
+                  } finally {
+                    setDeletingCatalogItem(false);
+                  }
+                }}
+              >
+                {deletingCatalogItem ? 'DELETING...' : 'DELETE PLAYLIST'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Publish Confirmation Modal */}
       <PublishModal
