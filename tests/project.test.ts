@@ -249,7 +249,7 @@ describe('candidate placement', () => {
     }) as any);
 
     await useDawStore.getState().activateTake('rework-1', 'merge');
-    expect(dawEngine.render).toHaveBeenCalledWith(['master', 'rework-1'], 8, true, 4);
+    expect(dawEngine.render).toHaveBeenCalledWith(['rework-1'], 8, true, 4);
     const after = useDawStore.getState();
     expect(after.tracks.map(t => t.id)).toEqual(['master']);
     expect(after.tracks[0].clips[0].url).toBe('merged-master.wav');
