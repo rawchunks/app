@@ -88,7 +88,7 @@ export function ActivityFeed({
                     position="top"
                     style={{ display: 'inline-flex', minWidth: 0, maxWidth: '100%' }}
                   >
-                    <span className="cm-receipt-item__song" title={ev.songTitle}>
+                    <span className="cm-receipt-item__song">
                       <span
                         className="cm-feed-summary__dot"
                         data-tone={ev.kind === 'license' ? 'violet' : 'emerald'}
@@ -143,7 +143,7 @@ export function ActivityFeed({
                   position="top"
                   style={{ display: 'inline-flex', minWidth: 0, maxWidth: '100%' }}
                 >
-                  <span className="cm-receipt-item__song" title={ev.songTitle}>
+                  <span className="cm-receipt-item__song">
                     <span className="cm-settlement-badge" data-tone="emerald">
                       <CheckCircle2 size={10} />
                       Settled

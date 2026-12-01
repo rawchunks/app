@@ -181,7 +181,7 @@ export const DATE_WINDOW_OPTIONS: DropdownOption<DateWindow>[] = [
 
 export const SOURCE_OPTIONS: DropdownOption<RevenueSourceFilter>[] = [
   { value: 'all', label: 'ALL SOURCES', icon: Filter, tooltip: 'Combined earnings from streams and licenses' },
-  { value: 'streams', label: 'STREAMS', icon: Headphones, tooltip: 'Royalties from x402 pay-per-stream plays' },
+  { value: 'streams', label: 'STREAMS', icon: Headphones, tooltip: 'Royalties from pay-per-stream plays' },
   { value: 'licenses', label: 'LICENSES', icon: Disc3, tooltip: 'Royalties from commercial & remix license sales' },
 ];
 

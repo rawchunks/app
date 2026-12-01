@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 import { Tooltip } from '../daw/Tooltip';
+import { Popover } from '../popover';
 import type { DropdownOption } from './utils';
 
 export interface AgHeaderTooltipParams {
@@ -51,38 +52,20 @@ export function BlockDropdown<T extends string>({
   variant = 'block',
 }: BlockDropdownProps<T>) {
   const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    function handleOutside(e: MouseEvent) {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    function handleKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') setOpen(false);
-    }
-    document.addEventListener('mousedown', handleOutside);
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleOutside);
-      document.removeEventListener('keydown', handleKey);
-    };
-  }, [open]);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   const active = options.find((o) => o.value === value) ?? options[0];
   const ActiveIcon = TriggerIconOverride ?? active?.icon;
 
   return (
     <div
-      ref={wrapRef}
       className="cm-dropdown-wrap"
       data-open={open ? 'true' : 'false'}
       onClick={(e) => e.stopPropagation()}
     >
       <Tooltip title={active?.label || ariaLabel} description={active?.tooltip || ariaLabel}>
         <button
+          ref={triggerRef}
           type="button"
           className={variant === 'header' ? 'cm-control-switcher' : 'cm-sort-dropdown__trigger'}
           data-open={open ? 'true' : 'false'}
@@ -117,25 +100,35 @@ export function BlockDropdown<T extends string>({
         </button>
       </Tooltip>
 
-      {open && (
-        <div
-          className="cm-dropdown-menu"
-          data-align={align === 'end' ? 'end' : undefined}
-          role="listbox"
-          aria-label={ariaLabel}
-        >
-          {options.map((opt) => {
-            const Icon = opt.icon;
-            const isSelected = opt.value === value;
-            return (
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        placement="bottom"
+        align={align}
+        mobileSheet
+        sheetTitle={ariaLabel.toUpperCase()}
+        className="cm-dropdown-menu"
+        role="listbox"
+        ariaLabel={ariaLabel}
+      >
+        {options.map((opt) => {
+          const Icon = opt.icon;
+          const isSelected = opt.value === value;
+          return (
+            <Tooltip
+              key={opt.value}
+              title={opt.label}
+              description={opt.tooltip}
+              position="left"
+              style={{ display: 'flex', width: '100%' }}
+            >
               <button
-                key={opt.value}
                 type="button"
                 role="option"
                 aria-selected={isSelected}
                 className="cm-dropdown-item"
                 data-active={isSelected ? 'true' : 'false'}
-                title={opt.tooltip || opt.label}
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);
@@ -152,10 +145,10 @@ export function BlockDropdown<T extends string>({
                 )}
                 {isSelected && <Check className="cm-dropdown-item__check" />}
               </button>
-            );
-          })}
-        </div>
-      )}
+            </Tooltip>
+          );
+        })}
+      </Popover>
     </div>
   );
 }

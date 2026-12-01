@@ -58,13 +58,12 @@ export function GenreBadges({
         className={`cm-genre-badges${isMobile ? ' is-mobile' : ''}`}
         data-align={align}
       >
-        <span className="cm-usage-modality cm-genre-badge-primary" title={firstGenre}>
+        <span className="cm-usage-modality cm-genre-badge-primary">
           {firstGenre}
         </span>
         {extraGenres.length > 0 && (
           <span
             className="cm-usage-modality cm-genre-badge-overflow force-show"
-            title={fullLabel}
           >
             +{extraGenres.length}
           </span>
@@ -163,7 +162,7 @@ export function GenreBreakdown({
                 position="top"
                 style={{ display: 'inline-flex', minWidth: 0, maxWidth: '100%' }}
               >
-                <span className="cm-modality-detail__name" title={s.genre}>
+                <span className="cm-modality-detail__name">
                   <span className="cm-modality-legend__dot" style={{ background: s.color }} />
                   {s.genre}
                 </span>
@@ -219,7 +218,6 @@ export function GenreBreakdown({
                 width: '100%',
                 background: s.color,
               }}
-              title={`${s.genre}: ${s.pct.toFixed(1)}%`}
             >
               {s.pct >= 12 ? `${s.pct.toFixed(0)}%` : ''}
             </div>
@@ -236,7 +234,7 @@ export function GenreBreakdown({
             position="top"
             style={{ display: 'inline-flex', minWidth: 0 }}
           >
-            <div className="cm-modality-legend__item" title={s.genre}>
+            <div className="cm-modality-legend__item">
               <span className="cm-modality-legend__dot" style={{ background: s.color }} />
               <span className="cm-modality-legend__name">{s.genre}</span>
               <span style={{ color: 'var(--primary)', fontWeight: 700 }}>

@@ -46,8 +46,8 @@ export function TimelineChart({
   }, [chartView, overviewStats]);
 
   const agChartOptions = useMemo<AgChartOptions>(() => {
-    const axisFontSize = isMobile ? 11 : 11;
-    const terminalFont = "'Share Tech Mono', 'JetBrains Mono', monospace";
+    const axisFontSize = 12;
+    const terminalFont = "'Courier New', Courier, monospace";
     const chartTheme = {
       baseTheme: 'ag-default-dark' as const,
       params: {
@@ -62,7 +62,7 @@ export function TimelineChart({
         tick: { enabled: false },
         gridLine: { enabled: false },
         label: {
-          color: '#7a869a',
+          color: '#949494',
           fontFamily: terminalFont,
           fontSize: axisFontSize,
           rotation: 0,
@@ -78,7 +78,7 @@ export function TimelineChart({
           style: [{ stroke: 'rgba(0, 255, 65, 0.08)', lineDash: [3, 3] }],
         },
         label: {
-          color: '#7a869a',
+          color: '#949494',
           fontFamily: terminalFont,
           fontSize: axisFontSize,
           formatter: ({ value }: { value: number }) => {
@@ -113,7 +113,7 @@ export function TimelineChart({
             marker: {
               enabled: false,
               fill: '#00ff41',
-              stroke: '#050608',
+              stroke: '#000000',
               strokeWidth: 2,
               size: 6,
             },
@@ -355,7 +355,7 @@ export function TimelineChart({
         {
           label: 'Average (AVG.)',
           value: `${datum.avgRatioPct.toFixed(1)}%`,
-          color: '#8892a0',
+          color: '#949494',
         },
       ]);
 
@@ -378,7 +378,7 @@ export function TimelineChart({
           marker: {
             enabled: false,
             fill: '#00ff41',
-            stroke: '#050608',
+            stroke: '#000000',
             strokeWidth: 2,
             size: 5,
           },
@@ -389,7 +389,7 @@ export function TimelineChart({
           xKey: 'label',
           yKey: 'avgRatioPct',
           yName: 'Average (AVG.)',
-          stroke: '#8892a0',
+          stroke: '#949494',
           strokeWidth: 1.5,
           lineDash: [4, 3],
           marker: { enabled: false },
@@ -436,7 +436,7 @@ export function TimelineChart({
                       position="top"
                       style={{ display: 'inline-flex' }}
                     >
-                      <span className="cm-chart-legend__item" title={s.title}>
+                      <span className="cm-chart-legend__item">
                         <span
                           className="cm-chart-legend__dot"
                           style={{ background: BRAND_PALETTE[i] }}
@@ -467,7 +467,7 @@ export function TimelineChart({
                       position="top"
                       style={{ display: 'inline-flex' }}
                     >
-                      <span className="cm-chart-legend__item" title={s.title}>
+                      <span className="cm-chart-legend__item">
                         <span
                           className="cm-chart-legend__dot"
                           style={{ background: BRAND_PALETTE[i] }}
@@ -495,7 +495,7 @@ export function TimelineChart({
                     Ratio (%)
                   </span>
                   <span className="cm-chart-legend__item">
-                    <span className="cm-chart-legend__dot" style={{ background: '#8892a0' }} />
+                    <span className="cm-chart-legend__dot" style={{ background: '#949494' }} />
                     AVG. ({overviewStats.avgRatioPct.toFixed(1)}%)
                   </span>
                 </>

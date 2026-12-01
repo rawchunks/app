@@ -108,7 +108,7 @@ export function SongsBlock({
               position="top"
               style={{ display: 'flex', minWidth: 0, maxWidth: '100%', width: '100%' }}
             >
-              <div className="cm-usage-song" title={row.title}>
+              <div className="cm-usage-song">
                 <img
                   src={coverSrc}
                   alt={row.title}
@@ -122,7 +122,7 @@ export function SongsBlock({
                   }}
                 />
                 <div className="cm-usage-song__name">
-                  <span className="cm-usage-song__id" title={row.title}>
+                  <span className="cm-usage-song__id">
                     {row.title}
                   </span>
                 </div>
