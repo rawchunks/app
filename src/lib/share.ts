@@ -97,7 +97,34 @@ export function buildShareUrl(creator: string, songTitle?: string): string {
 }
 
 export function buildShareDisplayUrl(creator: string, songTitle?: string): string {
-  return buildShareUrl(creator, songTitle).replace(/^https?:\/\//i, '');
+  const stripped = buildShareUrl(creator, songTitle).replace(/^https?:\/\//i, '');
+  try {
+    return decodeURIComponent(stripped);
+  } catch {
+    return stripped;
+  }
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function buildEmbedUrl(songId: string): string {
+  return `${resolveOrigin()}/embed/${encodeURIComponent(songId)}`;
+}
+
+export function buildEmbedPreviewUrl(songId: string): string {
+  return `/embed/${encodeURIComponent(songId)}`;
+}
+
+export function buildEmbedCode(songId: string, title?: string): string {
+  const src = escapeHtmlAttr(buildEmbedUrl(songId));
+  const label = escapeHtmlAttr(title?.trim() ? `${title.trim()} — Rawchunks` : 'Rawchunks');
+  return `<iframe src="${src}" width="100%" height="152" frameborder="0" allow="autoplay; encrypted-media" loading="lazy" title="${label}" style="border:0;border-radius:6px;display:block;"></iframe>`;
 }
 
 export function buildShareCopy(data: MintShareData): string {
