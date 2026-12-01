@@ -4,6 +4,7 @@ import {
   AlignLeft,
   ArrowLeft,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clapperboard,
@@ -41,6 +42,7 @@ import { Glitch } from '../components/glitch';
 import { Modal } from '../components/modal';
 import { Session } from '../components/session';
 import { Tooltip } from '../components/daw/Tooltip';
+import { Select, SelectContent, SelectItem, SelectTrigger } from '../components/ui/select';
 import { Waveform } from '../components/waveform';
 import type { Song } from '../lib/schema';
 import {
@@ -250,10 +252,11 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const [completedSectionIds, setCompletedSectionIds] = useState<string[]>([]);
   const [sketchingIds, setSketchingIds] = useState<string[]>([]);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [showAllMessages, setShowAllMessages] = useState(false);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const repairCountsRef = useRef<{ qa: number; render: number }>({ qa: 0, render: 0 });
   const latestRevRef = useRef<number>(-1);
+  const chatBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Interactive form states
   const [chatInput, setChatInput] = useState('');
@@ -276,7 +279,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const slotBRef = useRef<HTMLVideoElement | null>(null);
   const cinemaSlotARef = useRef<HTMLVideoElement | null>(null);
   const cinemaSlotBRef = useRef<HTMLVideoElement | null>(null);
-  const cinemaDialogRef = useRef<HTMLDialogElement | null>(null);
+  const cinemaShellRef = useRef<HTMLDivElement | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const railPlayheadRef = useRef<HTMLDivElement | null>(null);
   const cinemaPlayheadRef = useRef<HTMLDivElement | null>(null);
@@ -816,52 +819,20 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     }
   }, [playing, stageView, deckVisual.activeSectionId, deckVisual.activeShotId, railTab]);
 
-  // Sync native <dialog> Cinema modal open/close & Safari click-outside fallback
+  // Exit browser fullscreen if Cinema modal closes
   useEffect(() => {
-    const dialog = cinemaDialogRef.current;
-    if (!dialog) return;
-
-    if (cinemaOpen && !dialog.open) {
-      dialog.showModal();
-    } else if (!cinemaOpen && dialog.open) {
-      dialog.close();
+    if (!cinemaOpen && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
     }
-
-    const onClose = () => {
-      dialog.returnValue = '';
-      setCinemaOpen(false);
-      if (document.fullscreenElement) {
-        void document.exitFullscreen().catch(() => {});
-      }
-    };
-    dialog.addEventListener('close', onClose);
-
-    // Safari fallback where closedby="any" is unsupported (modern-web-guidance dialog rule)
-    let pressedOutside = false;
-    const isOutside = (e: PointerEvent) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    const onPointerDown = (e: PointerEvent) => {
-      if (!('closedBy' in HTMLDialogElement.prototype)) {
-        pressedOutside = isOutside(e);
-      }
-    };
-    const onPointerUp = (e: PointerEvent) => {
-      if (!('closedBy' in HTMLDialogElement.prototype) && pressedOutside && isOutside(e)) {
-        dialog.close();
-      }
-      pressedOutside = false;
-    };
-    dialog.addEventListener('pointerdown', onPointerDown);
-    dialog.addEventListener('pointerup', onPointerUp);
-
-    return () => {
-      dialog.removeEventListener('close', onClose);
-      dialog.removeEventListener('pointerdown', onPointerDown);
-      dialog.removeEventListener('pointerup', onPointerUp);
-    };
   }, [cinemaOpen]);
+
+  // Auto-scroll Director chat to latest message
+  const messageCount = wip?.messages?.length ?? 0;
+  useEffect(() => {
+    const el = chatBodyRef.current;
+    if (!el || railTab !== 'director') return;
+    el.scrollTop = el.scrollHeight;
+  }, [messageCount, railTab]);
 
   useEffect(() => {
     const onFs = () => setIsNativeFullscreen(Boolean(document.fullscreenElement));
@@ -999,19 +970,27 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   // NLE Keyboard Shortcuts: Space (play/pause), ArrowLeft/ArrowRight (step shot), S (split at playhead)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      if (target?.closest('[role="menu"], [role="listbox"], [data-guide-navigation]')) return;
+      const hasModal = Boolean(
+        document.querySelector('.modal-overlay:not([aria-hidden="true"]):not(.video-cinema-modal)'),
+      );
+      if (hasModal) return;
 
       if (e.code === 'Space') {
+        if (tag === 'A' || target?.getAttribute('role') === 'tab') return;
         e.preventDefault();
         togglePlay();
       } else if (e.code === 'ArrowLeft' && shots.length > 0 && selectedShot) {
+        if (target?.getAttribute('role') === 'slider') return;
         e.preventDefault();
         const idx = shots.findIndex((s) => s.id === selectedShot.id);
         if (idx > 0) selectShot(shots[idx - 1]);
       } else if (e.code === 'ArrowRight' && shots.length > 0 && selectedShot) {
+        if (target?.getAttribute('role') === 'slider') return;
         e.preventDefault();
         const idx = shots.findIndex((s) => s.id === selectedShot.id);
         if (idx >= 0 && idx + 1 < shots.length) selectShot(shots[idx + 1]);
@@ -1752,7 +1731,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   };
 
   const toggleNativeFullscreen = async () => {
-    const el = cinemaDialogRef.current;
+    const el = cinemaShellRef.current;
     if (!el) return;
     try {
       if (!document.fullscreenElement) {
@@ -1809,8 +1788,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   );
   const unsketchedInSection = sectionShots.filter((sh) => !sh.startFrame?.url).length;
   const allMessages = wip?.messages ?? [];
-  const visibleMessages = showAllMessages ? allMessages : allMessages.slice(-4);
-  const hiddenMessageCount = Math.max(0, allMessages.length - visibleMessages.length);
 
   const sectionUnsketchedOrReadyLabel = (sec: Section) => {
     const ready = sec.shots.filter((sh) => Boolean(sh.clipUrl)).length;
@@ -1875,7 +1852,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
               </button>
             </Tooltip>
 
-            <Tooltip title={playing ? 'Pause (Space)' : 'Play (Space)'} description={playing ? 'Pause playback' : 'Play video and audio'}>
+            <Tooltip title={playing ? 'Pause' : 'Play'} description={playing ? 'Pause playback' : 'Play video and audio'} shortcut="Space">
               <button
                 type="button"
                 className={`editor-transport-play-btn ${playing ? 'active' : ''}`}
@@ -1934,28 +1911,32 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
             {/* Compact Mode & Render Toolbar — single unified home for project actions */}
             <div className="video-toolbar" role="toolbar" aria-label="Workspace Controls">
               <div className="video-view-tabs" role="tablist" aria-label="Canvas View">
-                <button
-                  type="button"
-                  role="tab"
-                  id={`${baseId}-tab-player`}
-                  aria-selected={centerView === 'player'}
-                  className="video-view-tab"
-                  onClick={() => setCenterView('player')}
-                >
-                  <Film size={13} aria-hidden="true" />
-                  <span>Player</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  id={`${baseId}-tab-storyboard`}
-                  aria-selected={centerView === 'storyboard'}
-                  className="video-view-tab"
-                  onClick={() => setCenterView('storyboard')}
-                >
-                  <Layers size={13} aria-hidden="true" />
-                  <span>Storyboard{hasPlan ? ` (${sections.length})` : ''}</span>
-                </button>
+                <Tooltip title="Cinema Player" description="Preview synced video against audio timeline">
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`${baseId}-tab-player`}
+                    aria-selected={centerView === 'player'}
+                    className="video-view-tab"
+                    onClick={() => setCenterView('player')}
+                  >
+                    <Film size={13} aria-hidden="true" />
+                    <span>Player</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Storyboard Grid" description="Review section script, keyframes, and per-shot status">
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`${baseId}-tab-storyboard`}
+                    aria-selected={centerView === 'storyboard'}
+                    className="video-view-tab"
+                    onClick={() => setCenterView('storyboard')}
+                  >
+                    <Layers size={13} aria-hidden="true" />
+                    <span>Storyboard{hasPlan ? ` (${sections.length})` : ''}</span>
+                  </button>
+                </Tooltip>
               </div>
 
               <div className="video-toolbar-right" role="group" aria-label="Output & Actions">
@@ -2146,7 +2127,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                         type="button"
                         className="video-icon-btn"
                         disabled={busySaving}
-                        onClick={() => void handleDiscard()}
+                        onClick={() => setDiscardConfirmOpen(true)}
                         aria-label="Discard draft"
                       >
                         <Trash2 size={13} />
@@ -2184,7 +2165,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                     ) : (
                       <div className="video-stage-empty">
                         <img
-                          src={song.image || '/favicon.svg'}
+                          src={song.image || '/branding/mark.svg'}
                           alt={song.title}
                           className="video-stage-cover"
                         />
@@ -2355,26 +2336,31 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                       const justDone = completedSectionIds.includes(sec.id);
                       const secStatus = hasPlan ? sectionVisualStatus(sec as Section) : 'draft';
                       return (
-                        <button
+                        <Tooltip
                           key={sec.id}
-                          type="button"
-                          className={`video-sec-tab ${active ? 'is-active' : ''} ${justDone ? 'is-done' : ''}`}
-                          style={{ width: `${pct}%` }}
-                          onClick={() => {
-                            if (hasPlan) {
-                              selectSection(sec as Section, true);
-                            } else {
-                              seekTo(sec.startSec);
-                            }
-                          }}
-                          title={`${sec.label} (${formatTime(sec.startSec)}–${formatTime(sec.endSec)})`}
+                          title={sec.label}
+                          description={`${formatTime(sec.startSec)}–${formatTime(sec.endSec)}`}
+                          style={{ width: `${pct}%`, display: 'flex' }}
                         >
-                          {hasPlan && <span className={`video-sec-ball is-${secStatus}`} aria-hidden="true" />}
-                          <span className="video-sec-tab-full">{sec.label}</span>
-                          <span className="video-sec-tab-short" aria-hidden="true">
-                            {shortSectionCode(sec.label)}
-                          </span>
-                        </button>
+                          <button
+                            type="button"
+                            className={`video-sec-tab ${active ? 'is-active' : ''} ${justDone ? 'is-done' : ''}`}
+                            style={{ width: '100%' }}
+                            onClick={() => {
+                              if (hasPlan) {
+                                selectSection(sec as Section, true);
+                              } else {
+                                seekTo(sec.startSec);
+                              }
+                            }}
+                          >
+                            {hasPlan && <span className={`video-sec-ball is-${secStatus}`} aria-hidden="true" />}
+                            <span className="video-sec-tab-full">{sec.label}</span>
+                            <span className="video-sec-tab-short" aria-hidden="true">
+                              {shortSectionCode(sec.label)}
+                            </span>
+                          </button>
+                        </Tooltip>
                       );
                     })}
                   </div>
@@ -2415,21 +2401,25 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                         const isSelectedHere = selectedShot?.id === shot.id;
                         const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
                         return (
+                          <Tooltip
+                            key={shot.id}
+                            title={shot.approved ? `${shotStatusTitle(shot)} · Locked` : shotStatusTitle(shot)}
+                            style={{ width: `${pct}%`, display: 'flex' }}
+                          >
                             <button
-                              key={shot.id}
                               type="button"
                               className={`video-rail-shot is-${visualStatus} ${shot.approved ? 'is-approved' : ''} ${shot.startFrame?.url ? 'has-sketch' : ''} ${isSelectedHere ? 'is-selected' : ''} ${isPlayingHere ? 'is-playing' : ''}`}
-                              style={{ width: `${pct}%` }}
+                              style={{ width: '100%' }}
                               onClick={() => {
                                 selectShot(shot);
                                 if (stageView === 'shot') setStageView('full');
                               }}
-                              title={shot.approved ? `${shotStatusTitle(shot)} · Locked` : shotStatusTitle(shot)}
                               aria-label={shot.approved ? `${shotStatusTitle(shot)} · Locked` : shotStatusTitle(shot)}
                             >
                               <span className={`video-micro-ball is-${visualStatus}`} aria-hidden="true" />
                               <span className="video-rail-shot-num">{String(shot.index + 1).padStart(2, '0')}</span>
                             </button>
+                          </Tooltip>
                         );
                       })}
                       <div ref={railPlayheadRef} className="video-playhead" aria-hidden="true" />
@@ -2534,72 +2524,77 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                           const isSketching = sketchingIds.includes(shot.id) || busyFrames.has(`${shot.id}:start`);
                           const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
                           return (
-                            <div
-                              key={shot.id}
-                              role="button"
-                              tabIndex={0}
-                              className={`video-strip-card ${active ? 'is-active' : ''} ${isPlayingHere ? 'is-playing' : ''} is-${visualStatus}`}
-                              onClick={() => selectShot(shot)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  selectShot(shot);
-                                }
-                              }}
-                              title={shotStatusTitle(shot)}
-                            >
-                              <div className="video-strip-thumb">
-                                {shot.startFrame?.url ? (
-                                  <img src={shot.startFrame.url} alt="" className="video-strip-img" />
-                                ) : shot.clipUrl ? (
-                                  <video
-                                    src={`${shot.clipUrl}#t=0.5`}
-                                    muted
-                                    playsInline
-                                    preload="metadata"
-                                    className="video-strip-img"
-                                  />
-                                ) : isSketching ? (
-                                  <div className="video-shimmer">
-                                    <Loader2 size={14} className="video-spin" />
-                                  </div>
-                                ) : (
-                                  <div className="video-strip-empty">
-                                    <span>{String(shot.index + 1).padStart(2, '0')}</span>
-                                  </div>
-                                )}
-                                <span className="video-strip-num">{String(shot.index + 1).padStart(2, '0')}</span>
-                                <span className="video-strip-dur">{(shot.endSec - shot.startSec).toFixed(1)}s</span>
-                                {shot.approved && (
-                                  <span className="video-strip-lock" title="Locked shot">
-                                    <Lock size={9} aria-hidden="true" />
-                                  </span>
-                                )}
-                                {shot.lipSync && (
-                                  <span className="video-strip-sync" title="Lip-synced vocals">
-                                    <Mic size={10} aria-hidden="true" />
-                                  </span>
-                                )}
-                                <span className={`video-strip-dot is-${visualStatus}`} aria-hidden="true" />
-                                {visualStatus === 'failed' && !busyShotIds.has(shot.id) && (
-                                  <button
-                                    type="button"
-                                    className="video-strip-retry"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleRender({ shotId: shot.id });
-                                    }}
-                                    title={shot.error || 'Retry failed shot'}
-                                    aria-label={`Retry Shot ${String(shot.index + 1).padStart(2, '0')}`}
-                                  >
-                                    <RefreshCw size={10} />
-                                  </button>
-                                )}
+                            <Tooltip key={shot.id} title={shotStatusTitle(shot)}>
+                              <div
+                                role="button"
+                                tabIndex={0}
+                                className={`video-strip-card ${active ? 'is-active' : ''} ${isPlayingHere ? 'is-playing' : ''} is-${visualStatus}`}
+                                onClick={() => selectShot(shot)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    selectShot(shot);
+                                  }
+                                }}
+                              >
+                                <div className="video-strip-thumb">
+                                  {shot.startFrame?.url ? (
+                                    <img src={shot.startFrame.url} alt="" className="video-strip-img" />
+                                  ) : shot.clipUrl ? (
+                                    <video
+                                      src={`${shot.clipUrl}#t=0.5`}
+                                      muted
+                                      playsInline
+                                      preload="metadata"
+                                      className="video-strip-img"
+                                    />
+                                  ) : isSketching ? (
+                                    <div className="video-shimmer">
+                                      <Loader2 size={14} className="video-spin" />
+                                    </div>
+                                  ) : (
+                                    <div className="video-strip-empty">
+                                      <span>{String(shot.index + 1).padStart(2, '0')}</span>
+                                    </div>
+                                  )}
+                                  <span className="video-strip-num">{String(shot.index + 1).padStart(2, '0')}</span>
+                                  <span className="video-strip-dur">{(shot.endSec - shot.startSec).toFixed(1)}s</span>
+                                  {shot.approved && (
+                                    <Tooltip title="Locked shot">
+                                      <span className="video-strip-lock">
+                                        <Lock size={9} aria-hidden="true" />
+                                      </span>
+                                    </Tooltip>
+                                  )}
+                                  {shot.lipSync && (
+                                    <Tooltip title="Lip-synced vocals">
+                                      <span className="video-strip-sync">
+                                        <Mic size={10} aria-hidden="true" />
+                                      </span>
+                                    </Tooltip>
+                                  )}
+                                  <span className={`video-strip-dot is-${visualStatus}`} aria-hidden="true" />
+                                  {visualStatus === 'failed' && !busyShotIds.has(shot.id) && (
+                                    <Tooltip title="Retry failed shot" description={shot.error || undefined}>
+                                      <button
+                                        type="button"
+                                        className="video-strip-retry"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleRender({ shotId: shot.id });
+                                        }}
+                                        aria-label={`Retry Shot ${String(shot.index + 1).padStart(2, '0')}`}
+                                      >
+                                        <RefreshCw size={10} />
+                                      </button>
+                                    </Tooltip>
+                                  )}
+                                </div>
+                                <span className="video-strip-caption">
+                                  {visualStatus === 'failed' && shot.error ? shot.error : shot.prompt || 'Waiting for direction…'}
+                                </span>
                               </div>
-                              <span className="video-strip-caption">
-                                {visualStatus === 'failed' && shot.error ? shot.error : shot.prompt || 'Waiting for direction…'}
-                              </span>
-                            </div>
+                            </Tooltip>
                           );
                         })}
                       </div>
@@ -2828,28 +2823,29 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                               <p className="video-sb-prompt">{shot.prompt || 'Direction pending…'}</p>
                               <div className="video-sb-meta-row">
                                 <span className="video-sb-chip">{transitionLabel(shot.transition)}</span>
-                                <span
-                                  className={`video-sb-status is-${shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status}`}
-                                  title={shot.error || undefined}
-                                >
+                                <Tooltip title={shot.error || (shot.status === 'failed' ? 'Render failed' : 'Shot status')}>
                                   <span
-                                    className={`video-micro-ball is-${shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status}`}
-                                    aria-hidden="true"
-                                  />
-                                  <span>
-                                    {shot.status === 'failed'
-                                      ? 'Failed'
-                                      : shot.status === 'rendering' || shot.status === 'checking'
-                                        ? 'Rendering'
-                                        : shot.status === 'queued'
-                                          ? 'Queued'
-                                          : shot.clipUrl
-                                            ? 'Ready'
-                                            : shot.startFrame?.url
-                                              ? 'Sketched'
-                                              : 'Script'}
+                                    className={`video-sb-status is-${shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status}`}
+                                  >
+                                    <span
+                                      className={`video-micro-ball is-${shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      {shot.status === 'failed'
+                                        ? 'Failed'
+                                        : shot.status === 'rendering' || shot.status === 'checking'
+                                          ? 'Rendering'
+                                          : shot.status === 'queued'
+                                            ? 'Queued'
+                                            : shot.clipUrl
+                                              ? 'Ready'
+                                              : shot.startFrame?.url
+                                                ? 'Sketched'
+                                                : 'Script'}
+                                    </span>
                                   </span>
-                                </span>
+                                </Tooltip>
                               </div>
                               <div className="video-sb-card-actions" onClick={(e) => e.stopPropagation()}>
                                 <Tooltip title={shot.startFrame?.url ? 'Re-sketch Frame' : 'Sketch Frame'}>
@@ -3007,15 +3003,16 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                             <span className="video-step-label">{op.label}</span>
                             {op.detail && <span className="video-step-detail">{op.detail}</span>}
                             {op.status === 'running' && (
-                              <button
-                                type="button"
-                                className="video-op-cancel"
-                                onClick={() => void handleCancelOp(op)}
-                                title={`Stop ${op.label}`}
-                                aria-label={`Stop ${op.label}`}
-                              >
-                                <X size={10} />
-                              </button>
+                              <Tooltip title={`Stop ${op.label}`}>
+                                <button
+                                  type="button"
+                                  className="video-op-cancel"
+                                  onClick={() => void handleCancelOp(op)}
+                                  aria-label={`Stop ${op.label}`}
+                                >
+                                  <X size={10} />
+                                </button>
+                              </Tooltip>
                             )}
                           </li>
                         ))}
@@ -3079,19 +3076,9 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                   </div>
                 )}
 
-                {/* Clean Chat History */}
-                <div className="video-chat-body">
-                  {hiddenMessageCount > 0 && (
-                    <button
-                      type="button"
-                      className="video-earlier-btn"
-                      onClick={() => setShowAllMessages(true)}
-                    >
-                      Show {hiddenMessageCount} earlier messages
-                    </button>
-                  )}
-
-                  {visibleMessages.length === 0 ? (
+                {/* Clean Scrollable Chat History (app .scrollable convention) */}
+                <div ref={chatBodyRef} className="video-chat-body scrollable" aria-live="polite">
+                  {allMessages.length === 0 ? (
                     <div className="video-chat-empty">
                       <strong>Direct your music video</strong>
                       <p>
@@ -3099,7 +3086,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                       </p>
                     </div>
                   ) : (
-                    visibleMessages.map((m) => (
+                    allMessages.map((m) => (
                       <div key={m.id} className={`video-msg is-${m.role}`}>
                         <span className="video-msg-role">{m.role === 'user' ? 'You' : 'Director'}</span>
                         <p className="video-msg-text">{cleanMessage(m.text)}</p>
@@ -3179,20 +3166,22 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                           : 'Describe a style, setting, or story (optional)…'
                       }
                     />
-                    <button
-                      type="submit"
-                      className="video-send-btn"
-                      disabled={isPlanningFresh}
-                      aria-label={hasPlan ? 'Send message to Director' : 'Plan Storyboard'}
-                    >
-                      {isPlanning ? (
-                        <Loader2 size={14} className="video-spin" />
-                      ) : hasPlan ? (
-                        <Send size={14} />
-                      ) : (
-                        <Sparkles size={14} />
-                      )}
-                    </button>
+                    <Tooltip title={hasPlan ? 'Send to Director' : 'Plan Storyboard'} shortcut="Enter">
+                      <button
+                        type="submit"
+                        className="video-send-btn"
+                        disabled={isPlanningFresh}
+                        aria-label={hasPlan ? 'Send message to Director' : 'Plan Storyboard'}
+                      >
+                        {isPlanning ? (
+                          <Loader2 size={14} className="video-spin" />
+                        ) : hasPlan ? (
+                          <Send size={14} />
+                        ) : (
+                          <Sparkles size={14} />
+                        )}
+                      </button>
+                    </Tooltip>
                   </div>
                 </form>
               </div>
@@ -3654,16 +3643,16 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                             {(selectedShot.takes?.length ?? 0) > 1 && (
                               <div className="video-take-group" role="group" aria-label="Shot Takes">
                                 {selectedShot.takes!.map((tk, idx) => (
-                                  <button
-                                    key={tk.id}
-                                    type="button"
-                                    className="video-seg-btn"
-                                    aria-pressed={(selectedShot.activeTakeId ?? selectedShot.clipKey) === tk.id || selectedShot.clipUrl === tk.url}
-                                    onClick={() => void handleShotPatch(selectedShot.id, { activeTakeId: tk.id })}
-                                    title={`Take ${idx + 1} · ${tk.resolution}`}
-                                  >
-                                    T{idx + 1}
-                                  </button>
+                                  <Tooltip key={tk.id} title={`Take ${idx + 1}`} description={tk.resolution}>
+                                    <button
+                                      type="button"
+                                      className="video-seg-btn"
+                                      aria-pressed={(selectedShot.activeTakeId ?? selectedShot.clipKey) === tk.id || selectedShot.clipUrl === tk.url}
+                                      onClick={() => void handleShotPatch(selectedShot.id, { activeTakeId: tk.id })}
+                                    >
+                                      T{idx + 1}
+                                    </button>
+                                  </Tooltip>
                                 ))}
                               </div>
                             )}
@@ -3736,53 +3725,71 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                         )}
 
                         <div className="video-three-col">
-                          <label className="video-field">
+                          <div className="video-field">
                             <span>Source</span>
-                            <select
-                              name="shotMode"
-                              className="video-select"
+                            <Select
                               value={selectedShot.mode}
-                              onChange={(e) => void handleShotPatch(selectedShot.id, { mode: e.target.value as Mode })}
+                              onValueChange={(v) => void handleShotPatch(selectedShot.id, { mode: v as Mode })}
                             >
-                              <option value="image">Keyframe</option>
-                              <option value="refs">Refs</option>
-                              <option value="text">Prompt</option>
-                            </select>
-                          </label>
-                          <label className="video-field">
+                              <SelectTrigger className="video-select select-field-trigger" aria-label="Shot source">
+                                <span className="select-field-label">
+                                  {selectedShot.mode === 'image' ? 'Keyframe' : selectedShot.mode === 'refs' ? 'Refs' : 'Prompt'}
+                                </span>
+                                <ChevronDown size={11} aria-hidden="true" />
+                              </SelectTrigger>
+                              <SelectContent sheetTitle="SHOT SOURCE">
+                                <SelectItem value="image">Keyframe</SelectItem>
+                                <SelectItem value="refs">Refs</SelectItem>
+                                <SelectItem value="text">Prompt</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          <div className="video-field">
                             <span>Cut</span>
-                            <select
-                              name="shotTransition"
-                              className="video-select"
+                            <Select
                               value={selectedShot.transition}
-                              onChange={(e) =>
-                                void handleShotPatch(selectedShot.id, { transition: e.target.value as Transition })
+                              onValueChange={(v) =>
+                                void handleShotPatch(selectedShot.id, { transition: v as Transition })
                               }
                             >
-                              {TRANSITIONS.map((tx) => (
-                                <option key={tx.value} value={tx.value}>
-                                  {tx.label}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="video-field">
+                              <SelectTrigger className="video-select select-field-trigger" aria-label="Shot transition">
+                                <span className="select-field-label">
+                                  {TRANSITIONS.find((tx) => tx.value === selectedShot.transition)?.label ?? selectedShot.transition}
+                                </span>
+                                <ChevronDown size={11} aria-hidden="true" />
+                              </SelectTrigger>
+                              <SelectContent sheetTitle="SHOT TRANSITION">
+                                {TRANSITIONS.map((tx) => (
+                                  <SelectItem key={tx.value} value={tx.value}>
+                                    {tx.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          <div className="video-field">
                             <span>Beat</span>
-                            <select
-                              name="shotAccent"
-                              className="video-select"
+                            <Select
                               value={selectedShot.accent}
-                              onChange={(e) =>
-                                void handleShotPatch(selectedShot.id, { accent: e.target.value as Accent })
+                              onValueChange={(v) =>
+                                void handleShotPatch(selectedShot.id, { accent: v as Accent })
                               }
                             >
-                              {ACCENTS.map((ac) => (
-                                <option key={ac.value} value={ac.value}>
-                                  {ac.label}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                              <SelectTrigger className="video-select select-field-trigger" aria-label="Beat accent">
+                                <span className="select-field-label">
+                                  {ACCENTS.find((ac) => ac.value === selectedShot.accent)?.label ?? selectedShot.accent}
+                                </span>
+                                <ChevronDown size={11} aria-hidden="true" />
+                              </SelectTrigger>
+                              <SelectContent sheetTitle="BEAT ACCENT">
+                                {ACCENTS.map((ac) => (
+                                  <SelectItem key={ac.value} value={ac.value}>
+                                    {ac.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
                         </div>
                       </div>
                     )}
@@ -3792,13 +3799,13 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                       <div className="video-shot-pane">
                         {selectedShot.clipUrl ? (
                           <form
-                            className="video-clip-edit-pane"
+                            className="video-clip-edit-stack"
                             onSubmit={(e) => {
                               e.preventDefault();
                               void handleEditClip();
                             }}
                           >
-                            <div className="video-edit-kind-row" role="radiogroup" aria-label="Edit mode">
+                            <div className="video-edit-mode-grid" role="radiogroup" aria-label="Edit mode">
                               {EDIT_KINDS.map((k) => (
                                 <button
                                   key={k.value}
@@ -3890,29 +3897,40 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                     const bound = Boolean(selectedShot?.assetIds.includes(asset.id));
                     return (
                       <div key={asset.id} className={`video-asset-card ${bound ? 'is-bound' : ''}`}>
-                        <img
-                          src={asset.url}
-                          alt={asset.label}
-                          className="video-asset-img"
+                        <button
+                          type="button"
+                          className="video-asset-img-btn"
                           onClick={() => selectedShot && toggleAssetOnShot(asset.id)}
-                        />
+                          aria-label={bound ? `Unbind ${asset.label} from shot` : `Attach ${asset.label} to shot`}
+                          aria-pressed={bound}
+                        >
+                          <img
+                            src={asset.url}
+                            alt={asset.label}
+                            className="video-asset-img"
+                          />
+                        </button>
                         <div className="video-asset-meta">
-                          <span title={asset.label}>{asset.label}</span>
-                          <button
-                            type="button"
-                            className="video-clear-btn"
-                            onClick={async () => {
-                              try {
-                                const next = await removeAsset(song.id, asset.id);
-                                applyWip(next);
-                              } catch (err: any) {
-                                toast.error(err?.message || 'Could not remove reference');
-                              }
-                            }}
-                            aria-label={`Remove ${asset.label}`}
-                          >
-                            <Trash2 size={11} />
-                          </button>
+                          <Tooltip title={asset.label}>
+                            <span>{asset.label}</span>
+                          </Tooltip>
+                          <Tooltip title={`Remove ${asset.label}`}>
+                            <button
+                              type="button"
+                              className="video-clear-btn"
+                              onClick={async () => {
+                                try {
+                                  const next = await removeAsset(song.id, asset.id);
+                                  applyWip(next);
+                                } catch (err: any) {
+                                  toast.error(err?.message || 'Could not remove reference');
+                                }
+                              }}
+                              aria-label={`Remove ${asset.label}`}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </Tooltip>
                         </div>
                       </div>
                     );
@@ -3929,17 +3947,29 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                         onChange={(e) => setNewAssetLabel(e.target.value)}
                         placeholder="Name (e.g. Lead Singer)"
                       />
-                      <select
-                        name="assetRole"
-                        className="video-select"
+                      <Select
                         value={newAssetRole}
-                        onChange={(e) => setNewAssetRole(e.target.value as Asset['role'])}
+                        onValueChange={(v) => setNewAssetRole(v as Asset['role'])}
                       >
-                        <option value="character">Character</option>
-                        <option value="world">Location</option>
-                        <option value="style">Style</option>
-                        <option value="prop">Prop</option>
-                      </select>
+                        <SelectTrigger className="video-select select-field-trigger" aria-label="Reference role">
+                          <span className="select-field-label">
+                            {newAssetRole === 'character'
+                              ? 'Character'
+                              : newAssetRole === 'world'
+                                ? 'Location'
+                                : newAssetRole === 'style'
+                                  ? 'Style'
+                                  : 'Prop'}
+                          </span>
+                          <ChevronDown size={11} aria-hidden="true" />
+                        </SelectTrigger>
+                        <SelectContent sheetTitle="REFERENCE ROLE">
+                          <SelectItem value="character">Character</SelectItem>
+                          <SelectItem value="world">Location</SelectItem>
+                          <SelectItem value="style">Style</SelectItem>
+                          <SelectItem value="prop">Prop</SelectItem>
+                        </SelectContent>
+                      </Select>
                     </div>
                     <textarea
                       name="assetPrompt"
@@ -3976,41 +4006,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
           </aside>
         </div>
       )}
-
-      {/* Subtle Brand Attribution Footer */}
-      <footer className="video-attribution" aria-label="Video engine">
-        <span className="video-attribution-text">Powered by</span>
-        <a
-          href="https://ltx.io"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="video-attribution-brand"
-          aria-label="LTX 2.5 by Lightricks"
-        >
-          <span className="video-attribution-model">LTX 2.5</span>
-          <span className="video-attribution-sep" aria-hidden="true">·</span>
-          <svg
-            className="video-attribution-logo"
-            viewBox="0 0 142 31"
-            fill="none"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <path d="M101.048 14.5365C101.099 14.5431 101.153 14.5266 101.194 14.4903C101.235 14.454 101.258 14.4045 101.261 14.3484L101.334 12.474C101.344 12.2265 101.178 12.012 100.946 11.9691C99.1707 11.6259 97.5513 12.4839 96.7273 13.9095V12.6918C96.7273 12.4179 96.5141 12.1968 96.2501 12.1968H94.7516C94.4875 12.1968 94.2744 12.4179 94.2744 12.6918V24.2483C94.2744 24.5222 94.4875 24.7433 94.7516 24.7433H96.2501C96.5141 24.7433 96.7273 24.5222 96.7273 24.2483V18.4469C96.7273 17.1236 97.0136 16.1403 97.5799 15.5199C98.4071 14.6091 99.9215 14.4078 101.048 14.5365Z" fill="currentColor" />
-            <path d="M51.149 24.7465C50.8849 24.7465 50.6718 24.5254 50.6718 24.2515V12.695C50.6718 12.4211 50.8849 12.2 51.149 12.2H52.6475C52.9115 12.2 53.1247 12.4211 53.1247 12.695V24.2515C53.1247 24.5254 52.9115 24.7465 52.6475 24.7465H51.149ZM51.8966 9.59631C50.9804 9.59631 50.2327 8.81422 50.2327 7.86712C50.2327 6.92003 50.9836 6.13794 51.8966 6.13794C52.8161 6.13794 53.5638 6.92663 53.5638 7.86712C53.5606 8.81752 52.8066 9.59631 51.8966 9.59631Z" fill="currentColor" />
-            <path d="M103.914 24.7465C103.65 24.7465 103.437 24.5254 103.437 24.2515V12.695C103.437 12.4211 103.65 12.2 103.914 12.2H105.413C105.677 12.2 105.89 12.4211 105.89 12.695V24.2515C105.89 24.5254 105.677 24.7465 105.413 24.7465H103.914Z" fill="currentColor" />
-            <path d="M128.88 24.7465C128.743 24.7465 128.615 24.6871 128.523 24.5815L123.277 18.4963V24.2515C123.277 24.5254 123.064 24.7465 122.8 24.7465H121.301C121.037 24.7465 120.824 24.5254 120.824 24.2515V6.59659C120.824 6.3227 121.037 6.1016 121.301 6.1016H122.8C123.064 6.1016 123.277 6.3227 123.277 6.59659V17.4238L128.126 12.3716C128.215 12.2792 128.335 12.2264 128.463 12.2264H131.212C131.288 12.2264 131.358 12.2759 131.387 12.3485C131.415 12.4244 131.399 12.5069 131.342 12.563L126.026 17.9287L131.841 24.4132C131.892 24.4693 131.908 24.5551 131.876 24.6277C131.848 24.7003 131.778 24.7465 131.702 24.7465H128.88Z" fill="currentColor" />
-            <path d="M80.1866 24.7465C79.9225 24.7465 79.7094 24.5254 79.7094 24.2515V17.3545C79.7094 15.5395 78.8504 14.2756 77.091 14.2756C74.8671 14.2756 73.8713 15.9553 73.8713 18.2917V24.2515C73.8713 24.5254 73.6582 24.7465 73.3941 24.7465H71.8956C71.6316 24.7465 71.4184 24.5254 71.4184 24.2515V6.59659C71.4184 6.3227 71.6316 6.1016 71.8956 6.1016H73.3941C73.6582 6.1016 73.8713 6.3227 73.8713 6.59659V13.8862C74.6158 12.5267 76.2225 11.8832 77.7432 11.8832C80.3711 11.8832 82.1591 13.6091 82.1591 16.6978V24.2482C82.1591 24.5221 81.946 24.7432 81.6819 24.7432H80.1866V24.7465Z" fill="currentColor" />
-            <path d="M38.5249 24.7465C38.2608 24.7465 38.0476 24.5254 38.0476 24.2515V6.59659C38.0476 6.3227 38.2608 6.1016 38.5249 6.1016H40.1729C40.4369 6.1016 40.6501 6.3227 40.6501 6.59659V22.2022H48.3366C48.6007 22.2022 48.8138 22.4233 48.8138 22.6972V24.2515C48.8138 24.5254 48.6007 24.7465 48.3366 24.7465H38.5249Z" fill="currentColor" />
-            <path d="M118.721 22.7302C118.813 22.8226 118.861 22.9513 118.861 23.0866C118.858 23.2186 118.804 23.3473 118.711 23.4397C117.544 24.5881 116.099 25.0798 114.4 25.0798C110.777 25.0798 108.076 22.5355 108.076 18.5458C108.076 14.7443 110.564 11.9327 114.4 11.9327C116.033 11.9327 117.537 12.4607 118.74 13.6091C118.839 13.7048 118.896 13.8368 118.896 13.9754C118.893 14.114 118.839 14.246 118.74 14.3417L117.668 15.3548C117.49 15.5231 117.219 15.5297 117.035 15.368C116.297 14.7179 115.333 14.3186 114.302 14.3186C111.922 14.3186 110.678 16.3118 110.678 18.5953C110.678 20.8261 112.129 22.6906 114.426 22.6906C115.368 22.6906 116.284 22.3639 117.012 21.6874C117.114 21.5983 117.194 21.5257 117.362 21.5257C117.496 21.5257 117.614 21.5818 117.7 21.6709L118.721 22.7302Z" fill="currentColor" />
-            <path d="M135.472 15.5528C135.472 14.8862 136.13 14.2724 137.371 14.2724C138.227 14.2724 139.019 14.642 139.608 15.1799C139.776 15.335 140.031 15.3482 140.212 15.203L141.297 14.3516C141.402 14.2691 141.469 14.147 141.485 14.0117C141.501 13.8764 141.459 13.7411 141.373 13.6388C140.47 12.53 139.168 11.8865 137.501 11.8865C135.052 11.8865 132.875 13.2923 132.875 15.8102C132.875 16.9949 133.416 18.338 135.211 18.9815C137.04 19.6382 139.391 19.6415 139.391 21.2057C139.391 22.2056 138.198 22.6709 137.075 22.6709C136.197 22.6709 135.157 22.2617 134.431 21.539C134.256 21.3641 133.986 21.3542 133.798 21.5126L132.77 22.3904C132.672 22.4762 132.608 22.5983 132.599 22.7336C132.589 22.8689 132.63 23.0009 132.716 23.0999C133.744 24.3043 135.246 25.0765 137.05 25.0765C139.639 25.0765 142 23.7731 142 21.0869C141.997 16.193 135.472 18.2027 135.472 15.5528Z" fill="currentColor" />
-            <path d="M88.7576 20.9747C88.7417 20.6414 88.7321 20.2982 88.7321 19.9517V14.4507H91.4937C91.7577 14.4507 91.9709 14.2296 91.9709 13.9557V12.7149C91.9709 12.441 91.7577 12.2199 91.4937 12.2199H88.7321V9.2499C88.7321 8.976 88.519 8.75491 88.2549 8.75491H86.7564C86.4924 8.75491 86.2792 8.976 86.2792 9.2499V12.2199H84.1444C83.8803 12.2199 83.6672 12.441 83.6672 12.7149V13.9557C83.6672 14.2296 83.8803 14.4507 84.1444 14.4507H86.2792V20.7866C86.2792 22.3145 86.3301 23.5487 87.3418 24.3605C88.484 25.2779 90.6379 25.2086 91.7387 24.7697C91.9232 24.6971 92.0441 24.5123 92.0441 24.3077V22.6478C92.0441 22.5818 92.0123 22.5224 91.9614 22.4861C91.9105 22.4498 91.8468 22.4399 91.7864 22.463C90.2656 23.0372 88.8467 22.7468 88.7576 20.9747Z" fill="currentColor" />
-            <path d="M66.4171 12.2C66.1531 12.2 65.9399 12.4211 65.9399 12.695V13.8368C65.0077 12.5663 63.3565 11.8865 61.8421 11.8865C58.0784 11.8865 55.6923 14.7971 55.6923 18.4733C55.6923 22.166 58.3011 24.9049 61.8421 24.9049C63.4329 24.9049 65.0332 24.2515 65.9399 22.8359C65.9399 24.5716 66.4076 28.6141 61.7403 28.6141C60.2577 28.6405 58.8451 28.0564 57.7921 27.0202C57.6966 26.9245 57.563 26.875 57.4326 26.8849C57.3021 26.8948 57.1749 26.9608 57.0921 27.0697L56.1186 28.3303C55.9563 28.5382 55.985 28.8451 56.1822 29.0167C57.6266 30.2839 59.2874 31 61.7912 31C65.6154 31 68.3928 28.459 68.3928 24.5452V12.6983C68.3928 12.4244 68.1797 12.2033 67.9156 12.2033H66.4171V12.2ZM62.1157 22.5158C59.7232 22.5158 58.2916 20.8922 58.2916 18.4733C58.2916 15.9026 59.8759 14.2724 62.1157 14.2724C64.3682 14.2724 65.9399 15.9158 65.9399 18.4733C65.9399 20.8922 64.5114 22.5158 62.1157 22.5158Z" fill="currentColor" />
-            <path d="M104.662 9.59631C103.746 9.59631 102.998 8.81422 102.998 7.86712C102.998 6.92003 103.749 6.13794 104.662 6.13794C105.581 6.13794 106.329 6.92663 106.329 7.86712C106.329 8.81752 105.575 9.59631 104.662 9.59631Z" fill="currentColor" />
-            <path d="M22.8177 17.1038C22.8209 17.1038 22.8209 17.1038 22.8177 17.1038C23.5177 15.5297 24.0235 14.0381 24.2176 12.7874C24.4658 11.1902 24.2271 9.92964 23.5049 9.03864C22.6396 7.96945 21.2906 7.67245 19.9448 7.66255C18.9554 7.66255 17.7973 7.83415 16.5597 8.12455C15.688 4.77177 13.9 0 10.5403 0C6.66207 0 3.58237 6.86726 1.78164 12.9095C1.11989 15.1304 0 19.5458 0 21.7139C0 26.8321 4.04687 30.9967 9.01956 30.9967C14.6508 30.9967 25.4234 27.3799 25.4234 21.7139C25.4234 19.9649 24.3989 18.4172 22.8177 17.1038ZM19.9385 9.71514C20.6384 9.72174 21.5865 9.81414 22.016 10.3883C22.4073 10.9097 22.3692 11.804 22.2673 12.4607C22.0892 13.6157 21.6279 14.8829 21.1761 15.9488C20.1103 15.2954 18.9204 14.7179 17.6764 14.2361C17.5142 12.8798 17.2978 11.4806 17.0179 10.1177C18.0996 9.86364 19.0986 9.71514 19.9385 9.71514ZM17.9023 16.5164C18.7422 16.8827 19.5376 17.2853 20.3203 17.7737C19.6553 19.0871 18.8759 20.4236 18.055 21.6842C18.1059 20.3543 18.0678 18.5393 17.9023 16.5164ZM15.5989 13.5233C13.7886 12.9821 11.9815 12.629 10.4099 12.4937C11.9402 11.7776 13.5627 11.1341 15.1121 10.6424C15.303 11.5895 15.4653 12.5597 15.5989 13.5233ZM5.03314 9.41814C6.84341 4.80477 8.90821 2.05259 10.553 2.05259C12.6624 2.05259 14.1004 6.53726 14.654 8.64925C12.6051 9.28614 10.4481 10.1771 8.50098 11.1605C6.58889 12.1208 4.67045 13.4045 3.37239 14.4836C3.77963 12.8402 4.63863 10.4312 5.03314 9.41814ZM8.97184 28.9441C5.10949 28.9177 1.97889 25.6837 1.97889 21.7139C1.97889 17.7242 5.13813 14.4803 9.02274 14.4803C11.0207 14.4803 13.515 14.9522 15.863 15.7343C16.1207 18.3809 16.1716 20.8064 16.0411 22.3475C15.7103 26.2249 12.4079 28.9342 8.97184 28.9441ZM18.3286 26.7199C17.5714 27.0697 16.7697 27.3865 15.9457 27.6637C17.9373 25.5484 20.2344 22.2221 21.9174 18.9749C22.9068 19.8824 23.4445 20.8196 23.4445 21.7139C23.4477 23.3936 21.5801 25.2184 18.3286 26.7199Z" fill="currentColor" />
-          </svg>
-        </a>
-      </footer>
 
       {/* Mobile Bottom Focus Switcher (matches Rawchunks Editor responsive pattern) */}
       <nav className="video-mobile-nav" aria-label="Studio Views">
@@ -4101,7 +4096,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                   );
                 })}
               </div>
-              <div className="video-upscale-actions">
+              <div className="modal-footer-row video-upscale-actions">
                 <Button variant="ghost" size="sm" onClick={() => setUpscaleDialog(null)}>
                   Cancel
                 </Button>
@@ -4120,20 +4115,49 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         })()}
       </Modal>
 
-      {/* Native <dialog> Full-Viewport Cinema Expand Viewer (modern-web-guidance dialog pattern) */}
-      <dialog
-        ref={cinemaDialogRef}
-        className="video-cinema-dialog"
-        aria-labelledby={`${baseId}-cinema-title`}
-        {...({ closedby: 'any' } as any)}
+      {/* Destructive Discard Draft Confirmation Modal */}
+      <Modal
+        isOpen={discardConfirmOpen}
+        onClose={() => setDiscardConfirmOpen(false)}
+        title="DISCARD VIDEO DRAFT"
+        size="sm"
+        role="alertdialog"
       >
-        <div className="video-cinema-shell">
-          <div className="video-cinema-head">
-            <h2 id={`${baseId}-cinema-title`} className="video-cinema-title">
-              {song.title}
-              {selectedShot && stageView === 'shot' ? ` · Shot ${String(selectedShot.index + 1).padStart(2, '0')}` : ''}
-            </h2>
-            <div className="video-cinema-head-actions">
+        <div className="modal-confirm-body">
+          <p className="modal-confirm-text">
+            Clear the current storyboard, sketches, and uncommitted video cuts for{' '}
+            <strong>{song.title}</strong>? This cannot be undone.
+          </p>
+          <div className="modal-footer-row">
+            <Button variant="ghost" size="sm" onClick={() => setDiscardConfirmOpen(false)} disabled={busySaving}>
+              CANCEL
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={busySaving}
+              onClick={() => {
+                setDiscardConfirmOpen(false);
+                void handleDiscard();
+              }}
+            >
+              DISCARD DRAFT
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Standardized Cinema Expand Viewer Modal */}
+      <Modal
+        isOpen={cinemaOpen}
+        onClose={() => setCinemaOpen(false)}
+        title={`${song.title}${selectedShot && stageView === 'shot' ? ` · Shot ${String(selectedShot.index + 1).padStart(2, '0')}` : ''}`}
+        size="xl"
+        className="video-cinema-modal"
+      >
+        <div ref={cinemaShellRef} className="video-cinema-shell">
+          <div className="video-cinema-head-actions">
+            <Tooltip title={isNativeFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}>
               <button
                 type="button"
                 className="video-mini-btn"
@@ -4143,24 +4167,26 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                 {isNativeFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                 <span>{isNativeFullscreen ? 'Window' : 'Fullscreen'}</span>
               </button>
-              <button
-                type="button"
-                className="video-mini-btn"
-                autoFocus
-                onClick={() => setCinemaOpen(false)}
-                aria-label="Close expanded video"
-              >
-                <X size={13} />
-                <span>Close</span>
-              </button>
-            </div>
+            </Tooltip>
           </div>
 
-          <div className="video-cinema-stage" onClick={togglePlay}>
+          <div
+            className="video-cinema-stage"
+            role="button"
+            tabIndex={0}
+            aria-label={playing ? 'Pause cinema playback' : 'Play cinema playback'}
+            onClick={togglePlay}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                togglePlay();
+              }
+            }}
+          >
             {stageShot?.startFrame?.url ? (
               <img src={stageShot.startFrame.url} alt={song.title} className="video-player-backdrop" />
             ) : (
-              <img src={song.image || '/favicon.svg'} alt={song.title} className="video-stage-cover" />
+              <img src={song.image || '/branding/mark.svg'} alt={song.title} className="video-stage-cover" />
             )}
 
             <video
@@ -4184,21 +4210,27 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
           <div className="video-cinema-foot">
             <div className={`editor-transport-deck ${playing ? 'is-playing' : ''}`}>
               <div className="editor-transport-controls">
-                <button type="button" className="editor-transport-btn" onClick={handleReturnToZero} aria-label="Back to start">
-                  <SkipBack size={12} />
-                </button>
-                <button
-                  type="button"
-                  className={`editor-transport-play-btn ${playing ? 'active' : ''}`}
-                  onClick={togglePlay}
-                  aria-label={playing ? 'Pause' : 'Play'}
-                >
-                  {playing ? <Pause size={13} /> : <Play size={13} />}
-                  <span className="editor-transport-play-label">{playing ? 'PAUSE' : 'PLAY'}</span>
-                </button>
-                <button type="button" className="editor-transport-btn" onClick={handleStop} aria-label="Stop">
-                  <Square size={11} />
-                </button>
+                <Tooltip title="Back to Start">
+                  <button type="button" className="editor-transport-btn" onClick={handleReturnToZero} aria-label="Back to start">
+                    <SkipBack size={12} />
+                  </button>
+                </Tooltip>
+                <Tooltip title={playing ? 'Pause' : 'Play'} shortcut="Space">
+                  <button
+                    type="button"
+                    className={`editor-transport-play-btn ${playing ? 'active' : ''}`}
+                    onClick={togglePlay}
+                    aria-label={playing ? 'Pause' : 'Play'}
+                  >
+                    {playing ? <Pause size={13} /> : <Play size={13} />}
+                    <span className="editor-transport-play-label">{playing ? 'PAUSE' : 'PLAY'}</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Stop">
+                  <button type="button" className="editor-transport-btn" onClick={handleStop} aria-label="Stop">
+                    <Square size={11} />
+                  </button>
+                </Tooltip>
               </div>
               <div className={`editor-header-time ${playing ? 'playing' : ''}`}>
                 <span className="editor-header-time-current">{formatClock(displayTime)}</span>
@@ -4223,7 +4255,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
             </div>
           </div>
         </div>
-      </dialog>
+      </Modal>
     </div>
   );
 };
