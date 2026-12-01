@@ -123,6 +123,7 @@
     min-width: var(--header-btn-h) !important;
     max-width: none !important;
     padding: var(--header-btn-pad) !important;
+    gap: 6px !important;
   }
 
   .btn-ghost.connect .connect-address,
@@ -175,27 +176,21 @@
   }
 
   .player-skip-btn {
-    width: 28px !important;
-    min-width: 28px !important;
-    padding: 0 !important;
-  }
-
-  .player-play-btn {
     width: 34px !important;
     min-width: 34px !important;
     padding: 0 !important;
   }
 
-  .player-queue-btn {
-    width: 30px !important;
-    min-width: 30px !important;
+  .player-play-btn {
+    width: 40px !important;
+    min-width: 40px !important;
     padding: 0 !important;
   }
 
-  .player-queue-drawer {
-    width: min(320px, calc(100vw - 16px));
-    right: -4px;
-    max-height: min(380px, 58dvh);
+  .player-queue-btn {
+    width: 36px !important;
+    min-width: 36px !important;
+    padding: 0 !important;
   }
 
   /* Market & Profile */
@@ -207,82 +202,22 @@
 
   .market-filter-bar {
     padding: clamp(6px, 1.5vw, 10px);
-    gap: 5px;
+    gap: 8px;
     flex-wrap: nowrap;
-    justify-content: flex-start;
+    justify-content: space-between;
   }
 
   .market-filter-search {
     display: flex !important;
-    transition: flex 0.18s ease, width 0.18s ease, padding 0.18s ease;
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    padding: 0 8px !important;
   }
 
-  .market-filter-search:not(.expanded) {
-    width: var(--btn-h-sm);
-    min-width: var(--btn-h-sm);
-    flex: 0 0 var(--btn-h-sm);
-    padding: 0;
-    justify-content: center;
-  }
-
-  .market-filter-search:not(.expanded) .market-search-input,
-  .market-filter-search:not(.expanded) .market-filter-clear-btn {
-    display: none;
-  }
-
-  .market-filter-search.expanded {
-    flex: 1 1 auto;
-    min-width: 0;
-    padding: 0 8px;
-  }
-
-  .market-filter-search.expanded .market-search-input {
-    display: block;
-    width: 100%;
-    min-width: 0;
-  }
-
-  .market-filter-bar.search-open .market-filter-selects {
-    flex: 0 0 auto;
-  }
-
-  .market-filter-selects {
-    flex-wrap: nowrap;
-    gap: 5px;
-    flex: 1 1 auto;
-    justify-content: flex-start;
-  }
-
-  .market-filter-bar .market-select-wrap {
-    position: static;
-    flex: 0 0 auto;
-  }
-
-  .market-filter-bar .market-popover-menu {
-    left: 0 !important;
-    right: 0 !important;
+  .market-filter-search .market-search-input {
+    display: block !important;
     width: 100% !important;
     min-width: 0 !important;
-    max-width: 100% !important;
-    box-sizing: border-box;
-  }
-
-  .market-popover-trigger {
-    width: var(--btn-h-sm);
-    min-width: var(--btn-h-sm);
-    padding: 0;
-    justify-content: center;
-  }
-
-  .market-popover-trigger-label,
-  .market-popover-chevron,
-  .market-clear-all-btn,
-  .market-active-pills {
-    display: none !important;
-  }
-
-  .market-order-toggle {
-    margin-left: auto;
   }
 
   .market-toolbar-top {
@@ -713,29 +648,35 @@
 }
 
 /* ==========================================================================
-   TOUCH TARGET FLOOR (COARSE POINTERS)
+   TOUCH TARGET FLOOR (COARSE POINTERS — WCAG 2.2 AA >= 44px)
    ========================================================================== */
 @media (pointer: coarse) {
+  :root {
+    --header-height: 54px;
+    --header-btn-h: 44px;
+    --player-height: 62px;
+  }
 
   .header-brand,
   .service-nav-btn,
-  .player-controls .btn {
-    min-height: 44px;
+  .player-controls .btn-base,
+  .player-skip-btn,
+  .player-play-btn,
+  .player-queue-btn {
+    min-height: 44px !important;
+    min-width: 44px !important;
   }
 
   .connect,
   .tw-connect-wallet,
   .session-trigger-btn {
-    height: 30px !important;
-    min-height: 30px !important;
-  }
-
-  .editor-transport-btn,
-  .editor-transport-play-btn {
-    min-height: 26px;
+    height: 44px !important;
+    min-height: 44px !important;
   }
 
   .player-scrubber {
-    height: 3px;
+    height: 28px;
+    margin-top: -24px;
+    margin-bottom: 0;
   }
 }

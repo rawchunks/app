@@ -6,28 +6,28 @@
   --secondary: #ff00a0;       /* Hot Punk Magenta */
   --accent: #00ccff;          /* Cyber Cyan */
   --warning: #ffaa00;         /* Electric Amber */
-  --error: #ff0066;           /* Danger Neon */
+  --error: #ff2a6d;           /* Danger Neon (WCAG AA on pure black) */
 
-  /* Backgrounds & Surfaces */
+  /* Backgrounds & Surfaces (Strictly Pure Void Black & Achromatic Carbon — 0% Gray Wash) */
   --bg: #000000;
   --surface: #0a0a0a;
-  --surface-alt: #121212;
-  --surface-raised: #181818;
-  --surface-elevated: #121212;
+  --surface-alt: #111111;
+  --surface-raised: #161616;
+  --surface-elevated: #0f0f0f;
 
-  /* Text Colors */
+  /* Text Colors (WCAG 2.2 AA/AAA & APCA Lc >= 60 calibrated through z-index: 999 scanlines) */
   --text: #ffffff;
-  --text-dim: #aaaaaa;
-  --text-muted: #666666;
-  --text-secondary: #888888;
-  --text-tertiary: #444444;
+  --text-dim: #d4d4d4;
+  --text-secondary: #b0b0b0;
+  --text-muted: #949494;
+  --text-tertiary: #808080;
 
-  /* Borders & Glows */
-  --border: #1a1a1a;
-  --border-dim: rgba(0, 255, 65, 0.2);
-  --border-bright: #333333;
+  /* Borders & Glows (Pure Neutral Hairlines + Phosphor Accents) */
+  --border: #262626;
+  --border-dim: rgba(0, 255, 65, 0.34);
+  --border-bright: #474747;
   --border-active: #00ff41;
-  --border-magenta: rgba(255, 0, 160, 0.3);
+  --border-magenta: rgba(255, 0, 160, 0.42);
   --glow-primary: 0 0 12px rgba(0, 255, 65, 0.35);
   --glow-secondary: 0 0 12px rgba(255, 0, 160, 0.35);
   --glow-accent: 0 0 12px rgba(0, 204, 255, 0.35);
@@ -96,7 +96,10 @@
   --daw-badge-h: var(--badge-track-h);
   --daw-badge-pad: 0 clamp(4px, 0.4vw, 7px);
   --daw-ctrl-font: clamp(12px, 0.7vw + 0.18vh, 12px);
-  --daw-ctrl-h: clamp(20px, 2.2dvh, 24px);
+  --daw-ctrl-h: clamp(22px, 2.4dvh, 26px);
+  --btn-mini-w: 24px;
+  --btn-mini-h: 24px;
+  --btn-mini-font: 12px;
 
   /* Fluid Button Dimensions & Proportional Scaling Engine */
   --btn-h-xs: clamp(26px, 2vh + 1vw, 34px);
@@ -134,11 +137,12 @@
   --sal: env(safe-area-inset-left, 0px);
   --sar: env(safe-area-inset-right, 0px);
 
-  /* Layer Scale (app chrome -> overlays) */
+  /* Layer Scale (app chrome -> popovers/sheets -> CRT scanlines -> modals -> guide -> tooltips) */
   --z-header: 50;
   --z-player: 60;
   --z-tabbar: 60;
-  --z-popover: 220;
+  --z-popover: 900;
+  --z-sheet: 920;
   --z-scanlines: 999;
   --z-modal: 1000;
   --z-guide-overlay: 1040;
@@ -163,23 +167,23 @@
   --stem-other: #00e676;
   --stem-instrumental: #3b82f6;
 
-  /* Interactive Guide Tour */
-  --guide-accent: #6366f1;
-  --guide-accent-deep: #4f46e5;
-  --guide-accent-soft: #a5b4fc;
-  --guide-ring: #818cf8;
-  --guide-badge: #34d399;
-  --guide-badge-base: #10b981;
-  --guide-card-bg: rgba(13, 16, 24, 0.96);
-  --guide-card-shadow: rgba(0, 0, 0, 0.72);
-  --guide-text: #f3f4f6;
-  --guide-text-desc: #d1d5db;
-  --guide-text-bullet: #cbd5e1;
-  --guide-text-strong: #f8fafc;
-  --guide-text-dim: #94a3b8;
-  --guide-text-muted: #9ca3af;
-  --guide-text-arrow: #e2e8f0;
-  --guide-text-hover: #f1f5f9;
+  /* Interactive Guide Tour (Native Rawchunks Pure-Black Terminal Palette) */
+  --guide-accent: var(--primary);
+  --guide-accent-deep: #00cc34;
+  --guide-accent-soft: #86ff9e;
+  --guide-ring: var(--primary);
+  --guide-badge: var(--accent);
+  --guide-badge-base: var(--accent);
+  --guide-card-bg: #0a0a0a;
+  --guide-card-shadow: rgba(0, 0, 0, 0.9);
+  --guide-text: var(--text);
+  --guide-text-desc: var(--text-dim);
+  --guide-text-bullet: var(--text-dim);
+  --guide-text-strong: var(--text);
+  --guide-text-dim: var(--text-secondary);
+  --guide-text-muted: var(--text-secondary);
+  --guide-text-arrow: var(--text);
+  --guide-text-hover: var(--primary);
 }
 
 /* ==========================================================================

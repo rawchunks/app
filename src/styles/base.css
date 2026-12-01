@@ -126,5 +126,52 @@ button, input, textarea, select {
   font-family: inherit;
   font-size: inherit;
   color: inherit;
+}
+
+:where(a, button, input, textarea, select, summary, [tabindex], [role="button"], [role="slider"]):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+:where(button, input, textarea, select):focus:not(:focus-visible) {
   outline: none;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.spin-icon {
+  animation: rawchunks-spin 0.9s linear infinite;
+}
+
+@keyframes rawchunks-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (forced-colors: active) {
+  :where(a, button, input, textarea, select, [tabindex]):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .panel,
+  .panel-elevated,
+  .modal-inner-card {
+    border: 1px solid CanvasText;
+  }
+}
+
+html {
+  color-scheme: dark;
 }
