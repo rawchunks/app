@@ -192,7 +192,9 @@
   white-space: nowrap;
 }
 
-.video-seg-btn[aria-pressed='true'] {
+.video-seg-btn[aria-pressed='true'],
+.video-seg-btn[aria-checked='true'],
+.video-seg-btn.active {
   background: color-mix(in srgb, var(--primary) 16%, transparent);
   border-color: color-mix(in srgb, var(--primary) 65%, transparent);
   color: var(--primary);
@@ -234,7 +236,8 @@
 .video-stop-btn {
   background: var(--error);
   border: 1px solid var(--error);
-  color: var(--text);
+  color: #000000;
+  font-weight: 800;
 }
 
 .video-mini-btn {
@@ -242,6 +245,12 @@
   background: var(--surface-alt);
   border: 1px solid var(--border-bright);
   color: var(--text);
+}
+
+.video-mini-btn.active {
+  background: color-mix(in srgb, var(--primary) 16%, transparent);
+  border-color: var(--primary);
+  color: var(--primary);
 }
 
 .video-icon-btn {
@@ -1610,15 +1619,18 @@
   overflow: hidden;
 }
 
-/* Chat Feed & Composer */
+/* Chat Feed & Composer (App-Standard Scrollable Container) */
 .video-chat-body {
   flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  gap: 6px;
-  overflow: hidden;
+  gap: 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 4px;
 }
 
 .video-earlier-btn {
@@ -1686,11 +1698,9 @@
   margin: 0;
   font-size: var(--font-xs);
   color: var(--text);
-  line-height: 1.4;
-  display: -webkit-box;
-  -webkit-line-clamp: 5;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .video-chat-composer {
@@ -2229,6 +2239,15 @@
   border-color: var(--primary);
 }
 
+.video-asset-img-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
 .video-asset-img {
   width: 100%;
   aspect-ratio: 16 / 9;
@@ -2271,63 +2290,37 @@
 }
 
 /* ==========================================================================
-   NATIVE <dialog> CINEMA EXPAND VIEWER (modern-web-guidance dialog pattern)
+   CINEMA EXPAND VIEWER (Shared App Modal)
    ========================================================================== */
-.video-cinema-dialog:modal {
+.video-cinema-modal .modal-inner-card {
   width: min(96vw, 1360px);
-  height: min(92dvh, 860px);
-  max-width: 96vw;
-  max-height: 92dvh;
-  margin: auto;
-  padding: 0;
-  border: 1px solid var(--border-bright);
-  border-radius: 6px;
-  background: var(--bg);
-  color: var(--text);
-  overscroll-behavior: contain;
-  overflow: hidden;
+  max-width: min(96vw, 1360px);
+  height: min(90dvh, 840px);
 }
 
-.video-cinema-dialog::backdrop {
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
-.video-cinema-dialog[open] {
+.video-cinema-modal .modal-body {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  padding: 10px 14px 12px;
 }
 
 .video-cinema-shell {
   width: 100%;
   height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 10px;
   gap: 8px;
   box-sizing: border-box;
-}
-
-.video-cinema-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.video-cinema-title {
-  margin: 0;
-  font-size: var(--font-md);
-  color: var(--primary);
-  font-weight: 800;
 }
 
 .video-cinema-head-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .video-cinema-stage {
@@ -2461,69 +2454,8 @@
   }
 }
 
-.video-attribution {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  flex-shrink: 0;
-  min-inline-size: 0;
-  padding: 0 2px;
-  line-height: 1;
-  color: var(--text-dim);
-  opacity: 0.72;
-}
-
-.video-attribution-text {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.video-attribution-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: inherit;
-  text-decoration: none;
-}
-
-.video-attribution-model {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  color: var(--text);
-}
-
-.video-attribution-sep {
-  opacity: 0.55;
-  font-size: 10px;
-}
-
-.video-attribution-logo {
-  height: 13px;
-  width: auto;
-  display: block;
-}
-
-@media (hover: hover) {
-  .video-attribution:hover {
-    opacity: 1;
-  }
-
-  .video-attribution-brand:hover {
-    color: var(--primary);
-  }
-
-  .video-attribution-brand:hover .video-attribution-model {
-    color: var(--primary);
-  }
-}
-
 /* ==========================================================================
-   MOBILE BOTTOM SWITCHER & RESPONSIVE BREAKPOINT (<= 960px)
+   MOBILE BOTTOM SWITCHER & RESPONSIVE BREAKPOINTS (1360 -> 960 -> 640)
    ========================================================================== */
 .video-mobile-nav {
   display: none;
@@ -2533,15 +2465,28 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0 4px;
-  min-width: 15px;
-  height: 15px;
+  padding: 0 5px;
+  min-width: 16px;
+  height: 16px;
   border-radius: 2px;
   background: rgba(255, 255, 255, 0.14);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 800;
   line-height: 1;
+}
+
+@media (max-width: 1360px) {
+  .video-toolbar-right {
+    gap: 4px;
+  }
+
+  .video-toolbar-right .video-primary-btn,
+  .video-toolbar-right .video-save-btn,
+  .video-toolbar-right .video-stop-btn,
+  .video-toolbar-right .video-mini-btn {
+    padding: 0 7px;
+  }
 }
 
 @media (max-width: 960px) {
@@ -2602,7 +2547,7 @@
 
   .video-filmstrip-actions .video-mini-btn,
   .video-sb-actions .video-mini-btn {
-    padding: 0 6px;
+    padding: 0 8px;
     min-width: 0;
   }
 
@@ -2615,15 +2560,12 @@
     align-items: stretch;
   }
 
-  .video-attribution {
-    justify-content: center;
-  }
-
   .video-mobile-nav {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 4px;
     padding-top: 4px;
+    padding-bottom: var(--sab);
     border-top: 1px solid var(--border);
     flex-shrink: 0;
   }
@@ -2634,13 +2576,13 @@
     align-items: center;
     justify-content: center;
     gap: 2px;
-    min-block-size: 40px;
+    min-block-size: 44px;
     border: 1px solid var(--border);
     border-radius: 4px;
     background: var(--surface);
     color: var(--text-dim);
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
     cursor: pointer;
   }
@@ -2652,24 +2594,12 @@
   }
 }
 
-@media (max-width: 1360px) {
-  .video-toolbar-right {
-    gap: 4px;
-  }
-
-  .video-toolbar-right .video-primary-btn,
-  .video-toolbar-right .video-save-btn,
-  .video-toolbar-right .video-stop-btn,
-  .video-toolbar-right .video-mini-btn {
-    padding: 0 7px;
-  }
-}
-
 @media (max-width: 640px) {
   .video-seg-btn {
-    padding: 0 5px;
-    min-inline-size: 22px;
-    font-size: 10px;
+    padding: 0 7px;
+    min-inline-size: 32px;
+    min-block-size: 34px;
+    font-size: 12px;
   }
 
   .video-toolbar-right {
@@ -2681,11 +2611,12 @@
   .video-stop-btn,
   .video-toolbar-right .video-mini-btn,
   .video-toolbar-right .video-icon-btn {
-    padding: 0 6px;
+    padding: 0 8px;
     gap: 3px;
-    min-inline-size: 26px;
+    min-inline-size: 36px;
+    min-block-size: 36px;
     min-width: 0;
-    font-size: 10px;
+    font-size: 12px;
   }
 
   .video-player-bar {
@@ -2705,13 +2636,15 @@
   }
 
   .video-sec-tab {
-    min-width: 26px;
-    padding: 0 2px;
-    font-size: 9px;
+    min-width: 28px;
+    min-block-size: 32px;
+    padding: 0 4px;
+    font-size: 12px;
   }
 
   .video-player-bar .video-mini-btn {
-    padding: 0 6px;
+    padding: 0 8px;
+    min-block-size: 36px;
   }
 
   .video-wave-track {
@@ -2719,11 +2652,11 @@
   }
 
   .video-all-shots-rail {
-    height: 22px;
+    height: 28px;
   }
 
   .video-strip-thumb {
-    max-height: 52px;
+    max-height: 56px;
   }
 
   .video-sb-grid {
@@ -2736,8 +2669,8 @@
   }
 
   .video-three-col .video-select {
-    padding: 5px 4px;
-    font-size: 11px;
+    padding: 6px 6px;
+    font-size: 12px;
   }
 
   .video-shot-subtab-label {
@@ -2745,12 +2678,12 @@
   }
 
   .video-shot-subtab {
-    min-block-size: 34px;
+    min-block-size: 40px;
   }
 
   .video-frame-btns .video-mini-btn {
-    min-block-size: 30px;
-    padding: 0 6px;
+    min-block-size: 38px;
+    padding: 0 8px;
   }
 
   .video-ref-thumb-chip {

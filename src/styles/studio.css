@@ -133,14 +133,17 @@
 }
 
 .studio-model-popover {
-  right: 0;
-  left: auto;
   min-width: min(285px, calc(100vw - 24px));
   max-width: calc(100vw - 16px);
   padding: 6px;
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.studio-model-popover.popover-sheet {
+  max-width: none;
+  width: 100%;
 }
 
 .studio-model-option {
@@ -740,6 +743,10 @@
 }
 
 .studio-card-header {
+  appearance: none;
+  width: 100%;
+  border: 0;
+  text-align: left;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1486,7 +1493,7 @@
   flex-wrap: wrap;
   gap: clamp(4px, 0.65vw, 6px);
   padding: clamp(6px, 0.9dvh, 8px);
-  background: rgba(10, 14, 20, 0.88);
+  background: var(--surface);
   border: 1px solid rgba(0, 204, 255, 0.35);
   border-radius: 3px;
   width: 100%;
@@ -1506,11 +1513,11 @@
   justify-content: center;
   gap: 5px;
   padding: clamp(4px, 0.65dvh, 6px) clamp(7px, 1vw, 10px);
-  background: rgba(20, 20, 26, 0.92);
+  background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: 2px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--font-xs);
   font-weight: 700;
   color: var(--text-secondary);
   cursor: pointer;
@@ -1705,7 +1712,7 @@
   align-items: center;
   gap: 0.5rem;
   padding: clamp(0.4rem, 0.9vh, 0.55rem) clamp(0.5rem, 1.2vw, 0.7rem);
-  background: #0d0d12;
+  background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: 2px;
   cursor: pointer;
@@ -1887,7 +1894,7 @@
   flex-direction: column;
   gap: 0.35rem;
   padding: clamp(0.55rem, 1.2vh, 0.75rem) clamp(0.65rem, 1.5vw, 0.9rem);
-  background: #0d0d12;
+  background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: 2px;
   cursor: pointer;
@@ -2466,16 +2473,11 @@
 
 /* Compact, proportional Cyber Dropdown Menus */
 .studio-dropdown-popover {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  left: auto;
-  z-index: var(--z-popover);
-  background-color: #0c0c10;
+  background-color: var(--surface);
   border: 1px solid var(--primary);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.85), 0 0 12px rgba(0, 255, 65, 0.2);
-  border-radius: 2px;
-  padding: 2px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.9), 0 0 12px rgba(0, 255, 65, 0.2);
+  border-radius: 3px;
+  padding: 4px;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;

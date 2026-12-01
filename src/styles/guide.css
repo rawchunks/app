@@ -1,85 +1,34 @@
 /* ==========================================================================
-   Interactive Spotlight Guide (GuideTour)
+   Interactive Spotlight Guide (GuideTour) — Native Rawchunks Terminal Theme
    ========================================================================== */
 
-.guide-portal-root {
-  position: fixed;
-  inset: 0;
-  z-index: var(--z-guide-overlay);
-  pointer-events: none;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-}
-
-.guide-spotlight-svg {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  pointer-events: none;
-  z-index: var(--z-guide-overlay);
-}
-
-.guide-spotlight-svg rect {
-  transition:
-    x 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-    y 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-    width 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-    height 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.guide-cutout-ring {
+.guide-spotlight-ring {
   position: fixed;
   z-index: var(--z-guide-ring);
   pointer-events: none;
-  border-radius: 10px;
-  border: 1.5px solid color-mix(in srgb, var(--guide-ring) 85%, transparent);
+  border: 1.5px solid var(--primary);
+  border-radius: 4px;
   box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--guide-accent) 18%, transparent),
-    0 0 24px color-mix(in srgb, var(--guide-accent) 35%, transparent);
-  transition:
-    left 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-    top 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-    width 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-    height 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-  animation: guideRingPulse 2.4s ease-in-out infinite;
+    0 0 0 2px color-mix(in srgb, var(--primary) 18%, transparent),
+    0 0 18px color-mix(in srgb, var(--primary) 34%, transparent);
 }
 
-@keyframes guideRingPulse {
-  0%, 100% {
-    border-color: color-mix(in srgb, var(--guide-ring) 85%, transparent);
-    box-shadow:
-      0 0 0 3px color-mix(in srgb, var(--guide-accent) 18%, transparent),
-      0 0 22px color-mix(in srgb, var(--guide-accent) 32%, transparent);
-  }
-  50% {
-    border-color: var(--guide-accent-soft);
-    box-shadow:
-      0 0 0 5px color-mix(in srgb, var(--guide-accent) 28%, transparent),
-      0 0 30px color-mix(in srgb, var(--guide-accent) 48%, transparent);
-  }
-}
-
-/* Floating Guide Card */
 .guide-card {
   position: fixed;
   z-index: var(--z-guide-card);
   pointer-events: auto;
-  background: var(--guide-card-bg);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border: 1px solid color-mix(in srgb, var(--guide-ring) 32%, transparent);
-  border-radius: 14px;
-  padding: 16px 18px 14px;
-  color: var(--guide-text);
+  font-family: var(--font-family);
+  background: var(--surface);
+  border: 1px solid var(--primary);
+  border-radius: 4px;
+  padding: 14px 16px 12px;
+  color: var(--text);
   box-shadow:
-    0 18px 48px var(--guide-card-shadow),
-    0 0 0 1px color-mix(in srgb, var(--text) 4%, transparent) inset;
-  transition:
-    left 0.22s cubic-bezier(0.22, 1, 0.36, 1),
-    top 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    0 18px 48px rgba(0, 0, 0, 0.92),
+    var(--glow-primary);
 }
 
-.guide-card-top {
+.guide-card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -87,68 +36,43 @@
   margin-bottom: 8px;
 }
 
-.guide-card-meta {
+.guide-flow-label {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.guide-flow-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  gap: 7px;
+  color: var(--accent);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--guide-accent-soft);
-  background: color-mix(in srgb, var(--guide-accent) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--guide-accent) 28%, transparent);
-  padding: 3px 8px;
-  border-radius: 999px;
-}
-
-.guide-step-badge {
-  display: inline-flex;
-  align-items: center;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--guide-badge);
-  background: color-mix(in srgb, var(--guide-badge-base) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--guide-badge-base) 28%, transparent);
-  padding: 2px 7px;
-  border-radius: 999px;
 }
 
 .guide-close-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
-  background: color-mix(in srgb, var(--text) 3%, transparent);
-  color: var(--guide-text-muted);
+  width: 28px;
+  height: 28px;
+  border-radius: 3px;
+  border: 1px solid var(--border-bright);
+  background: var(--surface-alt);
+  color: var(--text-dim);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
   flex-shrink: 0;
 }
 
 .guide-close-btn:hover {
-  color: var(--text);
-  background: color-mix(in srgb, var(--text) 10%, transparent);
-  border-color: color-mix(in srgb, var(--text) 18%, transparent);
+  color: var(--primary);
+  background: rgba(0, 255, 65, 0.1);
+  border-color: var(--primary);
 }
 
 .guide-card-title {
   margin: 0 0 6px;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: 0.03em;
   color: var(--text);
   line-height: 1.3;
 }
@@ -157,26 +81,7 @@
   margin: 0;
   font-size: 12.5px;
   line-height: 1.5;
-  color: var(--guide-text-desc);
-}
-
-.guide-card-bullets {
-  margin: 8px 0 0;
-  padding-left: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.guide-card-bullets li {
-  font-size: 12px;
-  line-height: 1.42;
-  color: var(--guide-text-bullet);
-}
-
-.guide-card-bullets li strong {
-  color: var(--guide-text-strong);
-  font-weight: 600;
+  color: var(--text-dim);
 }
 
 .guide-card-footer {
@@ -184,48 +89,16 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-top: 14px;
-  padding-top: 11px;
-  border-top: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
-}
-
-.guide-progress-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 .guide-step-counter {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
-  color: var(--guide-text-dim);
-}
-
-.guide-dots {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.guide-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  border: none;
-  padding: 0;
-  background: color-mix(in srgb, var(--text) 18%, transparent);
-  cursor: pointer;
-  transition: all 0.18s ease;
-}
-
-.guide-dot.done {
-  background: color-mix(in srgb, var(--guide-ring) 50%, transparent);
-}
-
-.guide-dot.active {
-  width: 16px;
-  background: var(--guide-ring);
+  color: var(--text-secondary);
 }
 
 .guide-nav-btns {
@@ -236,38 +109,41 @@
 
 .guide-skip-btn {
   background: transparent;
-  border: none;
-  color: var(--guide-text-dim);
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-family);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 700;
   padding: 5px 8px;
-  border-radius: 6px;
+  border-radius: 3px;
   cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
 .guide-skip-btn:hover {
-  color: var(--guide-text-hover);
-  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+  background: var(--surface-alt);
+  border-color: var(--border-bright);
 }
 
 .guide-arrow-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--text) 12%, transparent);
-  background: color-mix(in srgb, var(--text) 4%, transparent);
-  color: var(--guide-text-arrow);
+  width: 30px;
+  height: 30px;
+  border-radius: 3px;
+  border: 1px solid var(--border-bright);
+  background: var(--surface-alt);
+  color: var(--text);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
 .guide-arrow-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 10%, transparent);
-  border-color: color-mix(in srgb, var(--text) 22%, transparent);
+  background: rgba(0, 255, 65, 0.1);
+  border-color: var(--primary);
+  color: var(--primary);
 }
 
 .guide-arrow-btn:disabled {
@@ -279,58 +155,66 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 28px;
-  padding: 0 11px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--guide-ring) 50%, transparent);
-  background: linear-gradient(135deg, var(--guide-accent) 0%, var(--guide-accent-deep) 100%);
-  color: var(--text);
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 3px;
+  border: 1px solid var(--primary);
+  background: var(--primary);
+  color: #000000;
+  font-family: var(--font-family);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   cursor: pointer;
-  transition: all 0.15s ease;
-  box-shadow: 0 2px 10px color-mix(in srgb, var(--guide-accent) 32%, transparent);
+  transition: filter 0.15s ease, box-shadow 0.15s ease;
 }
 
 .guide-next-btn:hover {
-  filter: brightness(1.1);
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--guide-accent) 45%, transparent);
+  filter: brightness(1.08);
+  box-shadow: var(--glow-primary);
+}
+
+.guide-control-group {
+  display: inline-flex;
+  gap: 4px;
+}
+
+[data-guide-overlay-host] {
+  pointer-events: none;
+}
+
+.account-sheet-guides {
+  flex-wrap: wrap;
 }
 
 @media (max-width: 900px) {
   .guide-card {
-    padding: 13px 14px 12px;
-    border-radius: 12px;
+    padding: 12px 14px 10px;
   }
 
   .guide-card-title {
-    font-size: 14px;
+    font-size: 13.5px;
   }
 
   .guide-card-desc {
     font-size: 12px;
   }
+}
 
-  .guide-card-bullets li {
-    font-size: 12px;
+@media (pointer: coarse) {
+  .guide-close-btn,
+  .guide-arrow-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .guide-next-btn,
+  .guide-skip-btn {
+    min-height: 44px;
   }
 }
 
-.guide-spotlight-ring {
-  position: fixed;
-  z-index: var(--z-guide-ring);
-  pointer-events: none;
-  border: 1.5px solid var(--guide-ring);
-  border-radius: 8px;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--guide-ring) 15%, transparent);
-}
-.guide-card { overflow: auto; transition: none; }
-.guide-card-header, .guide-flow-label { display: flex; align-items: center; gap: 7px; }
-.guide-card-header { justify-content: space-between; margin-bottom: 8px; }
-.guide-flow-label { color: var(--guide-text-muted); font-size: 11px; }
-.guide-control-group { display: inline-flex; gap: 4px; }
-[data-guide-overlay-host] { pointer-events: none; }
-.account-sheet-guides { flex-wrap: wrap; }
 /* Let inline tool controls scroll into view during short-screen walkthroughs. */
 @media (max-width: 960px) and (max-height: 500px) {
   body:has(.guide-card:is([data-guide-step^="X"], [data-guide-step^="Q"], [data-guide-step^="T"], [data-guide-step="H3"], [data-guide-step="E5"])) .editor-board-wrapper {
