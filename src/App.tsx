@@ -265,17 +265,18 @@ export const App: React.FC = () => {
       loadTargetSong();
       return () => { mounted = false; };
     }
+    return undefined;
   }, [route, editingSong, readAddress, isReconnecting, songId]);
 
   useEffect(() => {
     if (route === 'video' && !videoSong) {
       if (!videoSongId) {
         setVideoError('Choose a song from Workspace to open Video Studio');
-        return;
+        return undefined;
       }
       if (!readAddress) {
         if (!isReconnecting) setVideoError('Connect the creator wallet to direct this video');
-        return;
+        return undefined;
       }
       let mounted = true;
       setVideoError(null);
@@ -299,6 +300,7 @@ export const App: React.FC = () => {
       loadVideoTarget();
       return () => { mounted = false; };
     }
+    return undefined;
   }, [route, videoSong, readAddress, isReconnecting, videoSongId]);
 
   useEffect(() => {

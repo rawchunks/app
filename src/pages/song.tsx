@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignLeft,
   ArrowLeft,
   Captions,
   ChevronLeft,
@@ -127,8 +128,6 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
   const [videoPaneOpen, setVideoPaneOpen] = useState<CompanionTab | null>(null);
   const [showVideoCaptions, setShowVideoCaptions] = useState(false);
   const [mobilePane, setMobilePane] = useState<MobileStagePane>('stage');
-  const [volume, setVolume] = useState(0.85);
-  const [muted, setMuted] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -140,6 +139,8 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
           prev.activeSong === next.activeSong &&
           prev.isPlaying === next.isPlaying &&
           prev.duration === next.duration &&
+          prev.volume === next.volume &&
+          prev.muted === next.muted &&
           prev.queue === next.queue &&
           prev.userQueue === next.userQueue &&
           prev.contextQueue === next.contextQueue &&
@@ -156,10 +157,6 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
       });
     });
   }, []);
-
-  useEffect(() => {
-    audio.setVolume(muted ? 0 : volume);
-  }, [volume, muted]);
 
   // Instant synchronous resolution from canonical songId or existing client caches (<16ms zero-flash switch)
   const allKnownSongs = useMemo<Song[]>(() => {
@@ -1050,7 +1047,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
                     className={`song-mode-pill ${activeRightTab === 'lyrics' ? 'active' : ''}`}
                     onClick={() => toggleDesktopTab('lyrics')}
                   >
-                    <Captions size={13} />
+                    <AlignLeft size={13} />
                     <span>LYRICS</span>
                   </button>
                 </Tooltip>
@@ -1150,6 +1147,20 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
                     onClick={() => setMobilePane('lyrics')}
                     aria-label="Synced lyrics"
                   >
+                    <AlignLeft size={13} />
+                  </button>
+                </Tooltip>
+              )}
+
+              {hasSavedVideo && mobilePane === 'stage' && hasLyrics && (
+                <Tooltip title={showVideoCaptions ? 'Hide video subtitles' : 'Show video subtitles'}>
+                  <button
+                    type="button"
+                    className={`song-icon-pill ${showVideoCaptions ? 'active' : ''}`}
+                    onClick={() => setShowVideoCaptions((v) => !v)}
+                    aria-label="Toggle video subtitles"
+                    aria-pressed={showVideoCaptions}
+                  >
                     <Captions size={13} />
                   </button>
                 </Tooltip>
@@ -1241,7 +1252,19 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
               </>
             ) : (
               <>
-                <div className="song-video-viewport" onClick={handlePlayToggle}>
+                <div
+                  className="song-video-viewport"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={isPlayingThis ? `Pause ${song.title}` : `Play ${song.title}`}
+                  onClick={handlePlayToggle}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handlePlayToggle();
+                    }
+                  }}
+                >
                   {!videoPaneOpen && showVideoCaptions && hasLyrics && cinemaCaptionLines.length > 0 && (
                     <div className="song-cinema-subtitles" aria-live="polite" onClick={(e) => e.stopPropagation()}>
                       {cinemaCaptionLines.map((line) => {
@@ -1265,7 +1288,19 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
           <div className="song-mobile-stage">
             {mobilePane === 'stage' && (
               hasSavedVideo ? (
-                <div className="song-mobile-video-tap" onClick={handlePlayToggle}>
+                <div
+                  className="song-mobile-video-tap"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={isPlayingThis ? `Pause ${song.title}` : `Play ${song.title}`}
+                  onClick={handlePlayToggle}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handlePlayToggle();
+                    }
+                  }}
+                >
                   {hasLyrics && showVideoCaptions && cinemaCaptionLines.length > 0 && (
                     <div className="song-cinema-subtitles" aria-live="polite" onClick={(e) => e.stopPropagation()}>
                       {cinemaCaptionLines.map((line) => {
@@ -1444,7 +1479,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
                 </button>
               </Tooltip>
 
-              <Tooltip title="Previous" description="Shift + ←" position="top">
+              <Tooltip title="Previous" shortcut="SHIFT+←" position="top">
                 <button
                   type="button"
                   className="song-console-btn"
@@ -1455,7 +1490,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
                 </button>
               </Tooltip>
 
-              <Tooltip title={isPlayingThis ? 'Pause' : 'Play'} description="Space" position="top">
+              <Tooltip title={isPlayingThis ? 'Pause' : 'Play'} shortcut="SPACE" position="top">
                 <button
                   type="button"
                   className={`song-console-play ${isPlayingThis ? 'active' : ''}`}
@@ -1466,7 +1501,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
                 </button>
               </Tooltip>
 
-              <Tooltip title="Next" description="Shift + →" position="top">
+              <Tooltip title="Next" shortcut="SHIFT+→" position="top">
                 <button
                   type="button"
                   className="song-console-btn"
@@ -1507,25 +1542,22 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
               <PlaylistAdder song={song} onShare={openShareModal} />
               <Licenses key={song.id} song={song} placement="market" compact />
               <div className="song-console-volume">
-                <Tooltip title={muted ? 'Unmute (M)' : 'Mute (M)'} position="top">
+                <Tooltip title={storeState.muted ? 'Unmute' : 'Mute'} shortcut="M" position="top">
                   <button
                     type="button"
                     className="song-console-btn"
-                    onClick={() => setMuted((prev) => !prev)}
-                    aria-label={muted ? 'Unmute' : 'Mute'}
+                    onClick={() => store.toggleMuted()}
+                    aria-label={storeState.muted ? 'Unmute' : 'Mute'}
                   >
-                    {muted || volume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                    {storeState.muted || storeState.volume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
                   </button>
                 </Tooltip>
                 <Slider
                   min={0}
                   max={1}
                   step={0.05}
-                  value={muted ? 0 : volume}
-                  onChange={(v) => {
-                    setMuted(false);
-                    setVolume(v);
-                  }}
+                  value={storeState.muted ? 0 : storeState.volume}
+                  onChange={(v) => store.setVolume(v)}
                   label="VOL"
                 />
               </div>
