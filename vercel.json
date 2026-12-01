@@ -1,6 +1,33 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
-  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+  "functions": {
+    "api/song.mjs": {
+      "includeFiles": "dist/index.html"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/oembed",
+      "destination": "https://api.rawchunks.space/oembed"
+    },
+    {
+      "source": "/embed/:id",
+      "destination": "https://api.rawchunks.space/embed/:id"
+    },
+    {
+      "source": "/embed/:creator/:song",
+      "destination": "https://api.rawchunks.space/embed/:creator/:song"
+    },
+    {
+      "source": "/:creator((?!(?:studio|profile|my-page|market|editor|video|embed|oembed|api|assets|branding|genres|networks|icons)/)[^/]+)/:song",
+      "destination": "/api/song?creator=:creator&song=:song"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
 }
