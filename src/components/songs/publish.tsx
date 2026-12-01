@@ -86,12 +86,13 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           </div>
         </div>
 
-        <div className="publish-actions">
-          <Button variant="ghost" onClick={onClose} disabled={pending}>
+        <div className="modal-footer-row publish-actions">
+          <Button variant="ghost" size="sm" onClick={onClose} disabled={pending}>
             CANCEL
           </Button>
           <Button
             variant="primary"
+            size="sm"
             onClick={async () => {
               const ok = await onConfirm(song);
               if (ok) onClose();

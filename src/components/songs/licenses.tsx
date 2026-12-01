@@ -204,7 +204,7 @@ export function Licenses({
                 onCancel={() => setCardMode(false)}
                 cancelLabel="BACK"
                 submitLabel={`PAY $${priceDisplay}`}
-                submitVariant="accent"
+                submitVariant="primary"
                 disabled={pending}
                 error={cardError}
                 notice="80% to the creator and 20% to Rawchunks."
@@ -252,7 +252,7 @@ export function Licenses({
                 onCancel={() => setCardMode(false)}
                 cancelLabel="BACK"
                 submitLabel={`PAY $${priceDisplay}`}
-                submitVariant="accent"
+                submitVariant="primary"
                 disabled={pending}
                 error={cardError}
                 notice="80% to the creator and 20% to Rawchunks."
@@ -270,7 +270,7 @@ export function Licenses({
                   <span>{error.message}</span>
                 </div>
               )}
-              <div className="session-actions-footer">
+              <div className="modal-footer-row session-actions-footer">
                 <Button variant="ghost" size="sm" onClick={closeModal} disabled={pending}>
                   CANCEL
                 </Button>
@@ -289,7 +289,7 @@ export function Licenses({
                   <span>PAY WITH CARD</span>
                 </Button>
                 <Button
-                  variant="accent"
+                  variant="primary"
                   size="sm"
                   disabled={pending}
                   onClick={() => {

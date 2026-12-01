@@ -10,6 +10,7 @@ import {
   User,
 } from 'lucide-react';
 import { Waveform } from '../waveform';
+import { Tooltip } from '../daw/Tooltip';
 import { Versions } from './versions';
 import { Licenses } from './licenses';
 import { LikeButton, PlaylistAdder } from './row';
@@ -191,14 +192,15 @@ export const Timeline: React.FC<TimelineProps> = ({
 
         <div className="timeline-title-cluster">
           <div className="timeline-title-row">
-            <button
-              type="button"
-              className="timeline-song-title song-title-link"
-              onClick={() => navigateToSong(creatorSlug?.trim() || creatorNickname?.trim() || song.creator, song.title, song.id)}
-              title={`Open ${song.title}`}
-            >
-              {song.title}
-            </button>
+            <Tooltip title={song.title} description="Open track page">
+              <button
+                type="button"
+                className="timeline-song-title song-title-link"
+                onClick={() => navigateToSong(creatorSlug?.trim() || creatorNickname?.trim() || song.creator, song.title, song.id)}
+              >
+                {song.title}
+              </button>
+            </Tooltip>
             {versions && versions.length > 1 && onSelectVersion && (
               <div className="timeline-versions-slot">
                 <Versions songs={versions} selected={song.id} onSelect={onSelectVersion} />
@@ -210,10 +212,12 @@ export const Timeline: React.FC<TimelineProps> = ({
               {formatDuration(currentSec)} / {formatDuration(effectiveDuration)}
             </span>
             {typeof song.plays === 'number' && song.plays > 0 && (
-              <span className="timeline-stat-pill" title={`${song.plays} streams`}>
-                <Headphones size={11} />
-                <span>{song.plays}</span>
-              </span>
+              <Tooltip title={`${song.plays} streams`}>
+                <span className="timeline-stat-pill">
+                  <Headphones size={11} />
+                  <span>{song.plays}</span>
+                </span>
+              </Tooltip>
             )}
             {tags.map((t) => (
               <Badge
@@ -231,22 +235,25 @@ export const Timeline: React.FC<TimelineProps> = ({
         <div className="timeline-actions-cluster">
           <LikeButton songId={song.id} likesCount={song.likes} showCount />
           <PlaylistAdder song={song} onShare={onShare} />
-          <button
-            type="button"
-            className={`timeline-thread-toggle ${threadOpen ? 'active' : ''}`}
-            onClick={() => setThreadOpen((prev) => !prev)}
-            title="Toggle timed comments list"
-          >
-            <MessageSquare size={12} />
-            <span>{totalComments}</span>
-          </button>
+          <Tooltip title={threadOpen ? 'Hide timed comments' : 'Show timed comments'}>
+            <button
+              type="button"
+              className={`timeline-thread-toggle ${threadOpen ? 'active' : ''}`}
+              onClick={() => setThreadOpen((prev) => !prev)}
+              aria-expanded={threadOpen}
+              aria-label={`Toggle timed comments list (${totalComments})`}
+            >
+              <MessageSquare size={12} />
+              <span>{totalComments}</span>
+            </button>
+          </Tooltip>
           <Licenses key={song.id} song={song} placement="market" compact />
         </div>
       </div>
 
       {/* Base Published Song Waveform + Timed Comment Marker Rail */}
       <div className="timeline-waveform-stage">
-        <span className="timeline-waveform-plays" title={`${song.plays ?? 0} streams`}>
+        <span className="timeline-waveform-plays" aria-label={`${song.plays ?? 0} streams`}>
           <Headphones size={10} />
           <span>{song.plays ?? 0}</span>
         </span>
@@ -319,29 +326,20 @@ export const Timeline: React.FC<TimelineProps> = ({
 
       {/* Auto-Timestamped Comment Composer Bar */}
       <form className="timeline-composer" onSubmit={handleSubmitComment}>
-        <button
-          type="button"
-          className={`timeline-thread-toggle timeline-composer-comments ${threadOpen ? 'active' : ''}`}
-          onClick={() => setThreadOpen((prev) => !prev)}
-          title="Toggle timed comments list"
-        >
-          <MessageSquare size={12} />
-          <span>{totalComments}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`timeline-timestamp-lock ${lockedTimestampSec !== null ? 'locked' : ''}`}
-          onClick={() =>
-            setLockedTimestampSec((prev) =>
-              prev !== null ? null : Number(currentSec.toFixed(1))
-            )
-          }
-          title="Lock or unlock comment timestamp"
-        >
-          <Clock size={11} />
-          <span>@{formatDuration(targetCommentSec)}</span>
-        </button>
+        <Tooltip title="Lock or unlock comment timestamp">
+          <button
+            type="button"
+            className={`timeline-timestamp-lock ${lockedTimestampSec !== null ? 'locked' : ''}`}
+            onClick={() =>
+              setLockedTimestampSec((prev) =>
+                prev !== null ? null : Number(currentSec.toFixed(1))
+              )
+            }
+          >
+            <Clock size={11} />
+            <span>@{formatDuration(targetCommentSec)}</span>
+          </button>
+        </Tooltip>
 
         <input
           type="text"
