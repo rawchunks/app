@@ -574,12 +574,7 @@ export function PayPalCardFields(props: PayPalCardFieldsProps) {
 
 type Provider = 'stripe' | 'coinbase' | 'transak' | 'rampnow';
 
-const PROVIDERS: readonly { id: Provider; label: string }[] = [
-  { id: 'stripe', label: 'STRIPE' },
-  { id: 'coinbase', label: 'COINBASE' },
-  { id: 'transak', label: 'TRANSAK' },
-  { id: 'rampnow', label: 'RAMPNOW' },
-];
+const PROVIDERS: readonly Provider[] = ['stripe', 'coinbase', 'transak', 'rampnow'];
 
 export type Order = {
   operationId: string;
@@ -597,7 +592,7 @@ export type Confirmation = {
   chainId?: number;
 };
 
-type Quote = { provider: Provider; label: string; currencyAmount: number };
+type Quote = { provider: Provider; currencyAmount: number };
 
 async function pollOnramp(id: string, popup: Window | null, active: () => boolean) {
   const deadline = Date.now() + 10 * 60 * 1000;
@@ -612,7 +607,7 @@ async function pollOnramp(id: string, popup: Window | null, active: () => boolea
     }
     if (status.status === 'FAILED') {
       popup?.close();
-      throw new Error('Card payment failed. Please try another card or provider.');
+      throw new Error('Card payment failed. Please try another card.');
     }
     if (popup && popup.closed && status.status === 'CREATED') {
       throw new Error('Card checkout window was closed before completion.');
@@ -629,7 +624,7 @@ async function executeBridgeSteps(
 ) {
   let finalTx: { transactionHash?: string; chainId?: number } = {};
   if (!steps.length) return finalTx;
-  if (!account) throw new Error('Connect your smart account to finalize cross-chain settlement.');
+  if (!account) throw new Error('Connect your account to finalize card settlement.');
   for (const step of steps) {
     for (const transaction of step.transactions) {
       if (!active()) throw new Error('Checkout cancelled');
@@ -650,13 +645,59 @@ async function executeBridgeSteps(
           break;
         }
         if (bridgeStatus.status === 'FAILED') {
-          throw new Error('Cross-chain card settlement failed.');
+          throw new Error('Card settlement failed.');
         }
         await new Promise(resolve => setTimeout(resolve, 2500));
       }
     }
   }
   return finalTx;
+}
+
+async function readOnChainUsdcBalance(params: {
+  network: NetworkId;
+  walletAddress: string;
+  tokenAddress: string;
+  rpcUrl?: string;
+}): Promise<bigint> {
+  if (isEvmNetwork(params.network)) {
+    const chain = getEvmChainObject(params.network);
+    if (!chain) return 0n;
+    const contract = getContract({ client: thirdwebClient, chain, address: params.tokenAddress as `0x${string}` });
+    return balanceOf({ contract, address: params.walletAddress as `0x${string}` });
+  }
+  if (isSolanaNetwork(params.network)) {
+    if (!params.rpcUrl) return 0n;
+    const { createSolanaRpcFromNetwork, readSvmTokenBalance } = await import("@/lib/svm/swig");
+    const rpc = createSolanaRpcFromNetwork(params.network, params.rpcUrl);
+    return readSvmTokenBalance({ owner: params.walletAddress as any, mint: params.tokenAddress, rpc });
+  }
+  return 0n;
+}
+
+async function waitForOnChainUsdc(params: {
+  network: NetworkId;
+  walletAddress: string;
+  tokenAddress: string;
+  rpcUrl?: string;
+  minBalance: bigint;
+  previousBalance: bigint;
+  active: () => boolean;
+}): Promise<bigint> {
+  const deadline = Date.now() + 30_000;
+  let latest = params.previousBalance;
+  while (Date.now() < deadline && params.active()) {
+    try {
+      latest = await readOnChainUsdcBalance(params);
+      if (latest >= params.minBalance || latest > params.previousBalance) {
+        return latest;
+      }
+    } catch {
+      // Wait for RPC confirmation
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  return latest;
 }
 
 async function ensureComposeApproval(
