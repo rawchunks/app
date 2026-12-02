@@ -22,7 +22,7 @@
       "destination": "https://api.rawchunks.space/embed/:creator/:song"
     },
     {
-      "source": "/:creator((?!(?:studio|profile|my-page|market|editor|video|embed|oembed|api|assets|branding|genres|networks|icons)/)[^/]+)/:song",
+      "source": "/:creator((?!(?:studio|profile|my-page|dashboard|market|editor|video|embed|oembed|api|assets|branding|genres|networks|icons)/)[^/]+)/:song",
       "destination": "/api/song?creator=:creator&song=:song"
     },
     {

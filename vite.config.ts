@@ -8,8 +8,8 @@ export default defineConfig(({ mode }) => {
     target: (env.VITE_API_URL || 'http://api.rawchunks.space').replace(/^https:\/\/api\.rawchunks\.space/, 'http://api.rawchunks.space'),
     changeOrigin: true,
     secure: false,
-    timeout: 120000,
-    proxyTimeout: 120000,
+    timeout: 600000,
+    proxyTimeout: 600000,
   };
 
   return {
