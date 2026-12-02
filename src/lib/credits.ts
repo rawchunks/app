@@ -2,9 +2,6 @@ import { api } from './api';
 import { isMainnet } from './chains';
 
 export type CheckoutIntent = { kind: 'balance' };
-export function promptCardCheckout(intent: CheckoutIntent = { kind: 'balance' }): void {
-  window.dispatchEvent(new CustomEvent('card-checkout', { detail: { intent } }));
-}
 export interface CreditPack { id: string; amountAtomics: string; usd: string }
 export interface CreditPromoStatus {
   eligible: boolean;
@@ -17,6 +14,13 @@ export interface CreditPromoStatus {
   reservedAtomics?: string;
   spentAtomics?: string;
   reason?: 'claimed' | 'identity_required' | 'exhausted';
+}
+export function isPromoEligible(
+  promo: CreditPromoStatus | undefined,
+  hasAccount = false,
+): boolean {
+  if (!promo || promo.claimed || promo.remaining <= 0) return false;
+  return Boolean(promo.eligible) || !hasAccount || promo.reason === 'identity_required';
 }
 export interface CreditBalance {
   availableAtomics: string;
