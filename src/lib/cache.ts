@@ -32,6 +32,61 @@ export function getSmartAccountAdminWallet(
 
 // Cached addresses support display and project reads. Signing requires the live account.
 
+export const EVICTABLE_PREFIXES = [
+    "video-bundle:",
+    "market:",
+    "waveform:",
+    "project:",
+    "wip:",
+    "songs:",
+    "lic:",
+];
+
+function evictPrefixFromStorage(storage: Storage, prefix: string, excludeKey?: string): number {
+    const toRemove: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+        const k = storage.key(i);
+        if (k && k !== excludeKey && k.startsWith(prefix)) toRemove.push(k);
+    }
+    for (const k of toRemove) storage.removeItem(k);
+    return toRemove.length;
+}
+
+export function evictNonEssentialLocalStorage(storage: Storage): void {
+    try {
+        for (const prefix of EVICTABLE_PREFIXES) {
+            if (evictPrefixFromStorage(storage, prefix) > 0) return;
+        }
+    } catch { /* Ignore storage enumeration errors */ }
+}
+
+export function setStorageItemWithEviction(storage: Storage, key: string, value: string): void {
+    try {
+        storage.setItem(key, value);
+        return;
+    } catch (initialError) {
+        let lastError: unknown = initialError;
+        for (const prefix of EVICTABLE_PREFIXES) {
+            let removed = 0;
+            try {
+                removed = evictPrefixFromStorage(storage, prefix, key);
+            } catch {
+                continue;
+            }
+            if (removed === 0) continue;
+            try {
+                storage.setItem(key, value);
+                return;
+            } catch (retryError) {
+                lastError = retryError;
+            }
+        }
+        throw lastError;
+    }
+}
+
+// Cached addresses support display and project reads. Signing requires the live account.
+
 export function canonicalAddress(address?: string | null): string {
     if (!address) return '';
     const trimmed = address.trim();
