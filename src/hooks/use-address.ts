@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useActiveAccount, useActiveWallet, useActiveWalletConnectionStatus, useAdminWallet } from "thirdweb/react";
 import { QueryClientContext } from '@tanstack/react-query';
-import { useChain } from "@/contexts/Network";
+import { useChain } from "@/contexts/network";
 import { isEvmNetwork } from "@/lib/chains";
 import { getSmartAccountAdminWallet, useSolanaSmartAccount } from "@/hooks/use-svm";
 import { isSolanaBrowserAccount } from "@/lib/svm/wallet";
@@ -259,7 +259,7 @@ function useIdentityState(isRootProvider: boolean) {
             useDawStore.getState().resetDaw();
             store.clearUserWorkspace(!isSwitch);
             queryClient?.clear();
-            try { sessionStorage.removeItem('rawchunks_editing_song'); } catch {}
+            try { sessionStorage.removeItem('rawchunks_editing_song'); } catch { }
             if (isSwitch && canonicalIdentity) {
                 bus.broadcastAccountSwitch(canonicalIdentity);
             }
@@ -274,12 +274,12 @@ function useIdentityState(isRootProvider: boolean) {
             clearSessionSyncs();
             setPairedAddresses({ evmAddress: null, svmAddress: null });
             setCached(readCachedAccount());
-            try { void activeWallet?.disconnect(); } catch {}
-            try { void rawAdminWallet?.disconnect(); } catch {}
+            try { void activeWallet?.disconnect(); } catch { }
+            try { void rawAdminWallet?.disconnect(); } catch { }
             useDawStore.getState().resetDaw();
             store.clearUserWorkspace(false);
             queryClient?.clear();
-            try { sessionStorage.removeItem('rawchunks_editing_song'); } catch {}
+            try { sessionStorage.removeItem('rawchunks_editing_song'); } catch { }
         };
 
         const unsubLogout = bus.onRemoteLogout(() => {
@@ -311,7 +311,7 @@ function useIdentityState(isRootProvider: boolean) {
                 if ((currentEvm && nextEvm && currentEvm !== nextEvm) || (currentSvm && nextSvm && currentSvm !== nextSvm)) {
                     wipeRemoteSession();
                 }
-            } catch {}
+            } catch { }
         };
 
         window.addEventListener('storage', handleStorage);
@@ -331,13 +331,13 @@ function useIdentityState(isRootProvider: boolean) {
         void fetch(`${RAWCHUNKS_API_URL}/api/auth/logout`, {
             method: 'POST',
             credentials: 'include',
-        }).catch(() => {});
+        }).catch(() => { });
         useDawStore.getState().resetDaw();
         store.clearUserWorkspace(true);
         queryClient?.clear();
-        try { sessionStorage.removeItem('rawchunks_editing_song'); } catch {}
-        try { void activeWallet?.disconnect(); } catch {}
-        try { void rawAdminWallet?.disconnect(); } catch {}
+        try { sessionStorage.removeItem('rawchunks_editing_song'); } catch { }
+        try { void activeWallet?.disconnect(); } catch { }
+        try { void rawAdminWallet?.disconnect(); } catch { }
     }, [activeWallet, rawAdminWallet, queryClient]);
 
     const addresses = useMemo(() => {

@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getContract, readContract } from "thirdweb";
 import type { EvmNetworkId, SolanaNetworkId } from "@compose-market/sdk/chains";
 import { evmChainId, getChainObject, getUsdcAddress, thirdwebClient } from "@/lib/chains";
-import { useChain } from "@/contexts/Network";
+import { useChain } from "@/contexts/network";
 import { createSolanaRpcFromNetwork, readSvmTokenBalance } from "@/lib/svm/swig";
 
 export interface BalanceEntry {

@@ -22,7 +22,7 @@ import { compose } from "@/lib/compose";
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useActiveAccount, useActiveWallet, useAdminWallet } from "thirdweb/react";
-import { useChain } from "@/contexts/Network";
+import { useChain } from "@/contexts/network";
 import { isEvmNetwork, isTestnet } from "@/lib/chains";
 import { clearSwigCreated, getSmartAccountAdminWallet, readCachedAccount, readSwigCreated, writeSwigCreated, type SmartAccountAdminWallet } from "@/lib/cache";
 

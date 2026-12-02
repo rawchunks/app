@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useGuideOwner, prepareViews } from './guide/owners';
 import { cn } from "@/lib/utils";
-import { useChain, NetworkGlyph } from "@/contexts/Network";
+import { useChain, NetworkGlyph } from "@/contexts/network";
 import type { NetworkId } from "@compose-market/sdk/chains";
 import { useMultiChainBalance } from "@/hooks/use-multichain";
 import { useSelectedUserAddress } from "@/hooks/use-address";
