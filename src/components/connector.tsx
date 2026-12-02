@@ -706,29 +706,6 @@ function isSupportedCardNetwork(network: NetworkId | null): boolean {
   return network === 'eip155:84532' || network === 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1';
 }
 
-async function ensureComposeApproval(
-  account: Account | undefined,
-  network: NetworkId,
-  tokenAddress: `0x${string}`,
-  amountAtomics: bigint,
-) {
-  if (!account || !isEvmNetwork(network)) return;
-  const chain = getEvmChainObject(network);
-  if (!chain) return;
-  const support = await compose.x402.facilitator.supported();
-  const kind = support.kinds.find(k => k.x402Version === 2 && k.network === network && k.scheme === 'upto');
-  const spender = kind?.extra?.facilitatorAddress;
-  if (typeof spender !== 'string' || !/^0x[a-fA-F0-9]{40}$/.test(spender)) return;
-  const contract = getContract({ client: thirdwebClient, chain, address: tokenAddress });
-  const approved = await allowance({ contract, owner: account.address, spender: spender as `0x${string}` });
-  if (approved < amountAtomics) {
-    await sendAndConfirmTransaction({
-      account,
-      transaction: approve({ contract, spender: spender as `0x${string}`, amountWei: amountAtomics }),
-    });
-  }
-}
-
 export function ThirdwebCard({
   amountAtomics,
   receiverAddress,
@@ -1013,80 +990,140 @@ export function CardCheckout({
   version = 0,
   cancelLabel = 'CANCEL',
   compact = false,
+  showBrand: _showBrand,
   onComplete,
   onCancel,
+  onAuthRedirect,
 }: {
   intent?: CheckoutIntent;
   version?: number;
   cancelLabel?: string;
   compact?: boolean;
+  showBrand?: boolean;
   onComplete: () => void;
   onCancel: () => void;
+  onAuthRedirect?: () => void;
 }) {
-  const { session, credits, creditsLoading, creditOwner, completeCreditPurchase } = useSession();
-  const { chains, evmChains } = useChain();
-  const { paymentNetwork, userAddress, readAddress, evmAddress } = useSelectedUserAddress();
-  const account = useActiveAccount();
-  const mainnet = isMainnet();
+  const { session, credits, creditOwner, createSession, refreshSession, completeCreditPurchase } = useSession();
+  const { chains, selectedNetwork, getChainByNetworkId } = useChain();
+  const { paymentNetwork, userAddress, readAddress, evmAddress, svmAddress } = useSelectedUserAddress();
   const packs = credits.packs;
   const [packId, setPackId] = useState(packs[0]?.id ?? '');
   const pack = packs.find(value => value.id === packId) ?? packs[0];
   const [error, setError] = useState<string | null>(null);
-  const operation = useRef<{ operationId: string; orderId: string; tokenAddress?: `0x${string}`; network?: string } | null>(null);
+  const [activating, setActivating] = useState(false);
+  const mountedRef = useRef(true);
+  const operation = useRef<{ operationId: string; orderId: string; tokenAddress?: string; rpcUrl?: string; network?: NetworkId; walletAddress?: string; priorBalance?: bigint } | null>(null);
   const requestKey = useRef(crypto.randomUUID());
 
-  const resolvedNetwork = session?.network || paymentNetwork || chains[0]?.network || null;
-  const activeEvmChain = (resolvedNetwork && isEvmNetwork(resolvedNetwork) ? getChainByNetwork(resolvedNetwork) : undefined) ?? evmChains[0];
-  const activeChainId = activeEvmChain && isEvmNetwork(activeEvmChain.network) ? evmChainId(activeEvmChain.network) : undefined;
-  const activeTokenAddress = activeEvmChain?.assetAddress as `0x${string}` | undefined;
-  const resolvedUserAddress = session?.userAddress || userAddress || readAddress || creditOwner || null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const resolvedNetwork = (selectedNetwork || paymentNetwork || chains[0]?.network || null) as NetworkId | null;
+  const cardNetworkSupported = isSupportedCardNetwork(resolvedNetwork);
+  const activeChain = resolvedNetwork
+    ? (getChainByNetworkId(resolvedNetwork) ?? getChainByNetwork(resolvedNetwork))
+    : undefined;
+  const activeChainId = activeChain && isEvmNetwork(activeChain.network) ? evmChainId(activeChain.network) : undefined;
+  const activeTokenAddress = activeChain?.assetAddress as `0x${string}` | undefined;
+  const targetWallet = resolvedNetwork && isSolanaNetwork(resolvedNetwork)
+    ? (svmAddress || (userAddress && !userAddress.startsWith('0x') ? userAddress : null) || (readAddress && !readAddress.startsWith('0x') ? readAddress : null))
+    : (evmAddress || (userAddress && userAddress.startsWith('0x') ? userAddress : null) || (readAddress && readAddress.startsWith('0x') ? readAddress : null) || creditOwner);
+
   const orderParamsRef = useRef({
     packId: pack?.id ?? '',
     intent: effectiveIntent,
     creditOwner,
     network: resolvedNetwork,
-    userAddress: resolvedUserAddress,
-    evmAddress,
+    targetWallet,
+    tokenAddress: activeChain?.assetAddress,
+    rpcUrl: activeChain?.rpcUrl,
   });
   orderParamsRef.current = {
     packId: pack?.id ?? '',
     intent: effectiveIntent,
     creditOwner,
     network: resolvedNetwork,
-    userAddress: resolvedUserAddress,
-    evmAddress,
+    targetWallet,
+    tokenAddress: activeChain?.assetAddress,
+    rpcUrl: activeChain?.rpcUrl,
   };
 
   useEffect(() => {
     operation.current = null;
     requestKey.current = crypto.randomUUID();
     setError(null);
-  }, [version]);
+  }, [version, resolvedNetwork]);
+
+  const activateFundedSession = async (
+    operationId: string,
+    fallbackAtomics: string,
+    opContext: { network?: NetworkId; walletAddress?: string; tokenAddress?: string; rpcUrl?: string; priorBalance?: bigint },
+  ) => {
+    const completed = await completeCreditPurchase(operationId);
+    const deliveredWei = BigInt(completed.deliveredAtomics || fallbackAtomics);
+    const targetNet = ((completed.network as NetworkId | undefined) || opContext.network || orderParamsRef.current.network) as NetworkId | null;
+    const targetAddr = completed.walletAddress || opContext.walletAddress || orderParamsRef.current.targetWallet;
+    const chainMeta = targetNet ? (getChainByNetworkId(targetNet) ?? getChainByNetwork(targetNet)) : undefined;
+    const tokenAddr = opContext.tokenAddress || chainMeta?.assetAddress || orderParamsRef.current.tokenAddress;
+    const rpcUrl = opContext.rpcUrl || chainMeta?.rpcUrl || orderParamsRef.current.rpcUrl;
+
+    if (!targetNet || !targetAddr || !tokenAddr) {
+      await refreshSession().catch(() => { });
+      onComplete();
+      return;
+    }
+
+    setActivating(true);
+    try {
+      const priorBalance = opContext.priorBalance ?? 0n;
+      const arrivedBalance = await waitForOnChainUsdc({
+        network: targetNet,
+        walletAddress: targetAddr,
+        tokenAddress: tokenAddr,
+        rpcUrl,
+        minBalance: priorBalance + deliveredWei,
+        previousBalance: priorBalance,
+        active: () => mountedRef.current,
+      });
+      const existingRemaining =
+        session.active && session.network === targetNet ? BigInt(session.budgetRemaining || '0') : 0n;
+      const desiredBudget = existingRemaining + deliveredWei;
+      const budgetToApprove =
+        arrivedBalance > 0n
+          ? (arrivedBalance >= desiredBudget ? desiredBudget : arrivedBalance)
+          : desiredBudget;
+      if (budgetToApprove > 0n) {
+        await createSession(budgetToApprove.toString(), 24);
+        toast.success('Session funded and activated');
+      }
+    } catch {
+      await refreshSession().catch(() => { });
+      toast.info('USDC delivered to your wallet. Open Manage Session to activate.');
+    } finally {
+      if (mountedRef.current) setActivating(false);
+    }
+    onComplete();
+  };
 
   return (
     <div className={cn('session-modal-content', compact && 'is-compact')}>
       {!compact && (
-        <>
-          <div className="session-info-strip">
-            <CreditCard className="session-info-icon" size={16} />
-            <div className="session-info-text">
-              <span className="session-info-title">INSTANT CREDIT TOP-UP</span>
-              <span className="session-info-desc">
-                Prepaid Credits fund AI studio generation, stem separation, and streaming with zero wallet popups.
-              </span>
-            </div>
-          </div>
-          <div className="session-balance-strip">
-            <span className="session-balance-chain">AVAILABLE CREDITS</span>
-            <span className="session-balance-val">
-              {creditsLoading ? 'CHECKING...' : creditLabel(credits.availableAtomics)}
+        <div className="session-info-strip">
+          <CreditCard className="session-info-icon" size={16} />
+          <div className="session-info-text">
+            <span className="session-info-title">TOP UP WITH CARD</span>
+            <span className="session-info-desc">
+              Top up your account balance and activate your session automatically.
             </span>
           </div>
-        </>
+        </div>
       )}
       <div className="session-section">
         <div className="session-section-head">
-          <span className="session-section-label">CREDIT PACK</span>
+          <span className="session-section-label">TOP-UP AMOUNT</span>
           {pack && (
             <span className="session-section-val">
               {creditLabel(pack.amountAtomics)}
@@ -1094,170 +1131,194 @@ export function CardCheckout({
           )}
         </div>
         <div data-guide="funding.card-amount" className="session-pills-row">
-          {packs.map(value => {
-            const packSongs = Math.max(1, Math.floor(Number(value.amountAtomics) / 50000));
-            return (
-              <button
-                type="button"
-                key={value.id}
-                className={cn('session-pill-btn session-pack-pill', pack?.id === value.id && 'active')}
-                disabled={Boolean(operation.current)}
-                onClick={() => {
-                  if (pack?.id === value.id) return;
-                  setPackId(value.id);
-                  operation.current = null;
-                  requestKey.current = crypto.randomUUID();
-                  setError(null);
-                }}
-              >
-                <span className="session-pack-credits">{creditLabel(value.amountAtomics)}</span>
-                <span className="session-pack-songs">~{packSongs} songs</span>
-              </button>
-            );
-          })}
+          {packs.map(value => (
+            <button
+              type="button"
+              key={value.id}
+              className={cn('session-pill-btn session-pack-pill', pack?.id === value.id && 'active')}
+              disabled={Boolean(operation.current) || activating}
+              onClick={() => {
+                if (pack?.id === value.id) return;
+                setPackId(value.id);
+                operation.current = null;
+                requestKey.current = crypto.randomUUID();
+                setError(null);
+              }}
+            >
+              <span className="session-pack-credits">{formatCredits(value.amountAtomics)} CR</span>
+              <span className="session-pack-songs">${formatDollars(value.amountAtomics)}</span>
+            </button>
+          ))}
         </div>
       </div>
-      {pack && creditOwner ? (
-        mainnet ? (
-          <ThirdwebCard
-            amountAtomics={BigInt(pack.amountAtomics)}
-            receiverAddress={evmAddress || creditOwner}
-            chainId={activeChainId}
-            tokenAddress={activeTokenAddress}
-            createOrder={async () => {
-              setError(null);
-              const current = orderParamsRef.current;
-              if (!current.creditOwner) throw new Error('Connect your account first');
-              if (!current.network) throw new Error('Payment network is unavailable');
-              try {
-                const result = await creditsApi<Order>(
-                  'thirdweb/create-order',
-                  {
-                    packId: current.packId,
-                    checkout: current.intent,
-                    network: current.network,
-                    walletAddress: current.evmAddress || current.userAddress || current.creditOwner,
-                  },
-                  requestKey.current,
-                );
-                operation.current = {
-                  operationId: result.operationId,
-                  orderId: result.operationId,
-                  tokenAddress: result.tokenAddress as `0x${string}`,
-                  network: result.network,
-                };
-                localStorage.setItem(purchaseCacheKey(current.creditOwner), result.operationId);
-                return result;
-              } catch (err) {
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-                throw err;
-              }
-            }}
-            onComplete={async confirmation => {
-              try {
-                await creditsApi('thirdweb/confirm-order', confirmation);
-                const approvalNetwork = (operation.current?.network || orderParamsRef.current.network) as NetworkId | null;
-                const approvalToken = operation.current?.tokenAddress ?? activeTokenAddress;
-                if (approvalNetwork && approvalToken) {
-                  await ensureComposeApproval(
-                    account,
-                    approvalNetwork,
-                    approvalToken,
-                    BigInt(pack.amountAtomics),
-                  ).catch(() => {});
-                }
-                await completeCreditPurchase(confirmation.operationId);
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-                onComplete();
-              } catch (err) {
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-                throw err;
-              }
-            }}
-            onError={(msg) => {
-              if (msg && operation.current) {
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-              }
-              setError(msg);
-            }}
-            onCancel={onCancel}
-            cancelLabel={cancelLabel}
-            submitLabel={`BUY $${Number(pack.usd)} CREDITS`}
-            error={error}
-          />
-        ) : (
-          <PayPalCardFields
-            createOrder={async () => {
-              setError(null);
-              const current = orderParamsRef.current;
-              if (!current.creditOwner) throw new Error('Connect your account first');
-              try {
-                const result = await creditsApi<{ operationId: string; orderId: string }>(
-                  'paypal/create-order',
-                  {
-                    packId: current.packId,
-                    checkout: current.intent,
-                    ...(current.network ? { network: current.network } : {}),
-                    ...(current.userAddress || current.creditOwner ? { walletAddress: current.userAddress || current.creditOwner } : {}),
-                  },
-                  requestKey.current,
-                );
-                operation.current = { operationId: result.operationId, orderId: result.orderId };
-                localStorage.setItem(purchaseCacheKey(current.creditOwner), result.operationId);
-                return result.orderId;
-              } catch (err) {
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-                throw err;
-              }
-            }}
-            onApprove={async data => {
-              if (!operation.current || data.orderID !== operation.current.orderId) {
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-                throw new Error('Checkout order mismatch');
-              }
-              const currentOp = operation.current;
-              try {
-                await creditsApi('paypal/capture-order', {
-                  operationId: currentOp.operationId,
-                  orderId: currentOp.orderId,
-                });
-                await completeCreditPurchase(currentOp.operationId);
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-                onComplete();
-              } catch (err) {
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-                throw err;
-              }
-            }}
-            onError={(msg) => {
-              if (msg && operation.current) {
-                operation.current = null;
-                requestKey.current = crypto.randomUUID();
-              }
-              setError(msg);
-            }}
-            onCancel={onCancel}
-            cancelLabel={cancelLabel}
-            submitLabel={`BUY $${Number(pack.usd)} CREDITS`}
-            error={error}
-          />
-        )
+      {activating && (
+        <div className="connector-card-status" role="status">
+          ACTIVATING SESSION...
+        </div>
+      )}
+      {!cardNetworkSupported ? (
+        <>
+          <div className="session-notice-strip" role="status">
+            <ShieldCheck className="session-notice-icon" size={14} />
+            <span>
+              {isMainnet()
+                ? 'Switch to Base to top up with Card.'
+                : 'Switch to Base Sepolia or Solana Devnet to top up with Card.'}
+            </span>
+          </div>
+          <div className="session-actions-footer">
+            <div className="session-actions-btns">
+              <Button variant="ghost" size="sm" onClick={onCancel}>{cancelLabel}</Button>
+            </div>
+          </div>
+        </>
+      ) : pack && creditOwner && targetWallet ? (
+        <CardRail
+          amountAtomics={BigInt(pack.amountAtomics)}
+          receiverAddress={targetWallet}
+          chainId={activeChainId}
+          tokenAddress={activeTokenAddress}
+          disabled={activating}
+          notice="1 Credit = $0.01 USD. Your session activates automatically."
+          createMainnetOrder={async () => {
+            setError(null);
+            const current = orderParamsRef.current;
+            if (!current.creditOwner || !current.targetWallet) throw new Error('Connect your account first');
+            if (!current.network) throw new Error('Payment network is unavailable');
+            const priorBalance = current.tokenAddress
+              ? await readOnChainUsdcBalance({
+                network: current.network,
+                walletAddress: current.targetWallet,
+                tokenAddress: current.tokenAddress,
+                rpcUrl: current.rpcUrl,
+              }).catch(() => 0n)
+              : 0n;
+            try {
+              const result = await creditsApi<Order>(
+                'thirdweb/create-order',
+                {
+                  packId: current.packId,
+                  checkout: current.intent,
+                  network: current.network,
+                  walletAddress: current.targetWallet,
+                },
+                requestKey.current,
+              );
+              operation.current = {
+                operationId: result.operationId,
+                orderId: result.operationId,
+                tokenAddress: result.tokenAddress,
+                rpcUrl: current.rpcUrl,
+                network: result.network as NetworkId,
+                walletAddress: current.targetWallet,
+                priorBalance,
+              };
+              setStorageItemWithEviction(localStorage, purchaseCacheKey(current.creditOwner), result.operationId);
+              return result;
+            } catch (err) {
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+              throw err;
+            }
+          }}
+          onCompleteMainnet={async confirmation => {
+            const currentOp = operation.current ?? { operationId: confirmation.operationId, orderId: confirmation.operationId };
+            try {
+              await creditsApi('thirdweb/confirm-order', confirmation);
+              await activateFundedSession(confirmation.operationId, pack.amountAtomics, currentOp);
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+            } catch (err) {
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+              throw err;
+            }
+          }}
+          createTestnetOrder={async () => {
+            setError(null);
+            const current = orderParamsRef.current;
+            if (!current.creditOwner || !current.targetWallet) throw new Error('Connect your account first');
+            if (!current.network) throw new Error('Select a payment network first');
+            const priorBalance = current.tokenAddress
+              ? await readOnChainUsdcBalance({
+                network: current.network,
+                walletAddress: current.targetWallet,
+                tokenAddress: current.tokenAddress,
+                rpcUrl: current.rpcUrl,
+              }).catch(() => 0n)
+              : 0n;
+            try {
+              const result = await creditsApi<{ operationId: string; orderId: string }>(
+                'paypal/create-order',
+                {
+                  packId: current.packId,
+                  checkout: current.intent,
+                  network: current.network,
+                  walletAddress: current.targetWallet,
+                },
+                requestKey.current,
+              );
+              operation.current = {
+                operationId: result.operationId,
+                orderId: result.orderId,
+                tokenAddress: current.tokenAddress,
+                rpcUrl: current.rpcUrl,
+                network: current.network,
+                walletAddress: current.targetWallet,
+                priorBalance,
+              };
+              return result.orderId;
+            } catch (err) {
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+              throw err;
+            }
+          }}
+          onApproveTestnet={async data => {
+            if (!operation.current || data.orderID !== operation.current.orderId) {
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+              throw new Error('Checkout order mismatch');
+            }
+            const currentOp = operation.current;
+            const currentOwner = orderParamsRef.current.creditOwner;
+            if (currentOwner) {
+              setStorageItemWithEviction(localStorage, purchaseCacheKey(currentOwner), currentOp.operationId);
+            }
+            try {
+              await creditsApi('paypal/capture-order', {
+                operationId: currentOp.operationId,
+                orderId: currentOp.orderId,
+              });
+              await activateFundedSession(currentOp.operationId, pack.amountAtomics, currentOp);
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+            } catch (err) {
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+              throw err;
+            }
+          }}
+          onError={(msg) => {
+            if (msg && operation.current) {
+              operation.current = null;
+              requestKey.current = crypto.randomUUID();
+            }
+            setError(msg);
+          }}
+          onCancel={onCancel}
+          cancelLabel={cancelLabel}
+          submitLabel={`TOP UP $${Number(pack.usd)}`}
+          error={error}
+        />
       ) : (
         <>
           {error ? (
-            <div className="session-error-strip" role="alert">{error}</div>
+            <div className="alert alert-error" role="alert">{error}</div>
           ) : (
             <div className="session-notice-strip">
               <ShieldCheck className="session-notice-icon" size={14} />
-              <span>Sign in with Google, Email, Passkey, or Wallet to purchase Credits with Card.</span>
+              <span>Sign in to top up with Card.</span>
             </div>
           )}
           <div className="session-actions-footer">
@@ -1266,12 +1327,13 @@ export function CardCheckout({
               <Button
                 variant="primary"
                 size="sm"
+                className="btn-solid"
                 onClick={() => {
-                  onCancel();
+                  (onAuthRedirect ?? onCancel)();
                   void openGate({ steps: ['login', 'terms', 'funding'], funding: 'card', force: true });
                 }}
               >
-                {pack ? `LOGIN TO BUY $${Number(pack.usd)}` : 'LOGIN TO BUY CREDITS'}
+                {pack ? `LOGIN TO TOP UP $${Number(pack.usd)}` : 'LOGIN TO TOP UP'}
               </Button>
             </div>
           </div>
