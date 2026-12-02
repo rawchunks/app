@@ -931,6 +931,83 @@ export function ThirdwebCard({
   );
 }
 
+export interface CardRailProps {
+  amountAtomics: bigint;
+  receiverAddress: string | null;
+  chainId?: number;
+  tokenAddress?: `0x${string}`;
+  createMainnetOrder: () => Promise<Order>;
+  onCompleteMainnet: (confirmation: Confirmation) => Promise<void>;
+  createTestnetOrder: () => Promise<string>;
+  onApproveTestnet: (data: { orderID: string; liabilityShift?: string }) => Promise<void> | void;
+  onError: (message: string | null) => void;
+  onCancel: () => void;
+  cancelLabel?: string;
+  submitLabel: string;
+  submitVariant?: 'primary' | 'accent';
+  disabled?: boolean;
+  error: string | null;
+  notice?: string;
+  showBrand?: boolean;
+}
+
+export function CardRail({
+  amountAtomics,
+  receiverAddress,
+  chainId,
+  tokenAddress,
+  createMainnetOrder,
+  onCompleteMainnet,
+  createTestnetOrder,
+  onApproveTestnet,
+  onError,
+  onCancel,
+  cancelLabel = 'CANCEL',
+  submitLabel,
+  submitVariant = 'primary',
+  disabled = false,
+  error,
+  notice,
+  showBrand,
+}: CardRailProps) {
+  if (isMainnet()) {
+    return (
+      <ThirdwebCard
+        amountAtomics={amountAtomics}
+        receiverAddress={receiverAddress}
+        chainId={chainId}
+        tokenAddress={tokenAddress}
+        createOrder={createMainnetOrder}
+        onComplete={onCompleteMainnet}
+        onError={onError}
+        onCancel={onCancel}
+        cancelLabel={cancelLabel}
+        submitLabel={submitLabel}
+        submitVariant={submitVariant}
+        disabled={disabled}
+        error={error}
+        notice={notice}
+        showBrand={showBrand}
+      />
+    );
+  }
+  return (
+    <PayPalCardFields
+      createOrder={createTestnetOrder}
+      onApprove={onApproveTestnet}
+      onError={onError}
+      onCancel={onCancel}
+      cancelLabel={cancelLabel}
+      submitLabel={submitLabel}
+      submitVariant={submitVariant}
+      disabled={disabled}
+      error={error}
+      notice={notice}
+      showBrand={showBrand}
+    />
+  );
+}
+
 export function CardCheckout({
   intent: effectiveIntent = { kind: 'balance' },
   version = 0,
