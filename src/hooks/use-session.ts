@@ -2,6 +2,7 @@ import { createContext, useContext } from "react";
 import type { KeyCreateResponse } from "@compose-market/sdk";
 import type { NetworkId } from "@compose-market/sdk/chains";
 import type { CreditBalance } from "../lib/credits";
+import type { CompletedTopUp } from "./use-credits";
 import type { FundingSource } from "../lib/api";
 
 export type { FundingSource };
@@ -39,7 +40,7 @@ export interface SessionContextValue {
   creditOwner: string | null;
   refreshCredits: () => Promise<void>;
   claimPromoCredits: () => Promise<void>;
-  completeCreditPurchase: (operationId: string) => Promise<void>;
+  completeCreditPurchase: (operationId: string) => Promise<CompletedTopUp>;
 }
 
 export const SessionContext = createContext<SessionContextValue | null>(null);

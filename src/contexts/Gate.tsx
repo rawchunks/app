@@ -53,9 +53,14 @@ export function GateProvider({ children }: { children: ReactNode }) {
     closeGate(false);
   }, []);
 
+  const complete = useCallback(() => {
+    setGate(null);
+    closeGate(true);
+  }, []);
+
   const value = useMemo<GateContextValue>(
-    () => ({ request: gate?.request ?? null, cancel }),
-    [gate, cancel],
+    () => ({ request: gate?.request ?? null, cancel, complete }),
+    [gate, cancel, complete],
   );
 
   return <GateContext.Provider value={value}>{children}</GateContext.Provider>;

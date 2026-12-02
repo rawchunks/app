@@ -6,18 +6,18 @@ import { BookOpen, Check, Copy, ExternalLink, LogOut, Pencil, RefreshCw, ShieldA
 import type { Chain } from "thirdweb";
 import type { Wallet as ThirdwebWallet } from "thirdweb/wallets";
 import type { EvmNetworkId } from "@compose-market/sdk/chains";
-import { useChain } from "@/contexts/Network";
+import { useChain } from "@/contexts/network";
 import { useSelectedUserAddress } from "@/hooks/use-address";
 import { useProfile } from "@/hooks/use-profile";
 import { useSession } from "@/hooks/use-session";
 import { useDisclaimerConsent } from "@/hooks/use-disclaimer";
-import { useGuide } from "@/components/guide/Tour";
-import { GUIDE_FLOWS } from "@/components/guide/Steps";
+import { useGuide } from "@/components/guide/tour";
+import { GUIDE_FLOWS } from "@/components/guide/steps";
 import { ProfileModal, CreatorSocialBadges } from "@/components/profile";
 import { DisclaimerBody, DISCLAIMER_POLICY_VERSION } from "@/components/disclaimer";
 import { Modal } from "@/components/modal";
 import { Button } from "@/components/button";
-import { Tooltip } from "@/components/daw/Tooltip";
+import { Tooltip } from "@/components/daw/tooltip";
 import { thirdwebClient, getChainObject, getChainConfig, getUsdcAddress, getExplorerUrl, isEvmNetwork, isTestnet, evmChainId } from "@/lib/chains";
 import { thirdwebCustomTheme } from "@/lib/connector";
 import { rawchunksOAuthBridge } from "@/lib/oauth";
@@ -48,9 +48,7 @@ const externalWallets = [
 ];
 
 const GATE_TITLES = {
-  login: 'SIGN IN',
   terms: 'GENERATION TERMS',
-  funding: 'SESSION & CREDITS',
 } as const;
 
 function AutoConnectBridge({
@@ -381,6 +379,7 @@ export function AccountChip({ className }: AccountChipProps) {
         onClose={close}
         title={sheetTitle}
         size="md"
+        dismissible={!forceTerms}
         className="session-modal account-modal"
         guideOwner="account"
       >
@@ -399,7 +398,7 @@ export function AccountChip({ className }: AccountChipProps) {
               style={
                 banner
                   ? {
-                    backgroundImage: `linear-gradient(90deg, rgba(6, 6, 10, 0.9) 0%, rgba(6, 6, 10, 0.62) 52%, rgba(6, 6, 10, 0.86) 100%), url(${banner})`,
+                    backgroundImage: `linear-gradient(90deg, rgba(6, 6, 10, 0.9) 0%, rgba(6, 6, 10, 0.42) 52%, rgba(6, 6, 10, 0.86) 100%), url(${banner})`,
                     backgroundSize: 'cover',
                     backgroundPosition: 'center',
                   }
@@ -428,12 +427,13 @@ export function AccountChip({ className }: AccountChipProps) {
                 {bio ? (
                   <p className="account-sheet-bio">{bio}</p>
                 ) : (
-                  <p
+                  <button
+                    type="button"
                     className="account-sheet-bio empty"
                     onClick={() => { close(); setShowProfileModal(true); }}
                   >
                     Add a creator bio...
-                  </p>
+                  </button>
                 )}
                 <CreatorSocialBadges socials={socials} compact />
               </div>

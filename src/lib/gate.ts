@@ -95,6 +95,7 @@ export function closeGate(ready: boolean): void {
 export interface GateContextValue {
   request: GateRequest | null;
   cancel: () => void;
+  complete: () => void;
 }
 
 export const GateContext = createContext<GateContextValue | null>(null);
