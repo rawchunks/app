@@ -620,13 +620,15 @@ const DURATION_PRESETS = [
 
 export interface FundingPanelProps {
   onDone: () => void;
+  onCancel?: () => void;
   reason?: string | null;
   funding?: SessionModalOption | null;
+  action?: 'studio' | 'stream' | null;
 }
 
-type FundingStep = 'compartments' | 'card' | 'usdc';
+type FundingStep = 'overview' | 'card' | 'crypto';
 
-export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
+export function FundingPanel({ onDone, onCancel, reason, funding, action }: FundingPanelProps) {
   const {
     session,
     activeSource,
@@ -640,16 +642,20 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
     creditsLoading,
     creditsError,
     creditsEnabled,
+    refreshCredits,
     claimPromoCredits,
   } = useSession();
   const { evmAddress, svmAddress, readAddress, userAddress } = useSelectedUserAddress();
-  const { selectedNetwork, getChainByNetworkId } = useChain();
+  const { chains, selectedNetwork, getChainByNetworkId } = useChain();
   const { data: balances, isLoading: balanceLoading } = useMultiChainBalance({ evmAddress, svmAddress });
 
+  const handleCancel = onCancel ?? onDone;
+
   const initialStep: FundingStep =
-    funding === 'card' ? 'card' : funding === 'usdc' ? 'usdc' : 'compartments';
+    funding === 'card' ? 'card' : funding === 'usdc' ? 'crypto' : 'overview';
   const [step, setStep] = useState<FundingStep>(initialStep);
   const [claimingPromo, setClaimingPromo] = useState(false);
+  const [refreshingAll, setRefreshingAll] = useState(false);
 
   const [selectedBudgetPreset, setSelectedBudgetPreset] = useState<string>("10000000");
   const [customBudget, setCustomBudget] = useState<string>("");
@@ -659,33 +665,24 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
 
   useEffect(() => {
     if (funding === 'card') setStep('card');
-    else if (funding === 'usdc') setStep('usdc');
-    else if (funding === 'campaign') setStep('compartments');
+    else if (funding === 'usdc') setStep('crypto');
+    else if (funding === 'campaign') setStep('overview');
   }, [funding]);
 
   const isUsdcSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
 
   const displayAddress = userAddress ?? readAddress;
   const promo = credits.promo;
-  const promoClaimed = Boolean(promo?.claimed);
-  const promoRemaining = promo?.remaining ?? 0;
-  const promoMaxClaims = promo?.maxClaims ?? 0;
   const promoAmountAtomics = promo?.amountAtomics ?? '0';
-  const promoBadgeLabel = promo ? `${formatCredits(promoAmountAtomics)} CR ($${formatDollars(promoAmountAtomics)})` : 'CHECKING...';
-  const promoEligible = Boolean(
-    promo &&
-    !promoClaimed &&
-    promoRemaining > 0 &&
-    (Boolean(promo.eligible) || !displayAddress || !creditsEnabled || promo.reason === 'identity_required')
-  );
+  const promoEligible = isPromoEligible(promo, Boolean(displayAddress && creditsEnabled));
   const totalPromoAtomics = promo?.availableAtomics ?? '0';
   const hasAvailablePromo = BigInt(totalPromoAtomics) > 0n;
 
-  const totalCardAtomics = credits.availableAtomics || '0';
-  const hasAvailableCardCredits = BigInt(totalCardAtomics) > 0n;
+  const combinedAtomics =
+    (isUsdcSession ? BigInt(session.budgetRemaining || '0') : 0n) +
+    BigInt(totalPromoAtomics);
 
   const isPromoSelected = hasAvailablePromo && activeSource === 'promo';
-  const isCardSelected = hasAvailableCardCredits && activeSource === 'card';
   const isUsdcSelected = isUsdcSession && activeSource === 'usdc';
 
   const activeNetwork = session.active && session.network ? session.network : selectedNetwork;
@@ -704,9 +701,18 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
     : 0;
 
   useGuideOwner({
-    id: 'funding-panel', scope: displayAddress ?? 'guest', handles: step => ['F4', 'F5'].includes(step.id), prepare: ({ step: guideStep }) =>
+    id: 'funding-panel', scope: displayAddress ?? 'guest', handles: guideStep => ['F4', 'F5'].includes(guideStep.id), prepare: ({ step: guideStep }) =>
       isUsdcSession ? { target: guideStep.id === 'F5' ? 'funding.network-status' : 'funding.usdc-status', description: guideStep.id === 'F5' ? 'This session uses the network shown here.' : 'Check the remaining budget here. END SESSION closes this session.' } : { target: guideStep.id === 'F4' ? 'funding.budget' : 'funding.network-menu', focus: guideStep.id === 'F4' ? 'input' : '[aria-selected="true"]' }
   });
+
+  const handleRefreshAll = async () => {
+    setRefreshingAll(true);
+    try {
+      await Promise.allSettled([refreshCredits(), refreshSession()]);
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
 
   const handleCopyKey = async () => {
     if (!session.keyId) return;
@@ -722,23 +728,23 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
 
   const handleStartSession = async () => {
     if (!displayAddress) {
-      onDone();
+      handleCancel();
       void openGate({
         steps: ['login', 'terms', 'funding'],
         funding: 'usdc',
-        reason: 'Connect your wallet or account to authorize an on-chain USDC Session.',
+        reason: 'Sign in to start a crypto session.',
         force: true,
       });
       return;
     }
     const budgetVal = Number(effectiveBudgetWei) / 1_000_000;
     if (isNaN(budgetVal) || budgetVal <= 0) {
-      toast.error("Please enter a valid budget amount");
+      toast.error("Enter a valid budget amount");
       return;
     }
     try {
       await createSession(effectiveBudgetWei, duration);
-      toast.success("USDC Session activated");
+      toast.success("Session activated");
       onDone();
     } catch (cause) {
       const msg = cause instanceof Error ? cause.message : "Failed to activate session";
@@ -750,7 +756,7 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
     setIsEnding(true);
     try {
       await endSession();
-      toast.success("USDC Session ended");
+      toast.success("Session ended");
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "Failed to end session");
     } finally {
@@ -760,16 +766,15 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
 
   const handleSelectSource = (source: FundingSource, label: string) => {
     setActiveSource(source);
-    toast.success(`${label} selected`);
-    onDone();
+    toast.success(`${label} active`);
   };
 
   const handleClaimPromo = async () => {
     const promoGateReason = promo
-      ? `Sign in with Google, Email, or Passkey to claim your ${formatCredits(promoAmountAtomics)} Free Welcome Credits ($${formatDollars(promoAmountAtomics)}).`
-      : 'Sign in with Google, Email, or Passkey to claim your Free Welcome Credits.';
+      ? `Sign in to claim ${formatCredits(promoAmountAtomics)} free Studio credits.`
+      : 'Sign in to claim free Studio credits.';
     if (!displayAddress || !creditsEnabled) {
-      onDone();
+      handleCancel();
       void openGate({
         steps: ['login', 'terms', 'funding'],
         funding: 'campaign',
@@ -781,13 +786,17 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
     setClaimingPromo(true);
     try {
       await claimPromoCredits();
-      toast.success(promo ? `${formatCredits(promoAmountAtomics)} Campaign Credits claimed!` : "Campaign Credits claimed!");
+      toast.success(promo ? `${formatCredits(promoAmountAtomics)} free credits claimed` : "Free credits claimed");
+      if (action === 'stream') {
+        toast.info('Free credits are for Studio only. Top up with Card or Crypto to stream.');
+        return;
+      }
       onDone();
     } catch (cause) {
-      const msg = cause instanceof Error ? cause.message : "Failed to claim Campaign Credits";
+      const msg = cause instanceof Error ? cause.message : "Failed to claim credits";
       toast.error(msg);
       if (msg.toLowerCase().includes('verified email or social account')) {
-        onDone();
+        handleCancel();
         void openGate({
           steps: ['login', 'terms', 'funding'],
           funding: 'campaign',
@@ -800,6 +809,36 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
     }
   };
 
+  const activeSources: Array<{
+    id: FundingSource;
+    label: string;
+    scope: string | null;
+    atomics: string;
+    selected: boolean;
+    icon: ReactNode;
+  }> = [
+      ...(hasAvailablePromo
+        ? [{
+          id: 'promo' as FundingSource,
+          label: 'Welcome Credits',
+          scope: 'Studio only',
+          atomics: totalPromoAtomics,
+          selected: isPromoSelected,
+          icon: <Sparkles size={13} className="session-compartment-icon" />,
+        }]
+        : []),
+      ...(isUsdcSession
+        ? [{
+          id: 'usdc' as FundingSource,
+          label: chainInfo?.name ? `${chainInfo.name} Session` : 'Active Session',
+          scope: null,
+          atomics: session.budgetRemaining,
+          selected: isUsdcSelected,
+          icon: <NetworkGlyph network={session.network} name={chainInfo?.name} className="session-option-net-icon" />,
+        }]
+        : []),
+    ];
+
   return (
     <div className="funding-panel">
       <div className="session-modal-content">
@@ -810,239 +849,168 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
           </div>
         )}
 
-        {/* STEP 1: 3 RECTANGULAR COMPARTMENTS */}
-        {step === 'compartments' && (
-          <div className="session-compartments" data-guide="funding.compartments" role="list" aria-label="Credits and session compartments">
-            {/* COMPARTMENT 1: CAMPAIGN */}
-            <div data-guide="funding.campaign" tabIndex={-1} aria-label="Campaign Credits"
-              role="listitem"
-              className={cn(
-                'session-compartment',
-                (promoEligible || hasAvailablePromo) && 'is-promo-live',
-                isPromoSelected && 'is-active',
-              )}
+        {/* OVERVIEW: CREDITS COUNTER HUB */}
+        {step === 'overview' && (
+          <div className="credits-counter-hub" data-guide="funding.compartments">
+            <div
+              className="credits-counter-hero"
+              data-guide={!promoEligible && !hasAvailablePromo ? 'funding.campaign' : undefined}
             >
-              <div className="session-compartment-head">
-                <div className="session-compartment-title-group">
-                  <Sparkles size={14} className="session-promo-sparkle" />
-                  <span className="session-compartment-title">CAMPAIGN</span>
-                  <span className={cn('session-compartment-badge', (promoEligible || hasAvailablePromo) ? 'live' : 'muted')}>
-                    {!promo
-                      ? 'CHECKING...'
-                      : promoEligible
-                        ? promoBadgeLabel
-                        : hasAvailablePromo
-                          ? `${formatCredits(totalPromoAtomics)} CR`
-                          : promoClaimed
-                            ? '0 CR LEFT'
-                            : promoRemaining <= 0
-                              ? 'FULL'
-                              : promoBadgeLabel}
-                  </span>
-                </div>
-
-                <div className="session-compartment-actions">
-                  {!promo ? (
-                    <span className="session-compartment-status-muted">CHECKING...</span>
-                  ) : promoEligible ? (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={claimingPromo || creditsLoading}
-                      onClick={() => void handleClaimPromo()}
-                    >
-                      <Sparkles size={12} />
-                      {claimingPromo
-                        ? 'CLAIMING...'
-                        : !displayAddress || !creditsEnabled
-                          ? 'SIGN IN & CLAIM'
-                          : `CLAIM ${formatCredits(promoAmountAtomics)} CR`}
-                    </Button>
-                  ) : isPromoSelected ? (
-                    <span className="session-compartment-active-pill">
-                      <span className="session-active-indicator" />
-                      ACTIVE · {formatCredits(totalPromoAtomics)} CR
-                    </span>
-                  ) : hasAvailablePromo ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleSelectSource('promo', 'Campaign Credits')}
-                    >
-                      USE ({formatCredits(totalPromoAtomics)} CR)
-                    </Button>
-                  ) : (
-                    <span className="session-compartment-status-muted">
-                      {promoClaimed
-                        ? 'CLAIMED'
-                        : `${(promoMaxClaims - promoRemaining).toLocaleString()} / ${promoMaxClaims.toLocaleString()}`}
-                    </span>
+              <div className="credits-counter-hero-main">
+                <span className="session-hud-label">AVAILABLE CREDITS</span>
+                <div className="session-hud-main-stat">
+                  <span className="session-hud-number">{formatCredits(combinedAtomics.toString())}</span>
+                  <span className="session-hud-unit">CR</span>
+                  {combinedAtomics > 0n && (
+                    <span className="session-hud-cap">${formatDollars(combinedAtomics.toString())}</span>
                   )}
                 </div>
               </div>
-
-              <p className="session-compartment-desc">
-                {!promo
-                  ? 'Checking welcome campaign availability...'
-                  : promoEligible
-                    ? `Welcome drop (${promoRemaining.toLocaleString()} / ${promoMaxClaims.toLocaleString()} left): claim ${creditLabel(promoAmountAtomics)} for Studio creation and stem editing with zero wallet popups.`
-                    : hasAvailablePromo
-                      ? `You have ${creditLabel(totalPromoAtomics)} in Campaign Credits ready for Studio creation and editing.`
-                      : promoClaimed
-                        ? `All ${formatCredits(promoAmountAtomics)} welcome Campaign Credits have been used.`
-                        : `All ${promoMaxClaims.toLocaleString()} welcome Campaign Credit slots have been claimed.`}
-              </p>
-
-              <div className="session-compartment-note">
-                Promo credits can&apos;t be used for Streaming and Licenses. Use your free credits to generate and edit your songs!
-              </div>
+              <Tooltip title="Refresh balance" position="left">
+                <button
+                  type="button"
+                  className="session-hud-refresh-btn"
+                  onClick={() => void handleRefreshAll()}
+                  disabled={refreshingAll}
+                  aria-label="Refresh credits balance"
+                >
+                  <RefreshCw size={13} className={refreshingAll ? 'spin-icon' : undefined} />
+                </button>
+              </Tooltip>
             </div>
 
-            {/* COMPARTMENT 2: CREDIT CARD */}
-            <div
-              className={cn(
-                'session-compartment session-compartment-interactive',
-                isCardSelected && 'is-active',
-              )}
-              onClick={(e) => {
-                if ((e.target as HTMLElement).closest('button, a, input, select')) return;
-                setStep('card');
-              }}
-            >
-              <div className="session-compartment-head">
-                <div className="session-compartment-title-group">
-                  <CreditCard size={14} className="session-compartment-icon" />
-                  <span className="session-compartment-title">CREDIT CARD</span>
-                  <span className="session-tab-icons" aria-hidden="true">
-                    <span className="session-payment-badge">VISA</span>
-                    <span className="session-payment-badge">MC</span>
-                  </span>
-                </div>
-
-                <div className="session-compartment-actions">
-                  {isCardSelected ? (
-                    <span className="session-compartment-active-pill">
-                      <span className="session-active-indicator" />
-                      ACTIVE · {formatCredits(totalCardAtomics)} CR
+            {promoEligible && (
+              <div
+                className="credits-counter-promo-strip"
+                data-guide="funding.campaign"
+                tabIndex={-1}
+                aria-label="Welcome Credits"
+              >
+                <div className="credits-counter-promo-copy">
+                  <Sparkles size={15} className="session-compartment-icon" aria-hidden="true" />
+                  <div className="credits-counter-promo-text">
+                    <span className="credits-counter-promo-title">
+                      {formatCredits(promoAmountAtomics)} FREE CREDITS
                     </span>
-                  ) : hasAvailableCardCredits ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
-                        e.stopPropagation();
-                        handleSelectSource('card', 'Card Credits');
-                      }}
-                    >
-                      USE ({formatCredits(totalCardAtomics)} CR)
-                    </Button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="session-compartment-cta"
-                    onClick={() => setStep('card')}
-                  >
-                    {hasAvailableCardCredits ? '+ ADD →' : 'BUY CREDITS →'}
-                  </button>
-                </div>
-              </div>
-
-              <p className="session-compartment-desc">
-                Instant prepaid credits for Studio generation, stem edits, streaming, and licenses. Zero wallet popups.
-              </p>
-            </div>
-
-            {/* COMPARTMENT 3: ON-CHAIN USDC */}
-            <div
-              className={cn(
-                'session-compartment session-compartment-interactive',
-                isUsdcSelected && 'is-active',
-              )}
-              onClick={(e) => {
-                if ((e.target as HTMLElement).closest('button, a, input, select')) return;
-                setStep('usdc');
-              }}
-            >
-              <div className="session-compartment-head">
-                <div className="session-compartment-title-group">
-                  <CircleDollarSign size={14} className="session-compartment-icon" />
-                  <span className="session-compartment-title">ON-CHAIN USDC</span>
-                  <span className="session-tab-icons" aria-hidden="true">
-                    <img src="/networks/base.png" alt="" className="session-option-net-icon" />
-                    <img src="/networks/tempo.png" alt="" className="session-option-net-icon" />
-                    <img src="/networks/solana.jpeg" alt="" className="session-option-net-icon" />
-                  </span>
-                </div>
-
-                <div className="session-compartment-actions">
-                  {isUsdcSelected ? (
-                    <span className="session-compartment-active-pill">
-                      <span className="session-active-indicator" />
-                      ACTIVE · {formatCredits(session.budgetRemaining)} CR
+                    <span className="credits-counter-promo-sub">
+                      For Studio generation &amp; editing
                     </span>
-                  ) : isUsdcSession ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
-                        e.stopPropagation();
-                        handleSelectSource('usdc', 'On-Chain USDC Session');
-                      }}
-                    >
-                      USE ({formatCredits(session.budgetRemaining)} CR)
-                    </Button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="session-compartment-cta"
-                    onClick={() => setStep('usdc')}
-                  >
-                    {session.active ? 'MANAGE →' : 'START SESSION →'}
-                  </button>
+                  </div>
                 </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="btn-solid"
+                  disabled={claimingPromo || creditsLoading}
+                  onClick={() => void handleClaimPromo()}
+                >
+                  {claimingPromo
+                    ? 'CLAIMING...'
+                    : !displayAddress || !creditsEnabled
+                      ? 'SIGN IN & CLAIM'
+                      : `CLAIM ${formatCredits(promoAmountAtomics)} CR`}
+                </Button>
               </div>
+            )}
 
-              <p className="session-compartment-desc">
-                Authorize a time-boxed spending cap directly from your Base, Tempo, or Solana wallet. Funds stay in your wallet until spent.
-              </p>
+            {activeSources.length > 0 && (
+              <div className="credits-counter-sources" role="group" aria-label="Active credit sources">
+                {activeSources.map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    data-guide={src.id === 'promo' && !promoEligible ? 'funding.campaign' : undefined}
+                    className={cn('credits-source-row', src.selected && 'is-active')}
+                    aria-pressed={src.selected}
+                    onClick={() => {
+                      if (!src.selected) handleSelectSource(src.id, src.label);
+                    }}
+                  >
+                    <span className="credits-source-lead">
+                      {src.icon}
+                      <span className="credits-source-name">{src.label}</span>
+                      {src.scope && <span className="credits-source-scope">{src.scope}</span>}
+                    </span>
+                    <span className="credits-source-meta">
+                      <span className="credits-source-amount">{formatCredits(src.atomics)} CR</span>
+                      {src.selected ? (
+                        <span className="session-compartment-active-pill">
+                          <span className="session-active-indicator" />
+                          ACTIVE
+                        </span>
+                      ) : (
+                        <span className="session-compartment-status-muted">USE</span>
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="credits-counter-actions">
+              <Button
+                variant="primary"
+                size="md"
+                className="btn-solid credits-cta-btn"
+                onClick={() => setStep('card')}
+              >
+                <CreditCard size={14} />
+                <span>Top up with Card</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="md"
+                className="credits-cta-btn"
+                onClick={() => setStep('crypto')}
+              >
+                <CircleDollarSign size={14} />
+                <span>{session.active ? 'Manage Session' : 'Top up with Crypto'}</span>
+                {chains.length > 0 && (
+                  <span className="session-tab-icons" aria-hidden="true">
+                    {chains.slice(0, 3).map((chain) => (
+                      <NetworkGlyph
+                        key={chain.network}
+                        network={chain.network}
+                        name={chain.name}
+                        className="session-option-net-icon"
+                      />
+                    ))}
+                  </span>
+                )}
+              </Button>
             </div>
 
             {creditsError && (
-              <div className="session-error-strip" role="alert">
+              <div className="alert alert-error" role="alert">
                 <span>{creditsError}</span>
               </div>
             )}
           </div>
         )}
 
-        {/* STEP 2A: CREDIT CARD CHECKOUT (pre-mounted so PayPal Hosted Fields iframes warm up immediately) */}
-        <div
-          className="session-tab-panel"
-          aria-hidden={step !== 'card'}
-          style={
-            step !== 'card'
-              ? { position: 'absolute', width: '100%', height: 0, overflow: 'hidden', opacity: 0, pointerEvents: 'none', visibility: 'hidden' }
-              : undefined
-          }
-        >
-          <CardCheckout
-            compact
-            intent={{ kind: 'balance' }}
-            cancelLabel="← BACK"
-            onComplete={onDone}
-            onCancel={() => setStep('compartments')}
-          />
-        </div>
+        {/* SUBVIEW: CARD TOP-UP (mounted only when active) */}
+        {step === 'card' && (
+          <div className="session-tab-panel">
+            <CardCheckout
+              compact
+              intent={{ kind: 'balance' }}
+              cancelLabel="← CREDITS"
+              onComplete={onDone}
+              onCancel={() => setStep('overview')}
+              onAuthRedirect={handleCancel}
+            />
+          </div>
+        )}
 
-        {/* STEP 2B: ON-CHAIN USDC SESSION */}
-        {step === 'usdc' && (
+        {/* SUBVIEW: CRYPTO SESSION */}
+        {step === 'crypto' && (
           session.active ? (
             <div className="session-tab-panel">
               <div className="session-hud-card">
                 <div className="session-hud-header">
                   <div className="session-hud-badges">
                     <Badge variant="secondary">
-                      <span className="session-active-indicator" /> ACTIVE USDC SESSION
+                      <span className="session-active-indicator" /> ACTIVE SESSION
                     </Badge>
                     <Badge variant="outline">
                       <NetworkGlyph network={session.network} name={chainInfo?.name} />
@@ -1062,7 +1030,7 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                 </div>
 
                 <div className="session-hud-budget-block" data-guide="funding.usdc-status" tabIndex={-1} aria-label="Remaining session budget">
-                  <span className="session-hud-label">AVAILABLE SESSION BUDGET</span>
+                  <span className="session-hud-label">AVAILABLE BUDGET</span>
                   <div className="session-hud-main-stat">
                     <span className="session-hud-number">{formatCredits(session.budgetRemaining)}</span>
                     <span className="session-hud-unit">CREDITS</span>
@@ -1105,12 +1073,12 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                 <div className="session-grid-item">
                   <div className="session-grid-item-head">
                     <Zap className="session-grid-item-icon" size={12} />
-                    <span>ONE-CLICK FLOW</span>
+                    <span>SPENDING</span>
                   </div>
                   <span className="session-grid-item-value session-grid-item-value-primary">
-                    ENABLED
+                    INSTANT
                   </span>
-                  <span className="session-grid-item-sub">Zero wallet signature prompts</span>
+                  <span className="session-grid-item-sub">Approved up to cap</span>
                 </div>
 
                 <div className="session-grid-item">
@@ -1125,7 +1093,7 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                 <div className="session-grid-item">
                   <div className="session-grid-item-head">
                     <Key className="session-grid-item-icon" size={12} />
-                    <span>SESSION KEY ID</span>
+                    <span>SESSION KEY</span>
                   </div>
                   <div className="session-key-row">
                     <span className="session-grid-item-value">
@@ -1144,13 +1112,13 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
                       </Tooltip>
                     )}
                   </div>
-                  <span className="session-grid-item-sub">Active session authorization key</span>
+                  <span className="session-grid-item-sub">Active key ID</span>
                 </div>
               </div>
 
               <div className="session-actions-footer">
-                <Button variant="ghost" size="sm" onClick={() => setStep('compartments')}>
-                  ← BACK
+                <Button variant="ghost" size="sm" onClick={() => setStep('overview')}>
+                  ← CREDITS
                 </Button>
                 <div className="session-actions-btns">
                   <Button
@@ -1217,7 +1185,7 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
               </div>
 
               <div className="session-section">
-                <span className="session-section-label">SESSION DURATION</span>
+                <span className="session-section-label">DURATION</span>
                 <div className="session-duration-pills">
                   {DURATION_PRESETS.map((dur) => {
                     const isSelected = duration === dur.hours;
@@ -1238,27 +1206,28 @@ export function FundingPanel({ onDone, reason, funding }: FundingPanelProps) {
 
               <div className="session-notice-strip">
                 <ShieldCheck className="session-notice-icon" size={14} />
-                <span>Funds remain in your wallet until spent. Revoke or end the session anytime.</span>
+                <span>Funds remain in your wallet until spent. End anytime.</span>
               </div>
 
               {error && (
-                <div className="session-error-strip" role="alert">
+                <div className="alert alert-error" role="alert">
                   <span>{error}</span>
                 </div>
               )}
 
               <div className="session-actions-footer">
-                <Button variant="ghost" size="sm" onClick={() => setStep('compartments')} disabled={isCreating}>
-                  ← BACK
+                <Button variant="ghost" size="sm" onClick={() => setStep('overview')} disabled={isCreating}>
+                  ← CREDITS
                 </Button>
                 <div className="session-actions-btns">
                   <Button
                     variant="primary"
                     size="sm"
+                    className="btn-solid"
                     disabled={isCreating}
                     onClick={() => void handleStartSession()}
                   >
-                    {isCreating ? 'STARTING...' : !displayAddress ? 'LOGIN TO CREATE A SESSION' : 'START SESSION'}
+                    {isCreating ? 'STARTING...' : !displayAddress ? 'SIGN IN TO START' : 'START SESSION'}
                   </Button>
                 </div>
               </div>
