@@ -52,7 +52,6 @@ import {
   evmChainId,
   getChainObject,
 } from "@/lib/chains";
-import { creditLabel, formatCredits, formatDollars, isPromoEligible } from "@/lib/credits";
 import { compose } from "@/lib/compose";
 import { setCreditRequestContext } from "@/lib/api";
 import { store } from "@/lib/store";
@@ -60,6 +59,7 @@ import { getSmartAccountAdminWallet, readPreferredFundingSource, setStorageItemW
 import { isSolanaBrowserAccount } from "@/lib/svm/wallet";
 import { approveTempoSession, CardCheckout } from "@/components/connector";
 import { useCreditAccount } from "@/hooks/use-credits";
+import { creditLabel, formatCredits, formatDollars, isPromoEligible } from "@/lib/credits";
 import { Button } from "@/components/button";
 import { Badge } from "@/components/badge";
 import { Modal } from "@/components/modal";
@@ -83,7 +83,6 @@ export function sameScope(value: { userAddress?: string | null; network?: string
 export function scopedAddress(network: NetworkId, evm: string | null, svm: string | null): string | null {
   return network.startsWith("eip155:") ? evm : svm;
 }
-const LEGACY_SESSION_KEY = "session";
 export function sessionCacheKey(scope: SessionScope): string { return `session:${scopeKey(scope)}`; }
 export function readSession(storage: Storage, scope: SessionScope): SessionState | null {
   try {
@@ -1240,40 +1239,24 @@ export function FundingPanel({ onDone, onCancel, reason, funding, action }: Fund
 }
 
 export function Session() {
-  const { session, activeSource, hasBudget, hasStreamBudget, credits } = useSession();
-  const { userAddress } = useSelectedUserAddress();
+  const { session, activeSource, hasBudget, hasStreamBudget, credits, creditsEnabled } = useSession();
+  const { userAddress, readAddress } = useSelectedUserAddress();
   const { hasConsented } = useDisclaimerConsent();
   const gate = useGate();
 
   const [manualOpen, setManualOpen] = useState(false);
-  const [checkout, setCheckout] = useState<{ intent: CheckoutIntent; version: number } | null>(null);
 
+  const displayAddress = userAddress ?? readAddress;
   const promo = credits.promo;
-  const promoClaimed = Boolean(promo?.claimed);
-  const promoRemaining = promo?.remaining ?? 0;
   const promoAmountAtomics = promo?.amountAtomics ?? '0';
-  const promoEligible = Boolean(
-    promo &&
-    !promoClaimed &&
-    promoRemaining > 0 &&
-    (Boolean(promo.eligible) || !userAddress || promo.reason === 'identity_required')
-  );
+  const promoEligible = isPromoEligible(promo, Boolean(displayAddress && creditsEnabled));
   const promoAvailableAtomics = promo?.availableAtomics ?? '0';
-  const hasAvailablePromo = BigInt(promoAvailableAtomics) > 0n;
-  const hasAvailableCardCredits = BigInt(credits.availableAtomics || '0') > 0n;
   const hasActiveUsdcSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
 
-  useEffect(() => {
-    const handler = (event: Event) => {
-      const detail = (event as CustomEvent<{ intent?: CheckoutIntent }>).detail;
-      setCheckout((current) => ({
-        intent: detail?.intent ?? { kind: 'balance' },
-        version: (current?.version ?? 0) + 1,
-      }));
-    };
-    window.addEventListener('card-checkout', handler);
-    return () => window.removeEventListener('card-checkout', handler);
-  }, []);
+  const combinedAtomics =
+    (hasActiveUsdcSession ? BigInt(session.budgetRemaining || '0') : 0n) +
+    BigInt(promoAvailableAtomics);
+  const hasCombinedCredits = combinedAtomics > 0n;
 
   const [guideFunding, setGuideFunding] = useState<'campaign' | 'usdc' | 'card' | null>(null);
   const guideView = { manualOpen, guideFunding };
@@ -1281,7 +1264,7 @@ export function Session() {
   useGuideOwner({
     id: 'funding', scope: userAddress ?? 'guest', handles: step => step.owner === 'funding' || step.id === 'A2',
     prepare: ({ step }) => {
-      if (checkout || gate.request) return { unavailable: 'Finish or cancel the current checkout before opening this guide.' };
+      if (gate.request) return { unavailable: 'Finish or cancel the current checkout before opening this guide.' };
       const funding = step.id === 'F3' ? 'card' : ['F4', 'F5'].includes(step.id) ? 'usdc' : 'campaign';
       return prepareViews(guideView, () => guideViewRef.current, { manualOpen: setManualOpen, guideFunding: setGuideFunding }, { manualOpen: true, guideFunding: funding });
     },
@@ -1296,12 +1279,11 @@ export function Session() {
     : null;
 
   const isFundingGate = gateStep === 'funding';
-  const modalOpen = manualOpen || isFundingGate || Boolean(checkout);
+  const modalOpen = manualOpen || isFundingGate;
 
   const handleCloseModal = () => {
     setManualOpen(false);
     setGuideFunding(null);
-    setCheckout(null);
     if (isFundingGate) {
       gate.cancel();
     }
@@ -1310,10 +1292,8 @@ export function Session() {
   const handleDone = () => {
     setManualOpen(false);
     setGuideFunding(null);
-    setCheckout(null);
     if (isFundingGate) {
-      closeGate(true);
-      gate.cancel();
+      gate.complete();
     }
   };
 
@@ -1321,30 +1301,15 @@ export function Session() {
     setManualOpen(true);
   };
 
-  const activeDisplayAtomics =
-    activeSource === 'usdc' && hasActiveUsdcSession
-      ? session.budgetRemaining
-      : activeSource === 'card' && hasAvailableCardCredits
-        ? credits.availableAtomics
-        : activeSource === 'promo' && hasAvailablePromo
-          ? promoAvailableAtomics
-          : hasActiveUsdcSession
-            ? session.budgetRemaining
-            : hasAvailableCardCredits
-              ? credits.availableAtomics
-              : hasAvailablePromo
-                ? promoAvailableAtomics
-                : null;
-
   return (
     <>
       <Tooltip
         title={
-          activeDisplayAtomics
-            ? `${creditLabel(activeDisplayAtomics)} available (${activeSource.toUpperCase()})`
+          hasCombinedCredits
+            ? `${creditLabel(combinedAtomics.toString())} available (${activeSource.toUpperCase()})`
             : promoEligible
-              ? `Claim ${formatCredits(promoAmountAtomics)} Free Welcome Credits ($${formatDollars(promoAmountAtomics)})`
-              : 'Manage Studio Credits & Session'
+              ? `Claim ${formatCredits(promoAmountAtomics)} Free Studio Credits`
+              : 'Credits & Session'
         }
         position="bottom"
       >
@@ -1352,27 +1317,27 @@ export function Session() {
           type="button"
           className={cn(
             'session-trigger-btn',
-            Boolean(activeDisplayAtomics) && 'active',
-            !activeDisplayAtomics && promoEligible && 'promo',
+            hasCombinedCredits && 'active',
+            !hasCombinedCredits && promoEligible && 'promo',
           )}
           onClick={handlePillClick}
           aria-label={
-            activeDisplayAtomics
-              ? `${formatCredits(activeDisplayAtomics)} CR — Session and Credits`
+            hasCombinedCredits
+              ? `${formatCredits(combinedAtomics.toString())} CR — Credits`
               : promoEligible
-                ? `FREE $${formatDollars(promoAmountAtomics)} — Session and Credits`
-                : 'CREDITS — Session and Credits'
+                ? `Claim ${formatCredits(promoAmountAtomics)} free credits`
+                : 'Credits'
           }
         >
-          {activeDisplayAtomics ? (
+          {hasCombinedCredits ? (
             <>
               <span className="session-active-indicator" />
-              <span className="session-trigger-val">{formatCredits(activeDisplayAtomics)} CR</span>
+              <span className="session-trigger-val">{formatCredits(combinedAtomics.toString())} CR</span>
             </>
           ) : promoEligible ? (
             <>
               <Sparkles size={12} className="session-trigger-icon" />
-              <span className="session-trigger-val">FREE ${formatDollars(promoAmountAtomics)}</span>
+              <span className="session-trigger-val">CLAIM</span>
             </>
           ) : (
             <>
@@ -1386,26 +1351,18 @@ export function Session() {
       <Modal
         isOpen={modalOpen}
         onClose={handleCloseModal}
-        title={checkout ? 'INSTANT CREDIT TOP-UP' : 'CREDITS & SESSION'}
+        title="CREDITS"
         size="md"
         className="session-modal"
         guideOwner="funding"
       >
-        {checkout ? (
-          <CardCheckout
-            intent={checkout.intent}
-            version={checkout.version}
-            cancelLabel="CANCEL"
-            onComplete={handleDone}
-            onCancel={handleCloseModal}
-          />
-        ) : (
-          <FundingPanel
-            onDone={handleDone}
-            reason={isFundingGate ? gate.request?.reason ?? null : null}
-            funding={guideFunding ?? (isFundingGate ? gate.request?.funding ?? null : null)}
-          />
-        )}
+        <FundingPanel
+          onDone={handleDone}
+          onCancel={handleCloseModal}
+          action={isFundingGate ? gate.request?.action ?? null : null}
+          reason={isFundingGate ? gate.request?.reason ?? null : null}
+          funding={guideFunding ?? (isFundingGate ? gate.request?.funding ?? null : null)}
+        />
       </Modal>
     </>
   );
