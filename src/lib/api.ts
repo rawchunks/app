@@ -4,6 +4,8 @@ import { openGate } from "./gate";
 import { store } from "./store";
 import { evictNonEssentialLocalStorage, setStorageItemWithEviction } from "./cache";
 
+export { evictNonEssentialLocalStorage, setStorageItemWithEviction };
+
 const env = (import.meta as any).env ?? {};
 
 function trimTrailingSlashes(url: string): string {
@@ -21,32 +23,6 @@ export const RAWCHUNKS_API_URL = trimTrailingSlashes(
 export const API_BASE_URL = RAWCHUNKS_API_URL;
 
 const retry = { maxRetries: 2, initialDelayMs: 400, maxDelayMs: 6_000, jitter: true };
-
-const EVICTABLE_PREFIXES = ["waveform:", "video-bundle:", "video:", "project:", "wip:", "songs:"];
-
-export function evictNonEssentialLocalStorage(storage: Storage): void {
-  try {
-    for (const prefix of EVICTABLE_PREFIXES) {
-      const toRemove: string[] = [];
-      for (let i = 0; i < storage.length; i++) {
-        const k = storage.key(i);
-        if (k && k.startsWith(prefix)) toRemove.push(k);
-      }
-      for (const k of toRemove) storage.removeItem(k);
-      if (toRemove.length > 0) return;
-    }
-  } catch { /* Ignore storage enumeration errors */ }
-}
-
-export function setStorageItemWithEviction(storage: Storage, key: string, value: string): void {
-  try {
-    storage.setItem(key, value);
-    return;
-  } catch {
-    evictNonEssentialLocalStorage(storage);
-    storage.setItem(key, value);
-  }
-}
 
 const memoryFallback = new Map<string, string>();
 const apiStorage = {
@@ -339,17 +315,22 @@ async function rawchunksFetch(
 
   if (init && 'key' in init && (isStreamAuthPath(url.pathname) || isStreamCheckpointPath(url.pathname))) {
     const playback = new ComposeSDK({
-      baseUrl: COMPOSE_API_URL,
+      baseUrl: RAWCHUNKS_API_URL,
       userAgent: 'rawchunks-web',
       key: init.key ?? undefined,
       userAddress: init.userAddress,
       network: init.network,
       storage: { getItem: () => null, setItem: () => { }, removeItem: () => { } },
     });
+    const scoped = <T extends { userAddress?: string | null; network?: string | null }>(event: T): T => ({
+      ...event,
+      userAddress: event.userAddress || init.userAddress || null,
+      network: event.network || init.network || null,
+    });
     const disposers = [
-      playback.events.on('budget', event => compose.events.emit('budget', event)),
-      playback.events.on('receipt', event => compose.events.emit('receipt', event)),
-      playback.events.on('sessionInvalid', event => compose.events.emit('sessionInvalid', event)),
+      playback.events.on('budget', event => compose.events.emit('budget', scoped(event))),
+      playback.events.on('receipt', event => compose.events.emit('receipt', scoped(event))),
+      playback.events.on('sessionInvalid', event => compose.events.emit('sessionInvalid', scoped(event))),
     ];
     try {
       return await playback.fetch(target, init);
@@ -387,12 +368,12 @@ async function rawchunksFetch(
     });
   }
 
-  const candidates = buildCandidateSources(url.pathname, init?.body);
+  const candidates = buildCandidateSources(url.pathname);
   let lastResponse: Response | null = null;
 
   for (let i = 0; i < candidates.length; i++) {
     const source = candidates[i];
-    const usePrepaidCredits = (source === 'promo' || source === 'card') && Boolean(effectiveUserAddress);
+    const usePrepaidCredits = source === 'promo' && Boolean(effectiveUserAddress);
     const headers = new Headers(init?.headers);
     headers.delete("x-wallet-auth-token");
     headers.delete("x-credit-source");
@@ -432,13 +413,17 @@ async function rawchunksFetch(
     }
   }
 
+  if (lastResponse && lastResponse.ok && lastResponse.headers.get("x-credit-hold-id")) {
+    notifyCreditCharge();
+  }
+
   if (lastResponse && lastResponse.status === 402) {
     const isStream = isStreamAuthPath(url.pathname) || isStreamCheckpointPath(url.pathname);
     void openGate({
       steps: ['login', 'funding'],
       action: isStream ? 'stream' : 'studio',
       reason: isStream && hasPromoCreditsOnly()
-        ? 'Promo credits cannot be used for streaming. Add Card Credits or start an On-Chain USDC Session.'
+        ? 'Welcome credits are for Studio creation only. Start a session to stream.'
         : 'Session or credit budget exhausted',
       force: true,
     });
