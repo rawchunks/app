@@ -85,8 +85,6 @@ export function setStorageItemWithEviction(storage: Storage, key: string, value:
     }
 }
 
-// Cached addresses support display and project reads. Signing requires the live account.
-
 export function canonicalAddress(address?: string | null): string {
     if (!address) return '';
     const trimmed = address.trim();
@@ -165,7 +163,7 @@ export function clearIdentityCookie(): void {
     } catch { }
 }
 
-export type FundingSource = 'usdc' | 'card' | 'promo';
+export type FundingSource = 'usdc' | 'promo';
 
 export interface CachedCreditsSnapshot {
     balance: CreditBalance;
@@ -200,7 +198,7 @@ export function readPreferredFundingSource(owner?: string | null): FundingSource
     if (typeof window === "undefined" || !owner) return null;
     try {
         const val = localStorage.getItem(`funding-source:${owner.toLowerCase()}`);
-        return val === 'usdc' || val === 'card' || val === 'promo' ? val : null;
+        return val === 'usdc' || val === 'promo' ? val : null;
     } catch {
         return null;
     }
