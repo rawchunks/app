@@ -1,7 +1,8 @@
 import { ComposeSDK } from "@compose-market/sdk";
-import { COMPOSE_API_URL, compose } from "./compose";
+import { compose } from "./compose";
 import { openGate } from "./gate";
 import { store } from "./store";
+import { evictNonEssentialLocalStorage, setStorageItemWithEviction } from "./cache";
 
 const env = (import.meta as any).env ?? {};
 
@@ -83,9 +84,22 @@ const rawchunksTransport = new ComposeSDK({
   storage: apiStorage,
 });
 
-rawchunksTransport.events.on("budget", (event) => compose.events.emit("budget", event));
-rawchunksTransport.events.on("receipt", (event) => compose.events.emit("receipt", event));
-rawchunksTransport.events.on("sessionInvalid", (event) => compose.events.emit("sessionInvalid", event));
+function withWalletScope<T extends { userAddress?: string | null; network?: string | null }>(event: T): T {
+  const wallet = compose.wallets.current();
+  const userAddress = event.userAddress || wallet.address || creditContext?.userAddress || store.getState().userAddress || null;
+  const network = event.network || wallet.network || null;
+  return { ...event, userAddress, network };
+}
+
+rawchunksTransport.events.on("budget", (event) => compose.events.emit("budget", withWalletScope(event)));
+rawchunksTransport.events.on("receipt", (event) => compose.events.emit("receipt", withWalletScope(event)));
+rawchunksTransport.events.on("sessionInvalid", (event) => compose.events.emit("sessionInvalid", withWalletScope(event)));
+
+function notifyCreditCharge(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("rawchunks:credit-charge"));
+  }
+}
 
 function normalizePathSegments(pathname: string): string[] {
   const parts = pathname.split("/").filter(Boolean);
@@ -172,17 +186,16 @@ export function isPublicReadRequest(
   return false;
 }
 
-export type FundingSource = 'usdc' | 'card' | 'promo';
+export type FundingSource = 'usdc' | 'promo';
 
 export interface CreditRequestContext {
   userAddress: string;
   authToken?: string | null;
   preferredSource?: FundingSource;
   usdcActive?: boolean;
-  cardAvailableAtomics?: string;
   promoAvailableAtomics?: string;
   /** Optional explicit override for unit tests */
-  creditSource?: 'promo' | 'card' | null;
+  creditSource?: 'promo' | null;
 }
 
 let creditContext: CreditRequestContext | null = null;
@@ -206,10 +219,7 @@ function parseAtomics(value?: string | null): bigint {
 }
 
 export function hasStreamBudget(): boolean {
-  const hasCard = Boolean(creditContext?.userAddress && parseAtomics(creditContext.cardAvailableAtomics) > 0n);
-  const hasUsdc = Boolean(compose.keys.currentToken());
-  const hasExplicit = creditContext?.creditSource === 'card';
-  return hasCard || hasUsdc || hasExplicit;
+  return Boolean(compose.keys.currentToken());
 }
 
 export function hasStudioBudget(): boolean {
@@ -223,40 +233,23 @@ export function hasPromoCreditsOnly(): boolean {
   return hasPromo && !hasStreamBudget();
 }
 
-function buildCandidateSources(pathname: string, body?: BodyInit | null): FundingSource[] {
-  // Stream checkpoints must route to the same billing engine that created the paymentIntentId
-  if (isStreamCheckpointPath(pathname)) {
-    if (typeof body === "string") {
-      try {
-        const parsed = JSON.parse(body);
-        if (typeof parsed?.paymentIntentId === "string" && parsed.paymentIntentId.startsWith("crd:")) {
-          return ['card'];
-        }
-      } catch { /* Ignore JSON parse error */ }
-    }
+function buildCandidateSources(pathname: string): FundingSource[] {
+  if (isStreamCheckpointPath(pathname) || isStreamAuthPath(pathname)) {
     return ['usdc'];
   }
 
-  // Explicit test override
-  if (creditContext?.creditSource === 'promo' || creditContext?.creditSource === 'card') {
-    if (isStreamAuthPath(pathname) && creditContext.creditSource === 'promo') {
-      // Never send promo on stream requests even if overridden
-    } else {
-      return [creditContext.creditSource];
-    }
+  if (creditContext?.creditSource === 'promo') {
+    return ['promo'];
   }
 
   const hasUser = Boolean(creditContext?.userAddress);
   const promoAvail = hasUser ? parseAtomics(creditContext?.promoAvailableAtomics) > 0n : false;
-  const cardAvail = hasUser ? parseAtomics(creditContext?.cardAvailableAtomics) > 0n : false;
   const usdcAvail = Boolean(compose.keys.currentToken());
   const pref = creditContext?.preferredSource;
 
-  const isStream = isStreamAuthPath(pathname);
-  const eligibleOrder: FundingSource[] = isStream ? ['card', 'usdc'] : ['promo', 'card', 'usdc'];
+  const eligibleOrder: FundingSource[] = ['promo', 'usdc'];
   const fundedMap: Record<FundingSource, boolean> = {
-    promo: !isStream && promoAvail,
-    card: cardAvail,
+    promo: promoAvail,
     usdc: usdcAvail,
   };
 
