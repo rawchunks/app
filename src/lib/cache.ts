@@ -504,9 +504,13 @@ export function readProject(songId: string, address: string): Project | null {
     } catch { return null; }
 }
 
+const MAX_CACHED_PROJECTS = 3;
+const MAX_CACHED_WIPS = 5;
+
 export function writeProject(project: Project, address: string): void {
     try {
         const canon = canonicalAddress(address) || address;
+        const targetKey = `project:${canon}:${project.song.id}`;
         const sanitized: Project = project.session?.operations
             ? {
                 ...project,
@@ -516,7 +520,25 @@ export function writeProject(project: Project, address: string): void {
                 },
             }
             : project;
-        localStorage.setItem(`project:${canon}:${project.song.id}`, JSON.stringify(sanitized));
+        const others: Array<{ key: string; updatedAt: number }> = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (!k || k === targetKey || !k.startsWith('project:')) continue;
+            let updatedAt = 0;
+            try {
+                const parsed = JSON.parse(localStorage.getItem(k) || 'null') as { updatedAt?: number } | null;
+                updatedAt = Number(parsed?.updatedAt ?? 0) || 0;
+            } catch { }
+            others.push({ key: k, updatedAt });
+        }
+        if (others.length >= MAX_CACHED_PROJECTS) {
+            others.sort((a, b) => a.updatedAt - b.updatedAt);
+            const excess = others.length - MAX_CACHED_PROJECTS + 1;
+            for (let i = 0; i < excess; i++) {
+                localStorage.removeItem(others[i].key);
+            }
+        }
+        localStorage.setItem(targetKey, JSON.stringify({ ...sanitized, updatedAt: Date.now() }));
         if (canon !== address) {
             localStorage.removeItem(`project:${address}:${project.song.id}`);
         }
