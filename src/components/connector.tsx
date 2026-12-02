@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from "react";
-import { usePayPalScriptReducer } from '@paypal/react-paypal-js';
+import { useEffect, useMemo, useRef, useState } from "react";
+import { PayPalScriptProvider, usePayPalScriptReducer } from '@paypal/react-paypal-js';
 import { useActiveAccount } from "thirdweb/react";
+import { toast } from "sonner";
 import { useSession } from '@/hooks/use-session';
 import { useSelectedUserAddress } from '@/hooks/use-address';
-import { creditLabel, creditsApi, purchaseCacheKey, type CheckoutIntent } from '@/lib/credits';
+import { creditLabel, creditsApi, formatCredits, formatDollars, purchaseCacheKey, type CheckoutIntent } from '@/lib/credits';
 import { Button } from '@/components/button';
 import type { Account, Wallet as ThirdwebWallet } from "thirdweb/wallets";
 import { Bridge, getContract, readContract, prepareContractCall, prepareTransaction, encode, sendAndConfirmTransaction, type Chain, type PreparedTransaction } from "thirdweb";
-import { allowance, approve } from "thirdweb/extensions/erc20";
+import { allowance, approve, balanceOf } from "thirdweb/extensions/erc20";
 import { createPublicClient, createWalletClient, encodeFunctionData, hexToBytes, http, parseEventLogs, type Transport } from "viem";
 import { entryPoint06Abi, getUserOperationHash } from "viem/account-abstraction";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -15,10 +16,9 @@ import { tempoModerato } from "viem/chains";
 import { withRelay } from "viem/tempo";
 import { ShieldCheck, CreditCard } from "lucide-react";
 import type { NetworkId } from "@compose-market/sdk/chains";
-import { useChain } from "@/contexts/Network";
-import { compose } from "@/lib/compose";
-import { evmChainId, getChainByNetwork, getEvmChainObject, isEvmNetwork, isMainnet, thirdwebClient } from "@/lib/chains";
-import { getSmartAccountAdminWallet, type SmartAccountAdminWallet } from "@/lib/cache";
+import { useChain } from "@/contexts/network";
+import { evmChainId, getChainByNetwork, getEvmChainObject, isEvmNetwork, isMainnet, isSolanaNetwork, thirdwebClient } from "@/lib/chains";
+import { getSmartAccountAdminWallet, setStorageItemWithEviction, type SmartAccountAdminWallet } from "@/lib/cache";
 import { openGate } from "@/lib/gate";
 import { cn } from "@/lib/utils";
 
@@ -270,7 +270,7 @@ export interface PayPalCardFieldsProps {
   showBrand?: boolean;
 }
 
-export function PayPalCardFields({
+function PayPalCardFieldsInner({
   createOrder,
   onApprove,
   onError,
@@ -280,8 +280,7 @@ export function PayPalCardFields({
   submitVariant = 'primary',
   disabled = false,
   error = null,
-  notice = '1 Credit = $0.01 USD. Encrypted card checkout settles directly to your account.',
-  showBrand: _showBrand = true,
+  notice = '1 Credit = $0.01 USD.',
 }: PayPalCardFieldsProps) {
   const [{ isPending, isResolved, isRejected }] = usePayPalScriptReducer();
   const formRef = useRef<HTMLDivElement | null>(null);
@@ -351,7 +350,7 @@ export function PayPalCardFields({
       });
 
       if (!instance.isEligible()) {
-        callbacksRef.current.onError('Card fields are not eligible for this merchant configuration.');
+        callbacksRef.current.onError('Card checkout is not available right now.');
         return;
       }
 
@@ -432,7 +431,7 @@ export function PayPalCardFields({
       }
       const form = cardFieldsRef.current;
       if (!form) {
-        callbacksRef.current.onError('Secure card terminal is still loading. Please try again.');
+        callbacksRef.current.onError('Card form is still loading. Try again.');
         return;
       }
       const state = await form.getState().catch(() => null);
@@ -474,7 +473,7 @@ export function PayPalCardFields({
         </div>
         {(isPending || (!fieldsReady && !isRejected && !error)) && (
           <div className="connector-card-status" role="status">
-            INITIALIZING SECURE CARD TERMINAL...
+            LOADING CARD FORM...
           </div>
         )}
       </div>
@@ -485,12 +484,12 @@ export function PayPalCardFields({
         </div>
       )}
       {isRejected && (
-        <div className="session-error-strip" role="alert">
+        <div className="alert alert-error" role="alert">
           Card checkout could not load.
         </div>
       )}
       {error && (
-        <div className="session-error-strip" role="alert">
+        <div className="alert alert-error" role="alert">
           {error}
         </div>
       )}
@@ -502,6 +501,7 @@ export function PayPalCardFields({
           <Button
             variant={submitVariant}
             size="sm"
+            className={submitVariant === 'primary' ? 'btn-solid' : undefined}
             disabled={submitting || disabled || isRejected}
             onClick={() => void handleSubmit()}
           >
@@ -510,6 +510,65 @@ export function PayPalCardFields({
         </div>
       </div>
     </>
+  );
+}
+
+export function PayPalCardFields(props: PayPalCardFieldsProps) {
+  const { credits, creditsLoading } = useSession();
+  const clientId = (import.meta.env.VITE_PAYPAL_CLIENT_ID || credits.paypalClientId || '').trim();
+  const options = useMemo(
+    () => ({
+      clientId,
+      components: 'card-fields',
+      currency: 'USD',
+      intent: 'capture',
+    }),
+    [clientId],
+  );
+
+  if (!clientId) {
+    return (
+      <>
+        <div className="connector-card-form">
+          {creditsLoading ? (
+            <div className="connector-card-status" role="status">
+              LOADING CARD FORM...
+            </div>
+          ) : (
+            <div className="alert alert-error" role="alert">
+              Card checkout is unavailable right now.
+            </div>
+          )}
+        </div>
+        {props.notice && (
+          <div className="session-notice-strip">
+            <ShieldCheck className="session-notice-icon" size={14} />
+            <span>{props.notice}</span>
+          </div>
+        )}
+        {props.error && (
+          <div className="alert alert-error" role="alert">
+            {props.error}
+          </div>
+        )}
+        <div className="session-actions-footer">
+          <div className="session-actions-btns">
+            <Button variant="ghost" size="sm" onClick={props.onCancel} disabled={props.disabled}>
+              {props.cancelLabel ?? 'CANCEL'}
+            </Button>
+            <Button variant={props.submitVariant ?? 'primary'} size="sm" disabled>
+              {props.submitLabel}
+            </Button>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <PayPalScriptProvider options={options}>
+      <PayPalCardFieldsInner {...props} />
+    </PayPalScriptProvider>
   );
 }
 
