@@ -269,7 +269,7 @@ function buildCandidateSources(pathname: string): FundingSource[] {
 }
 
 export interface StreamBilling {
-  source: 'card' | 'usdc';
+  source: 'usdc';
   token: string | null;
   account: string;
   network: string;
@@ -278,13 +278,13 @@ export interface StreamBilling {
 
 export function captureStreamBilling(account: string): StreamBilling[] {
   const wallet = compose.wallets.current();
-  return buildCandidateSources('/api/songs/playback/stream').map(source => ({
-    source: source === 'card' ? 'card' : 'usdc',
+  return [{
+    source: 'usdc',
     token: compose.keys.currentToken(),
     account: account || creditContext?.userAddress || wallet.address || '',
     network: wallet.network || '',
     walletToken: creditContext?.authToken || null,
-  }));
+  }];
 }
 
 export type StreamFetchOptions = Omit<NonNullable<Parameters<ComposeSDK['fetch']>[1]>, 'headers'> & {
@@ -294,7 +294,7 @@ export type StreamFetchOptions = Omit<NonNullable<Parameters<ComposeSDK['fetch']
 export function streamOptions(billing: StreamBilling): StreamFetchOptions {
   const walletToken = billing.walletToken || creditContext?.authToken || null;
   return {
-    key: billing.source === 'card' ? null : billing.token,
+    key: billing.token,
     paymentMode: 'key',
     userAddress: billing.account,
     network: billing.network as any,
@@ -302,7 +302,6 @@ export function streamOptions(billing: StreamBilling): StreamFetchOptions {
       'x-session-user-address': billing.account,
       'x-network-id': billing.network,
       ...(walletToken ? { 'x-wallet-auth-token': walletToken } : {}),
-      ...(billing.source === 'card' ? { 'x-credit-source': 'card' } : {}),
     },
   };
 }
