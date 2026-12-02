@@ -71,6 +71,14 @@ function fetchSharedPublicPromo(): Promise<Partial<CreditBalance>> {
   return inFlightPublicPromo;
 }
 
+export interface CompletedTopUp {
+  status: string;
+  network?: string;
+  walletAddress?: string;
+  deliveredAtomics?: string;
+  txHash?: string;
+}
+
 export function useCreditAccount() {
   const admin = useAdminWallet(), active = useActiveWallet();
   const isExternalBrowserWallet = Boolean(
@@ -217,19 +225,37 @@ export function useCreditAccount() {
       void refresh(false).finally(() => { if (latest.current.identity === identity) setLoading(false); });
     }
     const timer = setInterval(() => void refresh(false), CREDITS_POLL_MS);
-    return () => { clearInterval(timer); };
+    let chargeTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleCharge = () => {
+      if (chargeTimer) clearTimeout(chargeTimer);
+      chargeTimer = setTimeout(() => {
+        chargeTimer = null;
+        void refresh(true);
+      }, 250);
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('rawchunks:credit-charge', handleCharge);
+    }
+    return () => {
+      clearInterval(timer);
+      if (chargeTimer) clearTimeout(chargeTimer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('rawchunks:credit-charge', handleCharge);
+      }
+    };
   }, [refresh, identity, enabled, owner]);
 
-  const completePurchase = useCallback(async (operationId: string) => {
+  const completePurchase = useCallback(async (operationId: string): Promise<CompletedTopUp> => {
     const { effectiveAddress: reqAddr, authToken: reqToken } = latest.current;
-    const operation = await creditsApi<{ status: string }>(`operations/${operationId}`, undefined, undefined, {
+    const operation = await creditsApi<CompletedTopUp>(`operations/${operationId}`, undefined, undefined, {
       userAddress: reqAddr,
       authToken: reqToken,
     });
-    if (operation.status !== 'credited') throw new Error('Payment is still being confirmed');
+    if (operation.status !== 'completed') throw new Error('Payment is still being confirmed');
     mutationGenRef.current += 1;
     await refresh();
     if (owner) localStorage.removeItem(purchaseCacheKey(owner));
+    return operation;
   }, [refresh, owner]);
 
   useEffect(() => {
