@@ -302,7 +302,21 @@ export function writeCachedPayPalClientId(
     } catch { }
 }
 
+const userCachePurgeListeners = new Set<() => void>();
+
+export function onUserCachePurge(listener: () => void): () => void {
+    userCachePurgeListeners.add(listener);
+    return () => {
+        userCachePurgeListeners.delete(listener);
+    };
+}
+
 export function purgeUserCaches(): void {
+    for (const listener of userCachePurgeListeners) {
+        try {
+            listener();
+        } catch { }
+    }
     if (typeof window === "undefined") return;
     try {
         localStorage.removeItem(LAST_ACCOUNT_KEY);
@@ -314,6 +328,7 @@ export function purgeUserCaches(): void {
                 (k.startsWith("songs:") && k !== "songs:public") ||
                 (k.startsWith("songs_ts:") && k !== "songs_ts:public") ||
                 k.startsWith("project:") ||
+                k.startsWith("video-bundle:") ||
                 k.startsWith("voices:") ||
                 k.startsWith("voices_ts:") ||
                 k.startsWith("albums:creator:") ||
