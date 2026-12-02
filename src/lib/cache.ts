@@ -546,6 +546,32 @@ export function writeProject(project: Project, address: string): void {
     catch { /* Storage may be unavailable or full. */ }
 }
 
+export function writeWipCache(songId: string, snapshot: Record<string, unknown>): void {
+    if (typeof window === 'undefined' || !songId) return;
+    const targetKey = `wip:${songId}`;
+    try {
+        const others: Array<{ key: string; updatedAt: number }> = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (!k || k === targetKey || !k.startsWith('wip:')) continue;
+            let updatedAt = 0;
+            try {
+                const parsed = JSON.parse(localStorage.getItem(k) || 'null') as { updatedAt?: number } | null;
+                updatedAt = Number(parsed?.updatedAt ?? 0) || 0;
+            } catch { }
+            others.push({ key: k, updatedAt });
+        }
+        if (others.length >= MAX_CACHED_WIPS) {
+            others.sort((a, b) => a.updatedAt - b.updatedAt);
+            const excess = others.length - MAX_CACHED_WIPS + 1;
+            for (let i = 0; i < excess; i++) {
+                localStorage.removeItem(others[i].key);
+            }
+        }
+        localStorage.setItem(targetKey, JSON.stringify(snapshot));
+    } catch { /* Storage may be unavailable or full. */ }
+}
+
 export function readSongsWithTimestamp(address = 'public'): TimedCacheEntry<Song[]> | null {
     try {
         const canon = address === 'public' ? 'public' : (canonicalAddress(address) || address);
