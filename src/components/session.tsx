@@ -115,7 +115,9 @@ export function sessionFromKey(scope: SessionScope, key: KeyCreateResponse): Ses
   };
 }
 export function requireSessionSupport(support: FacilitatorSupportedResponse, network: NetworkId) {
-  const kind = support.kinds.find(k => k.x402Version === 2 && k.network === network && k.scheme === "upto");
+  const kind =
+    support.kinds.find(k => k.x402Version === 2 && k.network === network && k.scheme === "batch-settlement") ??
+    support.kinds.find(k => k.x402Version === 2 && k.network === network && k.scheme === "upto");
   if (!kind) throw new Error(`Session approval is unavailable for ${network}`);
   return kind;
 }
@@ -171,20 +173,17 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   }, [credits.owner]);
 
   const usdcActive = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
-  const cardAvailable = BigInt(credits.balance.availableAtomics || '0') > 0n;
   const promoAvailable = BigInt(credits.balance.promo?.availableAtomics || '0') > 0n;
-  const hasStreamBudget = usdcActive || cardAvailable;
+  const hasStreamBudget = usdcActive;
   const hasBudget = hasStreamBudget || promoAvailable;
 
   const activeSource: FundingSource = useMemo(() => {
     if (preferredSource === 'usdc' && usdcActive) return 'usdc';
-    if (preferredSource === 'card' && cardAvailable) return 'card';
     if (preferredSource === 'promo' && promoAvailable) return 'promo';
     if (usdcActive) return 'usdc';
-    if (cardAvailable) return 'card';
     if (promoAvailable) return 'promo';
     return preferredSource ?? 'usdc';
-  }, [preferredSource, usdcActive, cardAvailable, promoAvailable]);
+  }, [preferredSource, usdcActive, promoAvailable]);
 
   const effectiveCreditAddr = liveAddress ?? readAddress;
   if (effectiveCreditAddr) {
@@ -193,7 +192,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       authToken: credits.authToken ?? '',
       preferredSource: activeSource,
       usdcActive,
-      cardAvailableAtomics: credits.balance.availableAtomics || '0',
       promoAvailableAtomics: credits.balance.promo?.availableAtomics || '0',
     });
   } else {
@@ -208,6 +206,16 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   const creating = useRef<number | null>(null);
   const refreshController = useRef<AbortController | null>(null);
   const attachedRef = useRef<string | null>(null);
+  const queryClient = useContext(QueryClientContext);
+  const lastBalanceInvalidateRef = useRef(0);
+
+  const invalidateBalances = useCallback((force = false) => {
+    if (!queryClient) return;
+    const now = Date.now();
+    if (!force && now - lastBalanceInvalidateRef.current < 1500) return;
+    lastBalanceInvalidateRef.current = now;
+    void queryClient.invalidateQueries({ queryKey: ["balances"] });
+  }, [queryClient]);
 
   const assertCurrent = useCallback(() => {
     if (!mounted.current || current.current.generation !== generation || current.current.identityKey !== identityKey
@@ -235,7 +243,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       // Explicit context prevents an old session token from accompanying a new scope.
       const response = await compose.fetch("/api/session", {
         method: "GET", userAddress: scope.address, network: scope.network,
-        key: null, paymentMode: "key", signal: controller.signal,
+        key: null, paymentMode: "key", cache: "no-store", signal: controller.signal,
       });
       if (!response.ok) throw new Error(`Session refresh failed (${response.status})`);
       const status = await response.json() as ActiveSessionMetadata;
@@ -252,6 +260,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
         compose.keys.clearToken();
         setSession(emptySession);
         try { writeSession(localStorage, scope, emptySession); } catch { /* Optional cache. */ }
+        invalidateBalances();
         return;
       }
       setSession({
@@ -264,10 +273,11 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
         budgetRemaining: status.budgetRemaining ?? prevWalletSession?.budgetRemaining ?? cached?.budgetRemaining ?? "0",
         expiresAt: status.expiresAt ?? prevWalletSession?.expiresAt ?? cached?.expiresAt ?? null,
       });
+      invalidateBalances();
     } catch (cause) {
       if (!controller.signal.aborted && current.current.generation === generation) console.warn("[session] refresh failed", cause);
     }
-  }, [key, generation, assertCurrent, attach]);
+  }, [key, generation, assertCurrent, attach, invalidateBalances]);
 
   useEffect(() => {
     refreshController.current?.abort();
@@ -310,6 +320,11 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
           budgetLocked: event.snapshot.lockedWei ?? previous.budgetLocked,
           budgetRemaining: event.snapshot.remainingWei ?? previous.budgetRemaining,
         } : previous);
+        invalidateBalances();
+      }),
+      compose.events.on("receipt", event => {
+        if (!matches(event)) return;
+        invalidateBalances(true);
       }),
       compose.events.on("sessionActive", event => {
         if (!matches(event)) return;
@@ -328,8 +343,45 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       }),
       compose.events.on("sessionInvalid", event => { if (matches(event)) void refreshSession(); }),
     ];
-    return () => disposers.forEach(dispose => dispose());
-  }, [key, generation, refreshSession]);
+    let settledTimer: ReturnType<typeof setTimeout> | null = null;
+    const onSessionPayment = (event: globalThis.Event) => {
+      if (current.current.generation !== generation) return;
+      const detail = (event as CustomEvent<{
+        status?: string;
+        txHash?: string;
+        budget?: { limitWei?: string; usedWei?: string; lockedWei?: string; remainingWei?: string };
+      }>).detail;
+      if (detail?.budget) {
+        setSession(previous => sameScope(previous, scope) ? {
+          ...previous,
+          budgetLimit: detail.budget?.limitWei ?? previous.budgetLimit,
+          budgetUsed: detail.budget?.usedWei ?? previous.budgetUsed,
+          budgetLocked: detail.budget?.lockedWei ?? previous.budgetLocked,
+          budgetRemaining: detail.budget?.remainingWei ?? previous.budgetRemaining,
+        } : previous);
+      }
+      invalidateBalances(true);
+      void refreshSession();
+      void credits.refresh();
+      if (detail?.txHash) {
+        if (settledTimer) clearTimeout(settledTimer);
+        settledTimer = setTimeout(() => {
+          settledTimer = null;
+          if (mounted.current) invalidateBalances(true);
+        }, 2500);
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("rawchunks:session-payment", onSessionPayment);
+    }
+    return () => {
+      if (settledTimer) clearTimeout(settledTimer);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("rawchunks:session-payment", onSessionPayment);
+      }
+      disposers.forEach(dispose => dispose());
+    };
+  }, [key, generation, refreshSession, invalidateBalances, credits.refresh]);
 
   useEffect(() => {
     if (!scope || !session.active) return;
@@ -364,7 +416,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       if (isEvmNetwork(network)) {
         if (!account || account.address.toLowerCase() !== scope.address.toLowerCase()) throw new Error("The EVM payment account is not ready");
         const chain = getChainObject(evmChainId(network));
-        const spender = kind.extra?.facilitatorAddress;
+        const spender = kind.extra?.receiverAuthorizer ?? kind.extra?.facilitatorAddress;
         if (!chain || typeof spender !== "string" || !/^0x[a-fA-F0-9]{40}$/.test(spender)) throw new Error(`Session approval is unavailable for ${network}`);
         const contract = getContract({ client: thirdwebClient, chain, address: config.assetAddress as `0x${string}` });
         const [funds, approved] = await Promise.all([
@@ -470,6 +522,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       attach(scope, created.token);
       setSession(next);
       setActiveSource('usdc');
+      invalidateBalances(true);
       return created;
     } catch (cause) {
       if (mounted.current && current.current.generation === generation) setCreation({ key, generation, pending: false, error: cause instanceof Error ? cause.message : "Failed to create session" });
@@ -478,7 +531,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       creating.current = null;
       if (mounted.current && current.current.generation === generation) setCreation(previous => ({ ...previous, pending: false }));
     }
-  }, [key, generation, config, account, adminWallet, evmSignerAddress, activate, assertCurrent, attach, setActiveSource]);
+  }, [key, generation, config, account, adminWallet, evmSignerAddress, activate, assertCurrent, attach, setActiveSource, invalidateBalances]);
 
   const clearSession = useCallback(() => {
     if (!scope) return;
@@ -516,34 +569,21 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   }, [credits.claimPromo, setActiveSource]);
 
   const handleCompleteCreditPurchase = useCallback(async (operationId: string) => {
-    await credits.completePurchase(operationId);
-    setActiveSource('card');
-  }, [credits.completePurchase, setActiveSource]);
+    return credits.completePurchase(operationId);
+  }, [credits.completePurchase]);
 
-  const mainnet = MAINNET_MODE;
-  const paypalClientId = mainnet ? "" : (import.meta.env.VITE_PAYPAL_CLIENT_ID || credits.balance.paypalClientId || "");
-  const paypalOptions = useMemo(
-    () => ({
-      clientId: paypalClientId || "test",
-      components: "card-fields",
-      currency: "USD",
-      intent: "capture",
-    }),
-    [paypalClientId],
+  return (
+    <SessionContext.Provider value={{
+      session, activeSource, setActiveSource, hasBudget, hasStreamBudget,
+      isCreating: creation.key === key && creation.generation === generation && creation.pending,
+      error: creation.key === key && creation.generation === generation ? creation.error : null,
+      createSession, refreshSession, clearSession, endSession,
+      credits: credits.balance, creditsLoading: credits.loading, creditsError: credits.error, creditsEnabled: credits.enabled, creditOwner: credits.owner,
+      refreshCredits: credits.refresh, claimPromoCredits: handleClaimPromoCredits, completeCreditPurchase: handleCompleteCreditPurchase,
+    }}>
+      {children}
+    </SessionContext.Provider>
   );
-
-  return <SessionContext.Provider value={{
-    session, activeSource, setActiveSource, hasBudget, hasStreamBudget,
-    isCreating: creation.key === key && creation.generation === generation && creation.pending,
-    error: creation.key === key && creation.generation === generation ? creation.error : null,
-    createSession, refreshSession, clearSession, endSession,
-    credits: credits.balance, creditsLoading: credits.loading, creditsError: credits.error, creditsEnabled: credits.enabled, creditOwner: credits.owner,
-    refreshCredits: credits.refresh, claimPromoCredits: handleClaimPromoCredits, completeCreditPurchase: handleCompleteCreditPurchase,
-  }}>
-    {mainnet
-      ? children
-      : <PayPalScriptProvider key={paypalClientId || "pending"} options={paypalOptions} deferLoading={!paypalClientId}>{children}</PayPalScriptProvider>}
-  </SessionContext.Provider>;
 }
 
 const formatExpiry = (expiresAt: number | null) =>
