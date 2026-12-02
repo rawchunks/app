@@ -1,12 +1,14 @@
 import { useGuideOwner, prepareViews } from './guide/owners';
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   Clock,
   Zap,
@@ -21,7 +23,6 @@ import {
   Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
-import { PayPalScriptProvider } from '@paypal/react-paypal-js';
 import * as thirdwebReact from "thirdweb/react";
 import { useActiveAccount, useAdminWallet } from "thirdweb/react";
 import { getContract, sendTransaction, waitForReceipt } from "thirdweb";
@@ -32,7 +33,7 @@ import type {
   KeyCreateResponse,
 } from "@compose-market/sdk";
 import type { NetworkId } from "@compose-market/sdk/chains";
-import { useChain, NetworkGlyph } from "@/contexts/Network";
+import { useChain, NetworkGlyph } from "@/contexts/network";
 import { useSelectedUserAddress } from "@/hooks/use-address";
 import { useMultiChainBalance } from "@/hooks/use-multichain";
 import {
@@ -51,22 +52,21 @@ import {
   evmChainId,
   getChainObject,
 } from "@/lib/chains";
-import { MAINNET_MODE } from "@/lib/credits";
+import { creditLabel, formatCredits, formatDollars, isPromoEligible } from "@/lib/credits";
 import { compose } from "@/lib/compose";
 import { setCreditRequestContext } from "@/lib/api";
 import { store } from "@/lib/store";
-import { getSmartAccountAdminWallet, readPreferredFundingSource, writePreferredFundingSource } from "@/lib/cache";
+import { getSmartAccountAdminWallet, readPreferredFundingSource, setStorageItemWithEviction, writePreferredFundingSource } from "@/lib/cache";
 import { isSolanaBrowserAccount } from "@/lib/svm/wallet";
 import { approveTempoSession, CardCheckout } from "@/components/connector";
 import { useCreditAccount } from "@/hooks/use-credits";
-import { creditLabel, formatCredits, formatDollars, type CheckoutIntent } from "@/lib/credits";
 import { Button } from "@/components/button";
 import { Badge } from "@/components/badge";
 import { Modal } from "@/components/modal";
 import { NetworkSelector } from "@/components/network";
-import { closeGate, openGate, unsatisfiedStep, useGate } from "@/lib/gate";
+import { openGate, unsatisfiedStep, useGate } from "@/lib/gate";
 import { useDisclaimerConsent } from "@/hooks/use-disclaimer";
-import { Tooltip } from "@/components/daw/Tooltip";
+import { Tooltip } from "@/components/daw/tooltip";
 import { cn } from "@/lib/utils";
 
 export { useSession, emptySession, type SessionState, type SessionContextValue };
@@ -87,17 +87,11 @@ const LEGACY_SESSION_KEY = "session";
 export function sessionCacheKey(scope: SessionScope): string { return `session:${scopeKey(scope)}`; }
 export function readSession(storage: Storage, scope: SessionScope): SessionState | null {
   try {
-    for (const key of [sessionCacheKey(scope), LEGACY_SESSION_KEY]) {
-      const raw = storage.getItem(key);
-      if (!raw) continue;
-      const value = JSON.parse(raw) as SessionState;
-      if (sameScope(value, scope) && value.active && value.token && value.expiresAt && value.expiresAt > Date.now()) {
-        if (key === LEGACY_SESSION_KEY) {
-          storage.setItem(sessionCacheKey(scope), raw);
-          storage.removeItem(LEGACY_SESSION_KEY);
-        }
-        return { ...value, fundingSource: 'wallet' };
-      }
+    const raw = storage.getItem(sessionCacheKey(scope));
+    if (!raw) return null;
+    const value = JSON.parse(raw) as SessionState;
+    if (sameScope(value, scope) && value.active && value.token && value.expiresAt && value.expiresAt > Date.now()) {
+      return { ...value, fundingSource: 'wallet' };
     }
   } catch { /* Invalid or unavailable cache is ignored. */ }
   return null;
@@ -107,19 +101,7 @@ export function writeSession(storage: Storage, scope: SessionScope, value: Sessi
     if (sameScope(value, scope) && value.active && value.token) {
       const k = sessionCacheKey(scope);
       const raw = JSON.stringify(value);
-      try {
-        storage.setItem(k, raw);
-      } catch {
-        for (const prefix of ["waveform:", "project:", "songs:", "wip:"]) {
-          const keys: string[] = [];
-          for (let i = 0; i < storage.length; i++) {
-            const key = storage.key(i);
-            if (key && key.startsWith(prefix)) keys.push(key);
-          }
-          for (const key of keys) storage.removeItem(key);
-        }
-        storage.setItem(k, raw);
-      }
+      setStorageItemWithEviction(storage, k, raw);
     } else {
       storage.removeItem(sessionCacheKey(scope));
     }
