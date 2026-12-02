@@ -700,6 +700,12 @@ async function waitForOnChainUsdc(params: {
   return latest;
 }
 
+function isSupportedCardNetwork(network: NetworkId | null): boolean {
+  if (!network) return false;
+  if (isMainnet()) return network === 'eip155:8453';
+  return network === 'eip155:84532' || network === 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1';
+}
+
 async function ensureComposeApproval(
   account: Account | undefined,
   network: NetworkId,
@@ -723,7 +729,6 @@ async function ensureComposeApproval(
   }
 }
 
-/** Mainnet card checkout inside Rawchunks' existing card modal using Thirdweb Merchant-of-Record onramp. */
 export function ThirdwebCard({
   amountAtomics,
   receiverAddress,
@@ -738,7 +743,7 @@ export function ThirdwebCard({
   submitVariant = 'primary',
   disabled = false,
   error,
-  notice = '1 Credit = $0.01 USD. Encrypted card checkout settles directly to your account.',
+  notice = '1 Credit = $0.01 USD.',
   showBrand: _showBrand = true,
 }: {
   amountAtomics: bigint;
@@ -758,9 +763,8 @@ export function ThirdwebCard({
   showBrand?: boolean;
 }) {
   const account = useActiveAccount();
-  const [quotes, setQuotes] = useState<Quote[]>([]);
+  const [bestQuote, setBestQuote] = useState<Quote | null>(null);
   const [loadingQuotes, setLoadingQuotes] = useState(true);
-  const [selectedProvider, setSelectedProvider] = useState<Provider>('stripe');
   const [submitting, setSubmitting] = useState(false);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -771,18 +775,27 @@ export function ThirdwebCard({
     return () => { mountedRef.current = false; };
   }, []);
 
+  const hasValidQuoteParams = Boolean(
+    chainId &&
+    tokenAddress &&
+    receiverAddress &&
+    /^0x[a-fA-F0-9]{40}$/.test(receiverAddress) &&
+    amountAtomics > 0n,
+  );
+
   useEffect(() => {
-    if (!chainId || !tokenAddress || !receiverAddress || !/^0x[a-fA-F0-9]{40}$/.test(receiverAddress) || amountAtomics <= 0n) {
+    if (!hasValidQuoteParams || !chainId || !tokenAddress || !receiverAddress) {
+      setBestQuote(null);
       setLoadingQuotes(false);
       return;
     }
     let cancelled = false;
     setLoadingQuotes(true);
     void Promise.allSettled(
-      PROVIDERS.map(async ({ id, label }) => {
+      PROVIDERS.map(async (provider) => {
         const prepared = await Bridge.Onramp.prepare({
           client: thirdwebClient,
-          onramp: id,
+          onramp: provider,
           chainId,
           tokenAddress,
           receiver: receiverAddress as `0x${string}`,
@@ -790,24 +803,24 @@ export function ThirdwebCard({
           currency: 'USD',
         });
         const amount = Number(prepared.currencyAmount);
-        return { provider: id, label, currencyAmount: Number.isFinite(amount) ? amount : 0 };
+        return { provider, currencyAmount: Number.isFinite(amount) ? amount : 0 };
       }),
     ).then(results => {
       if (cancelled) return;
       const available = results
         .filter((r): r is PromiseFulfilledResult<Quote> => r.status === 'fulfilled')
         .map(r => r.value);
-      setQuotes(available);
-      if (available.length > 0 && !available.some(q => q.provider === selectedProvider)) {
-        setSelectedProvider(available[0].provider);
-      }
+      const priced = available
+        .filter(q => q.currencyAmount > 0)
+        .sort((a, b) => a.currencyAmount - b.currencyAmount);
+      setBestQuote(priced[0] ?? available[0] ?? null);
       setLoadingQuotes(false);
     });
     return () => { cancelled = true; };
-  }, [amountAtomics, chainId, receiverAddress, tokenAddress]);
+  }, [amountAtomics, chainId, receiverAddress, tokenAddress, hasValidQuoteParams]);
 
   const handleSubmit = async () => {
-    if (submittingRef.current || disabled) return;
+    if (submittingRef.current || disabled || !bestQuote) return;
     submittingRef.current = true;
     setSubmitting(true);
     setCheckoutUrl(null);
@@ -819,7 +832,7 @@ export function ThirdwebCard({
       const order = await createOrder();
       const prepared = await Bridge.Onramp.prepare({
         client: thirdwebClient,
-        onramp: selectedProvider,
+        onramp: bestQuote.provider,
         chainId: order.chainId,
         tokenAddress: order.tokenAddress as `0x${string}`,
         receiver: order.receiverAddress as `0x${string}`,
@@ -854,56 +867,33 @@ export function ThirdwebCard({
     }
   };
 
-  const activeQuote = quotes.find(q => q.provider === selectedProvider);
+  const unavailable = !loadingQuotes && !bestQuote;
 
   return (
     <>
       <div className="connector-card-form" data-ready={!loadingQuotes || undefined}>
         {loadingQuotes ? (
           <div className="connector-card-status" role="status">
-            INITIALIZING SECURE CARD TERMINAL...
+            LOADING CARD CHECKOUT...
           </div>
         ) : submitting ? (
           <div className="connector-card-status" role="status">
             {checkoutUrl ? (
               <a href={checkoutUrl} target="_blank" rel="noreferrer" className="underline">
-                OPEN SECURE CARD CHECKOUT
+                OPEN CARD CHECKOUT
               </a>
             ) : (
-              'WAITING FOR CARD PAYMENT CONFIRMATION...'
+              'CONFIRMING CARD PAYMENT...'
             )}
           </div>
-        ) : (
-          <div className="session-section">
-            <div className="session-section-head">
-              <span className="session-section-label">CARD PROCESSOR</span>
-              {activeQuote && activeQuote.currencyAmount > 0 && (
-                <span className="session-section-val">
-                  ~${activeQuote.currencyAmount.toFixed(2)} USD
-                </span>
-              )}
-            </div>
-            <div className="session-pills-row">
-              {(quotes.length > 0 ? quotes : PROVIDERS.map(p => ({ provider: p.id, label: p.label, currencyAmount: 0 }))).map(item => (
-                <button
-                  key={item.provider}
-                  type="button"
-                  className={cn('session-pill-btn session-pack-pill', selectedProvider === item.provider && 'active')}
-                  disabled={submitting || disabled}
-                  onClick={() => {
-                    setSelectedProvider(item.provider);
-                    onError(null);
-                  }}
-                >
-                  <span className="session-pack-credits">{item.label}</span>
-                  {item.currencyAmount > 0 && (
-                    <span className="session-pack-songs">${item.currencyAmount.toFixed(2)}</span>
-                  )}
-                </button>
-              ))}
-            </div>
+        ) : bestQuote && bestQuote.currencyAmount > 0 ? (
+          <div className="session-balance-strip">
+            <span className="session-balance-chain">ESTIMATED TOTAL</span>
+            <span className="session-balance-val">
+              ~${bestQuote.currencyAmount.toFixed(2)} USD
+            </span>
           </div>
-        )}
+        ) : null}
       </div>
       {notice && (
         <div className="session-notice-strip">
@@ -911,8 +901,13 @@ export function ThirdwebCard({
           <span>{notice}</span>
         </div>
       )}
+      {unavailable && !error && (
+        <div className="alert alert-error" role="alert">
+          Card checkout is unavailable for this amount right now.
+        </div>
+      )}
       {error && (
-        <div className="session-error-strip" role="alert">
+        <div className="alert alert-error" role="alert">
           {error}
         </div>
       )}
@@ -924,7 +919,8 @@ export function ThirdwebCard({
           <Button
             variant={submitVariant}
             size="sm"
-            disabled={submitting || disabled || loadingQuotes}
+            className={submitVariant === 'primary' ? 'btn-solid' : undefined}
+            disabled={submitting || disabled || loadingQuotes || unavailable}
             onClick={() => void handleSubmit()}
           >
             {submitting ? 'PROCESSING...' : submitLabel}
