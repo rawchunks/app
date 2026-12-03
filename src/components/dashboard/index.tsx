@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Globe, List, RotateCcw } from 'lucide-react';
-import { Tooltip } from '../daw/Tooltip';
-import { useChain } from '../../contexts/Network';
+import { Activity, BarChart3, Globe, List, Music2, Radio, RotateCcw } from 'lucide-react';
+import { Tooltip } from '../daw/tooltip';
+import { useChain } from '../../contexts/network';
 import { activeNetworkFilters, getNetworkLogo, type NetworkFilter } from '../../hooks/use-earnings';
 import { BlockDropdown } from './dropdown';
 import { ActivityFeed } from './feed';
@@ -11,6 +11,7 @@ import {
   DATE_WINDOW_OPTIONS,
   SOURCE_OPTIONS,
   type BlockId,
+  type ChartView,
   type DateWindow,
   type DropdownOption,
   type EarnChartsProps,
@@ -23,7 +24,6 @@ import {
 
 export * from './utils';
 export * from './dropdown';
-export * from './overview';
 export * from './timeline';
 export * from './songs';
 export * from './genres';
@@ -39,6 +39,8 @@ export function Earn({
   onDateWindowChange,
   sourceFilter: controlledSourceFilter,
   onSourceFilterChange,
+  chartView: controlledChartView,
+  onChartViewChange,
   hideControlRail = false,
   earnView = 'charts',
   onEarnViewChange,
@@ -47,6 +49,7 @@ export function Earn({
   onSelectSong,
 }: EarnChartsProps) {
   const [focusedBlock, setFocusedBlock] = useState<BlockId | null>(null);
+  const [mobilePane, setMobilePane] = useState<BlockId>('chart');
 
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 768px)').matches : false,
@@ -63,11 +66,14 @@ export function Earn({
 
   const [internalDateWindow, setInternalDateWindow] = useState<DateWindow>('7d');
   const [internalSourceFilter, setInternalSourceFilter] = useState<RevenueSourceFilter>('all');
+  const [internalChartView, setInternalChartView] = useState<ChartView>('profit');
 
   const dateWindow = controlledDateWindow ?? internalDateWindow;
   const setDateWindow = onDateWindowChange ?? setInternalDateWindow;
   const sourceFilter = controlledSourceFilter ?? internalSourceFilter;
   const setSourceFilter = onSourceFilterChange ?? setInternalSourceFilter;
+  const chartView = controlledChartView ?? internalChartView;
+  const setChartView = onChartViewChange ?? setInternalChartView;
 
   const toggleFocus = (id: BlockId) => {
     setFocusedBlock((prev) => (prev === id ? null : id));
@@ -116,7 +122,6 @@ export function Earn({
   }, [dateWindow]);
 
   const normalizedSongs = useMemo<NormalizedSongRow[]>(() => {
-    const fallbackNow = anchorNowRef.current;
     return songs
       .map((song) => {
         const m = songMetrics[song.id];
@@ -140,16 +145,12 @@ export function Earn({
         const streamedMs =
           sourceFilter === 'licenses'
             ? 0
-            : m.streamedMs && m.streamedMs > 0
-              ? m.streamedMs
-              : plays > 0 && durationMs > 0
-                ? Math.round(plays * Math.min(durationMs, 35_000))
-                : 0;
+            : Math.max(0, Math.round(Number(m.streamedMs || 0)));
         const ratioPct =
-          m.ratioPct && m.ratioPct > 0
-            ? m.ratioPct
-            : plays > 0 && durationMs > 0 && streamedMs > 0
-              ? Number(Math.min(100, (streamedMs / (plays * durationMs)) * 100).toFixed(1))
+          sourceFilter === 'licenses'
+            ? 0
+            : m.ratioPct > 0
+              ? m.ratioPct
               : 0;
         const rawGenres = [
           ...(Array.isArray(m.genres) ? m.genres : []),
@@ -171,12 +172,7 @@ export function Earn({
         const allGenres = dedupedGenres.length > 0 ? dedupedGenres : ['Audio'];
         const genre = allGenres[0];
         const genreLabel = allGenres.join(', ');
-        const lastPlayedAt =
-          m.lastPlayedAt && m.lastPlayedAt > 0
-            ? m.lastPlayedAt
-            : song.created_at
-              ? Date.parse(song.created_at) || fallbackNow
-              : fallbackNow;
+        const lastPlayedAt = m.lastPlayedAt && m.lastPlayedAt > 0 ? m.lastPlayedAt : 0;
 
         return {
           song,
@@ -213,47 +209,10 @@ export function Earn({
   const unifiedEvents = useMemo<EnrichedEventItem[]>(() => {
     const songById = new Map(normalizedSongs.map((s) => [s.songId, s]));
 
-    const baseEvents = events
+    return events
       .map((ev) => {
         const songRow = songById.get(ev.songId);
-        let streamedMs = ev.streamedMs;
-        let durationMs = ev.durationMs || songRow?.durationMs || 0;
-        let ratioPct = ev.ratioPct;
-        let royaltiesUsd = ev.royaltiesUsd;
-        let platformFeeUsd = ev.platformFeeUsd;
-        let totalUsd = ev.totalUsd;
-        let timestamp = ev.timestamp;
-
-        if (ev.kind === 'stream' && songRow) {
-          if (streamedMs <= 0) {
-            streamedMs =
-              songRow.rawPlays > 0
-                ? Math.round(songRow.streamedMs / songRow.rawPlays)
-                : songRow.streamedMs;
-          }
-          if (ratioPct <= 0) {
-            ratioPct =
-              durationMs > 0 && streamedMs > 0
-                ? Number(Math.min(100, (streamedMs / durationMs) * 100).toFixed(1))
-                : songRow.ratioPct;
-          }
-          if (royaltiesUsd <= 0 && songRow.rawPlays > 0 && songRow.streamProfitUsd > 0) {
-            royaltiesUsd = Number((songRow.streamProfitUsd / songRow.rawPlays).toFixed(6));
-            totalUsd = Number((royaltiesUsd / 0.8).toFixed(6));
-            platformFeeUsd = Number((totalUsd - royaltiesUsd).toFixed(6));
-          }
-          if (ev.id.startsWith('play:')) {
-            const parts = ev.id.split(':');
-            const playIndex = Math.max(0, (Number(parts[parts.length - 1]) || 1) - 1);
-            const createdMs = songRow.song.created_at
-              ? Date.parse(songRow.song.created_at) || timestamp
-              : timestamp - 86_400_000 * 3;
-            const spanMs = Math.max(3600_000 * 12, timestamp - createdMs);
-            const step = spanMs / Math.max(1, songRow.rawPlays);
-            timestamp = Math.round(timestamp - playIndex * step);
-          }
-        }
-
+        const durationMs = ev.durationMs || songRow?.durationMs || 0;
         const fallbackEvGenres = (ev.genre || 'Audio')
           .split(',')
           .map((g) => g.trim())
@@ -270,13 +229,7 @@ export function Earn({
           ...ev,
           allGenres,
           genreLabel,
-          streamedMs,
           durationMs,
-          ratioPct,
-          royaltiesUsd,
-          platformFeeUsd,
-          totalUsd,
-          timestamp,
         };
       })
       .filter((ev) => {
@@ -284,77 +237,10 @@ export function Earn({
         if (sourceFilter === 'streams' && ev.kind !== 'stream') return false;
         if (sourceFilter === 'licenses' && ev.kind !== 'license') return false;
         const ts = ev.timestamp;
-        if (Number.isFinite(ts) && ts > 0 && ts < windowCutoffMs) return false;
+        if (!Number.isFinite(ts) || ts <= 0 || ts < windowCutoffMs) return false;
         return true;
-      });
-
-    const coveredSongIds = new Set(baseEvents.map((e) => e.songId));
-    const synthesized: EnrichedEventItem[] = [];
-
-    for (const row of normalizedSongs) {
-      if (coveredSongIds.has(row.songId)) continue;
-      if (row.rawPlays <= 0 && row.licensesSold <= 0 && row.profitUsd <= 0) continue;
-
-      if (sourceFilter !== 'licenses' && (row.rawPlays > 0 || row.streamProfitUsd > 0)) {
-        const royalties = row.streamProfitUsd;
-        const total = Number((royalties / 0.8).toFixed(6));
-        const fee = Number((total - royalties).toFixed(6));
-        synthesized.push({
-          id: `song-stream-${row.songId}`,
-          songId: row.songId,
-          songTitle: row.title,
-          genre: row.genre,
-          allGenres: row.allGenres,
-          genreLabel: row.genreLabel,
-          network: row.network,
-          networkFamily: row.networkFamily,
-          networkLabel: row.networkLabel,
-          kind: 'stream',
-          totalUsd: total,
-          royaltiesUsd: royalties,
-          platformFeeUsd: fee,
-          streamedMs: row.streamedMs,
-          durationMs: row.durationMs,
-          ratioPct: row.ratioPct,
-          txHash: row.txHash,
-          explorerUrl: row.explorerUrl,
-          payer: null,
-          timestamp: row.lastPlayedAt || anchorNowRef.current,
-        });
-      }
-
-      if (sourceFilter !== 'streams' && (row.licensesSold > 0 || row.licenseProfitUsd > 0)) {
-        const royalties = row.licenseProfitUsd;
-        const total = Number((royalties / 0.8).toFixed(6));
-        const fee = Number((total - royalties).toFixed(6));
-        synthesized.push({
-          id: `song-license-${row.songId}`,
-          songId: row.songId,
-          songTitle: row.title,
-          genre: row.genre,
-          allGenres: row.allGenres,
-          genreLabel: row.genreLabel,
-          network: row.network,
-          networkFamily: row.networkFamily,
-          networkLabel: row.networkLabel,
-          kind: 'license',
-          totalUsd: total,
-          royaltiesUsd: royalties,
-          platformFeeUsd: fee,
-          streamedMs: row.streamedMs,
-          durationMs: row.durationMs,
-          ratioPct: row.ratioPct,
-          txHash: row.txHash,
-          explorerUrl: row.explorerUrl,
-          payer: null,
-          timestamp: row.lastPlayedAt || anchorNowRef.current,
-        });
-      }
-    }
-
-    return [...baseEvents, ...synthesized].sort(
-      (a, b) => (b.timestamp || 0) - (a.timestamp || 0),
-    );
+      })
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
   }, [events, normalizedSongs, globalNetworkFilter, sourceFilter, windowCutoffMs]);
 
   const topPlaysSongs = useMemo(() => {
@@ -370,7 +256,7 @@ export function Earn({
   }, [normalizedSongs]);
 
   const timeSeriesData = useMemo<TimeSeriesBucket[]>(() => {
-    const now = Date.now();
+    const now = anchorNowRef.current;
     const bucketCount =
       dateWindow === '24h' ? 12 : dateWindow === '7d' ? 7 : dateWindow === '30d' ? 15 : 12;
     const totalWindowMs = now - windowCutoffMs;
@@ -412,88 +298,41 @@ export function Earn({
       };
     });
 
-    if (events.length > 0) {
-      for (const ev of unifiedEvents) {
-        const ts = ev.timestamp;
-        const clampedTs =
-          Number.isFinite(ts) && ts > 0
-            ? Math.max(windowCutoffMs, Math.min(now, ts))
-            : now;
-        const bIdx = Math.min(
-          bucketCount - 1,
-          Math.max(0, Math.floor((clampedTs - windowCutoffMs) / stepMs)),
-        );
-        const b = buckets[bIdx];
-        b.royaltiesUsd = Number((b.royaltiesUsd + ev.royaltiesUsd).toFixed(6));
-        b.platformFeeUsd = Number((b.platformFeeUsd + ev.platformFeeUsd).toFixed(6));
-        b.totalUsd = Number((b.royaltiesUsd + b.platformFeeUsd).toFixed(6));
+    for (const ev of unifiedEvents) {
+      const ts = ev.timestamp;
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      const clampedTs = Math.max(windowCutoffMs, Math.min(now, ts));
+      const bIdx = Math.min(
+        bucketCount - 1,
+        Math.max(0, Math.floor((clampedTs - windowCutoffMs) / stepMs)),
+      );
+      const b = buckets[bIdx];
+      b.royaltiesUsd = Number((b.royaltiesUsd + ev.royaltiesUsd).toFixed(6));
+      b.platformFeeUsd = Number((b.platformFeeUsd + ev.platformFeeUsd).toFixed(6));
+      b.totalUsd = Number((b.royaltiesUsd + b.platformFeeUsd).toFixed(6));
 
-        const playIncrement = ev.kind === 'stream' ? 1 : 0;
-        if (playIncrement > 0) {
-          b.plays += playIncrement;
-          const pIdx = playTopIds.indexOf(ev.songId);
-          if (pIdx === 0) b.playTop0 += playIncrement;
-          else if (pIdx === 1) b.playTop1 += playIncrement;
-          else if (pIdx === 2) b.playTop2 += playIncrement;
-          else b.playOthers += playIncrement;
-        }
-
-        const msIncrement = Math.max(0, Math.round(ev.streamedMs || 0));
-        if (msIncrement > 0) {
-          b.streamedMs += msIncrement;
-          const sIdx = streamTopIds.indexOf(ev.songId);
-          if (sIdx === 0) b.streamTop0 += msIncrement;
-          else if (sIdx === 1) b.streamTop1 += msIncrement;
-          else if (sIdx === 2) b.streamTop2 += msIncrement;
-          else b.streamOthers += msIncrement;
-        }
-
-        if (ev.ratioPct > 0) {
-          b.ratioWeightedSum += ev.ratioPct;
-          b.ratioWeightCount += 1;
-        }
+      if (ev.kind === 'stream') {
+        b.plays += 1;
+        const pIdx = playTopIds.indexOf(ev.songId);
+        if (pIdx === 0) b.playTop0 += 1;
+        else if (pIdx === 1) b.playTop1 += 1;
+        else if (pIdx === 2) b.playTop2 += 1;
+        else b.playOthers += 1;
       }
-    }
 
-    const bucketTotalPlays = buckets.reduce((acc, b) => acc + b.plays, 0);
-    const catalogTotalPlays = normalizedSongs.reduce((acc, s) => acc + s.rawPlays, 0);
-    if (catalogTotalPlays > bucketTotalPlays) {
-      for (const s of normalizedSongs) {
-        const ts = s.lastPlayedAt || now;
-        const clampedTs =
-          Number.isFinite(ts) && ts > 0
-            ? Math.max(windowCutoffMs, Math.min(now, ts))
-            : now;
-        const bIdx = Math.min(
-          bucketCount - 1,
-          Math.max(0, Math.floor((clampedTs - windowCutoffMs) / stepMs)),
-        );
-        const b = buckets[bIdx];
-        const pIdx = playTopIds.indexOf(s.songId);
-        const sIdx = streamTopIds.indexOf(s.songId);
+      const msIncrement = Math.max(0, Math.round(ev.streamedMs || 0));
+      if (msIncrement > 0) {
+        b.streamedMs += msIncrement;
+        const sIdx = streamTopIds.indexOf(ev.songId);
+        if (sIdx === 0) b.streamTop0 += msIncrement;
+        else if (sIdx === 1) b.streamTop1 += msIncrement;
+        else if (sIdx === 2) b.streamTop2 += msIncrement;
+        else b.streamOthers += msIncrement;
+      }
 
-        if (bucketTotalPlays === 0) {
-          b.plays += s.rawPlays;
-          if (pIdx === 0) b.playTop0 += s.rawPlays;
-          else if (pIdx === 1) b.playTop1 += s.rawPlays;
-          else if (pIdx === 2) b.playTop2 += s.rawPlays;
-          else b.playOthers += s.rawPlays;
-
-          b.streamedMs += s.streamedMs;
-          if (sIdx === 0) b.streamTop0 += s.streamedMs;
-          else if (sIdx === 1) b.streamTop1 += s.streamedMs;
-          else if (sIdx === 2) b.streamTop2 += s.streamedMs;
-          else b.streamOthers += s.streamedMs;
-
-          b.royaltiesUsd = Number((b.royaltiesUsd + s.profitUsd).toFixed(6));
-          b.platformFeeUsd = Number((b.platformFeeUsd + s.platformFeeUsd).toFixed(6));
-          b.totalUsd = Number((b.royaltiesUsd + b.platformFeeUsd).toFixed(6));
-
-          if (s.ratioPct > 0) {
-            b.ratioWeightedSum += s.ratioPct;
-            b.ratioWeightCount += 1;
-          }
-        }
+      if (ev.ratioPct > 0) {
+        b.ratioWeightedSum += ev.ratioPct;
+        b.ratioWeightCount += 1;
       }
     }
 
@@ -501,26 +340,20 @@ export function Earn({
     const overallAvgRatio =
       activeRatioBuckets.length > 0
         ? Number(
-            (
-              activeRatioBuckets.reduce(
-                (acc, b) => acc + b.ratioWeightedSum / b.ratioWeightCount,
-                0,
-              ) / activeRatioBuckets.length
-            ).toFixed(1),
-          )
-        : normalizedSongs.length > 0
-          ? Number(
-              (
-                normalizedSongs.reduce((acc, s) => acc + s.ratioPct, 0) / normalizedSongs.length
-              ).toFixed(1),
-            )
-          : 0;
+          (
+            activeRatioBuckets.reduce(
+              (acc, b) => acc + b.ratioWeightedSum / b.ratioWeightCount,
+              0,
+            ) / activeRatioBuckets.length
+          ).toFixed(1),
+        )
+        : 0;
 
     return buckets.map((b) => {
       const ratioPct =
         b.ratioWeightCount > 0
           ? Number((b.ratioWeightedSum / b.ratioWeightCount).toFixed(1))
-          : overallAvgRatio;
+          : 0;
       return {
         ...b,
         ratioPct,
@@ -532,24 +365,22 @@ export function Earn({
     windowCutoffMs,
     topPlaysSongs,
     topStreamedSongs,
-    events.length,
     unifiedEvents,
-    normalizedSongs,
   ]);
 
   const overviewStats = useMemo<OverviewStats>(() => {
     const totalProfitUsd = normalizedSongs.reduce((acc, s) => acc + s.profitUsd, 0);
     const totalPlays = normalizedSongs.reduce((acc, s) => acc + s.rawPlays, 0);
     const totalStreamedMs = normalizedSongs.reduce((acc, s) => acc + s.streamedMs, 0);
-    const avgMsPerPlay = totalPlays > 0 ? Math.round(totalStreamedMs / totalPlays) : 0;
+    const avgMsPerPlay = totalPlays > 0 && totalStreamedMs > 0 ? Math.round(totalStreamedMs / totalPlays) : 0;
     const songsWithRatio = normalizedSongs.filter((s) => s.ratioPct > 0);
     const avgRatioPct =
       songsWithRatio.length > 0
         ? Number(
-            (
-              songsWithRatio.reduce((acc, s) => acc + s.ratioPct, 0) / songsWithRatio.length
-            ).toFixed(1),
-          )
+          (
+            songsWithRatio.reduce((acc, s) => acc + s.ratioPct, 0) / songsWithRatio.length
+          ).toFixed(1),
+        )
         : 0;
     const peakRatioPct =
       songsWithRatio.length > 0
@@ -576,7 +407,8 @@ export function Earn({
   return (
     <div
       className="cm-dashboard"
-      data-focus={focusedBlock ?? undefined}
+      data-focus={isMobile ? undefined : (focusedBlock ?? undefined)}
+      data-mobile-pane={isMobile ? mobilePane : undefined}
       data-rail={hideControlRail ? 'hidden' : undefined}
     >
       {!hideControlRail && (
@@ -588,7 +420,7 @@ export function Earn({
                 value={earnView}
                 options={viewSwitchOptions}
                 onChange={onEarnViewChange}
-                ariaLabel="Switch Earn View"
+                ariaLabel="Switch Dashboard View"
               />
             )}
             {isRefreshing && <span className="cm-dashboard__updating">UPDATING…</span>}
@@ -625,13 +457,13 @@ export function Earn({
             />
 
             {onRefresh && (
-              <Tooltip title="Sync Revenue" description="Refresh on-chain & streaming metrics">
+              <Tooltip title="Sync Revenue" description="Refresh stream & license metrics">
                 <button
                   type="button"
                   className="cm-control-icon-button"
                   onClick={onRefresh}
                   disabled={isRefreshing}
-                  aria-label="Sync on-chain revenue"
+                  aria-label="Sync revenue"
                 >
                   <RotateCcw size={13} className={isRefreshing ? 'spin-icon' : ''} />
                 </button>
@@ -641,31 +473,74 @@ export function Earn({
         </header>
       )}
 
-      <TimelineChart
-        timeSeriesData={timeSeriesData}
-        topPlaysSongs={topPlaysSongs}
-        topStreamedSongs={topStreamedSongs}
-        totalSongsCount={normalizedSongs.length}
-        overviewStats={overviewStats}
-        isMobile={isMobile}
-        focused={focusedBlock === 'chart'}
-        onToggleFocus={() => toggleFocus('chart')}
-      />
+      {isMobile && (
+        <div className="cm-mobile-pane-tabs" role="tablist" aria-label="Dashboard chart section">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'chart'}
+            className={`cm-mobile-pane-tab ${mobilePane === 'chart' ? 'active' : ''}`}
+            onClick={() => setMobilePane('chart')}
+          >
+            <Activity size={12} />
+            <span>TIMELINE</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'songs'}
+            className={`cm-mobile-pane-tab ${mobilePane === 'songs' ? 'active' : ''}`}
+            onClick={() => setMobilePane('songs')}
+          >
+            <Music2 size={12} />
+            <span>TRACKS</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'feed'}
+            className={`cm-mobile-pane-tab ${mobilePane === 'feed' ? 'active' : ''}`}
+            onClick={() => setMobilePane('feed')}
+          >
+            <Radio size={12} />
+            <span>ACTIVITY</span>
+          </button>
+        </div>
+      )}
 
-      <SongsBlock
-        songs={normalizedSongs}
-        focused={focusedBlock === 'songs'}
-        isMobile={isMobile}
-        onToggleFocus={() => toggleFocus('songs')}
-        onSelectSong={onSelectSong}
-      />
+      {(!isMobile || mobilePane === 'chart') && (
+        <TimelineChart
+          timeSeriesData={timeSeriesData}
+          topPlaysSongs={topPlaysSongs}
+          topStreamedSongs={topStreamedSongs}
+          totalSongsCount={normalizedSongs.length}
+          overviewStats={overviewStats}
+          chartView={chartView}
+          onChartViewChange={setChartView}
+          isMobile={isMobile}
+          focused={focusedBlock === 'chart'}
+          onToggleFocus={() => toggleFocus('chart')}
+        />
+      )}
 
-      <ActivityFeed
-        events={unifiedEvents}
-        focused={focusedBlock === 'feed'}
-        isMobile={isMobile}
-        onToggleFocus={() => toggleFocus('feed')}
-      />
+      {(!isMobile || mobilePane === 'songs') && (
+        <SongsBlock
+          songs={normalizedSongs}
+          focused={focusedBlock === 'songs'}
+          isMobile={isMobile}
+          onToggleFocus={() => toggleFocus('songs')}
+          onSelectSong={onSelectSong}
+        />
+      )}
+
+      {(!isMobile || mobilePane === 'feed') && (
+        <ActivityFeed
+          events={unifiedEvents}
+          focused={focusedBlock === 'feed'}
+          isMobile={isMobile}
+          onToggleFocus={() => toggleFocus('feed')}
+        />
+      )}
     </div>
   );
 }
