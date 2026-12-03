@@ -77,7 +77,7 @@ export interface Song {
   image?: string;        // optional URL
   video?: string | null; // saved silent background video URL (R2)
   snippet?: Snippet | null;
-  album_id?: string | null; // associated album ID
+  album_ids?: string[];  // associated album IDs (many-to-many via album_songs)
   album_title?: string | null;
   licenses: number;      // amount of licenses
   stream_price: number;  // $ per minute
@@ -193,7 +193,10 @@ export interface Album {
   release_config?: AlbumReleaseConfig | null;
   public: boolean;
   created_at: string;
-  songs?: Song[];
+  song_ids?: string[];
+  song_count?: number;
+  public_song_count?: number;
+  songs?: Array<Song & { position?: number }>;
 }
 
 export interface SongEarningsItem {
