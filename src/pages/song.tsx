@@ -10,10 +10,13 @@ import {
   Film,
   Headphones,
   ListMusic,
+  ListPlus,
+  ListStart,
   Loader2,
   Maximize2,
   MessageSquare,
   Minimize2,
+  MoreHorizontal,
   Pause,
   Play,
   Repeat,
@@ -31,10 +34,10 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { GenreBadges } from '../components/dashboard/genres';
+import { Popover } from '../components/popover';
 import { Queue } from '../components/queue';
 import { ShareModal } from '../components/share';
-import { Slider } from '../components/slider';
-import { Tooltip } from '../components/daw/Tooltip';
+import { Tooltip } from '../components/daw/tooltip';
 import { Waveform } from '../components/waveform';
 import { formatDuration, normalizeTags } from '../components/songs/card';
 import { Licenses } from '../components/songs/licenses';
@@ -75,8 +78,6 @@ export interface Props {
 
 type CompanionTab = 'lyrics' | 'queue' | 'notes';
 type MobileStagePane = 'stage' | 'lyrics' | 'queue' | 'notes';
-
-const NOTES_PAGE_SIZE = 4;
 
 const formatShortAddr = (addr?: string | null): string => {
   if (!addr) return 'ANON';
@@ -120,7 +121,18 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
   const [commentBody, setCommentBody] = useState('');
   const [activeComment, setActiveComment] = useState<Comment | null>(null);
   const [notesPage, setNotesPage] = useState(0);
+  const [notesPageSize, setNotesPageSize] = useState(4);
+  const [queuePageSize, setQueuePageSize] = useState(5);
   const [shareData, setShareData] = useState<MintShareData | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 768px)').matches
+      : false,
+  );
+  const [isCompactHeight, setIsCompactHeight] = useState(() =>
+    typeof window !== 'undefined' ? window.innerHeight <= 680 : false,
+  );
 
   // Desktop companion tab: on cover songs, defaults to 'lyrics' (clean cover-left + 5-line lyrics-right!);
   // on video songs, defaults to null (unobstructed pure video) and toggles open cleanly without an intrusive wall.
@@ -131,6 +143,25 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const stageSectionRef = useRef<HTMLElement | null>(null);
+  const notesListRef = useRef<HTMLDivElement | null>(null);
+  const mobileMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 768px)');
+    const syncViewport = () => {
+      setIsMobileViewport(mq.matches);
+      setIsCompactHeight((window.visualViewport?.height ?? window.innerHeight) <= 680);
+    };
+    syncViewport();
+    mq.addEventListener('change', syncViewport);
+    window.addEventListener('resize', syncViewport);
+    return () => {
+      mq.removeEventListener('change', syncViewport);
+      window.removeEventListener('resize', syncViewport);
+    };
+  }, []);
 
   useEffect(() => {
     return store.subscribe((next) => {
@@ -335,9 +366,13 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
   }, [songLookupKey, creatorSlug, viewerKey]);
 
   const albumCover = useMemo(() => {
-    if (!song?.album_id) return null;
-    return publicAlbums.find((a) => a.id === song.album_id)?.cover || null;
-  }, [publicAlbums, song?.album_id]);
+    if (!song) return null;
+    const ids = song.album_ids ?? [];
+    const hit = publicAlbums.find(
+      (a) => ids.includes(a.id) || (a.song_ids?.includes(song.id) ?? false)
+    );
+    return hit?.cover || null;
+  }, [publicAlbums, song]);
 
   const creatorProfile = useProfile(song?.creator || creatorSlug);
   const { stats: creatorSocial, toggleFollow } = useCreatorSocial(song?.creator ?? null, readAddress);
@@ -553,11 +588,11 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
             alreadyInQueue
               ? undefined
               : {
-                  domain: 'song',
-                  id: `song:${song.id}`,
-                  label: creatorLabel,
-                  isPrivate: !song.public,
-                },
+                domain: 'song',
+                id: `song:${song.id}`,
+                label: creatorLabel,
+                isPrivate: !song.public,
+              },
           )
           .then((ok) => {
             if (ok) store.setPlayhead(targetSec);
@@ -586,16 +621,17 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
     store.setRepeatMode(next);
   };
 
-  // Horizontal touch swipe on stage to skip tracks cleanly
+  // Horizontal touch swipe strictly gated to mobilePane === 'stage'
   const handleStageTouchStart = (e: React.TouchEvent) => {
-    if (e.touches.length !== 1) return;
+    if (mobilePane !== 'stage' || e.touches.length !== 1) return;
+    if (e.target instanceof Element && e.target.closest('input, textarea, select')) return;
     swipeStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
   };
 
   const handleStageTouchEnd = (e: React.TouchEvent) => {
     const start = swipeStartRef.current;
     swipeStartRef.current = null;
-    if (!start || e.changedTouches.length === 0) return;
+    if (mobilePane !== 'stage' || !start || e.changedTouches.length === 0) return;
     const dx = e.changedTouches[0].clientX - start.x;
     const dy = e.changedTouches[0].clientY - start.y;
     if (Math.abs(dx) > 58 && Math.abs(dx) > Math.abs(dy) * 1.45) {
@@ -603,6 +639,37 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
       else void store.playPreviousTrack();
     }
   };
+
+  // Dynamic viewport-aware ResizeObserver sizing for Notes & Queue (zero internal scroll or clipping)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const recalc = () => {
+      const notesEl = notesListRef.current;
+      if (notesEl && notesEl.clientHeight > 0) {
+        const fitNotes = Math.floor((Math.max(0, notesEl.clientHeight - 4) + 6) / 60);
+        const nextNotes = Math.max(2, Math.min(10, fitNotes));
+        setNotesPageSize((prev) => (prev === nextNotes ? prev : nextNotes));
+      }
+      const stageEl = stageSectionRef.current;
+      if (stageEl && stageEl.clientHeight > 0) {
+        const queueAvail = Math.max(88, stageEl.clientHeight - 148);
+        const fitQueue = Math.floor(queueAvail / 44);
+        const nextQueue = Math.max(2, Math.min(10, fitQueue));
+        setQueuePageSize((prev) => (prev === nextQueue ? prev : nextQueue));
+      }
+    };
+    recalc();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(recalc) : null;
+    if (ro) {
+      if (notesListRef.current) ro.observe(notesListRef.current);
+      if (stageSectionRef.current) ro.observe(stageSectionRef.current);
+    }
+    window.addEventListener('resize', recalc);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', recalc);
+    };
+  }, [desktopPane, videoPaneOpen, mobilePane, Boolean(song)]);
 
   // Word-synced sung lyrics lines (isTag: false only)
   const cleanLyricLines = useMemo<AlignedLine[]>(() => {
@@ -780,9 +847,9 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
     Math.min(cleanLyricLines.length, Math.max(0, centerIdx) + 2),
   );
 
-  const notesTotalPages = Math.max(1, Math.ceil(comments.length / NOTES_PAGE_SIZE));
+  const notesTotalPages = Math.max(1, Math.ceil(comments.length / notesPageSize));
   const safeNotesPage = Math.min(notesPage, notesTotalPages - 1);
-  const visibleComments = comments.slice(safeNotesPage * NOTES_PAGE_SIZE, (safeNotesPage + 1) * NOTES_PAGE_SIZE);
+  const visibleComments = comments.slice(safeNotesPage * notesPageSize, (safeNotesPage + 1) * notesPageSize);
 
   // Active right companion tab on Desktop
   const activeCoverRightTab: CompanionTab | null =
@@ -876,7 +943,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
         </Tooltip>
       </form>
 
-      <div className="song-notes-list">
+      <div ref={notesListRef} className="song-notes-list">
         {comments.length === 0 ? (
           <div className="song-companion-empty">
             <span>Drop a timestamped note along the waveform.</span>
@@ -954,7 +1021,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
 
   const renderCompanionContent = (tab: CompanionTab) => {
     if (tab === 'lyrics') return renderLyricsBody();
-    if (tab === 'queue') return <Queue state={storeState} variant="panel" pageSize={5} />;
+    if (tab === 'queue') return <Queue state={storeState} variant="panel" pageSize={queuePageSize} />;
     return renderNotesBody();
   };
 
@@ -991,7 +1058,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
       ) : null}
 
       <div className="song-foreground">
-        {/* Top Micro-Bar (Single Creator Pill — ZERO Duplicate Creator Badges!) */}
+        {/* Top Micro-Bar (Clean 2-Zone Layout — Creator Name Always Visible!) */}
         <header className="song-topbar">
           <div className="song-topbar-left">
             <Tooltip title="Back">
@@ -1025,7 +1092,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
               <Tooltip title={isFollowing ? `Following ${creatorLabel}` : `Follow ${creatorLabel}`}>
                 <button
                   type="button"
-                  className={`song-icon-pill ${isFollowing ? 'is-following' : ''}`}
+                  className={`song-icon-pill is-desktop-only ${isFollowing ? 'is-following' : ''}`}
                   onClick={(e) => toggleFollow(e)}
                   aria-label={isFollowing ? `Unfollow ${creatorLabel}` : `Follow ${creatorLabel}`}
                 >
@@ -1122,92 +1189,178 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
               )}
             </div>
 
-            {/* Mobile Single-Pane Switcher (Icon-Only + Tooltip, ZERO Vertical Stacking) */}
-            <div className="song-mobile-switch" role="tablist" aria-label="Stage view">
-              <Tooltip title={hasSavedVideo ? 'Video' : 'Cover Art'}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mobilePane === 'stage'}
-                  className={`song-icon-pill ${mobilePane === 'stage' ? 'active' : ''}`}
-                  onClick={() => setMobilePane('stage')}
-                  aria-label={hasSavedVideo ? 'Video stage' : 'Cover art'}
-                >
-                  {hasSavedVideo ? <Film size={13} /> : <Disc3 size={13} />}
-                </button>
-              </Tooltip>
-
-              {(hasLyrics || isTranscribingLyrics) && (
-                <Tooltip title="Lyrics">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={mobilePane === 'lyrics'}
-                    className={`song-icon-pill ${mobilePane === 'lyrics' ? 'active' : ''}`}
-                    onClick={() => setMobilePane('lyrics')}
-                    aria-label="Synced lyrics"
-                  >
-                    <AlignLeft size={13} />
-                  </button>
-                </Tooltip>
-              )}
-
-              {hasSavedVideo && mobilePane === 'stage' && hasLyrics && (
-                <Tooltip title={showVideoCaptions ? 'Hide video subtitles' : 'Show video subtitles'}>
-                  <button
-                    type="button"
-                    className={`song-icon-pill ${showVideoCaptions ? 'active' : ''}`}
-                    onClick={() => setShowVideoCaptions((v) => !v)}
-                    aria-label="Toggle video subtitles"
-                    aria-pressed={showVideoCaptions}
-                  >
-                    <Captions size={13} />
-                  </button>
-                </Tooltip>
-              )}
-
-              <Tooltip title={`Queue (${upcomingCount})`}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mobilePane === 'queue'}
-                  className={`song-icon-pill ${mobilePane === 'queue' ? 'active' : ''}`}
-                  onClick={() => setMobilePane('queue')}
-                  aria-label="Up next queue"
-                >
-                  <ListMusic size={13} />
-                </button>
-              </Tooltip>
-
-              <Tooltip title={`Notes (${totalComments})`}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mobilePane === 'notes'}
-                  className={`song-icon-pill ${mobilePane === 'notes' ? 'active' : ''}`}
-                  onClick={() => setMobilePane('notes')}
-                  aria-label="Timed notes"
-                >
-                  <MessageSquare size={13} />
-                </button>
-              </Tooltip>
-            </div>
-
             <Tooltip title="Share track">
               <button
                 type="button"
-                className="song-icon-pill"
+                className="song-icon-pill is-desktop-only"
                 onClick={() => openShareModal(song)}
                 aria-label="Share track"
               >
                 <Share2 size={13} />
               </button>
             </Tooltip>
+
+            {/* Mobile Overflow Actions Sheet Trigger */}
+            <button
+              ref={mobileMenuTriggerRef}
+              type="button"
+              className={`song-icon-pill song-mobile-more-btn ${mobileMenuOpen ? 'active' : ''}`}
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label="More track actions"
+              aria-expanded={mobileMenuOpen}
+            >
+              <MoreHorizontal size={15} />
+            </button>
+
+            <Popover
+              open={mobileMenuOpen}
+              onClose={() => setMobileMenuOpen(false)}
+              anchorRef={mobileMenuTriggerRef}
+              placement="bottom"
+              align="end"
+              mobileSheet
+              sheetTitle={song.title}
+              className="song-mobile-actions-sheet"
+              role="dialog"
+              ariaLabel="Track actions"
+            >
+              <div className="song-actions-sheet-list">
+                {!isSelfCreator && song.creator && (
+                  <button
+                    type="button"
+                    className={`song-actions-sheet-item ${isFollowing ? 'active' : ''}`}
+                    onClick={(e) => {
+                      toggleFollow(e);
+                      setMobileMenuOpen(false);
+                    }}
+                  >
+                    {isFollowing ? <UserCheck size={14} /> : <UserPlus size={14} />}
+                    <span>{isFollowing ? `Following ${creatorLabel}` : `Follow ${creatorLabel}`}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="song-actions-sheet-item"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    navigateToCreator(creatorHandle);
+                  }}
+                >
+                  <User size={14} />
+                  <span>Open {creatorLabel}</span>
+                </button>
+
+                {hasSavedVideo && hasLyrics && (
+                  <button
+                    type="button"
+                    className={`song-actions-sheet-item ${showVideoCaptions ? 'active' : ''}`}
+                    onClick={() => {
+                      setShowVideoCaptions((v) => !v);
+                      setMobileMenuOpen(false);
+                    }}
+                  >
+                    <Captions size={14} />
+                    <span>{showVideoCaptions ? 'Hide Subtitles' : 'Show Subtitles'}</span>
+                  </button>
+                )}
+
+                <hr className="social-popover-divider" />
+
+                <button
+                  type="button"
+                  className="song-actions-sheet-item"
+                  onClick={() => {
+                    store.playNext(song);
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  <ListStart size={14} />
+                  <span>Play Next</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="song-actions-sheet-item"
+                  onClick={() => {
+                    store.addToQueue(song);
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  <ListPlus size={14} />
+                  <span>Add to Queue</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="song-actions-sheet-item"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    openShareModal(song);
+                  }}
+                >
+                  <Share2 size={14} />
+                  <span>Share Track</span>
+                </button>
+              </div>
+            </Popover>
           </div>
         </header>
 
+        {/* Mobile Segmented Stage Switcher (Clean Full-Width Row Below Topbar) */}
+        <div className="song-mobile-switch" role="tablist" aria-label="Stage view">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'stage'}
+            className={`song-mobile-tab ${mobilePane === 'stage' ? 'active' : ''}`}
+            onClick={() => setMobilePane('stage')}
+          >
+            {hasSavedVideo ? <Film size={12} /> : <Disc3 size={12} />}
+            <span>{hasSavedVideo ? 'VIDEO' : 'ART'}</span>
+          </button>
+
+          {(hasLyrics || isTranscribingLyrics) && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobilePane === 'lyrics'}
+              className={`song-mobile-tab ${mobilePane === 'lyrics' ? 'active' : ''}`}
+              onClick={() => setMobilePane('lyrics')}
+            >
+              <AlignLeft size={12} />
+              <span>LYRICS</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'queue'}
+            className={`song-mobile-tab ${mobilePane === 'queue' ? 'active' : ''}`}
+            onClick={() => setMobilePane('queue')}
+          >
+            <ListMusic size={12} />
+            <span>QUEUE</span>
+            {upcomingCount > 0 && <span className="song-pill-count">{upcomingCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'notes'}
+            className={`song-mobile-tab ${mobilePane === 'notes' ? 'active' : ''}`}
+            onClick={() => setMobilePane('notes')}
+          >
+            <MessageSquare size={12} />
+            <span>NOTES</span>
+            {totalComments > 0 && <span className="song-pill-count">{totalComments}</span>}
+          </button>
+        </div>
+
         {/* Center Stage: Open Airy Cover-Left + 5-Line Lyrics-Right (or Unobstructed Video + Whisper-Thin Glass Companion) */}
         <section
+          ref={stageSectionRef}
           className="song-center-stage"
           aria-label="Track stage"
           onTouchStart={handleStageTouchStart}
@@ -1344,7 +1497,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
             )}
             {mobilePane === 'queue' && (
               <div className="song-mobile-pane-body">
-                <Queue state={storeState} variant="panel" pageSize={5} />
+                <Queue state={storeState} variant="panel" pageSize={queuePageSize} />
               </div>
             )}
             {mobilePane === 'notes' && (
@@ -1365,7 +1518,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
               timelineDuration={effectiveDuration}
               interactive={false}
               showSelection={false}
-              height={42}
+              height={isCompactHeight ? 32 : 42}
               progress={localRatio}
               onSeek={handleWaveformSeek}
               className="timeline-base-waveform"
@@ -1463,74 +1616,77 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
                   <span className="song-meta-dot" aria-hidden="true">·</span>
                 ) : null}
                 {songMeta?.keyScale ? <span className="timeline-stat-pill">{songMeta.keyScale}</span> : null}
-                {tags.length > 0 && <GenreBadges genres={tags} isMobile />}
+                {tags.length > 0 && <GenreBadges genres={tags} isMobile={isMobileViewport} />}
               </div>
             </div>
 
             <div className="song-console-transport">
-              <Tooltip title={storeState.shuffle ? 'Shuffle: ON' : 'Shuffle: OFF'} position="top">
-                <button
-                  type="button"
-                  className={`song-console-btn is-desktop-only ${storeState.shuffle ? 'active' : ''}`}
-                  onClick={() => store.setShuffle(!storeState.shuffle)}
-                  aria-label="Shuffle"
-                >
-                  <Shuffle size={13} />
-                </button>
-              </Tooltip>
+              <div className="song-console-transport-btns">
+                <Tooltip title={storeState.shuffle ? 'Shuffle: ON' : 'Shuffle: OFF'} position="top">
+                  <button
+                    type="button"
+                    className={`song-console-btn ${storeState.shuffle ? 'active' : ''}`}
+                    onClick={() => store.setShuffle(!storeState.shuffle)}
+                    aria-label="Shuffle"
+                    aria-pressed={storeState.shuffle}
+                  >
+                    <Shuffle size={13} />
+                  </button>
+                </Tooltip>
 
-              <Tooltip title="Previous" shortcut="SHIFT+←" position="top">
-                <button
-                  type="button"
-                  className="song-console-btn"
-                  onClick={() => void store.playPreviousTrack()}
-                  aria-label="Previous track"
-                >
-                  <SkipBack size={14} />
-                </button>
-              </Tooltip>
+                <Tooltip title="Previous" shortcut="SHIFT+←" position="top">
+                  <button
+                    type="button"
+                    className="song-console-btn"
+                    onClick={() => void store.playPreviousTrack()}
+                    aria-label="Previous track"
+                  >
+                    <SkipBack size={14} />
+                  </button>
+                </Tooltip>
 
-              <Tooltip title={isPlayingThis ? 'Pause' : 'Play'} shortcut="SPACE" position="top">
-                <button
-                  type="button"
-                  className={`song-console-play ${isPlayingThis ? 'active' : ''}`}
-                  onClick={handlePlayToggle}
-                  aria-label={isPlayingThis ? 'Pause' : 'Play'}
-                >
-                  {isPlayingThis ? <Pause size={15} /> : <Play size={15} />}
-                </button>
-              </Tooltip>
+                <Tooltip title={isPlayingThis ? 'Pause' : 'Play'} shortcut="SPACE" position="top">
+                  <button
+                    type="button"
+                    className={`song-console-play ${isPlayingThis ? 'active' : ''}`}
+                    onClick={handlePlayToggle}
+                    aria-label={isPlayingThis ? 'Pause' : 'Play'}
+                  >
+                    {isPlayingThis ? <Pause size={15} /> : <Play size={15} />}
+                  </button>
+                </Tooltip>
 
-              <Tooltip title="Next" shortcut="SHIFT+→" position="top">
-                <button
-                  type="button"
-                  className="song-console-btn"
-                  onClick={() => void store.playNextTrack()}
-                  aria-label="Next track"
-                >
-                  <SkipForward size={14} />
-                </button>
-              </Tooltip>
+                <Tooltip title="Next" shortcut="SHIFT+→" position="top">
+                  <button
+                    type="button"
+                    className="song-console-btn"
+                    onClick={() => void store.playNextTrack()}
+                    aria-label="Next track"
+                  >
+                    <SkipForward size={14} />
+                  </button>
+                </Tooltip>
 
-              <Tooltip
-                title={
-                  storeState.repeatMode === 'one'
-                    ? 'Repeat One'
-                    : storeState.repeatMode === 'all'
-                      ? 'Repeat Context'
-                      : 'Repeat Off'
-                }
-                position="top"
-              >
-                <button
-                  type="button"
-                  className={`song-console-btn is-desktop-only ${storeState.repeatMode !== 'off' ? 'active' : ''}`}
-                  onClick={cycleRepeatMode}
-                  aria-label="Repeat"
+                <Tooltip
+                  title={
+                    storeState.repeatMode === 'one'
+                      ? 'Repeat One'
+                      : storeState.repeatMode === 'all'
+                        ? 'Repeat Context'
+                        : 'Repeat Off'
+                  }
+                  position="top"
                 >
-                  {storeState.repeatMode === 'one' ? <Repeat1 size={13} /> : <Repeat size={13} />}
-                </button>
-              </Tooltip>
+                  <button
+                    type="button"
+                    className={`song-console-btn ${storeState.repeatMode !== 'off' ? 'active' : ''}`}
+                    onClick={cycleRepeatMode}
+                    aria-label="Repeat"
+                  >
+                    {storeState.repeatMode === 'one' ? <Repeat1 size={13} /> : <Repeat size={13} />}
+                  </button>
+                </Tooltip>
+              </div>
 
               <span className="song-console-time">
                 {formatClock(currentSec)} / {formatClock(effectiveDuration)}
@@ -1552,14 +1708,23 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
                     {storeState.muted || storeState.volume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
                   </button>
                 </Tooltip>
-                <Slider
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={storeState.muted ? 0 : storeState.volume}
-                  onChange={(v) => store.setVolume(v)}
-                  label="VOL"
-                />
+                <div className="cyber-slider-track">
+                  <input
+                    type="range"
+                    aria-label="Volume"
+                    aria-valuetext={`${Math.round((storeState.muted ? 0 : storeState.volume) * 100)}%`}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={storeState.muted ? 0 : storeState.volume}
+                    onChange={(e) => store.setVolume(parseFloat(e.target.value))}
+                    className="cyber-slider-input"
+                    style={{
+                      '--slider-color': 'var(--primary)',
+                      '--slider-pct': `${(storeState.muted ? 0 : storeState.volume) * 100}%`,
+                    } as React.CSSProperties}
+                  />
+                </div>
               </div>
             </div>
           </div>
