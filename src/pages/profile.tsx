@@ -294,13 +294,35 @@ export const Profile: React.FC<Props> = ({
       return 'list';
     }
   });
+
+  // ResizeObserver for Col 1 Albums list pagination
   useEffect(() => {
-    try {
-      sessionStorage.setItem('profile:earnView', earnView);
-    } catch {
-      // Ignore storage write errors
-    }
-  }, [earnView]);
+    const el = foldersAlbumsRef.current;
+    if (!el) return;
+    const recalc = () => {
+      const h = el.clientHeight;
+      if (h <= 0) return;
+      const safeH = Math.max(0, h - 8);
+      const next = Math.max(1, Math.floor(safeH / 37));
+      setFolderAlbumsPageSize((prev) => (prev === next ? prev : next));
+    };
+    recalc();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(recalc);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [albums.length]);
+
+  const folderAlbumsTotalPages = Math.max(1, Math.ceil(albums.length / folderAlbumsPageSize));
+  const clampedFolderAlbumsPage = Math.min(folderAlbumsPage, folderAlbumsTotalPages - 1);
+  const visibleFolderAlbums = useMemo(
+    () =>
+      albums.slice(
+        clampedFolderAlbumsPage * folderAlbumsPageSize,
+        (clampedFolderAlbumsPage + 1) * folderAlbumsPageSize,
+      ),
+    [albums, clampedFolderAlbumsPage, folderAlbumsPageSize],
+  );
   const [earnSourceFilter, setEarnSourceFilter] = useState<RevenueSourceFilter>('all');
   const [earnSourceDropdownOpen, setEarnSourceDropdownOpen] = useState(false);
   const earnSourceRef = useRef<HTMLButtonElement | null>(null);
@@ -529,7 +551,6 @@ export const Profile: React.FC<Props> = ({
     [likedSongIds, allKnownSongsById],
   );
 
-  // Playlists sorted in "last modified" order (updated_at descending, then created_at descending)
   const sortedMyPlaylists = useMemo(
     () =>
       [...myPlaylists].sort((a, b) => {
@@ -537,21 +558,32 @@ export const Profile: React.FC<Props> = ({
         const tA = Date.parse(a.updated_at || a.created_at || '') || 0;
         return tB - tA;
       }),
-    [myPlaylists]
+    [myPlaylists],
   );
   const MY_PLAYLISTS_PER_PAGE = 4;
   const myPlaylistTotalPages = Math.max(
     1,
-    Math.ceil(sortedMyPlaylists.length / MY_PLAYLISTS_PER_PAGE)
+    Math.ceil(sortedMyPlaylists.length / playlistsPageSize),
   );
   const clampedMyPlaylistPage = Math.min(myPlaylistPage, myPlaylistTotalPages - 1);
   const visibleMyPlaylists = useMemo(
     () =>
       sortedMyPlaylists.slice(
-        clampedMyPlaylistPage * MY_PLAYLISTS_PER_PAGE,
-        (clampedMyPlaylistPage + 1) * MY_PLAYLISTS_PER_PAGE
+        clampedMyPlaylistPage * playlistsPageSize,
+        (clampedMyPlaylistPage + 1) * playlistsPageSize,
       ),
-    [sortedMyPlaylists, clampedMyPlaylistPage]
+    [sortedMyPlaylists, clampedMyPlaylistPage, playlistsPageSize],
+  );
+
+  const voicesTotalPages = Math.max(1, Math.ceil(voices.length / voicesPageSize));
+  const clampedVoicesPage = Math.min(voicesPage, voicesTotalPages - 1);
+  const visibleVoices = useMemo(
+    () =>
+      voices.slice(
+        clampedVoicesPage * voicesPageSize,
+        (clampedVoicesPage + 1) * voicesPageSize,
+      ),
+    [voices, clampedVoicesPage, voicesPageSize],
   );
 
   const originalSongs = useMemo(
@@ -987,6 +1019,15 @@ export const Profile: React.FC<Props> = ({
     selected,
   ]);
 
+  const inspectedEntry = useMemo<WorkspaceTrackEntry | null>(() => {
+    if (activeFolderEntries.length === 0) return null;
+    if (inspectedKey) {
+      const found = activeFolderEntries.find((e) => e.key === inspectedKey);
+      if (found) return found;
+    }
+    return activeFolderEntries[0];
+  }, [activeFolderEntries, inspectedKey]);
+
   const filteredRemixSongs = useMemo(() => {
     const q = licenseSearch.trim().toLowerCase();
     if (!q) return remixSongs;
@@ -1007,123 +1048,136 @@ export const Profile: React.FC<Props> = ({
     );
   }, [unforkedLicensedSongs, licenseSearch]);
 
-  const guideView = { activeTab, finderView, earnView, songsOpen, licensesOpen, albumsOpen, voicesOpen, menuOpenId, editingDetailsSong, publishConfirmSong, profileModalOpen };
-  const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
+  // Guide Owner for 2-Stage Workspace
+  const guideView = {
+    columnFolder,
+    editingDetailsSong,
+    publishConfirmSong,
+    profileModalOpen,
+    mobileInspectorOpen,
+  };
+  const guideViewRef = useRef(guideView);
+  guideViewRef.current = guideView;
+
   useGuideOwner({
-    id: 'workspace', scope: activeAddress ?? 'guest', handles: step => ['W1', 'W2', 'W3', 'W4', 'K1', 'K2', 'K3', 'K4', 'K5', 'K6', 'K7'].includes(step.id),
+    id: 'workspace',
+    scope: activeAddress ?? 'guest',
+    handles: (step) => ['W1', 'W2', 'W3', 'W4', 'K1', 'K2', 'K3', 'K4', 'K5', 'K6', 'K7'].includes(step.id),
     prepare: ({ step, bind }) => {
-      const displayed = groupSongs(state.songs).map(versions => versions.find(song => song.id === selected[versions[0].family ?? versions[0].id]) ?? versions[0]);
-      const candidate = displayed.find(song => !song.public && !song.tx_hash) ?? displayed[0];
+      const candidate =
+        workspaceFamilies.map((v) => v[0])[0] ??
+        state.songs.find((s) => !s.public && !s.tx_hash) ??
+        state.songs[0];
       const songId = bind('song', candidate?.id);
-      const song = displayed.find(song => song.id === songId);
-      const isPublishedCandidate = Boolean(song && (song.public || song.chain_song_id));
-      const patch: Partial<typeof guideView> = {
-        activeTab: isPublishedCandidate && ['W3', 'K5', 'K7'].includes(step.id) ? 'earn' : 'workspace',
-        finderView: 'grid',
-        earnView: 'list',
-      };
-      if (!['K2', 'K3', 'K4', 'K6'].includes(step.id)) {
-        patch.songsOpen = true;
-        if (patch.activeTab === 'workspace') {
-          setTimeout(() => scrollToWorkspaceStage('songs'), 30);
-        }
+      const song = state.songs.find((s) => s.id === songId);
+      const patch: Partial<typeof guideView> = {};
+
+      if (['W1', 'W2', 'W3', 'W4', 'K1', 'K5', 'K7'].includes(step.id)) {
+        patch.columnFolder = 'all';
+        setTimeout(() => scrollToWorkspaceStage('songs'), 30);
       }
       if (step.id === 'K2') {
-        patch.licensesOpen = true;
-        setTimeout(() => scrollToWorkspaceStage('licenses'), 30);
+        patch.columnFolder = 'licenses';
+        setTimeout(() => scrollToWorkspaceStage('songs'), 30);
       }
       if (step.id === 'K3') {
-        patch.albumsOpen = true;
-        setCatalogMobileTab('albums');
-        setTimeout(() => scrollToWorkspaceStage('catalog'), 30);
+        setLibraryMobileTab('albums');
+        setTimeout(() => scrollToWorkspaceStage('library'), 30);
       }
       if (step.id === 'K4') {
-        patch.voicesOpen = true;
-        setCatalogMobileTab('voices');
-        setTimeout(() => scrollToWorkspaceStage('catalog'), 30);
+        setLibraryMobileTab('voices');
+        setTimeout(() => scrollToWorkspaceStage('library'), 30);
       }
       if (step.id === 'K6') patch.profileModalOpen = true;
-      if (step.id === 'W3' && song) patch.menuOpenId = song.id;
       const privateSong = song && !song.public && !song.tx_hash;
       if (step.id === 'W2' && privateSong) patch.editingDetailsSong = song;
       if (step.id === 'W4' && song && !song.public) patch.publishConfirmSong = song;
-      const view = prepareViews(guideView, () => guideViewRef.current, {
-        activeTab: setActiveTab, finderView: setFinderView, earnView: setEarnView,
-        songsOpen: setSongsOpen, licensesOpen: setLicensesOpen, albumsOpen: setAlbumsOpen, voicesOpen: setVoicesOpen, menuOpenId: setMenuOpenId,
-        editingDetailsSong: setEditingDetailsSong, publishConfirmSong: setPublishConfirmSong, profileModalOpen: setProfileModalOpen
-      }, patch);
-      const result = { ...view, canLeave: () => draftCanLeave('song-details') && draftCanLeave('profile'), leave: () => { if (draftCanLeave('song-details') && draftCanLeave('profile')) view.leave?.(); } };
-      if (step.id === 'W2' && !privateSong || step.id === 'W4' && (!song || song.public)) return { ...result, target: 'workspace.songs-heading', description: 'This step needs a private song in MY SONGS.' };
-      if (['W3', 'K5', 'K7'].includes(step.id) && !song) return { ...result, target: 'workspace.songs-heading', description: loading ? 'Your songs are loading.' : 'Your songs appear here after you generate a track.' };
+      if (['W3', 'K5', 'K7'].includes(step.id) && song && isMobile) {
+        patch.mobileInspectorOpen = true;
+      }
+
+      const view = prepareViews(
+        guideView,
+        () => guideViewRef.current,
+        {
+          columnFolder: setColumnFolder,
+          editingDetailsSong: setEditingDetailsSong,
+          publishConfirmSong: setPublishConfirmSong,
+          profileModalOpen: setProfileModalOpen,
+          mobileInspectorOpen: setMobileInspectorOpen,
+        },
+        patch,
+      );
+      const result = {
+        ...view,
+        canLeave: () => draftCanLeave('song-details') && draftCanLeave('profile'),
+        leave: () => {
+          if (draftCanLeave('song-details') && draftCanLeave('profile')) view.leave?.();
+        },
+      };
+      if ((step.id === 'W2' && !privateSong) || (step.id === 'W4' && (!song || song.public))) {
+        return {
+          ...result,
+          target: 'workspace.songs-heading',
+          description: 'This step needs a private draft in MY SONGS.',
+        };
+      }
+      if (['W3', 'K5', 'K7'].includes(step.id) && !song) {
+        return {
+          ...result,
+          target: 'workspace.songs-heading',
+          description: loading ? 'Your songs are loading.' : 'Generate a track in Studio to see it here.',
+        };
+      }
       return {
-        ...result, entity: ['W2', 'W3', 'W4', 'K5', 'K7'].includes(step.id) ? songId : undefined,
-        focus: step.id === 'W2' || step.id === 'K6' ? 'input' : undefined
+        ...result,
+        entity: ['W2', 'W3', 'W4', 'K5', 'K7'].includes(step.id) ? songId : undefined,
+        focus: step.id === 'W2' || step.id === 'K6' ? 'input' : undefined,
       };
     },
   });
 
-  useEffect(
-    () => () => {
-      if (download.current) {
-        download.current.link.remove();
-        URL.revokeObjectURL(download.current.url);
-      }
-    },
-    []
-  );
+  // ResizeObserver for Col 2 Tracks pagination (zero nested vertical scroll!)
+  useEffect(() => {
+    const el = tracksListRef.current;
+    if (!el) return;
+    const recalc = () => {
+      const h = el.clientHeight;
+      if (h <= 0) return;
+      const safeH = Math.max(0, h - 12);
+      const rowH = isMobile ? 54 : 45;
+      const next = Math.max(1, Math.floor(safeH / rowH));
+      setTracksPageSize((prev) => (prev === next ? prev : next));
+    };
+    recalc();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(recalc);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isMobile, activeFolderEntries.length]);
+
+  const tracksTotalPages = Math.max(1, Math.ceil(activeFolderEntries.length / tracksPageSize));
+  const clampedTracksPage = Math.min(tracksPage, tracksTotalPages - 1);
 
   useEffect(() => {
-    if (!activeAddress && !isReconnecting) {
-      store.setSongs([]);
-      setState(store.getState());
-      return;
-    }
-    const cached = activeAddress ? readSongs(activeAddress) : null;
-    if (cached) store.setSongs(cached);
-    let songs = store.getState().songs;
-    return store.subscribe((next) => {
-      setState(next);
-      if (next.songs !== songs) {
-        songs = next.songs;
-        if (activeAddress) {
-          writeSongs(songs, activeAddress);
-          queryClient.setQueriesData<Song[]>({ queryKey: ['songs', 'creator', activeAddress] }, (prev) => (prev === songs ? prev : songs));
-        }
-      }
-    });
-  }, [activeAddress, isReconnecting, queryClient]);
+    setTracksPage(0);
+  }, [columnFolder, songSearch, songSort]);
 
-  // Fetch Songs via React Query hydrated from canonical localStorage cache (instant 0ms warm loads, zero flash)
   const PAGE_LIMIT = 100;
   const creatorSongsQuery = useCreatorSongs(activeAddress, PAGE_LIMIT);
 
   useEffect(() => {
-    if (!activeAddress) {
-      setLoading(false);
-      setHasMoreSongs(false);
-      setError(null);
-      return;
-    }
-    if (creatorSongsQuery.data) {
-      const currentSongs = store.getState().songs;
-      const incoming = creatorSongsQuery.data;
-      // Preserve any additional paginated songs loaded via "Load More"
-      if (currentSongs.length <= incoming.length || currentSongs.slice(0, incoming.length).some((s, i) => s.id !== incoming[i]?.id)) {
-        store.setSongs(incoming);
-      }
-      setHasMoreSongs(incoming.length >= PAGE_LIMIT);
-      if (!userToggledSongs.current) {
-        setSongsOpen(incoming.some((s) => !s.is_remix && !s.source));
-      }
-      setLoading(false);
-      setError(null);
-    } else if (creatorSongsQuery.isError) {
-      setError(creatorSongsQuery.error instanceof Error ? creatorSongsQuery.error.message : 'Could not load your songs');
-      setLoading(false);
-    } else {
-      setLoading(creatorSongsQuery.isPending);
-    }
-  }, [activeAddress, creatorSongsQuery.data, creatorSongsQuery.isError, creatorSongsQuery.error, creatorSongsQuery.isPending]);
+    if (tracksPage !== clampedTracksPage) setTracksPage(clampedTracksPage);
+  }, [tracksPage, clampedTracksPage]);
+
+  const visibleTrackEntries = useMemo(
+    () =>
+      activeFolderEntries.slice(
+        clampedTracksPage * tracksPageSize,
+        (clampedTracksPage + 1) * tracksPageSize,
+      ),
+    [activeFolderEntries, clampedTracksPage, tracksPageSize],
+  );
 
   const handleLoadMoreSongs = async () => {
     if (!activeAddress || loadingMoreSongs || !hasMoreSongs) return;
@@ -1132,13 +1186,14 @@ export const Profile: React.FC<Props> = ({
       const offset = state.songs.length;
       const res = await api.fetch(
         `/api/songs?creator=${encodeURIComponent(activeAddress)}&limit=${PAGE_LIMIT}&offset=${offset}`,
-        { userAddress: activeAddress }
+        { userAddress: activeAddress },
       );
       const dbSongs = await res.json();
       if (!res.ok || !Array.isArray(dbSongs)) throw new Error('Could not load more songs');
       const mapped: Song[] = dbSongs.map((s: any) => ({
         ...s,
         tags: s.tags ?? [],
+        album_ids: Array.isArray(s.album_ids) ? s.album_ids : [],
         public: s.public ?? false,
         image: s.image || '',
         licenses: s.licenses ?? 0,
@@ -1161,13 +1216,57 @@ export const Profile: React.FC<Props> = ({
   const [showShareDialog, setShowShareDialog] = useState(false);
   const [shareData, setShareData] = useState<MintShareData | null>(null);
 
+  // ResizeObserver for Stage 02 Library racks (zero nested scrollbars!)
   useEffect(() => {
-    const data = getMintSuccessForShare();
-    if (data) {
-      setShareData(data);
-      setShowShareDialog(true);
-    }
-  }, []);
+    const computeCardGridCapacity = (el: HTMLElement | null, setter: React.Dispatch<React.SetStateAction<number>>) => {
+      if (!el) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w <= 0 || h <= 0) return;
+      const cols = Math.max(1, Math.floor((w + 8) / 160));
+      const cardW = (w - (cols - 1) * 8) / cols;
+      const cardH = Math.min(230, Math.max(150, Math.round(cardW + 64)));
+      const rows = Math.max(1, Math.floor((h + 8) / (cardH + 8)));
+      const next = Math.max(1, cols * rows);
+      setter((prev) => (prev === next ? prev : next));
+    };
+
+    const recalcPlaylists = () => {
+      const el = playlistsRackRef.current;
+      if (!el) return;
+      const h = el.clientHeight;
+      if (h <= 0) return;
+      // Reserve ~64px for the pinned LIKED TRACKS crate
+      const available = Math.max(54, h - 68);
+      const next = Math.max(1, Math.floor(available / 58));
+      setPlaylistsPageSize((prev) => (prev === next ? prev : next));
+    };
+
+    const recalcAll = () => {
+      computeCardGridCapacity(albumsRackRef.current, setAlbumsPageSize);
+      computeCardGridCapacity(voicesRackRef.current, setVoicesPageSize);
+      recalcPlaylists();
+    };
+
+    recalcAll();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(recalcAll);
+    if (albumsRackRef.current) ro.observe(albumsRackRef.current);
+    if (playlistsRackRef.current) ro.observe(playlistsRackRef.current);
+    if (voicesRackRef.current) ro.observe(voicesRackRef.current);
+    return () => ro.disconnect();
+  }, [workspaceStage, libraryMobileTab, albums.length, myPlaylists.length, voices.length]);
+
+  const albumsTotalPages = Math.max(1, Math.ceil(albums.length / albumsPageSize));
+  const clampedAlbumsPage = Math.min(albumsPage, albumsTotalPages - 1);
+  const visibleAlbums = useMemo(
+    () =>
+      albums.slice(
+        clampedAlbumsPage * albumsPageSize,
+        (clampedAlbumsPage + 1) * albumsPageSize,
+      ),
+    [albums, clampedAlbumsPage, albumsPageSize],
+  );
 
   const handleCloseShareDialog = (open: boolean) => {
     setShowShareDialog(open);
@@ -1177,23 +1276,76 @@ export const Profile: React.FC<Props> = ({
     }
   };
 
-  useEffect(() => {
-    if (!licensed.loading && !userToggledLicenses.current) {
-      setLicensesOpen(totalLicensesCount > 0);
-    }
-  }, [licensed.loading, totalLicensesCount]);
+  useEffect(
+    () => () => {
+      if (download.current) {
+        download.current.link.remove();
+        URL.revokeObjectURL(download.current.url);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
-    if (!loadingAlbums && !userToggledAlbums.current) {
-      setAlbumsOpen(albums.length > 0);
+    if (!activeAddress && !isReconnecting) {
+      store.setSongs([]);
+      setState(store.getState());
+      return;
     }
-  }, [loadingAlbums, albums.length]);
+    const cached = activeAddress ? readSongs(activeAddress) : null;
+    if (cached) store.setSongs(cached);
+    let songs = store.getState().songs;
+    return store.subscribe((next) => {
+      setState(next);
+      if (next.songs !== songs) {
+        songs = next.songs;
+        if (activeAddress) {
+          writeSongs(songs, activeAddress);
+          queryClient.setQueriesData<Song[]>(
+            { queryKey: ['songs', 'creator', activeAddress] },
+            (prev) => (prev === songs ? prev : songs),
+          );
+        }
+      }
+    });
+  }, [activeAddress, isReconnecting, queryClient]);
 
   useEffect(() => {
-    if (!loadingPlaylists && !userToggledPlaylists.current) {
-      setPlaylistsOpen(myPlaylists.length > 0);
+    if (!activeAddress) {
+      setLoading(false);
+      setHasMoreSongs(false);
+      setError(null);
+      return;
     }
-  }, [loadingPlaylists, myPlaylists.length]);
+    if (creatorSongsQuery.data) {
+      const currentSongs = store.getState().songs;
+      const incoming = creatorSongsQuery.data;
+      if (
+        currentSongs.length <= incoming.length ||
+        currentSongs.slice(0, incoming.length).some((s, i) => s.id !== incoming[i]?.id)
+      ) {
+        store.setSongs(incoming);
+      }
+      setHasMoreSongs(incoming.length >= PAGE_LIMIT);
+      setLoading(false);
+      setError(null);
+    } else if (creatorSongsQuery.isError) {
+      setError(
+        creatorSongsQuery.error instanceof Error
+          ? creatorSongsQuery.error.message
+          : 'Could not load your songs',
+      );
+      setLoading(false);
+    } else {
+      setLoading(creatorSongsQuery.isPending);
+    }
+  }, [
+    activeAddress,
+    creatorSongsQuery.data,
+    creatorSongsQuery.isError,
+    creatorSongsQuery.error,
+    creatorSongsQuery.isPending,
+  ]);
 
   useEffect(() => {
     if (!loadingVoices && !userToggledVoices.current) {
