@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import type { AgChartOptions } from 'ag-charts-community';
 import { AgCharts } from 'ag-charts-react';
-import { Tooltip } from '../daw/Tooltip';
+import { Maximize2, Minimize2 } from 'lucide-react';
+import { Tooltip } from '../daw/tooltip';
 import { formatUsd } from '../../hooks/use-earnings';
 import { BlockDropdown } from './dropdown';
 import {
@@ -21,6 +22,8 @@ export interface TimelineChartProps {
   topStreamedSongs: NormalizedSongRow[];
   totalSongsCount: number;
   overviewStats: OverviewStats;
+  chartView?: ChartView;
+  onChartViewChange?: (view: ChartView) => void;
   isMobile: boolean;
   focused: boolean;
   onToggleFocus: () => void;
@@ -32,11 +35,15 @@ export function TimelineChart({
   topStreamedSongs,
   totalSongsCount,
   overviewStats,
+  chartView: controlledChartView,
+  onChartViewChange,
   isMobile,
   focused,
   onToggleFocus,
 }: TimelineChartProps) {
-  const [chartView, setChartView] = useState<ChartView>('profit');
+  const [internalChartView, setInternalChartView] = useState<ChartView>('profit');
+  const chartView = controlledChartView ?? internalChartView;
+  const setChartView = onChartViewChange ?? setInternalChartView;
 
   const chartBadgeLabel = useMemo(() => {
     if (chartView === 'profit') return formatUsd(overviewStats.totalProfitUsd);
@@ -397,14 +404,13 @@ export function TimelineChart({
         },
       ],
     };
-  }, [chartView, timeSeriesData, topPlaysSongs, topStreamedSongs, totalSongsCount, isMobile]);
+  }, [chartView, timeSeriesData, topPlaysSongs, topStreamedSongs, totalSongsCount]);
 
   return (
     <section
       className="cm-block"
       data-block="chart"
       data-focused={focused ? 'true' : 'false'}
-      onClick={onToggleFocus}
     >
       <header className="cm-block__header">
         <BlockDropdown
@@ -415,6 +421,19 @@ export function TimelineChart({
         />
         <div className="cm-block__header-side">
           <span className="cm-block__badge">{chartBadgeLabel}</span>
+          {!isMobile && (
+            <Tooltip title={focused ? 'Restore layout' : 'Expand timeline'}>
+              <button
+                type="button"
+                className="cm-block-expand-btn"
+                onClick={onToggleFocus}
+                aria-label={focused ? 'Restore timeline size' : 'Expand timeline panel'}
+                aria-pressed={focused}
+              >
+                {focused ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              </button>
+            </Tooltip>
+          )}
         </div>
       </header>
 
@@ -424,7 +443,7 @@ export function TimelineChart({
             <AgCharts options={agChartOptions} />
           </div>
 
-          {focused && chartView !== 'profit' && (
+          {(focused || isMobile) && chartView !== 'profit' && (
             <div className="cm-chart-legend">
               {chartView === 'plays' && (
                 <>

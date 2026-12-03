@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useState } from 'react';
 import { type ColDef, type ICellRendererParams } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { ArrowUpDown, Search } from 'lucide-react';
-import { Tooltip } from '../daw/Tooltip';
+import { ArrowUpDown, Maximize2, Minimize2, Search } from 'lucide-react';
+import { Tooltip } from '../daw/tooltip';
 import { formatUsd } from '../../hooks/use-earnings';
 import type { Song } from '../../lib/schema';
 import { AgHeaderTooltip, BlockDropdown } from './dropdown';
@@ -45,11 +45,11 @@ export function SongsBlock({
     const q = songsQuery.trim().toLowerCase();
     const filtered = q
       ? songs.filter(
-          (r) =>
-            r.title.toLowerCase().includes(q) ||
-            r.genreLabel.toLowerCase().includes(q) ||
-            r.networkLabel.toLowerCase().includes(q),
-        )
+        (r) =>
+          r.title.toLowerCase().includes(q) ||
+          r.genreLabel.toLowerCase().includes(q) ||
+          r.networkLabel.toLowerCase().includes(q),
+      )
       : songs;
 
     return [...filtered].sort((a, b) => {
@@ -74,11 +74,11 @@ export function SongsBlock({
 
   const handleSongRowClicked = useCallback(
     <T extends { song?: Song }>(e: { data?: T }) => {
-      if (focused && e.data?.song && onSelectSong) {
+      if (e.data?.song && onSelectSong) {
         onSelectSong(e.data.song);
       }
     },
-    [focused, onSelectSong],
+    [onSelectSong],
   );
 
   const songsColumnDefs = useMemo<ColDef<NormalizedSongRow>[]>(() => {
@@ -87,7 +87,7 @@ export function SongsBlock({
         headerName: 'SONG',
         headerComponent: AgHeaderTooltip,
         headerComponentParams: {
-          tooltip: 'Track title, cover art, and genres',
+          tooltip: 'Click any row to play or pause track',
           align: 'left',
         },
         field: 'title',
@@ -151,7 +151,7 @@ export function SongsBlock({
         headerName: 'PLAYS',
         headerComponent: AgHeaderTooltip,
         headerComponentParams: {
-          tooltip: 'Qualified streams played for 30 seconds or more',
+          tooltip: 'Recorded public stream plays',
           align: 'right',
         },
         field: 'rawPlays',
@@ -168,7 +168,7 @@ export function SongsBlock({
           headerName: 'STREAMED',
           headerComponent: AgHeaderTooltip,
           headerComponentParams: {
-            tooltip: 'Total exact listening duration (s / m / h)',
+            tooltip: 'Total recorded listening duration',
             align: 'right',
           },
           field: 'streamedMs',
@@ -218,7 +218,7 @@ export function SongsBlock({
             ) : null,
         },
       );
-    } else if (focused && isMobile) {
+    } else if (isMobile) {
       cols.push({
         headerName: 'RATIO',
         headerComponent: AgHeaderTooltip,
@@ -249,7 +249,6 @@ export function SongsBlock({
       className="cm-block"
       data-block="songs"
       data-focused={focused ? 'true' : 'false'}
-      onClick={onToggleFocus}
     >
       <header className="cm-block__header">
         <BlockDropdown
@@ -259,10 +258,10 @@ export function SongsBlock({
           ariaLabel="Songs breakdown view"
         />
 
-        <div className="cm-block__header-side" onClick={(e) => e.stopPropagation()}>
+        <div className="cm-block__header-side">
           {songsView === 'songs' ? (
             <>
-              {focused && (
+              {(focused || isMobile) && (
                 <label className="cm-usage-search" aria-label="Filter songs">
                   <Search className="cm-usage-search__icon" />
                   <input
@@ -293,6 +292,19 @@ export function SongsBlock({
               align="end"
             />
           )}
+          {!isMobile && (
+            <Tooltip title={focused ? 'Restore layout' : 'Expand tracks'}>
+              <button
+                type="button"
+                className="cm-block-expand-btn"
+                onClick={onToggleFocus}
+                aria-label={focused ? 'Restore tracks panel size' : 'Expand tracks panel'}
+                aria-pressed={focused}
+              >
+                {focused ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              </button>
+            </Tooltip>
+          )}
         </div>
       </header>
 
@@ -301,12 +313,7 @@ export function SongsBlock({
           sortedSongs.length === 0 ? (
             <div className="cm-block__empty">No songs match filter</div>
           ) : (
-            <div
-              className="cm-ag-grid-wrap"
-              onClick={(e) => {
-                if (focused) e.stopPropagation();
-              }}
-            >
+            <div className="cm-ag-grid-wrap cm-ag-clickable-rows">
               <AgGridReact
                 rowData={sortedSongs}
                 columnDefs={songsColumnDefs}
@@ -314,7 +321,9 @@ export function SongsBlock({
                 suppressScrollOnNewData
                 defaultColDef={DEFAULT_AG_COL_DEF}
                 headerHeight={isMobile ? 28 : 30}
-                rowHeight={isMobile ? 38 : 40}
+                rowHeight={isMobile ? 42 : 40}
+                pagination
+                paginationAutoPageSize
                 suppressCellFocus
                 animateRows
                 onRowClicked={handleSongRowClicked}

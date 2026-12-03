@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { Popover } from '../popover';
 import type { DropdownOption } from './utils';
 
@@ -116,36 +116,30 @@ export function BlockDropdown<T extends string>({
           const Icon = opt.icon;
           const isSelected = opt.value === value;
           return (
-            <Tooltip
+            <button
               key={opt.value}
-              title={opt.label}
-              description={opt.tooltip}
-              position="left"
-              style={{ display: 'flex', width: '100%' }}
+              type="button"
+              role="option"
+              aria-selected={isSelected}
+              className="cm-dropdown-item"
+              data-active={isSelected ? 'true' : 'false'}
+              title={opt.tooltip}
+              onClick={() => {
+                onChange(opt.value);
+                setOpen(false);
+              }}
             >
-              <button
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                className="cm-dropdown-item"
-                data-active={isSelected ? 'true' : 'false'}
-                onClick={() => {
-                  onChange(opt.value);
-                  setOpen(false);
-                }}
-              >
-                {opt.logoUrl ? (
-                  <img src={opt.logoUrl} alt="" className="cm-network-filter__logo" />
-                ) : Icon ? (
-                  <Icon className="cm-sort-dropdown__icon" />
-                ) : null}
-                <span>{opt.label}</span>
-                {opt.count !== undefined && (
-                  <span className="cm-sort-dropdown__count">{opt.count}</span>
-                )}
-                {isSelected && <Check className="cm-dropdown-item__check" />}
-              </button>
-            </Tooltip>
+              {opt.logoUrl ? (
+                <img src={opt.logoUrl} alt="" className="cm-network-filter__logo" />
+              ) : Icon ? (
+                <Icon className="cm-sort-dropdown__icon" />
+              ) : null}
+              <span>{opt.label}</span>
+              {opt.count !== undefined && (
+                <span className="cm-sort-dropdown__count">{opt.count}</span>
+              )}
+              {isSelected && <Check className="cm-dropdown-item__check" />}
+            </button>
           );
         })}
       </Popover>

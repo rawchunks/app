@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { type ColDef, type ICellRendererParams } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { formatUsd } from '../../hooks/use-earnings';
 import {
   BRAND_PALETTE,
@@ -250,7 +250,7 @@ export function GenreBreakdown({
         ))}
       </div>
 
-      {focused && (
+      {(focused || isMobile) && (
         <div className="cm-ag-grid-wrap cm-ag-feed">
           <AgGridReact
             rowData={genreSlices}
@@ -260,6 +260,8 @@ export function GenreBreakdown({
             defaultColDef={DEFAULT_AG_COL_DEF}
             headerHeight={0}
             rowHeight={isMobile ? 36 : 38}
+            pagination
+            paginationAutoPageSize
             suppressCellFocus
             animateRows
           />
