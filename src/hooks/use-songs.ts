@@ -52,6 +52,7 @@ export function useCreatorSongs(creatorAddress?: string | null, limit = 100) {
       const mapped: Song[] = dbSongs.map((s: any) => ({
         ...s,
         tags: s.tags ?? [],
+        album_ids: Array.isArray(s.album_ids) ? s.album_ids : [],
         public: s.public ?? false,
         image: s.image || '',
         licenses: s.licenses ?? 0,
@@ -84,6 +85,16 @@ export function useMarketFolds(
       );
       if (!response.ok) throw new Error('Could not load market folds');
       const folds = (await response.json()) as Folds;
+      if (typeof window !== 'undefined') {
+        try {
+          const stale: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k !== cacheKey && k.startsWith('market:folds:')) stale.push(k);
+          }
+          for (const k of stale) localStorage.removeItem(k);
+        } catch { }
+      }
       writeTimedCache(cacheKey, folds);
       return folds;
     },
