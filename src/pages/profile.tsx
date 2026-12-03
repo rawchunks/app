@@ -1212,7 +1212,7 @@ export const Profile: React.FC<Props> = ({
     }
   };
 
-  // Share success dialog state
+  // Share dialog state
   const [showShareDialog, setShowShareDialog] = useState(false);
   const [shareData, setShareData] = useState<MintShareData | null>(null);
 
@@ -1348,10 +1348,12 @@ export const Profile: React.FC<Props> = ({
   ]);
 
   useEffect(() => {
-    if (!loadingVoices && !userToggledVoices.current) {
-      setVoicesOpen(voices.length > 0);
+    const data = getMintSuccessForShare();
+    if (data) {
+      setShareData(data);
+      setShowShareDialog(true);
     }
-  }, [loadingVoices, voices.length]);
+  }, []);
 
   const handleCreateAlbum = async (e: React.FormEvent, songToAttach?: Song | null) => {
     e.preventDefault();
@@ -1364,17 +1366,23 @@ export const Profile: React.FC<Props> = ({
           creator: activeAddress,
           public: false,
         },
-        activeAddress
+        activeAddress,
       );
       if (songToAttach) {
-        if (songToAttach.album_id && songToAttach.album_id !== created.id) {
-          await removeSongFromAlbumApi(songToAttach.album_id, songToAttach.id, activeAddress);
-        }
         await addSongToAlbumApi(created.id, songToAttach.id, activeAddress);
-        store.updateSong(songToAttach.id, { album_id: created.id, album_title: created.title });
-        setAlbumTargetSong(null);
+        const currentIds = getSongAlbumIds(songToAttach, albums);
+        const nextIds = currentIds.includes(created.id) ? currentIds : [...currentIds, created.id];
+        store.updateSong(songToAttach.id, {
+          album_ids: nextIds,
+          album_title: created.title,
+        });
+        setAlbumTargetSong((prev) =>
+          prev?.id === songToAttach.id
+            ? { ...prev, album_ids: nextIds, album_title: created.title }
+            : prev,
+        );
       }
-      await queryClient.invalidateQueries({ queryKey: ['albums'] });
+      await invalidateAlbumRelatedCaches(queryClient);
       setNewAlbumTitle('');
       toast.success(songToAttach ? `Added to "${created.title}"` : 'Created album');
     } catch (err) {
@@ -1388,21 +1396,38 @@ export const Profile: React.FC<Props> = ({
     if (!activeAddress || assigningAlbumId) return;
     setAssigningAlbumId(album.id);
     try {
-      const isAlreadyIn = song.album_id === album.id;
+      const currentIds = getSongAlbumIds(song, albums);
+      const isAlreadyIn = songInAlbum(song, album);
       if (isAlreadyIn) {
         await removeSongFromAlbumApi(album.id, song.id, activeAddress);
-        store.updateSong(song.id, { album_id: null, album_title: null });
+        const nextIds = currentIds.filter((id) => id !== album.id);
+        const nextPrimary = nextIds.map((id) => albumsMap.get(id)).find(Boolean) ?? null;
+        store.updateSong(song.id, {
+          album_ids: nextIds,
+          album_title: nextPrimary?.title ?? null,
+        });
+        setAlbumTargetSong((prev) =>
+          prev?.id === song.id
+            ? { ...prev, album_ids: nextIds, album_title: nextPrimary?.title ?? null }
+            : prev,
+        );
         toast.success(`Removed from "${album.title}"`);
       } else {
-        if (song.album_id && song.album_id !== album.id) {
-          await removeSongFromAlbumApi(song.album_id, song.id, activeAddress);
-        }
         await addSongToAlbumApi(album.id, song.id, activeAddress);
-        store.updateSong(song.id, { album_id: album.id, album_title: album.title });
+        const nextIds = currentIds.includes(album.id) ? currentIds : [...currentIds, album.id];
+        const nextPrimary = nextIds.map((id) => albumsMap.get(id)).find(Boolean) ?? album;
+        store.updateSong(song.id, {
+          album_ids: nextIds,
+          album_title: nextPrimary.title,
+        });
+        setAlbumTargetSong((prev) =>
+          prev?.id === song.id
+            ? { ...prev, album_ids: nextIds, album_title: nextPrimary.title }
+            : prev,
+        );
         toast.success(`Added to "${album.title}"`);
       }
-      await queryClient.invalidateQueries({ queryKey: ['albums'] });
-      setAlbumTargetSong(null);
+      await invalidateAlbumRelatedCaches(queryClient);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not update album');
     } finally {
@@ -1416,9 +1441,9 @@ export const Profile: React.FC<Props> = ({
     try {
       const nextPublic = !album.public;
       await updateAlbumApi(album.id, { public: nextPublic }, activeAddress);
-      await queryClient.invalidateQueries({ queryKey: ['albums'] });
+      await invalidateAlbumRelatedCaches(queryClient);
       toast.success(
-        nextPublic ? `Album "${album.title}" is now PUBLIC` : `Album "${album.title}" is now PRIVATE`
+        nextPublic ? `Album "${album.title}" is now PUBLIC` : `Album "${album.title}" is now PRIVATE`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not update album visibility');
@@ -1431,8 +1456,16 @@ export const Profile: React.FC<Props> = ({
     if (!activeAddress) return;
     try {
       await removeSongFromAlbumApi(albumId, songId, activeAddress);
-      store.updateSong(songId, { album_id: null, album_title: null });
-      await queryClient.invalidateQueries({ queryKey: ['albums'] });
+      const target = state.songs.find((s) => s.id === songId);
+      if (target) {
+        const nextIds = getSongAlbumIds(target, albums).filter((id) => id !== albumId);
+        const nextPrimary = nextIds.map((id) => albumsMap.get(id)).find(Boolean) ?? null;
+        store.updateSong(songId, {
+          album_ids: nextIds,
+          album_title: nextPrimary?.title ?? null,
+        });
+      }
+      await invalidateAlbumRelatedCaches(queryClient);
       toast.success('Track removed from album');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not remove track from album');
@@ -1444,11 +1477,18 @@ export const Profile: React.FC<Props> = ({
     try {
       await deleteAlbumApi(album.id, activeAddress);
       for (const s of state.songs) {
-        if (s.album_id === album.id) {
-          store.updateSong(s.id, { album_id: null, album_title: null });
+        if (songInAlbum(s, album)) {
+          const nextIds = getSongAlbumIds(s, albums).filter((id) => id !== album.id);
+          const nextPrimary = nextIds.map((id) => albumsMap.get(id)).find(Boolean) ?? null;
+          store.updateSong(s.id, {
+            album_ids: nextIds,
+            album_title: nextPrimary?.title ?? null,
+          });
         }
       }
-      await queryClient.invalidateQueries({ queryKey: ['albums'] });
+      if (columnFolder === `album:${album.id}`) setColumnFolder('all');
+      if (tracklistModalAlbumId === album.id) setTracklistModalAlbumId(null);
+      await invalidateAlbumRelatedCaches(queryClient);
       toast.success(`Deleted album "${album.title}"`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not delete album');
@@ -1456,7 +1496,12 @@ export const Profile: React.FC<Props> = ({
   };
 
   const handlePlayMyAlbum = (album: Album) => {
-    const resolved = state.songs.filter((s) => s.album_id === album.id);
+    const isPlayingAlb = state.isPlaying && state.activeContextId === `album:${album.id}`;
+    if (isPlayingAlb) {
+      void store.setPlaying(false);
+      return;
+    }
+    const resolved = resolveAlbumSongs(album, state.songs);
     if (resolved.length === 0) {
       toast.error('Add tracks to play this album.');
       return;
@@ -1481,7 +1526,7 @@ export const Profile: React.FC<Props> = ({
           song_ids: [],
           public: false,
         },
-        activeAddress
+        activeAddress,
       );
       await queryClient.invalidateQueries({ queryKey: ['playlists'] });
       setNewPlaylistName('');
@@ -1503,8 +1548,8 @@ export const Profile: React.FC<Props> = ({
       await queryClient.invalidateQueries({ queryKey: ['playlists'] });
       toast.success(
         nextPublic
-          ? `Playlist "${playlist.title}" is now PUBLIC on /market`
-          : `Playlist "${playlist.title}" is now PRIVATE`
+          ? `Playlist "${playlist.title}" is now PUBLIC`
+          : `Playlist "${playlist.title}" is now PRIVATE`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not update playlist visibility');
@@ -1528,6 +1573,7 @@ export const Profile: React.FC<Props> = ({
     if (!activeAddress) return;
     try {
       await deletePlaylistApi(playlist.id, activeAddress);
+      if (tracklistModalPlaylistId === playlist.id) setTracklistModalPlaylistId(null);
       await queryClient.invalidateQueries({ queryKey: ['playlists'] });
       toast.success(`Deleted playlist "${playlist.title}"`);
     } catch (err) {
@@ -1536,11 +1582,19 @@ export const Profile: React.FC<Props> = ({
   };
 
   const handlePlayMyPlaylist = (playlist: Playlist) => {
+    const isPlayingPl =
+      state.isPlaying &&
+      (state.activePlaylistId === playlist.id ||
+        state.activeContextId === `playlist:${playlist.id}`);
+    if (isPlayingPl) {
+      void store.setPlaying(false);
+      return;
+    }
     const resolved = (playlist.song_ids || [])
       .map((id) => allKnownSongsById.get(id))
       .filter((s): s is Song => Boolean(s));
     if (resolved.length === 0) {
-      toast.error('Add tracks from /market to play this playlist.');
+      toast.error('Add tracks from Market to play this playlist.');
       return;
     }
     void store.playCollection(resolved, `playlist:${playlist.id}`, playlist.id, {
