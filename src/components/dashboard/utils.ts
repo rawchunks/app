@@ -232,10 +232,6 @@ export function escapeHtml(raw: string): string {
     .replaceAll("'", '&#39;');
 }
 
-// ============================================================================
-// Pure Helpers
-// ============================================================================
-
 export function formatMs(ms: number): string {
   const safe = Math.max(0, Math.round(Number(ms) || 0));
   if (safe < 60_000) {
@@ -263,9 +259,9 @@ export function shortTx(txHash?: string | null): string {
 }
 
 export function timeAgo(ts?: number | string | null): string {
-  if (!ts) return 'recent';
+  if (!ts) return '—';
   const parsed = typeof ts === 'number' ? ts : Date.parse(ts);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 'recent';
+  if (!Number.isFinite(parsed) || parsed <= 0) return '—';
   const diffSec = Math.max(1, Math.floor((Date.now() - parsed) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.floor(diffSec / 60);
@@ -286,19 +282,21 @@ export function renderTooltipHtml(
   title: string,
   rows: Array<{ label: string; value: string; color?: string; strong?: boolean }>,
 ): string {
+  const safeTitle = escapeHtml(title);
   const rowsHtml = rows
     .map((r) => {
-      const dot = r.color
-        ? `<span class="cm-chart-tooltip__dot" style="background:${r.color}"></span>`
+      const safeColor = r.color && /^#[0-9a-fA-F]{3,8}$/.test(r.color) ? r.color : '';
+      const dot = safeColor
+        ? `<span class="cm-chart-tooltip__dot" style="background:${safeColor}"></span>`
         : '';
       return `<div class="cm-chart-tooltip__row" ${r.strong ? 'data-strong="true"' : ''}>
-        <span class="cm-chart-tooltip__label">${dot}${r.label}</span>
-        <span class="cm-chart-tooltip__value">${r.value}</span>
+        <span class="cm-chart-tooltip__label">${dot}${escapeHtml(r.label)}</span>
+        <span class="cm-chart-tooltip__value">${escapeHtml(r.value)}</span>
       </div>`;
     })
     .join('');
   return `<div class="cm-chart-tooltip">
-    <div class="cm-chart-tooltip__time">${title}</div>
+    <div class="cm-chart-tooltip__time">${safeTitle}</div>
     ${rowsHtml}
   </div>`;
 }
