@@ -91,8 +91,18 @@ function writeCachedLicense(
   });
 }
 
+const NON_LICENSABLE_REMIX: LicenseReadResult = {
+  owned: false,
+  price: 0n,
+  remaining: 0n,
+  available: false,
+};
+
 async function readLicense(song: Song, evmAddress: string | null, svmAddress: string | null): Promise<LicenseReadResult> {
-  if (song.source || song.is_remix) throw new Error('Remixes cannot be licensed');
+  if (song.source || song.is_remix) {
+    writeCachedLicense(song, evmAddress, svmAddress, NON_LICENSABLE_REMIX);
+    return NON_LICENSABLE_REMIX;
+  }
   if (!song.chain_song_id || !song.network || !song.metadata_cid) throw new Error('The song has not been minted');
   const id = BigInt(song.chain_song_id);
   let result: LicenseReadResult;
@@ -101,14 +111,20 @@ async function readLicense(song: Song, evmAddress: string | null, svmAddress: st
     if (!chain) throw new Error('The song network is unavailable');
     const factory = getFactoryContract(thirdwebClient, chain);
     const data = await readContract({ contract: factory, method: 'getSong', params: [id] });
-    if (data.isRemix) throw new Error('Remixes cannot be licensed');
+    if (data.isRemix) {
+      writeCachedLicense(song, evmAddress, svmAddress, NON_LICENSABLE_REMIX);
+      return NON_LICENSABLE_REMIX;
+    }
     if (data.creator.toLowerCase() !== song.creator.toLowerCase() || data.metadataUri !== `ipfs://${song.metadata_cid}`) throw new Error('The song mint does not match the catalogue');
     const owned = evmAddress ? await readContract({ contract: factory, method: 'hasLicense', params: [id, evmAddress] }) : false;
     result = { owned, price: data.licensePrice, remaining: data.licenseAmount, available: data.remixable && !data.isRemix };
   } else {
     const args = { network: song.network as SolanaNetworkId, rpcUrl: getNetworkRpcUrl(song.network), songId: id };
     const data = await fetchSolanaSong(args);
-    if (data.isRemix) throw new Error('Remixes cannot be licensed');
+    if (data.isRemix) {
+      writeCachedLicense(song, evmAddress, svmAddress, NON_LICENSABLE_REMIX);
+      return NON_LICENSABLE_REMIX;
+    }
     if (data.creator !== song.creator || data.metadataUri !== `ipfs://${song.metadata_cid}`) throw new Error('The song mint does not match the catalogue');
     const owned = svmAddress ? await fetchSolanaHasLicense({ ...args, user: svmAddress }) : false;
     result = { owned, price: data.licensePrice, remaining: data.licenseAmount, available: data.remixable && !data.isRemix };
