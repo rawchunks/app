@@ -24,7 +24,7 @@ import {
   User,
   Camera,
 } from 'lucide-react';
-import { Tooltip } from './daw/Tooltip';
+import { Tooltip } from './daw/tooltip';
 
 export interface ProfileModalProps {
   isOpen: boolean;
@@ -53,14 +53,14 @@ export const SOCIAL_PLATFORM_CATALOG: SocialPlatformMeta[] = [
   {
     platform: 'instagram',
     label: 'Instagram',
-    shortLabel: 'IG',
+    shortLabel: 'Instagram',
     placeholder: '@handle or https://instagram.com/...',
     baseUrl: 'https://instagram.com/',
   },
   {
     platform: 'tiktok',
     label: 'TikTok',
-    shortLabel: 'TT',
+    shortLabel: 'TikTok',
     placeholder: '@handle or https://tiktok.com/@...',
     baseUrl: 'https://tiktok.com/@',
     thirdwebStrategy: 'tiktok',
@@ -68,7 +68,7 @@ export const SOCIAL_PLATFORM_CATALOG: SocialPlatformMeta[] = [
   {
     platform: 'farcaster',
     label: 'Farcaster',
-    shortLabel: 'FC',
+    shortLabel: 'Farcaster',
     placeholder: '@handle or https://warpcast.com/...',
     baseUrl: 'https://warpcast.com/',
     thirdwebStrategy: 'farcaster',
@@ -76,28 +76,28 @@ export const SOCIAL_PLATFORM_CATALOG: SocialPlatformMeta[] = [
   {
     platform: 'spotify',
     label: 'Spotify',
-    shortLabel: 'SPOTIFY',
-    placeholder: 'Artist URL or Spotify handle...',
+    shortLabel: 'Spotify',
+    placeholder: 'https://open.spotify.com/artist/... or artist name',
     baseUrl: 'https://open.spotify.com/search/',
   },
   {
     platform: 'soundcloud',
     label: 'SoundCloud',
-    shortLabel: 'SC',
+    shortLabel: 'SoundCloud',
     placeholder: '@handle or https://soundcloud.com/...',
     baseUrl: 'https://soundcloud.com/',
   },
   {
     platform: 'youtube',
     label: 'YouTube',
-    shortLabel: 'YT',
+    shortLabel: 'YouTube',
     placeholder: '@channel or https://youtube.com/@...',
     baseUrl: 'https://youtube.com/@',
   },
   {
     platform: 'discord',
     label: 'Discord',
-    shortLabel: 'DISCORD',
+    shortLabel: 'Discord',
     placeholder: 'Invite URL or username...',
     baseUrl: 'https://discord.com/users/',
     thirdwebStrategy: 'discord',
@@ -105,7 +105,7 @@ export const SOCIAL_PLATFORM_CATALOG: SocialPlatformMeta[] = [
   {
     platform: 'telegram',
     label: 'Telegram',
-    shortLabel: 'TG',
+    shortLabel: 'Telegram',
     placeholder: '@username or https://t.me/...',
     baseUrl: 'https://t.me/',
     thirdwebStrategy: 'telegram',
@@ -113,7 +113,7 @@ export const SOCIAL_PLATFORM_CATALOG: SocialPlatformMeta[] = [
   {
     platform: 'twitch',
     label: 'Twitch',
-    shortLabel: 'TWITCH',
+    shortLabel: 'Twitch',
     placeholder: '@channel or https://twitch.tv/...',
     baseUrl: 'https://twitch.tv/',
     thirdwebStrategy: 'twitch',
@@ -121,16 +121,16 @@ export const SOCIAL_PLATFORM_CATALOG: SocialPlatformMeta[] = [
   {
     platform: 'github',
     label: 'GitHub',
-    shortLabel: 'GITHUB',
+    shortLabel: 'GitHub',
     placeholder: '@username or https://github.com/...',
     baseUrl: 'https://github.com/',
     thirdwebStrategy: 'github',
   },
   {
     platform: 'google',
-    label: 'Google',
-    shortLabel: 'GOOGLE',
-    placeholder: 'Email or Google profile URL...',
+    label: 'Email / Google',
+    shortLabel: 'Email',
+    placeholder: 'you@domain.com or https://...',
     baseUrl: 'mailto:',
     thirdwebStrategy: 'google',
   },
@@ -266,10 +266,20 @@ export const SocialPlatformGlyph: React.FC<{ platform: SocialPlatform; size?: nu
   }
 };
 
-function buildSocialUrl(platform: SocialPlatform, rawInput: string): { handle: string; url: string } | null {
+export function buildSocialUrl(
+  platform: SocialPlatform,
+  rawInput: string
+): { handle: string; url: string } | null {
   const trimmed = rawInput.trim();
   if (!trimmed) return null;
   const meta = SOCIAL_PLATFORM_CATALOG.find((m) => m.platform === platform);
+
+  if (/^mailto:/i.test(trimmed)) {
+    const email = trimmed.slice('mailto:'.length).trim();
+    if (!email || !email.includes('@')) return null;
+    return { handle: email, url: `mailto:${email}` };
+  }
+
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
@@ -281,6 +291,16 @@ function buildSocialUrl(platform: SocialPlatform, rawInput: string): { handle: s
       return null;
     }
   }
+
+  if (meta?.baseUrl === 'mailto:' || (platform === 'google' && trimmed.includes('@'))) {
+    const cleanEmail = trimmed.replace(/^mailto:/i, '').trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) return null;
+    return {
+      handle: cleanEmail,
+      url: `mailto:${cleanEmail}`,
+    };
+  }
+
   const cleanHandle = trimmed.replace(/^@+/, '').replace(/\/+$/, '');
   if (!cleanHandle) return null;
   const baseUrl = meta?.baseUrl || 'https://';
@@ -319,8 +339,8 @@ export const CreatorSocialBadges: React.FC<{
         const badgeNode = (
           <a
             href={item.url}
-            target="_blank"
-            rel="noopener noreferrer"
+            target={item.url.startsWith('mailto:') ? undefined : '_blank'}
+            rel={item.url.startsWith('mailto:') ? undefined : 'noopener noreferrer'}
             className={`creator-social-badge-pill ${compact ? 'compact' : ''} ${item.verified ? 'verified' : ''}`.trim()}
             aria-label={`${label}: ${displayHandle}`}
             onClick={(e) => e.stopPropagation()}
@@ -350,6 +370,7 @@ export const CreatorSocialBadges: React.FC<{
 export interface CreatorWalletEntry {
   address: string;
   networkName: string;
+  chainTag: 'EVM' | 'SVM';
   explorerUrl?: string | null;
 }
 
@@ -421,7 +442,12 @@ export function resolveCreatorWallets(params: {
       const url = getExplorerUrl(chain.network, 'address', addr);
       if (url && url !== '#') explorerUrl = url;
     }
-    return { address: addr, networkName, explorerUrl };
+    return {
+      address: addr,
+      networkName,
+      chainTag: isEvm ? 'EVM' : 'SVM',
+      explorerUrl,
+    };
   };
 
   const result: CreatorWalletEntry[] = [];
@@ -462,7 +488,6 @@ export interface CreatorProfileCardProps {
 
 /**
  * Canonical Rawchunks Creator Identity Card.
- * Used identically across `/`, `/:creator`, `AccountChip` connector modal, and `ProfileModal` live preview.
  */
 export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
   variant = 'profile',
@@ -504,12 +529,17 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
     });
   }, [wallets, address, addresses, songs, explorerUrl]);
 
-  const handleCopyWallet = (e: React.MouseEvent, targetAddress: string, networkName: string) => {
+  const handleCopyWallet = (
+    e: React.MouseEvent,
+    targetAddress: string,
+    chainTag: 'EVM' | 'SVM',
+    networkName: string
+  ) => {
     e.stopPropagation();
     if (!targetAddress) return;
     navigator.clipboard?.writeText(targetAddress);
     setCopiedAddr(targetAddress);
-    toast.success(`${networkName} address copied`);
+    toast.success(`${chainTag} (${networkName}) address copied`);
     window.setTimeout(() => setCopiedAddr((prev) => (prev === targetAddress ? null : prev)), 1800);
   };
 
@@ -525,11 +555,11 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
         onKeyDown={
           isEditorPreview
             ? (e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onUploadBanner?.();
-                }
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onUploadBanner?.();
               }
+            }
             : undefined
         }
         role={isEditorPreview ? 'button' : undefined}
@@ -551,7 +581,7 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
         )}
       </div>
 
-      {/* Top-Right Edit Pencil Action (Wherever profile is editable) */}
+      {/* Top-Right Edit Pencil Action */}
       {onEdit && (
         <div className="creator-card-edit-top-right">
           <Tooltip title="Edit Profile" position="top">
@@ -585,10 +615,23 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
 
       {/* Main Horizontal Identity Content */}
       <div className="creator-card-body">
-        {/* Avatar Anchor */}
+        {/* Avatar Anchor (Keyboard accessible in editor preview!) */}
         <div
           className={`creator-card-avatar-wrap ${isEditorPreview ? 'is-interactive' : ''}`}
           onClick={isEditorPreview ? onUploadAvatar : undefined}
+          onKeyDown={
+            isEditorPreview
+              ? (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onUploadAvatar?.();
+                }
+              }
+              : undefined
+          }
+          role={isEditorPreview ? 'button' : undefined}
+          tabIndex={isEditorPreview ? 0 : undefined}
+          aria-label={isEditorPreview ? 'Upload profile avatar' : undefined}
         >
           {avatar ? (
             <img src={avatar} alt={primaryTitle} className="creator-card-avatar-img" />
@@ -619,7 +662,6 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
 
         {/* Center Identity Stack */}
         <div className="creator-card-main">
-          {/* Row 1: Primary Name + Wallet External Links (/:creator) or Copy Icons (/) + Preview */}
           <div className="creator-card-head-row">
             <div className="creator-card-title-cluster">
               <span className="creator-card-name">{primaryTitle}</span>
@@ -628,8 +670,8 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
                 ? resolvedWallets.map((w) =>
                   w.explorerUrl ? (
                     <Tooltip
-                      key={`${w.networkName}:${w.address}`}
-                      title={`View ${w.networkName} Address`}
+                      key={`${w.chainTag}:${w.address}`}
+                      title={`View ${w.chainTag} Address (${w.networkName})`}
                       description={formatCreatorShortAddress(w.address) || w.address}
                       position="top"
                     >
@@ -637,11 +679,12 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
                         href={w.explorerUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="creator-card-icon-action creator-card-wallet-ext"
-                        aria-label={`View ${w.networkName} address on explorer`}
+                        className="creator-card-wallet-copy-pill creator-card-wallet-ext"
+                        aria-label={`View ${w.chainTag} address (${w.networkName})`}
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <ExternalLink size={11} />
+                        <span className="creator-card-wallet-chain">{w.chainTag}</span>
+                        <ExternalLink size={10} />
                       </a>
                     </Tooltip>
                   ) : null
@@ -651,17 +694,18 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
                   const formatted = formatCreatorShortAddress(w.address);
                   return (
                     <Tooltip
-                      key={`${w.networkName}:${w.address}`}
-                      title={`Copy your ${w.networkName} Address`}
+                      key={`${w.chainTag}:${w.address}`}
+                      title={`Copy ${w.chainTag} Address (${w.networkName})`}
                       description={formatted || w.address}
                       position="top"
                     >
                       <button
                         type="button"
                         className="creator-card-wallet-copy-pill"
-                        onClick={(e) => handleCopyWallet(e, w.address, w.networkName)}
-                        aria-label={`Copy your ${w.networkName} Address`}
+                        onClick={(e) => handleCopyWallet(e, w.address, w.chainTag, w.networkName)}
+                        aria-label={`Copy ${w.chainTag} address (${w.networkName})`}
                       >
+                        <span className="creator-card-wallet-chain">{w.chainTag}</span>
                         {cleanNickname && formatted && (
                           <span className="creator-card-wallet-text">{formatted}</span>
                         )}
@@ -674,7 +718,7 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
               {onPreview && (
                 <Tooltip
                   title="PUBLIC PROFILE"
-                  description="Open your public /:creator studio page"
+                  description="Open your public artist page"
                   position="top"
                 >
                   <button
@@ -690,12 +734,10 @@ export const CreatorProfileCard: React.FC<CreatorProfileCardProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Prominent Bio */}
           {bio && bio.trim() ? (
             <p className="creator-card-bio">{bio.trim()}</p>
           ) : null}
 
-          {/* Row 3: Social Profiles (Always Below BIO) + Bottom-Right Stats */}
           {((Array.isArray(socials) && socials.length > 0) || statsSlot) && (
             <div className="creator-card-bottom-row">
               <CreatorSocialBadges
@@ -731,6 +773,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [banner, setBanner] = useState<string | null>(null);
   const [bio, setBio] = useState('');
   const [socials, setSocials] = useState<SocialLinkRecord[]>([]);
+  const [selectedPlatform, setSelectedPlatform] = useState<SocialPlatform>('x');
+  const [socialInput, setSocialInput] = useState('');
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -740,6 +784,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const bannerInputRef = useRef<HTMLInputElement>(null);
+  const wasOpenRef = useRef(false);
+  const hydratedAddressRef = useRef<string | null>(null);
 
   const refreshThirdwebProfiles = useCallback(async () => {
     try {
@@ -756,17 +802,73 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     rawchunksOAuthBridge();
   }, []);
 
+  // Hydrate form ONLY on open transition or address switch (never clobber edits on background refetch!)
   useEffect(() => {
-    if (isOpen) {
-      setNickname(sanitizeCreatorNickname(currentNickname, address) || '');
-      setAvatar(currentAvatar || null);
-      setBanner(currentBanner || null);
-      setBio(currentBio || '');
-      setSocials(Array.isArray(currentSocials) ? currentSocials : []);
-      setLinkErrorBanner(null);
-      void refreshThirdwebProfiles();
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
     }
-  }, [isOpen, currentNickname, currentAvatar, currentBanner, currentBio, currentSocials, address, refreshThirdwebProfiles]);
+    const addrKey = (address || '').trim().toLowerCase();
+    if (wasOpenRef.current && hydratedAddressRef.current === addrKey) {
+      return;
+    }
+    wasOpenRef.current = true;
+    hydratedAddressRef.current = addrKey;
+
+    const initialSocials = Array.isArray(currentSocials) ? currentSocials : [];
+    setNickname(sanitizeCreatorNickname(currentNickname, address) || '');
+    setAvatar(currentAvatar || null);
+    setBanner(currentBanner || null);
+    setBio(currentBio || '');
+    setSocials(initialSocials);
+    const initialPlatform: SocialPlatform = initialSocials[0]?.platform ?? 'x';
+    setSelectedPlatform(initialPlatform);
+    const existingForInitial = initialSocials.find((s) => s.platform === initialPlatform);
+    setSocialInput(existingForInitial?.url || existingForInitial?.handle || '');
+    setLinkErrorBanner(null);
+    void refreshThirdwebProfiles();
+  }, [isOpen, address, currentNickname, currentAvatar, currentBanner, currentBio, currentSocials, refreshThirdwebProfiles]);
+
+  const handleSelectPlatform = (platform: SocialPlatform) => {
+    setSelectedPlatform(platform);
+    const existing = socials.find((s) => s.platform === platform);
+    setSocialInput(existing?.url || existing?.handle || '');
+    setLinkErrorBanner(null);
+  };
+
+  const handleApplySocial = () => {
+    const trimmed = socialInput.trim();
+    if (!trimmed) {
+      setSocials((prev) => prev.filter((s) => s.platform !== selectedPlatform));
+      return;
+    }
+    const built = buildSocialUrl(selectedPlatform, trimmed);
+    if (!built) {
+      const meta = SOCIAL_PLATFORM_CATALOG.find((m) => m.platform === selectedPlatform);
+      toast.error(`Enter a valid ${meta?.label || selectedPlatform} handle or URL`);
+      return;
+    }
+    setSocials((prev) => {
+      const existing = prev.find((s) => s.platform === selectedPlatform);
+      const nextRecord: SocialLinkRecord = {
+        platform: selectedPlatform,
+        handle: built.handle,
+        url: built.url,
+        verified: existing?.verified ?? false,
+        providerId: existing?.providerId,
+      };
+      return [...prev.filter((s) => s.platform !== selectedPlatform), nextRecord];
+    });
+    const meta = SOCIAL_PLATFORM_CATALOG.find((m) => m.platform === selectedPlatform);
+    toast.success(`${meta?.shortLabel || selectedPlatform} link updated`);
+  };
+
+  const handleRemoveSocial = (platform: SocialPlatform) => {
+    setSocials((prev) => prev.filter((s) => s.platform !== platform));
+    if (selectedPlatform === platform) {
+      setSocialInput('');
+    }
+  };
 
   const handleImageUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -806,11 +908,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         if (bannerInputRef.current) bannerInputRef.current.value = '';
       }
     }
-  };
-
-  const handleRemoveSocial = (platform: SocialPlatform) => {
-    clearStoredOAuthProfile(platform);
-    setSocials((prev) => prev.filter((s) => s.platform !== platform));
   };
 
   const handleThirdwebLink = async (
@@ -862,14 +959,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           });
         }
       }
-      toast.success(`${label} profile linked`);
+      toast.success(`${label} login connected`);
     } catch (err: any) {
       if (isAlreadyLinkedCollisionError(err)) {
         const msg = 'Account already linked to a different Creator.';
         setLinkErrorBanner(msg);
         toast.error(msg);
       } else {
-        const fallback = err instanceof Error ? err.message : `Could not link ${label}`;
+        const fallback = err instanceof Error ? err.message : `Could not connect ${label}`;
         setLinkErrorBanner(fallback);
         toast.error(fallback);
       }
@@ -883,7 +980,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     platform: SocialPlatform
   ) => {
     if (linkedThirdwebProfiles.length <= 1) {
-      toast.error('Cannot unlink your only authentication method');
+      toast.error('Cannot unlink your only login method');
       return;
     }
     setLinkErrorBanner(null);
@@ -895,10 +992,12 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       });
       setLinkedThirdwebProfiles(updated);
       clearStoredOAuthProfile(platform);
-      setSocials((prev) => prev.filter((s) => s.platform !== platform));
-      toast.success(`Unlinked ${platform.toUpperCase()}`);
+      setSocials((prev) =>
+        prev.map((s) => (s.platform === platform ? { ...s, verified: false } : s))
+      );
+      toast.success(`Disconnected ${platform.toUpperCase()} login`);
     } catch (err: any) {
-      toast.error(err instanceof Error ? err.message : 'Failed to unlink profile');
+      toast.error(err instanceof Error ? err.message : 'Failed to disconnect login');
     } finally {
       setLinkingStrategy(null);
     }
@@ -909,6 +1008,28 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       toast.error('Connect wallet first');
       return;
     }
+    // Commit any pending text inside the active social input before saving
+    let finalSocials = socials;
+    const pendingTrimmed = socialInput.trim();
+    const existingSelected = socials.find((s) => s.platform === selectedPlatform);
+    const existingVal = existingSelected?.url || existingSelected?.handle || '';
+    if (pendingTrimmed && pendingTrimmed !== existingVal) {
+      const built = buildSocialUrl(selectedPlatform, pendingTrimmed);
+      if (built) {
+        finalSocials = [
+          ...socials.filter((s) => s.platform !== selectedPlatform),
+          {
+            platform: selectedPlatform,
+            handle: built.handle,
+            url: built.url,
+            verified: existingSelected?.verified ?? false,
+            providerId: existingSelected?.providerId,
+          },
+        ];
+        setSocials(finalSocials);
+      }
+    }
+
     setLinkErrorBanner(null);
     setSaving(true);
     try {
@@ -917,7 +1038,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         avatar: avatar || null,
         bio: bio.trim() || null,
         banner: banner || null,
-        socials,
+        socials: finalSocials,
       });
       onClose();
     } catch (err: any) {
@@ -931,6 +1052,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     }
   };
 
+  const selectedMeta =
+    SOCIAL_PLATFORM_CATALOG.find((m) => m.platform === selectedPlatform) ??
+    SOCIAL_PLATFORM_CATALOG[0];
+  const existingForSelected = socials.find((s) => s.platform === selectedPlatform);
   const busy = saving || uploadingAvatar || uploadingBanner || linkingStrategy !== null;
 
   return (
@@ -1006,13 +1131,113 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           />
         </div>
 
-        {/* Connect Profiles (Logo-Only 1-Click Link / Unlink) */}
+        {/* Section 1: All 12 Showcased Creator Socials (Decoupled from Login OAuth) */}
         <div className="cyber-input-wrap">
-          <label className="cyber-input-label">LINK YOUR PROFILES</label>
+          <div className="profile-modal-label-row">
+            <label className="cyber-input-label">SHOWCASED SOCIALS ({socials.length}/12)</label>
+          </div>
+
+          <div className="profile-socials-catalog-grid" role="tablist" aria-label="Social platforms">
+            {SOCIAL_PLATFORM_CATALOG.map((meta) => {
+              const saved = socials.find((s) => s.platform === meta.platform);
+              const isSelected = selectedPlatform === meta.platform;
+              return (
+                <button
+                  key={meta.platform}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={`profile-social-chip-btn ${isSelected ? 'active' : ''} ${saved ? 'has-link' : ''}`.trim()}
+                  onClick={() => handleSelectPlatform(meta.platform)}
+                >
+                  <SocialPlatformGlyph platform={meta.platform} size={13} />
+                  <span className="profile-social-chip-label">{meta.shortLabel}</span>
+                  {saved && <span className="profile-modal-logo-dot" aria-hidden="true" />}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="profile-social-editor-row">
+            <div className="profile-social-editor-input-wrap">
+              <span className="profile-social-editor-prefix" aria-hidden="true">
+                <SocialPlatformGlyph platform={selectedMeta.platform} size={13} />
+              </span>
+              <input
+                type="text"
+                className="cyber-input-field profile-social-editor-input"
+                aria-label={`${selectedMeta.label} URL or handle`}
+                placeholder={selectedMeta.placeholder}
+                value={socialInput}
+                onChange={(e) => setSocialInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleApplySocial();
+                  }
+                }}
+              />
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              onClick={handleApplySocial}
+              disabled={busy}
+            >
+              {existingForSelected ? 'UPDATE' : 'ADD'}
+            </Button>
+            {existingForSelected && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => handleRemoveSocial(selectedPlatform)}
+                disabled={busy}
+                aria-label={`Remove ${selectedMeta.label}`}
+              >
+                <X size={12} />
+              </Button>
+            )}
+          </div>
+
+          {socials.length > 0 && (
+            <div className="profile-socials-saved-list">
+              {socials.map((item) => {
+                const meta = SOCIAL_PLATFORM_CATALOG.find((m) => m.platform === item.platform);
+                return (
+                  <span key={item.platform} className="profile-socials-saved-pill">
+                    <button
+                      type="button"
+                      className="profile-socials-saved-edit"
+                      onClick={() => handleSelectPlatform(item.platform)}
+                    >
+                      <SocialPlatformGlyph platform={item.platform} size={11} />
+                      <span>{meta?.shortLabel || item.platform}:</span>
+                      <span className="profile-socials-saved-handle">{item.handle}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="profile-socials-saved-remove"
+                      onClick={() => handleRemoveSocial(item.platform)}
+                      aria-label={`Remove ${meta?.label || item.platform}`}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Section 2: Connected Login Accounts (Separate from Showcased Socials) */}
+        <div className="cyber-input-wrap">
+          <label className="cyber-input-label">CONNECTED LOGINS</label>
 
           {linkErrorBanner && (
-            <div className="profile-modal-collision-alert" role="alert">
-              <AlertTriangle size={14} className="profile-modal-collision-icon" />
+            <div className="alert alert-error" role="alert">
+              <AlertTriangle size={14} aria-hidden="true" />
               <span>{linkErrorBanner}</span>
             </div>
           )}
@@ -1025,32 +1250,30 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   p.type.toLowerCase() === item.strategy.toLowerCase() ||
                   (storedOAuth?.authIdentifier && p.details?.id === storedOAuth.authIdentifier)
               );
-              const linkedSocial = socials.find((s) => s.platform === item.platform);
-              const isLinked = Boolean(linkedAuth || linkedSocial);
+              const isLinked = Boolean(linkedAuth);
               const isLinking = linkingStrategy === item.strategy;
               return (
                 <Tooltip
                   key={item.strategy}
-                  title={isLinked ? `Unlink ${item.label}` : `Link ${item.label}`}
+                  title={isLinked ? `Disconnect ${item.label} login` : `Connect ${item.label} login`}
                   position="top"
                 >
                   <button
                     type="button"
-                    className={`profile-modal-logo-btn ${isLinked ? 'linked' : ''} ${isLinking ? 'linking' : ''}`.trim()}
+                    className={`profile-modal-logo-btn profile-login-pill-btn ${isLinked ? 'linked' : ''} ${isLinking ? 'linking' : ''}`.trim()}
                     disabled={busy}
                     onClick={() => {
                       if (linkedAuth) {
                         void handleThirdwebUnlink(linkedAuth, item.platform);
-                      } else if (linkedSocial) {
-                        handleRemoveSocial(item.platform);
                       } else {
                         void handleThirdwebLink(item.strategy, item.platform, item.label);
                       }
                     }}
-                    aria-label={isLinked ? `Unlink ${item.label}` : `Link ${item.label}`}
+                    aria-label={isLinked ? `Disconnect ${item.label} login` : `Connect ${item.label} login`}
                   >
-                    <SocialPlatformGlyph platform={item.platform} size={15} />
-                    {isLinked && <span className="profile-modal-logo-dot" aria-hidden="true" />}
+                    <SocialPlatformGlyph platform={item.platform} size={13} />
+                    <span>{item.label}</span>
+                    {isLinked && <Check size={10} aria-hidden="true" />}
                   </button>
                 </Tooltip>
               );
@@ -1063,7 +1286,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             CANCEL
           </Button>
           <Button variant="primary" size="sm" onClick={handleSave} disabled={busy}>
-            {saving ? 'SAVING...' : 'SAVE PROFILE'}
+            {saving ? 'SAVING…' : 'SAVE PROFILE'}
           </Button>
         </div>
       </div>
