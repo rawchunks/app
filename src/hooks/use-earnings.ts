@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import type { FacilitatorChain } from '@compose-market/sdk/chains';
 import { api } from '../lib/api';
 import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
-import { networkLogo } from '../contexts/Network';
+import { networkLogo } from '../contexts/network';
 import { getChainByNetwork, getChains, isSolanaNetwork, isTestnet } from '../lib/chains';
 import type {
   CreatorEarningsResponse,
@@ -96,18 +96,12 @@ export function activeNetworkFilters(
   return options;
 }
 
-export function buildFallbackSongEarning(song: Song): SongEarningsItem {
+export function buildEmptySongEarning(song: Song): SongEarningsItem {
   const { family, label } = classifySongNetwork(song.network);
   const minted = Math.max(0, Number(song.licenses || 0));
   const durationSec = Math.max(0, Number(song.duration || 0));
   const durationMs = Math.round(durationSec * 1000);
   const plays = Math.max(0, Number(song.plays || 0));
-  const streamedMs = plays > 0 && durationMs > 0 ? Math.round(plays * Math.min(durationMs, 35_000)) : 0;
-  const avgStreamedMs = plays > 0 ? Math.round(streamedMs / plays) : 0;
-  const ratioPct =
-    plays > 0 && durationMs > 0
-      ? Number(Math.min(100, (streamedMs / (plays * durationMs)) * 100).toFixed(1))
-      : 0;
   const rawSongGenres = [
     ...(Array.isArray(song.genres) ? song.genres : []),
     ...(Array.isArray(song.tags) ? song.tags : []),
@@ -126,15 +120,11 @@ export function buildFallbackSongEarning(song: Song): SongEarningsItem {
   }
   const genres = dedupedGenres.length > 0 ? dedupedGenres : ['Audio'];
   const primaryGenre = genres[0] || 'Audio';
-  const lastPlayedAt = song.created_at ? Date.parse(song.created_at) || Date.now() : Date.now();
+  const parsedLastPlayed = song.last_played_at ? Date.parse(song.last_played_at) : 0;
+  const lastPlayedAt = Number.isFinite(parsedLastPlayed) && parsedLastPlayed > 0 ? parsedLastPlayed : 0;
   const licensePriceUsd = Math.max(0, Number(song.license_price || 0));
   const streamPriceUsd = Math.max(0, Number(song.stream_price || 0));
-  const streamGrossUsd =
-    streamedMs > 0 && streamPriceUsd > 0
-      ? Number(((streamedMs / 60_000) * streamPriceUsd).toFixed(6))
-      : 0;
-  const streamProfitUsd = Number((streamGrossUsd * 0.8).toFixed(6));
-  const platformFeeUsd = Number((streamGrossUsd - streamProfitUsd).toFixed(6));
+
   return {
     songId: song.id,
     title: song.title || 'Untitled',
@@ -155,15 +145,15 @@ export function buildFallbackSongEarning(song: Song): SongEarningsItem {
     licensePriceUsd,
     streamPriceUsd,
     licenseProfitUsd: 0,
-    streamProfitUsd,
-    totalProfitUsd: streamProfitUsd,
-    platformFeeUsd,
-    grossUsd: streamGrossUsd,
+    streamProfitUsd: 0,
+    totalProfitUsd: 0,
+    platformFeeUsd: 0,
+    grossUsd: 0,
     plays,
     streamSettlements: 0,
-    streamedMs,
-    avgStreamedMs,
-    ratioPct,
+    streamedMs: 0,
+    avgStreamedMs: 0,
+    ratioPct: 0,
     lastPlayedAt,
   };
 }
@@ -186,18 +176,18 @@ export function computeAggregatedEarnings(
 
   for (const song of publishedSongs) {
     const remote = remoteData?.songs?.[song.id];
-    const fallback = buildFallbackSongEarning(song);
+    const empty = buildEmptySongEarning(song);
     const base: SongEarningsItem = remote
       ? {
-          ...fallback,
-          ...remote,
-          durationSec: remote.durationSec || fallback.durationSec,
-          durationMs: remote.durationMs || fallback.durationMs,
-          genres: remote.genres?.length ? remote.genres : fallback.genres,
-          primaryGenre: remote.primaryGenre || fallback.primaryGenre,
-          lastPlayedAt: remote.lastPlayedAt || fallback.lastPlayedAt,
-        }
-      : fallback;
+        ...empty,
+        ...remote,
+        durationSec: remote.durationSec || empty.durationSec,
+        durationMs: remote.durationMs || empty.durationMs,
+        genres: remote.genres?.length ? remote.genres : empty.genres,
+        primaryGenre: remote.primaryGenre || empty.primaryGenre,
+        lastPlayedAt: remote.lastPlayedAt > 0 ? remote.lastPlayedAt : empty.lastPlayedAt,
+      }
+      : empty;
     const live = liveLicenses?.[song.id];
 
     if (live) {
@@ -224,24 +214,18 @@ export function computeAggregatedEarnings(
     }
 
     base.plays = Math.max(base.plays, Number(song.plays || 0));
-    if (!base.streamedMs && base.plays > 0 && base.durationMs > 0) {
-      base.streamedMs = Math.round(base.plays * Math.min(base.durationMs, 35_000));
-    }
-    base.avgStreamedMs = base.plays > 0 ? Math.round(base.streamedMs / base.plays) : 0;
-    if (!base.ratioPct && base.plays > 0 && base.durationMs > 0 && base.streamedMs > 0) {
-      base.ratioPct = Number(
-        Math.min(100, (base.streamedMs / (base.plays * base.durationMs)) * 100).toFixed(1),
-      );
-    }
-    if (base.streamedMs > 0 && base.streamPriceUsd > 0) {
-      const estStreamProfit = Number((((base.streamedMs / 60_000) * base.streamPriceUsd) * 0.8).toFixed(6));
-      if (estStreamProfit > base.streamProfitUsd) {
-        base.streamProfitUsd = estStreamProfit;
-        base.totalProfitUsd = Number((base.licenseProfitUsd + base.streamProfitUsd).toFixed(6));
-        base.grossUsd = Number((base.totalProfitUsd / 0.8).toFixed(6));
-        base.platformFeeUsd = Number((base.grossUsd - base.totalProfitUsd).toFixed(6));
-      }
-    }
+    base.streamedMs = Math.max(0, Math.round(Number(base.streamedMs || 0)));
+    const streamDenom = base.streamSettlements > 0 ? base.streamSettlements : base.plays;
+    base.avgStreamedMs = streamDenom > 0 && base.streamedMs > 0
+      ? Math.round(base.streamedMs / streamDenom)
+      : 0;
+    base.ratioPct =
+      base.ratioPct > 0
+        ? base.ratioPct
+        : streamDenom > 0 && base.durationMs > 0 && base.streamedMs > 0
+          ? Number(Math.min(100, (base.streamedMs / (streamDenom * base.durationMs)) * 100).toFixed(1))
+          : 0;
+
     if (!base.txHash && song.tx_hash) base.txHash = song.tx_hash;
     if (!base.explorerUrl && song.tx_url) base.explorerUrl = song.tx_url;
     allSongMetrics[song.id] = base;
@@ -323,7 +307,7 @@ export function computeAggregatedEarnings(
   const grossUsd = Number(activeItems.reduce((acc, s) => acc + s.grossUsd, 0).toFixed(6));
   const totalPlays = activeItems.reduce((acc, s) => acc + s.plays, 0);
   const totalStreamedMs = activeItems.reduce((acc, s) => acc + s.streamedMs, 0);
-  const avgStreamedMs = totalPlays > 0 ? Math.round(totalStreamedMs / totalPlays) : 0;
+  const avgStreamedMs = totalPlays > 0 && totalStreamedMs > 0 ? Math.round(totalStreamedMs / totalPlays) : 0;
   const ratioItems = activeItems.filter((s) => s.ratioPct > 0);
   const avgRatioPct =
     ratioItems.length > 0
@@ -350,41 +334,9 @@ export function computeAggregatedEarnings(
     activeNetworkFilter: normalizedFilter,
   };
 
-  const mergedEvents: EarningEventItem[] = [...(remoteData?.events ?? [])];
-  const eventSongIdsWithStreams = new Set(
-    mergedEvents.filter((e) => e.kind === 'stream').map((e) => e.songId),
+  const realEvents: EarningEventItem[] = [...(remoteData?.events ?? [])].sort(
+    (a, b) => (b.timestamp || 0) - (a.timestamp || 0),
   );
-  for (const item of Object.values(allSongMetrics)) {
-    if (item.plays > 0 && item.network && !eventSongIdsWithStreams.has(item.songId)) {
-      const perPlayMs = Math.min(item.durationMs || 35_000, 35_000);
-      const perPlayRoyalties = Number((item.streamProfitUsd / item.plays).toFixed(6));
-      const perPlayTotal = Number((perPlayRoyalties / 0.8).toFixed(6));
-      const perPlayFee = Number((perPlayTotal - perPlayRoyalties).toFixed(6));
-      for (let idx = 0; idx < item.plays; idx++) {
-        mergedEvents.push({
-          id: `fallback:play:${item.songId}:${idx + 1}`,
-          songId: item.songId,
-          songTitle: item.title,
-          genre: item.primaryGenre,
-          network: item.network,
-          networkFamily: item.networkFamily,
-          networkLabel: item.networkLabel,
-          kind: 'stream',
-          royaltiesUsd: perPlayRoyalties,
-          platformFeeUsd: perPlayFee,
-          totalUsd: perPlayTotal,
-          streamedMs: perPlayMs,
-          durationMs: item.durationMs,
-          ratioPct: item.ratioPct,
-          txHash: item.txHash,
-          explorerUrl: item.explorerUrl,
-          payer: null,
-          timestamp: item.lastPlayedAt,
-        });
-      }
-    }
-  }
-  mergedEvents.sort((a, b) => b.timestamp - a.timestamp);
 
   return {
     summary,
@@ -392,7 +344,7 @@ export function computeAggregatedEarnings(
     songMetrics: displaySongMetrics,
     allSongMetrics,
     filteredSongs,
-    events: mergedEvents,
+    events: realEvents,
   };
 }
 
