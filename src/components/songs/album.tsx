@@ -1,9 +1,9 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Modal } from '../modal';
 import { GenresModal, resolveCanonicalGenres } from '../options';
 import { Button } from '../button';
 import { Badge } from '../badge';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { api } from '@/lib/api';
 import { store } from '@/lib/store';
 import { openGate } from '@/lib/gate';
@@ -13,6 +13,9 @@ import {
   updateAlbumApi,
   addSongToAlbumApi,
   removeSongFromAlbumApi,
+  reorderAlbumSongsApi,
+  getSongAlbumIds,
+  resolveAlbumSongs,
 } from '@/hooks/use-albums';
 import type { Album, Song, AlbumReleaseConfig } from '@/lib/schema';
 import { toast } from 'sonner';
@@ -21,6 +24,10 @@ import {
   Sparkles,
   Disc3,
   Music,
+  ArrowUp,
+  ArrowDown,
+  X,
+  Plus,
 } from 'lucide-react';
 
 export interface AlbumModalProps {
@@ -48,7 +55,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   const [description, setDescription] = useState('');
   const [concept, setConcept] = useState('');
   const [cover, setCover] = useState<string | null>(null);
-  const [selectedSongIds, setSelectedSongIds] = useState<Set<string>>(new Set());
+  const [selectedSongIds, setSelectedSongIds] = useState<string[]>([]);
 
   const [albumTab, setAlbumTab] = useState<'details' | 'tracks'>('details');
   const [uploadingCover, setUploadingCover] = useState(false);
@@ -56,8 +63,15 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   const [saving, setSaving] = useState(false);
 
   const coverInputRef = useRef<HTMLInputElement>(null);
+  const coverAbortRef = useRef<AbortController | null>(null);
+  const coverReqIdRef = useRef(0);
 
   useEffect(() => {
+    coverAbortRef.current?.abort();
+    coverAbortRef.current = null;
+    coverReqIdRef.current += 1;
+    setGeneratingCover(false);
+
     if (!isOpen) {
       setGenresModalOpen(false);
       return;
@@ -71,18 +85,20 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       setDescription(album.description || '');
       setConcept(album.concept || '');
       setCover(album.cover && album.cover.trim() !== '' ? album.cover : null);
-      const assigned = new Set(
-        songs.filter((s) => s.album_id === album.id).map((s) => s.id)
-      );
-      setSelectedSongIds(assigned);
+      const ordered = resolveAlbumSongs(album, songs).map((s) => s.id);
+      setSelectedSongIds(ordered);
     } else {
       setTitle('');
       setGenres([]);
       setDescription('');
       setConcept('');
       setCover(null);
-      setSelectedSongIds(new Set());
+      setSelectedSongIds([]);
     }
+    return () => {
+      coverAbortRef.current?.abort();
+      coverAbortRef.current = null;
+    };
   }, [isOpen, album?.id]);
 
   useEffect(() => {
@@ -118,51 +134,73 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   };
 
   const handleGenerateCover = async (retry = false) => {
+    const cleanTitle = title.trim();
+    const cleanPrompt = [concept.trim(), description.trim()].filter(Boolean).join(' — ');
+    if (!cleanTitle && !cleanPrompt && genres.length === 0) {
+      toast.error('Enter a title, concept, description, or genre first');
+      return;
+    }
     if (!(await openGate({ steps: ['login', 'funding'] }))) return;
+    coverAbortRef.current?.abort();
+    const controller = new AbortController();
+    coverAbortRef.current = controller;
+    const reqId = ++coverReqIdRef.current;
+
     setGeneratingCover(true);
     try {
-      const styleLabel = genres.join(', ');
-      const promptParts = [
-        title.trim() || 'futuristic album sleeve',
-        styleLabel ? `${styleLabel} music album cover` : 'music album cover',
-        concept.trim() ? concept.trim().slice(0, 140) : description.trim().slice(0, 120),
-        'iconic vinyl sleeve artwork, high contrast dark aesthetic',
-      ].filter(Boolean);
       const res = await api.fetch('/api/generation/cover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
-          prompt: promptParts.join(', '),
-          title: title.trim() || undefined,
-          style: styleLabel || undefined,
+          kind: 'album',
+          title: cleanTitle || undefined,
+          prompt: cleanPrompt || undefined,
+          genres,
         }),
       });
+      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
       if (res.status === 402) {
         void openGate({ steps: ['login', 'funding'], reason: 'Session budget exhausted' }).then(
           (ready) => {
-            if (ready && !retry) void handleGenerateCover(true);
+            if (ready && !retry && reqId === coverReqIdRef.current) void handleGenerateCover(true);
           }
         );
         return;
       }
       const result = await res.json();
+      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
       if (!res.ok || !result.imageUrl) {
         throw new Error(result.error || 'Could not generate album cover');
       }
       setCover(result.imageUrl);
       toast.success('Album cover generated');
     } catch (err: any) {
+      if (err?.name === 'AbortError' || reqId !== coverReqIdRef.current) return;
       toast.error(err.message || 'Album cover generation failed');
     } finally {
-      setGeneratingCover(false);
+      if (reqId === coverReqIdRef.current) {
+        setGeneratingCover(false);
+        if (coverAbortRef.current === controller) coverAbortRef.current = null;
+      }
     }
   };
 
-  const toggleTrackSelection = (songId: string) => {
+  const addTrack = (songId: string) => {
+    setSelectedSongIds((prev) => (prev.includes(songId) ? prev : [...prev, songId]));
+  };
+
+  const removeTrack = (songId: string) => {
+    setSelectedSongIds((prev) => prev.filter((id) => id !== songId));
+  };
+
+  const moveTrack = (index: number, delta: -1 | 1) => {
     setSelectedSongIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(songId)) next.delete(songId);
-      else next.add(songId);
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
       return next;
     });
   };
@@ -176,12 +214,10 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
 
     setSaving(true);
     try {
-      const existingConfig = album?.release_config;
+      const existingConfig = album?.release_config ?? undefined;
       const releaseConfig: AlbumReleaseConfig = {
-        ready: Boolean(title.trim() && cover && selectedSongIds.size > 0),
-        network: existingConfig?.network || 'base',
-        bundle_price: existingConfig?.bundle_price ?? 45,
-        edition_size: existingConfig?.edition_size ?? 100,
+        ...(existingConfig ?? {}),
+        ready: Boolean(title.trim() && cover && selectedSongIds.length > 0),
       };
       const existingGallery = Array.isArray(album?.gallery) ? album.gallery : [];
       const existingPublic = Boolean(album?.public);
@@ -220,34 +256,45 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
         );
       }
 
-      // Sync track memberships
-      const currentAssigned = new Set(
-        songs.filter((s) => s.album_id === targetAlbum.id).map((s) => s.id)
-      );
+      // Sync many-to-many track memberships without evicting tracks from other albums
+      const initialIds = album ? resolveAlbumSongs(album, songs).map((s) => s.id) : [];
+      const initialSet = new Set(initialIds);
+      const selectedSet = new Set(selectedSongIds);
 
-      for (const songId of selectedSongIds) {
-        if (!currentAssigned.has(songId)) {
-          const songObj = songs.find((s) => s.id === songId);
-          if (songObj?.album_id && songObj.album_id !== targetAlbum.id) {
-            await removeSongFromAlbumApi(songObj.album_id, songId, activeAddress);
-          }
-          await addSongToAlbumApi(targetAlbum.id, songId, activeAddress);
+      for (let idx = 0; idx < selectedSongIds.length; idx++) {
+        const songId = selectedSongIds[idx];
+        const songObj = songs.find((s) => s.id === songId);
+        if (!initialSet.has(songId)) {
+          await addSongToAlbumApi(targetAlbum.id, songId, activeAddress, idx);
+        }
+        if (songObj) {
+          const existingAlbumIds = getSongAlbumIds(songObj);
+          const nextAlbumIds = existingAlbumIds.includes(targetAlbum.id)
+            ? existingAlbumIds
+            : [...existingAlbumIds, targetAlbum.id];
           store.updateSong(songId, {
-            album_id: targetAlbum.id,
-            album_title: targetAlbum.title,
-          });
-        } else {
-          store.updateSong(songId, {
-            album_title: targetAlbum.title,
+            album_ids: nextAlbumIds,
+            album_title: songObj.album_title || targetAlbum.title,
           });
         }
       }
 
-      for (const oldSongId of currentAssigned) {
-        if (!selectedSongIds.has(oldSongId)) {
+      for (const oldSongId of initialSet) {
+        if (!selectedSet.has(oldSongId)) {
           await removeSongFromAlbumApi(targetAlbum.id, oldSongId, activeAddress);
-          store.updateSong(oldSongId, { album_id: null, album_title: null });
+          const songObj = songs.find((s) => s.id === oldSongId);
+          if (songObj) {
+            const nextAlbumIds = getSongAlbumIds(songObj).filter((id) => id !== targetAlbum.id);
+            store.updateSong(oldSongId, {
+              album_ids: nextAlbumIds,
+              ...(nextAlbumIds.length === 0 ? { album_title: null } : {}),
+            });
+          }
         }
+      }
+
+      if (selectedSongIds.length > 0) {
+        await reorderAlbumSongsApi(targetAlbum.id, selectedSongIds, activeAddress);
       }
 
       onSaved();
@@ -260,7 +307,30 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
     }
   };
 
-  const creatorTracks = songs.filter((s) => !s.is_remix && !s.source);
+  const creatorTracks = useMemo(
+    () => songs.filter((s) => !s.is_remix && !s.source),
+    [songs]
+  );
+
+  const songsById = useMemo(() => {
+    const map = new Map<string, Song>();
+    for (const s of songs) map.set(s.id, s);
+    return map;
+  }, [songs]);
+
+  const selectedSongs = useMemo(
+    () =>
+      selectedSongIds
+        .map((id) => songsById.get(id))
+        .filter((s): s is Song => Boolean(s)),
+    [selectedSongIds, songsById]
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedSongIds), [selectedSongIds]);
+  const availableTracks = useMemo(
+    () => creatorTracks.filter((s) => !selectedSet.has(s.id)),
+    [creatorTracks, selectedSet]
+  );
 
   return (
     <Modal
@@ -284,7 +354,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
           }}
         />
 
-        {/* Studio-style Mode Switcher Tabs */}
+        {/* Mode Switcher Tabs */}
         <div className="studio-voice-mode-switch">
           <button
             type="button"
@@ -301,7 +371,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
           >
             <Music size={13} />
             <span>TRACKS</span>
-            <span className="studio-voice-count-badge">{selectedSongIds.size}</span>
+            <span className="studio-voice-count-badge">{selectedSongIds.length}</span>
           </button>
         </div>
 
@@ -337,11 +407,11 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                 ))}
                 <button
                   type="button"
-                  className="studio-tags-active-pill"
+                  className="studio-tags-add-pill"
                   onClick={() => setGenresModalOpen(true)}
                   aria-label="Open genres modal"
                 >
-                  <span>{genres.length > 0 ? '+' : 'ADD'}</span>
+                  <span>{genres.length > 0 ? '+ ADD' : '+ ADD'}</span>
                 </button>
               </div>
             </div>
@@ -371,6 +441,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                         <button
                           type="button"
                           className="studio-avatar-remove"
+                          aria-label="Remove cover"
                           onClick={(e) => {
                             e.stopPropagation();
                             setCover(null);
@@ -390,7 +461,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                         <Upload size={22} strokeWidth={2} />
                       </span>
                       <span className="studio-avatar-label">
-                        {uploadingCover ? 'UPLOADING...' : 'PICK IMAGE'}
+                        {uploadingCover ? 'UPLOADING…' : 'PICK IMAGE'}
                       </span>
                     </button>
                   )}
@@ -427,13 +498,12 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                 maxLength={600}
               />
             </div>
-
           </div>
         )}
 
-        {/* Tab 2: Tracklist Selection */}
+        {/* Tab 2: Ordered Tracklist & Multi-Album Picker */}
         {albumTab === 'tracks' && (
-          <>
+          <div className="album-tracks-tab-body">
             {creatorTracks.length === 0 ? (
               <div className="studio-voice-empty-state">
                 <Music size={24} className="studio-voice-empty-icon" />
@@ -443,48 +513,93 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                 </span>
               </div>
             ) : (
-              <div className="studio-voice-list">
-                {creatorTracks.map((s) => {
-                  const isSelected = selectedSongIds.has(s.id);
-                  return (
-                    <button
-                      type="button"
-                      key={s.id}
-                      className={`studio-voice-card ${isSelected ? 'active' : ''}`}
-                      onClick={() => toggleTrackSelection(s.id)}
-                    >
-                      <div className="studio-voice-card-header">
-                        <div className="studio-voice-card-title-wrap">
-                          <Music size={13} className="studio-voice-card-icon" />
-                          <span className="studio-voice-card-name">{s.title}</span>
-                        </div>
-                        <div className="studio-voice-card-badges">
+              <>
+                {selectedSongs.length > 0 && (
+                  <div className="album-track-section">
+                    <div className="album-track-section-head">
+                      <span className="cyber-input-label">
+                        TRACKLIST ORDER ({selectedSongs.length})
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => setSelectedSongIds([])}
+                      >
+                        CLEAR
+                      </Button>
+                    </div>
+                    <div className="album-ordered-list">
+                      {selectedSongs.map((s, idx) => (
+                        <div key={s.id} className="album-track-order-row">
+                          <span className="album-track-order-num">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <span className="album-track-order-title">{s.title}</span>
                           {s.public && <Badge variant="primary">LIVE</Badge>}
-                          {isSelected && <span className="studio-voice-card-check">✓</span>}
+                          <div className="album-track-order-controls">
+                            <button
+                              type="button"
+                              className="album-track-move-btn"
+                              disabled={idx === 0}
+                              onClick={() => moveTrack(idx, -1)}
+                              aria-label={`Move ${s.title} up`}
+                            >
+                              <ArrowUp size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="album-track-move-btn"
+                              disabled={idx === selectedSongs.length - 1}
+                              onClick={() => moveTrack(idx, 1)}
+                              aria-label={`Move ${s.title} down`}
+                            >
+                              <ArrowDown size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="album-track-move-btn danger"
+                              onClick={() => removeTrack(s.id)}
+                              aria-label={`Remove ${s.title} from album`}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-            <div className="studio-voice-active-strip">
-              <div className="studio-field-label studio-field-label-flush">
-                <span>SELECTED TRACKS</span>
-                <span className="studio-highlight">{selectedSongIds.size}</span>
-              </div>
-              {selectedSongIds.size > 0 && (
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setSelectedSongIds(new Set())}
-                >
-                  CLEAR
-                </Button>
-              )}
-            </div>
-          </>
+                {availableTracks.length > 0 && (
+                  <div className="album-track-section">
+                    <span className="cyber-input-label">
+                      ADD TRACKS ({availableTracks.length})
+                    </span>
+                    <div className="studio-voice-list">
+                      {availableTracks.map((s) => (
+                        <button
+                          type="button"
+                          key={s.id}
+                          className="studio-voice-card"
+                          onClick={() => addTrack(s.id)}
+                        >
+                          <div className="studio-voice-card-header">
+                            <div className="studio-voice-card-title-wrap">
+                              <Plus size={12} className="studio-voice-card-icon" />
+                              <span className="studio-voice-card-name">{s.title}</span>
+                            </div>
+                            <div className="studio-voice-card-badges">
+                              {s.public && <Badge variant="primary">LIVE</Badge>}
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         )}
 
         <div className="studio-param-actions-row">
