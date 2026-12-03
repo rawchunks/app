@@ -2,7 +2,7 @@ import React from 'react';
 import { Modal } from '../modal';
 import { Button } from '../button';
 import { Song, Album } from '@/lib/schema';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { NetworkSelector } from '../network';
 
 export interface PublishModalProps {
@@ -28,13 +28,23 @@ export const PublishModal: React.FC<PublishModalProps> = ({
 }) => {
   if (!song) return null;
 
-  const album = albums.find((a) => a.id === song.album_id);
+  const songAlbums = albums.filter(
+    (a) => (song.album_ids?.includes(a.id) ?? false) || (a.song_ids?.includes(song.id) ?? false)
+  );
+  const albumLabel =
+    songAlbums.length > 0
+      ? songAlbums.map((a) => a.title).join(', ')
+      : song.album_title || 'None (Single)';
+
+  const isRemix = Boolean(song.is_remix || song.source);
 
   return (
     <Modal guideOwner="publish" guideAnchor="publish.review" guideEntity={song.id} isOpen={isOpen} onClose={onClose} title="CONFIRM PUBLICATION" size="sm" className="publish-modal">
       <div className="publish-content">
         <div className="publish-desc">
-          Publishing will mint this track on-chain and list it on the public Market for streaming and licensing.
+          {isRemix
+            ? 'Publish your remix to the public Market for streaming.'
+            : 'Publish this track to the public Market for streaming and remix licensing.'}
         </div>
 
         <div className="publish-specs">
@@ -60,7 +70,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           <div className="publish-spec-row">
             <span className="publish-label">ALBUM</span>
             <span className="publish-val">
-              {album?.title || song.album_title || 'None (Single)'}
+              {albumLabel}
             </span>
           </div>
 
@@ -71,19 +81,28 @@ export const PublishModal: React.FC<PublishModalProps> = ({
             </span>
           </div>
 
-          <div className="publish-spec-row">
-            <span className="publish-label">TOTAL LICENSES</span>
-            <span className="publish-val highlight-cyan">
-              {song.licenses}
-            </span>
-          </div>
+          {isRemix ? (
+            <div className="publish-spec-row">
+              <span className="publish-label">EDITION</span>
+              <span className="publish-val highlight-cyan">REMIX</span>
+            </div>
+          ) : (
+            <>
+              <div className="publish-spec-row">
+                <span className="publish-label">TOTAL LICENSES</span>
+                <span className="publish-val highlight-cyan">
+                  {song.licenses}
+                </span>
+              </div>
 
-          <div className="publish-spec-row">
-            <span className="publish-label">LICENSE PRICE</span>
-            <span className="publish-val highlight-cyan">
-              ${song.license_price.toFixed(2)} USDC
-            </span>
-          </div>
+              <div className="publish-spec-row">
+                <span className="publish-label">LICENSE PRICE</span>
+                <span className="publish-val highlight-cyan">
+                  ${song.license_price.toFixed(2)}
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="modal-footer-row publish-actions">
@@ -93,13 +112,14 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           <Button
             variant="primary"
             size="sm"
+            className="btn-solid"
             onClick={async () => {
               const ok = await onConfirm(song);
               if (ok) onClose();
             }}
             disabled={pending}
           >
-            {pending ? 'MINTING ON-CHAIN…' : 'CONFIRM & PUBLISH'}
+            {pending ? 'PUBLISHING…' : isRemix ? 'PUBLISH REMIX' : 'CONFIRM & PUBLISH'}
           </Button>
         </div>
       </div>

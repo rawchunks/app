@@ -6,7 +6,7 @@ import { prepareTempoTransaction } from '../components/connector';
 import { prepareContractCall, readContract, sendTransaction, simulateTransaction, waitForReceipt, type PreparedTransaction } from 'thirdweb';
 import { parseEventLogs } from 'viem';
 import { useSelectedUserAddress } from './use-address';
-import { getSmartAccountAdminWallet } from '../lib/cache';
+import { getSmartAccountAdminWallet, setStorageItemWithEviction } from '../lib/cache';
 import { getEvmChainObject, isEvmNetwork, getNetworkRpcUrl, thirdwebClient, usdcToWei } from '../lib/chains';
 import { getFactoryContract, getRemixContract, requireEvmDeployment } from '../lib/contracts';
 import { fetchSolanaFactoryConfig, fetchSolanaSong, relaySolanaMintSong, relaySolanaRemixSong, requireSolanaDeployment } from '../lib/programs';
@@ -72,7 +72,7 @@ export function useMint() {
       const next: Mint = mint.submitted && !mint.hash && !mint.id
         ? { ...mint, submittedAt: mint.submittedAt ?? Date.now() }
         : { ...mint, submittedAt: undefined };
-      localStorage.setItem(key, JSON.stringify(next));
+      setStorageItemWithEviction(localStorage, key, JSON.stringify(next));
     };
     let solana: ReturnType<typeof captureSolanaOperation> | null = null;
     let originalSongId = 0n;
