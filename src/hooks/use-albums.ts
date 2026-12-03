@@ -1,7 +1,68 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, type QueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
-import type { Album, AlbumReleaseConfig } from '../lib/schema';
+import type { Album, AlbumReleaseConfig, Song } from '../lib/schema';
+
+export function getSongAlbumIds(song: Song, albums?: Album[]): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  if (Array.isArray(song.album_ids)) {
+    for (const id of song.album_ids) {
+      if (typeof id === 'string' && id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  if (Array.isArray(albums)) {
+    for (const album of albums) {
+      if (Array.isArray(album.song_ids) && album.song_ids.includes(song.id) && !seen.has(album.id)) {
+        seen.add(album.id);
+        ids.push(album.id);
+      }
+    }
+  }
+  return ids;
+}
+
+export function songInAlbum(song: Song, album: Album): boolean {
+  if (Array.isArray(album.song_ids) && album.song_ids.includes(song.id)) return true;
+  if (Array.isArray(song.album_ids) && song.album_ids.includes(album.id)) return true;
+  return false;
+}
+
+export function resolveAlbumSongs(album: Album, allSongs: Song[]): Song[] {
+  const byId = new Map<string, Song>();
+  for (const song of allSongs) {
+    byId.set(song.id, song);
+  }
+  const ordered: Song[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(album.song_ids) && album.song_ids.length > 0) {
+    for (const songId of album.song_ids) {
+      const hit = byId.get(songId);
+      if (hit && !seen.has(hit.id)) {
+        seen.add(hit.id);
+        ordered.push(hit);
+      }
+    }
+  }
+  if (Array.isArray(album.songs) && album.songs.length > 0) {
+    for (const song of album.songs) {
+      if (song?.id && !seen.has(song.id)) {
+        seen.add(song.id);
+        ordered.push(byId.get(song.id) ?? song);
+      }
+    }
+  }
+  for (const song of allSongs) {
+    if (!seen.has(song.id) && Array.isArray(song.album_ids) && song.album_ids.includes(album.id)) {
+      seen.add(song.id);
+      ordered.push(song);
+    }
+  }
+  return ordered;
+}
 
 export function usePublicAlbums() {
   const cached = readTimedCache<Album[]>('albums:public');
