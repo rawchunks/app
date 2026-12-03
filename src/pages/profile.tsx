@@ -207,7 +207,6 @@ export const Profile: React.FC<Props> = ({
   onNavigate,
   className = '',
 }) => {
-  const { chains: activeChains } = useChain();
   const { readAddress, isReconnecting } = useSelectedUserAddress();
 
   const [state, setState] = useState<State>(() => ({
@@ -216,26 +215,9 @@ export const Profile: React.FC<Props> = ({
   }));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
   const download = useRef<{ link: HTMLAnchorElement; url: string } | null>(null);
   const [selected, setSelected] = useState<Record<string, string>>({});
-
-  // 4 Sections Collapsible States
-  const [songsOpen, setSongsOpen] = useState(() =>
-    readAddress ? (readSongs(readAddress)?.length ?? 0) > 0 : true
-  );
-  const [licensesOpen, setLicensesOpen] = useState(false);
-  const [albumsOpen, setAlbumsOpen] = useState(false);
-  const [, setPlaylistsOpen] = useState(false);
-  const [voicesOpen, setVoicesOpen] = useState(false);
-
-  // Track manual user toggle overrides so clicks remain responsive
-  const userToggledSongs = useRef(false);
-  const userToggledLicenses = useRef(false);
-  const userToggledAlbums = useRef(false);
-  const userToggledPlaylists = useRef(false);
-  const userToggledVoices = useRef(false);
 
   // Modals State
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -249,16 +231,6 @@ export const Profile: React.FC<Props> = ({
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 768px)').matches : false,
   );
-
-  // Top-level Mode Switcher ('workspace' | 'earn') with sessionStorage memory & Finder View State
-  const [activeTab, setActiveTab] = useState<'workspace' | 'earn'>(() => {
-    try {
-      const saved = sessionStorage.getItem('profile:tab');
-      return saved === 'earn' ? 'earn' : 'workspace';
-    } catch {
-      return 'workspace';
-    }
-  });
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const mq = window.matchMedia('(max-width: 768px)');
@@ -267,9 +239,6 @@ export const Profile: React.FC<Props> = ({
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
-  const [finderView, setFinderView] = useState<FinderViewMode>('grid');
-  const [viewDropdownOpen, setViewDropdownOpen] = useState(false);
-  const viewDropdownRef = useRef<HTMLButtonElement | null>(null);
 
   // Unified Columns Browser State
   const [columnFolder, setColumnFolder] = useState<string>('all');
@@ -277,78 +246,13 @@ export const Profile: React.FC<Props> = ({
   const columnFolderRef = useRef<HTMLButtonElement | null>(null);
   const [inspectedKey, setInspectedKey] = useState<string | null>(null);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
-  const [inspectedFamilyKey, setInspectedFamilyKey] = useState<string | null>(null);
-
-  // EARN Tab State (Aggregated Analytics + Network Filter + Sort + View)
-  const [earnNetworkFilter, setEarnNetworkFilter] = useState<NetworkFilter>('all');
-  const [earnNetDropdownOpen, setEarnNetDropdownOpen] = useState(false);
-  const earnNetRef = useRef<HTMLButtonElement | null>(null);
-  const [earnSort, setEarnSort] = useState<'profit' | 'sold' | 'plays' | 'recent'>('profit');
-  const [earnSortDropdownOpen, setEarnSortDropdownOpen] = useState(false);
-  const earnSortRef = useRef<HTMLButtonElement | null>(null);
-  const [earnView, setEarnView] = useState<'list' | 'charts'>(() => {
-    try {
-      const saved = sessionStorage.getItem('profile:earnView');
-      return saved === 'charts' ? 'charts' : 'list';
-    } catch {
-      return 'list';
-    }
-  });
-
-  // ResizeObserver for Col 1 Albums list pagination
-  useEffect(() => {
-    const el = foldersAlbumsRef.current;
-    if (!el) return;
-    const recalc = () => {
-      const h = el.clientHeight;
-      if (h <= 0) return;
-      const safeH = Math.max(0, h - 8);
-      const next = Math.max(1, Math.floor(safeH / 37));
-      setFolderAlbumsPageSize((prev) => (prev === next ? prev : next));
-    };
-    recalc();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(recalc);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [albums.length]);
-
-  const folderAlbumsTotalPages = Math.max(1, Math.ceil(albums.length / folderAlbumsPageSize));
-  const clampedFolderAlbumsPage = Math.min(folderAlbumsPage, folderAlbumsTotalPages - 1);
-  const visibleFolderAlbums = useMemo(
-    () =>
-      albums.slice(
-        clampedFolderAlbumsPage * folderAlbumsPageSize,
-        (clampedFolderAlbumsPage + 1) * folderAlbumsPageSize,
-      ),
-    [albums, clampedFolderAlbumsPage, folderAlbumsPageSize],
-  );
-  const [earnSourceFilter, setEarnSourceFilter] = useState<RevenueSourceFilter>('all');
-  const [earnSourceDropdownOpen, setEarnSourceDropdownOpen] = useState(false);
-  const earnSourceRef = useRef<HTMLButtonElement | null>(null);
-  const [earnDateWindow, setEarnDateWindow] = useState<DateWindow>('30d');
-  const [earnDateDropdownOpen, setEarnDateDropdownOpen] = useState(false);
-  const earnDateRef = useRef<HTMLButtonElement | null>(null);
-  const [earnSelectedStat, setEarnSelectedStat] = useState<StatId>('profit');
-  const [earnOverflowStatOpen, setEarnOverflowStatOpen] = useState(false);
-  const earnOverflowStatRef = useRef<HTMLButtonElement | null>(null);
-  const [earnMobileStatOpen, setEarnMobileStatOpen] = useState(false);
-  const earnMobileStatRef = useRef<HTMLButtonElement | null>(null);
-  const [earnSearch, setEarnSearch] = useState('');
-  const [earnMobileSearchOpen, setEarnMobileSearchOpen] = useState(false);
-  const earnSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   // 2-Stage Workspace Snap-Deck State ('songs' | 'library')
   const [workspaceStage, setWorkspaceStage] = useState<'songs' | 'library'>('songs');
-  const [licenseSearch, setLicenseSearch] = useState('');
-  const [licenseSearchOpen, setLicenseSearchOpen] = useState(false);
-  const licenseSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmDeleteAlbum, setConfirmDeleteAlbum] = useState<Album | null>(null);
   const [confirmDeletePlaylist, setConfirmDeletePlaylist] = useState<Playlist | null>(null);
   const [deletingLibraryItem, setDeletingLibraryItem] = useState(false);
   const [libraryMobileTab, setLibraryMobileTab] = useState<'albums' | 'playlists' | 'voices'>('albums');
-  const [deletingCatalogItem, setDeletingCatalogItem] = useState(false);
-  const [catalogMobileTab, setCatalogMobileTab] = useState<'albums' | 'playlists' | 'voices'>('albums');
   const workspaceDeckRef = useRef<HTMLDivElement | null>(null);
   const stageSongsRef = useRef<HTMLElement | null>(null);
   const stageLibraryRef = useRef<HTMLElement | null>(null);
@@ -363,11 +267,6 @@ export const Profile: React.FC<Props> = ({
     activeIndex: workspaceStage === 'library' ? 1 : 0,
     onStep: (idx) => setWorkspaceStage(idx === 1 ? 'library' : 'songs'),
   });
-  const stageLicensesRef = useRef<HTMLElement | null>(null);
-  const stageCatalogRef = useRef<HTMLElement | null>(null);
-  const workspaceSnapLockRef = useRef(0);
-  const workspaceTouchStartYRef = useRef<number | null>(null);
-  const workspaceTouchTargetRef = useRef<EventTarget | null>(null);
 
   const scrollToWorkspaceStage = useCallback(
     (stage: 'songs' | 'library') => {
@@ -384,77 +283,6 @@ export const Profile: React.FC<Props> = ({
     setWorkspaceStage((prev) => (prev === nextStage ? prev : nextStage));
   }, []);
 
-  const canInnerElementScroll = useCallback(
-    (target: EventTarget | null, deltaY: number): boolean => {
-      const deck = workspaceDeckRef.current;
-      let el = target instanceof HTMLElement ? target : null;
-      while (el && el !== deck) {
-        const style = window.getComputedStyle(el);
-        const overflowY = style.overflowY;
-        if (
-          (overflowY === 'auto' || overflowY === 'scroll') &&
-          el.scrollHeight > el.clientHeight + 2
-        ) {
-          if (deltaY > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 2) {
-            return true;
-          }
-          if (deltaY < 0 && el.scrollTop > 1) {
-            return true;
-          }
-        }
-        el = el.parentElement;
-      }
-      return false;
-    },
-    []
-  );
-
-  const stepWorkspaceStage = useCallback(
-    (direction: 1 | -1) => {
-      const now = Date.now();
-      if (now - workspaceSnapLockRef.current < 450) return;
-      const stages: Array<'songs' | 'licenses' | 'catalog'> = ['songs', 'licenses', 'catalog'];
-      const deck = workspaceDeckRef.current;
-      const currentIdx = deck
-        ? Math.max(0, Math.min(2, Math.round(deck.scrollTop / (deck.clientHeight || 1))))
-        : stages.indexOf(workspaceStage);
-      const nextIdx = Math.max(0, Math.min(stages.length - 1, currentIdx + direction));
-      if (nextIdx !== currentIdx) {
-        workspaceSnapLockRef.current = now;
-        scrollToWorkspaceStage(stages[nextIdx]);
-      }
-    },
-    [workspaceStage, scrollToWorkspaceStage]
-  );
-
-  const handleWorkspaceWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
-      if (Math.abs(e.deltaY) < 18 || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-      if (canInnerElementScroll(e.target, e.deltaY)) return;
-      stepWorkspaceStage(e.deltaY > 0 ? 1 : -1);
-    },
-    [canInnerElementScroll, stepWorkspaceStage]
-  );
-
-  const handleWorkspaceTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) return;
-    workspaceTouchStartYRef.current = e.touches[0].clientY;
-    workspaceTouchTargetRef.current = e.target;
-  }, []);
-
-  const handleWorkspaceTouchEnd = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      const startY = workspaceTouchStartYRef.current;
-      workspaceTouchStartYRef.current = null;
-      if (startY === null || e.changedTouches.length === 0) return;
-      const deltaY = startY - e.changedTouches[0].clientY;
-      if (Math.abs(deltaY) < 36) return;
-      if (canInnerElementScroll(workspaceTouchTargetRef.current, deltaY)) return;
-      stepWorkspaceStage(deltaY > 0 ? 1 : -1);
-    },
-    [canInnerElementScroll, stepWorkspaceStage]
-  );
-
   // Workspace Songs Filter & Sort State
   const [songSort, setSongSort] = useState<'recent' | 'date' | 'added' | 'edits'>('recent');
   const [songSearch, setSongSearch] = useState('');
@@ -462,7 +290,6 @@ export const Profile: React.FC<Props> = ({
   const [sortDropdownOpen, setSortDropdownOpen] = useState(false);
   const sortDropdownRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const [collapsedHorizons, setCollapsedHorizons] = useState<Record<string, boolean>>({});
   const [hasMoreSongs, setHasMoreSongs] = useState(false);
   const [loadingMoreSongs, setLoadingMoreSongs] = useState(false);
 
@@ -481,23 +308,21 @@ export const Profile: React.FC<Props> = ({
 
   const playlistsRackRef = useRef<HTMLDivElement | null>(null);
   const [playlistsPageSize, setPlaylistsPageSize] = useState(3);
+  const [myPlaylistPage, setMyPlaylistPage] = useState(0);
+
+  const voicesRackRef = useRef<HTMLDivElement | null>(null);
+  const [voicesPageSize, setVoicesPageSize] = useState(2);
+  const [voicesPage, setVoicesPage] = useState(0);
 
   // Albums & Playlists local UI state
   const [newAlbumTitle, setNewAlbumTitle] = useState('');
   const [creatingAlbum, setCreatingAlbum] = useState(false);
-  const [expandedAlbumId, setExpandedAlbumId] = useState<string | null>(null);
   const [togglingAlbumId, setTogglingAlbumId] = useState<string | null>(null);
   const [assigningAlbumId, setAssigningAlbumId] = useState<string | null>(null);
 
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
   const [showCreatePlaylistInput, setShowCreatePlaylistInput] = useState(false);
-  const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
-  const [myPlaylistPage, setMyPlaylistPage] = useState(0);
-
-  const voicesRackRef = useRef<HTMLDivElement | null>(null);
-  const [voicesPageSize, setVoicesPageSize] = useState(2);
-  const [voicesPage, setVoicesPage] = useState(0);
   const [togglingPlaylistId, setTogglingPlaylistId] = useState<string | null>(null);
   const [loadingVoiceId, setLoadingVoiceId] = useState<string | null>(null);
 
@@ -523,11 +348,6 @@ export const Profile: React.FC<Props> = ({
     [nickname, activeAddress],
   );
   const { toggle: togglePublic, pending: publicPending } = usePublic();
-  const {
-    data: earningsData,
-    isLoading: loadingEarnings,
-    refetch: refetchEarnings,
-  } = useCreatorEarnings(activeAddress, 'all', activeTab === 'earn');
 
   const albumsMap = useMemo(() => {
     const map = new Map<string, Album>();
@@ -551,41 +371,6 @@ export const Profile: React.FC<Props> = ({
     [likedSongIds, allKnownSongsById],
   );
 
-  const sortedMyPlaylists = useMemo(
-    () =>
-      [...myPlaylists].sort((a, b) => {
-        const tB = Date.parse(b.updated_at || b.created_at || '') || 0;
-        const tA = Date.parse(a.updated_at || a.created_at || '') || 0;
-        return tB - tA;
-      }),
-    [myPlaylists],
-  );
-  const MY_PLAYLISTS_PER_PAGE = 4;
-  const myPlaylistTotalPages = Math.max(
-    1,
-    Math.ceil(sortedMyPlaylists.length / playlistsPageSize),
-  );
-  const clampedMyPlaylistPage = Math.min(myPlaylistPage, myPlaylistTotalPages - 1);
-  const visibleMyPlaylists = useMemo(
-    () =>
-      sortedMyPlaylists.slice(
-        clampedMyPlaylistPage * playlistsPageSize,
-        (clampedMyPlaylistPage + 1) * playlistsPageSize,
-      ),
-    [sortedMyPlaylists, clampedMyPlaylistPage, playlistsPageSize],
-  );
-
-  const voicesTotalPages = Math.max(1, Math.ceil(voices.length / voicesPageSize));
-  const clampedVoicesPage = Math.min(voicesPage, voicesTotalPages - 1);
-  const visibleVoices = useMemo(
-    () =>
-      voices.slice(
-        clampedVoicesPage * voicesPageSize,
-        (clampedVoicesPage + 1) * voicesPageSize,
-      ),
-    [voices, clampedVoicesPage, voicesPageSize],
-  );
-
   const originalSongs = useMemo(
     () => state.songs.filter((s) => !s.is_remix && !s.source),
     [state.songs],
@@ -604,267 +389,6 @@ export const Profile: React.FC<Props> = ({
     () => state.songs.filter((s) => Boolean(s.public || s.chain_song_id)),
     [state.songs],
   );
-
-  // Progressive version numbers (#1, #2, #3...) strictly for songs with >1 published version
-  const publishedVersionNumberById = useMemo(() => {
-    const groups = new Map<string, Song[]>();
-    const titleToGroupKey = new Map<string, string>();
-
-    for (const s of publishedSongsList) {
-      const famKey = s.family ? `fam:${s.family}` : null;
-      const normTitle = (s.title || '').trim().toLowerCase();
-      const titleKey = normTitle ? `title:${normTitle}` : null;
-
-      let groupKey = famKey || titleKey || `id:${s.id}`;
-      if (famKey && groups.has(famKey)) {
-        groupKey = famKey;
-      } else if (titleKey && titleToGroupKey.has(titleKey)) {
-        groupKey = titleToGroupKey.get(titleKey)!;
-      }
-
-      if (titleKey) titleToGroupKey.set(titleKey, groupKey);
-      if (famKey) titleToGroupKey.set(famKey, groupKey);
-
-      const list = groups.get(groupKey);
-      if (list) list.push(s);
-      else groups.set(groupKey, [s]);
-    }
-
-    const versionMap = new Map<string, number>();
-    for (const list of groups.values()) {
-      if (list.length <= 1) continue;
-      const sorted = [...list].sort((a, b) => {
-        const vDiff = (a.version ?? 1) - (b.version ?? 1);
-        if (vDiff !== 0) return vDiff;
-        const tA = Date.parse(a.created_at || '') || 0;
-        const tB = Date.parse(b.created_at || '') || 0;
-        if (tA !== tB) return tA - tB;
-        const pA = Date.parse(a.published_at || '') || 0;
-        const pB = Date.parse(b.published_at || '') || 0;
-        if (pA !== pB) return pA - pB;
-        return a.id.localeCompare(b.id);
-      });
-      sorted.forEach((song, idx) => {
-        versionMap.set(song.id, idx + 1);
-      });
-    }
-    return versionMap;
-  }, [publishedSongsList]);
-
-  // Resolve album across song or its family versions so every version knows its album
-  const familyAlbumMap = useMemo(() => {
-    const map = new Map<string, Album>();
-    for (const s of state.songs) {
-      if (s.album_id) {
-        const alb = albumsMap.get(s.album_id);
-        if (alb) {
-          map.set(s.id, alb);
-          if (s.family) map.set(s.family, alb);
-        }
-      }
-    }
-    return map;
-  }, [state.songs, albumsMap]);
-
-  const draftsCount = workspaceFamilies.length;
-  const publishedCount = publishedSongsList.length;
-  const liveLicenseSales = useCatalogLicenseSales(publishedSongsList, activeTab === 'earn');
-
-  const earnAnalytics = useMemo(
-    () =>
-      computeAggregatedEarnings(
-        publishedSongsList,
-        earningsData,
-        earnNetworkFilter,
-        liveLicenseSales
-      ),
-    [publishedSongsList, earningsData, earnNetworkFilter, liveLicenseSales]
-  );
-
-  const filteredSortedFamilies = useMemo(() => {
-    const q = songSearch.trim().toLowerCase();
-    const filtered = workspaceFamilies.filter((versions) => {
-      const family = versions[0].family ?? versions[0].id;
-      const head = versions.find((s) => s.id === selected[family]) ?? versions[0];
-      if (finderView === 'columns') {
-        if (columnFolder === 'multi' && versions.length <= 1) return false;
-        if (columnFolder === 'unassigned' && head.album_id) return false;
-        if (columnFolder.startsWith('album:')) {
-          const targetAlbumId = columnFolder.slice('album:'.length);
-          if (head.album_id !== targetAlbumId) return false;
-        }
-      }
-      if (q) {
-        const albumTitle = (head.album_id ? albumsMap.get(head.album_id)?.title : head.album_title) || '';
-        const matchTitle = head.title.toLowerCase().includes(q);
-        const matchTags = (head.tags || []).some((t) => t.toLowerCase().includes(q));
-        const matchAlbum = albumTitle.toLowerCase().includes(q);
-        if (!matchTitle && !matchTags && !matchAlbum) return false;
-      }
-      return true;
-    });
-
-    const getModifiedMs = (versions: Song[]) =>
-      Math.max(...versions.map((v) => new Date(v.created_at || 0).getTime() || 0));
-    const getAddedMs = (versions: Song[]) =>
-      Math.min(...versions.map((v) => new Date(v.created_at || 0).getTime() || 0));
-
-    return [...filtered].sort((a, b) => {
-      if (songSort === 'added') return getAddedMs(b) - getAddedMs(a);
-      if (songSort === 'edits') {
-        const diff = b.length - a.length;
-        return diff !== 0 ? diff : getModifiedMs(b) - getModifiedMs(a);
-      }
-      return getModifiedMs(b) - getModifiedMs(a);
-    });
-  }, [workspaceFamilies, selected, finderView, columnFolder, songSearch, songSort, albumsMap]);
-
-  // Keep Miller column inspector synchronized with active filtered list
-  const inspectedFamily = useMemo(() => {
-    if (filteredSortedFamilies.length === 0) return null;
-    if (inspectedFamilyKey) {
-      const found = filteredSortedFamilies.find(
-        (v) => (v[0].family ?? v[0].id) === inspectedFamilyKey
-      );
-      if (found) return found;
-    }
-    return filteredSortedFamilies[0];
-  }, [filteredSortedFamilies, inspectedFamilyKey]);
-
-  const searchSortedEarnSongs = useMemo(() => {
-    const q = earnSearch.trim().toLowerCase();
-    const filtered = publishedSongsList.filter((song) => {
-      if (q) {
-        const albumTitle = (song.album_id ? albumsMap.get(song.album_id)?.title : song.album_title) || '';
-        const matchTitle = song.title.toLowerCase().includes(q);
-        const matchTags = (song.tags || []).some((t) => t.toLowerCase().includes(q));
-        const matchAlbum = albumTitle.toLowerCase().includes(q);
-        if (!matchTitle && !matchTags && !matchAlbum) return false;
-      }
-      return true;
-    });
-
-    return [...filtered].sort((a, b) => {
-      const metricA = earnAnalytics.allSongMetrics[a.id];
-      const metricB = earnAnalytics.allSongMetrics[b.id];
-      if (earnSort === 'profit') {
-        const diff = (metricB?.totalProfitUsd ?? 0) - (metricA?.totalProfitUsd ?? 0);
-        if (diff !== 0) return diff;
-      } else if (earnSort === 'sold') {
-        const diff = (metricB?.licensesSold ?? 0) - (metricA?.licensesSold ?? 0);
-        if (diff !== 0) return diff;
-      } else if (earnSort === 'plays') {
-        const diff = (metricB?.plays ?? b.plays ?? 0) - (metricA?.plays ?? a.plays ?? 0);
-        if (diff !== 0) return diff;
-      }
-      const modA = new Date(a.created_at || 0).getTime() || 0;
-      const modB = new Date(b.created_at || 0).getTime() || 0;
-      return modB - modA;
-    });
-  }, [publishedSongsList, earnAnalytics.allSongMetrics, earnSearch, earnSort, albumsMap]);
-
-  const filteredEarnSongs = useMemo(() => {
-    const allowedIds = new Set(earnAnalytics.filteredSongs.map((s) => s.id));
-    return searchSortedEarnSongs.filter((song) => allowedIds.has(song.id));
-  }, [searchSortedEarnSongs, earnAnalytics.filteredSongs]);
-
-  const earnKpiItems = useMemo<
-    Array<{
-      id: StatId;
-      label: string;
-      value: string;
-      icon: React.ComponentType<{ size?: number; className?: string }>;
-      tooltip: string;
-    }>
-  >(
-    () => [
-      {
-        id: 'profit',
-        label: 'PROFIT',
-        value: formatUsd(earnAnalytics.summary.totalProfitUsd),
-        icon: DollarSign,
-        tooltip: `Creator Profit (80%): Licenses ${formatUsd(earnAnalytics.summary.licenseProfitUsd)} • Streams ${formatUsd(earnAnalytics.summary.streamProfitUsd)}`,
-      },
-      {
-        id: 'plays',
-        label: 'PLAYS',
-        value: earnAnalytics.summary.totalPlays.toLocaleString(),
-        icon: Headphones,
-        tooltip: `${earnAnalytics.summary.totalPlays.toLocaleString()} public streams across ${earnAnalytics.summary.publishedCount} releases`,
-      },
-      {
-        id: 'streamed',
-        label: 'STREAMED',
-        value: formatMs(earnAnalytics.summary.totalStreamedMs),
-        icon: Clock,
-        tooltip: 'Total listening duration across all published releases',
-      },
-      {
-        id: 'ratio',
-        label: 'AVG RATIO',
-        value: `${earnAnalytics.summary.avgRatioPct.toFixed(1)}%`,
-        icon: Activity,
-        tooltip: 'Average % of track duration streamed per play',
-      },
-      {
-        id: 'licenses',
-        label: 'LICENSES',
-        value: `${earnAnalytics.summary.licensesSold} / ${earnAnalytics.summary.licensesMinted}`,
-        icon: Disc3,
-        tooltip: `${earnAnalytics.summary.licensesSold} sold • ${earnAnalytics.summary.licensesRemaining} remaining of ${earnAnalytics.summary.licensesMinted} minted`,
-      },
-    ],
-    [earnAnalytics.summary]
-  );
-
-  const activeEarnKpi = useMemo(
-    () => earnKpiItems.find((k) => k.id === earnSelectedStat) ?? earnKpiItems[0],
-    [earnKpiItems, earnSelectedStat]
-  );
-
-  const otherEarnKpis = useMemo(
-    () => earnKpiItems.filter((k) => k.id !== activeEarnKpi.id),
-    [earnKpiItems, activeEarnKpi]
-  );
-
-  const secondaryEarnKpis = useMemo(
-    () => earnKpiItems.filter((k) => k.id === 'ratio' || k.id === 'licenses'),
-    [earnKpiItems]
-  );
-
-  const handleSelectEarnStat = (statId: StatId) => {
-    setEarnSelectedStat(statId);
-    setEarnOverflowStatOpen(false);
-    setEarnMobileStatOpen(false);
-    if (statId === 'profit' || statId === 'plays') {
-      setEarnSort(statId);
-    } else if (statId === 'licenses') {
-      setEarnSort('sold');
-    }
-  };
-
-  const horizonFolds = useMemo(() => {
-    const now = Date.now();
-    const DAY = 86_400_000;
-    const buckets: { key: string; label: string; families: Song[][] }[] = [
-      { key: 'today', label: 'TODAY', families: [] },
-      { key: 'week', label: 'THIS WEEK', families: [] },
-      { key: 'month', label: 'THIS MONTH', families: [] },
-      { key: 'earlier', label: 'EARLIER', families: [] },
-    ];
-    for (const versions of filteredSortedFamilies) {
-      const ts =
-        songSort === 'added'
-          ? Math.min(...versions.map((v) => new Date(v.created_at || 0).getTime() || 0))
-          : Math.max(...versions.map((v) => new Date(v.created_at || 0).getTime() || 0));
-      const age = Math.max(0, now - ts);
-      if (age < DAY) buckets[0].families.push(versions);
-      else if (age < 7 * DAY) buckets[1].families.push(versions);
-      else if (age < 30 * DAY) buckets[2].families.push(versions);
-      else buckets[3].families.push(versions);
-    }
-    return buckets.filter((b) => b.families.length > 0);
-  }, [filteredSortedFamilies, songSort]);
 
   const allUserRemixSongs = useMemo(
     () => state.songs.filter((s) => Boolean(s.is_remix || s.source)),
@@ -1028,25 +552,159 @@ export const Profile: React.FC<Props> = ({
     return activeFolderEntries[0];
   }, [activeFolderEntries, inspectedKey]);
 
-  const filteredRemixSongs = useMemo(() => {
-    const q = licenseSearch.trim().toLowerCase();
-    if (!q) return remixSongs;
-    return remixSongs.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.tags || []).some((t) => t.toLowerCase().includes(q))
-    );
-  }, [remixSongs, licenseSearch]);
+  // ResizeObserver for Col 1 Albums list pagination
+  useEffect(() => {
+    const el = foldersAlbumsRef.current;
+    if (!el) return;
+    const recalc = () => {
+      const h = el.clientHeight;
+      if (h <= 0) return;
+      const safeH = Math.max(0, h - 8);
+      const next = Math.max(1, Math.floor(safeH / 37));
+      setFolderAlbumsPageSize((prev) => (prev === next ? prev : next));
+    };
+    recalc();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(recalc);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [albums.length]);
 
-  const filteredUnforkedLicensedSongs = useMemo(() => {
-    const q = licenseSearch.trim().toLowerCase();
-    if (!q) return unforkedLicensedSongs;
-    return unforkedLicensedSongs.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.tags || []).some((t) => t.toLowerCase().includes(q))
-    );
-  }, [unforkedLicensedSongs, licenseSearch]);
+  const folderAlbumsTotalPages = Math.max(1, Math.ceil(albums.length / folderAlbumsPageSize));
+  const clampedFolderAlbumsPage = Math.min(folderAlbumsPage, folderAlbumsTotalPages - 1);
+  const visibleFolderAlbums = useMemo(
+    () =>
+      albums.slice(
+        clampedFolderAlbumsPage * folderAlbumsPageSize,
+        (clampedFolderAlbumsPage + 1) * folderAlbumsPageSize,
+      ),
+    [albums, clampedFolderAlbumsPage, folderAlbumsPageSize],
+  );
+
+  // ResizeObserver for Col 2 Tracks pagination (zero nested vertical scroll!)
+  useEffect(() => {
+    const el = tracksListRef.current;
+    if (!el) return;
+    const recalc = () => {
+      const h = el.clientHeight;
+      if (h <= 0) return;
+      const safeH = Math.max(0, h - 12);
+      const rowH = isMobile ? 54 : 45;
+      const next = Math.max(1, Math.floor(safeH / rowH));
+      setTracksPageSize((prev) => (prev === next ? prev : next));
+    };
+    recalc();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(recalc);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isMobile, activeFolderEntries.length]);
+
+  const tracksTotalPages = Math.max(1, Math.ceil(activeFolderEntries.length / tracksPageSize));
+  const clampedTracksPage = Math.min(tracksPage, tracksTotalPages - 1);
+
+  useEffect(() => {
+    setTracksPage(0);
+  }, [columnFolder, songSearch, songSort]);
+
+  useEffect(() => {
+    if (tracksPage !== clampedTracksPage) setTracksPage(clampedTracksPage);
+  }, [tracksPage, clampedTracksPage]);
+
+  const visibleTrackEntries = useMemo(
+    () =>
+      activeFolderEntries.slice(
+        clampedTracksPage * tracksPageSize,
+        (clampedTracksPage + 1) * tracksPageSize,
+      ),
+    [activeFolderEntries, clampedTracksPage, tracksPageSize],
+  );
+
+  // ResizeObserver for Stage 02 Library racks (zero nested scrollbars!)
+  useEffect(() => {
+    const computeCardGridCapacity = (el: HTMLElement | null, setter: React.Dispatch<React.SetStateAction<number>>) => {
+      if (!el) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w <= 0 || h <= 0) return;
+      const cols = Math.max(1, Math.floor((w + 8) / 160));
+      const cardW = (w - (cols - 1) * 8) / cols;
+      const cardH = Math.min(230, Math.max(150, Math.round(cardW + 64)));
+      const rows = Math.max(1, Math.floor((h + 8) / (cardH + 8)));
+      const next = Math.max(1, cols * rows);
+      setter((prev) => (prev === next ? prev : next));
+    };
+
+    const recalcPlaylists = () => {
+      const el = playlistsRackRef.current;
+      if (!el) return;
+      const h = el.clientHeight;
+      if (h <= 0) return;
+      // Reserve ~64px for the pinned LIKED TRACKS crate
+      const available = Math.max(54, h - 68);
+      const next = Math.max(1, Math.floor(available / 58));
+      setPlaylistsPageSize((prev) => (prev === next ? prev : next));
+    };
+
+    const recalcAll = () => {
+      computeCardGridCapacity(albumsRackRef.current, setAlbumsPageSize);
+      computeCardGridCapacity(voicesRackRef.current, setVoicesPageSize);
+      recalcPlaylists();
+    };
+
+    recalcAll();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(recalcAll);
+    if (albumsRackRef.current) ro.observe(albumsRackRef.current);
+    if (playlistsRackRef.current) ro.observe(playlistsRackRef.current);
+    if (voicesRackRef.current) ro.observe(voicesRackRef.current);
+    return () => ro.disconnect();
+  }, [workspaceStage, libraryMobileTab, albums.length, myPlaylists.length, voices.length]);
+
+  const albumsTotalPages = Math.max(1, Math.ceil(albums.length / albumsPageSize));
+  const clampedAlbumsPage = Math.min(albumsPage, albumsTotalPages - 1);
+  const visibleAlbums = useMemo(
+    () =>
+      albums.slice(
+        clampedAlbumsPage * albumsPageSize,
+        (clampedAlbumsPage + 1) * albumsPageSize,
+      ),
+    [albums, clampedAlbumsPage, albumsPageSize],
+  );
+
+  const sortedMyPlaylists = useMemo(
+    () =>
+      [...myPlaylists].sort((a, b) => {
+        const tB = Date.parse(b.updated_at || b.created_at || '') || 0;
+        const tA = Date.parse(a.updated_at || a.created_at || '') || 0;
+        return tB - tA;
+      }),
+    [myPlaylists],
+  );
+  const myPlaylistTotalPages = Math.max(
+    1,
+    Math.ceil(sortedMyPlaylists.length / playlistsPageSize),
+  );
+  const clampedMyPlaylistPage = Math.min(myPlaylistPage, myPlaylistTotalPages - 1);
+  const visibleMyPlaylists = useMemo(
+    () =>
+      sortedMyPlaylists.slice(
+        clampedMyPlaylistPage * playlistsPageSize,
+        (clampedMyPlaylistPage + 1) * playlistsPageSize,
+      ),
+    [sortedMyPlaylists, clampedMyPlaylistPage, playlistsPageSize],
+  );
+
+  const voicesTotalPages = Math.max(1, Math.ceil(voices.length / voicesPageSize));
+  const clampedVoicesPage = Math.min(voicesPage, voicesTotalPages - 1);
+  const visibleVoices = useMemo(
+    () =>
+      voices.slice(
+        clampedVoicesPage * voicesPageSize,
+        (clampedVoicesPage + 1) * voicesPageSize,
+      ),
+    [voices, clampedVoicesPage, voicesPageSize],
+  );
 
   // Guide Owner for 2-Stage Workspace
   const guideView = {
@@ -1137,145 +795,6 @@ export const Profile: React.FC<Props> = ({
     },
   });
 
-  // ResizeObserver for Col 2 Tracks pagination (zero nested vertical scroll!)
-  useEffect(() => {
-    const el = tracksListRef.current;
-    if (!el) return;
-    const recalc = () => {
-      const h = el.clientHeight;
-      if (h <= 0) return;
-      const safeH = Math.max(0, h - 12);
-      const rowH = isMobile ? 54 : 45;
-      const next = Math.max(1, Math.floor(safeH / rowH));
-      setTracksPageSize((prev) => (prev === next ? prev : next));
-    };
-    recalc();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(recalc);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [isMobile, activeFolderEntries.length]);
-
-  const tracksTotalPages = Math.max(1, Math.ceil(activeFolderEntries.length / tracksPageSize));
-  const clampedTracksPage = Math.min(tracksPage, tracksTotalPages - 1);
-
-  useEffect(() => {
-    setTracksPage(0);
-  }, [columnFolder, songSearch, songSort]);
-
-  const PAGE_LIMIT = 100;
-  const creatorSongsQuery = useCreatorSongs(activeAddress, PAGE_LIMIT);
-
-  useEffect(() => {
-    if (tracksPage !== clampedTracksPage) setTracksPage(clampedTracksPage);
-  }, [tracksPage, clampedTracksPage]);
-
-  const visibleTrackEntries = useMemo(
-    () =>
-      activeFolderEntries.slice(
-        clampedTracksPage * tracksPageSize,
-        (clampedTracksPage + 1) * tracksPageSize,
-      ),
-    [activeFolderEntries, clampedTracksPage, tracksPageSize],
-  );
-
-  const handleLoadMoreSongs = async () => {
-    if (!activeAddress || loadingMoreSongs || !hasMoreSongs) return;
-    setLoadingMoreSongs(true);
-    try {
-      const offset = state.songs.length;
-      const res = await api.fetch(
-        `/api/songs?creator=${encodeURIComponent(activeAddress)}&limit=${PAGE_LIMIT}&offset=${offset}`,
-        { userAddress: activeAddress },
-      );
-      const dbSongs = await res.json();
-      if (!res.ok || !Array.isArray(dbSongs)) throw new Error('Could not load more songs');
-      const mapped: Song[] = dbSongs.map((s: any) => ({
-        ...s,
-        tags: s.tags ?? [],
-        album_ids: Array.isArray(s.album_ids) ? s.album_ids : [],
-        public: s.public ?? false,
-        image: s.image || '',
-        licenses: s.licenses ?? 0,
-        stream_price: Number(s.stream_price),
-        license_price: Number(s.license_price),
-        url: s.url ?? '',
-      }));
-      const existingIds = new Set(state.songs.map((s) => s.id));
-      const merged = [...state.songs, ...mapped.filter((s) => !existingIds.has(s.id))];
-      store.setSongs(merged);
-      setHasMoreSongs(mapped.length >= PAGE_LIMIT);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Could not load more songs');
-    } finally {
-      setLoadingMoreSongs(false);
-    }
-  };
-
-  // Share dialog state
-  const [showShareDialog, setShowShareDialog] = useState(false);
-  const [shareData, setShareData] = useState<MintShareData | null>(null);
-
-  // ResizeObserver for Stage 02 Library racks (zero nested scrollbars!)
-  useEffect(() => {
-    const computeCardGridCapacity = (el: HTMLElement | null, setter: React.Dispatch<React.SetStateAction<number>>) => {
-      if (!el) return;
-      const w = el.clientWidth;
-      const h = el.clientHeight;
-      if (w <= 0 || h <= 0) return;
-      const cols = Math.max(1, Math.floor((w + 8) / 160));
-      const cardW = (w - (cols - 1) * 8) / cols;
-      const cardH = Math.min(230, Math.max(150, Math.round(cardW + 64)));
-      const rows = Math.max(1, Math.floor((h + 8) / (cardH + 8)));
-      const next = Math.max(1, cols * rows);
-      setter((prev) => (prev === next ? prev : next));
-    };
-
-    const recalcPlaylists = () => {
-      const el = playlistsRackRef.current;
-      if (!el) return;
-      const h = el.clientHeight;
-      if (h <= 0) return;
-      // Reserve ~64px for the pinned LIKED TRACKS crate
-      const available = Math.max(54, h - 68);
-      const next = Math.max(1, Math.floor(available / 58));
-      setPlaylistsPageSize((prev) => (prev === next ? prev : next));
-    };
-
-    const recalcAll = () => {
-      computeCardGridCapacity(albumsRackRef.current, setAlbumsPageSize);
-      computeCardGridCapacity(voicesRackRef.current, setVoicesPageSize);
-      recalcPlaylists();
-    };
-
-    recalcAll();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(recalcAll);
-    if (albumsRackRef.current) ro.observe(albumsRackRef.current);
-    if (playlistsRackRef.current) ro.observe(playlistsRackRef.current);
-    if (voicesRackRef.current) ro.observe(voicesRackRef.current);
-    return () => ro.disconnect();
-  }, [workspaceStage, libraryMobileTab, albums.length, myPlaylists.length, voices.length]);
-
-  const albumsTotalPages = Math.max(1, Math.ceil(albums.length / albumsPageSize));
-  const clampedAlbumsPage = Math.min(albumsPage, albumsTotalPages - 1);
-  const visibleAlbums = useMemo(
-    () =>
-      albums.slice(
-        clampedAlbumsPage * albumsPageSize,
-        (clampedAlbumsPage + 1) * albumsPageSize,
-      ),
-    [albums, clampedAlbumsPage, albumsPageSize],
-  );
-
-  const handleCloseShareDialog = (open: boolean) => {
-    setShowShareDialog(open);
-    if (!open) {
-      clearMintSuccessShare();
-      setShareData(null);
-    }
-  };
-
   useEffect(
     () => () => {
       if (download.current) {
@@ -1309,6 +828,9 @@ export const Profile: React.FC<Props> = ({
       }
     });
   }, [activeAddress, isReconnecting, queryClient]);
+
+  const PAGE_LIMIT = 100;
+  const creatorSongsQuery = useCreatorSongs(activeAddress, PAGE_LIMIT);
 
   useEffect(() => {
     if (!activeAddress) {
@@ -1347,6 +869,43 @@ export const Profile: React.FC<Props> = ({
     creatorSongsQuery.isPending,
   ]);
 
+  const handleLoadMoreSongs = async () => {
+    if (!activeAddress || loadingMoreSongs || !hasMoreSongs) return;
+    setLoadingMoreSongs(true);
+    try {
+      const offset = state.songs.length;
+      const res = await api.fetch(
+        `/api/songs?creator=${encodeURIComponent(activeAddress)}&limit=${PAGE_LIMIT}&offset=${offset}`,
+        { userAddress: activeAddress },
+      );
+      const dbSongs = await res.json();
+      if (!res.ok || !Array.isArray(dbSongs)) throw new Error('Could not load more songs');
+      const mapped: Song[] = dbSongs.map((s: any) => ({
+        ...s,
+        tags: s.tags ?? [],
+        album_ids: Array.isArray(s.album_ids) ? s.album_ids : [],
+        public: s.public ?? false,
+        image: s.image || '',
+        licenses: s.licenses ?? 0,
+        stream_price: Number(s.stream_price),
+        license_price: Number(s.license_price),
+        url: s.url ?? '',
+      }));
+      const existingIds = new Set(state.songs.map((s) => s.id));
+      const merged = [...state.songs, ...mapped.filter((s) => !existingIds.has(s.id))];
+      store.setSongs(merged);
+      setHasMoreSongs(mapped.length >= PAGE_LIMIT);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not load more songs');
+    } finally {
+      setLoadingMoreSongs(false);
+    }
+  };
+
+  // Share dialog state
+  const [showShareDialog, setShowShareDialog] = useState(false);
+  const [shareData, setShareData] = useState<MintShareData | null>(null);
+
   useEffect(() => {
     const data = getMintSuccessForShare();
     if (data) {
@@ -1354,6 +913,14 @@ export const Profile: React.FC<Props> = ({
       setShowShareDialog(true);
     }
   }, []);
+
+  const handleCloseShareDialog = (open: boolean) => {
+    setShowShareDialog(open);
+    if (!open) {
+      clearMintSuccessShare();
+      setShareData(null);
+    }
+  };
 
   const handleCreateAlbum = async (e: React.FormEvent, songToAttach?: Song | null) => {
     e.preventDefault();
@@ -1674,7 +1241,6 @@ export const Profile: React.FC<Props> = ({
 
   const handleDownload = async (song: Song) => {
     if (downloading) return;
-    setMenuOpenId(null);
     if (!song.url) {
       toast.error('No audio file available for this song.');
       return;
@@ -1684,10 +1250,11 @@ export const Profile: React.FC<Props> = ({
       const res = await fetch(song.url);
       if (!res.ok) throw new Error('Could not download the audio');
       const blob = await res.blob();
+      const ext = inferAudioExtension(res.headers.get('content-type') || blob.type, song.url);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${song.title.replace(/\s+/g, '_').toLowerCase()}.wav`;
+      a.download = `${song.title.replace(/\s+/g, '_').toLowerCase()}.${ext}`;
       if (download.current) {
         download.current.link.remove();
         URL.revokeObjectURL(download.current.url);
@@ -1696,7 +1263,6 @@ export const Profile: React.FC<Props> = ({
       document.body.appendChild(a);
       a.click();
     } catch (err) {
-      console.error('Audio download failed', err);
       toast.error(err instanceof Error ? err.message : 'Could not download the audio');
     } finally {
       setDownloading(null);
@@ -1704,270 +1270,202 @@ export const Profile: React.FC<Props> = ({
   };
 
   const handleDelete = async (id: string) => {
-    setMenuOpenId(null);
     try {
       const response = await api.fetch(`/api/songs/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
       if (!response.ok) throw new Error('Could not delete the song');
       store.deleteSong(id);
-      toast.success('Song deleted successfully');
+      setMobileInspectorOpen(false);
+      await invalidateAlbumRelatedCaches(queryClient);
+      toast.success('Song deleted');
     } catch (err) {
-      console.error('Song deletion failed', err);
       toast.error(err instanceof Error ? err.message : 'Could not delete the song');
     }
   };
 
-  const renderDraftItem = (
-    versions: Song[],
-    includeAlbumAction = true,
-    overrideViewMode?: FinderViewMode,
-    isRemixLicensed = false
-  ) => {
-    const family = versions[0].family ?? versions[0].id;
-    const song = versions.find((s) => s.id === selected[family]) ?? versions[0];
+  const buildEntryProps = (entry: WorkspaceTrackEntry) => {
+    const { key, song, versions, isRemixLicensed, isPublished, trackIndex } = entry;
     const isPlayingThis = state.isPlaying && state.activeSong?.id === song.id;
-    const album =
-      (song.album_id ? albumsMap.get(song.album_id) : null) ||
-      familyAlbumMap.get(song.id) ||
-      familyAlbumMap.get(family) ||
-      null;
-    const albumTitle = album?.title || song.album_title || null;
-    const albumCover = album?.cover || null;
-    const mode = overrideViewMode ?? finderView;
-    const isSelectedForInspect =
-      mode === 'columns' && (inspectedFamily?.[0]?.family ?? inspectedFamily?.[0]?.id) === family;
+    const summary = resolveSongAlbumSummary(song, albumsMap, albums);
+    const albumCover = summary.primaryAlbum?.cover || null;
+    const contextSongs = activeFolderEntries.map((e) => e.song);
+    const ctxId =
+      columnFolder === 'licenses'
+        ? 'workspace:licenses'
+        : columnFolder.startsWith('album:')
+          ? columnFolder
+          : 'workspace:drafts';
+    const ctxLabel =
+      columnFolder === 'licenses'
+        ? 'Workspace · Licenses'
+        : columnFolder.startsWith('album:')
+          ? albumsMap.get(columnFolder.slice('album:'.length))?.title || 'Album'
+          : 'Workspace · Drafts';
 
-    return (
-      <Draft
-        key={family}
-        song={song}
-        versions={versions}
-        viewMode={mode}
-        isSelected={isSelectedForInspect}
-        onSelectRow={() => setInspectedFamilyKey(family)}
-        albumTitle={albumTitle}
-        albumCover={albumCover}
-        isPlayingThis={isPlayingThis}
-        onPlayToggle={() => {
-          if (isPlayingThis) {
-            void store.setPlaying(false);
-          } else {
-            const contextList = isRemixLicensed
-              ? [...filteredRemixSongs, ...filteredUnforkedLicensedSongs]
-              : filteredSortedFamilies.map((vers) => {
-                const fk = vers[0].family ?? vers[0].id;
-                return vers.find((item) => item.id === selected[fk]) ?? vers[0];
-              });
-            const ctxId = isRemixLicensed ? 'workspace:licenses' : 'workspace:drafts';
-            void store.playSong(song, contextList, null, ctxId, false, {
-              domain: 'workspace',
-              id: ctxId,
-              label: isRemixLicensed ? 'Workspace · Licenses' : 'Workspace · Drafts',
-              isPrivate: !isRemixLicensed || contextList.every((item) => !item.public),
-            });
-          }
-        }}
-        onSelectVersion={(v) => {
-          setSelected((current) => ({ ...current, [family]: v.id }));
-          setMenuOpenId(null);
-          if (versions.some((item) => item.id === state.activeSong?.id)) {
-            store.setActiveSong(v, undefined, null, isRemixLicensed ? 'workspace:licenses' : 'workspace:drafts');
-          }
-        }}
-        isMenuOpen={menuOpenId === song.id}
-        onToggleMenu={() => {
-          setEarnOverflowStatOpen(false);
-          setEarnMobileStatOpen(false);
-          setEarnNetDropdownOpen(false);
-          setEarnSortDropdownOpen(false);
-          setEarnSourceDropdownOpen(false);
-          setEarnDateDropdownOpen(false);
-          setMenuOpenId(menuOpenId === song.id ? null : song.id);
-        }}
-        onEditDetails={
-          isRemixLicensed
-            ? undefined
-            : (s) => {
-              setMenuOpenId(null);
-              setEditingDetailsSong(s);
-            }
+    return {
+      song,
+      versions,
+      albumTitle: summary.label,
+      albumCover,
+      trackIndex,
+      isSelected: inspectedEntry?.key === key,
+      isPublished,
+      isPlayingThis,
+      creatorHandle: nickname?.trim() || activeAddress || song.creator,
+      onSelectRow: () => {
+        setInspectedKey(key);
+        if (isMobile) setMobileInspectorOpen(true);
+      },
+      onPlayToggle: () => {
+        if (isPlayingThis) {
+          void store.setPlaying(false);
+        } else {
+          void store.playSong(song, contextSongs, null, ctxId, false, {
+            domain: columnFolder.startsWith('album:') ? 'album' : 'workspace',
+            id: ctxId,
+            label: ctxLabel,
+            isPrivate: contextSongs.every((item) => !item.public),
+          });
         }
-        onAddToAlbum={
-          includeAlbumAction && !isRemixLicensed
-            ? (s) => {
-              setMenuOpenId(null);
-              setAlbumTargetSong(s);
-            }
-            : undefined
+      },
+      onSelectVersion: (v: Song) => {
+        const famKey = versions[0]?.family ?? versions[0]?.id ?? key;
+        setSelected((current) => ({ ...current, [famKey]: v.id }));
+        if (versions.some((item) => item.id === state.activeSong?.id)) {
+          store.setActiveSong(v, undefined, null, ctxId);
         }
-        onEditInStudio={(s) => {
-          setMenuOpenId(null);
-          onEditSong(s);
-        }}
-        onDirectVideo={
-          isRemixLicensed
-            ? undefined
-            : (s) => {
-              setMenuOpenId(null);
-              onDirectVideo(s);
-            }
-        }
-        onDownload={handleDownload}
-        onDelete={handleDelete}
-        onPublishClick={isRemixLicensed ? undefined : (s) => setPublishConfirmSong(s)}
-        publicPending={Boolean(publicPending)}
-        isRemixLicensed={isRemixLicensed}
-      />
-    );
-  };
-
-  const renderAssetItem = (song: Song) => {
-    const familyKey = song.family ?? song.id;
-    const versionNumber = publishedVersionNumberById.get(song.id) ?? null;
-    const isPlayingThis = state.isPlaying && state.activeSong?.id === song.id;
-    const album =
-      (song.album_id ? albumsMap.get(song.album_id) : null) ||
-      familyAlbumMap.get(song.id) ||
-      familyAlbumMap.get(familyKey) ||
-      null;
-    const albumTitle = album?.title || song.album_title || null;
-    const albumCover = album?.cover || null;
-    const earning = earnAnalytics.songMetrics[song.id] ?? undefined;
-
-    return (
-      <Asset
-        key={song.id}
-        song={song}
-        creatorHandle={nickname?.trim() || activeAddress || song.creator}
-        versionNumber={versionNumber}
-        earning={earning}
-        networkFilter={earnNetworkFilter}
-        albumTitle={albumTitle}
-        albumCover={albumCover}
-        isPlayingThis={isPlayingThis}
-        isMenuOpen={menuOpenId === song.id}
-        onToggleMenu={() => {
-          setEarnOverflowStatOpen(false);
-          setEarnMobileStatOpen(false);
-          setEarnNetDropdownOpen(false);
-          setEarnSortDropdownOpen(false);
-          setEarnSourceDropdownOpen(false);
-          setEarnDateDropdownOpen(false);
-          setMenuOpenId(menuOpenId === song.id ? null : song.id);
-        }}
-        onPlayToggle={() => {
-          if (isPlayingThis) {
-            void store.setPlaying(false);
-          } else {
-            void store.playSong(song, filteredEarnSongs, null, 'workspace:published', false, {
-              domain: 'workspace',
-              id: 'workspace:published',
-              label: 'Workspace · Published',
-              isPrivate: false,
-            });
-          }
-        }}
-        onDirectVideo={(s) => {
-          setMenuOpenId(null);
+      },
+      onAddToAlbum: isRemixLicensed
+        ? undefined
+        : (s: Song) => {
+          setMobileInspectorOpen(false);
+          setAlbumTargetSong(s);
+        },
+      onEditDetails:
+        isRemixLicensed || isPublished
+          ? undefined
+          : (s: Song) => {
+            setMobileInspectorOpen(false);
+            setEditingDetailsSong(s);
+          },
+      onEditInStudio: (s: Song) => {
+        setMobileInspectorOpen(false);
+        onEditSong(s);
+      },
+      onDirectVideo: isRemixLicensed
+        ? undefined
+        : (s: Song) => {
+          setMobileInspectorOpen(false);
           onDirectVideo(s);
-        }}
-        onDownload={handleDownload}
-        onDelete={handleDelete}
-        onShare={(s) => {
-          setMenuOpenId(null);
+        },
+      onShare: isPublished
+        ? (s: Song) => {
+          setMobileInspectorOpen(false);
           setShareData(
-            songToShareData(
-              s,
-              nickname?.trim() || activeAddress || s.creator,
-              false,
-              albumCover
-            )
+            songToShareData(s, nickname?.trim() || activeAddress || s.creator, false, albumCover),
           );
           setShowShareDialog(true);
-        }}
-      />
-    );
+        }
+        : undefined,
+      onDownload: handleDownload,
+      onDelete: isRemixLicensed ? undefined : handleDelete,
+      onPublishClick:
+        isRemixLicensed || isPublished
+          ? undefined
+          : (s: Song) => {
+            setMobileInspectorOpen(false);
+            setPublishConfirmSong(s);
+          },
+      publicPending: Boolean(publicPending),
+      isRemixLicensed,
+    };
   };
 
+  const activeFolderLabel = useMemo(() => {
+    if (columnFolder === 'all') return 'ALL DRAFTS';
+    if (columnFolder === 'unassigned') return 'UNASSIGNED';
+    if (columnFolder === 'multi') return 'MULTI-VERSION';
+    if (columnFolder === 'licenses') return 'LICENSES';
+    if (columnFolder.startsWith('album:')) {
+      const alb = albumsMap.get(columnFolder.slice('album:'.length));
+      return alb ? alb.title.toUpperCase() : 'ALBUM';
+    }
+    return 'ALL DRAFTS';
+  }, [columnFolder, albumsMap]);
+
+  const activeSongForAlbumModal = useMemo(() => {
+    if (!albumTargetSong) return null;
+    return state.songs.find((s) => s.id === albumTargetSong.id) ?? albumTargetSong;
+  }, [albumTargetSong, state.songs]);
+
+  const modalAlbum = useMemo(
+    () => (tracklistModalAlbumId ? albumsMap.get(tracklistModalAlbumId) ?? null : null),
+    [tracklistModalAlbumId, albumsMap],
+  );
+  const modalAlbumSongs = useMemo(
+    () => (modalAlbum ? resolveAlbumSongs(modalAlbum, state.songs) : []),
+    [modalAlbum, state.songs],
+  );
+
+  const modalPlaylist = useMemo(() => {
+    if (!tracklistModalPlaylistId || tracklistModalPlaylistId === 'liked-tracks') return null;
+    return myPlaylists.find((p) => p.id === tracklistModalPlaylistId) ?? null;
+  }, [tracklistModalPlaylistId, myPlaylists]);
+
+  const modalPlaylistSongs = useMemo(() => {
+    if (tracklistModalPlaylistId === 'liked-tracks') return likedSongs;
+    if (!modalPlaylist) return [];
+    return (modalPlaylist.song_ids || [])
+      .map((id) => allKnownSongsById.get(id))
+      .filter((s): s is Song => Boolean(s));
+  }, [tracklistModalPlaylistId, likedSongs, modalPlaylist, allKnownSongsById]);
+
+  const hasAnyWorkspaceContent =
+    workspaceFamilies.length > 0 || totalLicensesCount > 0 || albums.length > 0;
+
   return (
-    <div className={`profile-container ${className}`}>
-      {/* Page Header + Workspace Snap-Stage Indicator Pills */}
+    <div className={`profile-container ${className}`.trim()}>
+      {/* Page Header + 2-Stage Workspace Indicator Pills */}
       <div className="profile-header">
         <div className="profile-header-left">
           <div className="profile-title-cluster">
-            <Glitch text="PROFILE" className="profile-title-text" />
-            <Tooltip
-              title="Preview Public Creator Profile"
-              description="Open your public /creator studio page"
-            >
-              <button
-                type="button"
-                className="profile-vault-pill public profile-preview-btn"
-                onClick={() => {
-                  const handle = sanitizedNickname || activeAddress;
-                  if (handle) {
-                    navigateToCreator(handle);
-                  } else {
-                    void openGate({ steps: ['login'], force: true });
-                  }
-                }}
-                aria-label="Preview Public Profile"
-              >
-                <Globe size={11} />
-                <span className="profile-preview-label">PREVIEW</span>
-              </button>
-            </Tooltip>
+            <Glitch text="WORKSPACE" className="profile-title-text" />
           </div>
-          <div className="profile-subtitle">
-            {activeTab === 'workspace'
-              ? `YOUR WORKSPACE`
-              : `YOUR CREATOR DASHBOARD`}
-          </div>
+          <div className="profile-subtitle">DRAFTS, LICENSES &amp; LIBRARY</div>
         </div>
 
-        {activeTab === 'workspace' && (
-          <nav className="market-stage-nav workspace-stage-nav" aria-label="Workspace stages">
-            <button
-              type="button"
-              className={`market-stage-pill ${workspaceStage === 'songs' ? 'active' : ''}`}
-              onClick={() => scrollToWorkspaceStage('songs')}
-              aria-label={`01 My Songs (${workspaceFamilies.length})`}
-            >
-              <span className="market-stage-num">01</span>
-              <Lock size={11} className="market-stage-icon" />
-              <span className="market-stage-label">SONGS</span>
-              <span className="workspace-stage-pill-count">{workspaceFamilies.length}</span>
-            </button>
-            <button
-              type="button"
-              className={`market-stage-pill ${workspaceStage === 'licenses' ? 'active' : ''}`}
-              onClick={() => scrollToWorkspaceStage('licenses')}
-              aria-label={`02 My Licenses (${totalLicensesCount})`}
-            >
-              <span className="market-stage-num">02</span>
-              <KeyRound size={11} className="market-stage-icon" />
-              <span className="market-stage-label">LICENSES</span>
-              <span className="workspace-stage-pill-count">{totalLicensesCount}</span>
-            </button>
-            <button
-              type="button"
-              className={`market-stage-pill ${workspaceStage === 'catalog' ? 'active' : ''}`}
-              onClick={() => scrollToWorkspaceStage('catalog')}
-              aria-label={`03 Catalog (${albums.length + myPlaylists.length + voices.length})`}
-            >
-              <span className="market-stage-num">03</span>
-              <Layers size={11} className="market-stage-icon" />
-              <span className="market-stage-label">CATALOG</span>
-              <span className="workspace-stage-pill-count">
-                {albums.length + myPlaylists.length + voices.length}
-              </span>
-            </button>
-          </nav>
-        )}
+        <nav className="market-stage-nav workspace-stage-nav" aria-label="Workspace stages">
+          <button
+            type="button"
+            className={`market-stage-pill ${workspaceStage === 'songs' ? 'active' : ''}`}
+            onClick={() => scrollToWorkspaceStage('songs')}
+            aria-label={`01 Songs (${workspaceFamilies.length + totalLicensesCount})`}
+          >
+            <span className="market-stage-num">01</span>
+            <Lock size={11} className="market-stage-icon" />
+            <span className="market-stage-label">SONGS</span>
+            <span className="workspace-stage-pill-count">
+              {workspaceFamilies.length + totalLicensesCount}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`market-stage-pill ${workspaceStage === 'library' ? 'active' : ''}`}
+            onClick={() => scrollToWorkspaceStage('library')}
+            aria-label={`02 Library (${albums.length + myPlaylists.length + voices.length})`}
+          >
+            <span className="market-stage-num">02</span>
+            <Layers size={11} className="market-stage-icon" />
+            <span className="market-stage-label">LIBRARY</span>
+            <span className="workspace-stage-pill-count">
+              {albums.length + myPlaylists.length + voices.length}
+            </span>
+          </button>
+        </nav>
       </div>
 
-      {/* SECTION (i): Profile Header */}
+      {/* Creator Identity Card (Single Public Profile Preview Trigger) */}
       {activeAddress ? (
         <div className="profile-profile-bar">
           <CreatorProfileCard
@@ -1980,67 +1478,11 @@ export const Profile: React.FC<Props> = ({
             banner={banner}
             socials={socials}
             onEdit={() => setProfileModalOpen(true)}
+            onPreview={() => {
+              const handle = sanitizedNickname || activeAddress;
+              if (handle) navigateToCreator(handle);
+            }}
           />
-
-          <div className="profile-profile-right">
-            <div className="profile-profile-mode-tabs" role="tablist" aria-label="Creator page mode">
-              {activeTab === 'workspace' ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={true}
-                  className="profile-profile-mode-tab active"
-                  onClick={() => setActiveTab('workspace')}
-                  aria-label="Workspace"
-                >
-                  <Briefcase size={12} />
-                  <span className="profile-tab-label">WORKSPACE</span>
-                </button>
-              ) : (
-                <Tooltip title="Go to WORKSPACE (Private Drafts, Stems & Voices)">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={false}
-                    className="profile-profile-mode-tab"
-                    onClick={() => setActiveTab('workspace')}
-                    aria-label="Go to WORKSPACE"
-                  >
-                    <Briefcase size={12} />
-                    <span className="profile-tab-label">WORKSPACE</span>
-                  </button>
-                </Tooltip>
-              )}
-
-              {activeTab === 'earn' ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={true}
-                  className="profile-profile-mode-tab active"
-                  onClick={() => setActiveTab('earn')}
-                  aria-label="Earn"
-                >
-                  <TrendingUp size={12} />
-                  <span className="profile-tab-label">EARN</span>
-                </button>
-              ) : (
-                <Tooltip title="Go to EARN (Published Releases & On-Chain Royalties)">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={false}
-                    className="profile-profile-mode-tab"
-                    onClick={() => setActiveTab('earn')}
-                    aria-label="Go to EARN"
-                  >
-                    <TrendingUp size={12} />
-                    <span className="profile-tab-label">EARN</span>
-                  </button>
-                </Tooltip>
-              )}
-            </div>
-          </div>
         </div>
       ) : (
         <div className="profile-profile-card">
@@ -2051,11 +1493,11 @@ export const Profile: React.FC<Props> = ({
             <div className="profile-profile-details">
               <div className="profile-profile-nickname-row">
                 <span className="profile-profile-nickname">
-                  {isReconnecting ? 'RECONNECTING...' : 'CONNECT YOUR ACCOUNT'}
+                  {isReconnecting ? 'RECONNECTING…' : 'CONNECT YOUR ACCOUNT'}
                 </span>
               </div>
               <p className="profile-profile-bio">
-                Sign in with Google, Email, Passkey, or Wallet to customize your creator profile and manage your tracks, licenses, albums, and voices.
+                Sign in with Google, Email, Passkey, or Wallet to customize your creator profile and manage your drafts, licenses, albums, and voices.
               </p>
             </div>
           </div>
@@ -2073,350 +1515,209 @@ export const Profile: React.FC<Props> = ({
         </div>
       )}
 
-      {activeTab === 'workspace' ? (
-        <div
-          ref={workspaceDeckRef}
-          className="workspace-snap-deck"
-          data-guide="profile-sections"
-          onScroll={handleWorkspaceDeckScroll}
-          onWheel={handleWorkspaceWheel}
-          onTouchStart={handleWorkspaceTouchStart}
-          onTouchEnd={handleWorkspaceTouchEnd}
+      {/* 2-Stage Vertical Snap-Deck */}
+      <div
+        ref={workspaceDeckRef}
+        className="workspace-snap-deck"
+        data-guide="profile-sections"
+        onScroll={handleWorkspaceDeckScroll}
+      >
+        {/* STAGE 01: 01 SONGS — Unified 3-Pane Columns (COLLECTIONS | TRACKS | INSPECTOR) */}
+        <section
+          ref={stageSongsRef}
+          className="workspace-snap-stage"
+          data-stage="songs"
+          aria-label="My Songs"
         >
-          {/* STAGE 01: MY SONGS (Private Studio Drafts & macOS Finder) */}
-          <section
-            ref={stageSongsRef}
-            className="workspace-snap-stage"
-            data-stage="songs"
-            aria-label="My Songs"
-          >
-            <div className="profile-section workspace-stage-panel">
-              <div
-                className={`board-section-separator workspace-stage-header ${mobileSearchOpen || Boolean(songSearch) ? 'search-open' : ''}`}
-                data-guide="workspace.songs-heading"
-              >
-                <div className="board-section-left">
-                  <span className="market-stage-num">01</span>
-                  <Lock size={12} />
-                  <span className="profile-section-title">MY SONGS</span>
-                  <span className="board-section-badge">{filteredSortedFamilies.length}</span>
-                </div>
+          <div className="profile-section workspace-stage-panel">
+            <div
+              className={`board-section-separator workspace-stage-header ${mobileSearchOpen || Boolean(songSearch) ? 'search-open' : ''}`}
+              data-guide="workspace.songs-heading"
+            >
+              <div className="board-section-left">
+                <span className="market-stage-num">01</span>
+                <Lock size={12} />
+                <span className="profile-section-title">MY SONGS</span>
+                <span className="board-section-badge">{activeFolderEntries.length}</span>
+              </div>
 
-                {workspaceFamilies.length > 0 && (
+              {hasAnyWorkspaceContent && (
+                <div
+                  className="board-section-actions profile-header-controls"
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  {/* Expandable Search */}
                   <div
-                    className="board-section-actions profile-header-controls"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => e.stopPropagation()}
+                    className={`profile-header-search ${mobileSearchOpen || Boolean(songSearch) ? 'expanded' : ''}`}
                   >
-                    {/* Expandable Search */}
-                    <div
-                      className={`profile-header-search ${mobileSearchOpen || Boolean(songSearch) ? 'expanded' : ''}`}
+                    <button
+                      type="button"
+                      className="profile-header-search-toggle"
+                      onClick={() => {
+                        setMobileSearchOpen((prev) => {
+                          const next = !prev;
+                          if (next) setTimeout(() => searchInputRef.current?.focus(), 0);
+                          return next;
+                        });
+                      }}
+                      aria-label="Search tracks"
                     >
+                      <Search size={12} />
+                    </button>
+                    <input
+                      ref={searchInputRef}
+                      type="text"
+                      className="profile-header-search-input"
+                      placeholder="Search tracks..."
+                      value={songSearch}
+                      onChange={(e) => setSongSearch(e.target.value)}
+                    />
+                    {(songSearch || mobileSearchOpen) && (
                       <button
                         type="button"
-                        className="profile-header-search-toggle"
+                        className="profile-header-search-clear"
                         onClick={() => {
-                          setMobileSearchOpen((prev) => {
-                            const next = !prev;
-                            if (next) {
-                              setTimeout(() => searchInputRef.current?.focus(), 0);
-                            }
-                            return next;
-                          });
+                          setSongSearch('');
+                          setMobileSearchOpen(false);
                         }}
-                        aria-label="Search tracks"
+                        aria-label="Clear search"
                       >
-                        <Search size={12} />
+                        <X size={11} />
                       </button>
-                      <input
-                        ref={searchInputRef}
-                        type="text"
-                        className="profile-header-search-input"
-                        placeholder="Search drafts..."
-                        value={songSearch}
-                        onChange={(e) => setSongSearch(e.target.value)}
-                      />
-                      {(songSearch || mobileSearchOpen) && (
-                        <button
-                          type="button"
-                          className="profile-header-search-clear"
-                          onClick={() => {
-                            setSongSearch('');
-                            setMobileSearchOpen(false);
-                          }}
-                          aria-label="Clear search"
-                        >
-                          <X size={11} />
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Mobile Collections Filter Dropdown (shown in Columns view on mobile) */}
-                    {finderView === 'columns' && (
-                      <div className="market-view-select-wrap profile-mobile-col-filter">
-                        <button
-                          ref={columnFolderRef}
-                          type="button"
-                          className={`profile-header-trigger ${columnFolderDropdownOpen ? 'open' : ''}`}
-                          onClick={() => {
-                            setViewDropdownOpen(false);
-                            setSortDropdownOpen(false);
-                            setColumnFolderDropdownOpen((prev) => !prev);
-                          }}
-                          aria-haspopup="listbox"
-                          aria-expanded={columnFolderDropdownOpen}
-                          aria-label="Filter collection folder"
-                        >
-                          {columnFolder === 'all' ? (
-                            <Folder size={12} />
-                          ) : columnFolder === 'multi' ? (
-                            <GitBranch size={12} />
-                          ) : columnFolder === 'unassigned' ? (
-                            <Music size={12} />
-                          ) : (
-                            <Disc3 size={12} />
-                          )}
-                          <span className="profile-dropdown-label">
-                            {columnFolder === 'all'
-                              ? 'ALL DRAFTS'
-                              : columnFolder === 'multi'
-                                ? 'MULTI-VERSION'
-                                : columnFolder === 'unassigned'
-                                  ? 'UNASSIGNED'
-                                  : (() => {
-                                    const albId = columnFolder.replace('album:', '');
-                                    const alb = albums.find((a) => a.id === albId);
-                                    return alb ? alb.title.toUpperCase() : 'COLLECTION';
-                                  })()}
-                          </span>
-                          <ChevronDown size={11} className="market-popover-chevron" />
-                        </button>
-
-                        <Popover
-                          open={columnFolderDropdownOpen}
-                          onClose={() => setColumnFolderDropdownOpen(false)}
-                          anchorRef={columnFolderRef}
-                          placement="bottom"
-                          align="start"
-                          mobileSheet
-                          sheetTitle="COLLECTION"
-                          className="market-popover-menu profile-header-popover"
-                          role="listbox"
-                          ariaLabel="Filter collection folder"
-                        >
-                          <div className="market-popover-list">
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={columnFolder === 'all'}
-                              className={`market-popover-option ${columnFolder === 'all' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setColumnFolder('all');
-                                setColumnFolderDropdownOpen(false);
-                              }}
-                            >
-                              <Folder size={12} />
-                              <span>ALL DRAFTS ({workspaceFamilies.length})</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={columnFolder === 'multi'}
-                              className={`market-popover-option ${columnFolder === 'multi' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setColumnFolder('multi');
-                                setColumnFolderDropdownOpen(false);
-                              }}
-                            >
-                              <GitBranch size={12} />
-                              <span>
-                                MULTI-VERSION ({workspaceFamilies.filter((v) => v.length > 1).length})
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={columnFolder === 'unassigned'}
-                              className={`market-popover-option ${columnFolder === 'unassigned' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setColumnFolder('unassigned');
-                                setColumnFolderDropdownOpen(false);
-                              }}
-                            >
-                              <Music size={12} />
-                              <span>
-                                UNASSIGNED (
-                                {
-                                  workspaceFamilies.filter((v) => {
-                                    const f = v[0].family ?? v[0].id;
-                                    const h = v.find((s) => s.id === selected[f]) ?? v[0];
-                                    return !h.album_id;
-                                  }).length
-                                }
-                                )
-                              </span>
-                            </button>
-                            {albums.map((alb) => {
-                              const folderKey = `album:${alb.id}`;
-                              const count = workspaceFamilies.filter((v) => {
-                                const f = v[0].family ?? v[0].id;
-                                const h = v.find((s) => s.id === selected[f]) ?? v[0];
-                                return h.album_id === alb.id;
-                              }).length;
-                              return (
-                                <button
-                                  key={alb.id}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={columnFolder === folderKey}
-                                  className={`market-popover-option ${columnFolder === folderKey ? 'selected' : ''}`}
-                                  onClick={() => {
-                                    setColumnFolder(folderKey);
-                                    setColumnFolderDropdownOpen(false);
-                                  }}
-                                >
-                                  <Disc3 size={12} />
-                                  <span>
-                                    {alb.title} ({count})
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </Popover>
-                      </div>
                     )}
+                  </div>
 
-                    {/* Desktop Segmented macOS Finder View Switcher (GRID | LIST | COLUMNS) */}
-                    <div className="finder-segmented-bar" role="group" aria-label="Finder view mode">
-                      <Tooltip title="Icon Grid View" position="top">
+                  {/* Mobile Collection Sheet Trigger (with visible label!) */}
+                  <div className="market-view-select-wrap profile-mobile-col-filter">
+                    <button
+                      ref={columnFolderRef}
+                      type="button"
+                      className={`profile-header-trigger ${columnFolderDropdownOpen ? 'open' : ''}`}
+                      onClick={() => {
+                        setSortDropdownOpen(false);
+                        setColumnFolderDropdownOpen((prev) => !prev);
+                      }}
+                      aria-haspopup="listbox"
+                      aria-expanded={columnFolderDropdownOpen}
+                      aria-label="Filter collection folder"
+                    >
+                      {columnFolder === 'all' ? (
+                        <Folder size={12} />
+                      ) : columnFolder === 'multi' ? (
+                        <GitBranch size={12} />
+                      ) : columnFolder === 'unassigned' ? (
+                        <Music size={12} />
+                      ) : columnFolder === 'licenses' ? (
+                        <KeyRound size={12} />
+                      ) : (
+                        <Disc3 size={12} />
+                      )}
+                      <span className="profile-dropdown-label">{activeFolderLabel}</span>
+                      <ChevronDown size={11} className="market-popover-chevron" />
+                    </button>
+
+                    <Popover
+                      open={columnFolderDropdownOpen}
+                      onClose={() => setColumnFolderDropdownOpen(false)}
+                      anchorRef={columnFolderRef}
+                      placement="bottom"
+                      align="start"
+                      mobileSheet
+                      sheetTitle="COLLECTIONS"
+                      className="market-popover-menu profile-header-popover"
+                      role="listbox"
+                      ariaLabel="Filter collection folder"
+                    >
+                      <div className="market-popover-list">
                         <button
                           type="button"
-                          className={`finder-segmented-btn ${finderView === 'grid' ? 'active' : ''}`}
-                          onClick={() => setFinderView('grid')}
+                          role="option"
+                          aria-selected={columnFolder === 'all'}
+                          className={`market-popover-option ${columnFolder === 'all' ? 'selected' : ''}`}
+                          onClick={() => {
+                            setColumnFolder('all');
+                            setColumnFolderDropdownOpen(false);
+                          }}
                         >
-                          <LayoutGrid size={11} />
-                          <span>GRID</span>
+                          <Folder size={12} />
+                          <span>ALL DRAFTS ({workspaceFamilies.length})</span>
                         </button>
-                      </Tooltip>
-                      <Tooltip title="Ledger List View" position="top">
                         <button
                           type="button"
-                          className={`finder-segmented-btn ${finderView === 'list' ? 'active' : ''}`}
-                          onClick={() => setFinderView('list')}
+                          role="option"
+                          aria-selected={columnFolder === 'unassigned'}
+                          className={`market-popover-option ${columnFolder === 'unassigned' ? 'selected' : ''}`}
+                          onClick={() => {
+                            setColumnFolder('unassigned');
+                            setColumnFolderDropdownOpen(false);
+                          }}
                         >
-                          <List size={11} />
-                          <span>LIST</span>
+                          <Music size={12} />
+                          <span>UNASSIGNED ({unassignedCount})</span>
                         </button>
-                      </Tooltip>
-                      <Tooltip title="Miller Column Browser" position="top">
                         <button
                           type="button"
-                          className={`finder-segmented-btn ${finderView === 'columns' ? 'active' : ''}`}
-                          onClick={() => setFinderView('columns')}
+                          role="option"
+                          aria-selected={columnFolder === 'multi'}
+                          className={`market-popover-option ${columnFolder === 'multi' ? 'selected' : ''}`}
+                          onClick={() => {
+                            setColumnFolder('multi');
+                            setColumnFolderDropdownOpen(false);
+                          }}
                         >
-                          <Columns3 size={11} />
-                          <span>COLUMNS</span>
+                          <GitBranch size={12} />
+                          <span>MULTI-VERSION ({multiVersionCount})</span>
                         </button>
-                      </Tooltip>
-                    </div>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={columnFolder === 'licenses'}
+                          className={`market-popover-option ${columnFolder === 'licenses' ? 'selected' : ''}`}
+                          onClick={() => {
+                            setColumnFolder('licenses');
+                            setColumnFolderDropdownOpen(false);
+                          }}
+                        >
+                          <KeyRound size={12} />
+                          <span>LICENSES ({totalLicensesCount})</span>
+                        </button>
+                        {albums.length > 0 && <hr className="profile-menu-divider" />}
+                        {albums.map((alb) => {
+                          const folderKey = `album:${alb.id}`;
+                          const count = resolveAlbumSongs(alb, state.songs).length;
+                          return (
+                            <button
+                              key={alb.id}
+                              type="button"
+                              role="option"
+                              aria-selected={columnFolder === folderKey}
+                              className={`market-popover-option ${columnFolder === folderKey ? 'selected' : ''}`}
+                              onClick={() => {
+                                setColumnFolder(folderKey);
+                                setColumnFolderDropdownOpen(false);
+                              }}
+                            >
+                              <Disc3 size={12} />
+                              <span>
+                                {alb.title} ({count})
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </Popover>
+                  </div>
 
-                    {/* Mobile Finder View Dropdown (GRID | LIST | COLUMNS) */}
-                    <div className="market-view-select-wrap finder-mobile-view-select">
-                      <button
-                        ref={viewDropdownRef}
-                        type="button"
-                        className={`profile-header-trigger ${viewDropdownOpen ? 'open' : ''}`}
-                        onClick={() => {
-                          setSortDropdownOpen(false);
-                          setColumnFolderDropdownOpen(false);
-                          setViewDropdownOpen((prev) => !prev);
-                        }}
-                        aria-haspopup="listbox"
-                        aria-expanded={viewDropdownOpen}
-                        aria-label="Finder view mode"
-                      >
-                        {finderView === 'list' ? (
-                          <List size={12} />
-                        ) : finderView === 'columns' ? (
-                          <Columns3 size={12} />
-                        ) : (
-                          <LayoutGrid size={12} />
-                        )}
-                        <span className="profile-dropdown-label">
-                          {finderView === 'list'
-                            ? 'LIST'
-                            : finderView === 'columns'
-                              ? 'COLUMNS'
-                              : 'GRID'}
-                        </span>
-                        <ChevronDown size={11} className="market-popover-chevron" />
-                      </button>
-
-                      <Popover
-                        open={viewDropdownOpen}
-                        onClose={() => setViewDropdownOpen(false)}
-                        anchorRef={viewDropdownRef}
-                        placement="bottom"
-                        align="end"
-                        mobileSheet
-                        sheetTitle="VIEW MODE"
-                        className="market-popover-menu profile-header-popover"
-                        role="listbox"
-                        ariaLabel="Finder view mode"
-                      >
-                        <div className="market-popover-list">
-                          <button
-                            type="button"
-                            role="option"
-                            aria-selected={finderView === 'grid'}
-                            className={`market-popover-option ${finderView === 'grid' ? 'selected' : ''}`}
-                            onClick={() => {
-                              setFinderView('grid');
-                              setViewDropdownOpen(false);
-                            }}
-                          >
-                            <LayoutGrid size={12} />
-                            <span>GRID</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="option"
-                            aria-selected={finderView === 'list'}
-                            className={`market-popover-option ${finderView === 'list' ? 'selected' : ''}`}
-                            onClick={() => {
-                              setFinderView('list');
-                              setViewDropdownOpen(false);
-                            }}
-                          >
-                            <List size={12} />
-                            <span>LIST</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="option"
-                            aria-selected={finderView === 'columns'}
-                            className={`market-popover-option ${finderView === 'columns' ? 'selected' : ''}`}
-                            onClick={() => {
-                              setFinderView('columns');
-                              setViewDropdownOpen(false);
-                            }}
-                          >
-                            <Columns3 size={12} />
-                            <span>COLUMNS</span>
-                          </button>
-                        </div>
-                      </Popover>
-                    </div>
-
-                    {/* Sort Dropdown (RECENT | BY DATE | ADDED | EDITS) */}
+                  {/* Sort Dropdown */}
+                  {!columnFolder.startsWith('album:') && (
                     <div className="market-view-select-wrap">
                       <button
                         ref={sortDropdownRef}
                         type="button"
                         className={`profile-header-trigger ${sortDropdownOpen ? 'open' : ''}`}
                         onClick={() => {
-                          setViewDropdownOpen(false);
+                          setColumnFolderDropdownOpen(false);
                           setSortDropdownOpen((prev) => !prev);
                         }}
                         aria-haspopup="listbox"
@@ -2512,53 +1813,64 @@ export const Profile: React.FC<Props> = ({
                         </div>
                       </Popover>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
+            </div>
 
-              <div className="profile-section-body workspace-stage-content">
-                {error && originalSongs.length > 0 && <div role="alert">{error}</div>}
+            <div className="profile-section-body workspace-stage-content">
+              {error && originalSongs.length > 0 && (
+                <div className="alert alert-error" role="alert">
+                  {error}
+                </div>
+              )}
+              {(publicSongsError || licensed.error) && columnFolder === 'licenses' && (
+                <div className="alert alert-error" role="alert">
+                  {(publicSongsError || licensed.error)?.message}
+                </div>
+              )}
 
-                {workspaceFamilies.length === 0 ? (
-                  <div className="profile-empty">
-                    <span className="profile-empty-title">
-                      {error
-                        ? 'COULD NOT LOAD SONGS'
-                        : loading || isReconnecting
-                          ? 'LOADING SONGS'
-                          : activeAddress
-                            ? publishedCount > 0
-                              ? 'ALL TRACKS PUBLISHED'
-                              : 'NO DRAFTS YET'
-                            : 'LOGIN OR CONNECT YOUR WALLET'}
-                    </span>
-                    <span className="profile-empty-desc">
-                      {error ??
-                        (loading || isReconnecting
-                          ? 'Loading your workspace…'
-                          : activeAddress
-                            ? publishedCount > 0
-                              ? 'Your published releases and royalties are in the EARN tab.'
-                              : 'Create a track in Studio to start organizing your private workspace.'
-                            : 'Connect your account to access your private drafts.')}
-                    </span>
-                    {publishedCount > 0 && (
-                      <Button variant="secondary" size="xs" onClick={() => setActiveTab('earn')}>
-                        <TrendingUp size={11} />
-                        <span>OPEN EARN ({publishedCount})</span>
-                      </Button>
-                    )}
-                  </div>
-                ) : filteredSortedFamilies.length === 0 && finderView !== 'columns' ? (
-                  <div className="profile-empty">
-                    <span className="profile-empty-title">NO MATCHING DRAFTS</span>
-                  </div>
-                ) : finderView === 'columns' ? (
-                  /* macOS Finder 3-Pane Miller Column Browser */
-                  <div className="finder-columns-browser">
-                    {/* Column 1: Collections & Smart Folders */}
-                    <div className="finder-col-pane finder-col-folders">
-                      <div className="finder-col-header">COLLECTIONS</div>
+              {!hasAnyWorkspaceContent ? (
+                <div className="profile-empty">
+                  <span className="profile-empty-title">
+                    {error
+                      ? 'COULD NOT LOAD SONGS'
+                      : loading || isReconnecting
+                        ? 'LOADING SONGS'
+                        : activeAddress
+                          ? publishedSongsList.length > 0
+                            ? 'ALL TRACKS PUBLISHED'
+                            : 'NO DRAFTS YET'
+                          : 'LOGIN OR CONNECT YOUR WALLET'}
+                  </span>
+                  <span className="profile-empty-desc">
+                    {error ??
+                      (loading || isReconnecting
+                        ? 'Loading your workspace…'
+                        : activeAddress
+                          ? publishedSongsList.length > 0
+                            ? 'View your published releases and royalties in Dashboard.'
+                            : 'Create a track in Studio to start organizing your private workspace.'
+                          : 'Connect your account to access your private drafts.')}
+                  </span>
+                  {publishedSongsList.length > 0 && onNavigate && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => onNavigate('dashboard')}
+                    >
+                      <BarChart3 size={11} />
+                      <span>OPEN DASHBOARD ({publishedSongsList.length})</span>
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                /* Unified 3-Pane Columns Browser (COLLECTIONS | TRACKS | INSPECTOR) */
+                <div className="finder-columns-browser">
+                  {/* Column 1: COLLECTIONS */}
+                  <div className="finder-col-pane finder-col-folders">
+                    <div className="finder-col-header">COLLECTIONS</div>
+                    <div className="finder-col-smart-folders">
                       <button
                         type="button"
                         className={`finder-col-item ${columnFolder === 'all' ? 'selected' : ''}`}
@@ -2570,386 +1882,304 @@ export const Profile: React.FC<Props> = ({
                       </button>
                       <button
                         type="button"
-                        className={`finder-col-item ${columnFolder === 'multi' ? 'selected' : ''}`}
-                        onClick={() => setColumnFolder('multi')}
-                      >
-                        <GitBranch size={13} />
-                        <span className="finder-col-title">Multi-Version</span>
-                        <span className="finder-col-versions-pill">
-                          {workspaceFamilies.filter((v) => v.length > 1).length}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
                         className={`finder-col-item ${columnFolder === 'unassigned' ? 'selected' : ''}`}
                         onClick={() => setColumnFolder('unassigned')}
                       >
                         <Music size={13} />
                         <span className="finder-col-title">Unassigned</span>
-                        <span className="finder-col-versions-pill">
-                          {
-                            workspaceFamilies.filter((v) => {
-                              const f = v[0].family ?? v[0].id;
-                              const h = v.find((s) => s.id === selected[f]) ?? v[0];
-                              return !h.album_id;
-                            }).length
-                          }
-                        </span>
+                        <span className="finder-col-versions-pill">{unassignedCount}</span>
                       </button>
-                      {albums.map((alb) => {
-                        const folderKey = `album:${alb.id}`;
-                        const count = workspaceFamilies.filter((v) => {
-                          const f = v[0].family ?? v[0].id;
-                          const h = v.find((s) => s.id === selected[f]) ?? v[0];
-                          return h.album_id === alb.id;
-                        }).length;
-                        return (
-                          <button
-                            key={alb.id}
-                            type="button"
-                            className={`finder-col-item ${columnFolder === folderKey ? 'selected' : ''}`}
-                            onClick={() => setColumnFolder(folderKey)}
-                          >
-                            <Disc3 size={13} />
-                            <span className="finder-col-title">{alb.title}</span>
-                            <span className="finder-col-versions-pill">{count}</span>
-                          </button>
-                        );
-                      })}
+                      <button
+                        type="button"
+                        className={`finder-col-item ${columnFolder === 'multi' ? 'selected' : ''}`}
+                        onClick={() => setColumnFolder('multi')}
+                      >
+                        <GitBranch size={13} />
+                        <span className="finder-col-title">Multi-Version</span>
+                        <span className="finder-col-versions-pill">{multiVersionCount}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-guide="workspace.licenses-folder"
+                        className={`finder-col-item ${columnFolder === 'licenses' ? 'selected' : ''}`}
+                        onClick={() => setColumnFolder('licenses')}
+                      >
+                        <KeyRound size={13} />
+                        <span className="finder-col-title">Licenses</span>
+                        <span className="finder-col-versions-pill">{totalLicensesCount}</span>
+                      </button>
                     </div>
 
-                    {/* Column 2: Tracks in Folder */}
-                    <div className="finder-col-pane finder-col-tracks">
-                      <div className="finder-col-header">
-                        TRACKS ({filteredSortedFamilies.length})
-                      </div>
-                      {filteredSortedFamilies.length === 0 ? (
-                        <div className="finder-col-empty">No drafts in this folder</div>
-                      ) : (
-                        filteredSortedFamilies.map((versions) => {
-                          const famKey = versions[0].family ?? versions[0].id;
-                          const isSelectedFam =
-                            (inspectedFamily?.[0]?.family ?? inspectedFamily?.[0]?.id) === famKey;
-                          return (
-                            <Fragment key={famKey}>
-                              {renderDraftItem(versions, true, 'columns', false)}
-                              {isSelectedFam && (
-                                <div className="finder-mobile-inline-inspector">
-                                  {renderDraftItem(versions, true, 'grid', false)}
-                                </div>
-                              )}
-                            </Fragment>
-                          );
-                        })
-                      )}
-                    </div>
-
-                    {/* Column 3: Inspector Pane (Desktop) */}
-                    <div className="finder-col-pane finder-inspector-pane">
-                      <div className="finder-col-header">HIGHLIGHT</div>
-                      {!inspectedFamily ? (
-                        <div className="finder-col-empty">Select a draft to inspect</div>
-                      ) : (
-                        <div className="finder-inspector-body">
-                          {renderDraftItem(inspectedFamily, true, 'grid', false)}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ) : finderView === 'list' ? (
-                  /* macOS Finder List View */
-                  <div className="finder-list-table" role="table" aria-label="Workspace drafts">
-                    <div className="finder-list-header" role="row">
-                      <div className="finder-list-th finder-cell-main" role="columnheader">
-                        TITLE
-                      </div>
-                      <div className="finder-list-th finder-cell-album" role="columnheader">
-                        ALBUM
-                      </div>
-                      <div className="finder-list-th finder-cell-genre" role="columnheader">
-                        GENRE
-                      </div>
-                      <div className="finder-list-th finder-cell-duration" role="columnheader">
-                        TIME
-                      </div>
-                      <div className="finder-list-th finder-cell-date" role="columnheader">
-                        MODIFIED
-                      </div>
-                      <div className="finder-list-th finder-cell-actions" role="columnheader">
-                        ACTIONS
-                      </div>
-                    </div>
-                    <div className="finder-list-body" role="rowgroup">
-                      {filteredSortedFamilies.map((versions) =>
-                        renderDraftItem(versions, true, 'list', false)
-                      )}
-                    </div>
-                  </div>
-                ) : songSort === 'date' ? (
-                  <div className="profile-horizons-stack">
-                    {horizonFolds.map((horizon) => {
-                      const isHorizonCollapsed = Boolean(collapsedHorizons[horizon.key]);
-                      const horizonEdits = horizon.families.reduce(
-                        (sum, v) => sum + Math.max(0, v.length - 1),
-                        0
-                      );
-                      return (
-                        <div key={horizon.key} className="profile-horizon-group">
-                          <button
-                            type="button"
-                            className={`profile-horizon-header ${isHorizonCollapsed ? 'collapsed' : ''}`}
-                            onClick={() =>
-                              setCollapsedHorizons((prev) => ({
-                                ...prev,
-                                [horizon.key]: !prev[horizon.key],
-                              }))
-                            }
-                            aria-expanded={!isHorizonCollapsed}
-                          >
-                            <ChevronDown size={12} className="board-section-chevron" />
-                            <span className="profile-horizon-label">{horizon.label}</span>
-                            <span className="board-section-badge">{horizon.families.length}</span>
-                            {horizonEdits > 0 && (
-                              <span className="profile-horizon-edits-badge">
-                                <GitBranch size={10} />
-                                <span>{horizonEdits}</span>
+                    {albums.length > 0 && (
+                      <>
+                        <div className="finder-col-subheader">
+                          <span>ALBUMS ({albums.length})</span>
+                          {folderAlbumsTotalPages > 1 && (
+                            <div className="market-page-stepper">
+                              <button
+                                type="button"
+                                className="market-stepper-btn"
+                                disabled={clampedFolderAlbumsPage <= 0}
+                                onClick={() => setFolderAlbumsPage((p) => Math.max(0, p - 1))}
+                                aria-label="Previous albums"
+                              >
+                                <ChevronLeft size={11} />
+                              </button>
+                              <span className="market-stepper-label">
+                                {clampedFolderAlbumsPage + 1}/{folderAlbumsTotalPages}
                               </span>
-                            )}
-                          </button>
-
-                          {!isHorizonCollapsed && (
-                            <div className="market-grid">
-                              {horizon.families.map((versions) =>
-                                renderDraftItem(versions, true, 'grid', false)
-                              )}
+                              <button
+                                type="button"
+                                className="market-stepper-btn"
+                                disabled={clampedFolderAlbumsPage >= folderAlbumsTotalPages - 1}
+                                onClick={() =>
+                                  setFolderAlbumsPage((p) =>
+                                    Math.min(folderAlbumsTotalPages - 1, p + 1),
+                                  )
+                                }
+                                aria-label="Next albums"
+                              >
+                                <ChevronRight size={11} />
+                              </button>
                             </div>
                           )}
                         </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="market-grid">
-                    {filteredSortedFamilies.map((versions) =>
-                      renderDraftItem(versions, true, 'grid', false)
+                        <div ref={foldersAlbumsRef} className="finder-col-albums-list">
+                          {visibleFolderAlbums.map((alb) => {
+                            const folderKey = `album:${alb.id}`;
+                            const count = resolveAlbumSongs(alb, state.songs).length;
+                            return (
+                              <button
+                                key={alb.id}
+                                type="button"
+                                className={`finder-col-item ${columnFolder === folderKey ? 'selected' : ''}`}
+                                onClick={() => setColumnFolder(folderKey)}
+                              >
+                                <Disc3 size={13} />
+                                <span className="finder-col-title">{alb.title}</span>
+                                <span className="finder-col-versions-pill">{count}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
                     )}
                   </div>
-                )}
 
-                {hasMoreSongs && (
-                  <div className="profile-load-more-row">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={handleLoadMoreSongs}
-                      disabled={loadingMoreSongs}
-                    >
-                      {loadingMoreSongs ? 'LOADING…' : 'LOAD MORE'}
-                    </Button>
-                  </div>
-                )}
-              </div>
+                  {/* Column 2: Paginated TRACKS (zero vertical scrollbar) */}
+                  <div className="finder-col-pane finder-col-tracks">
+                    <div className="finder-col-header">
+                      <span>
+                        {columnFolder.startsWith('album:')
+                          ? `${activeFolderLabel} (${activeFolderEntries.length})`
+                          : `TRACKS (${activeFolderEntries.length})`}
+                      </span>
+                      <div className="finder-col-header-right">
+                        {hasMoreSongs && (
+                          <button
+                            type="button"
+                            className="finder-col-load-more-btn"
+                            onClick={() => void handleLoadMoreSongs()}
+                            disabled={loadingMoreSongs}
+                          >
+                            {loadingMoreSongs ? '…' : '+ MORE'}
+                          </button>
+                        )}
+                        {tracksTotalPages > 1 && (
+                          <div className="market-page-stepper">
+                            <button
+                              type="button"
+                              className="market-stepper-btn"
+                              disabled={clampedTracksPage <= 0}
+                              onClick={() => setTracksPage((p) => Math.max(0, p - 1))}
+                              aria-label="Previous tracks page"
+                            >
+                              <ChevronLeft size={11} />
+                            </button>
+                            <span className="market-stepper-label">
+                              {clampedTracksPage + 1}/{tracksTotalPages}
+                            </span>
+                            <button
+                              type="button"
+                              className="market-stepper-btn"
+                              disabled={clampedTracksPage >= tracksTotalPages - 1}
+                              onClick={() =>
+                                setTracksPage((p) => Math.min(tracksTotalPages - 1, p + 1))
+                              }
+                              aria-label="Next tracks page"
+                            >
+                              <ChevronRight size={11} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
 
-              <button
-                type="button"
-                className="market-stage-peek-cue"
-                onClick={() => scrollToWorkspaceStage('licenses')}
-              >
-                <span className="market-stage-peek-num">02 //</span>
-                <span className="market-stage-peek-label">
-                  MY LICENSES ({totalLicensesCount})
-                </span>
-                <ChevronDown size={11} />
-              </button>
-            </div>
-          </section>
-
-          {/* STAGE 02: MY LICENSES (Licenses & Remixes) */}
-          <section
-            ref={stageLicensesRef}
-            className="workspace-snap-stage"
-            data-stage="licenses"
-            aria-label="My Licenses"
-          >
-            <div className="profile-section workspace-stage-panel">
-              <div
-                className="board-section-separator workspace-stage-header"
-                data-guide="workspace.licenses-heading"
-              >
-                <div className="board-section-left">
-                  <span className="market-stage-num">02</span>
-                  <KeyRound size={12} />
-                  <span className="profile-section-title">MY LICENSES</span>
-                  <span className="board-section-badge">{totalLicensesCount}</span>
-                </div>
-
-                {totalLicensesCount > 0 && (
-                  <div
-                    className="board-section-actions profile-header-controls"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => e.stopPropagation()}
-                  >
-                    <div className={`profile-header-search ${licenseSearchOpen || Boolean(licenseSearch) ? 'expanded' : ''}`}>
-                      <button
-                        type="button"
-                        className="profile-header-search-toggle"
-                        onClick={() => {
-                          setLicenseSearchOpen((prev) => {
-                            const next = !prev;
-                            if (next) {
-                              setTimeout(() => licenseSearchInputRef.current?.focus(), 0);
-                            }
-                            return next;
-                          });
-                        }}
-                        aria-label="Search licenses"
-                      >
-                        <Search size={12} />
-                      </button>
-                      <input
-                        ref={licenseSearchInputRef}
-                        type="text"
-                        className="profile-header-search-input"
-                        placeholder="Search licenses..."
-                        value={licenseSearch}
-                        onChange={(e) => setLicenseSearch(e.target.value)}
-                      />
-                      {(licenseSearch || licenseSearchOpen) && (
-                        <button
-                          type="button"
-                          className="profile-header-search-clear"
-                          onClick={() => {
-                            setLicenseSearch('');
-                            setLicenseSearchOpen(false);
-                          }}
-                          aria-label="Clear search"
-                        >
-                          <X size={11} />
-                        </button>
+                    <div ref={tracksListRef} className="finder-col-tracks-list">
+                      {activeFolderEntries.length === 0 ? (
+                        <div className="finder-col-empty">
+                          {columnFolder === 'licenses'
+                            ? licensed.loading
+                              ? 'Loading licenses…'
+                              : 'No licensed tracks yet'
+                            : columnFolder.startsWith('album:')
+                              ? 'No tracks in this album yet'
+                              : 'No matching tracks'}
+                        </div>
+                      ) : (
+                        visibleTrackEntries.map((entry) => (
+                          <Draft key={entry.key} {...buildEntryProps(entry)} />
+                        ))
                       )}
                     </div>
-                  </div>
-                )}
-              </div>
 
-              <div className="profile-section-body workspace-stage-content">
-                {(publicSongsError || licensed.error) && (
-                  <div role="alert">{(publicSongsError || licensed.error)?.message}</div>
-                )}
-                {totalLicensesCount === 0 ? (
-                  <div className="profile-empty">
-                    <span className="profile-empty-title">
-                      {licensed.loading ? 'LOADING LICENSES…' : 'NO LICENSES PURCHASED'}
-                    </span>
-                    <span className="profile-empty-desc">
-                      {licensed.loading
-                        ? 'Retrieving your on-chain licenses…'
-                        : 'Licenses you purchase in the Market will appear here for remixing and stem extraction.'}
-                    </span>
-                  </div>
-                ) : filteredRemixSongs.length === 0 &&
-                  filteredUnforkedLicensedSongs.length === 0 ? (
-                  <div className="profile-empty">
-                    <span className="profile-empty-title">NO MATCHING LICENSES</span>
-                  </div>
-                ) : (
-                  <div className="market-grid">
-                    {groupSongs(filteredRemixSongs).map((versions) =>
-                      renderDraftItem(versions, true, 'grid', false)
+                    {/* Mobile / Compact Bottom Stepper when paginated */}
+                    {(tracksTotalPages > 1 || hasMoreSongs) && (
+                      <div className="finder-col-mobile-pager">
+                        {hasMoreSongs && (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => void handleLoadMoreSongs()}
+                            disabled={loadingMoreSongs}
+                          >
+                            {loadingMoreSongs ? 'LOADING…' : 'LOAD MORE'}
+                          </Button>
+                        )}
+                        {tracksTotalPages > 1 && (
+                          <div className="market-page-stepper">
+                            <button
+                              type="button"
+                              className="market-stepper-btn"
+                              disabled={clampedTracksPage <= 0}
+                              onClick={() => setTracksPage((p) => Math.max(0, p - 1))}
+                              aria-label="Previous tracks page"
+                            >
+                              <ChevronLeft size={12} />
+                            </button>
+                            <span className="market-stepper-label">
+                              {clampedTracksPage + 1}/{tracksTotalPages}
+                            </span>
+                            <button
+                              type="button"
+                              className="market-stepper-btn"
+                              disabled={clampedTracksPage >= tracksTotalPages - 1}
+                              onClick={() =>
+                                setTracksPage((p) => Math.min(tracksTotalPages - 1, p + 1))
+                              }
+                              aria-label="Next tracks page"
+                            >
+                              <ChevronRight size={12} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
-                    {groupSongs(filteredUnforkedLicensedSongs).map((versions) =>
-                      renderDraftItem(versions, false, 'grid', true)
-                    )}
                   </div>
-                )}
-              </div>
 
-              <button
-                type="button"
-                className="market-stage-peek-cue"
-                onClick={() => scrollToWorkspaceStage('catalog')}
-              >
-                <span className="market-stage-peek-num">03 //</span>
-                <span className="market-stage-peek-label">
-                  CATALOG ({albums.length + myPlaylists.length + voices.length})
-                </span>
-                <ChevronDown size={11} />
-              </button>
+                  {/* Column 3: Compact Desktop INSPECTOR */}
+                  <div className="finder-col-pane finder-inspector-pane">
+                    <div className="finder-col-header">INSPECTOR</div>
+                    {!inspectedEntry ? (
+                      <div className="finder-col-empty">Select a track to inspect</div>
+                    ) : (
+                      <div className="finder-inspector-body">
+                        <DraftInspector {...buildEntryProps(inspectedEntry)} />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
-          </section>
 
-          {/* CATALOG (3-Column Studio Rack: Albums, Playlists, Voices) */}
-          <section
-            ref={stageCatalogRef}
-            className="workspace-snap-stage"
-            data-stage="catalog"
-            aria-label="Catalog and Voices"
-          >
-            <div className="profile-section workspace-stage-panel workspace-catalog-stage">
-              <div className="board-section-separator workspace-stage-header">
-                <div className="board-section-left">
-                  <span className="market-stage-num">03</span>
-                  <Layers size={12} />
-                  <span className="profile-section-title">CATALOG</span>
-                  <span className="board-section-badge">
-                    {albums.length + myPlaylists.length + voices.length}
-                  </span>
-                </div>
+            <button
+              type="button"
+              className="market-stage-peek-cue"
+              onClick={() => scrollToWorkspaceStage('library')}
+            >
+              <span className="market-stage-peek-num">02 //</span>
+              <span className="market-stage-peek-label">
+                LIBRARY ({albums.length + myPlaylists.length + voices.length})
+              </span>
+              <ChevronDown size={11} />
+            </button>
+          </div>
+        </section>
 
-                {/* Mobile Sub-Tab Switcher for 3-Column Studio Rack */}
-                <div
-                  className="market-pulse-mobile-tabs workspace-catalog-mobile-tabs"
-                  role="tablist"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={catalogMobileTab === 'albums'}
-                    aria-label={`Albums (${albums.length})`}
-                    className={`market-pulse-mobile-tab ${catalogMobileTab === 'albums' ? 'active' : ''}`}
-                    onClick={() => setCatalogMobileTab('albums')}
-                  >
-                    <Disc3 size={11} />
-                    <span className="workspace-catalog-tab-label">ALBUMS ({albums.length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={catalogMobileTab === 'playlists'}
-                    aria-label={`Playlists (${myPlaylists.length})`}
-                    className={`market-pulse-mobile-tab ${catalogMobileTab === 'playlists' ? 'active' : ''}`}
-                    onClick={() => setCatalogMobileTab('playlists')}
-                  >
-                    <ListMusic size={11} />
-                    <span className="workspace-catalog-tab-label">PLAYLISTS ({myPlaylists.length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={catalogMobileTab === 'voices'}
-                    aria-label={`Voices (${voices.length})`}
-                    className={`market-pulse-mobile-tab ${catalogMobileTab === 'voices' ? 'active' : ''}`}
-                    onClick={() => setCatalogMobileTab('voices')}
-                  >
-                    <Mic2 size={11} />
-                    <span className="workspace-catalog-tab-label">VOICES ({voices.length})</span>
-                  </button>
-                </div>
+        {/* STAGE 02: 02 LIBRARY (Paginated Albums | Playlists | Voices + Modal Tracklists) */}
+        <section
+          ref={stageLibraryRef}
+          className="workspace-snap-stage"
+          data-stage="library"
+          aria-label="Library and Voices"
+        >
+          <div className="profile-section workspace-stage-panel workspace-library-stage">
+            <div className="board-section-separator workspace-stage-header">
+              <div className="board-section-left">
+                <span className="market-stage-num">02</span>
+                <Layers size={12} />
+                <span className="profile-section-title">LIBRARY</span>
+                <span className="board-section-badge">
+                  {albums.length + myPlaylists.length + voices.length}
+                </span>
               </div>
 
-              <div className="workspace-catalog-rack">
-                {/* COLUMN 1: MY ALBUMS */}
-                <div
-                  className={`workspace-rack-col ${catalogMobileTab === 'albums' ? 'mobile-active' : ''}`}
+              {/* Mobile Sub-Tab Switcher with Always-Visible Concise Labels */}
+              <div
+                className="market-pulse-mobile-tabs workspace-library-mobile-tabs"
+                role="tablist"
+                aria-label="Library sections"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={libraryMobileTab === 'albums'}
+                  aria-label={`Albums (${albums.length})`}
+                  className={`market-pulse-mobile-tab ${libraryMobileTab === 'albums' ? 'active' : ''}`}
+                  onClick={() => setLibraryMobileTab('albums')}
                 >
-                  <div className="workspace-rack-header" data-guide="workspace.albums-heading">
-                    <div className="workspace-rack-title">
-                      <Disc3 size={12} />
-                      <span>MY ALBUMS</span>
-                      <span className="board-section-badge">{albums.length}</span>
-                    </div>
+                  <Disc3 size={11} />
+                  <span className="workspace-library-tab-label">ALBUMS</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={libraryMobileTab === 'playlists'}
+                  aria-label={`Playlists (${myPlaylists.length})`}
+                  className={`market-pulse-mobile-tab ${libraryMobileTab === 'playlists' ? 'active' : ''}`}
+                  onClick={() => setLibraryMobileTab('playlists')}
+                >
+                  <ListMusic size={11} />
+                  <span className="workspace-library-tab-label">PLAYLISTS</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={libraryMobileTab === 'voices'}
+                  aria-label={`Voices (${voices.length})`}
+                  className={`market-pulse-mobile-tab ${libraryMobileTab === 'voices' ? 'active' : ''}`}
+                  onClick={() => setLibraryMobileTab('voices')}
+                >
+                  <Mic2 size={11} />
+                  <span className="workspace-library-tab-label">VOICES</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="workspace-library-rack">
+              {/* COLUMN 1: MY ALBUMS */}
+              <div
+                className={`workspace-rack-col ${libraryMobileTab === 'albums' ? 'mobile-active' : ''}`}
+              >
+                <div className="workspace-rack-header" data-guide="workspace.albums-heading">
+                  <div className="workspace-rack-title">
+                    <Disc3 size={12} />
+                    <span>MY ALBUMS</span>
+                    <span className="board-section-badge">{albums.length}</span>
+                  </div>
+                  <div className="profile-header-controls">
                     {activeAddress && (
-                      <Tooltip title="Create Album in Album Studio">
+                      <Tooltip title="New Album">
                         <button
                           type="button"
                           className="profile-header-icon-btn"
@@ -2963,295 +2193,272 @@ export const Profile: React.FC<Props> = ({
                         </button>
                       </Tooltip>
                     )}
-                  </div>
-
-                  <div className="workspace-rack-body">
-                    {loadingAlbums ? (
-                      <div className="profile-empty">
-                        <span className="profile-empty-title">LOADING ALBUMS...</span>
-                      </div>
-                    ) : albums.length === 0 ? (
-                      <div className="profile-empty">
-                        <span className="profile-empty-title">NO ALBUMS CREATED YET</span>
-                        <span className="profile-empty-desc">
-                          Bundle tracks with AI cover art, liner notes, and visual booklet plates.
+                    {albumsTotalPages > 1 && (
+                      <div className="market-page-stepper">
+                        <button
+                          type="button"
+                          className="market-stepper-btn"
+                          disabled={clampedAlbumsPage <= 0}
+                          onClick={() => setAlbumsPage((p) => Math.max(0, p - 1))}
+                          aria-label="Previous albums page"
+                        >
+                          <ChevronLeft size={12} />
+                        </button>
+                        <span className="market-stepper-label">
+                          {clampedAlbumsPage + 1}/{albumsTotalPages}
                         </span>
-                        {activeAddress && (
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            onClick={() => {
-                              setEditingAlbum(null);
-                              setAlbumStudioOpen(true);
-                            }}
-                          >
-                            <Plus size={11} />
-                            <span>NEW ALBUM</span>
-                          </Button>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="market-grid workspace-rack-grid">
-                        {albums.map((album) => {
-                          const resolvedSongs = state.songs.filter((s) => s.album_id === album.id);
-                          const cover =
-                            album.cover && album.cover.trim() !== ''
-                              ? album.cover
-                              : resolvedSongs[0]?.image || '';
-                          const isExpanded = expandedAlbumId === album.id;
-                          const isPlayingAlb =
-                            state.isPlaying && state.activePlaylistId === album.id;
-                          const isToggling = togglingAlbumId === album.id;
-                          const galleryCount = Array.isArray(album.gallery)
-                            ? album.gallery.length
-                            : 0;
-
-                          return (
-                            <div
-                              key={album.id}
-                              className="market-collection-card"
-                            >
-                              <div
-                                className={`market-collection-media ${!cover ? 'is-logo' : ''}`}
-                                onClick={() => setExpandedAlbumId(isExpanded ? null : album.id)}
-                              >
-                                <img
-                                  src={cover || '/branding/mark.svg'}
-                                  alt={album.title}
-                                  loading="lazy"
-                                  decoding="async"
-                                />
-
-                                <Tooltip
-                                  title={album.public ? 'Public Album' : 'Private Album'}
-                                  description={album.public ? 'Click to make Private' : 'Click to make Public'}
-                                  position="top"
-                                >
-                                  <button
-                                    type="button"
-                                    className={`market-collection-vis-btn ${album.public ? 'public' : 'private'}`}
-                                    disabled={isToggling}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleToggleAlbumPublic(album);
-                                    }}
-                                    aria-label={`Toggle visibility, currently ${album.public ? 'Public' : 'Private'}`}
-                                  >
-                                    {album.public ? <Globe size={11} /> : <Lock size={11} />}
-                                  </button>
-                                </Tooltip>
-
-                                <Tooltip title="Edit Album" description="Cover, concept & tracklist" position="top">
-                                  <button
-                                    type="button"
-                                    className="market-collection-edit-btn"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setEditingAlbum(album);
-                                      setAlbumStudioOpen(true);
-                                    }}
-                                    aria-label={`Edit album ${album.title}`}
-                                  >
-                                    <Pencil size={11} />
-                                  </button>
-                                </Tooltip>
-
-                                <Tooltip title="Delete Album" description="Remove album (tracks kept)" position="top">
-                                  <button
-                                    type="button"
-                                    className="market-collection-delete-btn"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setConfirmDeleteAlbum(album);
-                                    }}
-                                    aria-label={`Delete album ${album.title}`}
-                                  >
-                                    <Trash2 size={11} />
-                                  </button>
-                                </Tooltip>
-
-                                <button
-                                  type="button"
-                                  className={`market-collection-play-btn ${isPlayingAlb ? 'playing' : ''}`}
-                                  disabled={resolvedSongs.length === 0}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handlePlayMyAlbum(album);
-                                  }}
-                                  aria-label={
-                                    isPlayingAlb ? `Pause ${album.title}` : `Play ${album.title}`
-                                  }
-                                >
-                                  {isPlayingAlb ? <Pause size={14} /> : <Play size={14} />}
-                                </button>
-                              </div>
-
-                              <div className="market-collection-body">
-                                <button
-                                  type="button"
-                                  className="profile-album-expand-btn"
-                                  onClick={() => setExpandedAlbumId(isExpanded ? null : album.id)}
-                                  aria-expanded={isExpanded}
-                                >
-                                  <div className="market-collection-title">
-                                    {album.title}
-                                  </div>
-
-                                  <div className="market-collection-meta">
-                                    <Music size={10} />
-                                    <span>{resolvedSongs.length}</span>
-                                    {album.genre && (
-                                      <>
-                                        <span>•</span>
-                                        <GenreBadges
-                                          genres={album.genre
-                                            .split(',')
-                                            .map((g) => g.trim())
-                                            .filter(Boolean)}
-                                        />
-                                      </>
-                                    )}
-                                    {galleryCount > 0 && (
-                                      <>
-                                        <span>•</span>
-                                        <ImageIcon size={10} />
-                                        <span>{galleryCount}</span>
-                                      </>
-                                    )}
-                                    {resolvedSongs.length > 0 && (
-                                      <ChevronDown size={11} className="market-popover-chevron" />
-                                    )}
-                                  </div>
-                                </button>
-
-                                {isExpanded && (
-                                  <div
-                                    className="market-playlist-tracklist"
-                                    onClick={(e) => e.stopPropagation()}
-                                  >
-                                    {(album.description || album.concept) && (
-                                      <div className="album-expanded-concept">
-                                        {album.description || album.concept}
-                                      </div>
-                                    )}
-                                    {resolvedSongs.map((s, idx) => {
-                                      const isPlayingTrack =
-                                        state.isPlaying && state.activeSong?.id === s.id;
-                                      return (
-                                        <div
-                                          key={`${s.id}-${idx}`}
-                                          className="market-playlist-track-row-wrap"
-                                        >
-                                          <button
-                                            type="button"
-                                            className={`market-playlist-track-row ${isPlayingTrack ? 'active' : ''}`}
-                                            onClick={() =>
-                                              void store.playSong(s, resolvedSongs, null, `album:${album.id}`, false, {
-                                                domain: 'album',
-                                                id: `album:${album.id}`,
-                                                label: album.title,
-                                                isPrivate: resolvedSongs.every((item) => !item.public),
-                                              })
-                                            }
-                                          >
-                                            <span className="market-playlist-track-idx">
-                                              {idx + 1}
-                                            </span>
-                                            <span className="market-playlist-track-name">
-                                              {s.title}
-                                            </span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            className="market-playlist-track-remove-btn"
-                                            onClick={() =>
-                                              void handleRemoveAlbumSong(album.id, s.id)
-                                            }
-                                            aria-label={`Remove ${s.title}`}
-                                          >
-                                            <Trash2 size={11} />
-                                          </button>
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
+                        <button
+                          type="button"
+                          className="market-stepper-btn"
+                          disabled={clampedAlbumsPage >= albumsTotalPages - 1}
+                          onClick={() =>
+                            setAlbumsPage((p) => Math.min(albumsTotalPages - 1, p + 1))
+                          }
+                          aria-label="Next albums page"
+                        >
+                          <ChevronRight size={12} />
+                        </button>
                       </div>
                     )}
                   </div>
                 </div>
 
-                {/* COLUMN 2: MY PLAYLISTS */}
-                <div
-                  className={`workspace-rack-col ${catalogMobileTab === 'playlists' ? 'mobile-active' : ''}`}
-                >
-                  <div className="workspace-rack-header">
-                    <div className="workspace-rack-title">
-                      <ListMusic size={12} />
-                      <span>MY PLAYLISTS</span>
-                      <span className="board-section-badge">{myPlaylists.length}</span>
+                <div ref={albumsRackRef} className="workspace-rack-body">
+                  {loadingAlbums ? (
+                    <div className="profile-empty">
+                      <span className="profile-empty-title">LOADING ALBUMS…</span>
                     </div>
-
-                    <div
-                      className="profile-header-controls"
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => e.stopPropagation()}
-                    >
+                  ) : albums.length === 0 ? (
+                    <div className="profile-empty">
+                      <span className="profile-empty-title">NO ALBUMS CREATED YET</span>
+                      <span className="profile-empty-desc">
+                        Group drafts and published singles with custom track ordering and cover art.
+                      </span>
                       {activeAddress && (
-                        <>
-                          {showCreatePlaylistInput ? (
-                            <form
-                              className="profile-header-inline-create"
-                              onSubmit={handleCreatePlaylist}
-                            >
-                              <input
-                                type="text"
-                                className="profile-header-search-input"
-                                placeholder="Playlist title..."
-                                value={newPlaylistName}
-                                onChange={(e) => setNewPlaylistName(e.target.value)}
-                                maxLength={80}
-                                autoFocus
-                              />
-                              <button
-                                type="submit"
-                                className="profile-header-icon-btn primary"
-                                disabled={creatingPlaylist || !newPlaylistName.trim()}
-                                aria-label="Create playlist"
-                              >
-                                <Check size={12} />
-                              </button>
-                              <button
-                                type="button"
-                                className="profile-header-icon-btn"
-                                onClick={() => {
-                                  setShowCreatePlaylistInput(false);
-                                  setNewPlaylistName('');
-                                }}
-                                aria-label="Cancel"
-                              >
-                                <X size={12} />
-                              </button>
-                            </form>
-                          ) : (
-                            <Tooltip title="New Playlist">
-                              <button
-                                type="button"
-                                className="profile-header-icon-btn"
-                                onClick={() => setShowCreatePlaylistInput(true)}
-                                aria-label="New playlist"
-                              >
-                                <Plus size={12} />
-                              </button>
-                            </Tooltip>
-                          )}
-                        </>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => {
+                            setEditingAlbum(null);
+                            setAlbumStudioOpen(true);
+                          }}
+                        >
+                          <Plus size={11} />
+                          <span>NEW ALBUM</span>
+                        </Button>
                       )}
+                    </div>
+                  ) : (
+                    <div className="market-grid workspace-rack-grid">
+                      {visibleAlbums.map((album) => {
+                        const resolvedSongs = resolveAlbumSongs(album, state.songs);
+                        const cover =
+                          album.cover && album.cover.trim() !== ''
+                            ? album.cover
+                            : resolvedSongs[0]?.image || '';
+                        const isPlayingAlb =
+                          state.isPlaying && state.activeContextId === `album:${album.id}`;
+                        const isToggling = togglingAlbumId === album.id;
+                        const galleryCount = Array.isArray(album.gallery)
+                          ? album.gallery.length
+                          : 0;
 
+                        return (
+                          <div key={album.id} className="market-collection-card">
+                            <div
+                              className={`market-collection-media ${!cover ? 'is-logo' : ''}`}
+                              onClick={() => setTracklistModalAlbumId(album.id)}
+                            >
+                              <img
+                                src={cover || '/branding/mark.svg'}
+                                alt={album.title}
+                                loading="lazy"
+                                decoding="async"
+                              />
+
+                              <Tooltip
+                                title={album.public ? 'Public Album' : 'Private Album'}
+                                description={
+                                  album.public ? 'Click to make Private' : 'Click to make Public'
+                                }
+                                position="top"
+                              >
+                                <button
+                                  type="button"
+                                  className={`market-collection-vis-btn ${album.public ? 'public' : 'private'}`}
+                                  disabled={isToggling}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleToggleAlbumPublic(album);
+                                  }}
+                                  aria-label={`Toggle visibility, currently ${album.public ? 'Public' : 'Private'}`}
+                                >
+                                  {album.public ? <Globe size={11} /> : <Lock size={11} />}
+                                </button>
+                              </Tooltip>
+
+                              <Tooltip
+                                title="Edit Album"
+                                description="Cover, concept & track order"
+                                position="top"
+                              >
+                                <button
+                                  type="button"
+                                  className="market-collection-edit-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingAlbum(album);
+                                    setAlbumStudioOpen(true);
+                                  }}
+                                  aria-label={`Edit album ${album.title}`}
+                                >
+                                  <Pencil size={11} />
+                                </button>
+                              </Tooltip>
+
+                              <Tooltip
+                                title="Delete Album"
+                                description="Remove album (tracks kept)"
+                                position="top"
+                              >
+                                <button
+                                  type="button"
+                                  className="market-collection-delete-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeleteAlbum(album);
+                                  }}
+                                  aria-label={`Delete album ${album.title}`}
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </Tooltip>
+
+                              <button
+                                type="button"
+                                className={`market-collection-play-btn ${isPlayingAlb ? 'playing' : ''}`}
+                                disabled={resolvedSongs.length === 0}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePlayMyAlbum(album);
+                                }}
+                                aria-label={
+                                  isPlayingAlb ? `Pause ${album.title}` : `Play ${album.title}`
+                                }
+                              >
+                                {isPlayingAlb ? <Pause size={14} /> : <Play size={14} />}
+                              </button>
+                            </div>
+
+                            <div className="market-collection-body">
+                              <button
+                                type="button"
+                                className="profile-album-expand-btn"
+                                onClick={() => setTracklistModalAlbumId(album.id)}
+                                aria-label={`Open tracklist for ${album.title}`}
+                              >
+                                <div className="market-collection-title">{album.title}</div>
+
+                                <div className="market-collection-meta">
+                                  <Music size={10} />
+                                  <span>{resolvedSongs.length}</span>
+                                  {album.genre && (
+                                    <>
+                                      <span>•</span>
+                                      <GenreBadges
+                                        genres={album.genre
+                                          .split(',')
+                                          .map((g) => g.trim())
+                                          .filter(Boolean)}
+                                      />
+                                    </>
+                                  )}
+                                  {galleryCount > 0 && (
+                                    <>
+                                      <span>•</span>
+                                      <ImageIcon size={10} />
+                                      <span>{galleryCount}</span>
+                                    </>
+                                  )}
+                                </div>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* COLUMN 2: MY PLAYLISTS */}
+              <div
+                className={`workspace-rack-col ${libraryMobileTab === 'playlists' ? 'mobile-active' : ''}`}
+              >
+                <div className="workspace-rack-header">
+                  <div className="workspace-rack-title">
+                    <ListMusic size={12} />
+                    <span>MY PLAYLISTS</span>
+                    <span className="board-section-badge">{myPlaylists.length}</span>
+                  </div>
+
+                  <div
+                    className="profile-header-controls"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
+                    {activeAddress && (
+                      <>
+                        {showCreatePlaylistInput ? (
+                          <form
+                            className="profile-header-inline-create"
+                            onSubmit={handleCreatePlaylist}
+                          >
+                            <input
+                              type="text"
+                              className="profile-header-search-input"
+                              placeholder="Playlist title..."
+                              value={newPlaylistName}
+                              onChange={(e) => setNewPlaylistName(e.target.value)}
+                              maxLength={80}
+                              autoFocus
+                            />
+                            <button
+                              type="submit"
+                              className="profile-header-icon-btn primary"
+                              disabled={creatingPlaylist || !newPlaylistName.trim()}
+                              aria-label="Create playlist"
+                            >
+                              <Check size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="profile-header-icon-btn"
+                              onClick={() => {
+                                setShowCreatePlaylistInput(false);
+                                setNewPlaylistName('');
+                              }}
+                              aria-label="Cancel"
+                            >
+                              <X size={12} />
+                            </button>
+                          </form>
+                        ) : (
+                          <Tooltip title="New Playlist">
+                            <button
+                              type="button"
+                              className="profile-header-icon-btn"
+                              onClick={() => setShowCreatePlaylistInput(true)}
+                              aria-label="New playlist"
+                            >
+                              <Plus size={12} />
+                            </button>
+                          </Tooltip>
+                        )}
+                      </>
+                    )}
+
+                    {myPlaylistTotalPages > 1 && (
                       <div className="market-page-stepper">
                         <button
                           type="button"
@@ -3277,1135 +2484,536 @@ export const Profile: React.FC<Props> = ({
                           <ChevronRight size={12} />
                         </button>
                       </div>
-                    </div>
-                  </div>
-
-                  <div className="workspace-rack-body">
-                    <div className="market-playlists-crate-grid">
-                      {/* Pinned Top: LIKED TRACKS */}
-                      <div className="profile-liked-crate-wrap">
-                        <div
-                          className={`market-liked-crate ${state.isPlaying && state.activeContextId === 'liked-crate' && !state.activePlaylistId ? 'is-playing' : ''}`}
-                        >
-                          <button
-                            type="button"
-                            className="market-liked-crate-hit"
-                            aria-expanded={expandedPlaylistId === 'liked-tracks'}
-                            onClick={() =>
-                              setExpandedPlaylistId(
-                                expandedPlaylistId === 'liked-tracks' ? null : 'liked-tracks'
-                              )
-                            }
-                          >
-                            <div className="market-liked-crate-icon">
-                              <Heart size={18} fill="currentColor" />
-                            </div>
-                            <div className="market-liked-crate-info">
-                              <span className="market-liked-crate-title">LIKED TRACKS</span>
-                              <span className="market-liked-crate-meta">
-                                {likedSongs.length} SAVED
-                              </span>
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            className={`market-collection-play-btn ${state.isPlaying && state.activeContextId === 'liked-crate' && !state.activePlaylistId ? 'playing' : ''}`}
-                            disabled={likedSongs.length === 0}
-                            onClick={() => {
-                              if (likedSongs.length > 0) {
-                                void store.playCollection(likedSongs, 'liked-crate', null);
-                              }
-                            }}
-                            aria-label="Play Liked Tracks"
-                          >
-                            {state.isPlaying && state.activeContextId === 'liked-crate' && !state.activePlaylistId ? (
-                              <Pause size={13} />
-                            ) : (
-                              <Play size={13} />
-                            )}
-                          </button>
-                        </div>
-
-                        {expandedPlaylistId === 'liked-tracks' && likedSongs.length > 0 && (
-                          <div
-                            className="finder-col-pane playlist-columns-expansion"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            {likedSongs.map((s, idx) => {
-                              const isPlayingTrack =
-                                state.isPlaying &&
-                                state.activeSong?.id === s.id &&
-                                state.activeContextId === 'liked-crate' &&
-                                !state.activePlaylistId;
-                              const thumbSrc =
-                                s.image && s.image.trim() !== '' ? s.image : '/branding/mark.svg';
-                              const isFallbackThumb = thumbSrc === '/branding/mark.svg';
-                              return (
-                                <div
-                                  key={`${s.id}-${idx}`}
-                                  className={`finder-col-item ${isPlayingTrack ? 'playing' : ''}`}
-                                >
-                                  <button
-                                    type="button"
-                                    className="finder-col-play-hit"
-                                    onClick={() => {
-                                      void store.playSong(s, likedSongs, null, 'liked-crate');
-                                    }}
-                                  >
-                                    <img
-                                      src={thumbSrc}
-                                      alt={s.title}
-                                      className={`finder-col-thumb ${isFallbackThumb ? 'fallback' : ''}`}
-                                      loading="lazy"
-                                    />
-                                    <span className="finder-col-title">
-                                      {s.title}
-                                    </span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="market-playlist-track-remove-btn"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void toggleLike(s.id, e);
-                                    }}
-                                    aria-label={`Unlike ${s.title}`}
-                                  >
-                                    <Trash2 size={11} />
-                                  </button>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      {loadingPlaylists ? (
-                        <div className="profile-empty">
-                          <span className="profile-empty-title">LOADING...</span>
-                        </div>
-                      ) : visibleMyPlaylists.length === 0 ? (
-                        <div className="profile-empty">
-                          <span className="profile-empty-title">NO PLAYLISTS YET</span>
-                          <span className="profile-empty-desc">
-                            Curate private or public playlists from your catalog and Market tracks.
-                          </span>
-                        </div>
-                      ) : (
-                        visibleMyPlaylists.map((playlist) => {
-                          const resolvedSongs = (playlist.song_ids || [])
-                            .map((id) => allKnownSongsById.get(id))
-                            .filter((s): s is Song => Boolean(s));
-                          const cover =
-                            playlist.cover && playlist.cover.trim() !== ''
-                              ? playlist.cover
-                              : resolvedSongs[0]?.image || '/branding/mark.svg';
-                          const isExpanded = expandedPlaylistId === playlist.id;
-                          const isPlayingPl =
-                            state.isPlaying &&
-                            (state.activePlaylistId === playlist.id ||
-                              state.activeContextId === `playlist:${playlist.id}`);
-                          const isToggling = togglingPlaylistId === playlist.id;
-
-                          return (
-                            <div
-                              key={playlist.id}
-                              className={`market-crate-playlist-card ${isExpanded ? 'is-expanded' : ''}`}
-                            >
-                              <div className="market-crate-playlist-top">
-                                <button
-                                  type="button"
-                                  className="market-crate-playlist-hit"
-                                  aria-expanded={isExpanded}
-                                  onClick={() => setExpandedPlaylistId(isExpanded ? null : playlist.id)}
-                                >
-                                  <img
-                                    src={cover}
-                                    alt={playlist.title}
-                                    className="market-crate-playlist-cover"
-                                    loading="lazy"
-                                    decoding="async"
-                                  />
-                                  <div className="market-crate-playlist-info">
-                                    <span className="market-crate-playlist-title">
-                                      {playlist.title}
-                                    </span>
-                                    <span className="market-crate-playlist-meta">
-                                      {(playlist.song_ids || []).length} TRACKS • {playlist.plays ?? 0} PLAYS
-                                    </span>
-                                  </div>
-                                </button>
-                                <div className="market-crate-playlist-actions">
-                                  <Tooltip
-                                    title={playlist.public ? 'Public Playlist' : 'Private Playlist'}
-                                    description={playlist.public ? 'Click to make Private' : 'Click to make Public'}
-                                    position="top"
-                                  >
-                                    <button
-                                      type="button"
-                                      className={`market-crate-vis-btn ${playlist.public ? 'public' : 'private'}`}
-                                      disabled={isToggling}
-                                      onClick={() => void handleTogglePlaylistPublic(playlist)}
-                                      aria-label={`Toggle visibility, currently ${playlist.public ? 'Public' : 'Private'}`}
-                                    >
-                                      {playlist.public ? <Globe size={11} /> : <Lock size={11} />}
-                                    </button>
-                                  </Tooltip>
-
-                                  <Tooltip title="Delete Playlist" description="Permanently delete this playlist" position="top">
-                                    <button
-                                      type="button"
-                                      className="market-crate-delete-btn"
-                                      onClick={() => setConfirmDeletePlaylist(playlist)}
-                                      aria-label={`Delete playlist ${playlist.title}`}
-                                    >
-                                      <Trash2 size={11} />
-                                    </button>
-                                  </Tooltip>
-
-                                  <button
-                                    type="button"
-                                    className={`market-collection-play-btn ${isPlayingPl ? 'playing' : ''}`}
-                                    disabled={resolvedSongs.length === 0}
-                                    onClick={() => handlePlayMyPlaylist(playlist)}
-                                    aria-label={
-                                      isPlayingPl
-                                        ? `Pause ${playlist.title}`
-                                        : `Play ${playlist.title}`
-                                    }
-                                  >
-                                    {isPlayingPl ? <Pause size={13} /> : <Play size={13} />}
-                                  </button>
-                                </div>
-                              </div>
-
-                              {isExpanded && resolvedSongs.length > 0 && (
-                                <div
-                                  className="finder-col-pane playlist-columns-expansion"
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  {resolvedSongs.map((s, idx) => {
-                                    const isPlayingTrack =
-                                      state.isPlaying &&
-                                      state.activeSong?.id === s.id &&
-                                      (state.activePlaylistId === playlist.id ||
-                                        state.activeContextId === `playlist:${playlist.id}`);
-                                    const thumbSrc =
-                                      s.image && s.image.trim() !== ''
-                                        ? s.image
-                                        : '/branding/mark.svg';
-                                    const isFallbackThumb = thumbSrc === '/branding/mark.svg';
-                                    return (
-                                      <div
-                                        key={`${s.id}-${idx}`}
-                                        className={`finder-col-item ${isPlayingTrack ? 'playing' : ''}`}
-                                      >
-                                        <button
-                                          type="button"
-                                          className="finder-col-play-hit"
-                                          onClick={() => {
-                                            void store.playSong(
-                                              s,
-                                              resolvedSongs,
-                                              playlist.id,
-                                              `playlist:${playlist.id}`
-                                            );
-                                          }}
-                                        >
-                                          <img
-                                            src={thumbSrc}
-                                            alt={s.title}
-                                            className={`finder-col-thumb ${isFallbackThumb ? 'fallback' : ''}`}
-                                            loading="lazy"
-                                          />
-                                          <span className="finder-col-title">
-                                            {s.title}
-                                          </span>
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="market-playlist-track-remove-btn"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void handleRemovePlaylistSong(playlist.id, s.id);
-                                          }}
-                                          aria-label={`Remove ${s.title}`}
-                                        >
-                                          <Trash2 size={11} />
-                                        </button>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
+                    )}
                   </div>
                 </div>
 
-                {/* COLUMN 3: MY VOICES */}
-                <div
-                  className={`workspace-rack-col ${catalogMobileTab === 'voices' ? 'mobile-active' : ''}`}
-                >
-                  <div className="workspace-rack-header" data-guide="workspace.voices-heading">
-                    <div className="workspace-rack-title">
-                      <Mic2 size={12} />
-                      <span>MY VOICES</span>
-                      <span className="board-section-badge">{voices.length}</span>
+                <div ref={playlistsRackRef} className="workspace-rack-body">
+                  <div className="market-playlists-crate-grid">
+                    {/* Pinned Top: LIKED TRACKS */}
+                    <div className="profile-liked-crate-wrap">
+                      <div
+                        className={`market-liked-crate ${state.isPlaying && state.activeContextId === 'liked-crate' && !state.activePlaylistId ? 'is-playing' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="market-liked-crate-hit"
+                          onClick={() => setTracklistModalPlaylistId('liked-tracks')}
+                        >
+                          <div className="market-liked-crate-icon">
+                            <Heart size={18} fill="currentColor" />
+                          </div>
+                          <div className="market-liked-crate-info">
+                            <span className="market-liked-crate-title">LIKED TRACKS</span>
+                            <span className="market-liked-crate-meta">
+                              {likedSongs.length} SAVED
+                            </span>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className={`market-collection-play-btn ${state.isPlaying && state.activeContextId === 'liked-crate' && !state.activePlaylistId ? 'playing' : ''}`}
+                          disabled={likedSongs.length === 0}
+                          onClick={() => {
+                            const isPlayingLiked =
+                              state.isPlaying &&
+                              state.activeContextId === 'liked-crate' &&
+                              !state.activePlaylistId;
+                            if (isPlayingLiked) {
+                              void store.setPlaying(false);
+                            } else if (likedSongs.length > 0) {
+                              void store.playCollection(likedSongs, 'liked-crate', null);
+                            }
+                          }}
+                          aria-label="Play Liked Tracks"
+                        >
+                          {state.isPlaying &&
+                            state.activeContextId === 'liked-crate' &&
+                            !state.activePlaylistId ? (
+                            <Pause size={13} />
+                          ) : (
+                            <Play size={13} />
+                          )}
+                        </button>
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="workspace-rack-body">
-                    {voicesError && (
-                      <div className="profile-empty" role="alert">
-                        <span className="profile-empty-desc">{voicesError}</span>
-                        <Tooltip title="Retry Loading Voices">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => {
-                              void refreshVoices();
-                            }}
-                          >
-                            <RotateCcw size={12} />
-                          </Button>
-                        </Tooltip>
-                      </div>
-                    )}
-                    {loadingVoices ? (
+                    {loadingPlaylists ? (
                       <div className="profile-empty">
-                        <span className="profile-empty-title">LOADING VOICES...</span>
+                        <span className="profile-empty-title">LOADING…</span>
                       </div>
-                    ) : !voicesError && voices.length === 0 ? (
+                    ) : visibleMyPlaylists.length === 0 ? (
                       <div className="profile-empty">
-                        <span className="profile-empty-title">NO CUSTOM VOICES</span>
+                        <span className="profile-empty-title">NO PLAYLISTS YET</span>
                         <span className="profile-empty-desc">
-                          Attach a vocal sample in the Studio or save a voice from one of your
-                          songs.
+                          Curate private or public playlists from your library and Market tracks.
                         </span>
                       </div>
                     ) : (
-                      <div className="market-grid workspace-rack-grid">
-                        {voices.map((voice) => {
-                          const voiceUrl = resolveVoiceAudioUrl(voice);
-                          const voiceSongId = `voice:${voice.id}`;
-                          const isPlayingVoice =
-                            state.isPlaying && state.activeSong?.id === voiceSongId;
-                          const isLoadingVoice = loadingVoiceId === voice.id;
-                          const sourceSongId =
-                            typeof voice.metadata?.source_song_id === 'string'
-                              ? voice.metadata.source_song_id.trim()
-                              : '';
-                          const sourceSong = sourceSongId
-                            ? allKnownSongsById.get(sourceSongId)
-                            : undefined;
-                          const cover = sourceSong?.image || '';
+                      visibleMyPlaylists.map((playlist) => {
+                        const resolvedSongs = (playlist.song_ids || [])
+                          .map((id) => allKnownSongsById.get(id))
+                          .filter((s): s is Song => Boolean(s));
+                        const cover =
+                          playlist.cover && playlist.cover.trim() !== ''
+                            ? playlist.cover
+                            : resolvedSongs[0]?.image || '/branding/mark.svg';
+                        const isPlayingPl =
+                          state.isPlaying &&
+                          (state.activePlaylistId === playlist.id ||
+                            state.activeContextId === `playlist:${playlist.id}`);
+                        const isToggling = togglingPlaylistId === playlist.id;
 
-                          return (
-                            <div key={voice.id} className="market-collection-card">
-                              <div className={`market-collection-media ${!cover ? 'is-logo' : ''}`}>
+                        return (
+                          <div key={playlist.id} className="market-crate-playlist-card">
+                            <div className="market-crate-playlist-top">
+                              <button
+                                type="button"
+                                className="market-crate-playlist-hit"
+                                onClick={() => setTracklistModalPlaylistId(playlist.id)}
+                              >
                                 <img
-                                  src={cover || '/branding/mark.svg'}
-                                  alt={voice.name}
+                                  src={cover}
+                                  alt={playlist.title}
+                                  className="market-crate-playlist-cover"
                                   loading="lazy"
                                   decoding="async"
                                 />
+                                <div className="market-crate-playlist-info">
+                                  <span className="market-crate-playlist-title">
+                                    {playlist.title}
+                                  </span>
+                                  <span className="market-crate-playlist-meta">
+                                    {(playlist.song_ids || []).length} TRACKS •{' '}
+                                    {playlist.plays ?? 0} PLAYS
+                                  </span>
+                                </div>
+                              </button>
+                              <div className="market-crate-playlist-actions">
+                                <Tooltip
+                                  title={playlist.public ? 'Public Playlist' : 'Private Playlist'}
+                                  description={
+                                    playlist.public
+                                      ? 'Click to make Private'
+                                      : 'Click to make Public'
+                                  }
+                                  position="top"
+                                >
+                                  <button
+                                    type="button"
+                                    className={`market-crate-vis-btn ${playlist.public ? 'public' : 'private'}`}
+                                    disabled={isToggling}
+                                    onClick={() => void handleTogglePlaylistPublic(playlist)}
+                                    aria-label={`Toggle visibility, currently ${playlist.public ? 'Public' : 'Private'}`}
+                                  >
+                                    {playlist.public ? <Globe size={11} /> : <Lock size={11} />}
+                                  </button>
+                                </Tooltip>
 
-                                {voice.status !== 'ready' && (
-                                  <div className="profile-voice-status-badge">
-                                    <Badge
-                                      variant={voice.status === 'error' ? 'warning' : 'default'}
-                                    >
-                                      {voiceStatus(voice).toUpperCase()}
-                                    </Badge>
-                                  </div>
-                                )}
+                                <Tooltip
+                                  title="Delete Playlist"
+                                  description="Permanently delete this playlist"
+                                  position="top"
+                                >
+                                  <button
+                                    type="button"
+                                    className="market-crate-delete-btn"
+                                    onClick={() => setConfirmDeletePlaylist(playlist)}
+                                    aria-label={`Delete playlist ${playlist.title}`}
+                                  >
+                                    <Trash2 size={11} />
+                                  </button>
+                                </Tooltip>
 
                                 <button
                                   type="button"
-                                  className={`market-collection-play-btn ${isPlayingVoice ? 'playing' : ''}`}
-                                  disabled={!voiceUrl || isLoadingVoice}
-                                  onClick={() => void handlePlayVoice(voice)}
+                                  className={`market-collection-play-btn ${isPlayingPl ? 'playing' : ''}`}
+                                  disabled={resolvedSongs.length === 0}
+                                  onClick={() => handlePlayMyPlaylist(playlist)}
                                   aria-label={
-                                    isPlayingVoice ? `Pause ${voice.name}` : `Play ${voice.name}`
+                                    isPlayingPl
+                                      ? `Pause ${playlist.title}`
+                                      : `Play ${playlist.title}`
                                   }
                                 >
-                                  {isPlayingVoice ? <Pause size={14} /> : <Play size={14} />}
+                                  {isPlayingPl ? <Pause size={13} /> : <Play size={13} />}
                                 </button>
                               </div>
-
-                              <div className="market-collection-body">
-                                <div className="market-collection-title" title={voice.name}>
-                                  {voice.name}
-                                </div>
-
-                                {(() => {
-                                  const availability = voice.availability.sft;
-                                  if (!['queued', 'training'].includes(availability.status)) return null;
-                                  const hasSteps =
-                                    availability.total_steps != null && availability.total_steps > 0;
-                                  return (
-                                    <div className="studio-voice-detail">
-                                      Master:{' '}
-                                      {hasSteps
-                                        ? `${availability.step ?? 0}/${availability.total_steps}`
-                                        : availability.status === 'training'
-                                          ? 'Preparing'
-                                          : 'Queued'}
-                                    </div>
-                                  );
-                                })()}
-
-                                {(voice.error || voice.availability.sft.error) && (
-                                  <div className="studio-voice-detail" role="alert">
-                                    {voice.error || voice.availability.sft.error}
-                                  </div>
-                                )}
-
-                                <div className="market-collection-meta">
-                                  <Mic2 size={10} />
-                                  <span>{new Date(voice.created_at).toLocaleDateString()}</span>
-                                </div>
-                              </div>
                             </div>
-                          );
-                        })}
-                      </div>
+                          </div>
+                        );
+                      })
                     )}
                   </div>
                 </div>
               </div>
 
-              <button
-                type="button"
-                className="market-stage-peek-cue"
-                onClick={() => scrollToWorkspaceStage('songs')}
-              >
-                <span className="market-stage-peek-num">01 //</span>
-                <span className="market-stage-peek-label">
-                  RETURN TO MY SONGS ({filteredSortedFamilies.length})
-                </span>
-                <ChevronDown size={11} style={{ transform: 'rotate(180deg)' }} />
-              </button>
-            </div>
-          </section>
-        </div>
-      ) : (
-        /* EARN TAB: Published Catalog, Licenses & On-Chain Streaming Analytics */
-        <div className="earn-dashboard" data-guide="profile-sections">
-          {/* Unified Top Filter & KPI Bar (persistent across LIST <> CHARTS transitions) */}
-          {publishedSongsList.length > 0 && (
-            <>
+              {/* COLUMN 3: MY VOICES */}
               <div
-                className={`earn-toolbar ${earnMobileSearchOpen || Boolean(earnSearch) ? 'search-open' : ''}`}
+                className={`workspace-rack-col ${libraryMobileTab === 'voices' ? 'mobile-active' : ''}`}
               >
-                {/* Network Filter Dropdown (ALL | BASE | SOLANA | TEMPO) - Pinned Far Left */}
-                <div className="market-view-select-wrap">
-                  <Tooltip
-                    title="Network Filter"
-                    description={
-                      earnNetworkFilter === 'all'
-                        ? 'ALL'
-                        : earnNetworkFilter.toUpperCase()
-                    }
-                  >
-                    <button
-                      ref={earnNetRef}
-                      type="button"
-                      className={`profile-header-trigger ${earnNetDropdownOpen ? 'open' : ''}`}
-                      onClick={() => {
-                        setEarnSortDropdownOpen(false);
-                        setEarnSourceDropdownOpen(false);
-                        setEarnDateDropdownOpen(false);
-                        setEarnOverflowStatOpen(false);
-                        setEarnMobileStatOpen(false);
-                        setEarnNetDropdownOpen((prev) => !prev);
-                      }}
-                      aria-haspopup="listbox"
-                      aria-expanded={earnNetDropdownOpen}
-                      aria-label="Filter revenue by network"
-                    >
-                      {earnNetworkFilter === 'all' ? (
-                        <Globe size={12} />
-                      ) : (
-                        <img
-                          src={getNetworkLogo(earnNetworkFilter) || ''}
-                          alt=""
-                          className="earn-net-logo"
-                        />
-                      )}
-                      <span className="profile-dropdown-label">
-                        {earnNetworkFilter === 'all'
-                          ? 'ALL'
-                          : earnNetworkFilter.toUpperCase()}
-                      </span>
-                      <ChevronDown size={11} className="market-popover-chevron" />
-                    </button>
-                  </Tooltip>
-
-                  <Popover
-                    open={earnNetDropdownOpen}
-                    onClose={() => setEarnNetDropdownOpen(false)}
-                    anchorRef={earnNetRef}
-                    placement="bottom"
-                    align="start"
-                    mobileSheet
-                    sheetTitle="NETWORK"
-                    className="market-popover-menu profile-header-popover"
-                    role="listbox"
-                    ariaLabel="Filter revenue by network"
-                  >
-                    <div className="market-popover-list">
+                <div className="workspace-rack-header" data-guide="workspace.voices-heading">
+                  <div className="workspace-rack-title">
+                    <Mic2 size={12} />
+                    <span>MY VOICES</span>
+                    <span className="board-section-badge">{voices.length}</span>
+                  </div>
+                  {voicesTotalPages > 1 && (
+                    <div className="market-page-stepper">
                       <button
                         type="button"
-                        role="option"
-                        aria-selected={earnNetworkFilter === 'all'}
-                        className={`market-popover-option ${earnNetworkFilter === 'all' ? 'selected' : ''}`}
-                        onClick={() => {
-                          setEarnNetworkFilter('all');
-                          setEarnNetDropdownOpen(false);
-                        }}
+                        className="market-stepper-btn"
+                        disabled={clampedVoicesPage <= 0}
+                        onClick={() => setVoicesPage((p) => Math.max(0, p - 1))}
+                        aria-label="Previous voices page"
                       >
-                        <Globe size={12} />
-                        <span>ALL</span>
+                        <ChevronLeft size={12} />
                       </button>
-                      {activeNetworkFilters(activeChains).map((item) => {
-                        const netKey = item.family;
-                        const label = item.label.toUpperCase();
-                        const logo = item.logoUrl;
-                        return (
-                          <button
-                            key={netKey}
-                            type="button"
-                            role="option"
-                            aria-selected={earnNetworkFilter === netKey}
-                            className={`market-popover-option ${earnNetworkFilter === netKey ? 'selected' : ''}`}
-                            onClick={() => {
-                              setEarnNetworkFilter(netKey);
-                              setEarnNetDropdownOpen(false);
-                            }}
-                          >
-                            {logo && <img src={logo} alt="" className="earn-net-logo" />}
-                            <span>{label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </Popover>
-                </div>
-
-                {/* Progressive Responsive KPI Strip (Desktop: all 5 inline; Intermediate: 3 inline + overflow; Mobile: compact dropdown) */}
-                <div
-                  className="earn-kpi-inline-strip"
-                  role="group"
-                  aria-label="Creator earnings and streaming metrics"
-                >
-                  {earnKpiItems.map((item) => {
-                    const ItemIcon = item.icon;
-                    const isPrimaryTier =
-                      item.id === 'profit' || item.id === 'plays' || item.id === 'streamed';
-                    const isActive = earnSelectedStat === item.id;
-                    return (
-                      <Tooltip key={item.id} title={item.label} description={item.tooltip}>
-                        <button
-                          type="button"
-                          className={`earn-kpi-inline-pill ${isPrimaryTier ? 'tier-primary' : 'tier-secondary'} ${isActive ? 'active' : ''}`}
-                          onClick={() => handleSelectEarnStat(item.id)}
-                          aria-pressed={isActive}
-                        >
-                          <ItemIcon size={11} className="earn-kpi-icon" />
-                          <span className="earn-kpi-label">{item.label}</span>
-                          <span className="earn-kpi-value">{item.value}</span>
-                        </button>
-                      </Tooltip>
-                    );
-                  })}
-                </div>
-
-                {/* Intermediate Overflow Dropdown (861px–1120px: AVG RATIO & LICENSES) */}
-                <div className="market-view-select-wrap earn-kpi-overflow-wrap">
-                  {(() => {
-                    const activeSecondary =
-                      secondaryEarnKpis.find((k) => k.id === earnSelectedStat) ??
-                      secondaryEarnKpis[0];
-                    const SecIcon = activeSecondary.icon;
-                    const isSecondaryActive =
-                      earnSelectedStat === 'ratio' || earnSelectedStat === 'licenses';
-                    return (
-                      <Tooltip
-                        title={activeSecondary.label}
-                        description={activeSecondary.tooltip}
-                      >
-                        <button
-                          ref={earnOverflowStatRef}
-                          type="button"
-                          className={`profile-header-trigger earn-kpi-trigger ${isSecondaryActive ? 'active' : ''} ${earnOverflowStatOpen ? 'open' : ''}`}
-                          onClick={() => {
-                            setEarnNetDropdownOpen(false);
-                            setEarnSortDropdownOpen(false);
-                            setEarnSourceDropdownOpen(false);
-                            setEarnDateDropdownOpen(false);
-                            setEarnMobileStatOpen(false);
-                            setEarnOverflowStatOpen((prev) => !prev);
-                          }}
-                          aria-haspopup="listbox"
-                          aria-expanded={earnOverflowStatOpen}
-                          aria-label="More earnings stats"
-                        >
-                          <SecIcon size={11} className="earn-kpi-icon" />
-                          <span className="earn-kpi-label">{activeSecondary.label}</span>
-                          <span className="earn-kpi-value">{activeSecondary.value}</span>
-                          <ChevronDown size={11} className="market-popover-chevron" />
-                        </button>
-                      </Tooltip>
-                    );
-                  })()}
-
-                  <Popover
-                    open={earnOverflowStatOpen}
-                    onClose={() => setEarnOverflowStatOpen(false)}
-                    anchorRef={earnOverflowStatRef}
-                    placement="bottom"
-                    align="start"
-                    mobileSheet
-                    sheetTitle="MORE STATS"
-                    className="market-popover-menu profile-header-popover earn-kpi-popover"
-                    role="listbox"
-                    ariaLabel="More earnings stats"
-                  >
-                    <div className="market-popover-list">
-                      {secondaryEarnKpis.map((item) => {
-                        const ItemIcon = item.icon;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            role="option"
-                            aria-selected={earnSelectedStat === item.id}
-                            className={`market-popover-option earn-kpi-option ${earnSelectedStat === item.id ? 'selected' : ''}`}
-                            onClick={() => handleSelectEarnStat(item.id)}
-                          >
-                            <span className="earn-kpi-opt-left">
-                              <ItemIcon size={12} />
-                              <span>{item.label}</span>
-                            </span>
-                            <span className="earn-kpi-opt-val">{item.value}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </Popover>
-                </div>
-
-                {/* Compact KPI Stat Selector for Mobile & Small Tablet (<= 860px) */}
-                <div className="market-view-select-wrap earn-kpi-select-wrap">
-                  <Tooltip title={activeEarnKpi.label} description={activeEarnKpi.tooltip}>
-                    <button
-                      ref={earnMobileStatRef}
-                      type="button"
-                      className={`profile-header-trigger earn-kpi-trigger ${earnMobileStatOpen ? 'open' : ''}`}
-                      onClick={() => {
-                        setEarnNetDropdownOpen(false);
-                        setEarnSortDropdownOpen(false);
-                        setEarnSourceDropdownOpen(false);
-                        setEarnDateDropdownOpen(false);
-                        setEarnOverflowStatOpen(false);
-                        setEarnMobileStatOpen((prev) => !prev);
-                      }}
-                      aria-haspopup="listbox"
-                      aria-expanded={earnMobileStatOpen}
-                      aria-label={`Selected metric: ${activeEarnKpi.label} ${activeEarnKpi.value}. Click for more stats`}
-                    >
-                      {(() => {
-                        const ActiveIcon = activeEarnKpi.icon;
-                        return <ActiveIcon size={11} className="earn-kpi-icon" />;
-                      })()}
-                      <span className="earn-kpi-label">{activeEarnKpi.label}</span>
-                      <span className="earn-kpi-value">{activeEarnKpi.value}</span>
-                      <ChevronDown size={11} className="market-popover-chevron" />
-                    </button>
-                  </Tooltip>
-
-                  <Popover
-                    open={earnMobileStatOpen}
-                    onClose={() => setEarnMobileStatOpen(false)}
-                    anchorRef={earnMobileStatRef}
-                    placement="bottom"
-                    align="start"
-                    mobileSheet
-                    sheetTitle="METRICS"
-                    className="market-popover-menu profile-header-popover earn-kpi-popover"
-                    role="listbox"
-                    ariaLabel="Creator metrics"
-                  >
-                    <div className="market-popover-list">
-                      {otherEarnKpis.map((item) => {
-                        const ItemIcon = item.icon;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            role="option"
-                            aria-selected={earnSelectedStat === item.id}
-                            className="market-popover-option earn-kpi-option"
-                            onClick={() => handleSelectEarnStat(item.id)}
-                          >
-                            <span className="earn-kpi-opt-left">
-                              <ItemIcon size={12} />
-                              <span>{item.label}</span>
-                            </span>
-                            <span className="earn-kpi-opt-val">{item.value}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </Popover>
-                </div>
-
-                {/* CHARTS Mode Filters: Revenue Source & Date Window */}
-                {earnView === 'charts' && (
-                  <>
-                    {/* Source Filter Dropdown (ALL SOURCES | STREAMS | LICENSES) */}
-                    <div className="market-view-select-wrap">
-                      <Tooltip
-                        title="Revenue Source"
-                        description={
-                          SOURCE_OPTIONS.find((o) => o.value === earnSourceFilter)?.label ??
-                          'ALL SOURCES'
+                      <span className="market-stepper-label">
+                        {clampedVoicesPage + 1}/{voicesTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        className="market-stepper-btn"
+                        disabled={clampedVoicesPage >= voicesTotalPages - 1}
+                        onClick={() =>
+                          setVoicesPage((p) => Math.min(voicesTotalPages - 1, p + 1))
                         }
+                        aria-label="Next voices page"
                       >
-                        <button
-                          ref={earnSourceRef}
-                          type="button"
-                          className={`profile-header-trigger ${earnSourceDropdownOpen ? 'open' : ''}`}
-                          onClick={() => {
-                            setEarnNetDropdownOpen(false);
-                            setEarnDateDropdownOpen(false);
-                            setEarnOverflowStatOpen(false);
-                            setEarnMobileStatOpen(false);
-                            setEarnSourceDropdownOpen((prev) => !prev);
-                          }}
-                          aria-haspopup="listbox"
-                          aria-expanded={earnSourceDropdownOpen}
-                          aria-label="Filter revenue source"
-                        >
-                          {earnSourceFilter === 'streams' ? (
-                            <Headphones size={11} />
-                          ) : earnSourceFilter === 'licenses' ? (
-                            <KeyRound size={11} />
-                          ) : (
-                            <Layers size={11} />
-                          )}
-                          <span className="profile-dropdown-label">
-                            {SOURCE_OPTIONS.find((o) => o.value === earnSourceFilter)?.label ??
-                              'ALL SOURCES'}
-                          </span>
-                          <ChevronDown size={11} className="market-popover-chevron" />
-                        </button>
-                      </Tooltip>
+                        <ChevronRight size={12} />
+                      </button>
+                    </div>
+                  )}
+                </div>
 
-                      <Popover
-                        open={earnSourceDropdownOpen}
-                        onClose={() => setEarnSourceDropdownOpen(false)}
-                        anchorRef={earnSourceRef}
-                        placement="bottom"
-                        align="start"
-                        mobileSheet
-                        sheetTitle="REVENUE SOURCE"
-                        className="market-popover-menu profile-header-popover"
-                        role="listbox"
-                        ariaLabel="Filter revenue source"
-                      >
-                        <div className="market-popover-list">
-                          {SOURCE_OPTIONS.map((opt) => (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              role="option"
-                              aria-selected={earnSourceFilter === opt.value}
-                              className={`market-popover-option ${earnSourceFilter === opt.value ? 'selected' : ''}`}
-                              onClick={() => {
-                                setEarnSourceFilter(opt.value);
-                                setEarnSourceDropdownOpen(false);
-                              }}
-                            >
-                              {opt.value === 'streams' ? (
-                                <Headphones size={12} />
-                              ) : opt.value === 'licenses' ? (
-                                <KeyRound size={12} />
-                              ) : (
-                                <Layers size={12} />
+                <div ref={voicesRackRef} className="workspace-rack-body">
+                  {voicesError && (
+                    <div className="profile-empty" role="alert">
+                      <span className="profile-empty-desc">{voicesError}</span>
+                      <Tooltip title="Retry Loading Voices">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void refreshVoices()}
+                        >
+                          <RotateCcw size={12} />
+                        </Button>
+                      </Tooltip>
+                    </div>
+                  )}
+                  {loadingVoices ? (
+                    <div className="profile-empty">
+                      <span className="profile-empty-title">LOADING VOICES…</span>
+                    </div>
+                  ) : !voicesError && voices.length === 0 ? (
+                    <div className="profile-empty">
+                      <span className="profile-empty-title">NO CUSTOM VOICES</span>
+                      <span className="profile-empty-desc">
+                        Attach a vocal sample in Studio or save a voice from one of your songs.
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="market-grid workspace-rack-grid">
+                      {visibleVoices.map((voice) => {
+                        const voiceUrl = resolveVoiceAudioUrl(voice);
+                        const voiceSongId = `voice:${voice.id}`;
+                        const isPlayingVoice =
+                          state.isPlaying && state.activeSong?.id === voiceSongId;
+                        const isLoadingVoice = loadingVoiceId === voice.id;
+                        const sourceSongId =
+                          typeof voice.metadata?.source_song_id === 'string'
+                            ? voice.metadata.source_song_id.trim()
+                            : '';
+                        const sourceSong = sourceSongId
+                          ? allKnownSongsById.get(sourceSongId)
+                          : undefined;
+                        const cover = sourceSong?.image || '';
+
+                        return (
+                          <div key={voice.id} className="market-collection-card">
+                            <div className={`market-collection-media ${!cover ? 'is-logo' : ''}`}>
+                              <img
+                                src={cover || '/branding/mark.svg'}
+                                alt={voice.name}
+                                loading="lazy"
+                                decoding="async"
+                              />
+
+                              {voice.status !== 'ready' && (
+                                <div className="profile-voice-status-badge">
+                                  <Badge
+                                    variant={voice.status === 'error' ? 'warning' : 'default'}
+                                  >
+                                    {voiceStatus(voice).toUpperCase()}
+                                  </Badge>
+                                </div>
                               )}
-                              <span>{opt.label}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </Popover>
-                    </div>
 
-                    {/* Date Window Dropdown (LAST 24H | LAST 7D | LAST 30D | LAST 6M) */}
-                    <div className="market-view-select-wrap">
-                      <Tooltip
-                        title="Time Horizon"
-                        description={
-                          DATE_WINDOW_OPTIONS.find((o) => o.value === earnDateWindow)?.label ??
-                          'LAST 30D'
-                        }
-                      >
-                        <button
-                          ref={earnDateRef}
-                          type="button"
-                          className={`profile-header-trigger ${earnDateDropdownOpen ? 'open' : ''}`}
-                          onClick={() => {
-                            setEarnNetDropdownOpen(false);
-                            setEarnSourceDropdownOpen(false);
-                            setEarnOverflowStatOpen(false);
-                            setEarnMobileStatOpen(false);
-                            setEarnDateDropdownOpen((prev) => !prev);
-                          }}
-                          aria-haspopup="listbox"
-                          aria-expanded={earnDateDropdownOpen}
-                          aria-label="Select chart time window"
-                        >
-                          <Calendar size={11} />
-                          <span className="profile-dropdown-label">
-                            {DATE_WINDOW_OPTIONS.find((o) => o.value === earnDateWindow)?.label ??
-                              'LAST 30D'}
-                          </span>
-                          <ChevronDown size={11} className="market-popover-chevron" />
-                        </button>
-                      </Tooltip>
+                              <button
+                                type="button"
+                                className={`market-collection-play-btn ${isPlayingVoice ? 'playing' : ''}`}
+                                disabled={!voiceUrl || isLoadingVoice}
+                                onClick={() => void handlePlayVoice(voice)}
+                                aria-label={
+                                  isPlayingVoice ? `Pause ${voice.name}` : `Play ${voice.name}`
+                                }
+                              >
+                                {isPlayingVoice ? <Pause size={14} /> : <Play size={14} />}
+                              </button>
+                            </div>
 
-                      <Popover
-                        open={earnDateDropdownOpen}
-                        onClose={() => setEarnDateDropdownOpen(false)}
-                        anchorRef={earnDateRef}
-                        placement="bottom"
-                        align="start"
-                        mobileSheet
-                        sheetTitle="TIME HORIZON"
-                        className="market-popover-menu profile-header-popover"
-                        role="listbox"
-                        ariaLabel="Select chart time window"
-                      >
-                        <div className="market-popover-list">
-                          {DATE_WINDOW_OPTIONS.map((opt) => (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              role="option"
-                              aria-selected={earnDateWindow === opt.value}
-                              className={`market-popover-option ${earnDateWindow === opt.value ? 'selected' : ''}`}
-                              onClick={() => {
-                                setEarnDateWindow(opt.value);
-                                setEarnDateDropdownOpen(false);
-                              }}
-                            >
-                              <Calendar size={12} />
-                              <span>{opt.label}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </Popover>
+                            <div className="market-collection-body">
+                              <div className="market-collection-title" title={voice.name}>
+                                {voice.name}
+                              </div>
+
+                              {(() => {
+                                const availability = voice.availability.sft;
+                                if (!['queued', 'training'].includes(availability.status))
+                                  return null;
+                                const hasSteps =
+                                  availability.total_steps != null && availability.total_steps > 0;
+                                return (
+                                  <div className="studio-voice-detail">
+                                    Master:{' '}
+                                    {hasSteps
+                                      ? `${availability.step ?? 0}/${availability.total_steps}`
+                                      : availability.status === 'training'
+                                        ? 'Preparing'
+                                        : 'Queued'}
+                                  </div>
+                                );
+                              })()}
+
+                              {(voice.error || voice.availability.sft.error) && (
+                                <div className="studio-voice-detail" role="alert">
+                                  {voice.error || voice.availability.sft.error}
+                                </div>
+                              )}
+
+                              <div className="market-collection-meta">
+                                <Mic2 size={10} />
+                                <span>{new Date(voice.created_at).toLocaleDateString()}</span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="market-stage-peek-cue"
+              onClick={() => scrollToWorkspaceStage('songs')}
+            >
+              <span className="market-stage-peek-num">01 //</span>
+              <span className="market-stage-peek-label">
+                RETURN TO MY SONGS ({activeFolderEntries.length})
+              </span>
+              <ChevronDown size={11} style={{ transform: 'rotate(180deg)' }} />
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Mobile On-Demand Inspector Modal (opens on track tap at <= 768px) */}
+      <Modal
+        isOpen={isMobile && mobileInspectorOpen && Boolean(inspectedEntry)}
+        onClose={() => setMobileInspectorOpen(false)}
+        title={inspectedEntry?.song.title || 'TRACK'}
+        size="sm"
+      >
+        {inspectedEntry && (
+          <div className="finder-inspector-modal-wrap">
+            <DraftInspector {...buildEntryProps(inspectedEntry)} />
+          </div>
+        )}
+      </Modal>
+
+      {/* Album Tracklist Modal (Stage 02 Library) */}
+      <Modal
+        isOpen={Boolean(modalAlbum)}
+        onClose={() => setTracklistModalAlbumId(null)}
+        title={modalAlbum?.title || 'ALBUM'}
+        size="sm"
+      >
+        {modalAlbum && (
+          <div className="profile-modal-body">
+            {(modalAlbum.description || modalAlbum.concept) && (
+              <div className="album-expanded-concept">
+                {modalAlbum.description || modalAlbum.concept}
+              </div>
+            )}
+            <div className="library-tracklist-modal-actions">
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={modalAlbumSongs.length === 0}
+                onClick={() => handlePlayMyAlbum(modalAlbum)}
+              >
+                {state.isPlaying && state.activeContextId === `album:${modalAlbum.id}` ? (
+                  <>
+                    <Pause size={12} />
+                    <span>PAUSE</span>
+                  </>
+                ) : (
+                  <>
+                    <Play size={12} />
+                    <span>PLAY ALBUM</span>
                   </>
                 )}
-
-                <div className="earn-toolbar-right">
-                  {earnView === 'list' && (
-                    <>
-                      {/* Search inside Earn List */}
-                      <div
-                        className={`profile-header-search ${earnMobileSearchOpen || Boolean(earnSearch) ? 'expanded' : ''}`}
-                      >
-                        <Tooltip title="Search Releases">
-                          <button
-                            type="button"
-                            className="profile-header-search-toggle"
-                            onClick={() => {
-                              setEarnMobileSearchOpen((prev) => {
-                                const next = !prev;
-                                if (next) {
-                                  setTimeout(() => earnSearchInputRef.current?.focus(), 0);
-                                }
-                                return next;
-                              });
-                            }}
-                            aria-label="Search published tracks"
-                          >
-                            <Search size={12} />
-                          </button>
-                        </Tooltip>
-                        <input
-                          ref={earnSearchInputRef}
-                          type="text"
-                          className="profile-header-search-input"
-                          placeholder="Search releases..."
-                          value={earnSearch}
-                          onChange={(e) => setEarnSearch(e.target.value)}
-                        />
-                        {(earnSearch || earnMobileSearchOpen) && (
-                          <button
-                            type="button"
-                            className="profile-header-search-clear"
-                            onClick={() => {
-                              setEarnSearch('');
-                              setEarnMobileSearchOpen(false);
-                            }}
-                            aria-label="Clear search"
-                          >
-                            <X size={11} />
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Sort Dropdown (PROFIT | SOLD | PLAYS | RECENT) */}
-                      <div className="market-view-select-wrap">
-                        <Tooltip
-                          title="Sort Releases"
-                          description={
-                            earnSort === 'profit'
-                              ? 'PROFIT'
-                              : earnSort === 'sold'
-                                ? 'LICENSES SOLD'
-                                : earnSort === 'plays'
-                                  ? 'PLAYS'
-                                  : 'RECENT'
-                          }
-                        >
-                          <button
-                            ref={earnSortRef}
-                            type="button"
-                            className={`profile-header-trigger ${earnSortDropdownOpen ? 'open' : ''}`}
-                            onClick={() => {
-                              setEarnNetDropdownOpen(false);
-                              setEarnOverflowStatOpen(false);
-                              setEarnMobileStatOpen(false);
-                              setEarnSortDropdownOpen((prev) => !prev);
-                            }}
-                            aria-haspopup="listbox"
-                            aria-expanded={earnSortDropdownOpen}
-                            aria-label="Sort published releases"
-                          >
-                            {earnSort === 'profit' ? (
-                              <DollarSign size={11} />
-                            ) : earnSort === 'sold' ? (
-                              <Disc3 size={11} />
-                            ) : earnSort === 'plays' ? (
-                              <Headphones size={11} />
-                            ) : (
-                              <Clock size={11} />
-                            )}
-                            <span className="profile-dropdown-label">
-                              {earnSort === 'profit'
-                                ? 'PROFIT'
-                                : earnSort === 'sold'
-                                  ? 'SOLD'
-                                  : earnSort === 'plays'
-                                    ? 'PLAYS'
-                                    : 'RECENT'}
-                            </span>
-                            <ChevronDown size={11} className="market-popover-chevron" />
-                          </button>
-                        </Tooltip>
-
-                        <Popover
-                          open={earnSortDropdownOpen}
-                          onClose={() => setEarnSortDropdownOpen(false)}
-                          anchorRef={earnSortRef}
-                          placement="bottom"
-                          align="end"
-                          mobileSheet
-                          sheetTitle="SORT RELEASES"
-                          className="market-popover-menu profile-header-popover"
-                          role="listbox"
-                          ariaLabel="Sort published releases"
-                        >
-                          <div className="market-popover-list">
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={earnSort === 'profit'}
-                              className={`market-popover-option ${earnSort === 'profit' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setEarnSort('profit');
-                                setEarnSortDropdownOpen(false);
-                              }}
-                            >
-                              <DollarSign size={12} />
-                              <span>PROFIT</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={earnSort === 'sold'}
-                              className={`market-popover-option ${earnSort === 'sold' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setEarnSort('sold');
-                                setEarnSortDropdownOpen(false);
-                              }}
-                            >
-                              <Disc3 size={12} />
-                              <span>LICENSES SOLD</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={earnSort === 'plays'}
-                              className={`market-popover-option ${earnSort === 'plays' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setEarnSort('plays');
-                                setEarnSortDropdownOpen(false);
-                              }}
-                            >
-                              <Headphones size={12} />
-                              <span>PLAYS</span>
-                            </button>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={earnSort === 'recent'}
-                              className={`market-popover-option ${earnSort === 'recent' ? 'selected' : ''}`}
-                              onClick={() => {
-                                setEarnSort('recent');
-                                setEarnSortDropdownOpen(false);
-                              }}
-                            >
-                              <Clock size={12} />
-                              <span>RECENT</span>
-                            </button>
-                          </div>
-                        </Popover>
-                      </div>
-                    </>
-                  )}
-
-                  <Tooltip title="Sync On-Chain Revenue">
-                    <button
-                      type="button"
-                      className="profile-header-icon-btn"
-                      onClick={() => void refetchEarnings()}
-                      aria-label="Sync on-chain revenue"
-                    >
-                      <RotateCcw size={12} className={loadingEarnings ? 'spin-icon' : ''} />
-                    </button>
-                  </Tooltip>
-                </div>
-              </div>
-
-              {/* Standalone Thin LISTS <> CHARTS View-Selector Bar Below Filters */}
-              <div className="earn-view-bar" role="tablist" aria-label="Earn view mode">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={earnView === 'list'}
-                  className={`earn-view-bar-tab ${earnView === 'list' ? 'active' : ''}`}
-                  onClick={() => setEarnView('list')}
-                >
-                  <List size={11} />
-                  <span>LISTS ({filteredEarnSongs.length})</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={earnView === 'charts'}
-                  className={`earn-view-bar-tab ${earnView === 'charts' ? 'active' : ''}`}
-                  onClick={() => setEarnView('charts')}
-                >
-                  <BarChart3 size={11} />
-                  <span>CHARTS</span>
-                </button>
-              </div>
-            </>
-          )}
-
-          {/* Published Releases Catalog Ledger / Visual Charts */}
-          <div className="profile-section earn-catalog-section">
-            <div className="profile-section-body">
-              {publishedSongsList.length === 0 ? (
-                <div className="profile-empty">
-                  <span className="profile-empty-title">NO PUBLISHED RELEASES YET</span>
-                  <span className="profile-empty-desc">
-                    Publish a track to start earning from Streaming and Licenses.
-                  </span>
-                  {draftsCount > 0 && (
-                    <Button variant="secondary" size="xs" onClick={() => setActiveTab('workspace')}>
-                      <Briefcase size={11} />
-                      <span>GO TO WORKSPACE ({draftsCount} DRAFTS)</span>
-                    </Button>
-                  )}
-                </div>
-              ) : earnView === 'charts' ? (
-                <Earn
-                  songs={publishedSongsList}
-                  songMetrics={earnAnalytics.allSongMetrics}
-                  events={earnAnalytics.events}
-                  globalNetworkFilter={earnNetworkFilter}
-                  onNetworkFilterChange={setEarnNetworkFilter}
-                  earnView={earnView}
-                  onEarnViewChange={setEarnView}
-                  dateWindow={earnDateWindow}
-                  onDateWindowChange={setEarnDateWindow}
-                  sourceFilter={earnSourceFilter}
-                  onSourceFilterChange={setEarnSourceFilter}
-                  hideControlRail
-                  onRefresh={() => void refetchEarnings()}
-                  isRefreshing={loadingEarnings}
-                  onSelectSong={(song) => {
-                    const isPlayingThis = state.isPlaying && state.activeSong?.id === song.id;
-                    if (isPlayingThis) {
-                      void store.setPlaying(false);
-                    } else {
-                      void store.playSong(song, filteredEarnSongs, null, 'workspace:published', false, {
-                        domain: 'workspace',
-                        id: 'workspace:published',
-                        label: 'Workspace · Published',
-                        isPrivate: false,
-                      });
-                    }
-                  }}
-                />
-              ) : filteredEarnSongs.length === 0 ? (
-                <div className="profile-empty">
-                  <span className="profile-empty-title">NO MATCHING RELEASES</span>
-                  <span className="profile-empty-desc">
-                    Try clearing your search or switching the network filter.
-                  </span>
-                </div>
-              ) : (
-                <div className="earn-list-table" role="table" aria-label="Published releases ledger">
-                  <div className="earn-list-header" role="row">
-                    <div className="earn-list-th earn-cell-track" role="columnheader">
-                      RELEASE
-                    </div>
-                    <div className="earn-list-th earn-cell-network" role="columnheader">
-                      NETWORK
-                    </div>
-                    <div className="earn-list-th earn-cell-profit" role="columnheader">
-                      PROFIT
-                    </div>
-                    <div className="earn-list-th earn-cell-licenses" role="columnheader">
-                      LICENSES
-                    </div>
-                    <div className="earn-list-th earn-cell-metrics" role="columnheader">
-                      PLAYS
-                    </div>
-                    <div className="earn-list-th earn-cell-actions" role="columnheader">
-                      ACTIONS
-                    </div>
-                  </div>
-                  <div className="earn-list-body" role="rowgroup">
-                    {filteredEarnSongs.map((song) => renderAssetItem(song))}
-                  </div>
-                </div>
-              )}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  const target = modalAlbum;
+                  setTracklistModalAlbumId(null);
+                  setEditingAlbum(target);
+                  setAlbumStudioOpen(true);
+                }}
+              >
+                <Pencil size={12} />
+                <span>EDIT &amp; REORDER</span>
+              </Button>
             </div>
+
+            {modalAlbumSongs.length === 0 ? (
+              <div className="market-playlist-modal-empty">
+                No tracks in this album yet. Click Edit to add tracks.
+              </div>
+            ) : (
+              <div className="market-playlist-tracklist">
+                {modalAlbumSongs.map((s, idx) => {
+                  const isPlayingTrack =
+                    state.isPlaying &&
+                    state.activeSong?.id === s.id &&
+                    state.activeContextId === `album:${modalAlbum.id}`;
+                  return (
+                    <div key={`${s.id}-${idx}`} className="market-playlist-track-row-wrap">
+                      <button
+                        type="button"
+                        className={`market-playlist-track-row ${isPlayingTrack ? 'active' : ''}`}
+                        onClick={() => {
+                          if (isPlayingTrack) {
+                            void store.setPlaying(false);
+                          } else {
+                            void store.playSong(
+                              s,
+                              modalAlbumSongs,
+                              null,
+                              `album:${modalAlbum.id}`,
+                              false,
+                              {
+                                domain: 'album',
+                                id: `album:${modalAlbum.id}`,
+                                label: modalAlbum.title,
+                                isPrivate: modalAlbumSongs.every((item) => !item.public),
+                              },
+                            );
+                          }
+                        }}
+                      >
+                        <span className="market-playlist-track-idx">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <span className="market-playlist-track-name">{s.title}</span>
+                        {(s.public || s.chain_song_id) && (
+                          <span className="finder-col-live-pill">LIVE</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="market-playlist-track-remove-btn"
+                        onClick={() => void handleRemoveAlbumSong(modalAlbum.id, s.id)}
+                        aria-label={`Remove ${s.title}`}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
+
+      {/* Playlist / Liked Tracks Tracklist Modal (Stage 02 Library) */}
+      <Modal
+        isOpen={Boolean(tracklistModalPlaylistId)}
+        onClose={() => setTracklistModalPlaylistId(null)}
+        title={
+          tracklistModalPlaylistId === 'liked-tracks'
+            ? 'LIKED TRACKS'
+            : modalPlaylist?.title || 'PLAYLIST'
+        }
+        size="sm"
+      >
+        {tracklistModalPlaylistId && (
+          <div className="profile-modal-body">
+            {modalPlaylistSongs.length === 0 ? (
+              <div className="market-playlist-modal-empty">No tracks saved here yet.</div>
+            ) : (
+              <div className="market-playlist-tracklist">
+                {modalPlaylistSongs.map((s, idx) => {
+                  const isLikedView = tracklistModalPlaylistId === 'liked-tracks';
+                  const ctxId = isLikedView ? 'liked-crate' : `playlist:${tracklistModalPlaylistId}`;
+                  const isPlayingTrack =
+                    state.isPlaying &&
+                    state.activeSong?.id === s.id &&
+                    state.activeContextId === ctxId;
+                  return (
+                    <div key={`${s.id}-${idx}`} className="market-playlist-track-row-wrap">
+                      <button
+                        type="button"
+                        className={`market-playlist-track-row ${isPlayingTrack ? 'active' : ''}`}
+                        onClick={() => {
+                          if (isPlayingTrack) {
+                            void store.setPlaying(false);
+                          } else {
+                            void store.playSong(
+                              s,
+                              modalPlaylistSongs,
+                              isLikedView ? null : tracklistModalPlaylistId,
+                              ctxId,
+                            );
+                          }
+                        }}
+                      >
+                        <span className="market-playlist-track-idx">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <span className="market-playlist-track-name">{s.title}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="market-playlist-track-remove-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isLikedView) {
+                            void toggleLike(s.id, e);
+                          } else {
+                            void handleRemovePlaylistSong(tracklistModalPlaylistId, s.id);
+                          }
+                        }}
+                        aria-label={isLikedView ? `Unlike ${s.title}` : `Remove ${s.title}`}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
 
       {/* Album Studio Modal */}
       <AlbumModal
@@ -4418,7 +3026,7 @@ export const Profile: React.FC<Props> = ({
         activeAddress={activeAddress}
         songs={state.songs}
         onSaved={() => {
-          void queryClient.invalidateQueries({ queryKey: ['albums'] });
+          void invalidateAlbumRelatedCaches(queryClient);
         }}
       />
 
@@ -4439,35 +3047,36 @@ export const Profile: React.FC<Props> = ({
         activeAddress={activeAddress}
         albums={albums}
         onAlbumsChanged={() => {
-          void queryClient.invalidateQueries({ queryKey: ['albums'] });
+          void invalidateAlbumRelatedCaches(queryClient);
         }}
       />
 
-      {/* 1-Click Album Assignment Modal */}
+      {/* Multi-Album Assignment Modal */}
       <Modal
-        isOpen={Boolean(albumTargetSong)}
+        isOpen={Boolean(activeSongForAlbumModal)}
         onClose={() => setAlbumTargetSong(null)}
-        title="ALBUM"
+        title="ALBUMS"
         size="sm"
       >
-        {albumTargetSong && (
+        {activeSongForAlbumModal && (
           <div className="profile-modal-body">
-            <div className="market-playlist-modal-target">{albumTargetSong.title}</div>
+            <div className="market-playlist-modal-target">{activeSongForAlbumModal.title}</div>
 
             <div className="market-playlist-modal-list">
               {albums.length === 0 ? (
                 <div className="market-playlist-modal-empty">Create an album below</div>
               ) : (
                 albums.map((album) => {
-                  const alreadyIn = albumTargetSong.album_id === album.id;
-                  const albumTrackCount = state.songs.filter((s) => s.album_id === album.id).length;
+                  const alreadyIn = songInAlbum(activeSongForAlbumModal, album);
+                  const albumTrackCount =
+                    album.song_count ?? resolveAlbumSongs(album, state.songs).length;
                   return (
                     <button
                       key={album.id}
                       type="button"
                       className={`market-playlist-modal-option ${alreadyIn ? 'in-playlist' : ''}`}
                       disabled={assigningAlbumId === album.id}
-                      onClick={() => void handleToggleSongInAlbum(album, albumTargetSong)}
+                      onClick={() => void handleToggleSongInAlbum(album, activeSongForAlbumModal)}
                     >
                       <div className="market-playlist-modal-option-left">
                         {album.public ? <Globe size={12} /> : <Lock size={12} />}
@@ -4484,7 +3093,7 @@ export const Profile: React.FC<Props> = ({
 
             <form
               className="market-playlist-modal-create"
-              onSubmit={(e) => void handleCreateAlbum(e, albumTargetSong)}
+              onSubmit={(e) => void handleCreateAlbum(e, activeSongForAlbumModal)}
             >
               <input
                 type="text"
@@ -4511,7 +3120,7 @@ export const Profile: React.FC<Props> = ({
       {/* Delete Album Confirmation */}
       <Modal
         isOpen={Boolean(confirmDeleteAlbum)}
-        onClose={() => !deletingCatalogItem && setConfirmDeleteAlbum(null)}
+        onClose={() => !deletingLibraryItem && setConfirmDeleteAlbum(null)}
         title="DELETE ALBUM"
         size="sm"
         role="alertdialog"
@@ -4526,25 +3135,25 @@ export const Profile: React.FC<Props> = ({
                 variant="ghost"
                 size="sm"
                 onClick={() => setConfirmDeleteAlbum(null)}
-                disabled={deletingCatalogItem}
+                disabled={deletingLibraryItem}
               >
                 CANCEL
               </Button>
               <Button
                 variant="danger"
                 size="sm"
-                disabled={deletingCatalogItem}
+                disabled={deletingLibraryItem}
                 onClick={async () => {
-                  setDeletingCatalogItem(true);
+                  setDeletingLibraryItem(true);
                   try {
                     await handleDeleteAlbum(confirmDeleteAlbum);
                     setConfirmDeleteAlbum(null);
                   } finally {
-                    setDeletingCatalogItem(false);
+                    setDeletingLibraryItem(false);
                   }
                 }}
               >
-                {deletingCatalogItem ? 'DELETING...' : 'DELETE ALBUM'}
+                {deletingLibraryItem ? 'DELETING…' : 'DELETE ALBUM'}
               </Button>
             </div>
           </div>
@@ -4554,7 +3163,7 @@ export const Profile: React.FC<Props> = ({
       {/* Delete Playlist Confirmation */}
       <Modal
         isOpen={Boolean(confirmDeletePlaylist)}
-        onClose={() => !deletingCatalogItem && setConfirmDeletePlaylist(null)}
+        onClose={() => !deletingLibraryItem && setConfirmDeletePlaylist(null)}
         title="DELETE PLAYLIST"
         size="sm"
         role="alertdialog"
@@ -4569,25 +3178,25 @@ export const Profile: React.FC<Props> = ({
                 variant="ghost"
                 size="sm"
                 onClick={() => setConfirmDeletePlaylist(null)}
-                disabled={deletingCatalogItem}
+                disabled={deletingLibraryItem}
               >
                 CANCEL
               </Button>
               <Button
                 variant="danger"
                 size="sm"
-                disabled={deletingCatalogItem}
+                disabled={deletingLibraryItem}
                 onClick={async () => {
-                  setDeletingCatalogItem(true);
+                  setDeletingLibraryItem(true);
                   try {
                     await handleDeletePlaylist(confirmDeletePlaylist);
                     setConfirmDeletePlaylist(null);
                   } finally {
-                    setDeletingCatalogItem(false);
+                    setDeletingLibraryItem(false);
                   }
                 }}
               >
-                {deletingCatalogItem ? 'DELETING...' : 'DELETE PLAYLIST'}
+                {deletingLibraryItem ? 'DELETING…' : 'DELETE PLAYLIST'}
               </Button>
             </div>
           </div>
@@ -4605,16 +3214,17 @@ export const Profile: React.FC<Props> = ({
         onConfirm={async (song: Song) => {
           const updated = await togglePublic(song);
           if (updated && updated.public) {
-            const album = updated.album_id ? albumsMap.get(updated.album_id) : null;
+            const summary = resolveSongAlbumSummary(updated, albumsMap, albums);
             const payload = songToShareData(
               updated,
               nickname?.trim() || activeAddress || updated.creator,
               true,
-              album?.cover || null
+              summary.primaryAlbum?.cover || null,
             );
             saveMintSuccessForShare(payload);
             setShareData(payload);
             setShowShareDialog(true);
+            void invalidateAlbumRelatedCaches(queryClient);
             return true;
           }
           return false;
