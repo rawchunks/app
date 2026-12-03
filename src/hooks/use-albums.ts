@@ -64,6 +64,39 @@ export function resolveAlbumSongs(album: Album, allSongs: Song[]): Song[] {
   return ordered;
 }
 
+export function resolveSongAlbumSummary(
+  song: Song,
+  albumsMap: Map<string, Album>,
+  albumsList?: Album[],
+): { primaryAlbum: Album | null; albumIds: string[]; label: string | null } {
+  const albumIds = getSongAlbumIds(song, albumsList);
+  const resolved = albumIds
+    .map((id) => albumsMap.get(id))
+    .filter((a): a is Album => Boolean(a));
+  const primaryAlbum = resolved[0] ?? null;
+  if (resolved.length > 1) {
+    return {
+      primaryAlbum,
+      albumIds,
+      label: `${resolved[0].title} +${resolved.length - 1}`,
+    };
+  }
+  return {
+    primaryAlbum,
+    albumIds,
+    label: primaryAlbum?.title || song.album_title || null,
+  };
+}
+
+export function invalidateAlbumRelatedCaches(queryClient: QueryClient): Promise<void[]> {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['albums'] }),
+    queryClient.invalidateQueries({ queryKey: ['songs', 'public'] }),
+    queryClient.invalidateQueries({ queryKey: ['market', 'folds'] }),
+    queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] }),
+  ]);
+}
+
 export function usePublicAlbums() {
   const cached = readTimedCache<Album[]>('albums:public');
   return useQuery({
