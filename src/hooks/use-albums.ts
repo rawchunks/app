@@ -144,6 +144,24 @@ export function useCreatorAlbums(creatorAddress?: string | null) {
   });
 }
 
+export function useAlbumDetail(albumId?: string | null, userAddress?: string | null) {
+  const addr = canonicalAddress(userAddress);
+  return useQuery({
+    queryKey: ['albums', 'detail', albumId, addr || 'public'],
+    enabled: Boolean(albumId),
+    queryFn: async ({ signal }): Promise<Album | null> => {
+      if (!albumId) return null;
+      const response = await api.fetch(`/api/albums/${encodeURIComponent(albumId)}`, {
+        signal,
+        ...(addr ? { userAddress: addr, headers: { 'x-user-address': addr } } : {}),
+      });
+      if (!response.ok) return null;
+      return (await response.json()) as Album;
+    },
+    staleTime: 60_000,
+  });
+}
+
 export async function createAlbumApi(
   data: {
     title: string;
