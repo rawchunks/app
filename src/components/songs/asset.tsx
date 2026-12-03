@@ -11,7 +11,7 @@ import {
   Trash2,
   Film,
 } from 'lucide-react';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { Popover } from '../popover';
 import { useLicense } from '../../hooks/use-license';
 import {
@@ -40,6 +40,7 @@ export interface AssetProps {
   onPlayToggle: () => void;
   isMenuOpen?: boolean;
   onToggleMenu?: () => void;
+  onAddToAlbum?: (song: Song) => void;
   onDirectVideo?: (song: Song) => void;
   onDownload?: (song: Song) => void;
   onShare?: (song: Song) => void;
@@ -47,9 +48,9 @@ export interface AssetProps {
 }
 
 /**
- * Published & Monetized Catalog Asset Row (/profile -> EARN).
- * Immutable on-chain catalog entry displaying per-song profit (licenses + x402 streams),
- * license inventory (sold vs remaining), verified public plays, and on-chain settlement link.
+ * Published & Monetized Catalog Asset Row (/dashboard).
+ * Displays per-song profit (licenses + streams), license inventory (sold vs remaining),
+ * recorded public plays, multi-album assignment, and settlement receipt link.
  */
 export const Asset: React.FC<AssetProps> = ({
   song,
@@ -63,6 +64,7 @@ export const Asset: React.FC<AssetProps> = ({
   onPlayToggle,
   isMenuOpen = false,
   onToggleMenu,
+  onAddToAlbum,
   onDirectVideo,
   onDownload,
   onShare,
@@ -107,7 +109,7 @@ export const Asset: React.FC<AssetProps> = ({
   const plays = Math.max(earning?.plays ?? 0, song.plays ?? 0);
 
   const netLogo = getNetworkLogo(effectiveNetwork || earning?.networkFamily);
-  const netName = resolveNetworkName(effectiveNetwork) || earning?.networkLabel || 'On-Chain';
+  const netName = resolveNetworkName(effectiveNetwork) || earning?.networkLabel || 'Published';
   const txUrl =
     earning?.explorerUrl ||
     resolveTxUrl(effectiveNetwork || undefined, song.tx_hash || earning?.txHash || undefined, song.tx_url);
@@ -130,9 +132,10 @@ export const Asset: React.FC<AssetProps> = ({
     <div
       data-guide-entity={song.id}
       className={`earn-list-row ${isPlayingThis ? 'playing' : ''}`}
+      role="row"
     >
       {/* Track Identity (Single Play/Pause Trigger on Cover Thumbnail) */}
-      <div className="earn-list-cell earn-cell-track">
+      <div className="earn-list-cell earn-cell-track" role="cell">
         <button
           type="button"
           className={`finder-list-thumb-btn ${isPlayingThis ? 'active' : ''}`}
@@ -173,28 +176,43 @@ export const Asset: React.FC<AssetProps> = ({
             )}
           </div>
           <div className="earn-track-subrow">
-            <span className="earn-album-sub">
-              <Disc3 size={10} />
-              <span>{albumTitle || 'SINGLE'}</span>
-            </span>
+            {onAddToAlbum ? (
+              <button
+                type="button"
+                className="earn-album-sub earn-album-sub-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAddToAlbum(song);
+                }}
+                title={albumTitle ? `Albums: ${albumTitle}` : 'Add to Album'}
+              >
+                <Disc3 size={10} />
+                <span>{albumTitle || 'SINGLE'}</span>
+              </button>
+            ) : (
+              <span className="earn-album-sub">
+                <Disc3 size={10} />
+                <span>{albumTitle || 'SINGLE'}</span>
+              </span>
+            )}
             <GenreBadges genres={songGenres} />
           </div>
         </div>
       </div>
 
       {/* Network */}
-      <div className="earn-list-cell earn-cell-network">
+      <div className="earn-list-cell earn-cell-network" role="cell">
         <div className="earn-network-pill">
           {netLogo && <img src={netLogo} alt={netName} className="earn-network-logo" />}
           <span className="earn-network-name">{netName}</span>
           {txUrl && (
-            <Tooltip title="On-Chain Transaction" description={txUrl}>
+            <Tooltip title="Transaction Receipt" description={txUrl}>
               <a
                 href={txUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="earn-tx-link"
-                aria-label="View transaction on block explorer"
+                aria-label="View transaction receipt"
               >
                 <ExternalLink size={11} />
               </a>
@@ -203,8 +221,8 @@ export const Asset: React.FC<AssetProps> = ({
         </div>
       </div>
 
-      {/* Profit (Licenses + x402 Streams) */}
-      <div className="earn-list-cell earn-cell-profit">
+      {/* Profit (Licenses + Streams) */}
+      <div className="earn-list-cell earn-cell-profit" role="cell">
         <Tooltip
           title="Creator Profit (80%)"
           description={`Licenses: ${formatUsd(licenseProfitUsd)} • Streams: ${formatUsd(streamProfitUsd)}`}
@@ -221,7 +239,7 @@ export const Asset: React.FC<AssetProps> = ({
       </div>
 
       {/* Licenses Sold / Remaining */}
-      <div className="earn-list-cell earn-cell-licenses">
+      <div className="earn-list-cell earn-cell-licenses" role="cell">
         <div className="earn-license-meter-wrap">
           <div className="earn-license-counts">
             <span className="profile-stat-badge sold">{licensesSold} sold</span>
@@ -233,8 +251,8 @@ export const Asset: React.FC<AssetProps> = ({
         </div>
       </div>
 
-      {/* Verified Plays & Unit Rates */}
-      <div className="earn-list-cell earn-cell-metrics">
+      {/* Recorded Plays & Unit Rates */}
+      <div className="earn-list-cell earn-cell-metrics" role="cell">
         <div className="earn-metrics-stack">
           <span className="earn-plays-pill" title={`${plays} public plays`}>
             <Headphones size={11} />
@@ -246,14 +264,15 @@ export const Asset: React.FC<AssetProps> = ({
         </div>
       </div>
 
-      {/* Read-Only Catalog Options Dropdown (Share / Download) */}
+      {/* Release Options Dropdown */}
       <div
         className="earn-list-cell earn-cell-actions"
+        role="cell"
         onClick={(e) => e.stopPropagation()}
       >
         {onToggleMenu && (
           <div className="profile-menu-wrap">
-            <Tooltip title="Release Options" description="Share, video director, download, or delete">
+            <Tooltip title="Release Options" description="Albums, share, video director, download, or delete">
               <button
                 ref={menuTriggerRef}
                 type="button"
@@ -285,11 +304,22 @@ export const Asset: React.FC<AssetProps> = ({
               role="menu"
               ariaLabel={`Options for ${song.title}`}
             >
+              {onAddToAlbum && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-menu-item"
+                  onClick={() => onAddToAlbum(song)}
+                >
+                  <Disc3 size={13} />
+                  <span>ADD TO ALBUM</span>
+                </button>
+              )}
               {onShare && (
                 <button
                   type="button"
                   role="menuitem"
-                  className="profile-menu-item profile-item-share"
+                  className="profile-menu-item"
                   onClick={() => onShare(song)}
                 >
                   <Share2 size={13} />
@@ -300,7 +330,7 @@ export const Asset: React.FC<AssetProps> = ({
                 <button
                   type="button"
                   role="menuitem"
-                  className="profile-menu-item profile-item-video"
+                  className="profile-menu-item"
                   onClick={() => onDirectVideo(song)}
                 >
                   <Film size={13} />
@@ -311,7 +341,7 @@ export const Asset: React.FC<AssetProps> = ({
                 <button
                   type="button"
                   role="menuitem"
-                  className="profile-menu-item profile-item-download"
+                  className="profile-menu-item"
                   onClick={() => onDownload(song)}
                 >
                   <Download size={13} />
@@ -320,7 +350,7 @@ export const Asset: React.FC<AssetProps> = ({
               )}
               {onDelete && (
                 <>
-                  <div className="profile-menu-divider" role="separator" />
+                  <hr className="profile-menu-divider" />
                   <button
                     type="button"
                     role="menuitem"

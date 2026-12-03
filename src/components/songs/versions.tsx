@@ -1,5 +1,5 @@
 import type { Song } from '../../lib/schema';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 
 export function Versions({ songs, selected, onSelect }: { songs: Song[]; selected: string; onSelect: (song: Song) => void }) {
   if (songs.length < 2) return null;

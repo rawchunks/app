@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -10,7 +10,7 @@ import {
   User,
 } from 'lucide-react';
 import { Waveform } from '../waveform';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { Versions } from './versions';
 import { Licenses } from './licenses';
 import { LikeButton, PlaylistAdder } from './row';
@@ -28,7 +28,7 @@ export interface TimelineProps {
   creatorSlug?: string | null;
   versions?: Song[];
   isPlayingThis: boolean;
-  onPlayToggle: () => void;
+  onPlayToggle: () => void | Promise<boolean | void>;
   onSelectVersion?: (version: Song) => void;
   onSelectGenre?: (genre: string) => void;
   onShare?: (song: Song) => void;
@@ -64,8 +64,19 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [commentBody, setCommentBody] = useState('');
   const [activeComment, setActiveComment] = useState<Comment | null>(null);
   const [threadOpen, setThreadOpen] = useState(false);
+  const mountedRef = useRef(true);
+  const seekSeqRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seekSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    seekSeqRef.current += 1;
     setImgError(false);
   }, [song.id, song.image]);
 
@@ -118,18 +129,25 @@ export const Timeline: React.FC<TimelineProps> = ({
     setLocalRatio(clamped);
     const targetSec = Number((clamped * effectiveDuration).toFixed(1));
     setLockedTimestampSec(targetSec);
+    const seq = ++seekSeqRef.current;
 
     const s = store.getState();
     if (s.activeSong?.id !== song.id) {
-      onPlayToggle();
-      setTimeout(() => {
-        store.setPlayhead(targetSec);
-      }, 60);
+      void Promise.resolve(onPlayToggle()).then((ok) => {
+        if (!mountedRef.current || seekSeqRef.current !== seq) return;
+        if (ok !== false && store.getState().activeSong?.id === song.id) {
+          store.setPlayhead(targetSec);
+        }
+      });
+    } else if (!s.isPlaying) {
+      void store.setPlaying(true).then((ok) => {
+        if (!mountedRef.current || seekSeqRef.current !== seq) return;
+        if (ok && store.getState().activeSong?.id === song.id) {
+          store.setPlayhead(targetSec);
+        }
+      });
     } else {
       store.setPlayhead(targetSec);
-      if (!s.isPlaying) {
-        void store.setPlaying(true);
-      }
     }
   };
 
