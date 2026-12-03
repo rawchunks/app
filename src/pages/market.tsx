@@ -31,19 +31,22 @@ import {
   Trash2,
   Activity,
   Compass,
+  AlertCircle,
 } from 'lucide-react';
 import { Glitch } from '../components/glitch';
 import { Button } from '../components/button';
 import { Modal } from '../components/modal';
 import { Popover } from '../components/popover';
-import { Tooltip } from '../components/daw/Tooltip';
-import { Card, normalizeTags, getGenreCoverImage, normalizeGenreSlug } from '../components/songs/card';
+import { Tooltip } from '../components/daw/tooltip';
+import { Card, formatDuration, normalizeTags, getGenreCoverImage, normalizeGenreSlug } from '../components/songs/card';
 import { Row } from '../components/songs/row';
 import { Timeline } from '../components/songs/timeline';
+import { api } from '../lib/api';
 import { store } from '../lib/store';
+import { useSnapDeck } from '../hooks/use-snap';
 import { useSongs, useMarketFolds, usePaginatedSongs } from '../hooks/use-songs';
 import { useGenreCovers } from '../hooks/use-genres';
-import { usePublicAlbums } from '../hooks/use-albums';
+import { usePublicAlbums, useAlbumDetail, resolveAlbumSongs } from '../hooks/use-albums';
 import {
   usePublicPlaylists,
   useCreatorPlaylists,
@@ -89,6 +92,8 @@ interface CreatorGroup {
 }
 
 type SnapStageId = 'pulse' | 'discovery' | 'collections';
+const MARKET_STAGES: readonly SnapStageId[] = ['pulse', 'discovery', 'collections'];
+const MARKET_FILTER_BATCH = 24;
 
 function findCreatorGroup(groups: CreatorGroup[], rawCreator: string | null): CreatorGroup | null {
   if (!rawCreator) return null;
@@ -134,15 +139,18 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   const [followingOnly, setFollowingOnly] = useState(false);
   const [order, setOrder] = useState<'latest' | 'oldest'>('latest');
   const [search, setSearch] = useState<string>('');
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const marketSearchInputRef = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<Record<string, string>>({});
 
   // Vertical Snap-Deck Stage & In-Stage Pagination
   const [activeStage, setActiveStage] = useState<SnapStageId>('pulse');
   const [pulseMobileTab, setPulseMobileTab] = useState<'new' | 'popular'>('new');
-  const [pulseRightMode, setPulseRightMode] = useState<'popular' | 'liked'>('popular');
-  const [pulseNewFollowingOnly, setPulseNewFollowingOnly] = useState(false);
+  const [discoveryMobileTab, setDiscoveryMobileTab] = useState<'genres' | 'creators'>('genres');
+  const [collectionsMobileTab, setCollectionsMobileTab] = useState<'albums' | 'playlists'>('albums');
+  const [pulseRowsPerPage, setPulseRowsPerPage] = useState<number>(6);
+  const [creatorsPerPage, setCreatorsPerPage] = useState<number>(6);
+  const [albumsPerPage, setAlbumsPerPage] = useState<number>(6);
+  const [playlistsPerPage, setPlaylistsPerPage] = useState<number>(5);
   const [newPage, setNewPage] = useState(0);
   const [popularPage, setPopularPage] = useState(0);
   const [genrePage, setGenrePage] = useState(0);
@@ -150,10 +158,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   const [albumPage, setAlbumPage] = useState(0);
   const [playlistPage, setPlaylistPage] = useState(0);
 
-  const [batchSize, setBatchSize] = useState<20 | 50 | 100>(20);
-  const [pollIntervalMin, setPollIntervalMin] = useState<15 | 30 | 60>(60);
-  const [feedConfigOpen, setFeedConfigOpen] = useState(false);
-  const [visibleCount, setVisibleCount] = useState<number>(20);
+  const [visibleCount, setVisibleCount] = useState<number>(MARKET_FILTER_BATCH);
 
   const [creatorOpen, setCreatorOpen] = useState(false);
   const [creatorQuery, setCreatorQuery] = useState('');
@@ -163,7 +168,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   const [deletePlaylistTarget, setDeletePlaylistTarget] = useState<Playlist | null>(null);
   const [deletingPlaylist, setDeletingPlaylist] = useState(false);
 
-  // Playlist creation & expanded playlist state
+  // Playlist creation & modal tracklist state
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
   const [showShelfPlaylistCreate, setShowShelfPlaylistCreate] = useState(false);
@@ -173,24 +178,31 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   const stagePulseRef = useRef<HTMLElement>(null);
   const stageDiscoveryRef = useRef<HTMLElement>(null);
   const stageCollectionsRef = useRef<HTMLElement>(null);
-  const snapLockRef = useRef(0);
-  const touchStartYRef = useRef<number | null>(null);
-  const touchTargetRef = useRef<EventTarget | null>(null);
+  const pulseNewListRef = useRef<HTMLDivElement>(null);
+  const pulsePopularListRef = useRef<HTMLDivElement>(null);
+  const creatorsGridRef = useRef<HTMLDivElement>(null);
+  const albumsGridRef = useRef<HTMLDivElement>(null);
+  const playlistsGridRef = useRef<HTMLDivElement>(null);
   const creatorTriggerRef = useRef<HTMLButtonElement>(null);
   const genreTriggerRef = useRef<HTMLButtonElement>(null);
-  const feedConfigTriggerRef = useRef<HTMLButtonElement>(null);
   const mobileFiltersTriggerRef = useRef<HTMLButtonElement>(null);
 
   // Social Hooks (Likes, Follows)
   const { likedSongIds: likedIds, isLiked } = useLikes(readAddress);
   const { followedCreators: following, isFollowing, toggleFollow } = useFollows(readAddress);
 
-  const { data: cachedPublicSongs = [], isPending: isSongsPending, error } = useSongs();
-  const { data: foldsData, isPending: isFoldsPending } = useMarketFolds(
-    batchSize,
-    pollIntervalMin * 60 * 1000,
-    pollIntervalMin
-  );
+  const {
+    data: cachedPublicSongs = [],
+    isPending: isSongsPending,
+    error: songsError,
+    refetch: refetchSongs,
+  } = useSongs();
+  const {
+    data: foldsData,
+    isPending: isFoldsPending,
+    error: foldsError,
+    refetch: refetchFolds,
+  } = useMarketFolds(50, 60 * 60 * 1000, 60);
   const { data: paginatedData } = usePaginatedSongs({
     sort: 'new',
     limit: Math.max(visibleCount * 2, 50),
@@ -203,8 +215,15 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     ),
   });
   const { data: publicAlbums = [] } = usePublicAlbums();
+  const { data: selectedAlbumDetail } = useAlbumDetail(selectedAlbumId, readAddress);
   const { data: publicPlaylists = [] } = usePublicPlaylists(50);
   useCreatorPlaylists(readAddress);
+
+  const error = songsError ?? foldsError ?? null;
+  const handleRetryMarket = useCallback(() => {
+    void refetchSongs();
+    void refetchFolds();
+  }, [refetchSongs, refetchFolds]);
 
   const publicSongs = useMemo<Song[]>(() => {
     const map = new Map<string, Song>();
@@ -234,15 +253,20 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
         if (s && s.id) map.set(s.id, s);
       }
     }
+    if (selectedAlbumDetail?.songs) {
+      for (const s of selectedAlbumDetail.songs) {
+        if (s && s.id && s.public) map.set(s.id, s);
+      }
+    }
     return Array.from(map.values());
-  }, [cachedPublicSongs, foldsData, paginatedData]);
+  }, [cachedPublicSongs, foldsData, paginatedData, selectedAlbumDetail]);
 
   const isPending = isSongsPending && isFoldsPending && publicSongs.length === 0;
   const totalPublicCount = foldsData?.newReleases?.total ?? paginatedData?.total ?? publicSongs.length;
 
   useEffect(() => {
-    setVisibleCount(batchSize);
-  }, [batchSize, selectedCreator, selectedGenres, selectedAlbumId, search, likedOnly, followingOnly]);
+    setVisibleCount(MARKET_FILTER_BATCH);
+  }, [selectedCreator, selectedGenres, selectedAlbumId, search, likedOnly, followingOnly]);
 
   useEffect(() => {
     return store.subscribe((state) => {
@@ -482,9 +506,17 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   // Apply filters and ordering
   const displayedSongs = useMemo(() => {
     let list = [...publicSongs];
+    let preserveAlbumOrder = false;
 
     if (selectedAlbumId) {
-      list = list.filter((s) => s.album_id === selectedAlbumId);
+      const targetAlbum = selectedAlbumDetail ?? albumsMap.get(selectedAlbumId) ?? null;
+      if (targetAlbum) {
+        const ordered = resolveAlbumSongs(targetAlbum, publicSongs).filter((s) => s.public);
+        list = ordered;
+        preserveAlbumOrder = true;
+      } else {
+        list = list.filter((s) => s.album_ids?.includes(selectedAlbumId) ?? false);
+      }
     }
 
     if (selectedCreator) {
@@ -543,18 +575,22 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
       });
     }
 
-    list.sort((a, b) => {
-      const tsA = a.published_at || a.created_at;
-      const tsB = b.published_at || b.created_at;
-      const timeA = tsA ? new Date(tsA).getTime() : 0;
-      const timeB = tsB ? new Date(tsB).getTime() : 0;
-      return order === 'latest' ? timeB - timeA : timeA - timeB;
-    });
+    if (!preserveAlbumOrder || order === 'oldest') {
+      list.sort((a, b) => {
+        const tsA = a.published_at || a.created_at;
+        const tsB = b.published_at || b.created_at;
+        const timeA = tsA ? new Date(tsA).getTime() : 0;
+        const timeB = tsB ? new Date(tsB).getTime() : 0;
+        return order === 'latest' ? timeB - timeA : timeA - timeB;
+      });
+    }
 
     return list;
   }, [
     publicSongs,
+    albumsMap,
     selectedAlbumId,
+    selectedAlbumDetail,
     selectedCreator,
     directCreatorProfile,
     likedOnly,
@@ -613,21 +649,6 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
         versions[0]
     );
   }, [popularGroups, selected]);
-
-  const likedPlayable = useMemo<Song[]>(() => {
-    return popularPlayable.filter((s) => isLiked(s.id));
-  }, [popularPlayable, isLiked]);
-
-  const pulseNewList = useMemo<Song[]>(() => {
-    if (!pulseNewFollowingOnly) return newReleasePlayable;
-    return newReleasePlayable.filter(
-      (s) => Boolean(s.creator && followedAddressSet.has(s.creator.toLowerCase()))
-    );
-  }, [newReleasePlayable, pulseNewFollowingOnly, followedAddressSet]);
-
-  const pulseRightList = useMemo<Song[]>(() => {
-    return pulseRightMode === 'liked' ? likedPlayable : popularPlayable;
-  }, [pulseRightMode, likedPlayable, popularPlayable]);
 
   const creatorItems = useMemo(() => {
     return creatorGroups
@@ -722,8 +743,8 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   }, [selectedCreator, selectedCreatorGroup]);
 
   const selectedAlbum = useMemo(
-    () => (selectedAlbumId ? albumsMap.get(selectedAlbumId) ?? null : null),
-    [albumsMap, selectedAlbumId]
+    () => (selectedAlbumId ? selectedAlbumDetail ?? albumsMap.get(selectedAlbumId) ?? null : null),
+    [albumsMap, selectedAlbumDetail, selectedAlbumId]
   );
 
   const hasFilterPills = Boolean(
@@ -735,6 +756,8 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   );
 
   const hasActiveFilters = Boolean(selectedCreator || hasFilterPills || order === 'oldest');
+  const isCreatorStudioView = Boolean(selectedCreator);
+  const isMatrixView = !isCreatorStudioView && !hasFilterPills && order === 'latest';
 
   const clearAllFilters = () => {
     setSelectedCreator(null);
@@ -746,106 +769,112 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     setOrder('latest');
   };
 
-  const scrollToStage = useCallback((stage: SnapStageId) => {
-    setActiveStage(stage);
-    const map: Record<SnapStageId, HTMLElement | null> = {
-      pulse: stagePulseRef.current,
-      discovery: stageDiscoveryRef.current,
-      collections: stageCollectionsRef.current,
-    };
-    map[stage]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }, []);
+  const activeStageIndex = Math.max(0, MARKET_STAGES.indexOf(activeStage));
+  const { scrollToStage: snapScrollToIndex } = useSnapDeck({
+    deckRef: snapDeckRef,
+    stageCount: MARKET_STAGES.length,
+    activeIndex: activeStageIndex,
+    onStep: (idx) => {
+      const next = MARKET_STAGES[idx] ?? 'pulse';
+      setActiveStage((prev) => (prev === next ? prev : next));
+    },
+    disabled: !isMatrixView,
+  });
+
+  const scrollToStage = useCallback(
+    (stage: SnapStageId) => {
+      const idx = MARKET_STAGES.indexOf(stage);
+      snapScrollToIndex(idx < 0 ? 0 : idx);
+    },
+    [snapScrollToIndex],
+  );
 
   const handleSnapScroll = useCallback(() => {
     const container = snapDeckRef.current;
     if (!container) return;
     const scrollTop = container.scrollTop;
     const stageH = container.clientHeight || 1;
-    const idx = Math.round(scrollTop / stageH);
-    const nextStage: SnapStageId =
-      idx <= 0 ? 'pulse' : idx === 1 ? 'discovery' : 'collections';
+    const idx = Math.max(0, Math.min(MARKET_STAGES.length - 1, Math.round(scrollTop / stageH)));
+    const nextStage: SnapStageId = MARKET_STAGES[idx] ?? 'pulse';
     setActiveStage((prev) => (prev === nextStage ? prev : nextStage));
   }, []);
 
-  const canInnerElementScroll = useCallback((target: EventTarget | null, deltaY: number): boolean => {
-    const deck = snapDeckRef.current;
-    let el = target instanceof HTMLElement ? target : null;
-    while (el && el !== deck) {
-      const style = window.getComputedStyle(el);
-      const overflowY = style.overflowY;
-      if (
-        (overflowY === 'auto' || overflowY === 'scroll') &&
-        el.scrollHeight > el.clientHeight + 2
-      ) {
-        if (deltaY > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 2) {
-          return true;
+  // Viewport-aware ResizeObserver adaptive page sizes across all 3 snap stages (zero bottom clipping!)
+  useEffect(() => {
+    if (!isMatrixView || typeof window === 'undefined') return;
+
+    const recalc = () => {
+      const isMobile = window.innerWidth <= 768;
+
+      const pulseEl =
+        (pulseNewListRef.current && pulseNewListRef.current.clientHeight > 0
+          ? pulseNewListRef.current
+          : pulsePopularListRef.current) ?? null;
+      if (pulseEl && pulseEl.clientHeight > 0) {
+        const rowPitch = isMobile ? 58 : 56;
+        const safeH = Math.max(0, pulseEl.clientHeight - 8);
+        const fit = Math.floor((safeH + 4) / rowPitch);
+        const nextPulse = Math.max(3, Math.min(6, fit));
+        setPulseRowsPerPage((prev) => (prev === nextPulse ? prev : nextPulse));
+      }
+
+      if (!isMobile) {
+        setCreatorsPerPage((prev) => (prev === 6 ? prev : 6));
+        setAlbumsPerPage((prev) => (prev === 6 ? prev : 6));
+      } else {
+        const cEl = creatorsGridRef.current;
+        if (cEl && cEl.clientHeight > 0) {
+          const fit = Math.floor((Math.max(0, cEl.clientHeight - 6) + 8) / 64);
+          const next = Math.max(3, Math.min(6, fit));
+          setCreatorsPerPage((prev) => (prev === next ? prev : next));
         }
-        if (deltaY < 0 && el.scrollTop > 1) {
-          return true;
+        const aEl = albumsGridRef.current;
+        if (aEl && aEl.clientHeight > 0) {
+          const fit = Math.floor((Math.max(0, aEl.clientHeight - 6) + 8) / 68);
+          const next = Math.max(3, Math.min(6, fit));
+          setAlbumsPerPage((prev) => (prev === next ? prev : next));
         }
       }
-      el = el.parentElement;
+
+      const pEl = playlistsGridRef.current;
+      if (pEl && pEl.clientHeight > 0) {
+        const fit = Math.floor((Math.max(0, pEl.clientHeight - 6) + 6) / 60);
+        const next = Math.max(3, Math.min(6, fit));
+        setPlaylistsPerPage((prev) => (prev === next ? prev : next));
+      }
+    };
+
+    recalc();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(recalc) : null;
+    if (ro) {
+      if (pulseNewListRef.current) ro.observe(pulseNewListRef.current);
+      if (pulsePopularListRef.current) ro.observe(pulsePopularListRef.current);
+      if (creatorsGridRef.current) ro.observe(creatorsGridRef.current);
+      if (albumsGridRef.current) ro.observe(albumsGridRef.current);
+      if (playlistsGridRef.current) ro.observe(playlistsGridRef.current);
     }
-    return false;
-  }, []);
+    window.addEventListener('resize', recalc);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', recalc);
+    };
+  }, [isMatrixView, pulseMobileTab, discoveryMobileTab, collectionsMobileTab, publicSongs.length]);
 
-  const stepMarketStage = useCallback(
-    (direction: 1 | -1) => {
-      const now = Date.now();
-      if (now - snapLockRef.current < 450) return;
-      const stages: SnapStageId[] = ['pulse', 'discovery', 'collections'];
-      const deck = snapDeckRef.current;
-      const currentIdx = deck
-        ? Math.max(0, Math.min(2, Math.round(deck.scrollTop / (deck.clientHeight || 1))))
-        : stages.indexOf(activeStage);
-      const nextIdx = Math.max(0, Math.min(stages.length - 1, currentIdx + direction));
-      if (nextIdx !== currentIdx) {
-        snapLockRef.current = now;
-        scrollToStage(stages[nextIdx]);
-      }
-    },
-    [activeStage, scrollToStage],
-  );
-
-  const handleMarketWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
-      if (Math.abs(e.deltaY) < 18 || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-      if (canInnerElementScroll(e.target, e.deltaY)) return;
-      stepMarketStage(e.deltaY > 0 ? 1 : -1);
-    },
-    [canInnerElementScroll, stepMarketStage],
-  );
-
-  const handleMarketTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) return;
-    touchStartYRef.current = e.touches[0].clientY;
-    touchTargetRef.current = e.target;
-  }, []);
-
-  const handleMarketTouchEnd = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      const startY = touchStartYRef.current;
-      touchStartYRef.current = null;
-      if (startY === null || e.changedTouches.length === 0) return;
-      const deltaY = startY - e.changedTouches[0].clientY;
-      if (Math.abs(deltaY) < 36) return;
-      if (canInnerElementScroll(touchTargetRef.current, deltaY)) return;
-      stepMarketStage(deltaY > 0 ? 1 : -1);
-    },
-    [canInnerElementScroll, stepMarketStage],
-  );
-
-  const handlePlaySong = (song: Song, contextSongs?: Song[], contextId: string = 'market:feed') => {
+  const handlePlaySong = (
+    song: Song,
+    contextSongs?: Song[],
+    contextId: string = 'market:feed',
+  ): Promise<boolean> => {
     const isPlayingThis =
       playing.active &&
       playing.id === song.id &&
       (playing.contextId ?? 'market:feed') === contextId;
     if (isPlayingThis) {
       void store.setPlaying(false);
-      return;
+      return Promise.resolve(false);
     }
     const queueList = contextSongs && contextSongs.length > 0 ? contextSongs : displayedSongs;
-    void store.playSong(song, queueList, null, contextId);
+    return store.playSong(song, queueList, null, contextId);
   };
 
   const handlePlayCollection = (songs: Song[], contextId: string, playlistId?: string | null, label?: string) => {
@@ -873,8 +902,25 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     }
   };
 
-  const handlePlayAlbum = (album: Album) => {
-    const albumSongs = popularPlayable.filter((s) => s.album_id === album.id);
+  const handlePlayAlbum = async (album: Album) => {
+    let albumSongs = resolveAlbumSongs(album, publicSongs).filter((s) => s.public);
+    const expectedCount = album.public_song_count ?? album.song_ids?.length ?? album.song_count ?? 0;
+
+    if (albumSongs.length === 0 || (expectedCount > 0 && albumSongs.length < expectedCount)) {
+      try {
+        const res = await api.fetch(`/api/albums/${encodeURIComponent(album.id)}`);
+        if (res.ok) {
+          const detail = (await res.json()) as Album;
+          const resolved = resolveAlbumSongs(detail, publicSongs).filter((s) => s.public);
+          if (resolved.length > 0) {
+            albumSongs = resolved;
+          }
+        }
+      } catch {
+        // Fall through to locally resolved songs if detail fetch fails
+      }
+    }
+
     if (albumSongs.length === 0) {
       toast.error('No public tracks in this album.');
       return;
@@ -952,7 +998,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   const handleShareSong = (s: Song) => {
     const group = findCreatorGroup(creatorGroups, s.creator);
     const creatorSlug = group?.nicknameKey ? group.label : s.creator;
-    const album = s.album_id ? albumsMap.get(s.album_id) : null;
+    const album = (s.album_ids ?? []).map((id) => albumsMap.get(id)).find(Boolean) ?? null;
     setShareData(songToShareData(s, creatorSlug, false, album?.cover || null));
   };
 
@@ -964,7 +1010,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
       playing.id === song.id &&
       (playing.contextId ?? 'default') === contextId;
 
-    const album = song.album_id ? albumsMap.get(song.album_id) : null;
+    const album = (song.album_ids ?? []).map((id) => albumsMap.get(id)).find(Boolean) ?? null;
     const albumTitle = album?.title || song.album_title || null;
     const albumCover = album?.cover || null;
 
@@ -1000,10 +1046,6 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     () => groupedDisplayed.slice(0, visibleCount),
     [groupedDisplayed, visibleCount]
   );
-
-  // Is Dedicated Creator Studio View (`/:creator`) active?
-  const isCreatorStudioView = Boolean(selectedCreator);
-  const isMatrixView = !isCreatorStudioView && !hasFilterPills && order === 'latest';
 
   const guideView = { creatorOpen, genreOpen };
   const guideViewRef = useRef(guideView);
@@ -1236,11 +1278,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   // ---------------------------------------------------------------------------
   // 2. MAIN `/market` VIEW — OPTION A: "THE VERTICAL SNAP-DECK"
   // ---------------------------------------------------------------------------
-  const PULSE_ROWS_PER_PAGE = 6;
   const GENRES_PER_PAGE = 6;
-  const CREATORS_PER_PAGE = 6;
-  const ALBUMS_PER_PAGE = 6;
-  const PLAYLISTS_PER_PAGE = 4;
 
   const activeFilterCount =
     (likedOnly ? 1 : 0) +
@@ -1250,18 +1288,18 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     (selectedAlbumId ? 1 : 0) +
     (order === 'oldest' ? 1 : 0);
 
-  const newTotalPages = Math.max(1, Math.ceil(pulseNewList.length / PULSE_ROWS_PER_PAGE));
+  const newTotalPages = Math.max(1, Math.ceil(newReleasePlayable.length / pulseRowsPerPage));
   const clampedNewPage = Math.min(newPage, newTotalPages - 1);
-  const visibleNewRows = pulseNewList.slice(
-    clampedNewPage * PULSE_ROWS_PER_PAGE,
-    (clampedNewPage + 1) * PULSE_ROWS_PER_PAGE
+  const visibleNewRows = newReleasePlayable.slice(
+    clampedNewPage * pulseRowsPerPage,
+    (clampedNewPage + 1) * pulseRowsPerPage
   );
 
-  const popularTotalPages = Math.max(1, Math.ceil(pulseRightList.length / PULSE_ROWS_PER_PAGE));
+  const popularTotalPages = Math.max(1, Math.ceil(popularPlayable.length / pulseRowsPerPage));
   const clampedPopularPage = Math.min(popularPage, popularTotalPages - 1);
-  const visiblePopularRows = pulseRightList.slice(
-    clampedPopularPage * PULSE_ROWS_PER_PAGE,
-    (clampedPopularPage + 1) * PULSE_ROWS_PER_PAGE
+  const visiblePopularRows = popularPlayable.slice(
+    clampedPopularPage * pulseRowsPerPage,
+    (clampedPopularPage + 1) * pulseRowsPerPage
   );
 
   const genreTotalPages = Math.max(1, Math.ceil(genreItems.length / GENRES_PER_PAGE));
@@ -1271,25 +1309,39 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     (clampedGenrePage + 1) * GENRES_PER_PAGE
   );
 
-  const creatorTotalPages = Math.max(1, Math.ceil(creatorItems.length / CREATORS_PER_PAGE));
+  const creatorTotalPages = Math.max(1, Math.ceil(creatorItems.length / creatorsPerPage));
   const clampedCreatorPage = Math.min(creatorPage, creatorTotalPages - 1);
   const visibleCreators = creatorItems.slice(
-    clampedCreatorPage * CREATORS_PER_PAGE,
-    (clampedCreatorPage + 1) * CREATORS_PER_PAGE
+    clampedCreatorPage * creatorsPerPage,
+    (clampedCreatorPage + 1) * creatorsPerPage
   );
 
-  const albumTotalPages = Math.max(1, Math.ceil(publicAlbums.length / ALBUMS_PER_PAGE));
+  const albumTotalPages = Math.max(1, Math.ceil(publicAlbums.length / albumsPerPage));
   const clampedAlbumPage = Math.min(albumPage, albumTotalPages - 1);
   const visibleAlbums = publicAlbums.slice(
-    clampedAlbumPage * ALBUMS_PER_PAGE,
-    (clampedAlbumPage + 1) * ALBUMS_PER_PAGE
+    clampedAlbumPage * albumsPerPage,
+    (clampedAlbumPage + 1) * albumsPerPage
   );
 
-  const playlistTotalPages = Math.max(1, Math.ceil(publicPlaylists.length / PLAYLISTS_PER_PAGE));
+  const playlistTotalPages = Math.max(1, Math.ceil(publicPlaylists.length / playlistsPerPage));
   const clampedPlaylistPage = Math.min(playlistPage, playlistTotalPages - 1);
   const visiblePlaylists = publicPlaylists.slice(
-    clampedPlaylistPage * PLAYLISTS_PER_PAGE,
-    (clampedPlaylistPage + 1) * PLAYLISTS_PER_PAGE
+    clampedPlaylistPage * playlistsPerPage,
+    (clampedPlaylistPage + 1) * playlistsPerPage
+  );
+
+  const expandedPlaylist = useMemo(
+    () => (expandedPlaylistId ? publicPlaylists.find((p) => p.id === expandedPlaylistId) ?? null : null),
+    [publicPlaylists, expandedPlaylistId]
+  );
+  const expandedPlaylistSongs = useMemo(
+    () =>
+      expandedPlaylist
+        ? (expandedPlaylist.song_ids || [])
+          .map((id) => songsById.get(id))
+          .filter((s): s is Song => Boolean(s))
+        : [],
+    [expandedPlaylist, songsById]
   );
 
   const recentWindowCount = foldsData?.newReleases?.lastHourCount ?? 0;
@@ -1339,7 +1391,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
             >
               <span className="market-stage-num">03</span>
               <Disc3 size={11} className="market-stage-icon" />
-              <span className="market-stage-label">ALBUMS</span>
+              <span className="market-stage-label">COLLECTIONS</span>
             </button>
           </nav>
         )}
@@ -1347,26 +1399,16 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
 
       {/* Filter & Command Bar */}
       <div
-        className={`market-filter-bar ${mobileSearchOpen || Boolean(search) ? 'search-open' : ''}`}
+        className={`market-filter-bar ${Boolean(search) ? 'search-open' : ''}`}
         data-guide="market-toolbar"
       >
-        {/* In-Row Expandable Search (Desktop + Mobile) */}
-        <div
-          className={`market-filter-search ${mobileSearchOpen || Boolean(search) ? 'expanded' : ''}`}
-        >
+        {/* Search Input */}
+        <div className={`market-filter-search ${Boolean(search) ? 'expanded' : ''}`}>
           <button
             type="button"
             className="profile-header-search-toggle market-search-toggle-btn"
-            onClick={() => {
-              setMobileSearchOpen((prev) => {
-                const next = !prev;
-                if (next) {
-                  setTimeout(() => marketSearchInputRef.current?.focus(), 0);
-                }
-                return next;
-              });
-            }}
-            aria-label="Search"
+            onClick={() => marketSearchInputRef.current?.focus()}
+            aria-label="Focus search"
           >
             <Search size={13} className="market-search-icon" />
           </button>
@@ -1379,15 +1421,12 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
             data-guide="market.search"
             className="market-search-input"
           />
-          {(search || mobileSearchOpen) && (
+          {search && (
             <Tooltip title="Clear Search">
               <button
                 type="button"
                 className="market-filter-clear-btn"
-                onClick={() => {
-                  setSearch('');
-                  setMobileSearchOpen(false);
-                }}
+                onClick={() => setSearch('')}
                 aria-label="Clear search"
               >
                 <X size={12} />
@@ -1396,7 +1435,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
           )}
         </div>
 
-        {/* Mobile Unified Filters Sheet Trigger (Replaces 5 Unlabeled Mobile Icons) */}
+        {/* Mobile Unified Filters Sheet Trigger */}
         <button
           ref={mobileFiltersTriggerRef}
           type="button"
@@ -1484,7 +1523,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
               {filteredCreatorGroups.length === 0 ? (
                 <div className="market-popover-empty">NONE</div>
               ) : (
-                filteredCreatorGroups.slice(0, 20).map((g) => {
+                filteredCreatorGroups.map((g) => {
                   const slug = g.nicknameKey ? g.label : g.key;
                   return (
                     <button
@@ -1509,7 +1548,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
           <div className="market-sheet-section">
             <span className="market-config-label">GENRES ({selectedGenres.length}/{uniqueGenres.length})</span>
             <div className="market-sheet-chips">
-              {uniqueGenres.slice(0, 24).map((g) => {
+              {uniqueGenres.map((g) => {
                 const isSelected = selectedGenres.some((s) => s.toLowerCase() === g.toLowerCase());
                 return (
                   <button
@@ -1522,38 +1561,6 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                   </button>
                 );
               })}
-            </div>
-          </div>
-
-          <div className="market-sheet-section">
-            <span className="market-config-label">BATCH SIZE</span>
-            <div className="market-config-pills">
-              {([20, 50, 100] as const).map((size) => (
-                <button
-                  key={size}
-                  type="button"
-                  className={`market-config-pill ${batchSize === size ? 'active' : ''}`}
-                  onClick={() => setBatchSize(size)}
-                >
-                  {size}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="market-sheet-section">
-            <span className="market-config-label">POLL WINDOW</span>
-            <div className="market-config-pills">
-              {([15, 30, 60] as const).map((mins) => (
-                <button
-                  key={mins}
-                  type="button"
-                  className={`market-config-pill ${pollIntervalMin === mins ? 'active' : ''}`}
-                  onClick={() => setPollIntervalMin(mins)}
-                >
-                  {mins}M
-                </button>
-              ))}
             </div>
           </div>
 
@@ -1615,7 +1622,6 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
               onClick={() => {
                 setCreatorOpen((prev) => !prev);
                 setGenreOpen(false);
-                setFeedConfigOpen(false);
               }}
               aria-label="Open Creator Studio"
               aria-expanded={creatorOpen}
@@ -1713,7 +1719,6 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
               onClick={() => {
                 setGenreOpen((prev) => !prev);
                 setCreatorOpen(false);
-                setFeedConfigOpen(false);
               }}
               aria-label="Filter by genre"
               aria-expanded={genreOpen}
@@ -1813,7 +1818,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
             </Popover>
           </div>
 
-          {/* Single Order Toggle Icon (Click to revert order & icon) */}
+          {/* Single Order Toggle Icon */}
           <div className="market-order-toggle">
             <Tooltip title={order === 'latest' ? 'Order: Latest' : 'Order: Oldest'}>
               <button
@@ -1829,69 +1834,6 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                 )}
               </button>
             </Tooltip>
-          </div>
-
-          {/* Live Feed Batch & Polling Window Config Popover */}
-          <div className="market-select-wrap" style={{ flex: '0 0 auto' }}>
-            <Tooltip title={`Feed: ${batchSize} / ${pollIntervalMin}m`}>
-              <button
-                ref={feedConfigTriggerRef}
-                type="button"
-                className={`market-reset-filters-btn ${feedConfigOpen ? 'active' : ''}`}
-                onClick={() => {
-                  setFeedConfigOpen((prev) => !prev);
-                  setCreatorOpen(false);
-                  setGenreOpen(false);
-                }}
-                aria-label="Feed batch and polling settings"
-                aria-expanded={feedConfigOpen}
-              >
-                <SlidersHorizontal size={12} />
-              </button>
-            </Tooltip>
-            <Popover
-              open={feedConfigOpen}
-              onClose={() => setFeedConfigOpen(false)}
-              anchorRef={feedConfigTriggerRef}
-              placement="bottom"
-              align="end"
-              mobileSheet
-              sheetTitle="FEED SETTINGS"
-              className="market-popover-menu market-feed-config-menu"
-              role="dialog"
-              ariaLabel="Feed settings"
-            >
-              <div className="market-config-group">
-                <span className="market-config-label">BATCH SIZE</span>
-                <div className="market-config-pills">
-                  {([20, 50, 100] as const).map((size) => (
-                    <button
-                      key={size}
-                      type="button"
-                      className={`market-config-pill ${batchSize === size ? 'active' : ''}`}
-                      onClick={() => setBatchSize(size)}
-                    >
-                      {size}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="market-config-group">
-                <span className="market-config-label">POLL WINDOW</span>
-                <div className="market-config-pills">
-                  {([15, 30, 60] as const).map((mins) => (
-                    <button
-                      key={mins}
-                      type="button"
-                      className={`market-config-pill ${pollIntervalMin === mins ? 'active' : ''}`}
-                      onClick={() => setPollIntervalMin(mins)}
-                    >
-                      {mins}M
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </Popover>
           </div>
 
           {hasActiveFilters && (
@@ -1993,14 +1935,16 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
           data-active-stage={activeStage}
           ref={snapDeckRef}
           onScroll={handleSnapScroll}
-          onWheel={handleMarketWheel}
-          onTouchStart={handleMarketTouchStart}
-          onTouchEnd={handleMarketTouchEnd}
         >
           {error && publicSongs.length === 0 ? (
             <div className="market-empty">
-              <span className="market-empty-title">ERROR</span>
-              <span className="market-empty-desc">{error.message}</span>
+              <div className="alert alert-error market-error-alert" role="alert">
+                <AlertCircle size={14} className="market-alert-icon" aria-hidden="true" />
+                <span>{error.message || 'Could not load Market tracks.'}</span>
+                <Button variant="ghost" size="xs" onClick={handleRetryMarket}>
+                  RETRY
+                </Button>
+              </div>
             </div>
           ) : publicSongs.length === 0 ? (
             <div className="market-empty">
@@ -2009,8 +1953,8 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
           ) : (
             <>
               {/* =========================================================
-                  STAGE 01: THE PULSE (NEW + POPULAR + LIKED + FOLLOWING)
-                  Spotify / VKontakte Compact Track Rows
+                  STAGE 01: THE PULSE (NEW + POPULAR)
+                  Compact Track Rows with ResizeObserver Adaptive Pagination
               ========================================================= */}
               <section
                 ref={stagePulseRef}
@@ -2019,9 +1963,11 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                 aria-label="Pulse: New and Popular Tracks"
               >
                 {/* Mobile Column Switcher */}
-                <div className="market-pulse-mobile-tabs">
+                <div className="market-pulse-mobile-tabs" role="tablist" aria-label="Pulse lists">
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={pulseMobileTab === 'new'}
                     className={`market-pulse-mobile-tab ${pulseMobileTab === 'new' ? 'active' : ''}`}
                     onClick={() => setPulseMobileTab('new')}
                   >
@@ -2030,11 +1976,13 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                   </button>
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={pulseMobileTab === 'popular'}
                     className={`market-pulse-mobile-tab ${pulseMobileTab === 'popular' ? 'active' : ''}`}
                     onClick={() => setPulseMobileTab('popular')}
                   >
                     <Flame size={12} />
-                    <span>{pulseRightMode === 'liked' ? 'LIKED' : 'POPULAR'}</span>
+                    <span>POPULAR</span>
                   </button>
                 </div>
 
@@ -2049,27 +1997,9 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                         <h2 className="market-shelf-title">NEW</h2>
                         {recentWindowCount > 0 && (
                           <span className="market-live-badge">
-                            +{recentWindowCount} / {pollIntervalMin}M
+                            +{recentWindowCount} NEW
                           </span>
                         )}
-                        <Tooltip title="Show new tracks from creators you follow">
-                          <button
-                            type="button"
-                            className={`market-inline-filter-chip ${pulseNewFollowingOnly ? 'active' : ''}`}
-                            onClick={() => {
-                              setPulseNewFollowingOnly((prev) => !prev);
-                              setNewPage(0);
-                            }}
-                            aria-label={
-                              pulseNewFollowingOnly
-                                ? 'Showing followed creators only'
-                                : 'Filter new tracks by followed creators'
-                            }
-                          >
-                            {pulseNewFollowingOnly ? <UserCheck size={12} /> : <UserPlus size={12} />}
-                            <span>FOLLOWING</span>
-                          </button>
-                        </Tooltip>
                       </div>
 
                       <div className="market-pulse-col-actions">
@@ -2098,11 +2028,12 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                             </button>
                           </div>
                         )}
-                        {pulseNewList.length > 0 && (
+                        {newReleasePlayable.length > 0 && (
                           <button
                             type="button"
                             className={`market-shelf-playall-btn ${playing.active && playing.contextId === 'new' ? 'active' : ''}`}
-                            onClick={() => handlePlayCollection(pulseNewList, 'new')}
+                            onClick={() => handlePlayCollection(newReleasePlayable, 'new')}
+                            aria-label={playing.active && playing.contextId === 'new' ? 'Pause New tracks' : 'Play all New tracks'}
                           >
                             {playing.active && playing.contextId === 'new' ? (
                               <Pause size={11} />
@@ -2115,16 +2046,12 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                       </div>
                     </div>
 
-                    <div className="market-pulse-rows-list">
+                    <div ref={pulseNewListRef} className="market-pulse-rows-list">
                       {visibleNewRows.length === 0 ? (
-                        <div className="market-col-empty">
-                          {pulseNewFollowingOnly
-                            ? 'Follow creators to see their latest drops here.'
-                            : 'No new tracks yet.'}
-                        </div>
+                        <div className="market-col-empty">No new tracks yet.</div>
                       ) : (
                         visibleNewRows.map((song, idx) => {
-                          const globalIdx = clampedNewPage * PULSE_ROWS_PER_PAGE + idx;
+                          const globalIdx = clampedNewPage * pulseRowsPerPage + idx;
                           const isPlayingThis =
                             playing.active &&
                             playing.id === song.id &&
@@ -2135,7 +2062,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                               song={song}
                               index={globalIdx}
                               isPlayingThis={isPlayingThis}
-                              onPlayToggle={() => handlePlaySong(song, pulseNewList, 'new')}
+                              onPlayToggle={() => void handlePlaySong(song, newReleasePlayable, 'new')}
                               onSelectCreator={handleSelectCreatorAddress}
                               onSelectGenre={toggleGenre}
                               onShare={handleShareSong}
@@ -2146,39 +2073,14 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                     </div>
                   </div>
 
-                  {/* Right Deck: POPULAR VELOCITY / LIKED QUEUE (Compact Rows) */}
+                  {/* Right Deck: POPULAR VELOCITY (Compact Rows) */}
                   <div
                     className={`market-pulse-column ${pulseMobileTab === 'popular' ? 'is-mobile-active' : ''}`}
                   >
                     <div className="market-pulse-col-header">
                       <div className="market-pulse-col-title-wrap">
-                        <button
-                          type="button"
-                          className={`market-col-mode-btn ${pulseRightMode === 'popular' ? 'active' : ''}`}
-                          onClick={() => {
-                            setPulseRightMode('popular');
-                            setPopularPage(0);
-                          }}
-                        >
-                          <Flame size={14} className="market-shelf-icon hot" />
-                          <h2 className="market-shelf-title">POPULAR</h2>
-                        </button>
-                        <button
-                          type="button"
-                          className={`market-col-mode-btn liked ${pulseRightMode === 'liked' ? 'active' : ''}`}
-                          onClick={() => {
-                            setPulseRightMode('liked');
-                            setPopularPage(0);
-                          }}
-                          aria-label={`Liked tracks (${likedPlayable.length})`}
-                        >
-                          <Heart
-                            size={12}
-                            fill={pulseRightMode === 'liked' ? 'currentColor' : 'none'}
-                          />
-                          <span className="market-col-mode-label">LIKED</span>
-                          <span className="market-quick-count">{likedPlayable.length}</span>
-                        </button>
+                        <Flame size={14} className="market-shelf-icon hot" />
+                        <h2 className="market-shelf-title">POPULAR</h2>
                       </div>
 
                       <div className="market-pulse-col-actions">
@@ -2209,13 +2111,14 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                             </button>
                           </div>
                         )}
-                        {pulseRightList.length > 0 && (
+                        {popularPlayable.length > 0 && (
                           <button
                             type="button"
-                            className={`market-shelf-playall-btn ${playing.active && playing.contextId === pulseRightMode ? 'active' : ''}`}
-                            onClick={() => handlePlayCollection(pulseRightList, pulseRightMode)}
+                            className={`market-shelf-playall-btn ${playing.active && playing.contextId === 'popular' ? 'active' : ''}`}
+                            onClick={() => handlePlayCollection(popularPlayable, 'popular')}
+                            aria-label={playing.active && playing.contextId === 'popular' ? 'Pause Popular tracks' : 'Play all Popular tracks'}
                           >
-                            {playing.active && playing.contextId === pulseRightMode ? (
+                            {playing.active && playing.contextId === 'popular' ? (
                               <Pause size={11} />
                             ) : (
                               <Play size={11} />
@@ -2226,28 +2129,24 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                       </div>
                     </div>
 
-                    <div className="market-pulse-rows-list">
+                    <div ref={pulsePopularListRef} className="market-pulse-rows-list">
                       {visiblePopularRows.length === 0 ? (
-                        <div className="market-col-empty">
-                          {pulseRightMode === 'liked'
-                            ? 'Tap ♥ on any track to build your Liked queue.'
-                            : 'No popular tracks yet.'}
-                        </div>
+                        <div className="market-col-empty">No popular tracks yet.</div>
                       ) : (
                         visiblePopularRows.map((song, idx) => {
-                          const globalIdx = clampedPopularPage * PULSE_ROWS_PER_PAGE + idx;
+                          const globalIdx = clampedPopularPage * pulseRowsPerPage + idx;
                           const isPlayingThis =
                             playing.active &&
                             playing.id === song.id &&
-                            (playing.contextId ?? 'default') === pulseRightMode;
+                            (playing.contextId ?? 'default') === 'popular';
                           return (
                             <Row
-                              key={`${pulseRightMode}-${song.id}`}
+                              key={`popular-${song.id}`}
                               song={song}
                               index={globalIdx}
                               isPlayingThis={isPlayingThis}
                               onPlayToggle={() =>
-                                handlePlaySong(song, pulseRightList, pulseRightMode)
+                                void handlePlaySong(song, popularPlayable, 'popular')
                               }
                               onSelectCreator={handleSelectCreatorAddress}
                               onSelectGenre={toggleGenre}
@@ -2281,9 +2180,35 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                 className="market-snap-stage stage-discovery"
                 aria-label="Discovery: Genres and Creators"
               >
+                {/* Mobile Segmented Switcher (GENRES | CREATORS) */}
+                <div className="market-pulse-mobile-tabs market-stage-mobile-tabs" role="tablist" aria-label="Discovery view">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={discoveryMobileTab === 'genres'}
+                    className={`market-pulse-mobile-tab ${discoveryMobileTab === 'genres' ? 'active' : ''}`}
+                    onClick={() => setDiscoveryMobileTab('genres')}
+                  >
+                    <Music size={12} />
+                    <span>GENRES</span>
+                    <span className="market-quick-count">{genreItems.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={discoveryMobileTab === 'creators'}
+                    className={`market-pulse-mobile-tab ${discoveryMobileTab === 'creators' ? 'active' : ''}`}
+                    onClick={() => setDiscoveryMobileTab('creators')}
+                  >
+                    <Users size={12} />
+                    <span>CREATORS</span>
+                    <span className="market-quick-count">{creatorItems.length}</span>
+                  </button>
+                </div>
+
                 <div className="market-discovery-stack">
                   {/* Top Half: GENRES Wide Sonic Banners */}
-                  <div className="market-discovery-block">
+                  <div className={`market-discovery-block ${discoveryMobileTab === 'genres' ? 'is-mobile-active' : ''}`}>
                     <div className="market-pulse-col-header">
                       <div className="market-pulse-col-title-wrap">
                         <Music size={14} className="market-shelf-icon" />
@@ -2380,7 +2305,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                   </div>
 
                   {/* Bottom Half: CREATORS Circular Identity Medallions */}
-                  <div className="market-discovery-block">
+                  <div className={`market-discovery-block ${discoveryMobileTab === 'creators' ? 'is-mobile-active' : ''}`}>
                     <div className="market-pulse-col-header">
                       <div className="market-pulse-col-title-wrap">
                         <User size={14} className="market-shelf-icon" />
@@ -2418,7 +2343,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                       </div>
                     </div>
 
-                    <div className="market-creators-medallion-grid">
+                    <div ref={creatorsGridRef} className="market-creators-medallion-grid">
                       {visibleCreators.map(({ group, songs, totalPlays }) => {
                         const cover = group.avatar || '/branding/mark.svg';
                         const creatorCtx = `creator:${group.key}`;
@@ -2511,7 +2436,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
               </section>
 
               {/* =========================================================
-                  STAGE 03: CURATED COLLECTIONS (ALBUMS + PLAYLISTS + LIKED)
+                  STAGE 03: CURATED COLLECTIONS (ALBUMS + PLAYLISTS)
                   Vinyl Record Sleeves & Community Crates
               ========================================================= */}
               <section
@@ -2520,9 +2445,35 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                 className="market-snap-stage stage-collections"
                 aria-label="Collections: Albums and Playlists"
               >
+                {/* Mobile Segmented Switcher (ALBUMS | PLAYLISTS) */}
+                <div className="market-pulse-mobile-tabs market-stage-mobile-tabs" role="tablist" aria-label="Collections view">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={collectionsMobileTab === 'albums'}
+                    className={`market-pulse-mobile-tab ${collectionsMobileTab === 'albums' ? 'active' : ''}`}
+                    onClick={() => setCollectionsMobileTab('albums')}
+                  >
+                    <Disc3 size={12} />
+                    <span>ALBUMS</span>
+                    <span className="market-quick-count">{publicAlbums.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={collectionsMobileTab === 'playlists'}
+                    className={`market-pulse-mobile-tab ${collectionsMobileTab === 'playlists' ? 'active' : ''}`}
+                    onClick={() => setCollectionsMobileTab('playlists')}
+                  >
+                    <ListMusic size={12} />
+                    <span>PLAYLISTS</span>
+                    <span className="market-quick-count">{publicPlaylists.length}</span>
+                  </button>
+                </div>
+
                 <div className="market-collections-grid">
                   {/* Left Block: ALBUMS (Vinyl Sleeve Cards) */}
-                  <div className="market-collections-column">
+                  <div className={`market-collections-column ${collectionsMobileTab === 'albums' ? 'is-mobile-active' : ''}`}>
                     <div className="market-pulse-col-header">
                       <div className="market-pulse-col-title-wrap">
                         <Disc3 size={14} className="market-shelf-icon" />
@@ -2563,11 +2514,14 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                     {visibleAlbums.length === 0 ? (
                       <div className="market-col-empty">No public albums yet.</div>
                     ) : (
-                      <div className="market-vinyl-grid">
+                      <div ref={albumsGridRef} className="market-vinyl-grid">
                         {visibleAlbums.map((album) => {
-                          const albumSongs = popularPlayable.filter(
-                            (s) => s.album_id === album.id
-                          );
+                          const albumSongs = resolveAlbumSongs(album, publicSongs).filter((s) => s.public);
+                          const trackCount =
+                            album.public_song_count ??
+                            album.song_ids?.length ??
+                            album.song_count ??
+                            albumSongs.length;
                           const cover =
                             album.cover && album.cover.trim() !== ''
                               ? album.cover
@@ -2586,7 +2540,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                                 <button
                                   type="button"
                                   className={`market-collection-play-btn ${isPlayingAlbum ? 'playing' : ''}`}
-                                  onClick={() => handlePlayAlbum(album)}
+                                  onClick={() => void handlePlayAlbum(album)}
                                   aria-label={`Play ${album.title}`}
                                 >
                                   {isPlayingAlbum ? <Pause size={13} /> : <Play size={13} />}
@@ -2600,7 +2554,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                               >
                                 <span className="market-vinyl-title">{album.title}</span>
                                 <span className="market-vinyl-meta">
-                                  {resolveCreatorLabel(album.creator)} • {albumSongs.length}
+                                  {resolveCreatorLabel(album.creator)} • {trackCount}
                                 </span>
                               </button>
                             </div>
@@ -2610,8 +2564,8 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                     )}
                   </div>
 
-                  {/* Right Block: LIKED CRATE + COMMUNITY PLAYLISTS */}
-                  <div className="market-collections-column">
+                  {/* Right Block: COMMUNITY PLAYLISTS */}
+                  <div className={`market-collections-column ${collectionsMobileTab === 'playlists' ? 'is-mobile-active' : ''}`}>
                     <div className="market-pulse-col-header">
                       <div className="market-pulse-col-title-wrap">
                         <ListMusic size={14} className="market-shelf-icon" />
@@ -2697,160 +2651,79 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                       </form>
                     )}
 
-                    <div className="market-playlists-crate-grid">
-                      {/* Pinned Personal LIKED Tracks Crate */}
-                      <div
-                        className={`market-liked-crate ${playing.active && playing.contextId === 'liked-crate' ? 'is-playing' : ''}`}
-                      >
-                        <button
-                          type="button"
-                          className="market-liked-crate-hit"
-                          onClick={() => setLikedOnly(true)}
-                          aria-label={`Filter Liked Tracks (${likedPlayable.length} saved)`}
-                        >
-                          <div className="market-liked-crate-icon">
-                            <Heart size={18} fill="currentColor" />
-                          </div>
-                          <div className="market-liked-crate-info">
-                            <span className="market-liked-crate-title">LIKED TRACKS</span>
-                            <span className="market-liked-crate-meta">
-                              {likedPlayable.length} SAVED
-                            </span>
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          className={`market-collection-play-btn ${playing.active && playing.contextId === 'liked-crate' ? 'playing' : ''}`}
-                          disabled={likedPlayable.length === 0}
-                          onClick={() => handlePlayCollection(likedPlayable, 'liked-crate')}
-                          aria-label="Play Liked Tracks"
-                        >
-                          {playing.active && playing.contextId === 'liked-crate' ? (
-                            <Pause size={13} />
-                          ) : (
-                            <Play size={13} />
-                          )}
-                        </button>
-                      </div>
+                    <div ref={playlistsGridRef} className="market-playlists-crate-grid">
+                      {visiblePlaylists.length === 0 ? (
+                        <div className="market-col-empty">No public playlists yet.</div>
+                      ) : (
+                        visiblePlaylists.map((pl) => {
+                          const plSongs = (pl.song_ids || [])
+                            .map((id) => songsById.get(id))
+                            .filter((s): s is Song => Boolean(s));
+                          const plCount = Math.max(plSongs.length, pl.song_ids?.length ?? 0);
+                          const cover =
+                            pl.cover && pl.cover.trim() !== ''
+                              ? pl.cover
+                              : plSongs[0]?.image || '/branding/mark.svg';
+                          const isPlayingPl =
+                            playing.active && playing.playlistId === pl.id;
+                          const isOwner = Boolean(
+                            readAddress &&
+                            pl.creator &&
+                            pl.creator.toLowerCase() === readAddress.toLowerCase()
+                          );
 
-                      {visiblePlaylists.map((pl) => {
-                        const plSongs = (pl.song_ids || [])
-                          .map((id) => songsById.get(id))
-                          .filter((s): s is Song => Boolean(s));
-                        const cover =
-                          pl.cover && pl.cover.trim() !== ''
-                            ? pl.cover
-                            : plSongs[0]?.image || '/branding/mark.svg';
-                        const isPlayingPl =
-                          playing.active && playing.playlistId === pl.id;
-                        const isExpanded = expandedPlaylistId === pl.id;
-                        const isOwner = Boolean(
-                          readAddress &&
-                          pl.creator &&
-                          pl.creator.toLowerCase() === readAddress.toLowerCase()
-                        );
-
-                        return (
-                          <div
-                            key={pl.id}
-                            className={`market-crate-playlist-card ${isExpanded ? 'is-expanded' : ''}`}
-                          >
-                            <div className="market-crate-playlist-top">
-                              <button
-                                type="button"
-                                className="market-crate-playlist-hit"
-                                onClick={() => setExpandedPlaylistId(isExpanded ? null : pl.id)}
-                                aria-expanded={isExpanded}
-                                aria-label={`${isExpanded ? 'Collapse' : 'Expand'} playlist ${pl.title}`}
-                              >
-                                <img
-                                  src={cover}
-                                  alt={pl.title}
-                                  className="market-crate-playlist-cover"
-                                  loading="lazy"
-                                />
-                                <div className="market-crate-playlist-info">
-                                  <span className="market-crate-playlist-title">{pl.title}</span>
-                                  <span className="market-crate-playlist-meta">
-                                    {resolveCreatorLabel(pl.creator)} • {plSongs.length}
-                                  </span>
-                                </div>
-                              </button>
-                              <div className="market-crate-playlist-actions">
-                                {isOwner && (
-                                  <Tooltip title="Delete playlist">
-                                    <button
-                                      type="button"
-                                      className="market-crate-delete-btn"
-                                      onClick={() => setDeletePlaylistTarget(pl)}
-                                      aria-label={`Delete ${pl.title}`}
-                                    >
-                                      <Trash2 size={11} />
-                                    </button>
-                                  </Tooltip>
-                                )}
+                          return (
+                            <div
+                              key={pl.id}
+                              className={`market-crate-playlist-card ${expandedPlaylistId === pl.id ? 'is-expanded' : ''}`}
+                            >
+                              <div className="market-crate-playlist-top">
                                 <button
                                   type="button"
-                                  className={`market-collection-play-btn ${isPlayingPl ? 'playing' : ''}`}
-                                  onClick={() => handlePlayPlaylist(pl)}
-                                  aria-label={`Play ${pl.title}`}
+                                  className="market-crate-playlist-hit"
+                                  onClick={() => setExpandedPlaylistId(pl.id)}
+                                  aria-label={`Open playlist ${pl.title}`}
                                 >
-                                  {isPlayingPl ? <Pause size={13} /> : <Play size={13} />}
+                                  <img
+                                    src={cover}
+                                    alt={pl.title}
+                                    className="market-crate-playlist-cover"
+                                    loading="lazy"
+                                  />
+                                  <div className="market-crate-playlist-info">
+                                    <span className="market-crate-playlist-title">{pl.title}</span>
+                                    <span className="market-crate-playlist-meta">
+                                      {resolveCreatorLabel(pl.creator)} • {plCount}
+                                    </span>
+                                  </div>
                                 </button>
-                              </div>
-                            </div>
-
-                            {isExpanded && plSongs.length > 0 && (
-                              <div
-                                className="market-playlist-tracklist"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                {plSongs.map((s, i) => (
-                                  <div
-                                    key={`${s.id}-${i}`}
-                                    className="market-playlist-track-row-wrap"
-                                  >
-                                    <button
-                                      type="button"
-                                      className={`market-playlist-track-row ${playing.id === s.id && playing.playlistId === pl.id
-                                        ? 'active'
-                                        : ''
-                                        }`}
-                                      onClick={() =>
-                                        store.playSong(
-                                          s,
-                                          plSongs,
-                                          pl.id,
-                                          `playlist:${pl.id}`
-                                        )
-                                      }
-                                    >
-                                      <span className="market-playlist-track-idx">{i + 1}</span>
-                                      <span className="market-playlist-track-name">{s.title}</span>
-                                    </button>
-                                    {isOwner && (
+                                <div className="market-crate-playlist-actions">
+                                  {isOwner && (
+                                    <Tooltip title="Delete playlist">
                                       <button
                                         type="button"
-                                        className="market-playlist-track-remove-btn"
-                                        onClick={() =>
-                                          void handleRemoveSongFromExpandedPlaylist(
-                                            pl,
-                                            s.id,
-                                            s.title
-                                          )
-                                        }
-                                        aria-label={`Remove ${s.title}`}
+                                        className="market-crate-delete-btn"
+                                        onClick={() => setDeletePlaylistTarget(pl)}
+                                        aria-label={`Delete ${pl.title}`}
                                       >
                                         <Trash2 size={11} />
                                       </button>
-                                    )}
-                                  </div>
-                                ))}
+                                    </Tooltip>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className={`market-collection-play-btn ${isPlayingPl ? 'playing' : ''}`}
+                                    onClick={() => handlePlayPlaylist(pl)}
+                                    aria-label={`Play ${pl.title}`}
+                                  >
+                                    {isPlayingPl ? <Pause size={13} /> : <Play size={13} />}
+                                  </button>
+                                </div>
                               </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                            </div>
+                          );
+                        })
+                      )}
                     </div>
                   </div>
                 </div>
@@ -2861,14 +2734,26 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
       ) : (
         /* Filtered / Search View */
         <div key="filtered-grid" className="market-grid panel scrollable">
-          {error && publicSongs.length > 0 && <div role="alert">{error.message}</div>}
+          {error && (
+            <div className="alert alert-error market-grid-error-alert" role="alert">
+              <AlertCircle size={14} className="market-alert-icon" aria-hidden="true" />
+              <span>{error.message || 'Could not refresh Market tracks.'}</span>
+              <Button variant="ghost" size="xs" onClick={handleRetryMarket}>
+                RETRY
+              </Button>
+            </div>
+          )}
 
           {displayedSongs.length === 0 ? (
             <div className="market-empty" data-guide="market.empty">
               <span className="market-empty-title">
-                {error ? 'ERROR' : isPending ? 'LOADING' : 'NONE'}
+                {error ? 'COULD NOT LOAD TRACKS' : isPending ? 'LOADING' : 'NONE'}
               </span>
-              {hasActiveFilters && (
+              {error ? (
+                <Button variant="ghost" size="sm" onClick={handleRetryMarket} className="market-clear-btn">
+                  RETRY
+                </Button>
+              ) : hasActiveFilters ? (
                 <Tooltip title="Reset">
                   <Button
                     variant="ghost"
@@ -2879,7 +2764,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                     <RotateCcw size={12} />
                   </Button>
                 </Tooltip>
-              )}
+              ) : null}
             </div>
           ) : (
             <>
@@ -2891,7 +2776,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => setVisibleCount((prev) => prev + batchSize)}
+                    onClick={() => setVisibleCount((prev) => prev + MARKET_FILTER_BATCH)}
                   >
                     +{groupedDisplayed.length - visibleCount}
                   </Button>
@@ -2907,6 +2792,123 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
         onClose={() => setShareData(null)}
         data={shareData}
       />
+
+      {/* Playlist Tracklist Modal (replaces inline overflow inside Stage 03) */}
+      <Modal
+        isOpen={Boolean(expandedPlaylist)}
+        onClose={() => setExpandedPlaylistId(null)}
+        title={expandedPlaylist?.title.toUpperCase() || 'PLAYLIST'}
+        size="sm"
+      >
+        {expandedPlaylist && (() => {
+          const isOwner = Boolean(
+            readAddress &&
+            expandedPlaylist.creator &&
+            expandedPlaylist.creator.toLowerCase() === readAddress.toLowerCase()
+          );
+          const isPlayingPl = playing.active && playing.playlistId === expandedPlaylist.id;
+          const modalCover =
+            expandedPlaylist.cover && expandedPlaylist.cover.trim() !== ''
+              ? expandedPlaylist.cover
+              : expandedPlaylistSongs[0]?.image || '/branding/mark.svg';
+          return (
+            <div className="market-playlist-detail-modal">
+              <div className="market-playlist-focus-top">
+                <img
+                  src={modalCover}
+                  alt={expandedPlaylist.title}
+                  className="market-playlist-focus-cover"
+                />
+                <div className="market-playlist-focus-info">
+                  <span className="market-playlist-focus-title">{expandedPlaylist.title}</span>
+                  <span className="market-playlist-focus-meta">
+                    {resolveCreatorLabel(expandedPlaylist.creator)} • {expandedPlaylistSongs.length}{' '}
+                    {expandedPlaylistSongs.length === 1 ? 'track' : 'tracks'}
+                  </span>
+                  <div className="market-playlist-focus-btns">
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      className="btn-solid"
+                      disabled={expandedPlaylistSongs.length === 0}
+                      onClick={() => handlePlayPlaylist(expandedPlaylist)}
+                    >
+                      {isPlayingPl ? <Pause size={11} /> : <Play size={11} />}
+                      <span>{isPlayingPl ? 'PAUSE' : 'PLAY ALL'}</span>
+                    </Button>
+                    {isOwner && (
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        onClick={() => {
+                          setExpandedPlaylistId(null);
+                          setDeletePlaylistTarget(expandedPlaylist);
+                        }}
+                      >
+                        <Trash2 size={11} />
+                        <span>DELETE</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {expandedPlaylistSongs.length === 0 ? (
+                <div className="market-playlist-modal-empty">No playable public tracks yet.</div>
+              ) : (
+                <div className="market-playlist-tracklist">
+                  {expandedPlaylistSongs.map((s, i) => (
+                    <div
+                      key={`${s.id}-${i}`}
+                      className="market-playlist-track-row-wrap"
+                    >
+                      <button
+                        type="button"
+                        className={`market-playlist-track-row ${playing.id === s.id && playing.playlistId === expandedPlaylist.id
+                            ? 'active'
+                            : ''
+                          }`}
+                        onClick={() =>
+                          void store.playSong(
+                            s,
+                            expandedPlaylistSongs,
+                            expandedPlaylist.id,
+                            `playlist:${expandedPlaylist.id}`
+                          )
+                        }
+                      >
+                        <span className="market-playlist-track-idx">{i + 1}</span>
+                        <span className="market-playlist-track-name">{s.title}</span>
+                        {s.duration && s.duration > 0 ? (
+                          <span className="market-playlist-track-artist">
+                            {formatDuration(s.duration)}
+                          </span>
+                        ) : null}
+                      </button>
+                      {isOwner && (
+                        <button
+                          type="button"
+                          className="market-playlist-track-remove-btn"
+                          onClick={() =>
+                            void handleRemoveSongFromExpandedPlaylist(
+                              expandedPlaylist,
+                              s.id,
+                              s.title
+                            )
+                          }
+                          aria-label={`Remove ${s.title}`}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+      </Modal>
 
       <Modal
         isOpen={Boolean(deletePlaylistTarget)}
