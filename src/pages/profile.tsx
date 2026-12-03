@@ -1,6 +1,6 @@
 import { useGuideOwner, prepareViews, draftCanLeave } from '../components/guide/owners';
 import { api } from '@/lib/api';
-import React, { useState, useEffect, useRef, useMemo, useCallback, Fragment } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { toast } from 'sonner';
 import {
   Pencil,
@@ -25,59 +25,33 @@ import {
   Clock,
   Sparkles,
   GitBranch,
-  Headphones,
   Calendar,
-  LayoutGrid,
-  List,
-  Columns3,
-  BarChart3,
-  TrendingUp,
-  Briefcase,
-  DollarSign,
   Folder,
   Image as ImageIcon,
   KeyRound,
   Layers,
-  Activity,
   Heart,
+  BarChart3,
 } from 'lucide-react';
-import { Tooltip } from '../components/daw/Tooltip';
+import { Tooltip } from '../components/daw/tooltip';
 import { Glitch } from '../components/glitch';
 import { Button } from '../components/button';
 import { Badge } from '../components/badge';
 import { Modal } from '../components/modal';
 import { Popover } from '../components/popover';
-import { Draft, type FinderViewMode } from '../components/songs/draft';
-import { Asset } from '../components/songs/asset';
-import { Earn } from '../components/dashboard';
+import { Draft, DraftInspector } from '../components/songs/draft';
 import { GenreBadges } from '../components/dashboard/genres';
 import { useLikes } from '../hooks/use-social';
-import {
-  DATE_WINDOW_OPTIONS,
-  SOURCE_OPTIONS,
-  formatMs,
-  type DateWindow,
-  type RevenueSourceFilter,
-  type StatId,
-} from '../components/dashboard/utils';
 import { AlbumModal } from '../components/songs/album';
-import {
-  activeNetworkFilters,
-  useCreatorEarnings,
-  computeAggregatedEarnings,
-  formatUsd,
-  getNetworkLogo,
-  type NetworkFilter,
-} from '../hooks/use-earnings';
-import { useChain } from '../contexts/Network';
 import { store, State } from '../lib/store';
 import { Song, Album, Playlist, Voice } from '../lib/schema';
 import { useSelectedUserAddress } from '../hooks/use-address';
 import { usePublic } from '../hooks/use-public';
 import { useProfile } from '../hooks/use-profile';
-import { useSongs, useCreatorSongs } from '../hooks/use-songs';
-import { useLicensedSongs, useCatalogLicenseSales } from '../hooks/use-license';
+import { inferAudioExtension, useSongs, useCreatorSongs } from '../hooks/use-songs';
+import { useLicensedSongs } from '../hooks/use-license';
 import { useVoices, voiceStatus } from '../hooks/use-voices';
+import { useSnapDeck } from '../hooks/use-snap';
 import {
   useCreatorAlbums,
   createAlbumApi,
@@ -85,6 +59,11 @@ import {
   deleteAlbumApi,
   addSongToAlbumApi,
   removeSongFromAlbumApi,
+  getSongAlbumIds,
+  songInAlbum,
+  resolveAlbumSongs,
+  resolveSongAlbumSummary,
+  invalidateAlbumRelatedCaches,
 } from '../hooks/use-albums';
 import {
   useCreatorPlaylists,
@@ -113,6 +92,7 @@ import {
   songToShareData,
   type MintShareData,
 } from '../lib/share';
+import type { Route } from '../components/layout';
 
 const voiceOnsetCache = new Map<string, number>();
 
@@ -205,16 +185,30 @@ async function detectAudioOnsetSec(url: string): Promise<number> {
   }
 }
 
+interface WorkspaceTrackEntry {
+  key: string;
+  song: Song;
+  versions: Song[];
+  isRemixLicensed: boolean;
+  isPublished: boolean;
+  trackIndex: number | null;
+}
+
 export interface Props {
   onEditSong: (song: Song) => void;
   onDirectVideo: (song: Song) => void;
+  onNavigate?: (route: Route) => void;
   className?: string;
 }
 
-export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className = '' }) => {
+export const Profile: React.FC<Props> = ({
+  onEditSong,
+  onDirectVideo,
+  onNavigate,
+  className = '',
+}) => {
   const { chains: activeChains } = useChain();
-  const { readAddress, isReconnecting } =
-    useSelectedUserAddress();
+  const { readAddress, isReconnecting } = useSelectedUserAddress();
 
   const [state, setState] = useState<State>(() => ({
     ...store.getState(),
@@ -251,6 +245,11 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   const [albumStudioOpen, setAlbumStudioOpen] = useState(false);
   const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
 
+  // Mobile breakpoint detection (for on-demand Modal Inspector vs Desktop Col 3)
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 768px)').matches : false,
+  );
+
   // Top-level Mode Switcher ('workspace' | 'earn') with sessionStorage memory & Finder View State
   const [activeTab, setActiveTab] = useState<'workspace' | 'earn'>(() => {
     try {
@@ -261,18 +260,23 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
     }
   });
   useEffect(() => {
-    try {
-      sessionStorage.setItem('profile:tab', activeTab);
-    } catch {
-      // Ignore storage write errors
-    }
-  }, [activeTab]);
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
   const [finderView, setFinderView] = useState<FinderViewMode>('grid');
   const [viewDropdownOpen, setViewDropdownOpen] = useState(false);
   const viewDropdownRef = useRef<HTMLButtonElement | null>(null);
+
+  // Unified Columns Browser State
   const [columnFolder, setColumnFolder] = useState<string>('all');
   const [columnFolderDropdownOpen, setColumnFolderDropdownOpen] = useState(false);
   const columnFolderRef = useRef<HTMLButtonElement | null>(null);
+  const [inspectedKey, setInspectedKey] = useState<string | null>(null);
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [inspectedFamilyKey, setInspectedFamilyKey] = useState<string | null>(null);
 
   // EARN Tab State (Aggregated Analytics + Network Filter + Sort + View)
@@ -312,42 +316,49 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   const [earnMobileSearchOpen, setEarnMobileSearchOpen] = useState(false);
   const earnSearchInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Workspace Snap-Deck & Stage Navigation State
-  const [workspaceStage, setWorkspaceStage] = useState<'songs' | 'licenses' | 'catalog'>('songs');
+  // 2-Stage Workspace Snap-Deck State ('songs' | 'library')
+  const [workspaceStage, setWorkspaceStage] = useState<'songs' | 'library'>('songs');
   const [licenseSearch, setLicenseSearch] = useState('');
   const [licenseSearchOpen, setLicenseSearchOpen] = useState(false);
   const licenseSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmDeleteAlbum, setConfirmDeleteAlbum] = useState<Album | null>(null);
   const [confirmDeletePlaylist, setConfirmDeletePlaylist] = useState<Playlist | null>(null);
+  const [deletingLibraryItem, setDeletingLibraryItem] = useState(false);
+  const [libraryMobileTab, setLibraryMobileTab] = useState<'albums' | 'playlists' | 'voices'>('albums');
   const [deletingCatalogItem, setDeletingCatalogItem] = useState(false);
   const [catalogMobileTab, setCatalogMobileTab] = useState<'albums' | 'playlists' | 'voices'>('albums');
   const workspaceDeckRef = useRef<HTMLDivElement | null>(null);
   const stageSongsRef = useRef<HTMLElement | null>(null);
+  const stageLibraryRef = useRef<HTMLElement | null>(null);
+
+  // Modal Tracklists for Stage 02 Library (eliminates nested rack scrollbars)
+  const [tracklistModalAlbumId, setTracklistModalAlbumId] = useState<string | null>(null);
+  const [tracklistModalPlaylistId, setTracklistModalPlaylistId] = useState<string | null>(null);
+
+  const { scrollToStage: scrollWorkspaceToIndex } = useSnapDeck({
+    deckRef: workspaceDeckRef,
+    stageCount: 2,
+    activeIndex: workspaceStage === 'library' ? 1 : 0,
+    onStep: (idx) => setWorkspaceStage(idx === 1 ? 'library' : 'songs'),
+  });
   const stageLicensesRef = useRef<HTMLElement | null>(null);
   const stageCatalogRef = useRef<HTMLElement | null>(null);
   const workspaceSnapLockRef = useRef(0);
   const workspaceTouchStartYRef = useRef<number | null>(null);
   const workspaceTouchTargetRef = useRef<EventTarget | null>(null);
 
-  const scrollToWorkspaceStage = useCallback((stage: 'songs' | 'licenses' | 'catalog') => {
-    setWorkspaceStage(stage);
-    const el =
-      stage === 'songs'
-        ? stageSongsRef.current
-        : stage === 'licenses'
-          ? stageLicensesRef.current
-          : stageCatalogRef.current;
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  }, []);
+  const scrollToWorkspaceStage = useCallback(
+    (stage: 'songs' | 'library') => {
+      scrollWorkspaceToIndex(stage === 'library' ? 1 : 0);
+    },
+    [scrollWorkspaceToIndex],
+  );
 
   const handleWorkspaceDeckScroll = useCallback(() => {
     const deck = workspaceDeckRef.current;
     if (!deck) return;
     const h = deck.clientHeight || 1;
-    const idx = Math.round(deck.scrollTop / h);
-    const nextStage = idx <= 0 ? 'songs' : idx === 1 ? 'licenses' : 'catalog';
+    const nextStage: 'songs' | 'library' = deck.scrollTop >= h * 0.5 ? 'library' : 'songs';
     setWorkspaceStage((prev) => (prev === nextStage ? prev : nextStage));
   }, []);
 
@@ -422,7 +433,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
     [canInnerElementScroll, stepWorkspaceStage]
   );
 
-  // Workspace Songs Filter, Sort & Time-Horizon State
+  // Workspace Songs Filter & Sort State
   const [songSort, setSongSort] = useState<'recent' | 'date' | 'added' | 'edits'>('recent');
   const [songSearch, setSongSearch] = useState('');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
@@ -433,19 +444,38 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   const [hasMoreSongs, setHasMoreSongs] = useState(false);
   const [loadingMoreSongs, setLoadingMoreSongs] = useState(false);
 
-  // Albums local UI state
+  // Pagination state (ResizeObserver-driven, zero nested scrollbars!)
+  const foldersAlbumsRef = useRef<HTMLDivElement | null>(null);
+  const [folderAlbumsPageSize, setFolderAlbumsPageSize] = useState(4);
+  const [folderAlbumsPage, setFolderAlbumsPage] = useState(0);
+
+  const tracksListRef = useRef<HTMLDivElement | null>(null);
+  const [tracksPageSize, setTracksPageSize] = useState(7);
+  const [tracksPage, setTracksPage] = useState(0);
+
+  const albumsRackRef = useRef<HTMLDivElement | null>(null);
+  const [albumsPageSize, setAlbumsPageSize] = useState(2);
+  const [albumsPage, setAlbumsPage] = useState(0);
+
+  const playlistsRackRef = useRef<HTMLDivElement | null>(null);
+  const [playlistsPageSize, setPlaylistsPageSize] = useState(3);
+
+  // Albums & Playlists local UI state
   const [newAlbumTitle, setNewAlbumTitle] = useState('');
   const [creatingAlbum, setCreatingAlbum] = useState(false);
   const [expandedAlbumId, setExpandedAlbumId] = useState<string | null>(null);
   const [togglingAlbumId, setTogglingAlbumId] = useState<string | null>(null);
   const [assigningAlbumId, setAssigningAlbumId] = useState<string | null>(null);
 
-  // Playlists local UI state
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
   const [showCreatePlaylistInput, setShowCreatePlaylistInput] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
   const [myPlaylistPage, setMyPlaylistPage] = useState(0);
+
+  const voicesRackRef = useRef<HTMLDivElement | null>(null);
+  const [voicesPageSize, setVoicesPageSize] = useState(2);
+  const [voicesPage, setVoicesPage] = useState(0);
   const [togglingPlaylistId, setTogglingPlaylistId] = useState<string | null>(null);
   const [loadingVoiceId, setLoadingVoiceId] = useState<string | null>(null);
 
@@ -454,10 +484,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
   const { data: publicSongs = [], error: publicSongsError } = useSongs();
   const { data: albums = [], isLoading: loadingAlbums } = useCreatorAlbums(activeAddress);
   const { data: myPlaylists = [], isLoading: loadingPlaylists } = useCreatorPlaylists(activeAddress);
-  const licensed = useLicensedSongs(
-    publicSongs,
-    activeTab === 'workspace' && (workspaceStage === 'licenses' || licensesOpen),
-  );
+  // Eagerly fetch licensed songs whenever Workspace is mounted
+  const licensed = useLicensedSongs(publicSongs, Boolean(activeAddress));
   const {
     voices,
     loading: loadingVoices,
@@ -470,7 +498,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
     : '';
   const sanitizedNickname = useMemo(
     () => sanitizeCreatorNickname(nickname, activeAddress) || '',
-    [nickname, activeAddress]
+    [nickname, activeAddress],
   );
   const { toggle: togglePublic, pending: publicPending } = usePublic();
   const {
@@ -479,14 +507,12 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
     refetch: refetchEarnings,
   } = useCreatorEarnings(activeAddress, 'all', activeTab === 'earn');
 
-  // Fast album lookup map
   const albumsMap = useMemo(() => {
     const map = new Map<string, Album>();
     albums.forEach((a) => map.set(a.id, a));
     return map;
   }, [albums]);
 
-  // Combined song map (public + user's own songs) for playlist resolution
   const allKnownSongsById = useMemo(() => {
     const map = new Map<string, Song>();
     for (const s of publicSongs) map.set(s.id, s);
@@ -500,7 +526,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
       likedSongIds
         .map((id) => allKnownSongsById.get(id))
         .filter((s): s is Song => Boolean(s)),
-    [likedSongIds, allKnownSongsById]
+    [likedSongIds, allKnownSongsById],
   );
 
   // Playlists sorted in "last modified" order (updated_at descending, then created_at descending)
@@ -530,25 +556,21 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
 
   const originalSongs = useMemo(
     () => state.songs.filter((s) => !s.is_remix && !s.source),
-    [state.songs]
+    [state.songs],
   );
   const originalFamilies = useMemo(() => groupSongs(originalSongs), [originalSongs]);
 
-  // Strict separation: WORKSPACE holds private WIP versions; EARN holds each published version (including published remixes)
   const workspaceFamilies = useMemo(
     () =>
       originalFamilies
-        .map((versions) =>
-          versions.filter((s) => !s.public && !s.chain_song_id)
-        )
+        .map((versions) => versions.filter((s) => !s.public && !s.chain_song_id))
         .filter((versions) => versions.length > 0),
-    [originalFamilies]
+    [originalFamilies],
   );
 
   const publishedSongsList = useMemo(
-    () =>
-      state.songs.filter((s) => Boolean(s.public || s.chain_song_id)),
-    [state.songs]
+    () => state.songs.filter((s) => Boolean(s.public || s.chain_song_id)),
+    [state.songs],
   );
 
   // Progressive version numbers (#1, #2, #3...) strictly for songs with >1 published version
@@ -811,22 +833,159 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, className 
     }
     return buckets.filter((b) => b.families.length > 0);
   }, [filteredSortedFamilies, songSort]);
+
   const allUserRemixSongs = useMemo(
     () => state.songs.filter((s) => Boolean(s.is_remix || s.source)),
-    [state.songs]
+    [state.songs],
   );
   const remixSongs = useMemo(
-    () =>
-      allUserRemixSongs.filter((s) => !s.public && !s.chain_song_id),
-    [allUserRemixSongs]
+    () => allUserRemixSongs.filter((s) => !s.public && !s.chain_song_id),
+    [allUserRemixSongs],
   );
   const unforkedLicensedSongs = useMemo(() => {
     const forkedSourceIds = new Set(
-      allUserRemixSongs.map((s) => s.source).filter((id): id is string => Boolean(id))
+      allUserRemixSongs.map((s) => s.source).filter((id): id is string => Boolean(id)),
     );
-    return licensed.songs.filter((s) => !forkedSourceIds.has(s.id));
+    return licensed.songs.filter(
+      (s) => !s.source && !s.is_remix && !forkedSourceIds.has(s.id),
+    );
   }, [licensed.songs, allUserRemixSongs]);
   const totalLicensesCount = remixSongs.length + unforkedLicensedSongs.length;
+
+  const unassignedCount = useMemo(
+    () =>
+      workspaceFamilies.filter((v) => {
+        const f = v[0].family ?? v[0].id;
+        const h = v.find((s) => s.id === selected[f]) ?? v[0];
+        return getSongAlbumIds(h, albums).length === 0;
+      }).length,
+    [workspaceFamilies, selected, albums],
+  );
+
+  const multiVersionCount = useMemo(
+    () => workspaceFamilies.filter((v) => v.length > 1).length,
+    [workspaceFamilies],
+  );
+
+  // Build unified Col 2 entries for the active folder
+  const activeFolderEntries = useMemo<WorkspaceTrackEntry[]>(() => {
+    const q = songSearch.trim().toLowerCase();
+    const matchesSearch = (song: Song) => {
+      if (!q) return true;
+      const albumNames = getSongAlbumIds(song, albums)
+        .map((id) => albumsMap.get(id)?.title || '')
+        .join(' ')
+        .toLowerCase();
+      return (
+        song.title.toLowerCase().includes(q) ||
+        (song.tags || []).some((t) => t.toLowerCase().includes(q)) ||
+        albumNames.includes(q)
+      );
+    };
+
+    const getModifiedMs = (versions: Song[]) =>
+      Math.max(...versions.map((v) => new Date(v.created_at || 0).getTime() || 0));
+    const getAddedMs = (versions: Song[]) =>
+      Math.min(...versions.map((v) => new Date(v.created_at || 0).getTime() || 0));
+
+    const sortEntries = (entries: WorkspaceTrackEntry[]) =>
+      [...entries].sort((a, b) => {
+        if (songSort === 'added') return getAddedMs(b.versions) - getAddedMs(a.versions);
+        if (songSort === 'edits') {
+          const diff = b.versions.length - a.versions.length;
+          return diff !== 0 ? diff : getModifiedMs(b.versions) - getModifiedMs(a.versions);
+        }
+        return getModifiedMs(b.versions) - getModifiedMs(a.versions);
+      });
+
+    if (columnFolder === 'licenses') {
+      const remixEntries: WorkspaceTrackEntry[] = groupSongs(remixSongs).map((versions) => {
+        const key = versions[0].family ?? versions[0].id;
+        const song = versions.find((s) => s.id === selected[key]) ?? versions[0];
+        return {
+          key: `rmx:${key}`,
+          song,
+          versions,
+          isRemixLicensed: false,
+          isPublished: false,
+          trackIndex: null,
+        };
+      });
+      const licensedEntries: WorkspaceTrackEntry[] = groupSongs(unforkedLicensedSongs).map(
+        (versions) => {
+          const key = versions[0].family ?? versions[0].id;
+          const song = versions.find((s) => s.id === selected[key]) ?? versions[0];
+          return {
+            key: `lic:${key}`,
+            song,
+            versions,
+            isRemixLicensed: true,
+            isPublished: false,
+            trackIndex: null,
+          };
+        },
+      );
+      return sortEntries(
+        [...remixEntries, ...licensedEntries].filter((e) => matchesSearch(e.song)),
+      );
+    }
+
+    if (columnFolder.startsWith('album:')) {
+      const targetAlbumId = columnFolder.slice('album:'.length);
+      const targetAlbum = albumsMap.get(targetAlbumId);
+      if (!targetAlbum) return [];
+      const orderedSongs = resolveAlbumSongs(targetAlbum, state.songs);
+      return orderedSongs
+        .map((song, idx) => {
+          const isPublished = Boolean(song.public || song.chain_song_id);
+          const fam = !isPublished
+            ? workspaceFamilies.find((v) => v.some((item) => item.id === song.id))
+            : undefined;
+          return {
+            key: `alb:${targetAlbumId}:${song.id}`,
+            song,
+            versions: fam ?? [song],
+            isRemixLicensed: false,
+            isPublished,
+            trackIndex: idx + 1,
+          };
+        })
+        .filter((e) => matchesSearch(e.song));
+    }
+
+    const baseFamilies = workspaceFamilies.filter((versions) => {
+      const family = versions[0].family ?? versions[0].id;
+      const head = versions.find((s) => s.id === selected[family]) ?? versions[0];
+      if (columnFolder === 'multi' && versions.length <= 1) return false;
+      if (columnFolder === 'unassigned' && getSongAlbumIds(head, albums).length > 0) return false;
+      return matchesSearch(head);
+    });
+
+    const entries: WorkspaceTrackEntry[] = baseFamilies.map((versions) => {
+      const key = versions[0].family ?? versions[0].id;
+      const song = versions.find((s) => s.id === selected[key]) ?? versions[0];
+      return {
+        key,
+        song,
+        versions,
+        isRemixLicensed: false,
+        isPublished: false,
+        trackIndex: null,
+      };
+    });
+    return sortEntries(entries);
+  }, [
+    columnFolder,
+    songSearch,
+    songSort,
+    albums,
+    albumsMap,
+    state.songs,
+    workspaceFamilies,
+    remixSongs,
+    unforkedLicensedSongs,
+    selected,
+  ]);
 
   const filteredRemixSongs = useMemo(() => {
     const q = licenseSearch.trim().toLowerCase();
