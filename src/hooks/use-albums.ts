@@ -234,14 +234,19 @@ export async function deleteAlbumApi(id: string, userAddress?: string): Promise<
   }
 }
 
-export async function addSongToAlbumApi(albumId: string, songId: string, userAddress?: string): Promise<void> {
+export async function addSongToAlbumApi(
+  albumId: string,
+  songId: string,
+  userAddress?: string,
+  position?: number,
+): Promise<void> {
   const res = await api.fetch(`/api/albums/${encodeURIComponent(albumId)}/songs`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...(userAddress ? { 'x-user-address': userAddress } : {}),
     },
-    body: JSON.stringify({ songId }),
+    body: JSON.stringify(position !== undefined ? { songId, position } : { songId }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -249,15 +254,45 @@ export async function addSongToAlbumApi(albumId: string, songId: string, userAdd
   }
 }
 
-export async function removeSongFromAlbumApi(albumId: string, songId: string, userAddress?: string): Promise<void> {
-  const res = await api.fetch(`/api/albums/${encodeURIComponent(albumId)}/songs/${encodeURIComponent(songId)}`, {
-    method: 'DELETE',
-    headers: {
-      ...(userAddress ? { 'x-user-address': userAddress } : {}),
+export async function removeSongFromAlbumApi(
+  albumId: string,
+  songId: string,
+  userAddress?: string,
+): Promise<void> {
+  const res = await api.fetch(
+    `/api/albums/${encodeURIComponent(albumId)}/songs/${encodeURIComponent(songId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        ...(userAddress ? { 'x-user-address': userAddress } : {}),
+      },
     },
-  });
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || 'Failed to remove song from album');
   }
+}
+
+export async function reorderAlbumSongsApi(
+  albumId: string,
+  songIds: string[],
+  userAddress?: string,
+): Promise<{ success: boolean; albumId: string; song_ids: string[] }> {
+  const res = await api.fetch(`/api/albums/${encodeURIComponent(albumId)}/songs/order`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(userAddress ? { 'x-user-address': userAddress } : {}),
+    },
+    body: JSON.stringify({
+      ...(userAddress ? { userAddress } : {}),
+      songIds,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to reorder album tracks');
+  }
+  return await res.json();
 }
