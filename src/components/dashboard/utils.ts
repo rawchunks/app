@@ -52,6 +52,8 @@ export interface EarnChartsProps {
   onDateWindowChange?: (win: DateWindow) => void;
   sourceFilter?: RevenueSourceFilter;
   onSourceFilterChange?: (src: RevenueSourceFilter) => void;
+  chartView?: ChartView;
+  onChartViewChange?: (view: ChartView) => void;
   hideControlRail?: boolean;
   earnView?: 'list' | 'charts';
   onEarnViewChange?: (view: 'list' | 'charts') => void;
@@ -187,8 +189,8 @@ export const SOURCE_OPTIONS: DropdownOption<RevenueSourceFilter>[] = [
 
 export const CHART_VIEW_OPTIONS: DropdownOption<ChartView>[] = [
   { value: 'profit', label: 'PROFIT', icon: DollarSign, tooltip: 'Net creator royalties (80%) and platform fee breakdown over time' },
-  { value: 'plays', label: 'PLAYS', icon: Headphones, tooltip: 'Qualified plays (>= 30s) segmented by Top 3 songs + Others' },
-  { value: 'streamed', label: 'STREAMED', icon: Clock, tooltip: 'Exact listening duration segmented by Top 3 songs + Others' },
+  { value: 'plays', label: 'PLAYS', icon: Headphones, tooltip: 'Recorded plays segmented by Top 3 songs + Others' },
+  { value: 'streamed', label: 'STREAMED', icon: Clock, tooltip: 'Recorded listening duration segmented by Top 3 songs + Others' },
   { value: 'ratio', label: 'RATIO', icon: Activity, tooltip: 'Percentage of track duration streamed vs. average' },
 ];
 
@@ -199,7 +201,7 @@ export const SONGS_VIEW_OPTIONS: DropdownOption<SongsView>[] = [
 
 export const SONGS_SORT_OPTIONS: DropdownOption<SongsSortKey>[] = [
   { value: 'profit', label: 'PROFIT', icon: DollarSign, tooltip: 'Sort songs by net profit earned' },
-  { value: 'plays', label: 'PLAYS', icon: Headphones, tooltip: 'Sort songs by qualified play count' },
+  { value: 'plays', label: 'PLAYS', icon: Headphones, tooltip: 'Sort songs by play count' },
   { value: 'streamed', label: 'STREAMED', icon: Clock, tooltip: 'Sort songs by total listening duration' },
   { value: 'ratio', label: 'RATIO', icon: Activity, tooltip: 'Sort songs by streamed-to-duration ratio (%)' },
   { value: 'recent', label: 'RECENT', icon: Clock, tooltip: 'Sort songs by most recent activity' },
@@ -214,8 +216,21 @@ export const GENRE_METRIC_OPTIONS: DropdownOption<GenreMetric>[] = [
 
 export const FEED_VIEW_OPTIONS: DropdownOption<FeedView>[] = [
   { value: 'plays', label: 'PLAYS', icon: Radio, tooltip: 'Chronological stream and license activity feed' },
-  { value: 'settlements', label: 'SETTLEMENTS', icon: Layers, tooltip: 'Verified on-chain royalty settlements and transactions' },
+  { value: 'settlements', label: 'SETTLEMENTS', icon: Layers, tooltip: 'Verified royalty settlements and receipts' },
 ];
+
+// ============================================================================
+// Pure Helpers
+// ============================================================================
+
+export function escapeHtml(raw: string): string {
+  return String(raw ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
 
 // ============================================================================
 // Pure Helpers
