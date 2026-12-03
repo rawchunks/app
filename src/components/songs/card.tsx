@@ -8,18 +8,16 @@ import {
   User,
   Tag,
   Headphones,
-  GitFork,
 } from 'lucide-react';
-import { Button } from '../button';
 import { Badge } from '../badge';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { Versions } from './versions';
 import { Licenses } from './licenses';
 import { LikeButton, PlaylistAdder } from './row';
 import { store } from '../../lib/store';
 import { useProfile } from '../../hooks/use-profile';
 import { navigateToCreator, navigateToSong } from '../../lib/routes';
-import { NETWORK_LOGOS, networkLogo } from '../../contexts/Network';
+import { NETWORK_LOGOS, networkLogo } from '../../contexts/network';
 import { getChainByNetwork, getExplorerUrl, getExplorerTxUrl, isSolanaNetwork } from '../../lib/chains';
 import type { Song } from '../../lib/schema';
 
@@ -101,7 +99,7 @@ export const resolveNetworkName = (network?: string | null): string => {
   const registered = getChainByNetwork(network);
   if (registered?.name) return registered.name;
   if (isSolanaNetwork(network)) return 'Solana';
-  return 'On-Chain';
+  return '';
 };
 
 /**
@@ -166,6 +164,7 @@ export const CreatorSlot: React.FC<{
         <button
           type="button"
           className="market-creator-info clickable"
+          aria-label={`Open ${displayName}`}
           onClick={(e) => {
             e.stopPropagation();
             if (onSelectCreator) {
@@ -288,13 +287,13 @@ export const CoverArt: React.FC<{
           </Tooltip>
         )}
 
-        {/* Top Right: Network logo link (to mint tx) + custom actions */}
+        {/* Top Right: Network logo link + custom actions */}
         {(netLogo || topRightActions) && (
           <div className="market-card-media-badge-right">
             {netLogo && (
               <Tooltip
-                title={netName || 'On-Chain'}
-                description={finalTxUrl ? 'View mint transaction' : 'Minted on-chain'}
+                title={netName || 'Network'}
+                description={finalTxUrl ? 'View publication record' : 'Published track'}
               >
                 {finalTxUrl ? (
                   <a
@@ -303,7 +302,7 @@ export const CoverArt: React.FC<{
                     rel="noopener noreferrer"
                     className="market-media-net-link"
                     onClick={(e) => e.stopPropagation()}
-                    aria-label={`View mint transaction on ${netName || 'Explorer'}`}
+                    aria-label={`View publication record on ${netName || 'Explorer'}`}
                   >
                     <img src={netLogo} alt={netName || 'Network'} className="market-card-media-net-logo" />
                   </a>
@@ -454,6 +453,7 @@ export const Card: React.FC<CardProps> = ({
             <button
               type="button"
               className="market-card-row-title song-title-link"
+              aria-label={`Open ${song.title}`}
               onClick={(e) => {
                 e.stopPropagation();
                 navigateToSong(creatorNickname?.trim() || song.creator, song.title, song.id);
@@ -511,57 +511,40 @@ export const Card: React.FC<CardProps> = ({
         </div>
 
         {/* Zone 3: Proportional Pricing Strip */}
-        <div className="market-pricing-box">
-          <div className="market-price-item">
-            <Tooltip title="Stream">
-              <span className="market-price-label" aria-label="Stream">
-                <Headphones size={12} />
-              </span>
-            </Tooltip>
-            <span className="market-price-val market-price-val-stream">
-              ${song.stream_price.toFixed(2)}
-              <span className="market-price-unit">/m</span>
-            </span>
-          </div>
-          <div className="market-price-item">
-            <Tooltip title={song.source || song.is_remix ? 'Remix Track' : 'License'}>
-              <span className="market-price-label" aria-label="License">
-                {song.source || song.is_remix ? <GitFork size={12} /> : <Tag size={12} />}
-              </span>
-            </Tooltip>
-            <span className="market-price-val market-price-val-license">
-              {song.source || song.is_remix ? (
-                <span className="market-price-remix remix-btn-label">REMIX</span>
-              ) : (
-                `$${song.license_price.toFixed(2)}`
+        {(() => {
+          const isRemix = Boolean(song.is_remix || song.source);
+          return (
+            <div className={`market-pricing-box ${isRemix ? 'is-single' : ''}`}>
+              <div className="market-price-item">
+                <Tooltip title="Stream">
+                  <span className="market-price-label" aria-label="Stream">
+                    <Headphones size={12} />
+                  </span>
+                </Tooltip>
+                <span className="market-price-val market-price-val-stream">
+                  ${song.stream_price.toFixed(2)}
+                  <span className="market-price-unit">/m</span>
+                </span>
+              </div>
+              {!isRemix && (
+                <div className="market-price-item">
+                  <Tooltip title="License">
+                    <span className="market-price-label" aria-label="License">
+                      <Tag size={12} />
+                    </span>
+                  </Tooltip>
+                  <span className="market-price-val market-price-val-license">
+                    ${song.license_price.toFixed(2)}
+                  </span>
+                </div>
               )}
-            </span>
-          </div>
-        </div>
+            </div>
+          );
+        })()}
 
-        {/* Zone 4: Actions Toolbar */}
+        {/* Zone 4: Actions Toolbar (single Play lives on CoverArt; license / REMIX badge here) */}
         <div className="market-card-actions" data-guide="market-card-license">
-          <Tooltip
-            title={isPlayingThis ? 'Pause' : 'Stream'}
-            description={
-              isPlayingThis
-                ? 'Pause streaming playback'
-                : `Stream track ($${song.stream_price.toFixed(2)}/min)`
-            }
-          >
-            <Button
-              variant={isPlayingThis ? 'primary' : 'ghost'}
-              size="sm"
-              data-guide="card.stream"
-              onClick={onPlayToggle}
-              aria-label={isPlayingThis ? 'Pause' : 'Stream'}
-              className="market-btn-icon"
-            >
-              {isPlayingThis ? <Pause size={12} /> : <Play size={12} />}
-            </Button>
-          </Tooltip>
-
-          <Licenses key={song.id} song={song} placement="market" compact />
+          <Licenses key={song.id} song={song} placement="market" compact={false} />
         </div>
       </div>
     </div>

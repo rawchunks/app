@@ -43,7 +43,13 @@ export function usePublic() {
       return updatedSong;
     } catch (error) {
       console.error(error);
-      toast.error(song.public ? (error instanceof Error ? error.message : 'Could not update song visibility') : 'Publication failed. Changed your Network, or try again later.');
+      const firstLine = error instanceof Error ? error.message.split('\n')[0]?.trim() : '';
+      const detail = firstLine && firstLine.length <= 160 ? firstLine : '';
+      toast.error(
+        song.public
+          ? (detail || 'Could not update song visibility')
+          : (detail || 'Publication failed. Try again later.'),
+      );
       return null;
     } finally { setPending(null); }
   };

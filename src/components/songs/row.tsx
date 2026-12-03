@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useQueryClient } from '@tanstack/react-query';
-import { Tooltip } from '../daw/Tooltip';
+import { Tooltip } from '../daw/tooltip';
 import { Popover } from '../popover';
 import { Licenses } from './licenses';
 import { formatDuration, normalizeTags } from './card';
@@ -219,7 +219,7 @@ export const PlaylistAdder: React.FC<PlaylistAdderProps> = ({
           )}
         </div>
 
-        <div className="social-popover-divider" />
+        <hr className="social-popover-divider" />
         <div className="social-popover-section-label">PLAYLISTS</div>
 
         {!readAddress ? (
@@ -252,6 +252,7 @@ export const PlaylistAdder: React.FC<PlaylistAdderProps> = ({
               )}
             </div>
 
+            <hr className="social-popover-divider" />
             <form className="social-popover-create" onSubmit={handleCreatePlaylist}>
               <input
                 type="text"
@@ -390,6 +391,7 @@ export const Row: React.FC<RowProps> = ({
               type="button"
               className="market-row-creator-btn"
               onClick={handleCreatorClick}
+              aria-label={`Open ${displayCreator}`}
             >
               {avatar ? (
                 <img src={avatar} alt="" className="market-row-creator-avatar" />
@@ -408,6 +410,7 @@ export const Row: React.FC<RowProps> = ({
                 e.stopPropagation();
                 onSelectGenre?.(primaryGenre);
               }}
+              aria-label={`Filter by ${primaryGenre}`}
             >
               {primaryGenre}
             </button>
