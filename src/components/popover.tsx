@@ -67,7 +67,10 @@ export const Popover: React.FC<PopoverProps> = ({
   }, [open, mobileSheet]);
 
   useLayoutEffect(() => {
-    if (!open || useSheet) return;
+    if (!open || useSheet) {
+      setPos(null);
+      return;
+    }
     let raf = 0;
 
     const update = () => {
@@ -138,12 +141,68 @@ export const Popover: React.FC<PopoverProps> = ({
       }
     }, 30);
 
-    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('pointerdown', handlePointerDown, true);
     return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('pointerdown', handlePointerDown, true);
       releaseEscape();
     };
   }, [open, useSheet, anchorRef, ignoreSelectors]);
+
+  useEffect(() => {
+    if (!open || !useSheet) return;
+    const opener = document.activeElement as HTMLElement | null;
+    const focusSelector =
+      'button:not(:disabled), a[href], input:not(:disabled):not([type="file"]), textarea:not(:disabled), select:not(:disabled), [role="option"], [role="menuitem"], [tabindex="0"]';
+
+    const frame = requestAnimationFrame(() => {
+      const sheet = contentRef.current;
+      if (!sheet || sheet.contains(document.activeElement)) return;
+      const body = sheet.querySelector<HTMLElement>('.popover-sheet-body');
+      const target =
+        body?.querySelector<HTMLElement>(focusSelector) ??
+        sheet.querySelector<HTMLElement>(focusSelector) ??
+        sheet;
+      target.focus({ preventScroll: true });
+    });
+
+    const handleTabTrap = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || event.defaultPrevented) return;
+      const sheet = contentRef.current;
+      if (!sheet) return;
+      const top = [...document.querySelectorAll<HTMLElement>('.popover-sheet')].at(-1);
+      if (sheet !== top) return;
+      const controls = [...sheet.querySelectorAll<HTMLElement>(focusSelector)].filter(
+        (node) => !node.closest('[inert], [aria-hidden="true"]') && node.getClientRects().length > 0,
+      );
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (!first || !last) {
+        event.preventDefault();
+        sheet.focus({ preventScroll: true });
+        return;
+      }
+      if (event.shiftKey && (document.activeElement === first || !sheet.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !sheet.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener('keydown', handleTabTrap);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', handleTabTrap);
+      const active = document.activeElement;
+      if (
+        opener?.isConnected &&
+        (!active || active === document.body || contentRef.current?.contains(active))
+      ) {
+        opener.focus({ preventScroll: true });
+      }
+    };
+  }, [open, useSheet]);
 
   if (!open || typeof document === 'undefined') return null;
 
@@ -159,7 +218,9 @@ export const Popover: React.FC<PopoverProps> = ({
           ref={contentRef}
           className={cn('popover-surface popover-sheet', className)}
           role={role}
+          aria-modal={role === 'dialog' || role === 'alertdialog' ? true : undefined}
           aria-label={ariaLabel ?? sheetTitle}
+          tabIndex={-1}
           data-guide={guideAnchor}
           onClick={(e) => e.stopPropagation()}
           onKeyDown={onKeyDown}

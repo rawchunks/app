@@ -15,7 +15,7 @@ export interface PopoverOptions {
   fallbackWidth?: number;
   fallbackHeight?: number;
   /** Optional explicit viewport dimensions (for deterministic tests or visualViewport). */
-  viewport?: { width: number; height: number };
+  viewport?: { width: number; height: number; offsetLeft?: number; offsetTop?: number };
 }
 
 export interface PopoverPosition {
@@ -60,12 +60,16 @@ export function computeRectPosition(
       ? {
           width: window.visualViewport?.width ?? window.innerWidth,
           height: window.visualViewport?.height ?? window.innerHeight,
+          offsetLeft: window.visualViewport?.offsetLeft ?? 0,
+          offsetTop: window.visualViewport?.offsetTop ?? 0,
         }
-      : { width: 1440, height: 900 },
+      : { width: 1440, height: 900, offsetLeft: 0, offsetTop: 0 },
   } = opts;
 
   const vw = Math.max(160, viewport.width);
   const vh = Math.max(160, viewport.height);
+  const vpLeft = viewport.offsetLeft ?? 0;
+  const vpTop = viewport.offsetTop ?? 0;
   const maxWidth = Math.max(120, vw - padding * 2);
   const rawWidth = Math.max(
     contentSize.width || fallbackWidth,
@@ -74,10 +78,10 @@ export function computeRectPosition(
   const width = Math.min(rawWidth, maxWidth);
   const height = contentSize.height || fallbackHeight;
 
-  const spaceAbove = Math.max(0, rect.top - padding - gap);
-  const spaceBelow = Math.max(0, vh - rect.bottom - padding - gap);
-  const spaceLeft = Math.max(0, rect.left - padding - gap);
-  const spaceRight = Math.max(0, vw - rect.right - padding - gap);
+  const spaceAbove = Math.max(0, rect.top - (vpTop + padding) - gap);
+  const spaceBelow = Math.max(0, vpTop + vh - rect.bottom - padding - gap);
+  const spaceLeft = Math.max(0, rect.left - (vpLeft + padding) - gap);
+  const spaceRight = Math.max(0, vpLeft + vw - rect.right - padding - gap);
 
   let resolved: Side = placement;
   let top = 0;
@@ -98,7 +102,7 @@ export function computeRectPosition(
     top = resolved === 'top'
       ? rect.top - effectiveHeight - gap
       : rect.bottom + gap;
-    top = Math.max(padding, Math.min(top, vh - effectiveHeight - padding));
+    top = Math.max(vpTop + padding, Math.min(top, vpTop + vh - effectiveHeight - padding));
 
     if (align === 'center') {
       left = rect.left + rect.width / 2 - width / 2;
@@ -107,7 +111,7 @@ export function computeRectPosition(
     } else {
       left = rect.left;
     }
-    left = Math.max(padding, Math.min(left, vw - width - padding));
+    left = Math.max(vpLeft + padding, Math.min(left, vpLeft + vw - width - padding));
   } else {
     if (placement === 'left' && width > spaceLeft && spaceRight > spaceLeft) {
       resolved = 'right';
@@ -117,7 +121,7 @@ export function computeRectPosition(
 
     const effectiveHeight = Math.min(height, maxHeight);
     left = resolved === 'left' ? rect.left - width - gap : rect.right + gap;
-    left = Math.max(padding, Math.min(left, vw - width - padding));
+    left = Math.max(vpLeft + padding, Math.min(left, vpLeft + vw - width - padding));
 
     if (align === 'center') {
       top = rect.top + rect.height / 2 - effectiveHeight / 2;
@@ -126,7 +130,7 @@ export function computeRectPosition(
     } else {
       top = rect.top;
     }
-    top = Math.max(padding, Math.min(top, vh - effectiveHeight - padding));
+    top = Math.max(vpTop + padding, Math.min(top, vpTop + vh - effectiveHeight - padding));
   }
 
   return {
@@ -148,7 +152,10 @@ export function computePopoverPosition(
   const rect = anchor.getBoundingClientRect();
   return computeRectPosition(
     rect,
-    { width: content.offsetWidth, height: content.offsetHeight },
+    {
+      width: content.offsetWidth,
+      height: Math.max(content.offsetHeight, content.scrollHeight),
+    },
     opts,
   );
 }
