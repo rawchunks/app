@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Modal } from '../modal';
-import { Button } from '../button';
-import { useOptions } from '../../hooks/use-options';
+import { Modal } from './modal';
+import { Button } from './button';
+import { useOptions } from '../hooks/use-options';
 
 export interface LanguageOption {
   id: string;
