@@ -7,7 +7,7 @@ import { Button } from '../components/button';
 import { Badge } from '../components/badge';
 import { store, State } from '../lib/store';
 import { Song, Track, Album } from '../lib/schema';
-import { canonicalAddress, readSongs, writeSongs } from '../lib/cache';
+import { canonicalAddress, readSongs, setStorageItemWithEviction, writeSongs } from '../lib/cache';
 import { useSelectedUserAddress } from '../hooks/use-address';
 import { usePublic } from '../hooks/use-public';
 import { useSession } from '../components/session';
@@ -17,9 +17,9 @@ import { Modal } from '../components/modal';
 import { Popover } from '../components/popover';
 import { PublishModal } from '../components/songs/publish';
 import { GenresModal, formatTagSummary } from '../components/options';
-import { Languages } from '../components/studio/languages';
-import { Tooltip } from '../components/daw/Tooltip';
-import { Mic2, UploadCloud, FileAudio, Play, Pause, Sliders, Globe, Lock, ListMusic, ListStart, ArrowLeft, ChevronLeft, ChevronRight, FolderOpen, Check, X, Loader2, Sparkles } from 'lucide-react';
+import { Languages } from '../components/languages';
+import { Tooltip } from '../components/daw/tooltip';
+import { Mic2, UploadCloud, FileAudio, Play, Pause, Sliders, Globe, Lock, ListStart, ChevronLeft, ChevronRight, FolderOpen, Check, X, Loader2, Sparkles } from 'lucide-react';
 import { useOptions } from '@/hooks/use-options';
 import { useVoices, voiceReady, voiceStatus } from '@/hooks/use-voices';
 import {
@@ -34,6 +34,40 @@ import {
   LyricBlock,
   LyricCategory,
 } from '../lib/lyrics';
+
+interface PendingBatch {
+  taskId: string;
+  songId: string;
+  baseTitle: string;
+  pairSlots: Array<{ id: string; variation: 1 | 2; title: string }>;
+  placeholders: Track[];
+  genAlbumId: string | null;
+  resolvedTrackCover: string;
+  createdAt: number;
+}
+
+const PENDING_GEN_TTL_MS = 15 * 60_000;
+
+function pendingGenKey(addr: string): string {
+  return `pending-gen:${canonicalAddress(addr) || addr}`;
+}
+
+function readPendingGenerations(addr: string): PendingBatch[] {
+  if (typeof localStorage === 'undefined' || !addr) return [];
+  try {
+    const raw = localStorage.getItem(pendingGenKey(addr));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const cutoff = Date.now() - PENDING_GEN_TTL_MS;
+    return parsed.filter(
+      (item): item is PendingBatch =>
+        Boolean(item && typeof item.taskId === 'string' && typeof item.songId === 'string' && typeof item.createdAt === 'number' && item.createdAt > cutoff && Array.isArray(item.placeholders) && item.placeholders.length > 0)
+    );
+  } catch {
+    return [];
+  }
+}
 
 export interface Props {
   onEditSong?: (song: Song) => void;
