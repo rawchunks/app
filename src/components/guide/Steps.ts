@@ -1,7 +1,7 @@
 // Shared step copy. Preparation lives with the component that owns each control.
 import type { GuideOwnerId } from "./registry";
-export type GuidePageId = "studio" | "profile" | "market" | "editor";
-export type GuideFlowId = "welcome" | "studio" | "profile" | "market" | "editor" | "funding" | "studio-vibe" | "studio-settings" | "studio-lyrics" | "studio-voice" | "studio-release-details" | "catalog" | "editor-selection" | "editor-ai" | "editor-takes" | "editor-keys" | "editor-drums" | "editor-code" | "editor-samples" | "editor-effects" | "editor-history";
+export type GuidePageId = "studio" | "profile" | "dashboard" | "market" | "editor";
+export type GuideFlowId = "welcome" | "studio" | "profile" | "dashboard" | "market" | "editor" | "funding" | "studio-vibe" | "studio-settings" | "studio-lyrics" | "studio-voice" | "studio-release-details" | "catalog" | "editor-selection" | "editor-ai" | "editor-takes" | "editor-keys" | "editor-drums" | "editor-code" | "editor-samples" | "editor-effects" | "editor-history";
 export interface GuideStep { id: string; title: string; description: string; target: string; owner: GuideOwnerId; alternate?: string[] }
 export interface GuideFlow { id: GuideFlowId; label: string; version: number; pages: GuidePageId[]; steps: GuideStep[] }
 export const GUIDE_STEPS: Record<string, GuideStep> = {
@@ -46,7 +46,7 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "A6": {
     "id": "A6",
     "title": "Move between pages",
-    "description": "Use STUDIO to create tracks, WORKSPACE for your catalog, and MARKET to listen or buy licenses.",
+    "description": "Use STUDIO to create tracks, WORKSPACE for drafts and catalog, DASHBOARD for earnings, and MARKET to listen or license.",
     "target": "app.navigation",
     "owner": "navigation"
   },
@@ -109,7 +109,7 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "W1": {
     "id": "W1",
     "title": "Your songs",
-    "description": "Browse your tracks in MY SONGS. Scroll or tap stages for Licenses, Albums, Playlists and Voices.",
+    "description": "Browse drafts, remixes and albums in MY SONGS. Scroll or tap LIBRARY for Albums, Playlists and Voices.",
     "target": "workspace.songs-heading",
     "owner": "workspace"
   },
@@ -130,9 +130,30 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "W4": {
     "id": "W4",
     "title": "Review publication",
-    "description": "Check the track and selling terms. CONFIRM & PUBLISH mints it and lists it on Market.",
+    "description": "Check the track and selling terms. CONFIRM & PUBLISH lists it on Market.",
     "target": "publish.review",
     "owner": "workspace"
+  },
+  "G1": {
+    "id": "G1",
+    "title": "Filter your metrics",
+    "description": "Filter releases by network, inspect profit and play counts, or search your published catalog.",
+    "target": "dashboard.toolbar",
+    "owner": "dashboard"
+  },
+  "G2": {
+    "id": "G2",
+    "title": "Lists and charts",
+    "description": "Switch between the paginated release ledger and interactive timeline charts.",
+    "target": "dashboard.view-bar",
+    "owner": "dashboard"
+  },
+  "G3": {
+    "id": "G3",
+    "title": "Manage published releases",
+    "description": "Play tracks, review license sales, direct a video, or add published singles to albums.",
+    "target": "dashboard.content",
+    "owner": "dashboard"
   },
   "M1": {
     "id": "M1",
@@ -214,21 +235,21 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "F1": {
     "id": "F1",
     "title": "Choose a funding source",
-    "description": "Campaign Credits, Card Credits and On-Chain USDC have separate compartments. The active source is marked here.",
+    "description": "Welcome Credits and your Active Session are managed here. The active source is marked.",
     "target": "funding.compartments",
     "owner": "funding"
   },
   "F2": {
     "id": "F2",
-    "title": "Campaign Credits",
+    "title": "Welcome Credits",
     "description": "Check the offer and your balance here. Claim or USE appears when it is available to your account.",
     "target": "funding.campaign",
     "owner": "funding"
   },
   "F3": {
     "id": "F3",
-    "title": "Add Card Credits",
-    "description": "Choose the amount you want to buy. Check the total before paying.",
+    "title": "Top up with Card",
+    "description": "Choose your network and pack amount. Your session activates automatically once funded.",
     "target": "funding.card-amount",
     "owner": "funding"
   },
@@ -451,15 +472,15 @@ export const GUIDE_STEPS: Record<string, GuideStep> = {
   "K1": {
     "id": "K1",
     "title": "Your songs",
-    "description": "Browse your tracks in MY SONGS. Scroll or tap stages for Licenses, Albums, Playlists and Voices.",
+    "description": "Browse drafts, remixes and albums in MY SONGS. Scroll or tap LIBRARY for Albums, Playlists and Voices.",
     "target": "workspace.songs-heading",
     "owner": "workspace"
   },
   "K2": {
     "id": "K2",
     "title": "Your licenses",
-    "description": "MY LICENSES holds tracks you licensed. Open AUDIO EDITOR on a licensed copy to start a remix.",
-    "target": "workspace.licenses-heading",
+    "description": "Licenses holds tracks you licensed. Open AUDIO EDITOR on a licensed copy to start a remix.",
+    "target": "workspace.licenses-folder",
     "owner": "workspace"
   },
   "K3": {
@@ -879,6 +900,7 @@ const definitions: Array<Omit<GuideFlow, "steps"> & { stepIds: string[] }> = [
     "pages": [
       "studio",
       "profile",
+      "dashboard",
       "market",
       "editor"
     ],
@@ -924,6 +946,19 @@ const definitions: Array<Omit<GuideFlow, "steps"> & { stepIds: string[] }> = [
     ]
   },
   {
+    "id": "dashboard",
+    "label": "Dashboard",
+    "version": 2,
+    "pages": [
+      "dashboard"
+    ],
+    "stepIds": [
+      "G1",
+      "G2",
+      "G3"
+    ]
+  },
+  {
     "id": "market",
     "label": "Market",
     "version": 2,
@@ -961,6 +996,7 @@ const definitions: Array<Omit<GuideFlow, "steps"> & { stepIds: string[] }> = [
     "pages": [
       "studio",
       "profile",
+      "dashboard",
       "market",
       "editor"
     ],

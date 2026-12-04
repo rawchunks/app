@@ -7,7 +7,7 @@ import { readCachedGuides, readCachedGuidesWithTimestamp, writeCachedGuides } fr
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useDisclaimerConsent } from '@/hooks/use-disclaimer';
 import { ownEscape } from '@/hooks/dismissal';
-import { GUIDE_FLOWS, type GuideFlowId, type GuidePageId, type GuideStep } from './Steps';
+import { GUIDE_FLOWS, type GuideFlowId, type GuidePageId, type GuideStep } from './steps';
 import { GuideRegistry, anchor, visibleRect, focusAnchor, type Preparation } from './registry';
 import { RegistryContext } from './owners';
 import { guideSeen, normalizeGuides, setGuideStatus } from './status';

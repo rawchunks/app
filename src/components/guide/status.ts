@@ -1,4 +1,4 @@
-import { GUIDE_FLOWS, type GuideFlowId } from './Steps';
+import { GUIDE_FLOWS, type GuideFlowId } from './steps';
 const format = /^guide:([^:]+):(\d+):([cd])$/;
 const known = (value: string): value is GuideFlowId => Object.hasOwn(GUIDE_FLOWS, value);
 export function normalizeGuides(values: unknown): string[] {

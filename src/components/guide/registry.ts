@@ -1,6 +1,6 @@
-import type { GuideStep } from './Steps';
+import type { GuideStep } from './steps';
 
-export type GuideOwnerId = 'account' | 'funding' | 'funding-panel' | 'license' | 'network' | 'navigation' | 'studio' | 'workspace' | 'market' | 'card' | 'profile' | 'editor' | 'board' | 'waveform' | 'ai' | 'toolbox' | 'keys' | 'drums' | 'code' | 'sample' | 'fx' | 'mixer';
+export type GuideOwnerId = 'account' | 'funding' | 'funding-panel' | 'license' | 'network' | 'navigation' | 'studio' | 'workspace' | 'dashboard' | 'market' | 'card' | 'profile' | 'editor' | 'board' | 'waveform' | 'ai' | 'toolbox' | 'keys' | 'drums' | 'code' | 'sample' | 'fx' | 'mixer';
 export interface Preparation {
   target?: string;
   focus?: string;
@@ -33,7 +33,7 @@ export class GuideRegistry {
     const key = `${owner.id}:${owner.scope}`;
     this.owners.set(key, owner);
     this.notify();
-    return () => { if (this.owners.get(key) === owner) { this.owners.delete(key); if (['studio', 'workspace', 'market'].includes(owner.id) || owner.id === 'editor' && owner.scope !== 'tempo') this.onBoundaryChange?.(); } this.notify(); };
+    return () => { if (this.owners.get(key) === owner) { this.owners.delete(key); if (['studio', 'workspace', 'dashboard', 'market'].includes(owner.id) || owner.id === 'editor' && owner.scope !== 'tempo') this.onBoundaryChange?.(); } this.notify(); };
   }
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   notify() { this.listeners.forEach(listener => listener()); }
@@ -45,15 +45,17 @@ export class GuideRegistry {
     const update = () => {
       if (controller.signal.aborted || updating) return;
       updating = true;
-      const order: GuideOwnerId[] = ['navigation', 'account', 'funding', 'funding-panel', 'network', 'studio', 'workspace', 'market', 'editor', 'board', 'toolbox', 'ai', 'keys', 'drums', 'code', 'sample', 'fx', 'mixer', 'card', 'license', 'profile', 'waveform'];
+      const order: GuideOwnerId[] = ['navigation', 'account', 'funding', 'funding-panel', 'network', 'studio', 'workspace', 'dashboard', 'market', 'editor', 'board', 'toolbox', 'ai', 'keys', 'drums', 'code', 'sample', 'fx', 'mixer', 'card', 'license', 'profile', 'waveform'];
       for (const [key, owner] of [...this.owners].sort(([, a], [, b]) => order.indexOf(a.id) - order.indexOf(b.id))) {
         if (prepared.has(key) && !prepared.get(key)?.retry?.() || !owner.handles(step)) continue;
         // Reserve before preparation: a state change can synchronously register a child owner.
         prepared.set(key, {});
-        const result = owner.prepare({ step, signal: controller.signal, bind: (name, candidate) => {
-          if (!bindings.has(name) && candidate) bindings.set(name, candidate);
-          return bindings.get(name);
-        } }) ?? {};
+        const result = owner.prepare({
+          step, signal: controller.signal, bind: (name, candidate) => {
+            if (!bindings.has(name) && candidate) bindings.set(name, candidate);
+            return bindings.get(name);
+          }
+        }) ?? {};
         prepared.set(key, result);
         cleanups.push(result);
       }
