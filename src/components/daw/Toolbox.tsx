@@ -21,13 +21,13 @@ import {
   History,
   Trash2,
 } from 'lucide-react';
-import { Rack } from './Rack';
-import { Keys, Key } from './Keys';
-import { Drums } from './Drums';
-import { Strudel } from './Strudel';
-import { Sampler } from './Sampler';
+import { Rack } from './rack';
+import { Keys, Key } from './keys';
+import { Drums } from './drums';
+import { Strudel } from './strudel';
+import { Sampler } from './sampler';
 import { Mixer } from './mixer';
-import { Tooltip } from './Tooltip';
+import { Tooltip } from './tooltip';
 
 export type ManualToolId = 'dsp' | 'mixer' | 'keys' | 'drums' | 'strudel' | 'sample' | 'history';
 export type ManualToolTab = ManualToolId;
@@ -228,6 +228,29 @@ export const Toolbox: React.FC<ToolboxProps> = ({
     activeTool && activeTool !== 'studio' ? activeTool : 'dsp';
 
   const [mruTool, setMruTool] = useState<ManualToolId>('mixer');
+  const [historyPageSize, setHistoryPageSize] = useState<number>(6);
+  const historyPanelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (resolvedActiveTool !== 'history') return;
+    const el = historyPanelRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const computePageSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const availH = Math.max(0, rect.height - 38);
+      const remH = Math.max(0, availH - 36);
+      const foldedRows = Math.max(1, Math.floor(remH / 28));
+      const chipW = rect.width <= 420 ? 44 : 112;
+      const perRow = Math.max(2, Math.floor(rect.width / chipW));
+      const nextSize = Math.max(3, Math.min(16, 1 + foldedRows * perRow));
+      setHistoryPageSize((prev) => (prev === nextSize ? prev : nextSize));
+    };
+    computePageSize();
+    const ro = new ResizeObserver(computePageSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [resolvedActiveTool]);
   const prevToolRef = useRef<ManualToolId>(resolvedActiveTool);
   const [isOverflowOpen, setIsOverflowOpen] = useState(false);
   const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -272,7 +295,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({
       { id: 'mixer', label: 'MIXER', meta: `${tracks.length} CH`, desc: 'Multitrack faders, stereo pan, mute & solo console', icon: Sliders, className: 'tab-mixer', dirty: isMixerDirty },
       { id: 'keys', label: 'KEYS', meta: 'MIDI', desc: 'Polyphonic piano roll MIDI composer & note editor', icon: Key, className: 'tab-keys', dirty: isKeysDirty },
       { id: 'drums', label: 'DRUMS', meta: '16-STEP', desc: '16-step polyphonic drum pattern sequencer', icon: Drum, className: 'tab-drums', dirty: isDrumsDirty },
-      { id: 'strudel', label: 'CODE', meta: 'REPL', desc: 'Live-code patterns or generate playable synth and drum code from text', icon: Terminal, className: 'tab-strudel', dirty: isStrudelDirty },
+      { id: 'strudel', label: 'CODE', meta: 'PATTERN', desc: 'Write live patterns or generate playable synth and drum code from text', icon: Terminal, className: 'tab-strudel', dirty: isStrudelDirty },
       { id: 'sample', label: 'SAMPLE', meta: 'AUDIO', desc: 'Import and slice external audio samples into stems', icon: Plus, className: 'tab-sample', dirty: false },
       { id: 'history', label: 'HISTORY', meta: `${takes.length}·${commits.length}`, desc: `Session takes (${takes.length}) and saved snapshots (${commits.length})`, icon: History, className: 'tab-history', dirty: false },
     ];
@@ -291,16 +314,20 @@ export const Toolbox: React.FC<ToolboxProps> = ({
 
   const guideView = { isOverflowOpen, historyTab, selectedCommitId, displayTakeId };
   const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
-  useGuideOwner({ id: 'toolbox', scope: useDawStore.getState().songId ?? 'loading', handles: step => ['E5', 'T3', 'H3'].includes(step.id), prepare: ({ step, bind }) => {
-    const takeId = bind('take', takes.find(take => take.id === selectedTrackId)?.id ?? takes[0]?.id);
-    const commitId = bind('snapshot', selectedCommitId ?? commits[0]?.id);
-    const result = prepareViews(guideView, () => guideViewRef.current, { isOverflowOpen: setIsOverflowOpen, historyTab: setHistoryTab, selectedCommitId: setSelectedCommitId, displayTakeId: setDisplayTakeId },
-      { isOverflowOpen: step.id === 'E5', ...(step.id === 'T3' ? { historyTab: 'takes', displayTakeId: takeId ?? null } : step.id === 'H3' ? { historyTab: 'commits', selectedCommitId: commitId ?? null } : {}) });
-    if (step.id === 'T3' && !takeId) return { ...result, target: 'history.takes-empty', description: 'AI edits appear here when they finish.' };
-    if (step.id === 'H3' && !commitId) return { ...result, target: 'history.snapshots-empty', description: 'Saved snapshots appear here.' };
-    return { ...result, entity: step.id === 'T3' ? takeId : step.id === 'H3' ? commitId : undefined,
-      focus: step.id === 'H3' ? '[data-guide="history.restore"]' : undefined };
-  } });
+  useGuideOwner({
+    id: 'toolbox', scope: useDawStore.getState().songId ?? 'loading', handles: step => ['E5', 'T3', 'H3'].includes(step.id), prepare: ({ step, bind }) => {
+      const takeId = bind('take', takes.find(take => take.id === selectedTrackId)?.id ?? takes[0]?.id);
+      const commitId = bind('snapshot', selectedCommitId ?? commits[0]?.id);
+      const result = prepareViews(guideView, () => guideViewRef.current, { isOverflowOpen: setIsOverflowOpen, historyTab: setHistoryTab, selectedCommitId: setSelectedCommitId, displayTakeId: setDisplayTakeId },
+        { isOverflowOpen: step.id === 'E5', ...(step.id === 'T3' ? { historyTab: 'takes', displayTakeId: takeId ?? null } : step.id === 'H3' ? { historyTab: 'commits', selectedCommitId: commitId ?? null } : {}) });
+      if (step.id === 'T3' && !takeId) return { ...result, target: 'history.takes-empty', description: 'AI edits appear here when they finish.' };
+      if (step.id === 'H3' && !commitId) return { ...result, target: 'history.snapshots-empty', description: 'Saved snapshots appear here.' };
+      return {
+        ...result, entity: step.id === 'T3' ? takeId : step.id === 'H3' ? commitId : undefined,
+        focus: step.id === 'H3' ? '[data-guide="history.restore"]' : undefined
+      };
+    }
+  });
 
   const formatTime = (sec: number) => {
     const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -331,7 +358,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({
           {(resolvedActiveTool === 'strudel' || visitedDraftTools.includes('strudel')) && <div hidden={resolvedActiveTool !== 'strudel'} inert={resolvedActiveTool !== 'strudel'}><Strudel track={selectedTrack} active={resolvedActiveTool === 'strudel'} /></div>}
           {(resolvedActiveTool === 'sample' || visitedDraftTools.includes('sample')) && <div hidden={resolvedActiveTool !== 'sample'} inert={resolvedActiveTool !== 'sample'}><Sampler active={resolvedActiveTool === 'sample'} onImportComplete={() => handlePickTool('dsp')} /></div>}
           {resolvedActiveTool === 'history' && (() => {
-            const pageSize = 8;
+            const pageSize = historyPageSize;
             const sortedTakes = [...takes].sort((a, b) => (a.take_number ?? 0) - (b.take_number ?? 0));
             const sortedCommits = [...commits].sort(
               (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
@@ -367,7 +394,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({
                 : visibleCommits[visibleCommits.length - 1]?.id || null;
 
             return (
-              <div className="toolbox-history-panel">
+              <div ref={historyPanelRef} className="toolbox-history-panel">
                 <div className="toolbox-history-toolbar">
                   <div className="toolbox-history-tabs">
                     <button
@@ -593,7 +620,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({
 
         {/* Bottom Dock: [MRU - PREVIEW] | [TOOL ICON] | [TOOL ICON] | [TOOL ICON] | [+N] */}
         <div className="toolbox-bottom-dock" role="tablist" aria-label="Manual Tool Selector">
-          
+
           {/* 1. [MRU - PREVIEW] — Live Graphical Preview of Previous Manual Tool for 1-Tap Swap */}
           <Tooltip
             title={`Swap to ${mruToolDef.label}`}
@@ -651,6 +678,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({
                 aria-label={`More manual tools (+${overflowDockTools.length})`}
                 onClick={() => setIsOverflowOpen((prev) => !prev)}
               >
+                <span className="toolbox-more-label">MORE</span>
                 <span className="toolbox-more-count">+{overflowDockTools.length}</span>
               </button>
             </Tooltip>

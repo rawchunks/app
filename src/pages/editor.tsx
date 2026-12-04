@@ -14,11 +14,11 @@ import { useOptions } from '../hooks/use-options';
 import { useSelectedUserAddress } from '../hooks/use-address';
 import { openGate } from '@/lib/gate';
 import { AccountChip } from '../components/account';
-import { Session } from '../components/session';
-import { Board } from '../components/daw/Board';
-import { Toolbox, ManualToolTab } from '../components/daw/Toolbox';
-import { Studio } from '../components/daw/Studio';
-import { Tooltip } from '../components/daw/Tooltip';
+import { Session, useSession } from '../components/session';
+import { Board } from '../components/daw/board';
+import { Toolbox, ManualToolTab } from '../components/daw/toolbox';
+import { Studio } from '../components/daw/studio';
+import { Tooltip } from '../components/daw/tooltip';
 import { ArrowLeft, Play, Pause, Square, SkipBack, Repeat, Keyboard } from 'lucide-react';
 import {
   dispatchDawShortcut,
@@ -26,7 +26,7 @@ import {
   shortcutLabel,
 } from '../lib/daw/shortcuts';
 import { source, sourceInterval, interval, isLayerTake, layerTrackName, isFullSongRemixTake, taskLabel } from '../lib/daw/takes';
-import { readProject, writeProject } from '../lib/cache';
+import { readProject, writeProject, writeWipCache } from '../lib/cache';
 import { useQueryClient } from '@tanstack/react-query';
 
 export interface Props {
@@ -140,8 +140,10 @@ const BPM_PRESETS: Array<{ bpm: number; label: string }> = [
 
 const EditorBpmControl: React.FC<{
   bpm: number;
+  min?: number;
+  max?: number;
   onChange: (nextBpm: number) => void;
-}> = ({ bpm, onChange }) => {
+}> = ({ bpm, min = 40, max = 240, onChange }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [draft, setDraft] = useState(String(bpm));
   const tapTimesRef = useRef<number[]>([]);
@@ -154,7 +156,7 @@ const EditorBpmControl: React.FC<{
   useGuideOwner({ id: 'editor', scope: 'tempo', handles: step => step.id === 'R1', prepare: () => ({ ...prepareViews({ isOpen }, () => ({ isOpen: openRef.current }), { isOpen: setIsOpen }, { isOpen: true }), focus: 'input' }) });
 
   const commitBpm = (val: number) => {
-    const clamped = Math.max(40, Math.min(240, Math.round(val)));
+    const clamped = Math.max(min, Math.min(max, Math.round(val)));
     setDraft(String(clamped));
     onChange(clamped);
   };
@@ -218,13 +220,13 @@ const EditorBpmControl: React.FC<{
             <div className="editor-bpm-typer-wrap">
               <input
                 type="number"
-                min={40}
-                max={240}
+                min={min}
+                max={max}
                 value={draft}
                 onChange={(e) => {
                   setDraft(e.target.value);
                   const v = parseInt(e.target.value, 10);
-                  if (!isNaN(v) && v >= 40 && v <= 240) {
+                  if (!isNaN(v) && v >= min && v <= max) {
                     onChange(v);
                   }
                 }}
@@ -265,18 +267,18 @@ const EditorBpmControl: React.FC<{
           </div>
 
           <div className="editor-bpm-slider-row">
-            <span className="daw-field-label">40</span>
+            <span className="daw-field-label">{min}</span>
             <input
               type="range"
-              min={40}
-              max={240}
+              min={min}
+              max={max}
               step={1}
               value={bpm}
               onChange={(e) => commitBpm(parseInt(e.target.value, 10))}
               className="editor-bpm-range"
               aria-label="BPM Tempo Slider"
             />
-            <span className="daw-field-label">240</span>
+            <span className="daw-field-label">{max}</span>
           </div>
 
           <div className="editor-bpm-presets-grid">
@@ -330,6 +332,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const setSelection = useDawStore((s) => s.setSelection);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const addTrack = useDawStore((s) => s.addTrack);
+  const openSynthModal = useDawStore((s) => s.openSynthModal);
   const setTakes = useDawStore((s) => s.setTakes);
   const setCommits = useDawStore((s) => s.setCommits);
   const syncStems = useDawStore((s) => s.syncStems);
@@ -337,7 +340,10 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
 
   // Connected wallet address
   const { userAddress, readAddress } = useSelectedUserAddress();
+  const { refreshSession, refreshCredits } = useSession();
   const effectiveAddress = userAddress;
+  const addressRef = useRef(effectiveAddress);
+  addressRef.current = effectiveAddress;
   const queryClient = useQueryClient();
 
   // Active Manual Tool View (Supports deep-linking via ?tab=mixer, etc.)
@@ -351,14 +357,13 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     return 'mixer';
   });
 
-  // Mobile Focus: 3-tab bottom thumb dock ('tracks' = Stems & Takes, 'toolbox' = Mix & FX, 'studio' = AI Studio)
-  const [mobileFocus, setMobileFocus] = useState<'tracks' | 'toolbox' | 'studio'>(() => {
+  // Mobile Focus: simultaneous mission-control focus hint ('toolbox' = board + tools, 'studio' = AI operations)
+  const [mobileFocus, setMobileFocus] = useState<'toolbox' | 'studio'>(() => {
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search).get('tab');
       if (p === 'studio') return 'studio';
-      if (p && ['mixer', 'keys', 'drums', 'strudel', 'dsp', 'sample', 'history'].includes(p)) return 'toolbox';
     }
-    return 'tracks';
+    return 'toolbox';
   });
 
   // Keyboard Shortcuts Sheet Modal
@@ -437,7 +442,12 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const [task, setTask] = useState<Task>('edit');
   const [selectedQuality, setSelectedQuality] = useState<string>('');
   const userSelectedQualityRef = useRef(false);
-  const [prompt, setPrompt] = useState<string>('');
+  const [prompts, setPrompts] = useState<Partial<Record<Task, string>>>({});
+  const prompt = prompts[task] ?? '';
+  const setPrompt = useCallback(
+    (value: string) => setPrompts((prev) => ({ ...prev, [task]: value })),
+    [task],
+  );
   const [lyrics, setLyrics] = useState<string>('');
   const [vocalLanguage, setVocalLanguage] = useState<string>('');
   const [hasExistingLyrics, setHasExistingLyrics] = useState<boolean>(false);
@@ -627,9 +637,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
             const localUpdatedAt = Number(lastWipRef.current?.updatedAt || 0);
             if (!lastWipRef.current || remoteUpdatedAt >= localUpdatedAt) {
               lastWipRef.current = wipData.wip;
-              try {
-                localStorage.setItem(`wip:${song.id}`, JSON.stringify(wipData.wip));
-              } catch { }
+              writeWipCache(song.id, wipData.wip);
               useDawStore.getState().hydrateWipSnapshot(wipData.wip);
             }
           }
@@ -724,6 +732,9 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       useDawStore.setState(state => ({ operations: state.operations.filter(operation => !completed.has(operation.id)) }));
       if (!sessionRef.current) { restoreSession(history.commits); sessionRef.current = true; }
       syncStems(history.stems);
+      if (Array.isArray(history.stemRefreshTasks) && history.stemRefreshTasks.length > 0) {
+        useDawStore.getState().watchStemRefreshTasks(song.id, history.stemRefreshTasks, effectiveAddress);
+      }
       if (hydrateWip && lastWipRef.current) {
         useDawStore.getState().hydrateWipSnapshot(lastWipRef.current);
       }
@@ -747,6 +758,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       activeSongIdRef.current = song.id;
       wipHydratedRef.current = false;
       lastWipRef.current = null;
+      setPrompts({});
     } else if (sessionRef.current) {
       return;
     }
@@ -866,7 +878,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
 
   const handleReturnToZero = () => {
     dawEngine.seek(0);
-    setPlayhead(0);
+    setPlayhead(0, true);
   };
 
   const handleToggleLoop = () => {
@@ -936,7 +948,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
           const step = coarse ? beatSec * 4 : beatSec;
           const next = Math.max(0, Math.min(totalDur, st.playhead + dir * step));
           dawEngine.seek(next);
-          setPlayhead(next);
+          setPlayhead(next, true);
         },
         onNudgeSelection: (dir, coarse) => {
           const st = useDawStore.getState();
@@ -1002,13 +1014,18 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     song.duration,
   ]);
 
-  // Track Creation via '+' Tool Selector
+  // Track Creation via '+' Tool Selector (opens draft modal without eager stemming)
   const handleAddTrack = (type: TrackType) => {
-    addTrack(type);
-    if (type === 'sample') setActiveTool('sample');
-    if (type === 'pianoroll') setActiveTool('keys');
-    if (type === 'sequencer') setActiveTool('drums');
-    if (type === 'strudel') setActiveTool('strudel');
+    if (type === 'pianoroll' || type === 'sequencer' || type === 'strudel') {
+      if (type === 'pianoroll') setActiveTool('keys');
+      if (type === 'sequencer') setActiveTool('drums');
+      if (type === 'strudel') setActiveTool('strudel');
+      openSynthModal(type);
+    } else if (type === 'sample') {
+      setActiveTool('sample');
+    } else {
+      addTrack(type);
+    }
     setMobileFocus('toolbox');
     setToolboxRevision((v) => v + 1);
   };
@@ -1106,6 +1123,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     if (job.stemId) query.set('stemId', job.stemId);
 
     void (async () => {
+      let settled = false;
       try {
         await watch(`/api/editing/events/${encodeURIComponent(job.taskId)}?${query}`, controller.signal, async (data) => {
           if (scope !== scopeRef.current) return true;
@@ -1122,6 +1140,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
             ),
           }));
           if (data.status === 'ready') {
+            settled = true;
             streamControllersRef.current.delete(job.taskId);
             setProgress(100);
             await showResult(data);
@@ -1132,6 +1151,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
         }, { userAddress: address });
       } catch (error) {
         if (scope !== scopeRef.current || controller.signal.aborted) return;
+        settled = true;
         streamControllersRef.current.delete(job.taskId);
         const message = error instanceof Error ? error.message : 'Failed to check audio status';
         useDawStore.setState(state => ({ operations: state.operations.filter(item => item.id !== job.taskId) }));
@@ -1139,6 +1159,10 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       } finally {
         if (streamControllersRef.current.get(job.taskId) === controller) {
           streamControllersRef.current.delete(job.taskId);
+        }
+        if (settled) {
+          void refreshSession().catch(() => { });
+          void refreshCredits().catch(() => { });
         }
       }
     })();
@@ -1191,9 +1215,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
         updatedAt: Date.now(),
       };
       lastWipRef.current = wipSnapshot;
-      try {
-        localStorage.setItem(`wip:${song.id}`, JSON.stringify(wipSnapshot));
-      } catch { }
+      writeWipCache(song.id, wipSnapshot);
 
       if (syncRemote) {
         void api.fetch(`/api/editing/wip/${encodeURIComponent(song.id)}`, {
@@ -1271,14 +1293,14 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     }
   }, [song.id, readAddress]);
 
-  // Demix Stems
-  const handleIsolateStems = async (retry = false) => {
+  // Demix Stems (free — requires authenticated song ownership only)
+  const handleIsolateStems = async () => {
     if (isSeparating) return;
-    if (!effectiveAddress) {
-      void openGate({ steps: ['login', 'funding'] });
-      return;
+    if (!addressRef.current) {
+      if (!await openGate({ steps: ['login'] })) return;
     }
-    if (!await openGate({ steps: ['funding'] })) return;
+    const activeAddress = addressRef.current;
+    if (!activeAddress) return;
     setProgress(undefined);
     const operation = crypto.randomUUID();
     const scope = scopeRef.current;
@@ -1289,17 +1311,12 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           songId: song.id,
-          userAddress: effectiveAddress,
+          userAddress: activeAddress,
           stemType: 'all',
         }),
       });
 
       if (!res.ok) {
-        if (res.status === 402) {
-          useDawStore.setState(state => ({ operations: state.operations.filter(item => item.id !== operation) }));
-          if (!retry && await openGate({ steps: ['funding'], reason: 'Session budget exhausted' })) return handleIsolateStems(true);
-          return;
-        }
         const err = await res.json();
         throw new Error(err.error || 'Failed to separate stems');
       }
@@ -1319,7 +1336,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       }
       toast.success('Separating tracks...');
       if (data.taskId) {
-        pollTask({ taskId: data.taskId, task: data.task, stemId: data.stemId }, effectiveAddress!);
+        pollTask({ taskId: data.taskId, task: data.task, stemId: data.stemId }, activeAddress);
       }
     } catch (err: any) {
       if (scope !== scopeRef.current) return;
@@ -1417,14 +1434,13 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
 
   // AI Task Execution Dispatcher (concurrent — unlimited queued/parallel operations)
   const handleApplyEdit = async (retry = false) => {
-    if (!effectiveAddress) {
-      void openGate({ steps: ['login', 'funding'] });
-      return;
-    }
-
-    if (!await openGate({ steps: ['funding'] })) return;
+    const wasLoggedIn = Boolean(addressRef.current);
+    if (!await openGate({ steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'] })) return;
+    const activeAddress = addressRef.current;
+    if (!activeAddress) return;
 
     setProgress(undefined);
+    const submittedTask = task;
     const operation = crypto.randomUUID();
     const scope = scopeRef.current;
     useDawStore.setState(state => ({ operations: [...state.operations, { id: operation, task, status: 'submitting' }] }));
@@ -1459,7 +1475,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       let payload: any = {
         songId: song.id,
         stemId: (() => { const candidate = takes.find(take => take.id === selectedTrackId); const id = candidate ? source(candidate, tracks) : selectedTrackId; if (!id) throw new Error('The source lane is unavailable'); return id !== 'master' ? id : undefined; })(),
-        userAddress: effectiveAddress,
+        userAddress: activeAddress,
         modelQuality:
           task === 'extract'
             ? undefined
@@ -1621,7 +1637,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       if (!res.ok) {
         if (res.status === 402) {
           useDawStore.setState(state => ({ operations: state.operations.filter(item => item.id !== operation) }));
-          if (!retry && await openGate({ steps: ['funding'], reason: 'Session budget exhausted' })) return handleApplyEdit(true);
+          if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return handleApplyEdit(true);
           return;
         }
         const err = await res.json();
@@ -1630,6 +1646,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
 
       const data = await res.json();
       if (scope !== scopeRef.current) return;
+      setPrompts((prev) => ({ ...prev, [submittedTask]: '' }));
       useDawStore.setState(state => ({ operations: state.operations.map(item => item.id === operation ? { ...item, id: data.taskId ?? operation, status: data.status, stemId: data.stemId } : item) }));
       if (data.status === 'ready') {
         setProgress(100);
@@ -1639,7 +1656,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       }
       toast.success(useDawStore.getState().operations.length > 1 ? `Queued ${taskLabel(task)}` : 'Processing audio...');
       if (data.taskId) {
-        pollTask({ taskId: data.taskId, task: data.task, stemId: data.stemId }, effectiveAddress!);
+        pollTask({ taskId: data.taskId, task: data.task, stemId: data.stemId }, activeAddress);
       }
     } catch (err: any) {
       if (scope !== scopeRef.current) return;
@@ -1685,6 +1702,8 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
               <span>•</span>
               <EditorBpmControl
                 bpm={bpm}
+                min={editing?.parameters?.bpm?.min ?? 40}
+                max={editing?.parameters?.bpm?.max ?? 240}
                 onChange={(v) => {
                   setBpm(v);
                   dawEngine.setBpm(v);
@@ -1835,34 +1854,6 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
           onFocusMobile={() => setMobileFocus('studio')}
         />
       </div>
-
-      {/* Mobile 3-Tab Thumb Bar (TRACKS | MIX & FX | STUDIO) — Dedicated Mobile DAW Dock */}
-      <nav className="editor-mobile-dock" aria-label="Mobile DAW workspace views">
-        <button
-          type="button"
-          className={`editor-mobile-tab ${mobileFocus === 'tracks' ? 'active' : ''}`}
-          aria-pressed={mobileFocus === 'tracks'}
-          onClick={() => setMobileFocus('tracks')}
-        >
-          TRACKS
-        </button>
-        <button
-          type="button"
-          className={`editor-mobile-tab ${mobileFocus === 'toolbox' ? 'active' : ''}`}
-          aria-pressed={mobileFocus === 'toolbox'}
-          onClick={() => setMobileFocus('toolbox')}
-        >
-          MIX &amp; FX
-        </button>
-        <button
-          type="button"
-          className={`editor-mobile-tab ${mobileFocus === 'studio' ? 'active' : ''}`}
-          aria-pressed={mobileFocus === 'studio'}
-          onClick={() => setMobileFocus('studio')}
-        >
-          STUDIO
-        </button>
-      </nav>
 
       {/* Keyboard Shortcuts Reference Modal */}
       <Modal
