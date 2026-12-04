@@ -20,6 +20,11 @@ export interface Props {
 
 const CHARS = '!@#$%^&*()_+-=[]{}|;:,.<>?~/\\01';
 
+function readReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export const Glitch: React.FC<Props> = ({
   children,
   text,
@@ -29,7 +34,17 @@ export const Glitch: React.FC<Props> = ({
 }) => {
   const [displayText, setDisplayText] = useState(text || '');
   const [active, setActive] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(readReducedMotion);
   const [dim, setDim] = useState({ w: 800, h: 600 });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = () => setReducedMotion(mq.matches);
+    onChange();
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
 
   useEffect(() => {
     const handleResize = () => {
@@ -40,15 +55,27 @@ export const Glitch: React.FC<Props> = ({
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // Text glitch effect
+  // Text glitch effect (respects prefers-reduced-motion and document.hidden)
   useEffect(() => {
-    if (!text || !animated) {
-      if (text) setDisplayText(text);
-      return;
-    }
+    if (!text) return;
+    setDisplayText(text);
+    if (!animated || reducedMotion) return;
+
+    let resetTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (resetTimer) {
+          clearTimeout(resetTimer);
+          resetTimer = null;
+        }
+        setDisplayText(text);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
 
     const freq = intensity === 'low' ? 3500 : intensity === 'high' ? 1200 : 2200;
     const interval = setInterval(() => {
+      if (document.hidden) return;
       if (Math.random() < 0.25) {
         const glitched = text
           .split('')
@@ -59,12 +86,20 @@ export const Glitch: React.FC<Props> = ({
           .join('');
 
         setDisplayText(glitched);
-        setTimeout(() => setDisplayText(text), 140);
+        if (resetTimer) clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          resetTimer = null;
+          setDisplayText(text);
+        }, 140);
       }
     }, freq);
 
-    return () => clearInterval(interval);
-  }, [text, intensity, animated]);
+    return () => {
+      clearInterval(interval);
+      if (resetTimer) clearTimeout(resetTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [text, intensity, animated, reducedMotion]);
 
   // Container vertical glitch lines
   const lines = useMemo(() => {
@@ -86,43 +121,58 @@ export const Glitch: React.FC<Props> = ({
   }, [intensity, dim]);
 
   useEffect(() => {
-    if (!animated) return;
+    if (!animated || reducedMotion) {
+      setActive(false);
+      return;
+    }
+    let resetTimer: ReturnType<typeof setTimeout> | null = null;
     const interval = setInterval(() => {
+      if (document.hidden) return;
       if (Math.random() < 0.03) {
         setActive(true);
-        setTimeout(() => setActive(false), 180);
+        if (resetTimer) clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          resetTimer = null;
+          setActive(false);
+        }, 180);
       }
     }, 2500);
-    return () => clearInterval(interval);
-  }, [animated]);
+    return () => {
+      clearInterval(interval);
+      if (resetTimer) clearTimeout(resetTimer);
+    };
+  }, [animated, reducedMotion]);
 
   if (text !== undefined && !children) {
     return (
-      <span className={`glitch-text-only ${className}`}>
-        {displayText}
+      <span className={`glitch-text-only ${className}`.trim()}>
+        <span className="sr-only">{text}</span>
+        <span aria-hidden="true">{reducedMotion || !animated ? text : displayText}</span>
       </span>
     );
   }
 
   return (
-    <div className={`glitch-box-container ${className}`}>
+    <div className={`glitch-box-container ${className}`.trim()}>
       {/* Glitch vertical lines */}
-      {lines.map((l, idx) => (
-        <div
-          key={idx}
-          className="glitch-visual-line"
-          style={
-            {
-              '--line-left': `${l.x + (active ? (Math.random() * 16 - 8) : 0)}px`,
-              '--line-top': `${l.top}px`,
-              '--line-w': `${l.width}px`,
-              '--line-h': `${l.height}px`,
-              '--line-bg': l.color,
-              '--line-opacity': active ? l.opacity * 2 : l.opacity * 0.4,
-            } as React.CSSProperties
-          }
-        />
-      ))}
+      {!reducedMotion &&
+        lines.map((l, idx) => (
+          <div
+            key={idx}
+            aria-hidden="true"
+            className="glitch-visual-line"
+            style={
+              {
+                '--line-left': `${l.x + (active ? Math.random() * 16 - 8 : 0)}px`,
+                '--line-top': `${l.top}px`,
+                '--line-w': `${l.width}px`,
+                '--line-h': `${l.height}px`,
+                '--line-bg': l.color,
+                '--line-opacity': active ? l.opacity * 2 : l.opacity * 0.4,
+              } as React.CSSProperties
+            }
+          />
+        ))}
 
       {/* Content wrapper */}
       <div className="glitch-inner-content">
