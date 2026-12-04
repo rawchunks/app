@@ -12,8 +12,8 @@ import {
   type WaveSculptState,
 } from '../../lib/daw/peaks';
 import { CheckCircle2, Check, Pencil, Loader2, X } from 'lucide-react';
-import { Tooltip } from './Tooltip';
-import { Languages } from '../studio/languages';
+import { Tooltip } from './tooltip';
+import { Languages } from '../languages';
 
 const SECTION_TAGS = ['[Intro]', '[Verse]', '[Pre-Chorus]', '[Chorus]', '[Bridge]', '[Hook]', '[Outro]'];
 

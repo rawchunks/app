@@ -17,6 +17,7 @@ import {
   type WaveSculptMode,
 } from '../../lib/daw/peaks';
 import { getStemColor } from '../../lib/daw/palette';
+import { computeRangeHandleLayout, type Viewport } from '../waveform';
 
 interface ClipProps {
   clip: DAWClip;
@@ -25,6 +26,7 @@ interface ClipProps {
   className?: string;
   enableSelection?: boolean;
   onSeek?: (targetSec: number) => void;
+  onViewportChange?: (viewport: Viewport) => void;
 }
 
 
@@ -35,9 +37,12 @@ export const Clip: React.FC<ClipProps> = ({
   className = '',
   enableSelection = false,
   onSeek,
+  onViewportChange,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [laneW, setLaneW] = useState<number>(0);
+  const [isCoarse, setIsCoarse] = useState<boolean>(false);
   const binCount = 512;
   const [bipolarPeaks, setBipolarPeaks] = useState<BipolarPeaks | null>(() =>
     readPeaks(clip.url, 512, clip.offset, clip.duration)
@@ -80,6 +85,46 @@ export const Clip: React.FC<ClipProps> = ({
   const zoomFactor = Math.max(1, Math.min(8, effectiveSculpt.zoom ?? 1));
   const panOffset = Math.max(0, Math.min(Math.max(0, 1 - 1 / zoomFactor), effectiveSculpt.panOffset ?? 0));
   const isSculpted = useMemo(() => !isIdentityWaveSculpt(effectiveSculpt), [effectiveSculpt]);
+
+  useEffect(() => {
+    onViewportChange?.({ zoomFactor, viewOffset: panOffset });
+  }, [zoomFactor, panOffset, onViewportChange]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia?.('(pointer: coarse)');
+    if (mq) {
+      setIsCoarse(mq.matches);
+      const onChange = (ev: MediaQueryListEvent) => setIsCoarse(ev.matches);
+      mq.addEventListener?.('change', onChange);
+      return () => mq.removeEventListener?.('change', onChange);
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const nextW = el.getBoundingClientRect().width;
+      if (nextW > 0) {
+        setLaneW((prev) => (Math.abs(prev - nextW) > 1 ? nextW : prev));
+      }
+    };
+    const schedule = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(measure);
+      }
+    };
+    schedule();
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, []);
 
   const displayPeaks = useMemo(() => {
     if (!bipolarPeaks) return null;
@@ -587,7 +632,7 @@ export const Clip: React.FC<ClipProps> = ({
   const seekAndPlayAtSec = useCallback(
     (targetSec: number) => {
       const clampedSec = Math.max(0, Math.min(effectiveDuration, targetSec));
-      setPlayhead(clampedSec);
+      setPlayhead(clampedSec, true);
       if (onSeek) {
         onSeek(clampedSec);
         return;
@@ -1287,21 +1332,11 @@ export const Clip: React.FC<ClipProps> = ({
       0,
       Math.min(effectiveDuration, (clip.startTime || 0) + xRatio * (clip.duration || effectiveDuration))
     );
-    let effectiveMode = mode;
-    if (rect.width > 0 && mode !== 'pan') {
-      const selStartX = ratioToLocalX(clipRatioSelection.start, rect.width);
-      const selEndX = ratioToLocalX(clipRatioSelection.end, rect.width);
-      const selWidthPx = Math.max(0, selEndX - selStartX);
-      const edgeZonePx = Math.min(10, Math.max(3, selWidthPx * 0.2));
-      if (localX > selStartX + edgeZonePx && localX < selEndX - edgeZonePx) {
-        effectiveMode = 'pan';
-      }
-    }
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {}
     clipRangeDragRef.current = {
-      mode: effectiveMode,
+      mode,
       x: event.clientX,
       selection: clipRatioSelection,
       width: Math.max(1, rect.width * zoomFactor),
@@ -1380,25 +1415,47 @@ export const Clip: React.FC<ClipProps> = ({
         if (endPct < 0 || startPct > 100) return null;
         const clampedStart = Math.max(0, Math.min(100, startPct));
         const clampedEnd = Math.max(clampedStart, Math.min(100, endPct));
+        const handleW = isCoarse ? 34 : 14;
+        const layout = laneW > 0
+          ? computeRangeHandleLayout((clampedStart / 100) * laneW, (clampedEnd / 100) * laneW, laneW, handleW)
+          : null;
         return (
           <div className="waveform-selection">
             {(['start', 'end', 'pan'] as const).map((mode) => {
               if (mode === 'start' && (startPct < -2 || startPct > 102)) return null;
               if (mode === 'end' && (endPct < -2 || endPct > 102)) return null;
+              const rangeStyle: React.CSSProperties = layout
+                ? mode === 'start'
+                  ? ({
+                      left: `${layout.startLeft}px`,
+                      width: `${layout.startWidth}px`,
+                      '--line-offset': `${layout.startLineOffset}px`,
+                    } as React.CSSProperties)
+                  : mode === 'end'
+                    ? ({
+                        left: `${layout.endLeft}px`,
+                        width: `${layout.endWidth}px`,
+                        '--line-offset': `${layout.endLineOffset}px`,
+                      } as React.CSSProperties)
+                    : ({
+                        left: `${layout.panLeft}px`,
+                        width: `${layout.panWidth}px`,
+                      } as React.CSSProperties)
+                : mode === 'pan'
+                  ? ({
+                      '--range-left': `${clampedStart}%`,
+                      '--range-width': `${clampedEnd - clampedStart}%`,
+                    } as React.CSSProperties)
+                  : ({
+                      '--range-left': `${mode === 'end' ? clampedEnd : clampedStart}%`,
+                    } as React.CSSProperties);
               return (
                 <button
                   key={mode}
                   type="button"
-                  className={`waveform-range ${mode}`}
+                  className={`waveform-range ${mode}${layout?.flippedOutward && mode !== 'pan' ? ' is-outward' : ''}`}
                   aria-label={mode === 'pan' ? 'Move selection' : `Selection ${mode}`}
-                  style={
-                    {
-                      '--range-left': `${mode === 'end' ? clampedEnd : clampedStart}%`,
-                      ...(mode === 'pan'
-                        ? { '--range-width': `${clampedEnd - clampedStart}%` }
-                        : {}),
-                    } as React.CSSProperties
-                  }
+                  style={rangeStyle}
                   onPointerDown={(event) => handleClipRangeDown(event, mode)}
                   onPointerMove={handleClipRangeMove}
                   onPointerUp={handleClipRangeUp}
