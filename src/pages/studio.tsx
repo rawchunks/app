@@ -444,11 +444,34 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     return () => ro.disconnect();
   }, [mobilePocket]);
   useEffect(() => {
-    uploadedVoice.current = null;
-    setUploadedVoiceId(null);
-    setSelectedVoiceId('');
-    setUseVoice(false);
-  }, [readAddress]);
+    scopeRef.current++;
+    return () => {
+      scopeRef.current++;
+      for (const ctrl of generationStreamsRef.current.values()) ctrl.abort();
+      generationStreamsRef.current.clear();
+      activeGenerationsRef.current = 0;
+      vibeAbortRef.current?.abort();
+      coverAbortRef.current?.abort();
+      coverAbortRef.current = null;
+      if (vibeAudioRecRef.current) {
+        window.clearInterval(vibeAudioRecRef.current.timer);
+        try {
+          vibeAudioRecRef.current.processor.disconnect();
+          vibeAudioRecRef.current.source.disconnect();
+        } catch {
+          // ignore
+        }
+        vibeAudioRecRef.current.stream.getTracks().forEach((t) => t.stop());
+        void vibeAudioRecRef.current.ctx.close().catch(() => { });
+        vibeAudioRecRef.current = null;
+      }
+      if (vibeAudioPlayerRef.current) {
+        vibeAudioPlayerRef.current.pause();
+        vibeAudioPlayerRef.current = null;
+      }
+      store.setGenerating(false);
+    };
+  }, [userAddr]);
 
   const { toggle: togglePublic, pending: publicPending } = usePublic();
 
@@ -471,6 +494,120 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       })
       .catch((err) => console.error('Failed to fetch albums:', err));
   }, [readAddress]);
+  useEffect(() => {
+    uploadedVoice.current = null;
+    setUploadedVoiceId(null);
+    setSelectedVoiceId('');
+    setUseVoice(false);
+  }, [readAddress]);
+
+  useEffect(() => {
+    if (!readAddress) return;
+    const pending = readPendingGenerations(readAddress);
+    if (!pending.length) return;
+    const scope = scopeRef.current;
+    for (const batch of pending) {
+      if (generationStreamsRef.current.has(batch.taskId)) continue;
+      const existingTracks = store.getState().tracks;
+      const missingPlaceholders = batch.placeholders.filter(
+        (p) => !existingTracks.some((t) => t.id === p.id || (t.batchId === batch.taskId && t.song.id === p.song.id))
+      );
+      if (missingPlaceholders.length > 0) {
+        store.addTracks(missingPlaceholders);
+      }
+      const controller = new AbortController();
+      generationStreamsRef.current.set(batch.taskId, controller);
+      beginGeneration();
+      let settled = false;
+      void (async () => {
+        try {
+          await watch(
+            `/api/generation/events/${encodeURIComponent(batch.taskId)}?songId=${encodeURIComponent(batch.songId)}`,
+            controller.signal,
+            async (result) => {
+              if (scope !== scopeRef.current) return true;
+              if (!result.status) return false;
+              if (result.status === 'ready') {
+                settled = true;
+                writePendingGenerations(readAddress, readPendingGenerations(readAddress).filter((item) => item.taskId !== batch.taskId));
+                const returnedSongs: Array<{ id: string; variation: 1 | 2; title: string; url: string; duration?: number }> =
+                  Array.isArray(result.songs) && result.songs.length
+                    ? result.songs
+                    : Array.isArray(result.audioUrls)
+                      ? result.audioUrls.map((url: string, idx: number) => ({
+                        id: idx === 0 ? result.songAId : result.songBId,
+                        variation: (idx + 1) as 1 | 2,
+                        title: batch.pairSlots[idx]?.title || `${batch.baseTitle} (#${idx + 1})`,
+                        url,
+                        duration: result.durations?.[idx],
+                      }))
+                      : [];
+                if (!returnedSongs.length || returnedSongs.some((item) => !item.id || typeof item.url !== 'string' || !item.url)) {
+                  throw new Error('Generation returned no audio');
+                }
+                const finalizedSongs: Song[] = [];
+                for (let index = 0; index < returnedSongs.length; index++) {
+                  const item = returnedSongs[index];
+                  const targetPlaceholder = batch.placeholders[index];
+                  const song: Song = {
+                    ...(targetPlaceholder?.song ?? batch.placeholders[0].song),
+                    id: item.id,
+                    url: item.url,
+                    duration: item.duration ?? result.durations?.[index],
+                    title: item.title || `${batch.baseTitle} (#${index + 1})`,
+                    image: batch.resolvedTrackCover || targetPlaceholder?.song.image || '',
+                    album_ids: batch.genAlbumId ? [batch.genAlbumId] : [],
+                  };
+                  store.addSong(song);
+                  finalizedSongs.push(song);
+                  if (targetPlaceholder) {
+                    store.updateTrack(targetPlaceholder.id, { status: 'ready', progress: 100, song });
+                  }
+                }
+                const cached = readSongs(readAddress) ?? [];
+                const nextSongs = [...finalizedSongs, ...cached.filter((s) => !finalizedSongs.some((done) => done.id === s.id))];
+                writeSongs(nextSongs, readAddress);
+                const canon = canonicalAddress(readAddress);
+                if (canon) {
+                  queryClient.setQueriesData<Song[]>({ queryKey: ['songs', 'creator', canon] }, () => nextSongs);
+                  void queryClient.invalidateQueries({ queryKey: ['songs', 'creator', canon] });
+                }
+                toast.success(`${batch.baseTitle} ready`);
+                return true;
+              } else if (result.status === 'error') {
+                settled = true;
+                writePendingGenerations(readAddress, readPendingGenerations(readAddress).filter((item) => item.taskId !== batch.taskId));
+                throw new Error(result.error || 'Generation failed');
+              } else {
+                for (const p of batch.placeholders) {
+                  store.updateTrack(p.id, { progress: result.progress ?? 0 });
+                }
+              }
+              return false;
+            },
+            { userAddress: readAddress }
+          );
+        } catch (error) {
+          if (scope !== scopeRef.current || controller.signal.aborted) return;
+          settled = true;
+          writePendingGenerations(readAddress, readPendingGenerations(readAddress).filter((item) => item.taskId !== batch.taskId));
+          for (const p of batch.placeholders) {
+            store.updateTrack(p.id, { status: 'error', progress: 0 });
+          }
+          toast.error(error instanceof Error ? error.message : 'Could not resume generation');
+        } finally {
+          if (generationStreamsRef.current.get(batch.taskId) === controller) {
+            generationStreamsRef.current.delete(batch.taskId);
+          }
+          endGeneration();
+          if (settled) {
+            void refreshSession().catch(() => { });
+            void refreshCredits().catch(() => { });
+          }
+        }
+      })();
+    }
+  }, [readAddress, queryClient, refreshSession, refreshCredits]);
 
   const allSelectedTags = [
     ...activeGenres,
@@ -484,13 +621,47 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     setActiveModal('tags');
   };
 
-  const handleGenerateCover = async (retry = false) => {
-    const coverPromptSeed = prompt.trim() || lyrics.trim().slice(0, 200) || title.trim();
-    if (!coverPromptSeed) {
-      toast.error('Enter a prompt or lyrics first to generate cover');
+  const requestCoverArt = async (
+    context: {
+      title: string;
+      prompt: string;
+      lyrics: string;
+      instrumental: boolean;
+      genres: string[];
+      production: string[];
+      mood: string[];
+      vocal: string[];
+    },
+    opts: { silent?: boolean; retry?: boolean; userAddress?: string } = {},
+  ) => {
+    const cleanPrompt = context.prompt.trim();
+    const cleanLyrics = !context.instrumental ? context.lyrics.trim() : '';
+    const cleanTitle = context.title.trim();
+    const contextTags = [
+      ...context.genres,
+      ...context.production,
+      ...context.mood,
+      ...(context.instrumental ? [] : context.vocal),
+    ];
+    if (!cleanPrompt && !cleanLyrics && !cleanTitle && contextTags.length === 0) {
+      if (!opts.silent) {
+        toast.error('Enter a prompt, title, lyrics, or tags first to generate cover');
+      }
       return;
     }
-    if (!await openGate({ steps: ['login', 'funding'] })) return;
+
+    if (!opts.silent) {
+      const wasLoggedIn = Boolean(addressRef.current);
+      if (!await openGate({ steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'] })) return;
+    }
+    const activeAddr = opts.userAddress || addressRef.current;
+    if (!activeAddr) return;
+
+    coverAbortRef.current?.abort();
+    const controller = new AbortController();
+    coverAbortRef.current = controller;
+    const reqId = ++coverReqIdRef.current;
+
     pendingCoverSongIdsRef.current.clear();
     latestCoverUrlRef.current = null;
     setIsGeneratingCover(true);
@@ -498,27 +669,60 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       const res = await api.fetch('/api/generation/cover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        userAddress: activeAddr,
+        signal: controller.signal,
         body: JSON.stringify({
-          prompt: coverPromptSeed,
-          title: title.trim() || undefined,
-          style: allSelectedTags.length ? allSelectedTags.join(', ') : undefined,
+          title: cleanTitle || undefined,
+          prompt: cleanPrompt || undefined,
+          lyrics: cleanLyrics || undefined,
+          genres: context.genres,
+          production: context.production,
+          mood: context.mood,
+          vocal: context.instrumental ? [] : context.vocal,
         }),
       });
+      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
       if (res.status === 402) {
-        void openGate({ steps: ['login', 'funding'], reason: 'Session budget exhausted' })
-          .then(ready => { if (ready && !retry) void handleGenerateCover(true); });
+        if (!opts.silent) {
+          void openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })
+            .then(ready => { if (ready && !opts.retry && reqId === coverReqIdRef.current) void requestCoverArt(context, { ...opts, retry: true }); });
+        }
         return;
       }
       const data = await res.json();
+      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
       if (!res.ok) throw new Error(data.error || 'Failed to generate cover');
       applyResolvedCover(data.imageUrl);
-      toast.success('Cover generated');
+      if (!opts.silent) {
+        toast.success('Cover generated');
+      }
     } catch (err: any) {
-      toast.error(err.message || 'Error generating cover');
+      if (err?.name === 'AbortError' || reqId !== coverReqIdRef.current) return;
+      if (!opts.silent) {
+        toast.error(err.message || 'Error generating cover');
+      }
     } finally {
-      setIsGeneratingCover(false);
+      if (reqId === coverReqIdRef.current) {
+        setIsGeneratingCover(false);
+        if (coverAbortRef.current === controller) coverAbortRef.current = null;
+      }
     }
   };
+
+  const handleGenerateCover = async (retry = false) =>
+    requestCoverArt(
+      {
+        title,
+        prompt,
+        lyrics,
+        instrumental,
+        genres: activeGenres,
+        production: activeProduction,
+        mood: activeMoods,
+        vocal: activeVocals,
+      },
+      { retry },
+    );
 
   const handleCreateAlbum = async () => {
     if (!userAddr) {
