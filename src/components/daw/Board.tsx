@@ -846,6 +846,7 @@ export const Board: React.FC<BoardProps> = ({
           <Sparkles size={12} />
           <span>AI LAYER</span>
         </button>
+        <hr className="board-add-menu-divider" />
         <button
           type="button"
           role="menuitem"
@@ -870,6 +871,7 @@ export const Board: React.FC<BoardProps> = ({
           <Drum size={12} />
           <span>DRUM SEQ</span>
         </button>
+        <hr className="board-add-menu-divider" />
         <button
           type="button"
           role="menuitem"
@@ -892,7 +894,7 @@ export const Board: React.FC<BoardProps> = ({
           }}
         >
           <Code size={12} />
-          <span>LIVE CODE</span>
+          <span>PATTERN CODE</span>
         </button>
       </Popover>
     </div>
@@ -1134,12 +1136,23 @@ export const Board: React.FC<BoardProps> = ({
     );
   };
 
-  const renderMasterExtractedSelector = () => {
+  const renderMasterExtractedSelector = (part: 'box' | 'hud') => {
     if (focusItem.kind !== 'master' || !activeExtractedTake) return null;
     const { start, end, overlayTrack, clip } = getExtractedTakeInterval(activeExtractedTake);
     const safeDur = Math.max(totalDuration, 1);
-    const leftPct = Math.max(0, Math.min(99, (start / safeDur) * 100));
-    const widthPct = Math.max(1, Math.min(100 - leftPct, ((end - start) / safeDur) * 100));
+    const startRatio = start / safeDur;
+    const endRatio = end / safeDur;
+    const isZoomed = laneViewport.zoomFactor > 1.001;
+    const rawLeftPct = isZoomed
+      ? (startRatio - laneViewport.viewOffset) * laneViewport.zoomFactor * 100
+      : Math.max(0, Math.min(99, startRatio * 100));
+    const rawRightPct = isZoomed
+      ? (endRatio - laneViewport.viewOffset) * laneViewport.zoomFactor * 100
+      : Math.min(100, endRatio * 100);
+    const leftPct = isZoomed ? Math.max(0, Math.min(100, rawLeftPct)) : rawLeftPct;
+    const widthPct = isZoomed
+      ? Math.max(0, Math.min(100, rawRightPct) - leftPct)
+      : Math.max(1, Math.min(100 - leftPct, ((end - start) / safeDur) * 100));
     const isTakeColored = Boolean(overlayTrack && !overlayTrack.muted);
     const originalEnabled = !isRangeCoveredByIntervals(originals, start, end);
     const overlappingTakes = allExtractedTakes.filter((t) => {
@@ -1166,125 +1179,139 @@ export const Board: React.FC<BoardProps> = ({
         }
         : undefined);
 
-    const selectorHudR = Math.max(0, Math.min(1, (leftPct + widthPct * 0.5) / 100));
+    if (part === 'box') {
+      if (isZoomed && (rawRightPct < 0 || rawLeftPct > 100 || widthPct <= 0)) return null;
+      return (
+        <div
+          className={`board-sc-selector ${isTakeColored ? 'is-colored' : 'is-uncolored'}`}
+          style={
+            {
+              left: `${leftPct}%`,
+              width: `${widthPct}%`,
+              '--start-pct': `${leftPct}%`,
+              '--width-pct': `${widthPct}%`,
+              '--track-color': selectorColor,
+            } as React.CSSProperties
+          }
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="board-sc-selector-region"
+            aria-label={`Region selector for Take #${activeExtractedTake.take_number}`}
+            aria-pressed={isTakeColored}
+            onPointerDown={(event) => {
+              if (event.button !== 0 || pendingTake || !overlayTrack || !clip) return;
+              event.stopPropagation();
+              didDrag.current = false;
+              const width =
+                event.currentTarget.closest('.board-track-lane')?.getBoundingClientRect().width || 300;
+              const origins = overlayTrack.clips.map((partClip) => partClip.origin ?? partClip.startTime);
+              const curShift = clip.startTime - (clip.origin ?? clip.startTime);
+              dragging.current = {
+                id: overlayTrack.id,
+                x: event.clientX,
+                shift: curShift,
+                width,
+                baseDuration: totalDuration,
+                minimum: -Math.min(...origins),
+                maximum: Math.max(totalDuration, 300),
+                current: curShift,
+              };
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!overlayTrack) return;
+              const state = dragging.current;
+              if (
+                !state ||
+                state.id !== overlayTrack.id ||
+                (Math.abs(event.clientX - state.x) < 3 && !didDrag.current)
+              )
+                return;
+              didDrag.current = true;
+              state.current = Math.max(
+                state.minimum,
+                Math.min(
+                  state.maximum,
+                  state.shift + ((event.clientX - state.x) / state.width) * state.baseDuration
+                )
+              );
+              setDrag({ id: state.id, shift: state.current });
+            }}
+            onPointerUp={(event) => {
+              if (!overlayTrack) return;
+              const state = dragging.current;
+              dragging.current = null;
+              setDrag(null);
+              if (didDrag.current && state) {
+                event.stopPropagation();
+                void moveTake(overlayTrack.id, state.current);
+                onSelectTrack('master');
+              }
+            }}
+            onPointerCancel={() => {
+              dragging.current = null;
+              setDrag(null);
+            }}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (didDrag.current) {
+                didDrag.current = false;
+                return;
+              }
+              onSelectTrack('master');
+              setActiveExtractedTakeId(activeExtractedTake.id);
+              if (!overlayTrack) {
+                void toggleTake(activeExtractedTake.id);
+              } else {
+                const nextMuted = !overlayTrack.muted;
+                updateTrackMixer(overlayTrack.id, { muted: nextMuted });
+                if (nextMuted && !originalEnabled) {
+                  toggleOriginal({ start, end });
+                }
+                if (isMasterPlaying) {
+                  const nextLayerIds = [
+                    ...(originalEnabled || nextMuted ? ['master'] : []),
+                    ...(!nextMuted ? [overlayTrack.id] : []),
+                  ];
+                  dawEngine.updateAuditionLayers(nextLayerIds);
+                }
+              }
+            }}
+          >
+            {selectorClip && (
+              <div className="board-overlay-wave">
+                <Clip clip={selectorClip} color={selectorColor} />
+              </div>
+            )}
+            <span className="board-sc-selector-badge">
+              #TK{activeExtractedTake.take_number}
+            </span>
+          </button>
+        </div>
+      );
+    }
+
+    const hudPad = laneWidth > 0 && laneWidth <= 640 ? 4 : 8;
+    const hudPos = computeClampedHudPosition(
+      startRatio,
+      endRatio,
+      laneWidth,
+      selectorHudWidth || 220,
+      hudPad,
+      laneViewport
+    );
+    if (laneWidth > 0 && !hudPos.visible) return null;
 
     return (
-      <>
       <div
-        className={`board-sc-selector ${isTakeColored ? 'is-colored' : 'is-uncolored'}`}
-        style={
-          {
-            left: `${leftPct}%`,
-            width: `${widthPct}%`,
-            '--start-pct': `${leftPct}%`,
-            '--width-pct': `${widthPct}%`,
-            '--track-color': selectorColor,
-          } as React.CSSProperties
-        }
-        onClick={(e) => e.stopPropagation()}
-      >
-        <button
-          type="button"
-          className="board-sc-selector-region"
-          aria-label={`Region selector for Take #${activeExtractedTake.take_number}`}
-          aria-pressed={isTakeColored}
-          onPointerDown={(event) => {
-            if (event.button !== 0 || pendingTake || !overlayTrack || !clip) return;
-            event.stopPropagation();
-            didDrag.current = false;
-            const width =
-              event.currentTarget.closest('.board-track-lane')?.getBoundingClientRect().width || 300;
-            const origins = overlayTrack.clips.map((part) => part.origin ?? part.startTime);
-            const curShift = clip.startTime - (clip.origin ?? clip.startTime);
-            dragging.current = {
-              id: overlayTrack.id,
-              x: event.clientX,
-              shift: curShift,
-              width,
-              baseDuration: totalDuration,
-              minimum: -Math.min(...origins),
-              maximum: Math.max(totalDuration, 300),
-              current: curShift,
-            };
-            event.currentTarget.setPointerCapture(event.pointerId);
-          }}
-          onPointerMove={(event) => {
-            if (!overlayTrack) return;
-            const state = dragging.current;
-            if (
-              !state ||
-              state.id !== overlayTrack.id ||
-              (Math.abs(event.clientX - state.x) < 3 && !didDrag.current)
-            )
-              return;
-            didDrag.current = true;
-            state.current = Math.max(
-              state.minimum,
-              Math.min(
-                state.maximum,
-                state.shift + ((event.clientX - state.x) / state.width) * state.baseDuration
-              )
-            );
-            setDrag({ id: state.id, shift: state.current });
-          }}
-          onPointerUp={(event) => {
-            if (!overlayTrack) return;
-            const state = dragging.current;
-            dragging.current = null;
-            setDrag(null);
-            if (didDrag.current && state) {
-              event.stopPropagation();
-              void moveTake(overlayTrack.id, state.current);
-              onSelectTrack('master');
-            }
-          }}
-          onPointerCancel={() => {
-            dragging.current = null;
-            setDrag(null);
-          }}
-          onClick={(event) => {
-            event.stopPropagation();
-            if (didDrag.current) {
-              didDrag.current = false;
-              return;
-            }
-            onSelectTrack('master');
-            setActiveExtractedTakeId(activeExtractedTake.id);
-            if (!overlayTrack) {
-              void toggleTake(activeExtractedTake.id);
-            } else {
-              const nextMuted = !overlayTrack.muted;
-              updateTrackMixer(overlayTrack.id, { muted: nextMuted });
-              if (nextMuted && !originalEnabled) {
-                toggleOriginal({ start, end });
-              }
-              if (isMasterPlaying) {
-                const nextLayerIds = [
-                  ...(originalEnabled || nextMuted ? ['master'] : []),
-                  ...(!nextMuted ? [overlayTrack.id] : []),
-                ];
-                dawEngine.updateAuditionLayers(nextLayerIds);
-              }
-            }
-          }}
-        >
-          {selectorClip && (
-            <div className="board-overlay-wave">
-              <Clip clip={selectorClip} color={selectorColor} />
-            </div>
-          )}
-          <span className="board-sc-selector-badge">
-            #TK{activeExtractedTake.take_number}
-          </span>
-        </button>
-      </div>
-
-      {/* Continuous viewport-clamped Controller HUD positioned against full lane width */}
-      <div
+        ref={selectorHudRef}
         className="board-sc-selector-hud"
+        data-multi-takes={allExtractedTakes.length > 2 ? 'true' : undefined}
         style={
           {
-            '--hud-r': String(selectorHudR),
+            left: `${hudPos.leftPx}px`,
             '--track-color': selectorColor,
           } as React.CSSProperties
         }
@@ -1293,22 +1320,62 @@ export const Board: React.FC<BoardProps> = ({
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
       >
-          <div data-guide="board.take-comparison" data-guide-entity={activeExtractedTake?.id} className="board-overlay-player">
+        <div data-guide="board.take-comparison" data-guide-entity={activeExtractedTake?.id} className="board-overlay-player">
+          <Tooltip
+            title={isMasterPlaying ? 'Stop section' : 'Play section'}
+            description={`Play [${formatTime(start).slice(0, 5)} – ${formatTime(end).slice(0, 5)}] with selected ORG / TK#${activeExtractedTake.take_number} layers`}
+          >
+            <button
+              type="button"
+              className={`board-sc-hud-btn play ${isMasterPlaying ? 'active playing' : ''}`}
+              aria-label={`Play selected audio for Take #${activeExtractedTake.take_number}`}
+              onClick={async () => {
+                if (isMasterPlaying) {
+                  dawEngine.pauseTransport();
+                  return;
+                }
+                let activeIds = [...overlappingActiveIds];
+                if (!originalEnabled && activeIds.length === 0) {
+                  if (!overlayTrack) {
+                    await toggleTake(activeExtractedTake.id);
+                  } else {
+                    updateTrackMixer(overlayTrack.id, { muted: false });
+                  }
+                  activeIds = [activeExtractedTake.id];
+                }
+                const layerIds = [
+                  ...(originalEnabled ? ['master'] : []),
+                  ...activeIds,
+                ];
+                const finalLayers = layerIds.length > 0 ? layerIds : ['master'];
+                void dawEngine
+                  .auditionLayer(finalLayers, start, end)
+                  .catch((error) =>
+                    toast.error(
+                      error instanceof Error ? error.message : 'Could not play the section'
+                    )
+                  );
+              }}
+            >
+              {isMasterPlaying ? <Square size={10} /> : <Play size={10} />}
+            </button>
+          </Tooltip>
+
+          <div className="board-overlay-choices">
             <Tooltip
-              title={isMasterPlaying ? 'Stop section' : 'Play section'}
-              description={`Play [${formatTime(start).slice(0, 5)} – ${formatTime(end).slice(0, 5)}] with selected ORG / TK#${activeExtractedTake.take_number} layers`}
+              title="Original Master"
+              description="Include or silence the original Master recording in this section"
             >
               <button
                 type="button"
-                className={`board-sc-hud-btn play ${isMasterPlaying ? 'active playing' : ''}`}
-                aria-label={`Play selected audio for Take #${activeExtractedTake.take_number}`}
+                className={`board-sc-choice-btn org ${originalEnabled ? 'active' : ''}`}
+                aria-label={`Original audio for Take #${activeExtractedTake.take_number}`}
+                aria-pressed={originalEnabled}
                 onClick={async () => {
-                  if (isMasterPlaying) {
-                    dawEngine.pauseTransport();
-                    return;
-                  }
+                  const nextOriginal = !originalEnabled;
+                  toggleOriginal({ start, end });
                   let activeIds = [...overlappingActiveIds];
-                  if (!originalEnabled && activeIds.length === 0) {
+                  if (!nextOriginal && activeIds.length === 0) {
                     if (!overlayTrack) {
                       await toggleTake(activeExtractedTake.id);
                     } else {
@@ -1316,182 +1383,218 @@ export const Board: React.FC<BoardProps> = ({
                     }
                     activeIds = [activeExtractedTake.id];
                   }
-                  const layerIds = [
-                    ...(originalEnabled ? ['master'] : []),
-                    ...activeIds,
-                  ];
-                  const finalLayers = layerIds.length > 0 ? layerIds : ['master'];
-                  void dawEngine
-                    .auditionLayer(finalLayers, start, end)
-                    .catch((error) =>
-                      toast.error(
-                        error instanceof Error ? error.message : 'Could not play the section'
-                      )
-                    );
+                  if (isMasterPlaying) {
+                    const nextLayers = [
+                      ...(nextOriginal ? ['master'] : []),
+                      ...activeIds,
+                    ];
+                    if (nextLayers.length > 0) {
+                      dawEngine.updateAuditionLayers(nextLayers);
+                    }
+                  }
                 }}
               >
-                {isMasterPlaying ? <Square size={10} /> : <Play size={10} />}
+                ORG
               </button>
             </Tooltip>
 
-            <div className="board-overlay-choices">
-              <Tooltip
-                title="Original Master"
-                description="Include or silence the original Master recording in this section"
-              >
-                <button
-                  type="button"
-                  className={`board-sc-choice-btn org ${originalEnabled ? 'active' : ''}`}
-                  aria-label={`Original audio for Take #${activeExtractedTake.take_number}`}
-                  aria-pressed={originalEnabled}
-                  onClick={async () => {
-                    const nextOriginal = !originalEnabled;
-                    toggleOriginal({ start, end });
-                    let activeIds = [...overlappingActiveIds];
-                    if (!nextOriginal && activeIds.length === 0) {
-                      if (!overlayTrack) {
-                        await toggleTake(activeExtractedTake.id);
-                      } else {
-                        updateTrackMixer(overlayTrack.id, { muted: false });
-                      }
-                      activeIds = [activeExtractedTake.id];
-                    }
-                    if (isMasterPlaying) {
-                      const nextLayers = [
-                        ...(nextOriginal ? ['master'] : []),
-                        ...activeIds,
-                      ];
-                      if (nextLayers.length > 0) {
-                        dawEngine.updateAuditionLayers(nextLayers);
-                      }
-                    }
-                  }}
+            {overlappingTakes.map((choiceTake) => {
+              const choiceOverlay = tracks.find(
+                (t) => t.id === choiceTake.id && t.activeTakeId === choiceTake.id
+              );
+              const isChoiceActive = Boolean(choiceOverlay && !choiceOverlay.muted);
+              const isCurrentChoice = choiceTake.id === activeExtractedTake.id;
+              return (
+                <Tooltip
+                  key={choiceTake.id}
+                  title={`Take #${choiceTake.take_number}`}
+                  description={`Mount or mute Take #${choiceTake.take_number} on Master`}
                 >
-                  ORG
-                </button>
-              </Tooltip>
-
-              {overlappingTakes.map((choiceTake) => {
-                const choiceOverlay = tracks.find(
-                  (t) => t.id === choiceTake.id && t.activeTakeId === choiceTake.id
-                );
-                const isChoiceActive = Boolean(choiceOverlay && !choiceOverlay.muted);
-                return (
-                  <Tooltip
-                    key={choiceTake.id}
-                    title={`Take #${choiceTake.take_number}`}
-                    description={`Mount or mute Take #${choiceTake.take_number} on Master`}
-                  >
-                    <button
-                      type="button"
-                      className={`board-sc-choice-btn tk ${isChoiceActive ? 'active' : ''}`}
-                      aria-label={`Take #${choiceTake.take_number} audio`}
-                      aria-pressed={isChoiceActive}
-                      onClick={async () => {
-                        setActiveExtractedTakeId(choiceTake.id);
-                        if (!choiceOverlay) {
-                          await toggleTake(choiceTake.id);
-                          if (isMasterPlaying) {
-                            const latestOriginals = useDawStore.getState().originals;
-                            const nextOrigOn = !isRangeCoveredByIntervals(latestOriginals, start, end);
-                            const nextIds = Array.from(new Set([...overlappingActiveIds, choiceTake.id]));
-                            dawEngine.updateAuditionLayers([
-                              ...(nextOrigOn ? ['master'] : []),
-                              ...nextIds,
-                            ]);
-                          }
-                        } else {
-                          const nextMuted = !choiceOverlay.muted;
-                          updateTrackMixer(choiceOverlay.id, { muted: nextMuted });
-                          const nextIds = nextMuted
-                            ? overlappingActiveIds.filter((id) => id !== choiceOverlay.id)
-                            : Array.from(new Set([...overlappingActiveIds, choiceOverlay.id]));
-                          let nextOriginal = originalEnabled;
-                          if (nextMuted && nextIds.length === 0 && !originalEnabled) {
-                            toggleOriginal({ start, end });
-                            nextOriginal = true;
-                          }
-                          if (isMasterPlaying) {
-                            const nextLayers = [
-                              ...(nextOriginal ? ['master'] : []),
-                              ...nextIds,
-                            ];
-                            if (nextLayers.length > 0) {
-                              dawEngine.updateAuditionLayers(nextLayers);
-                            }
+                  <button
+                    type="button"
+                    className={`board-sc-choice-btn tk ${isChoiceActive ? 'active' : ''} ${!isCurrentChoice && allExtractedTakes.length > 2 ? 'board-sc-choice-extra' : ''}`}
+                    aria-label={`Take #${choiceTake.take_number} audio`}
+                    aria-pressed={isChoiceActive}
+                    onClick={async () => {
+                      setActiveExtractedTakeId(choiceTake.id);
+                      if (!choiceOverlay) {
+                        await toggleTake(choiceTake.id);
+                        if (isMasterPlaying) {
+                          const latestOriginals = useDawStore.getState().originals;
+                          const nextOrigOn = !isRangeCoveredByIntervals(latestOriginals, start, end);
+                          const nextIds = Array.from(new Set([...overlappingActiveIds, choiceTake.id]));
+                          dawEngine.updateAuditionLayers([
+                            ...(nextOrigOn ? ['master'] : []),
+                            ...nextIds,
+                          ]);
+                        }
+                      } else {
+                        const nextMuted = !choiceOverlay.muted;
+                        updateTrackMixer(choiceOverlay.id, { muted: nextMuted });
+                        const nextIds = nextMuted
+                          ? overlappingActiveIds.filter((id) => id !== choiceOverlay.id)
+                          : Array.from(new Set([...overlappingActiveIds, choiceOverlay.id]));
+                        let nextOriginal = originalEnabled;
+                        if (nextMuted && nextIds.length === 0 && !originalEnabled) {
+                          toggleOriginal({ start, end });
+                          nextOriginal = true;
+                        }
+                        if (isMasterPlaying) {
+                          const nextLayers = [
+                            ...(nextOriginal ? ['master'] : []),
+                            ...nextIds,
+                          ];
+                          if (nextLayers.length > 0) {
+                            dawEngine.updateAuditionLayers(nextLayers);
                           }
                         }
-                      }}
-                    >
-                      TK#{choiceTake.take_number}
-                    </button>
-                  </Tooltip>
-                );
-              })}
-            </div>
+                      }
+                    }}
+                  >
+                    TK#{choiceTake.take_number}
+                  </button>
+                </Tooltip>
+              );
+            })}
+
+            {allExtractedTakes.length > 2 && (
+              <>
+                <button
+                  ref={takesSheetBtnRef}
+                  type="button"
+                  className="board-sc-choice-btn board-sc-takes-sheet-trigger"
+                  aria-label={`Switch extracted take (${allExtractedTakes.length} takes)`}
+                  aria-expanded={isTakesSheetOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setIsTakesSheetOpen((prev) => !prev)}
+                >
+                  <span>TAKES ({allExtractedTakes.length})</span>
+                  <ChevronDown size={11} />
+                </button>
+                <Popover
+                  open={isTakesSheetOpen}
+                  onClose={() => setIsTakesSheetOpen(false)}
+                  anchorRef={takesSheetBtnRef}
+                  placement="top"
+                  align="center"
+                  mobileSheet
+                  sheetTitle={`EXTRACTED TAKES (${allExtractedTakes.length})`}
+                  className="board-mobile-tools-sheet"
+                  role="menu"
+                  ariaLabel="Extracted takes selector"
+                >
+                  <div className="board-mobile-tools-list">
+                    {allExtractedTakes.map((tk) => {
+                      const tkRange = getExtractedTakeInterval(tk);
+                      const isMountedTk = Boolean(tkRange.overlayTrack && !tkRange.overlayTrack.muted);
+                      const isCurrentTk = tk.id === activeExtractedTake.id;
+                      return (
+                        <button
+                          key={tk.id}
+                          type="button"
+                          role="menuitem"
+                          className={`board-mobile-tool-item ${isCurrentTk ? 'active' : ''}`}
+                          onClick={() => {
+                            setActiveExtractedTakeId(tk.id);
+                            setSelection(null);
+                            onSelectTrack('master');
+                            if (!tkRange.overlayTrack) {
+                              void toggleTake(tk.id);
+                            } else if (tkRange.overlayTrack.muted) {
+                              updateTrackMixer(tkRange.overlayTrack.id, { muted: false });
+                            }
+                            setIsTakesSheetOpen(false);
+                          }}
+                        >
+                          <span className="board-take-sheet-badge">TK#{tk.take_number}</span>
+                          <span className="board-take-sheet-meta">
+                            {taskLabel(tk.task)} · {formatTime(tkRange.start).slice(0, 5)}–{formatTime(tkRange.end).slice(0, 5)}
+                          </span>
+                          {isMountedTk && <Check size={13} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </Popover>
+              </>
+            )}
           </div>
-
-          <Tooltip
-            title="Merge into Master"
-            description={
-              overlappingActiveIds.length > 1
-                ? `Merge ${overlappingActiveIds.length} selected layers${originalEnabled ? ' + ORG' : ''} into Master`
-                : `Merge selected layer${originalEnabled ? ' + ORG' : ''} into Master`
-            }
-          >
-            <button
-              type="button"
-              data-guide-entity={activeExtractedTake.id} className="board-sc-hud-btn merge"
-              data-guide="board.section-merge" aria-label={`Merge Take #${activeExtractedTake.take_number}`}
-              disabled={Boolean(pendingTake)}
-              onClick={async () => {
-                const latestTracks = useDawStore.getState().tracks;
-                let mergeIds = overlappingTakes
-                  .map((t) => latestTracks.find((tr) => tr.id === t.id && tr.activeTakeId === t.id))
-                  .filter((tr): tr is NonNullable<typeof tr> => Boolean(tr && !tr.muted && tr.mounted !== false))
-                  .map((tr) => tr.id);
-                if (mergeIds.length === 0 && !overlayTrack) {
-                  await toggleTake(activeExtractedTake.id);
-                  mergeIds = [activeExtractedTake.id];
-                }
-                if (mergeIds.length === 0) {
-                  toast.error('Select at least one layer to merge');
-                  return;
-                }
-                const mergedRanges = mergeIds.flatMap((id) => {
-                  const tr = useDawStore.getState().tracks.find((item) => item.id === id);
-                  if (tr?.clips.length) {
-                    return tr.clips.map((c) => ({ start: c.startTime, end: c.startTime + c.duration }));
-                  }
-                  return [{ start, end }];
-                });
-                const mergeRegion = {
-                  start: Math.min(start, ...mergedRanges.map((r) => r.start)),
-                  end: Math.max(end, ...mergedRanges.map((r) => r.end)),
-                };
-                await mergeTakes(mergeIds, mergeRegion);
-              }}
-            >
-              <Check size={11} />
-            </button>
-          </Tooltip>
-
-          <Tooltip
-            title="Delete Take"
-            description={`Discard Take #${activeExtractedTake.take_number}`}
-          >
-            <button
-              type="button"
-              className="board-sc-hud-btn delete"
-              aria-label={`Discard Take #${activeExtractedTake.take_number}`}
-              disabled={Boolean(pendingTake)}
-              onClick={() => void deleteTake(activeExtractedTake.id)}
-            >
-              <Trash2 size={11} />
-            </button>
-          </Tooltip>
         </div>
-      </>
+
+        <Tooltip
+          title="Merge into Master"
+          description={
+            overlappingActiveIds.length > 1
+              ? `Merge ${overlappingActiveIds.length} selected layers${originalEnabled ? ' + ORG' : ''} into Master`
+              : `Merge selected layer${originalEnabled ? ' + ORG' : ''} into Master`
+          }
+        >
+          <button
+            type="button"
+            data-guide-entity={activeExtractedTake.id} className="board-sc-hud-btn merge"
+            data-guide="board.section-merge" aria-label={`Merge Take #${activeExtractedTake.take_number}`}
+            disabled={Boolean(pendingTake)}
+            onClick={async () => {
+              const latestTracks = useDawStore.getState().tracks;
+              let mergeIds = overlappingTakes
+                .map((t) => latestTracks.find((tr) => tr.id === t.id && tr.activeTakeId === t.id))
+                .filter((tr): tr is NonNullable<typeof tr> => Boolean(tr && !tr.muted && tr.mounted !== false))
+                .map((tr) => tr.id);
+              if (mergeIds.length === 0 && !overlayTrack) {
+                await toggleTake(activeExtractedTake.id);
+                mergeIds = [activeExtractedTake.id];
+              }
+              if (mergeIds.length === 0) {
+                toast.error('Select at least one layer to merge');
+                return;
+              }
+              const mergedRanges = mergeIds.flatMap((id) => {
+                const tr = useDawStore.getState().tracks.find((item) => item.id === id);
+                if (tr?.clips.length) {
+                  return tr.clips.map((c) => ({ start: c.startTime, end: c.startTime + c.duration }));
+                }
+                return [{ start, end }];
+              });
+              const mergeRegion = {
+                start: Math.min(start, ...mergedRanges.map((r) => r.start)),
+                end: Math.max(end, ...mergedRanges.map((r) => r.end)),
+              };
+              await mergeTakes(mergeIds, mergeRegion);
+            }}
+          >
+            <Check size={11} />
+          </button>
+        </Tooltip>
+
+        <Tooltip
+          title="Delete Take"
+          description={`Discard Take #${activeExtractedTake.take_number}`}
+        >
+          <button
+            type="button"
+            className="board-sc-hud-btn delete"
+            aria-label={`Discard Take #${activeExtractedTake.take_number}`}
+            disabled={Boolean(pendingTake)}
+            onClick={() => void deleteTake(activeExtractedTake.id)}
+          >
+            <Trash2 size={11} />
+          </button>
+        </Tooltip>
+
+        <Tooltip title="Dismiss Take Controls" description="Hide take region controls">
+          <button
+            type="button"
+            className="board-sc-hud-btn clear"
+            aria-label={`Clear Take #${activeExtractedTake.take_number} controls`}
+            onClick={() => {
+              setActiveExtractedTakeId(false);
+              if (selectionMatchesTake) setSelection(null);
+            }}
+          >
+            <X size={11} />
+          </button>
+        </Tooltip>
+      </div>
     );
   };
 
@@ -1668,7 +1771,7 @@ export const Board: React.FC<BoardProps> = ({
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
         if (st && !st.moved && st.mode === 'pan') {
-          setPlayhead(st.originSec);
+          setPlayhead(st.originSec, true);
           if (trackId && trackId !== 'master') {
             onSelectTrack(trackId);
             dawEngine.auditionTrack(trackId, st.originSec);
@@ -1684,6 +1787,16 @@ export const Board: React.FC<BoardProps> = ({
       window.addEventListener('pointercancel', onUp);
     };
 
+    const handleW = isCoarse ? 34 : 14;
+    const layout = laneWidth > 0
+      ? computeRangeHandleLayout(
+        (selLeftPct / 100) * laneWidth,
+        ((selLeftPct + selWidthPct) / 100) * laneWidth,
+        laneWidth,
+        handleW
+      )
+      : null;
+
     return (
       <div
         className="waveform-selection board-universal-selection"
@@ -1697,8 +1810,16 @@ export const Board: React.FC<BoardProps> = ({
       >
         <button
           type="button"
-          className="waveform-range start"
-          style={{ '--range-left': `${selLeftPct}%` } as React.CSSProperties}
+          className={`waveform-range start${layout?.flippedOutward ? ' is-outward' : ''}`}
+          style={
+            layout
+              ? ({
+                left: `${layout.startLeft}px`,
+                width: `${layout.startWidth}px`,
+                '--line-offset': `${layout.startLineOffset}px`,
+              } as React.CSSProperties)
+              : ({ '--range-left': `${selLeftPct}%` } as React.CSSProperties)
+          }
           onPointerDown={(e) => startHandleDrag(e, 'start')}
           aria-label="Selection start"
         />
@@ -1706,18 +1827,31 @@ export const Board: React.FC<BoardProps> = ({
           type="button"
           className="waveform-range pan"
           style={
-            {
-              '--range-left': `${selLeftPct}%`,
-              '--range-width': `${selWidthPct}%`,
-            } as React.CSSProperties
+            layout
+              ? ({
+                left: `${layout.panLeft}px`,
+                width: `${layout.panWidth}px`,
+              } as React.CSSProperties)
+              : ({
+                '--range-left': `${selLeftPct}%`,
+                '--range-width': `${selWidthPct}%`,
+              } as React.CSSProperties)
           }
           onPointerDown={(e) => startHandleDrag(e, 'pan')}
           aria-label="Move selection"
         />
         <button
           type="button"
-          className="waveform-range end"
-          style={{ '--range-left': `${selLeftPct + selWidthPct}%` } as React.CSSProperties}
+          className={`waveform-range end${layout?.flippedOutward ? ' is-outward' : ''}`}
+          style={
+            layout
+              ? ({
+                left: `${layout.endLeft}px`,
+                width: `${layout.endWidth}px`,
+                '--line-offset': `${layout.endLineOffset}px`,
+              } as React.CSSProperties)
+              : ({ '--range-left': `${selLeftPct + selWidthPct}%` } as React.CSSProperties)
+          }
           onPointerDown={(e) => startHandleDrag(e, 'end')}
           aria-label="Selection end"
         />
@@ -1726,15 +1860,26 @@ export const Board: React.FC<BoardProps> = ({
   };
 
 
-  const renderInLaneSegmentHud = (rowDur: number = totalDuration) => {
+  const renderInLaneSegmentHud = (rowDur: number = totalDuration, laneKind: 'master' | 'stem' = 'stem') => {
     if (!selection || selection.end <= selection.start) return null;
     const safeDur = Math.max(rowDur, 1);
-    const hudR = Math.max(0, Math.min(1, ((selection.start + selection.end) * 0.5) / safeDur));
+    const hudPad = laneWidth > 0 && laneWidth <= 640 ? 4 : 8;
+    const hudPos = computeClampedHudPosition(
+      selection.start / safeDur,
+      selection.end / safeDur,
+      laneWidth,
+      segmentHudWidth || 240,
+      hudPad,
+      laneViewport
+    );
+    if (laneWidth > 0 && !hudPos.visible) return null;
     return (
       <div
+        ref={segmentHudRef}
         data-guide="board.selection-actions"
+        data-lane={laneKind}
         className="board-segment-hud"
-        style={{ '--hud-r': String(hudR) } as React.CSSProperties}
+        style={{ left: `${hudPos.leftPx}px` }}
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
       >
@@ -1778,6 +1923,16 @@ export const Board: React.FC<BoardProps> = ({
             </button>
           </Tooltip>
         )}
+        <Tooltip title="Clear Selection" description="Dismiss selected range">
+          <button
+            type="button"
+            className="board-segment-hud-btn clear"
+            aria-label="Clear selection"
+            onClick={() => setSelection(null)}
+          >
+            <X size={11} />
+          </button>
+        </Tooltip>
       </div>
     );
   };
@@ -2007,6 +2162,7 @@ export const Board: React.FC<BoardProps> = ({
               >
                 <button
                   type="button"
+                  aria-label={isMasterPlaying ? 'Stop Master' : 'Play Master'}
                   className={`board-btn-mini play ${isMasterPlaying ? 'active playing' : ''}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -2038,6 +2194,8 @@ export const Board: React.FC<BoardProps> = ({
                   >
                     <button
                       type="button"
+                      aria-label={masterTrack?.muted ? 'Unmute Master' : 'Mute Master'}
+                      aria-pressed={Boolean(masterTrack?.muted)}
                       className={`board-btn-mini mute ${masterTrack?.muted ? 'active' : ''}`}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -2051,6 +2209,8 @@ export const Board: React.FC<BoardProps> = ({
                   <Tooltip title="Solo" description="Solo master output">
                     <button
                       type="button"
+                      aria-label={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                      aria-pressed={Boolean(masterTrack?.solo)}
                       className={`board-btn-mini solo ${masterTrack?.solo ? 'active' : ''}`}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -2205,38 +2365,48 @@ export const Board: React.FC<BoardProps> = ({
         </div>
 
         {/* Row 2: 100%-Width Master Waveform & SoundCloud-like Dents + Selector Row */}
-        <div
-          className="board-track-lane board-lane-waveform-row"
-          onClick={(e) => {
-            if (role === 'reference') {
-              onSelectTrack('master');
-              return;
-            }
-            e.stopPropagation();
-          }}
-        >
-          <div className="board-lane-grid" />
+        <div className="board-stage-body">
+          <div
+            ref={showFullControllers ? focusedLaneRef : undefined}
+            className="board-track-lane board-lane-waveform-row"
+            onClick={(e) => {
+              if (role === 'reference') {
+                onSelectTrack('master');
+                return;
+              }
+              e.stopPropagation();
+            }}
+          >
+            <div className="board-lane-grid" />
 
-          <Waveform
-            audioUrl={masterTrack?.originalUrl ?? masterTrack?.clips[0]?.url}
-            timelineDuration={totalDuration}
-            segments={masterLayout.segments}
-            interactive={showFullControllers}
-            showSelection={isManualSelection}
-            onEditSection={onEditSection}
-            onSelectTrack={onSelectTrack}
-            lanes={masterExpanded ? masterLanes : []}
-            selectedTrackId={selectedTrackId}
-            highlighted={highlighted}
-            className="board-master-waveform"
-          />
+            <Waveform
+              audioUrl={masterTrack?.originalUrl ?? masterTrack?.clips[0]?.url}
+              timelineDuration={totalDuration}
+              segments={masterLayout.segments}
+              interactive={showFullControllers}
+              showSelection={isManualSelection}
+              onEditSection={onEditSection}
+              onSelectTrack={onSelectTrack}
+              onViewportChange={showFullControllers ? handleViewportChange : undefined}
+              lanes={masterExpanded ? masterLanes : []}
+              selectedTrackId={selectedTrackId}
+              highlighted={highlighted}
+              className="board-master-waveform"
+            />
 
-          {renderMasterDents('stage')}
-          {showFullControllers && renderMasterClipDragBars()}
-          {showFullControllers && renderMasterExtractedSelector()}
-          {showFullControllers && isManualSelection && renderInLaneSegmentHud(totalDuration)}
+            {renderMasterDents('stage')}
+            {showFullControllers && renderMasterClipDragBars()}
+            {showFullControllers && renderMasterExtractedSelector('box')}
 
-          <BoardPlayheadLine totalDuration={totalDuration} />
+            <BoardPlayheadLine totalDuration={totalDuration} />
+          </div>
+
+          {showFullControllers && (activeExtractedTake || isManualSelection) && (
+            <div className="board-hud-anchor">
+              {renderMasterExtractedSelector('hud')}
+              {isManualSelection && renderInLaneSegmentHud(totalDuration, 'master')}
+            </div>
+          )}
         </div>
       </div>
     );
