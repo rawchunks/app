@@ -96,11 +96,18 @@ function observe(client: QueryClient, address: string, listener: (message: strin
           if (controller.signal.aborted) return true;
           const updated = voiceUpdate(result, address, id);
           if (!updated) return false;
+          const prevVoice = (client.getQueryData<Voice[]>(key(address)) ?? []).find(voice => voice.id === id);
+          const finishedExtraction = prevVoice?.status === 'extracting' && updated.status !== 'extracting';
           client.setQueryData<Voice[]>(key(address), previous => {
             const next = [updated, ...(previous ?? []).filter(voice => voice.id !== id)];
             writeVoices(next, address);
             return next;
           });
+          if (finishedExtraction && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('rawchunks:session-payment', {
+              detail: { status: updated.status === 'error' ? 'aborted' : 'settled' },
+            }));
+          }
           notifyListeners();
           return !pending(updated);
         }, { userAddress: address }).catch(error => {
