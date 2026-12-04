@@ -12,6 +12,34 @@ export interface TooltipProps {
   style?: React.CSSProperties;
 }
 
+const HOVER_DELAY_MS = 320;
+
+let activeTooltip: { token: symbol; hide: () => void } | null = null;
+
+function dismissOtherTooltip(token: symbol): void {
+  if (activeTooltip && activeTooltip.token !== token) {
+    const prev = activeTooltip;
+    activeTooltip = null;
+    prev.hide();
+  }
+}
+
+function claimActiveTooltip(token: symbol, hide: () => void): void {
+  dismissOtherTooltip(token);
+  activeTooltip = { token, hide };
+}
+
+function releaseActiveTooltip(token: symbol): void {
+  if (activeTooltip?.token === token) {
+    activeTooltip = null;
+  }
+}
+
+function isTouchPrimary(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(hover: none)').matches || window.matchMedia('(pointer: coarse)').matches;
+}
+
 export const Tooltip: React.FC<TooltipProps> = ({
   title,
   description,
@@ -27,12 +55,21 @@ export const Tooltip: React.FC<TooltipProps> = ({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const showTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoveredRef = useRef(false);
+  const tokenRef = useRef<symbol>(Symbol('tooltip'));
 
-  const clearTimers = () => {
+  const clearShowTimer = () => {
     if (showTimerRef.current) {
       clearTimeout(showTimerRef.current);
       showTimerRef.current = null;
     }
+  };
+
+  const hideImmediate = () => {
+    hoveredRef.current = false;
+    clearShowTimer();
+    releaseActiveTooltip(tokenRef.current);
+    setIsVisible(false);
   };
 
   const calculatePosition = () => {
@@ -48,7 +85,7 @@ export const Tooltip: React.FC<TooltipProps> = ({
       fallbackHeight: 40,
     });
     if (!pos) {
-      setIsVisible(false);
+      hideImmediate();
       return;
     }
     bubble.style.setProperty('--tooltip-top', `${pos.top}px`);
@@ -58,27 +95,24 @@ export const Tooltip: React.FC<TooltipProps> = ({
   const hasTitle = Boolean(title && title.trim());
 
   const showHover = () => {
-    if (!hasTitle) return;
-    if (typeof window !== 'undefined' && window.matchMedia('(hover: none)').matches) {
-      return;
-    }
-    clearTimers();
+    if (!hasTitle || isTouchPrimary()) return;
+    hoveredRef.current = true;
+    dismissOtherTooltip(tokenRef.current);
+    clearShowTimer();
     showTimerRef.current = setTimeout(() => {
+      showTimerRef.current = null;
       const el = wrapperRef.current;
-      if (el && el.matches(':hover') && !el.querySelector('.daw-tooltip-wrapper:hover')) {
+      if (!el || !el.isConnected || !hoveredRef.current) return;
+      if (el.matches(':hover') && !el.querySelector('.daw-tooltip-wrapper:hover')) {
+        claimActiveTooltip(tokenRef.current, hideImmediate);
         setTriggerMode('hover');
         setIsVisible(true);
       }
-    }, 100);
-  };
-
-  const hideImmediate = () => {
-    clearTimers();
-    setIsVisible(false);
+    }, HOVER_DELAY_MS);
   };
 
   const handleFocusCapture = (e: React.FocusEvent) => {
-    if (!hasTitle) return;
+    if (!hasTitle || isTouchPrimary()) return;
     const target = e.target as HTMLElement | null;
     if (!target) return;
     let isKeyboardFocus = false;
@@ -90,7 +124,8 @@ export const Tooltip: React.FC<TooltipProps> = ({
     if (!isKeyboardFocus) return;
     const nested = target.closest('.daw-tooltip-wrapper');
     if (nested && nested !== wrapperRef.current) return;
-    clearTimers();
+    clearShowTimer();
+    claimActiveTooltip(tokenRef.current, hideImmediate);
     setTriggerMode('focus');
     setIsVisible(true);
   };
@@ -98,10 +133,6 @@ export const Tooltip: React.FC<TooltipProps> = ({
   const handleBlurCapture = (e: React.FocusEvent) => {
     const next = e.relatedTarget as Node | null;
     if (next && wrapperRef.current?.contains(next)) return;
-    hideImmediate();
-  };
-
-  const handlePointerDownCapture = () => {
     hideImmediate();
   };
 
@@ -144,17 +175,26 @@ export const Tooltip: React.FC<TooltipProps> = ({
     const handlePointerMove = (e: PointerEvent) => {
       if (triggerMode === 'focus') return;
       const el = wrapperRef.current;
-      if (!el) {
+      if (!el || !el.isConnected) {
+        hideImmediate();
+        return;
+      }
+      const target = e.target as Element | null;
+      const nestedWrapper = target?.closest?.('.daw-tooltip-wrapper');
+      if (nestedWrapper && nestedWrapper !== el && el.contains(nestedWrapper)) {
         hideImmediate();
         return;
       }
       const rect = el.getBoundingClientRect();
-      const inside =
+      const inRect =
+        rect.width > 0 &&
+        rect.height > 0 &&
         e.clientX >= rect.left &&
         e.clientX <= rect.right &&
         e.clientY >= rect.top &&
         e.clientY <= rect.bottom;
-      if (!inside || !el.matches(':hover') || el.querySelector('.daw-tooltip-wrapper:hover')) {
+      const targetInside = !target || target === (window as unknown) || el.contains(target);
+      if (!inRect || !targetInside || !el.matches(':hover') || Boolean(el.querySelector('.daw-tooltip-wrapper:hover'))) {
         hideImmediate();
       }
     };
@@ -168,6 +208,8 @@ export const Tooltip: React.FC<TooltipProps> = ({
     window.addEventListener('resize', handleDismiss);
     window.addEventListener('popstate', handleDismiss);
     window.addEventListener('blur', handleDismiss);
+    document.addEventListener('mouseleave', handleDismiss);
+    document.addEventListener('visibilitychange', handleDismiss);
 
     return () => {
       window.removeEventListener('pointermove', handlePointerMove, true);
@@ -179,10 +221,18 @@ export const Tooltip: React.FC<TooltipProps> = ({
       window.removeEventListener('resize', handleDismiss);
       window.removeEventListener('popstate', handleDismiss);
       window.removeEventListener('blur', handleDismiss);
+      document.removeEventListener('mouseleave', handleDismiss);
+      document.removeEventListener('visibilitychange', handleDismiss);
     };
   }, [isVisible, triggerMode]);
 
-  useEffect(() => clearTimers, []);
+  useEffect(() => {
+    const token = tokenRef.current;
+    return () => {
+      clearShowTimer();
+      releaseActiveTooltip(token);
+    };
+  }, []);
 
   return (
     <div
@@ -192,7 +242,7 @@ export const Tooltip: React.FC<TooltipProps> = ({
       onMouseEnter={showHover}
       onMouseLeave={hideImmediate}
       onPointerLeave={hideImmediate}
-      onPointerDownCapture={handlePointerDownCapture}
+      onPointerDownCapture={hideImmediate}
       onClickCapture={hideImmediate}
       onFocusCapture={handleFocusCapture}
       onBlurCapture={handleBlurCapture}
