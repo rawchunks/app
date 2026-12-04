@@ -137,6 +137,22 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const [feedPageSize, setFeedPageSize] = useState(4);
   const feedPanelRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    const el = feedPanelRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const h = el.getBoundingClientRect().height;
+      if (h <= 0) return;
+      const availH = h - 76;
+      const nextSize = availH < 430 ? 3 : 4;
+      setFeedPageSize((prev) => (prev === nextSize ? prev : nextSize));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [mobilePocket]);
+
   // Cover generation & Album association
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [isGeneratingCover, setIsGeneratingCover] = useState(false);
@@ -217,20 +233,20 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
   const { userAddress: userAddr, readAddress } = useSelectedUserAddress();
   const addressRef = useRef(userAddr);
-  const guideView = { mobilePocket, studioFlow, activeSection, financialsOpen, activeModal, modelMenuOpen, voiceTab, showNewAlbumModal, lyricsPaletteCategory, insertingSepIndex, addingTagBlockId };
-  const guideViewRef = useRef(guideView);
   addressRef.current = userAddr;
   const durationMin = generation?.duration?.min ?? 5;
   const durationMax = generation?.duration?.max ?? 300;
   const bpmMin = generation?.parameters?.bpm?.min ?? 30;
   const bpmMax = generation?.parameters?.bpm?.max ?? 300;
   const bpmStep = generation?.parameters?.bpm?.step ?? 1;
+  const guideView = { mobilePocket, studioFlow, activeSection, financialsOpen, activeModal, modelMenuOpen, voiceTab, showNewAlbumModal, lyricsPaletteCategory, insertingSepIndex, addingTagBlockId };
+  const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
   const modalForStep = (id: string): typeof activeModal => {
     if (id === 'S4' || id.startsWith('L')) return 'lyrics';
     return ({ P2: 'language', P3: 'duration', P4: 'bpm', P5: 'key', P6: 'tags', O1: 'voice', O2: 'voice', O3: 'voice', C2: 'collection', C5: 'cover' } as const)[id as 'P2'] ?? null;
   };
   const guideInputs = { instrumental, busy: isVibing || isRecordingVibeAudio, lyricsBlocks, tracks: state.tracks, coverUrl, voiceSelected: !!(voiceFile || selectedVoiceId) };
-  const guideInputsRef = useRef(guideInputs); guideInputsRef.current = guideInputs; guideViewRef.current = guideView;
+  const guideInputsRef = useRef(guideInputs); guideInputsRef.current = guideInputs;
   useGuideOwner({
     id: 'studio', scope: userAddr ?? 'guest', handles: step => step.owner === 'studio',
     prepare: ({ step, bind }) => {
@@ -427,22 +443,6 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const selectedVoice = voices.find(voice => voice.id === selectedVoiceId);
   const canUseVoice = voiceMode === 'reference' ? Boolean(voiceFile) : Boolean(selectedVoice && voiceReady(selectedVoice, voiceOutput));
   const voiceName = voiceMode === 'reference' ? voiceFile?.name : selectedVoice?.name;
-
-  useEffect(() => {
-    const el = feedPanelRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const measure = () => {
-      const h = el.getBoundingClientRect().height;
-      if (h <= 0) return;
-      const availH = h - 76;
-      const nextSize = availH < 430 ? 3 : 4;
-      setFeedPageSize((prev) => (prev === nextSize ? prev : nextSize));
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [mobilePocket]);
   useEffect(() => {
     scopeRef.current++;
     return () => {
@@ -472,28 +472,6 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       store.setGenerating(false);
     };
   }, [userAddr]);
-
-  const { toggle: togglePublic, pending: publicPending } = usePublic();
-
-  useEffect(() => {
-    return store.subscribe(setState);
-  }, []);
-
-  useEffect(() => {
-    if (!readAddress) {
-      setAlbums([]);
-      setSelectedAlbumId('');
-      return;
-    }
-    api.fetch(`/api/albums?creator=${encodeURIComponent(readAddress)}`)
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data)) {
-          setAlbums(data);
-        }
-      })
-      .catch((err) => console.error('Failed to fetch albums:', err));
-  }, [readAddress]);
   useEffect(() => {
     uploadedVoice.current = null;
     setUploadedVoiceId(null);
@@ -608,6 +586,28 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       })();
     }
   }, [readAddress, queryClient, refreshSession, refreshCredits]);
+
+  const { toggle: togglePublic, pending: publicPending } = usePublic();
+
+  useEffect(() => {
+    return store.subscribe(setState);
+  }, []);
+
+  useEffect(() => {
+    if (!readAddress) {
+      setAlbums([]);
+      setSelectedAlbumId('');
+      return;
+    }
+    api.fetch(`/api/albums?creator=${encodeURIComponent(readAddress)}`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data)) {
+          setAlbums(data);
+        }
+      })
+      .catch((err) => console.error('Failed to fetch albums:', err));
+  }, [readAddress]);
 
   const allSelectedTags = [
     ...activeGenres,
@@ -1589,26 +1589,25 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   };
 
   const handleSaveVoice = async (track: Track, retry = false) => {
-    if (!userAddr) {
-      void openGate({ steps: ['login', 'funding'] });
-      return;
-    }
-    if (!await openGate({ steps: ['funding'] })) return;
+    const wasLoggedIn = Boolean(addressRef.current);
+    if (!await openGate({ steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'] })) return;
+    const activeAddr = addressRef.current;
+    if (!activeAddr) return;
     const scope = scopeRef.current;
     try {
       toast.info('Saving voice...');
       const res = await api.fetch('/api/voices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        userAddress: userAddr,
+        userAddress: activeAddr,
         body: JSON.stringify({
           songId: track.song.id,
-          creator: userAddr,
+          creator: activeAddr,
           name: `${track.song.title.slice(0, 20)} Voice`,
         }),
       });
       if (res.status === 402) {
-        if (!retry && await openGate({ steps: ['funding'], reason: 'Session budget exhausted' })) return handleSaveVoice(track, true);
+        if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return handleSaveVoice(track, true);
         return;
       }
       const result = await res.json();
@@ -1617,17 +1616,99 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       const savedVoice = rememberVoice(result.voice);
       toast.info(`${savedVoice.name}: ${voiceStatus(savedVoice).toLowerCase()}`);
       void refreshVoices();
+      if (savedVoice.status !== 'extracting') {
+        void refreshSession().catch(() => { });
+        void refreshCredits().catch(() => { });
+      }
     } catch (err: any) {
       if (scope !== scopeRef.current) return;
       toast.error(err.message || 'Error saving voice');
     }
   };
 
+  const activeModeObj = (generation?.modes ?? []).find((m) => m.id === model);
+  const generateCostLabel =
+    typeof activeModeObj?.credits === 'number'
+      ? `${activeModeObj.credits} CR`
+      : activeModeObj?.label ?? null;
+
+  const renderLyricsTagTray = (
+    trayTitle: string,
+    onSelectTag: (token: string) => void,
+    onCloseTray: () => void,
+    guideAnchor?: string,
+  ) => (
+    <div data-guide={guideAnchor} className="studio-lyrics-tray">
+      <div className="studio-lyrics-tray-head">
+        <span className="studio-lyrics-tray-title">{trayTitle}</span>
+        <button
+          type="button"
+          className="studio-lang-search-clear"
+          aria-label="Close tag tray"
+          onClick={onCloseTray}
+        >
+          ✕
+        </button>
+      </div>
+      <div className="studio-lyrics-palette-tabs" role="tablist" aria-label="Lyric tag categories">
+        {(['structure', 'intensity', 'solo', 'vocal'] as const).map((cat) => {
+          const isActive = lyricsTrayTab === cat;
+          return (
+            <button
+              key={cat}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={`studio-lyrics-cat-tab ${cat} ${isActive ? 'active' : ''}`}
+              onClick={() => setLyricsTrayTab(cat)}
+            >
+              <span>{CATEGORY_METADATA[cat].label}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="studio-lyrics-tray-grid">
+        {STRUCTURED_TAGS.filter((t) => t.category === lyricsTrayTab).map((tag) => (
+          <button
+            key={tag.token}
+            type="button"
+            className={`studio-lyrics-tray-card ${tag.category}`}
+            data-guide-draft-action
+            onClick={() => onSelectTag(tag.token)}
+          >
+            <span className="studio-lyrics-tray-token">{tag.token}</span>
+            <span className="studio-lyrics-tray-desc">{tag.description}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div
       className={`studio-container ${className}`}
       data-pocket={mobilePocket}
     >
+      {/* Mobile Full-Width Workspace Switcher (CREATE | TAKES) */}
+      <nav className="studio-mobile-switcher" aria-label="Studio workspace view">
+        <button
+          type="button"
+          className={`studio-mobile-switch-btn ${mobilePocket === 'create' ? 'active' : ''}`}
+          aria-pressed={mobilePocket === 'create'}
+          onClick={() => setMobilePocket('create')}
+        >
+          CREATE
+        </button>
+        <button
+          type="button"
+          className={`studio-mobile-switch-btn ${mobilePocket === 'feed' ? 'active' : ''}`}
+          aria-pressed={mobilePocket === 'feed'}
+          onClick={() => setMobilePocket('feed')}
+        >
+          TAKES ({state.tracks.length})
+        </button>
+      </nav>
+
       {/* Control Configuration Panel */}
       <div className="studio-panel-config panel">
         <div className="studio-panel-header">
@@ -1717,24 +1798,6 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                 </div>
               );
             })()}
-
-            <Tooltip
-              title="Variations Feed"
-              description={`${state.tracks.length} generated tracks`}
-              className="studio-pocket-wrap"
-            >
-              <button
-                type="button"
-                className="studio-pocket-toggle"
-                onClick={() => setMobilePocket('feed')}
-                aria-label="Open generated songs feed"
-              >
-                <ListMusic size={14} />
-                {state.tracks.length > 0 && (
-                  <span className="studio-pocket-badge">{state.tracks.length}</span>
-                )}
-              </button>
-            </Tooltip>
           </div>
         </div>
         {options.error && <span role="alert">{options.error.message}</span>}
@@ -1991,6 +2054,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                               <button
                                 type="button"
                                 className="studio-avatar-remove"
+                                aria-label="Remove cover"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   applyResolvedCover(null);
@@ -2006,6 +2070,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                               <button
                                 type="button"
                                 className="studio-avatar-sparkle-btn"
+                                aria-label="Regenerate cover with AI"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleGenerateCover();
@@ -2048,6 +2113,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                               <button
                                 type="button"
                                 className="studio-avatar-sparkle-btn"
+                                aria-label="Generate cover with AI"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleGenerateCover();
@@ -2292,7 +2358,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         </button>
                       </Tooltip>
 
-                      <Tooltip title="Configure target track length from 15s to 300s">
+                      <Tooltip title={`Configure target track length from ${durationMin}s to ${durationMax}s`}>
                         <button
                           type="button"
                           className={`studio-param-pill ${audioDurationSeconds ? 'configured' : ''}`}
@@ -2308,7 +2374,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         </button>
                       </Tooltip>
 
-                      <Tooltip title="Configure beats per minute (40–220 BPM) and time signature">
+                      <Tooltip title={`Configure beats per minute (${bpmMin}–${bpmMax} BPM) and time signature`}>
                         <button
                           type="button"
                           className={`studio-param-pill ${bpm || timeSignature ? 'configured' : ''}`}
@@ -2494,7 +2560,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
               onClick={() => handleGenerate()}
               data-guide="studio.generate" className="studio-generate-btn"
             >
-              {isVibing ? 'VIBING...' : 'GENERATE'}
+              <span>{isVibing ? 'VIBING...' : 'GENERATE'}</span>
+              {!isVibing && generateCostLabel && (
+                <span className="studio-generate-cost">· {generateCostLabel}</span>
+              )}
             </Button>
           )}
         </div>
@@ -2502,7 +2571,6 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
       {/* Generated Variations List (Zero-Scroll Paginated) */}
       {(() => {
-        const feedPageSize = 4;
         const feedTotalPages = Math.max(1, Math.ceil(state.tracks.length / feedPageSize));
         const clampedFeedPage = Math.min(feedPage, feedTotalPages - 1);
         const visibleFeedTracks = state.tracks.slice(
@@ -2510,227 +2578,213 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           (clampedFeedPage + 1) * feedPageSize,
         );
         return (
-      <div className="studio-panel-feed panel">
-        <div className="studio-feed-header">
-          <Glitch text="VARIATIONS_FEED" />
-          <div className="studio-feed-header-right">
-            {feedTotalPages > 1 && (
-              <div className="studio-feed-pager">
-                <button
-                  type="button"
-                  className="queue-icon-btn"
-                  disabled={clampedFeedPage <= 0}
-                  onClick={() => setFeedPage((p) => Math.max(0, p - 1))}
-                  aria-label="Previous variations page"
-                >
-                  <ChevronLeft size={13} />
-                </button>
-                <span className="queue-pager-info">
-                  {clampedFeedPage + 1}/{feedTotalPages}
-                </span>
-                <button
-                  type="button"
-                  className="queue-icon-btn"
-                  disabled={clampedFeedPage >= feedTotalPages - 1}
-                  onClick={() => setFeedPage((p) => Math.min(feedTotalPages - 1, p + 1))}
-                  aria-label="Next variations page"
-                >
-                  <ChevronRight size={13} />
-                </button>
+          <div ref={feedPanelRef} className="studio-panel-feed panel">
+            <div className="studio-feed-header">
+              <Glitch text="VARIATIONS_FEED" />
+              <div className="studio-feed-header-right">
+                {feedTotalPages > 1 && (
+                  <div className="studio-feed-pager">
+                    <button
+                      type="button"
+                      className="queue-icon-btn"
+                      disabled={clampedFeedPage <= 0}
+                      onClick={() => setFeedPage((p) => Math.max(0, p - 1))}
+                      aria-label="Previous variations page"
+                    >
+                      <ChevronLeft size={13} />
+                    </button>
+                    <span className="queue-pager-info">
+                      {clampedFeedPage + 1}/{feedTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      className="queue-icon-btn"
+                      disabled={clampedFeedPage >= feedTotalPages - 1}
+                      onClick={() => setFeedPage((p) => Math.min(feedTotalPages - 1, p + 1))}
+                      aria-label="Next variations page"
+                    >
+                      <ChevronRight size={13} />
+                    </button>
+                  </div>
+                )}
+                <span className="studio-feed-count">{state.tracks.length}</span>
               </div>
-            )}
-            <span className="studio-feed-count">{state.tracks.length}</span>
-            <Tooltip
-              title="Create Studio"
-              description="Return to generator"
-              className="studio-pocket-wrap"
-            >
-              <button
-                type="button"
-                className="studio-pocket-toggle"
-                onClick={() => setMobilePocket('create')}
-                aria-label="Return to create studio"
-              >
-                <ArrowLeft size={14} />
-              </button>
-            </Tooltip>
-          </div>
-        </div>
+            </div>
 
-        {state.tracks.length === 0 ? (
-          <div data-guide="studio.feed-empty" tabIndex={-1} aria-label="Variations feed" className="studio-empty-state">
-            <span className="studio-empty-title">NO VARIATIONS YET</span>
-            <span className="studio-empty-desc">
-              Configure instructions and synthesize your first track.
-            </span>
-          </div>
-        ) : (
-          <div className="studio-variations-list">
-            {visibleFeedTracks.map((t) => {
-              const isPlayingThis = state.activeSong?.id === t.song.id && state.isPlaying;
-              return (
-                <div
-                  key={t.id}
-                  data-guide-entity={t.id} data-guide="studio.feed-actions" className={`variation-card ${state.activeSong?.id === t.song.id ? 'active' : ''}`}
-                >
-                  <div className="variation-card-row-top">
-                    <div className="variation-card-track-info">
-                      <Tooltip title={isPlayingThis ? 'Pause' : 'Play'} description="Preview generated track">
-                        <button
-                          type="button"
-                          className={`variation-cover-play ${isPlayingThis ? 'active' : ''}`}
-                          aria-label={isPlayingThis ? 'PAUSE' : 'PLAY'}
-                          disabled={t.status !== 'ready' || !t.song.url}
-                          onClick={() => {
-                            if (isPlayingThis) {
-                              void store.setPlaying(false);
-                            } else {
-                              const readySongs = state.tracks
-                                .filter((item) => item.status === 'ready' && item.song.url)
-                                .map((item) => item.song);
-                              void store.playSong(t.song, readySongs, null, 'studio:feed', false, {
-                                domain: 'studio',
-                                id: 'studio:feed',
-                                label: 'Studio · Variations',
-                                isPrivate: true,
-                              });
-                            }
-                          }}
-                        >
-                          <img
-                            src={t.song.image || '/branding/mark.svg'}
-                            alt={t.song.title}
-                            className="variation-card-cover"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                          <span className="variation-cover-overlay" aria-hidden="true">
-                            {isPlayingThis ? <Pause size={13} /> : <Play size={13} />}
-                          </span>
-                        </button>
-                      </Tooltip>
-                      <div className="variation-card-text">
-                        <Tooltip title={t.song.title}>
-                          <div className="variation-card-title">{t.song.title}</div>
-                        </Tooltip>
-                        <Tooltip
-                          title="Track Tags"
-                          description={`${t.song.tags.join(' · ')}${t.song.duration ? ` • ${t.song.duration}s` : ''}`}
-                        >
-                          <div className="variation-card-meta">
-                            {t.song.tags.slice(0, 2).join(' · ')}
-                            {t.song.tags.length > 2 ? ` +${t.song.tags.length - 2}` : ''}
-                            {t.song.duration ? ` • ${t.song.duration}s` : ''}
+            {state.tracks.length === 0 ? (
+              <div data-guide="studio.feed-empty" tabIndex={-1} aria-label="Variations feed" className="studio-empty-state">
+                <span className="studio-empty-title">NO VARIATIONS YET</span>
+                <span className="studio-empty-desc">
+                  Configure instructions and synthesize your first track.
+                </span>
+              </div>
+            ) : (
+              <div className="studio-variations-list">
+                {visibleFeedTracks.map((t) => {
+                  const isPlayingThis = state.activeSong?.id === t.song.id && state.isPlaying;
+                  return (
+                    <div
+                      key={t.id}
+                      data-guide-entity={t.id} data-guide="studio.feed-actions" className={`variation-card ${state.activeSong?.id === t.song.id ? 'active' : ''}`}
+                    >
+                      <div className="variation-card-row-top">
+                        <div className="variation-card-track-info">
+                          <Tooltip title={isPlayingThis ? 'Pause' : 'Play'} description="Preview generated track">
+                            <button
+                              type="button"
+                              className={`variation-cover-play ${isPlayingThis ? 'active' : ''}`}
+                              aria-label={isPlayingThis ? 'PAUSE' : 'PLAY'}
+                              disabled={t.status !== 'ready' || !t.song.url}
+                              onClick={() => {
+                                if (isPlayingThis) {
+                                  void store.setPlaying(false);
+                                } else {
+                                  const readySongs = state.tracks
+                                    .filter((item) => item.status === 'ready' && item.song.url)
+                                    .map((item) => item.song);
+                                  void store.playSong(t.song, readySongs, null, 'studio:feed', false, {
+                                    domain: 'studio',
+                                    id: 'studio:feed',
+                                    label: 'Studio · Variations',
+                                    isPrivate: true,
+                                  });
+                                }
+                              }}
+                            >
+                              <img
+                                src={t.song.image || '/branding/mark.svg'}
+                                alt={t.song.title}
+                                className="variation-card-cover"
+                                loading="lazy"
+                                decoding="async"
+                              />
+                              <span className="variation-cover-overlay" aria-hidden="true">
+                                {isPlayingThis ? <Pause size={13} /> : <Play size={13} />}
+                              </span>
+                            </button>
+                          </Tooltip>
+                          <div className="variation-card-text">
+                            <Tooltip title={t.song.title}>
+                              <div className="variation-card-title">{t.song.title}</div>
+                            </Tooltip>
+                            <Tooltip
+                              title="Track Tags"
+                              description={`${t.song.tags.join(' · ')}${t.song.duration ? ` • ${t.song.duration}s` : ''}`}
+                            >
+                              <div className="variation-card-meta">
+                                {t.song.tags.slice(0, 2).join(' · ')}
+                                {t.song.tags.length > 2 ? ` +${t.song.tags.length - 2}` : ''}
+                                {t.song.duration ? ` • ${t.song.duration}s` : ''}
+                              </div>
+                            </Tooltip>
                           </div>
+                        </div>
+
+                        <Tooltip
+                          title={
+                            t.status === 'ready'
+                              ? 'Ready'
+                              : t.status === 'error'
+                                ? 'Synthesis Error'
+                                : `Synthesizing (${t.progress}%)`
+                          }
+                        >
+                          <Badge variant={t.status === 'ready' ? 'primary' : t.status === 'error' ? 'muted' : 'warning'}>
+                            {t.status === 'ready' ? (
+                              <Check size={11} />
+                            ) : t.status === 'error' ? (
+                              <X size={11} />
+                            ) : (
+                              <>
+                                <Loader2 size={11} className="song-spin" />
+                                <span>{t.progress}%</span>
+                              </>
+                            )}
+                          </Badge>
                         </Tooltip>
                       </div>
-                    </div>
 
-                    <Tooltip
-                      title={
-                        t.status === 'ready'
-                          ? 'Ready'
-                          : t.status === 'error'
-                            ? 'Synthesis Error'
-                            : `Synthesizing (${t.progress}%)`
-                      }
-                    >
-                      <Badge variant={t.status === 'ready' ? 'primary' : t.status === 'error' ? 'muted' : 'warning'}>
-                        {t.status === 'ready' ? (
-                          <Check size={11} />
-                        ) : t.status === 'error' ? (
-                          <X size={11} />
-                        ) : (
-                          <>
-                            <Loader2 size={11} className="song-spin" />
-                            <span>{t.progress}%</span>
-                          </>
-                        )}
-                      </Badge>
-                    </Tooltip>
-                  </div>
-
-                  <div className="variation-card-row-bottom">
-                    <div className="variation-card-pricing">
-                      <Tooltip
-                        title="Stream Rate"
-                        description={`$${t.song.stream_price.toFixed(2)} per minute`}
-                      >
-                        <span className="variation-rate-pill">
-                          <Play size={10} />
-                          <span>${t.song.stream_price.toFixed(2)}/m</span>
-                        </span>
-                      </Tooltip>
-                      <Tooltip
-                        title="License Price"
-                        description={`$${t.song.license_price.toFixed(2)} commercial license`}
-                      >
-                        <span className="variation-rate-pill">
-                          <Sparkles size={10} />
-                          <span>${t.song.license_price.toFixed(2)}</span>
-                        </span>
-                      </Tooltip>
-                    </div>
-
-                    <div className="variation-card-actions">
-                      {t.status === 'ready' && (
-                        <>
-                          <Tooltip title="Play Next" description="Insert next in queue">
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              aria-label="PLAY NEXT"
-                              onClick={() => store.playNext(t.song)}
-                            >
-                              <ListStart size={12} />
-                            </Button>
-                          </Tooltip>
-                          {onEditSong && (
-                            <Tooltip title="Edit in DAW" description="Open multitrack workstation">
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                aria-label="EDIT"
-                                onClick={() => onEditSong(t.song)}
-                              >
-                                <Sliders size={12} />
-                              </Button>
-                            </Tooltip>
-                          )}
-                          <Tooltip title="Save Voice" description="Extract vocal timbre profile from track">
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              data-guide="studio.feed-save-voice" aria-label="SAVE VOICE"
-                              onClick={() => handleSaveVoice(t)}
-                            >
-                              <Mic2 size={12} />
-                            </Button>
+                      <div className="variation-card-row-bottom">
+                        <div className="variation-card-pricing">
+                          <Tooltip
+                            title="Stream Rate"
+                            description={`$${t.song.stream_price.toFixed(2)} per minute`}
+                          >
+                            <span className="variation-rate-pill">
+                              <Play size={10} />
+                              <span>${t.song.stream_price.toFixed(2)}/m</span>
+                            </span>
                           </Tooltip>
                           <Tooltip
-                            title={t.song.public ? 'Make Private' : 'Make Public'}
-                            description={t.song.public ? 'Hide from public Market' : 'Publish to public Market'}
+                            title="License Price"
+                            description={`$${t.song.license_price.toFixed(2)} commercial license`}
                           >
-                            <Button
-                              variant={t.song.public ? 'secondary' : 'ghost'}
-                              size="xs"
-                              data-guide="studio.feed-visibility" aria-label={t.song.public ? 'MAKE PRIVATE' : 'MAKE PUBLIC'}
-                              disabled={Boolean(publicPending)}
-                              onClick={() => (t.song.public ? togglePublic(t.song) : setPublishConfirmSong(t.song))}
-                            >
-                              {t.song.public ? <Globe size={12} /> : <Lock size={12} />}
-                            </Button>
+                            <span className="variation-rate-pill">
+                              <Sparkles size={10} />
+                              <span>${t.song.license_price.toFixed(2)}</span>
+                            </span>
                           </Tooltip>
-                        </>
-                      )}
+                        </div>
+
+                        <div className="variation-card-actions">
+                          {t.status === 'ready' && (
+                            <>
+                              <Tooltip title="Play Next" description="Insert next in queue">
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  aria-label="PLAY NEXT"
+                                  onClick={() => store.playNext(t.song)}
+                                >
+                                  <ListStart size={12} />
+                                </Button>
+                              </Tooltip>
+                              {onEditSong && (
+                                <Tooltip title="Edit in DAW" description="Open multitrack workstation">
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    aria-label="EDIT"
+                                    onClick={() => onEditSong(t.song)}
+                                  >
+                                    <Sliders size={12} />
+                                  </Button>
+                                </Tooltip>
+                              )}
+                              <Tooltip title="Save Voice" description="Extract vocal timbre profile from track">
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  data-guide="studio.feed-save-voice" aria-label="SAVE VOICE"
+                                  onClick={() => handleSaveVoice(t)}
+                                >
+                                  <Mic2 size={12} />
+                                </Button>
+                              </Tooltip>
+                              <Tooltip
+                                title={t.song.public ? 'Make Private' : 'Make Public'}
+                                description={t.song.public ? 'Hide from public Market' : 'Publish to public Market'}
+                              >
+                                <Button
+                                  variant={t.song.public ? 'secondary' : 'ghost'}
+                                  size="xs"
+                                  data-guide="studio.feed-visibility" aria-label={t.song.public ? 'MAKE PRIVATE' : 'MAKE PUBLIC'}
+                                  disabled={Boolean(publicPending)}
+                                  onClick={() => (t.song.public ? togglePublic(t.song) : setPublishConfirmSong(t.song))}
+                                >
+                                  {t.song.public ? <Globe size={12} /> : <Lock size={12} />}
+                                </Button>
+                              </Tooltip>
+                            </>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
-              );
-            })}
+                  );
+                })}
+              </div>
+            )}
           </div>
-        )}
-      </div>
         );
       })()}
 
@@ -2893,9 +2947,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             </div>
             <input
               type="range"
-              min="15"
-              max="300"
-              step="5"
+              aria-label="Track duration in seconds"
+              min={durationMin}
+              max={durationMax}
+              step={5}
               value={audioDurationSeconds ?? 120}
               onChange={(e) => setAudioDurationSeconds(parseInt(e.target.value, 10))}
               className="cyber-slider"
@@ -2954,9 +3009,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             </div>
             <input
               type="range"
-              min="40"
-              max="220"
-              step="1"
+              aria-label="Tempo in BPM"
+              min={bpmMin}
+              max={bpmMax}
+              step={bpmStep}
               value={bpm ?? 120}
               onChange={(e) => setBpm(parseInt(e.target.value, 10))}
               className="cyber-slider"
@@ -3324,7 +3380,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                 className="cyber-slider"
               />
               <div className="studio-voice-slider-hint">
-                <span>FREE</span>
+                <span>LOOSE</span>
                 <span>EXACT</span>
               </div>
             </div>
@@ -3492,33 +3548,13 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                   </Tooltip>
                 </div>
 
-                {insertingSepIndex === -1 && (
-                  <div data-guide="lyrics.section-tray" className="studio-lyrics-tray">
-                    <div className="studio-lyrics-tray-head">
-                      <span className="studio-lyrics-tray-title">SELECT STRUCTURED TAG TO INSERT AT START</span>
-                      <button
-                        type="button"
-                        className="studio-lang-search-clear"
-                        onClick={() => setInsertingSepIndex(null)}
-                      >
-                        ✕
-                      </button>
-                    </div>
-                    <div className="studio-lyrics-tray-grid">
-                      {STRUCTURED_TAGS.map((tag) => (
-                        <button
-                          key={tag.token}
-                          type="button"
-                          className={`studio-lyrics-tray-card ${tag.category}`}
-                          data-guide-draft-action onClick={() => handleInsertSection(0, tag.token)}
-                        >
-                          <span className="studio-lyrics-tray-token">{tag.token}</span>
-                          <span className="studio-lyrics-tray-desc">{tag.description}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                {insertingSepIndex === -1 &&
+                  renderLyricsTagTray(
+                    'SELECT STRUCTURED TAG TO INSERT AT START',
+                    (token) => handleInsertSection(0, token),
+                    () => setInsertingSepIndex(null),
+                    'lyrics.section-tray',
+                  )}
 
                 {/* Blocks List */}
                 {lyricsBlocks.map((block, index) => {
@@ -3601,35 +3637,13 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         </div>
 
                         {/* Dropdown tray for adding tags to this block */}
-                        {addingTagBlockId === block.id && (
-                          <div data-guide="lyrics.tag-tray" className="studio-lyrics-tray">
-                            <div className="studio-lyrics-tray-head">
-                              <span className="studio-lyrics-tray-title">
-                                APPEND STRUCTURED TAG TO SECTION {index + 1}
-                              </span>
-                              <button
-                                type="button"
-                                className="studio-lang-search-clear"
-                                onClick={() => setAddingTagBlockId(null)}
-                              >
-                                ✕
-                              </button>
-                            </div>
-                            <div className="studio-lyrics-tray-grid">
-                              {STRUCTURED_TAGS.map((tag) => (
-                                <button
-                                  key={tag.token}
-                                  type="button"
-                                  className={`studio-lyrics-tray-card ${tag.category}`}
-                                  data-guide-draft-action onClick={() => handleAddTagToBlock(block.id, tag.token)}
-                                >
-                                  <span className="studio-lyrics-tray-token">{tag.token}</span>
-                                  <span className="studio-lyrics-tray-desc">{tag.description}</span>
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
+                        {addingTagBlockId === block.id &&
+                          renderLyricsTagTray(
+                            `APPEND STRUCTURED TAG TO SECTION ${index + 1}`,
+                            (token) => handleAddTagToBlock(block.id, token),
+                            () => setAddingTagBlockId(null),
+                            'lyrics.tag-tray',
+                          )}
 
                         <textarea
                           className="studio-lyrics-block-textarea"
@@ -3668,35 +3682,12 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                         </Tooltip>
                       </div>
 
-                      {insertingSepIndex === index && (
-                        <div className="studio-lyrics-tray">
-                          <div className="studio-lyrics-tray-head">
-                            <span className="studio-lyrics-tray-title">
-                              SELECT STRUCTURED TAG FOR NEW SECTION
-                            </span>
-                            <button
-                              type="button"
-                              className="studio-lang-search-clear"
-                              onClick={() => setInsertingSepIndex(null)}
-                            >
-                              ✕
-                            </button>
-                          </div>
-                          <div className="studio-lyrics-tray-grid">
-                            {STRUCTURED_TAGS.map((tag) => (
-                              <button
-                                key={tag.token}
-                                type="button"
-                                className={`studio-lyrics-tray-card ${tag.category}`}
-                                data-guide-draft-action onClick={() => handleInsertSection(index + 1, tag.token)}
-                              >
-                                <span className="studio-lyrics-tray-token">{tag.token}</span>
-                                <span className="studio-lyrics-tray-desc">{tag.description}</span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
+                      {insertingSepIndex === index &&
+                        renderLyricsTagTray(
+                          'SELECT STRUCTURED TAG FOR NEW SECTION',
+                          (token) => handleInsertSection(index + 1, token),
+                          () => setInsertingSepIndex(null),
+                        )}
                     </React.Fragment>
                   );
                 })}
