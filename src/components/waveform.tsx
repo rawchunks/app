@@ -118,6 +118,7 @@ export interface Props {
   onSelectionChange?: (selection: { start: number; end: number }) => void;
   onEditSection?: () => void;
   onSelectTrack?: (trackId: string) => void;
+  onViewportChange?: (viewport: Viewport) => void;
   className?: string;
 }
 
@@ -312,8 +313,12 @@ export const Waveform: React.FC<Props> = ({
   onSelectionChange,
   onSelectTrack,
   onEditSection,
+  onViewportChange,
   className = '',
 }) => {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [laneW, setLaneW] = useState<number>(0);
+  const [isCoarse, setIsCoarse] = useState<boolean>(false);
   const playheadRef = useRef<number>(useDawStore.getState().playhead);
   const savedDuration = useDawStore(state => state.duration);
   const duration = timelineDuration ?? savedDuration;
@@ -458,11 +463,11 @@ export const Waveform: React.FC<Props> = ({
 
   useEffect(() => {
     if (customPeaks && customPeaks.length > 0) {
-      setLoadedPeaks(customPeaks);
+      setLoadedPeaks((prev) => (prev === customPeaks ? prev : customPeaks));
       return;
     }
     const syncPeaks = magnitudes(audioUrl);
-    setLoadedPeaks(syncPeaks);
+    setLoadedPeaks((prev) => (prev === syncPeaks || (prev.length === 0 && syncPeaks.length === 0) ? prev : syncPeaks));
     if (syncPeaks.length > 0) {
       return;
     }
@@ -574,6 +579,46 @@ export const Waveform: React.FC<Props> = ({
   const [, setDragMode] = useState<DragMode>('none');
   const [zoomFactor, setZoomFactor] = useState<number>(1.0);
   const [viewOffset, setViewOffset] = useState<number>(0);
+
+  useEffect(() => {
+    onViewportChange?.({ zoomFactor, viewOffset });
+  }, [zoomFactor, viewOffset, onViewportChange]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia?.('(pointer: coarse)');
+    if (mq) {
+      setIsCoarse(mq.matches);
+      const onChange = (ev: MediaQueryListEvent) => setIsCoarse(ev.matches);
+      mq.addEventListener?.('change', onChange);
+      return () => mq.removeEventListener?.('change', onChange);
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const nextW = el.getBoundingClientRect().width;
+      if (nextW > 0) {
+        setLaneW((prev) => (Math.abs(prev - nextW) > 1 ? nextW : prev));
+      }
+    };
+    const schedule = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(measure);
+      }
+    };
+    schedule();
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, []);
 
   const guideGeometry = useRef({ sculptMode, effectiveSculpt, zoomFactor, viewOffset });
   guideGeometry.current = { sculptMode, effectiveSculpt, zoomFactor, viewOffset };
@@ -2023,7 +2068,7 @@ export const Waveform: React.FC<Props> = ({
     } else {
       const totalDur = duration > 0 ? duration : 60;
       const targetTime = ratio * totalDur;
-      setPlayhead(targetTime);
+      setPlayhead(targetTime, true);
       const storeState = useDawStore.getState();
       storeState.tracks.forEach((t) => {
         if (t.id !== 'master' && t.solo) {
@@ -2127,20 +2172,7 @@ export const Waveform: React.FC<Props> = ({
     } catch { }
     const rect = canvasRef.current.getBoundingClientRect();
     const w = Math.max(1, rect.width);
-    const localX = event.clientX - rect.left;
-    const selStartX = ratioToLocalX(effectiveRatioSelection.start, w);
-    const selEndX = ratioToLocalX(effectiveRatioSelection.end, w);
-    const selWidthPx = Math.max(0, selEndX - selStartX);
-    const edgeZonePx = Math.min(10, Math.max(3, selWidthPx * 0.2));
-    let resolvedMode = mode;
-    if (
-      (mode === 'start' || mode === 'end') &&
-      localX > selStartX + edgeZonePx &&
-      localX < selEndX - edgeZonePx
-    ) {
-      resolvedMode = 'pan';
-    }
-    rangeDrag.current = { mode: resolvedMode, x: event.clientX, selection: effectiveRatioSelection, width: w };
+    rangeDrag.current = { mode, x: event.clientX, selection: effectiveRatioSelection, width: w };
   };
   const handleRangeMove = (event: React.PointerEvent<HTMLButtonElement>) => {
     const drag = rangeDrag.current;
@@ -2170,6 +2202,7 @@ export const Waveform: React.FC<Props> = ({
 
   return (
     <div
+      ref={boxRef}
       className={`waveform-box ${className}`}
       style={height ? ({ '--waveform-h': `${height}px` } as React.CSSProperties) : undefined}
       onPointerLeave={() => setHoverPeak(null)}
@@ -2220,21 +2253,45 @@ export const Waveform: React.FC<Props> = ({
         if (endPct < 0 || startPct > 100) return null;
         const clampedStart = Math.max(0, Math.min(100, startPct));
         const clampedEnd = Math.max(clampedStart, Math.min(100, endPct));
+        const handleW = isCoarse ? 34 : 14;
+        const layout = laneW > 0
+          ? computeRangeHandleLayout((clampedStart / 100) * laneW, (clampedEnd / 100) * laneW, laneW, handleW)
+          : null;
         return (
           <div className="waveform-selection waveform-selection-master">
             {(['start', 'end', 'pan'] as const).map(mode => {
               if (mode === 'start' && (startPct < -2 || startPct > 102)) return null;
               if (mode === 'end' && (endPct < -2 || endPct > 102)) return null;
+              const rangeStyle: React.CSSProperties = layout
+                ? mode === 'start'
+                  ? ({
+                      left: `${layout.startLeft}px`,
+                      width: `${layout.startWidth}px`,
+                      '--line-offset': `${layout.startLineOffset}px`,
+                    } as React.CSSProperties)
+                  : mode === 'end'
+                    ? ({
+                        left: `${layout.endLeft}px`,
+                        width: `${layout.endWidth}px`,
+                        '--line-offset': `${layout.endLineOffset}px`,
+                      } as React.CSSProperties)
+                    : ({
+                        left: `${layout.panLeft}px`,
+                        width: `${layout.panWidth}px`,
+                      } as React.CSSProperties)
+                : mode === 'pan'
+                  ? ({
+                      '--range-left': `${clampedStart}%`,
+                      '--range-width': `${clampedEnd - clampedStart}%`,
+                    } as React.CSSProperties)
+                  : ({
+                      '--range-left': `${mode === 'end' ? clampedEnd : clampedStart}%`,
+                    } as React.CSSProperties);
               return (
                 <button
-                  key={mode} type="button" className={`waveform-range ${mode}`}
+                  key={mode} type="button" className={`waveform-range ${mode}${layout?.flippedOutward && mode !== 'pan' ? ' is-outward' : ''}`}
                   aria-label={mode === 'pan' ? 'Move selection' : `Selection ${mode}`}
-                  style={
-                    {
-                      '--range-left': `${mode === 'end' ? clampedEnd : clampedStart}%`,
-                      ...(mode === 'pan' ? { '--range-width': `${clampedEnd - clampedStart}%` } : {}),
-                    } as React.CSSProperties
-                  }
+                  style={rangeStyle}
                   onPointerDown={event => handleRangeDown(event, mode)} onPointerMove={handleRangeMove}
                   onPointerUp={handleRangeUp} onPointerCancel={handleRangeUp} onClick={event => event.stopPropagation()}
                 />
