@@ -9,7 +9,7 @@ import { useOptions, type TagCategory } from '@/hooks/use-options';
 import { openGate } from '@/lib/gate';
 import { toast } from 'sonner';
 import { Upload, Sparkles, ChevronDown } from 'lucide-react';
-import { Tooltip } from './daw/Tooltip';
+import { Tooltip } from './daw/tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger } from './ui/select';
 
 export function resolveCanonicalGenres(raw: string[], categories: TagCategory[]): string[] {
@@ -130,13 +130,12 @@ export const GenresModal: React.FC<GenresModalProps> = ({
     >
       <div className="studio-param-modal-content studio-tags-expanding-modal">
         <div
-          className={`studio-tags-core-tabs ${
-            categories.length === 4
-              ? 'cols-4'
-              : categories.length === 6
-                ? 'cols-3'
-                : 'cols-wrap'
-          }`}
+          className={`studio-tags-core-tabs ${categories.length === 4
+            ? 'cols-4'
+            : categories.length === 6
+              ? 'cols-3'
+              : 'cols-wrap'
+            }`}
         >
           {categories.map((cat) => {
             const isExpanded = expandedTagCategory === cat.id;
@@ -267,20 +266,61 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
   const [generatingCover, setGeneratingCover] = useState(false);
   const [saving, setSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const genresDirtyRef = useRef(false);
+  const coverAbortRef = useRef<AbortController | null>(null);
+  const coverReqIdRef = useRef(0);
+  const songContextRef = useRef<{
+    songId: string;
+    prompt: string;
+    lyrics: string;
+    production: string[];
+    mood: string[];
+    vocal: string[];
+  }>({
+    songId: '',
+    prompt: '',
+    lyrics: '',
+    production: [],
+    mood: [],
+    vocal: [],
+  });
+
+  const handleGenresChange: React.Dispatch<React.SetStateAction<string[]>> = (next) => {
+    genresDirtyRef.current = true;
+    setGenres(next);
+  };
 
   useEffect(() => {
+    coverAbortRef.current?.abort();
+    coverAbortRef.current = null;
+    coverReqIdRef.current += 1;
+    setGeneratingCover(false);
+    genresDirtyRef.current = false;
+
     if (!isOpen || !song) {
       setGenresModalOpen(false);
+      songContextRef.current = { songId: '', prompt: '', lyrics: '', production: [], mood: [], vocal: [] };
       return;
     }
     setTitle(song.title || '');
     const initialRaw = [...(song.genres || []), ...(song.tags || [])];
     setGenres(resolveCanonicalGenres(initialRaw, genreCategories).slice(0, 3));
-    setAlbumId(song.album_id || '');
+    const initialAlbumIds = Array.isArray(song.album_ids)
+      ? song.album_ids
+      : albums.filter((a) => a.song_ids?.includes(song.id)).map((a) => a.id);
+    setAlbumId(initialAlbumIds[0] || '');
     setImage(song.image ? song.image : null);
     setStreamPrice(String(song.stream_price ?? 0.05));
     setLicenses(String(song.licenses ?? 50));
     setLicensePrice(String(song.license_price ?? 20));
+    songContextRef.current = {
+      songId: song.id,
+      prompt: '',
+      lyrics: '',
+      production: Array.isArray(song.production) ? song.production : [],
+      mood: Array.isArray(song.mood) ? song.mood : [],
+      vocal: Array.isArray(song.vocal) ? song.vocal : [],
+    };
 
     let cancelled = false;
     api
@@ -291,13 +331,40 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
       .then((project) => {
         if (cancelled || !project?.song) return;
         const remoteSong: Song = project.song;
-        const remoteRaw = [...(remoteSong.genres || []), ...(remoteSong.tags || [])];
-        setGenres(resolveCanonicalGenres(remoteRaw, genreCategories).slice(0, 3));
+        if (!genresDirtyRef.current) {
+          const remoteRaw = [...(remoteSong.genres || []), ...(remoteSong.tags || [])];
+          setGenres(resolveCanonicalGenres(remoteRaw, genreCategories).slice(0, 3));
+        }
+        const takes: Array<{ task?: string; is_active?: boolean; prompt?: string | null; lyrics?: string | null; provenance?: any }> =
+          Array.isArray(project.takes) ? project.takes : [];
+        const promptTake =
+          takes.find((t) => t.task === 'text2music' && t.prompt?.trim()) ??
+          takes.find((t) => t.is_active && t.prompt?.trim()) ??
+          takes.find((t) => t.prompt?.trim());
+        const lyricsTake =
+          takes.find((t) => t.is_active && t.lyrics?.trim()) ??
+          takes.find((t) => t.task === 'text2music' && t.lyrics?.trim()) ??
+          takes.find((t) => t.lyrics?.trim());
+        const submitted = promptTake?.provenance?.parameters?.submitted;
+        songContextRef.current = {
+          songId: song.id,
+          prompt:
+            promptTake?.prompt?.trim() ||
+            (typeof submitted?.prompt === 'string' ? submitted.prompt.trim() : ''),
+          lyrics:
+            lyricsTake?.lyrics?.trim() ||
+            (typeof submitted?.lyrics === 'string' ? submitted.lyrics.trim() : ''),
+          production: Array.isArray(remoteSong.production) ? remoteSong.production : [],
+          mood: Array.isArray(remoteSong.mood) ? remoteSong.mood : [],
+          vocal: Array.isArray(remoteSong.vocal) ? remoteSong.vocal : [],
+        };
       })
-      .catch(() => {});
+      .catch(() => { });
 
     return () => {
       cancelled = true;
+      coverAbortRef.current?.abort();
+      coverAbortRef.current = null;
     };
   }, [isOpen, song?.id]);
 
@@ -333,34 +400,54 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
   };
 
   const handleGenerateCover = async (retry = false) => {
+    if (!song) return;
     if (!await openGate({ steps: ['login', 'funding'] })) return;
+    coverAbortRef.current?.abort();
+    const controller = new AbortController();
+    coverAbortRef.current = controller;
+    const reqId = ++coverReqIdRef.current;
+    const targetSongId = song.id;
+    const ctx = songContextRef.current.songId === targetSongId ? songContextRef.current : null;
+
     setGeneratingCover(true);
     try {
-      const styleLabel = genres.join(', ');
       const res = await api.fetch('/api/generation/cover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        userAddress: activeAddress ?? undefined,
+        signal: controller.signal,
         body: JSON.stringify({
-          prompt: `${title.trim() || 'futuristic soundscape'}${styleLabel ? `, ${styleLabel} music style` : ''}, cyberpunk dark aesthetic artwork`,
+          songId: targetSongId,
           title: title.trim() || undefined,
-          style: styleLabel || undefined,
+          prompt: ctx?.prompt || undefined,
+          lyrics: ctx?.lyrics || undefined,
+          genres,
+          production: ctx?.production,
+          mood: ctx?.mood,
+          vocal: ctx?.vocal,
         }),
       });
+      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
       if (res.status === 402) {
         void openGate({ steps: ['login', 'funding'], reason: 'Session budget exhausted' })
-          .then(ready => { if (ready && !retry) void handleGenerateCover(true); });
+          .then(ready => { if (ready && !retry && reqId === coverReqIdRef.current) void handleGenerateCover(true); });
         return;
       }
       const result = await res.json();
+      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
       if (!res.ok || !result.imageUrl) {
         throw new Error(result.error || 'Failed to generate cover');
       }
       setImage(result.imageUrl);
       toast.success('AI cover generated');
     } catch (err: any) {
+      if (err?.name === 'AbortError' || reqId !== coverReqIdRef.current) return;
       toast.error(err.message || 'Cover generation failed');
     } finally {
-      setGeneratingCover(false);
+      if (reqId === coverReqIdRef.current) {
+        setGeneratingCover(false);
+        if (coverAbortRef.current === controller) coverAbortRef.current = null;
+      }
     }
   };
 
@@ -415,17 +502,30 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
         throw new Error(updated.error || 'Failed to update song details');
       }
 
-      const prevAlbumId = song.album_id || '';
-      if (albumId !== prevAlbumId) {
-        if (prevAlbumId) {
-          await removeSongFromAlbumApi(prevAlbumId, song.id, activeAddress ?? undefined);
-        }
-        if (albumId) {
-          await addSongToAlbumApi(albumId, song.id, activeAddress ?? undefined);
+      const prevAlbumIds = Array.isArray(song.album_ids)
+        ? song.album_ids
+        : albums.filter((a) => a.song_ids?.includes(song.id)).map((a) => a.id);
+      const prevPrimaryAlbumId = prevAlbumIds[0] || '';
+      let nextAlbumIds = [...prevAlbumIds];
+      if (albumId !== prevPrimaryAlbumId) {
+        if (!albumId) {
+          for (const oldId of prevAlbumIds) {
+            await removeSongFromAlbumApi(oldId, song.id, activeAddress ?? undefined);
+          }
+          nextAlbumIds = [];
+        } else {
+          if (prevPrimaryAlbumId && prevPrimaryAlbumId !== albumId) {
+            await removeSongFromAlbumApi(prevPrimaryAlbumId, song.id, activeAddress ?? undefined);
+            nextAlbumIds = nextAlbumIds.filter((id) => id !== prevPrimaryAlbumId);
+          }
+          if (!nextAlbumIds.includes(albumId)) {
+            await addSongToAlbumApi(albumId, song.id, activeAddress ?? undefined);
+            nextAlbumIds = [albumId, ...nextAlbumIds];
+          }
         }
         onAlbumsChanged?.();
       }
-      const nextAlbum = albums.find((a) => a.id === albumId);
+      const nextAlbum = albums.find((a) => a.id === (nextAlbumIds[0] || ''));
 
       store.updateSong(song.id, {
         title: title.trim(),
@@ -433,7 +533,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
         tags: genres,
         image: patchPayload.image,
         stream_price: sPrice,
-        album_id: albumId || null,
+        album_ids: nextAlbumIds,
         album_title: nextAlbum ? nextAlbum.title : null,
         ...(!song.public && !isRemix ? { licenses: lCount, license_price: lPrice } : {}),
       });
@@ -473,7 +573,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
                   <button
                     type="button"
                     className="studio-tags-active-pill"
-                    onClick={() => setGenres((prev) => prev.filter((t) => t !== tagId))}
+                    onClick={() => handleGenresChange((prev) => prev.filter((t) => t !== tagId))}
                   >
                     <span>{tagId.toUpperCase()}</span>
                     <span className="studio-tags-active-pill-x">✕</span>
@@ -482,11 +582,11 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
               ))}
               <button
                 type="button"
-                className="studio-tags-active-pill"
+                className="studio-tags-add-pill"
                 onClick={() => setGenresModalOpen(true)}
                 aria-label="Open genres modal"
               >
-                <span>{genres.length > 0 ? '+' : 'ADD'}</span>
+                <span>+ ADD</span>
               </button>
             </div>
           </div>
@@ -516,7 +616,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
           isOpen={genresModalOpen}
           onClose={() => setGenresModalOpen(false)}
           selected={genres}
-          onChange={setGenres}
+          onChange={handleGenresChange}
           categories={genreCategories}
           maxTotal={3}
         />
@@ -545,6 +645,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
                     <button
                       type="button"
                       className="studio-avatar-remove"
+                      aria-label="Remove cover"
                       onClick={(e) => {
                         e.stopPropagation();
                         setImage(null);
@@ -580,7 +681,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
                 {generatingCover ? 'GENERATING…' : 'GENERATE AI COVER'}
               </Button>
               <div className="edit-song-cover-hint">
-                Upload custom image or generate cyber artwork from title & genre.
+                Upload an image or generate a new artwork.
               </div>
             </div>
           </div>

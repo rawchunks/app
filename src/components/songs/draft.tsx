@@ -1,5 +1,5 @@
 import { useGuideOwner } from '../guide/owners';
-import React, { useRef } from 'react';
+import React from 'react';
 import {
   Play,
   Pause,
@@ -9,113 +9,69 @@ import {
   Trash2,
   Upload,
   Sliders,
-  MoreHorizontal,
   Lock,
-  GitBranch,
+  Globe,
   ChevronRight,
   GitFork,
   Film,
   ListStart,
+  Share2,
+  ExternalLink,
 } from 'lucide-react';
 import { store } from '../../lib/store';
 import { Button } from '../button';
 import { Badge } from '../badge';
-import { Tooltip } from '../daw/Tooltip';
-import { Popover } from '../popover';
+import { Tooltip } from '../daw/tooltip';
 import { Versions } from './versions';
 import { Licenses } from './licenses';
 import {
-  CoverArt,
   normalizeTags,
   formatDuration,
 } from './card';
 import { GenreBadges } from '../dashboard/genres';
+import { navigateToSong } from '../../lib/routes';
 import type { Song } from '../../lib/schema';
-
-export type FinderViewMode = 'grid' | 'list' | 'columns';
 
 export interface DraftProps {
   song: Song;
   versions: Song[];
   albumTitle: string | null;
   albumCover: string | null;
-  viewMode?: FinderViewMode;
+  trackIndex?: number | null;
   isSelected?: boolean;
+  isPublished?: boolean;
   onSelectRow?: (song: Song) => void;
   isPlayingThis: boolean;
   onPlayToggle: () => void;
   onSelectVersion: (version: Song) => void;
   onAddToAlbum?: (song: Song) => void;
-  isMenuOpen?: boolean;
-  onToggleMenu?: () => void;
   onEditDetails?: (song: Song) => void;
   onEditInStudio?: (song: Song) => void;
   onDirectVideo?: (song: Song) => void;
   onDownload?: (song: Song) => void;
+  onShare?: (song: Song) => void;
   onDelete?: (id: string) => void;
   onPublishClick?: (song: Song) => void;
   publicPending?: boolean;
   isRemixLicensed?: boolean;
+  creatorHandle?: string | null;
 }
 
-const formatRelativeDate = (iso?: string): string => {
-  if (!iso) return '—';
-  const ts = new Date(iso).getTime();
-  if (!Number.isFinite(ts) || ts <= 0) return '—';
-  const diff = Date.now() - ts;
-  const day = 86_400_000;
-  if (diff < day) return 'Today';
-  if (diff < 2 * day) return 'Yesterday';
-  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-};
-
 /**
- * Private Workspace Song Component (/profile -> WORKSPACE).
- * Purpose-built for unminted WIP drafts, multi-version studio sessions, and licensed remix stems.
- * Supports macOS Finder view modes: 'grid' (Icons), 'list' (Table), and 'columns' (Miller Columns).
+ * Compact Columns track row for Workspace Stage 01 (Col 2).
  */
 export const Draft: React.FC<DraftProps> = ({
   song,
   versions,
-  albumTitle,
   albumCover,
-  viewMode = 'grid',
+  trackIndex = null,
   isSelected = false,
+  isPublished = false,
   onSelectRow,
   isPlayingThis,
   onPlayToggle,
-  onSelectVersion,
-  onAddToAlbum,
-  isMenuOpen = false,
-  onToggleMenu,
-  onEditDetails,
-  onEditInStudio,
-  onDirectVideo,
-  onDownload,
-  onDelete,
-  onPublishClick,
-  publicPending = false,
   isRemixLicensed = false,
 }) => {
-  useGuideOwner({
-    id: 'card',
-    scope: viewMode === 'columns' ? `profile:col:${song.id}` : `profile:${song.id}`,
-    handles: (step) => viewMode !== 'columns' && ['K5', 'K7', 'M4'].includes(step.id),
-    prepare: ({ step, bind }) => {
-      const id = bind('song', song.id);
-      if (id !== song.id) return;
-      if (step.id === 'K5' && (!versions || versions.length < 2))
-        return {
-          target: 'card.version-status',
-          entity: song.id,
-          description: 'This track has one version.',
-        };
-      return { entity: song.id, focus: step.id === 'K5' ? '[aria-pressed="true"]' : undefined };
-    },
-  });
-
-  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const tags = normalizeTags(song.tags);
   const coverSrc =
     song.image && song.image.trim() !== ''
       ? song.image
@@ -123,115 +79,36 @@ export const Draft: React.FC<DraftProps> = ({
         ? albumCover
         : '/branding/mark.svg';
   const isFallbackCover = coverSrc === '/branding/mark.svg';
+  const isRemix = Boolean(isRemixLicensed || song.is_remix || song.source);
 
-  const renderMenuDropdown = () => {
-    if (isRemixLicensed) return null;
-    return (
-      <Popover
-        open={isMenuOpen}
-        onClose={() => {
-          if (isMenuOpen) onToggleMenu?.();
-        }}
-        anchorRef={menuTriggerRef}
-        placement="bottom"
-        align="end"
-        mobileSheet
-        sheetTitle={song.title}
-        className="profile-menu-dropdown"
-        role="menu"
-        ariaLabel={`Options for ${song.title}`}
-      >
-        {onEditDetails && (
-          <button
-            type="button"
-            role="menuitem"
-            className="profile-menu-item profile-item-details"
-            data-guide="card.details-item"
-            onClick={() => onEditDetails(song)}
-          >
-            <Sliders size={13} />
-            <span>SONG DETAILS</span>
-          </button>
-        )}
-        {onAddToAlbum && (
-          <button
-            type="button"
-            role="menuitem"
-            className="profile-menu-item profile-item-album"
-            onClick={() => onAddToAlbum(song)}
-          >
-            <Disc3 size={13} />
-            <span>ADD TO ALBUM</span>
-          </button>
-        )}
-        {onEditInStudio && (
-          <button
-            type="button"
-            role="menuitem"
-            className="profile-menu-item profile-item-audio"
-            data-guide="card.editor-item"
-            onClick={() => onEditInStudio(song)}
-          >
-            <Pencil size={13} />
-            <span>AUDIO EDITOR</span>
-          </button>
-        )}
-        {onDirectVideo && (
-          <button
-            type="button"
-            role="menuitem"
-            className="profile-menu-item profile-item-video"
-            onClick={() => onDirectVideo(song)}
-          >
-            <Film size={13} />
-            <span>{song.video ? 'VIDEO DIRECTOR ✓' : 'VIDEO DIRECTOR'}</span>
-          </button>
-        )}
-        {onDownload && (
-          <button
-            type="button"
-            role="menuitem"
-            className="profile-menu-item profile-item-download"
-            onClick={() => onDownload(song)}
-          >
-            <Download size={13} />
-            <span>DOWNLOAD</span>
-          </button>
-        )}
-        {onDelete && (
-          <>
-            <div className="profile-menu-divider" role="separator" />
-            <button
-              type="button"
-              role="menuitem"
-              className="profile-menu-item profile-item-delete"
-              onClick={() => onDelete(song.id)}
-            >
-              <Trash2 size={13} />
-              <span>DELETE</span>
-            </button>
-          </>
-        )}
-      </Popover>
-    );
-  };
+  return (
+    <div
+      className={`finder-col-item ${isSelected ? 'selected' : ''} ${isPlayingThis ? 'playing' : ''}`}
+      onClick={() => onSelectRow?.(song)}
+      role="button"
+      tabIndex={0}
+      aria-current={isSelected ? 'true' : undefined}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelectRow?.(song);
+        }
+      }}
+    >
+      {trackIndex !== null && (
+        <span className="finder-col-track-num">
+          {String(trackIndex).padStart(2, '0')}
+        </span>
+      )}
 
-  // ---------------------------------------------------------------------------
-  // 1. FINDER COLUMNS VIEW ITEM (Compact Miller Column Row)
-  // ---------------------------------------------------------------------------
-  if (viewMode === 'columns') {
-    return (
-      <div
-        className={`finder-col-item ${isSelected ? 'selected' : ''} ${isPlayingThis ? 'playing' : ''}`}
-        onClick={() => onSelectRow?.(song)}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onSelectRow?.(song);
-          }
+      <button
+        type="button"
+        className={`finder-col-thumb-btn ${isPlayingThis ? 'active' : ''}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onPlayToggle();
         }}
+        aria-label={isPlayingThis ? `Pause ${song.title}` : `Play ${song.title}`}
       >
         <img
           src={coverSrc}
@@ -239,314 +116,392 @@ export const Draft: React.FC<DraftProps> = ({
           className={`finder-col-thumb ${isFallbackCover ? 'fallback' : ''}`}
           loading="lazy"
         />
+        <span className="finder-col-thumb-play" aria-hidden="true">
+          {isPlayingThis ? <Pause size={11} /> : <Play size={11} />}
+        </span>
+      </button>
 
+      <div className="finder-col-row-main">
         <span className="finder-col-title" title={song.title}>
           {song.title}
         </span>
-
-        {versions.length > 1 && (
-          <span className="finder-col-versions-pill" title={`${versions.length} versions`}>
-            v{versions.length}
-          </span>
-        )}
-
-        <ChevronRight size={12} className="finder-col-chevron" />
-      </div>
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // 2. FINDER LIST VIEW ROW (Sortable Dense Studio Table Row)
-  // ---------------------------------------------------------------------------
-  if (viewMode === 'list') {
-    return (
-      <div
-        data-guide-entity={song.id}
-        className={`finder-list-row ${isPlayingThis ? 'playing' : ''} ${isSelected ? 'selected' : ''}`}
-        onClick={() => onSelectRow?.(song)}
-      >
-        <div className="finder-list-cell finder-cell-main">
-          <button
-            type="button"
-            data-guide="card.stream"
-            className={`finder-list-thumb-btn ${isPlayingThis ? 'active' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onPlayToggle();
-            }}
-            aria-label={isPlayingThis ? 'Pause' : 'Play'}
-          >
-            <img
-              src={coverSrc}
-              alt={song.title}
-              className={`finder-list-thumb ${isFallbackCover ? 'fallback' : ''}`}
-              loading="lazy"
-            />
-            <span className="finder-list-thumb-overlay">
-              {isPlayingThis ? <Pause size={12} /> : <Play size={12} />}
-            </span>
-          </button>
-
-          <div className="finder-list-title-wrap">
-            <span className="finder-list-title" title={song.title}>
-              {song.title}
-            </span>
-            {versions.length > 1 && (
-              <div className="finder-list-versions" onClick={(e) => e.stopPropagation()}>
-                <Versions songs={versions} selected={song.id} onSelect={onSelectVersion} />
-              </div>
-            )}
-            {(isRemixLicensed || song.is_remix || song.source) && (
-              <Badge variant="secondary">
-                <GitFork size={10} />
-                <span className="remix-btn-label">REMIX</span>
-              </Badge>
-            )}
-          </div>
-        </div>
-
-        <div className="finder-list-cell finder-cell-album">
-          <button
-            type="button"
-            className={`finder-album-pill ${onAddToAlbum && !isRemixLicensed ? 'clickable' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (onAddToAlbum && !isRemixLicensed) onAddToAlbum(song);
-            }}
-            disabled={!onAddToAlbum || isRemixLicensed}
-            title={albumTitle ? `Album: ${albumTitle}` : 'Assign to Album'}
-          >
-            <Disc3 size={11} />
-            <span>{albumTitle || 'SINGLE'}</span>
-          </button>
-        </div>
-
-        <div className="finder-list-cell finder-cell-genre">
-          {tags.length > 0 ? <GenreBadges genres={tags} /> : <span className="finder-dim">—</span>}
-        </div>
-
-        <div
-          className="finder-list-cell finder-cell-duration"
-          data-guide="card.version-status"
-        >
+        <span className="finder-col-sub">
           {formatDuration(song.duration)}
-        </div>
-
-        <div className="finder-list-cell finder-cell-date">
-          {formatRelativeDate(song.created_at)}
-        </div>
-
-        <div
-          className="finder-list-cell finder-cell-actions"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {!isRemixLicensed && !song.public && onPublishClick && (
-            <Tooltip title="Publish Track" description="Mint on-chain and publish to Market">
-              <Button
-                variant="primary"
-                size="xs"
-                data-guide="profile-card-publish"
-                onClick={() => onPublishClick(song)}
-                disabled={Boolean(publicPending)}
-                aria-label="Publish track"
-              >
-                <Upload size={12} />
-              </Button>
-            </Tooltip>
-          )}
-          {!isRemixLicensed && onToggleMenu && (
-            <div className="profile-menu-wrap">
-              <Tooltip title="Draft Options" description="Details, album, editor, download, or delete">
-                <button
-                  ref={menuTriggerRef}
-                  type="button"
-                  className="profile-card-more-btn"
-                  data-guide="profile-card-menu"
-                  aria-haspopup="menu"
-                  aria-expanded={isMenuOpen}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleMenu();
-                  }}
-                  aria-label="Track options"
-                >
-                  <MoreHorizontal size={13} />
-                </button>
-              </Tooltip>
-              {renderMenuDropdown()}
-            </div>
-          )}
-        </div>
+        </span>
       </div>
-    );
-  }
 
-  // ---------------------------------------------------------------------------
-  // 3. FINDER GRID VIEW CARD (Default Icon Card)
-  // ---------------------------------------------------------------------------
-  const maxVisibleTags = albumTitle ? 1 : 2;
-  const visibleTags = tags.slice(0, maxVisibleTags);
-  const overflowCount = Math.max(0, tags.length - maxVisibleTags);
+      {isPublished && (
+        <span className="finder-col-live-pill">LIVE</span>
+      )}
+
+      {!isPublished && isRemix && (
+        <span className="finder-col-remix-pill">
+          {isRemixLicensed ? 'LIC' : 'RMX'}
+        </span>
+      )}
+
+      {versions.length > 1 && (
+        <span className="finder-col-versions-pill" title={`${versions.length} versions`}>
+          v{versions.length}
+        </span>
+      )}
+
+      <ChevronRight size={12} className="finder-col-chevron" />
+    </div>
+  );
+};
+
+/**
+ * Compact Inspector for Workspace Col 3 (Desktop 720p <= 346px) & Mobile Inspector Modal.
+ * Provides flat direct actions with zero dropdown burying and full Guide support.
+ */
+export const DraftInspector: React.FC<DraftProps> = ({
+  song,
+  versions,
+  albumTitle,
+  albumCover,
+  isPublished = false,
+  isPlayingThis,
+  onPlayToggle,
+  onSelectVersion,
+  onAddToAlbum,
+  onEditDetails,
+  onEditInStudio,
+  onDirectVideo,
+  onDownload,
+  onShare,
+  onDelete,
+  onPublishClick,
+  publicPending = false,
+  isRemixLicensed = false,
+  creatorHandle,
+}) => {
+  useGuideOwner({
+    id: 'card',
+    scope: `profile:inspector:${song.id}`,
+    handles: (step) => ['K5', 'K7', 'M4'].includes(step.id),
+    prepare: ({ step, bind }) => {
+      const id = bind('song', song.id);
+      if (id !== song.id) return;
+      if (step.id === 'K5' && (!versions || versions.length < 2)) {
+        return {
+          target: 'card.version-status',
+          entity: song.id,
+          description: 'This track has one version.',
+        };
+      }
+      return {
+        entity: song.id,
+        focus: step.id === 'K5' ? '[aria-pressed="true"]' : undefined,
+      };
+    },
+  });
+
+  const tags = normalizeTags([
+    ...(Array.isArray(song.genres) ? song.genres : []),
+    ...(Array.isArray(song.tags) ? song.tags : []),
+  ]);
+  const coverSrc =
+    song.image && song.image.trim() !== ''
+      ? song.image
+      : albumCover && albumCover.trim() !== ''
+        ? albumCover
+        : '/branding/mark.svg';
+  const isFallbackCover = coverSrc === '/branding/mark.svg';
+  const isRemix = Boolean(isRemixLicensed || song.is_remix || song.source);
 
   return (
-    <div
-      data-guide-entity={song.id}
-      className={`market-card draft-card ${isPlayingThis ? 'playing' : ''}`}
-    >
-      <CoverArt
-        image={song.image}
-        albumCover={albumCover}
-        title={song.title}
-        isPlayingThis={isPlayingThis}
-        onPlayToggle={onPlayToggle}
-        versions={versions}
-        selectedId={song.id}
-        onSelectVersion={onSelectVersion}
-        network={song.network}
-        txHash={song.tx_hash}
-        txUrl={song.tx_url}
-        duration={song.duration}
-        topRightActions={
-          !isRemixLicensed && onToggleMenu ? (
-            <div className="profile-menu-wrap">
-              <Tooltip title="Draft Options" description="Details, album, editor, download, or delete">
-                <button
-                  ref={menuTriggerRef}
-                  type="button"
-                  className="profile-card-more-btn"
-                  data-guide="profile-card-menu"
-                  aria-haspopup="menu"
-                  aria-expanded={isMenuOpen}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleMenu();
-                  }}
-                  aria-label="Track options"
-                >
-                  <MoreHorizontal size={13} />
-                </button>
-              </Tooltip>
-            </div>
-          ) : null
-        }
-      />
+    <div className="finder-inspector-card" data-guide-entity={song.id}>
+      {/* Compact Hero Header */}
+      <div className="finder-inspector-hero">
+        <button
+          type="button"
+          data-guide="card.stream"
+          className={`finder-inspector-cover-btn ${isPlayingThis ? 'playing' : ''}`}
+          onClick={onPlayToggle}
+          aria-label={isPlayingThis ? `Pause ${song.title}` : `Play ${song.title}`}
+        >
+          <img
+            src={coverSrc}
+            alt={song.title}
+            className={`finder-inspector-cover ${isFallbackCover ? 'fallback' : ''}`}
+          />
+          <span className="finder-inspector-cover-overlay" aria-hidden="true">
+            {isPlayingThis ? <Pause size={18} /> : <Play size={18} />}
+          </span>
+        </button>
 
-      {renderMenuDropdown()}
-
-      <div className="market-card-body">
-        {/* Zone 1: Title + Album / Version Branch */}
-        <div className="market-card-identity">
-          <Tooltip title={song.title} className="profile-card-title-tooltip">
-            <div className="market-card-row-title">{song.title}</div>
-          </Tooltip>
-
-          <div
-            className={`market-card-row-album ${onAddToAlbum && !isRemixLicensed ? 'clickable' : ''}`}
-            onClick={
-              onAddToAlbum && !isRemixLicensed
-                ? (e) => {
-                  e.stopPropagation();
-                  onAddToAlbum(song);
-                }
-                : undefined
-            }
-          >
-            <Tooltip title="Private Draft">
-              <span className="profile-meta-status-icon private">
-                <Lock size={11} />
-              </span>
+        <div className="finder-inspector-meta">
+          <div className="finder-inspector-title-row">
+            <Tooltip title={song.title} style={{ minWidth: 0, flex: '1 1 auto' }}>
+              <span className="finder-inspector-title">{song.title}</span>
             </Tooltip>
-            <Tooltip title={albumTitle ? `Album: ${albumTitle}` : 'Assign to Album'}>
-              <span className="market-album-text">{albumTitle || 'SINGLE'}</span>
-            </Tooltip>
-            {versions.length > 1 && (
-              <Tooltip title={`${versions.length - 1} edit${versions.length - 1 === 1 ? '' : 's'}`}>
-                <span className="profile-edits-pill">
-                  <GitBranch size={10} />
-                  <span>{versions.length - 1}</span>
+          </div>
+
+          <div className="finder-inspector-status-row">
+            {isPublished ? (
+              <Badge variant="primary">
+                <Globe size={9} />
+                <span>LIVE</span>
+              </Badge>
+            ) : isRemixLicensed ? (
+              <Badge variant="secondary">
+                <GitFork size={9} />
+                <span>LICENSED</span>
+              </Badge>
+            ) : isRemix ? (
+              <Badge variant="secondary">
+                <GitFork size={9} />
+                <span>REMIX</span>
+              </Badge>
+            ) : (
+              <Badge variant="muted">
+                <Lock size={9} />
+                <span>DRAFT</span>
+              </Badge>
+            )}
+
+            <span className="finder-inspector-duration" data-guide="card.version-status">
+              {formatDuration(song.duration)}
+            </span>
+
+            {onAddToAlbum && !isRemixLicensed ? (
+              <button
+                type="button"
+                className="finder-inspector-album-chip"
+                onClick={() => onAddToAlbum(song)}
+                title={albumTitle ? `Albums: ${albumTitle}` : 'Add to Album'}
+              >
+                <Disc3 size={10} />
+                <span>{albumTitle || 'SINGLE'}</span>
+              </button>
+            ) : (
+              albumTitle && (
+                <span className="finder-inspector-album-chip static">
+                  <Disc3 size={10} />
+                  <span>{albumTitle}</span>
                 </span>
-              </Tooltip>
+              )
             )}
           </div>
-        </div>
 
-        {/* Zone 2: Genre Tags */}
-        <div className={`market-card-row-tags ${tags.length === 0 ? 'empty' : ''}`}>
-          {visibleTags.length > 0 ? (
-            <>
-              {visibleTags.map((t) => (
-                <Tooltip key={t} title="Genre / Style" description={t}>
-                  <Badge variant="secondary">{t}</Badge>
-                </Tooltip>
-              ))}
-              {overflowCount > 0 && (
-                <Tooltip title="All Genres & Styles" description={tags.join(' • ')}>
-                  <Badge variant="muted" className="card-tag-overflow">
-                    +{overflowCount}
-                  </Badge>
-                </Tooltip>
-              )}
-            </>
-          ) : (
-            <span aria-hidden="true">&nbsp;</span>
+          {tags.length > 0 && (
+            <div className="finder-inspector-tags">
+              <GenreBadges genres={tags} />
+            </div>
           )}
         </div>
+      </div>
 
-        {/* Zone 3: Remix / Licensed Provenance (only when applicable) */}
-        {(isRemixLicensed || song.source || song.is_remix) && (
-          <div className="market-pricing-box">
-            <div className="market-price-item">
-              <span className="market-price-label" aria-label="Lineage">
-                <GitFork size={12} />
-              </span>
-              <span className="market-price-val market-price-val-license remix-btn-label">
-                {isRemixLicensed ? 'LICENSED REMIX' : <span className="market-price-remix">REMIX</span>}
-              </span>
-            </div>
-          </div>
+      {/* Versions Strip (when multi-version) */}
+      {versions.length > 1 && (
+        <div className="finder-inspector-versions">
+          <span className="finder-inspector-versions-label">VERSIONS</span>
+          <Versions songs={versions} selected={song.id} onSelect={onSelectVersion} />
+        </div>
+      )}
+
+      {/* Compact Terms / Lineage Strip */}
+      <div className="finder-inspector-terms">
+        {isRemixLicensed ? (
+          <span>LICENSED</span>
+        ) : (
+          <>
+            <span>${Number(song.stream_price || 0).toFixed(3).replace(/0$/, '')}/MIN</span>
+            {!isRemix && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>${Number(song.license_price || 0).toFixed(0)} LIC</span>
+                <span aria-hidden="true">·</span>
+                <span>{song.licenses} QTY</span>
+              </>
+            )}
+          </>
         )}
+      </div>
 
-        {/* Zone 4: Primary Action */}
-        <div className="market-card-actions">
-          {isRemixLicensed ? (
+      {/* Flat Direct Actions */}
+      {isRemixLicensed ? (
+        <div className="finder-inspector-actions">
+          <div className="finder-inspector-license-action">
             <Licenses
               key={song.id}
               song={song}
               placement="profile"
               onEditSong={onEditInStudio}
               compact
+              remixLabel="Remix it"
             />
-          ) : (
-            <div className="profile-private-action-wrap" data-guide="profile-card-publish">
-              <Tooltip title="Play Next" description="Insert draft next in queue">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={(e: React.MouseEvent) => {
-                    e.stopPropagation();
-                    store.playNext(song);
-                  }}
-                  aria-label="Play draft next"
-                >
-                  <ListStart size={12} />
-                </Button>
-              </Tooltip>
-              <Tooltip title="Publish Track" description="Mint on-chain and publish to Market">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  className="profile-publish-icon-btn"
-                  onClick={() => onPublishClick?.(song)}
-                  disabled={Boolean(publicPending)}
-                  aria-label="Publish track"
-                >
-                  <Upload size={12} />
-                </Button>
-              </Tooltip>
-            </div>
-          )}
+          </div>
+          <div className="finder-inspector-grid">
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => store.playNext(song)}
+            >
+              <ListStart size={12} />
+              <span>PLAY NEXT</span>
+            </Button>
+            {onDownload && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => onDownload(song)}
+              >
+                <Download size={12} />
+                <span>DOWNLOAD</span>
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      ) : isPublished ? (
+        <div className="finder-inspector-actions">
+          <div className="finder-inspector-primary-row">
+            <Button
+              variant="primary"
+              size="xs"
+              onClick={() =>
+                navigateToSong(creatorHandle?.trim() || song.creator, song.title, song.id)
+              }
+            >
+              <ExternalLink size={12} />
+              <span>OPEN PAGE</span>
+            </Button>
+            {onDirectVideo && (
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => onDirectVideo(song)}
+              >
+                <Film size={12} />
+                <span>{song.video ? 'VIDEO ✓' : 'VIDEO'}</span>
+              </Button>
+            )}
+          </div>
+
+          <div className="finder-inspector-grid">
+            {onAddToAlbum && (
+              <Button variant="ghost" size="xs" onClick={() => onAddToAlbum(song)}>
+                <Disc3 size={12} />
+                <span>ALBUMS</span>
+              </Button>
+            )}
+            {onShare && (
+              <Button variant="ghost" size="xs" onClick={() => onShare(song)}>
+                <Share2 size={12} />
+                <span>SHARE</span>
+              </Button>
+            )}
+            {onEditInStudio && (
+              <Button
+                variant="ghost"
+                size="xs"
+                data-guide="card.editor-item"
+                onClick={() => onEditInStudio(song)}
+              >
+                <Pencil size={12} />
+                <span>AUDIO EDITOR</span>
+              </Button>
+            )}
+            {onDownload && (
+              <Button variant="ghost" size="xs" onClick={() => onDownload(song)}>
+                <Download size={12} />
+                <span>DOWNLOAD</span>
+              </Button>
+            )}
+          </div>
+
+          <hr className="profile-menu-divider" />
+
+          <div className="finder-inspector-grid">
+            <Button variant="ghost" size="xs" onClick={() => store.playNext(song)}>
+              <ListStart size={12} />
+              <span>PLAY NEXT</span>
+            </Button>
+            {onDelete && (
+              <Button variant="danger" size="xs" onClick={() => onDelete(song.id)}>
+                <Trash2 size={12} />
+                <span>DELETE</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="finder-inspector-actions">
+          <div className="finder-inspector-primary-row">
+            {onPublishClick && (
+              <Button
+                variant="primary"
+                size="xs"
+                data-guide="profile-card-publish"
+                onClick={() => onPublishClick(song)}
+                disabled={Boolean(publicPending)}
+              >
+                <Upload size={12} />
+                <span>{isRemix ? 'Publish your Remix' : 'PUBLISH'}</span>
+              </Button>
+            )}
+            {onEditInStudio && (
+              <Button
+                variant="secondary"
+                size="xs"
+                data-guide="card.editor-item"
+                onClick={() => onEditInStudio(song)}
+              >
+                <Pencil size={12} />
+                <span>{isRemix ? 'Edit your Remix' : 'AUDIO EDITOR'}</span>
+              </Button>
+            )}
+          </div>
+
+          <div className="finder-inspector-grid">
+            {onDirectVideo && (
+              <Button variant="ghost" size="xs" onClick={() => onDirectVideo(song)}>
+                <Film size={12} />
+                <span>{song.video ? 'VIDEO ✓' : 'VIDEO DIRECTOR'}</span>
+              </Button>
+            )}
+            {onEditDetails && (
+              <Button
+                variant="ghost"
+                size="xs"
+                data-guide="card.details-item"
+                onClick={() => onEditDetails(song)}
+              >
+                <Sliders size={12} />
+                <span>SONG DETAILS</span>
+              </Button>
+            )}
+            {onAddToAlbum && (
+              <Button variant="ghost" size="xs" onClick={() => onAddToAlbum(song)}>
+                <Disc3 size={12} />
+                <span>ADD TO ALBUM</span>
+              </Button>
+            )}
+            {onDownload && (
+              <Button variant="ghost" size="xs" onClick={() => onDownload(song)}>
+                <Download size={12} />
+                <span>DOWNLOAD</span>
+              </Button>
+            )}
+          </div>
+
+          <hr className="profile-menu-divider" />
+
+          <div className="finder-inspector-grid">
+            <Button variant="ghost" size="xs" onClick={() => store.playNext(song)}>
+              <ListStart size={12} />
+              <span>PLAY NEXT</span>
+            </Button>
+            {onDelete && (
+              <Button variant="danger" size="xs" onClick={() => onDelete(song.id)}>
+                <Trash2 size={12} />
+                <span>DELETE</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
