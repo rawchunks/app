@@ -248,30 +248,37 @@ export const Board: React.FC<BoardProps> = ({
   const [isCanvasOpen, setIsCanvasOpen] = useState<boolean>(false);
   const [isAddMenuOpen, setIsAddMenuOpen] = useState<boolean>(false);
   const [isVaultOpen, setIsVaultOpen] = useState<boolean>(false);
+  const [isTakesSheetOpen, setIsTakesSheetOpen] = useState<boolean>(false);
   const [mruIds, setMruIds] = useState<string[]>([]);
-  const [activeExtractedTakeId, setActiveExtractedTakeId] = useState<string | null>(null);
+  const [activeExtractedTakeId, setActiveExtractedTakeId] = useState<string | null | false>(null);
+  const [laneViewport, setLaneViewport] = useState<Viewport>({ zoomFactor: 1, viewOffset: 0 });
+  const [laneWidth, setLaneWidth] = useState<number>(0);
+  const [segmentHudWidth, setSegmentHudWidth] = useState<number>(0);
+  const [selectorHudWidth, setSelectorHudWidth] = useState<number>(0);
+  const [isCoarse, setIsCoarse] = useState<boolean>(false);
   const [guideDisplayId, setGuideDisplayId] = useState<string | null>(null);
   const [guideTakeId, setGuideTakeId] = useState<string | null>(null);
   const guideProjectId = useDawStore(state => state.songId);
   const guideSelectionRef = useRef(selection); guideSelectionRef.current = selection;
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
   const vaultBtnRef = useRef<HTMLButtonElement | null>(null);
+  const takesSheetBtnRef = useRef<HTMLButtonElement | null>(null);
+  const focusedLaneRef = useRef<HTMLDivElement | null>(null);
+  const segmentHudRef = useRef<HTMLDivElement | null>(null);
+  const selectorHudRef = useRef<HTMLDivElement | null>(null);
 
+  const handleViewportChange = React.useCallback((vp: Viewport) => {
+    setLaneViewport((prev) =>
+      Math.abs(prev.zoomFactor - vp.zoomFactor) < 0.001 &&
+        Math.abs(prev.viewOffset - vp.viewOffset) < 0.0005
+        ? prev
+        : vp
+    );
+  }, []);
 
   useEffect(() => {
-    if (!selectedTrackId || selectedTrackId === 'master') return;
-    const matchedTake = takes.find(
-      (t) =>
-        t.id === selectedTrackId &&
-        pending(t) &&
-        !isLayerTake(t) &&
-        !isFullSongRemixTake(t)
-    );
-    const mruKey = matchedTake
-      ? `cat-${(matchedTake.task || 'extract').toLowerCase()}`
-      : selectedTrackId;
-    setMruIds((prev) => [mruKey, ...prev.filter((id) => id !== mruKey && id !== selectedTrackId)]);
-  }, [selectedTrackId, takes]);
+    setLaneViewport({ zoomFactor: 1, viewOffset: 0 });
+  }, [selectedTrackId]);
 
   const hasVocalStem = tracks.some(
     (t) =>
@@ -411,18 +418,46 @@ export const Board: React.FC<BoardProps> = ({
       }) ?? null
     );
   }, [selection, allExtractedTakes, overlays, duration]);
-  const isManualSelection = Boolean(selection && !selectionMatchesTake && !activeExtractedTakeId);
+  const isManualSelection = Boolean(selection && !selectionMatchesTake && typeof activeExtractedTakeId !== 'string');
 
   useEffect(() => {
-    if (selection && !selectionMatchesTake) {
+    if (selection && !selectionMatchesTake && typeof activeExtractedTakeId === 'string') {
       setActiveExtractedTakeId(null);
     }
-  }, [selection, selectionMatchesTake]);
+  }, [selection, selectionMatchesTake, activeExtractedTakeId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia?.('(pointer: coarse)');
+    if (mq) {
+      setIsCoarse(mq.matches);
+      const onChange = (ev: MediaQueryListEvent) => setIsCoarse(ev.matches);
+      mq.addEventListener?.('change', onChange);
+      return () => mq.removeEventListener?.('change', onChange);
+    }
+  }, []);
+
+
+  useEffect(() => {
+    if (!selectedTrackId || selectedTrackId === 'master') return;
+    const matchedTake = takes.find(
+      (t) =>
+        t.id === selectedTrackId &&
+        pending(t) &&
+        !isLayerTake(t) &&
+        !isFullSongRemixTake(t)
+    );
+    const mruKey = matchedTake
+      ? `cat-${(matchedTake.task || 'extract').toLowerCase()}`
+      : selectedTrackId;
+    setMruIds((prev) => [mruKey, ...prev.filter((id) => id !== mruKey && id !== selectedTrackId)]);
+  }, [selectedTrackId, takes]);
 
   const activeExtractedTake = React.useMemo(() => {
     if (guideTakeId) return allExtractedTakes.find(t => t.id === guideTakeId) ?? null;
     if (isManualSelection) return null;
-    if (activeExtractedTakeId) {
+    if (activeExtractedTakeId === false) return null;
+    if (typeof activeExtractedTakeId === 'string') {
       const found = allExtractedTakes.find((t) => t.id === activeExtractedTakeId);
       if (found) return found;
     }
@@ -432,6 +467,51 @@ export const Board: React.FC<BoardProps> = ({
     const firstMounted = allExtractedTakes.find((t) => mounted(t, tracks, takes));
     return firstMounted ?? allExtractedTakes[0] ?? null;
   }, [isManualSelection, activeExtractedTakeId, selectionMatchesTake, allExtractedTakes, selectedTrackId, tracks, takes, guideTakeId]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const laneEl = focusedLaneRef.current;
+      if (laneEl) {
+        const w = laneEl.getBoundingClientRect().width;
+        if (w > 0) setLaneWidth((prev) => (Math.abs(prev - w) > 1 ? w : prev));
+      }
+      const segEl = segmentHudRef.current;
+      if (segEl) {
+        const w = segEl.getBoundingClientRect().width;
+        if (w > 0) setSegmentHudWidth((prev) => (Math.abs(prev - w) > 1 ? w : prev));
+      }
+      const selEl = selectorHudRef.current;
+      if (selEl) {
+        const w = selEl.getBoundingClientRect().width;
+        if (w > 0) setSelectorHudWidth((prev) => (Math.abs(prev - w) > 1 ? w : prev));
+      }
+    };
+    const schedule = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(measure);
+      }
+    };
+    schedule();
+    const ro = new ResizeObserver(schedule);
+    if (focusedLaneRef.current) ro.observe(focusedLaneRef.current);
+    if (segmentHudRef.current) ro.observe(segmentHudRef.current);
+    if (selectorHudRef.current) ro.observe(selectorHudRef.current);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [
+    selectedTrackId,
+    activeExtractedTake?.id,
+    laneViewport.zoomFactor,
+    laneViewport.viewOffset,
+    selection?.start,
+    selection?.end,
+    allExtractedTakes.length,
+  ]);
   const masterRemixTakes = React.useMemo(
     () =>
       takes
@@ -599,17 +679,17 @@ export const Board: React.FC<BoardProps> = ({
     if (startIfPaused) {
       const focusedLane = laneTracks.find((t) => t.id === selectedTrackId);
       if (focusedLane) {
-        setPlayhead(targetTime);
+        setPlayhead(targetTime, true);
         dawEngine.auditionTrack(focusedLane.id, targetTime);
       } else {
         dawEngine.stopAuditionTake(true);
         dawEngine.seek(targetTime);
-        setPlayhead(targetTime);
+        setPlayhead(targetTime, true);
         void dawEngine.startTransport(false);
       }
     } else {
       dawEngine.seek(targetTime);
-      setPlayhead(targetTime);
+      setPlayhead(targetTime, true);
     }
   };
 
@@ -654,7 +734,7 @@ export const Board: React.FC<BoardProps> = ({
       }
     }
     const timelineStart = start + offsetInSeg;
-    setPlayhead(timelineStart);
+    setPlayhead(timelineStart, true);
     const currentOriginals = useDawStore.getState().originals;
     const originalEnabled = !isRangeCoveredByIntervals(currentOriginals, start, end);
     const isTakeColored = !overlayTrack || !overlayTrack.muted;
@@ -668,6 +748,12 @@ export const Board: React.FC<BoardProps> = ({
     const finalLayers = layerIds.length > 0 ? layerIds : ['master', take.id];
     await dawEngine.auditionLayer(finalLayers, timelineStart, end);
   };
+
+  // Generate non-overlapping ticks for time ruler based on duration and live lane width
+  const rulerTicks = React.useMemo(
+    () => computeRulerTicks(totalDuration, laneWidth),
+    [totalDuration, laneWidth],
+  );
 
   // Generate ticks for time ruler (every 15s or 30s)
   const tickIntervalSec = totalDuration > 120 ? 30 : 15;
