@@ -725,10 +725,11 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     );
 
   const handleCreateAlbum = async () => {
-    if (!userAddr) {
-      void openGate({ steps: ['login'] });
-      return;
+    if (!addressRef.current) {
+      if (!await openGate({ steps: ['login'] })) return;
     }
+    const activeAddr = addressRef.current;
+    if (!activeAddr) return;
     if (!newAlbumTitle.trim()) return;
     setCreatingAlbum(true);
     try {
@@ -737,7 +738,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: newAlbumTitle.trim(),
-          creator: userAddr,
+          creator: activeAddr,
         }),
       });
       const album: Album = await res.json();
@@ -1031,26 +1032,30 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
     if (trimmedPrompt.length < 2 && !vibeImage && !activeAudio) return;
 
-    if (!userAddr) {
-      void openGate({ steps: ['login', 'terms', 'funding'] });
-      return;
-    }
-
-    if (!await openGate({ steps: ['terms', 'funding'] })) return;
+    const wasLoggedIn = Boolean(addressRef.current);
+    if (!await openGate({ steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'] })) return;
+    const activeAddr = addressRef.current;
+    if (!activeAddr) return;
 
     const controller = new AbortController();
     vibeAbortRef.current?.abort();
     vibeAbortRef.current = controller;
+    coverAbortRef.current?.abort();
+    coverAbortRef.current = null;
+    coverReqIdRef.current += 1;
+    pendingCoverSongIdsRef.current.clear();
+    applyResolvedCover(null);
 
+    const attachedImage = vibeImage;
     setIsVibing(true);
     setVibeStep(
-      vibeImage && activeAudio
+      attachedImage && activeAudio
         ? 'Analyzing image and voice/hum vibe...'
         : activeAudio
           ? 'Analyzing voice/hum rhythm, mood, and words...'
-          : vibeImage
+          : attachedImage
             ? 'Translating image into song prompt...'
-            : 'Starting Songwriter Agent...'
+            : 'Composing song details...'
     );
     setStudioFlow('control');
     setActiveSection('details');
@@ -1059,11 +1064,11 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       const res = await api.fetch('/api/vibe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        userAddress: userAddr,
+        userAddress: activeAddr,
         signal: controller.signal,
         body: JSON.stringify({
           prompt: trimmedPrompt || undefined,
-          image: vibeImage || undefined,
+          image: attachedImage || undefined,
           audio: activeAudio || undefined,
           modelVariant: model === 'sft' ? 'sft' : 'turbo',
         }),
@@ -1075,17 +1080,39 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             .then(ready => { if (ready && !retry) void handleVibe(true); });
           return;
         }
-        const errData = await res.json().catch(() => ({ error: 'Songwriter Agent failed' }));
-        throw new Error(errData.error || 'Songwriter Agent failed');
+        const errData = await res.json().catch(() => ({ error: 'Could not generate song details' }));
+        throw new Error(errData.error || 'Could not generate song details');
+      }
+
+      // Clear one-shot vibe attachments once accepted so they never bleed into subsequent songs
+      if (attachedImage) {
+        setVibeImage(null);
+        setVibeImageName(null);
+      }
+      if (activeAudio) {
+        setVibeAudio(null);
+        setVibeAudioDuration(0);
       }
 
       if (!res.body) {
-        throw new Error('Songwriter stream is unavailable');
+        throw new Error('Song composition stream is unavailable');
       }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let vibeCompleted = false;
+      let vibeFailed = false;
+      const vibeSnapshot = {
+        title: '',
+        prompt: trimmedPrompt,
+        lyrics: '',
+        instrumental: false,
+        genres: [] as string[],
+        production: [] as string[],
+        mood: [] as string[],
+        vocal: [] as string[],
+      };
 
       const applyEvent = (event: any) => {
         if (!event || typeof event !== 'object') return;
@@ -1094,11 +1121,13 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           return;
         }
         if (event.type === 'lyrics_start') {
+          vibeSnapshot.lyrics = '';
           setLyrics('');
           setVibeStep('Writing lyrics...');
           return;
         }
         if (event.type === 'lyrics_delta' && typeof event.delta === 'string') {
+          vibeSnapshot.lyrics += event.delta;
           setLyrics((prev) => prev + event.delta);
           return;
         }
@@ -1107,39 +1136,43 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           setVibeStep(null);
           return;
         }
-        if (event.type === 'cover_start') {
-          pendingCoverSongIdsRef.current.clear();
-          latestCoverUrlRef.current = null;
-          setIsGeneratingCover(true);
-          return;
-        }
-        if (event.type === 'cover') {
-          setIsGeneratingCover(false);
-          if (typeof event.imageUrl === 'string' && event.imageUrl) {
-            applyResolvedCover(event.imageUrl);
-          }
-          return;
-        }
         if (event.type === 'field') {
           const { field, value } = event;
           if (field === 'title' && typeof value === 'string') {
+            vibeSnapshot.title = value;
             setTitle(value);
           } else if (field === 'prompt' && typeof value === 'string') {
+            vibeSnapshot.prompt = value;
             setPrompt(value);
           } else if (field === 'instrumental') {
-            setInstrumental(Boolean(value));
+            const isInst = Boolean(value);
+            vibeSnapshot.instrumental = isInst;
+            if (isInst) {
+              vibeSnapshot.vocal = [];
+              vibeSnapshot.lyrics = '';
+            }
+            setInstrumental(isInst);
           } else if (field === 'vocalLanguage') {
             setSelectedLanguage(value ? String(value) : null);
           } else if (field === 'lyrics' && typeof value === 'string') {
+            vibeSnapshot.lyrics = value;
             setLyrics(value);
           } else if (field === 'genres' && Array.isArray(value)) {
-            setActiveGenres(value.map((t: unknown) => String(t)).slice(0, 3));
+            const next = value.map((t: unknown) => String(t)).slice(0, 3);
+            vibeSnapshot.genres = next;
+            setActiveGenres(next);
           } else if (field === 'production' && Array.isArray(value)) {
-            setActiveProduction(value.map((t: unknown) => String(t)).slice(0, 4));
+            const next = value.map((t: unknown) => String(t)).slice(0, 4);
+            vibeSnapshot.production = next;
+            setActiveProduction(next);
           } else if (field === 'mood' && Array.isArray(value)) {
-            setActiveMoods(value.map((t: unknown) => String(t)).slice(0, 3));
+            const next = value.map((t: unknown) => String(t)).slice(0, 3);
+            vibeSnapshot.mood = next;
+            setActiveMoods(next);
           } else if (field === 'vocal' && Array.isArray(value)) {
-            setActiveVocals(value.map((t: unknown) => String(t)).slice(0, 4));
+            const next = value.map((t: unknown) => String(t)).slice(0, 4);
+            vibeSnapshot.vocal = next;
+            setActiveVocals(next);
           } else if (field === 'bpm') {
             setBpm(typeof value === 'number' && Number.isFinite(value) ? value : null);
           } else if (field === 'timeSignature') {
@@ -1156,13 +1189,13 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           return;
         }
         if (event.type === 'error') {
-          setIsGeneratingCover(false);
-          toast.error(event.message || 'Songwriter Agent encountered an error');
+          vibeFailed = true;
+          toast.error(event.message || 'Could not complete song details');
           return;
         }
         if (event.type === 'done') {
-          setIsGeneratingCover(false);
-          toast.success('Songwriter Agent populated your studio');
+          vibeCompleted = true;
+          toast.success('Song details ready');
         }
       };
 
@@ -1192,14 +1225,18 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           // ignore
         }
       }
+
+      if (vibeCompleted && !vibeFailed && !controller.signal.aborted) {
+        // Hand off full completed song context (including lyrics) to standalone cover upsampler non-blocking
+        void requestCoverArt(vibeSnapshot, { silent: true, userAddress: activeAddr });
+      }
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
-        toast.error(err?.message || 'Error running Songwriter Agent');
+        toast.error(err?.message || 'Could not generate song details');
       }
     } finally {
       setIsVibing(false);
       setVibeStep(null);
-      setIsGeneratingCover(false);
       if (vibeAbortRef.current === controller) {
         vibeAbortRef.current = null;
       }
@@ -1211,16 +1248,14 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const handleGenerate = async () => {
     if (submittingRef.current || isVibing || !canSubmitGeneration) return;
 
-    if (!userAddr) {
-      void openGate({ steps: ['login', 'terms', 'funding'] });
-      return;
-    }
-
+    const wasLoggedIn = Boolean(addressRef.current);
     submittingRef.current = true;
     setIsSubmitting(true);
     let handedOff = false;
     try {
-      if (!await openGate({ steps: ['terms', 'funding'] })) return;
+      if (!await openGate({ steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'] })) return;
+      const activeAddr = addressRef.current;
+      if (!activeAddr) return;
 
       if (useVoice && !canUseVoice) {
         const modeLabel = generation?.modes.find((m) => m.id === voiceOutput)?.label ?? voiceOutput;
@@ -1229,7 +1264,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
       }
 
       handedOff = true;
-      void executeGenerate();
+      void executeGenerate(false, activeAddr);
     } finally {
       if (!handedOff) {
         submittingRef.current = false;
@@ -1238,8 +1273,9 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     }
   };
 
-  const executeGenerate = async (retry = false) => {
-    if (!userAddr) return;
+  const executeGenerate = async (retry = false, resolvedAddr?: string) => {
+    const activeAddr = resolvedAddr || addressRef.current;
+    if (!activeAddr) return;
     submittingRef.current = true;
     setIsSubmitting(true);
     let submitted = false;
@@ -1275,18 +1311,18 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         } else {
           if (!voiceFile) throw new Error('Choose a voice sample');
           const saved = uploadedVoice.current;
-          if (saved?.file === voiceFile && saved.creator === userAddr) {
+          if (saved?.file === voiceFile && saved.creator === activeAddr) {
             voiceId = saved.id;
           } else {
             const formData = new FormData();
-            formData.append('creator', userAddr);
+            formData.append('creator', activeAddr);
             formData.append('name', voiceFile.name.replace(/\.[^/.]+$/, ''));
             formData.append('file', voiceFile);
-            const response = await api.fetch('/api/voices/upload', { method: 'POST', body: formData, userAddress: userAddr });
+            const response = await api.fetch('/api/voices/upload', { method: 'POST', body: formData, userAddress: activeAddr });
             if (response.status === 402) {
               releaseSubmit();
               finishGeneration();
-              if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return executeGenerate(true);
+              if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return executeGenerate(true, activeAddr);
               return;
             }
             const result = await response.json();
@@ -1295,7 +1331,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             const savedVoice = rememberVoice(result.voice);
             if (!savedVoice.sample_url) throw new Error('Voice sample is unavailable');
             if (currentVoiceFile.current === voiceFile) {
-              uploadedVoice.current = { file: voiceFile, creator: userAddr, id: savedVoice.id };
+              uploadedVoice.current = { file: voiceFile, creator: activeAddr, id: savedVoice.id };
               setUploadedVoiceId(savedVoice.id);
             }
             voiceId = savedVoice.id;
@@ -1310,7 +1346,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          creatorAddress: userAddr,
+          creatorAddress: activeAddr,
           title: genTitle || undefined,
           image: currentCover,
           albumId: genAlbumId || undefined,
@@ -1339,7 +1375,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         if (res.status === 402) {
           releaseSubmit();
           finishGeneration();
-          if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return executeGenerate(true);
+          if (!retry && await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' })) return executeGenerate(true, activeAddr);
           return;
         }
         const err = await res.json().catch(() => ({ error: 'Failed to start generation' }));
@@ -1366,9 +1402,9 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         Array.isArray(createdSlots) && createdSlots.length
           ? createdSlots
           : [
-              { id: songId, variation: 1, title: `${baseTitle} (#1)` },
-              ...(songBId ? [{ id: songBId, variation: 2 as const, title: `${baseTitle} (#2)` }] : []),
-            ];
+            { id: songId, variation: 1, title: `${baseTitle} (#1)` },
+            ...(songBId ? [{ id: songBId, variation: 2 as const, title: `${baseTitle} (#2)` }] : []),
+          ];
 
       if (coverPendingAtStart) {
         for (const slot of pairSlots) {
@@ -1386,10 +1422,10 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           production: activeProduction,
           mood: activeMoods,
           vocal: instrumental ? [] : activeVocals,
-          creator: userAddr,
+          creator: activeAddr,
           public: false,
           image: resolvedTrackCover,
-          album_id: genAlbumId,
+          album_ids: genAlbumId ? [genAlbumId] : [],
           licenses,
           stream_price: streamPrice,
           license_price: licensePrice,
@@ -1414,7 +1450,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           if (!slot.id) continue;
           void api.fetch(`/api/songs/${encodeURIComponent(slot.id)}`, {
             method: 'PATCH',
-            userAddress: userAddr,
+            userAddress: activeAddr,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ image: resolvedTrackCover }),
           }).catch(() => { });
@@ -1424,25 +1460,42 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
       toast.info(activeGenerationsRef.current > 1 ? `Queued ${baseTitle}` : 'Generating tracks...');
 
+      const pendingEntry: PendingBatch = {
+        taskId,
+        songId,
+        baseTitle,
+        pairSlots,
+        placeholders,
+        genAlbumId,
+        resolvedTrackCover,
+        createdAt: now,
+      };
+      writePendingGenerations(activeAddr, [
+        pendingEntry,
+        ...readPendingGenerations(activeAddr).filter((item) => item.taskId !== taskId),
+      ]);
+
       const controller = new AbortController();
-      const streamKey = placeholders[0].id;
-      generationStreamsRef.current.set(streamKey, controller);
+      generationStreamsRef.current.set(taskId, controller);
+      let settled = false;
       try {
         await watch(`/api/generation/events/${encodeURIComponent(taskId)}?songId=${encodeURIComponent(songId)}`, controller.signal, async result => {
           if (scope !== scopeRef.current) return true;
           if (!result.status) return false;
           if (result.status === 'ready') {
+            settled = true;
+            writePendingGenerations(activeAddr, readPendingGenerations(activeAddr).filter((item) => item.taskId !== taskId));
             const returnedSongs: Array<{ id: string; variation: 1 | 2; title: string; url: string; duration?: number }> =
               Array.isArray(result.songs) && result.songs.length
                 ? result.songs
                 : Array.isArray(result.audioUrls)
                   ? result.audioUrls.map((url: string, idx: number) => ({
-                      id: idx === 0 ? result.songAId : result.songBId,
-                      variation: (idx + 1) as 1 | 2,
-                      title: pairSlots[idx]?.title || `${baseTitle} (#${idx + 1})`,
-                      url,
-                      duration: result.durations?.[idx],
-                    }))
+                    id: idx === 0 ? result.songAId : result.songBId,
+                    variation: (idx + 1) as 1 | 2,
+                    title: pairSlots[idx]?.title || `${baseTitle} (#${idx + 1})`,
+                    url,
+                    duration: result.durations?.[idx],
+                  }))
                   : [];
             if (!returnedSongs.length || returnedSongs.some((item) => !item.id || typeof item.url !== 'string' || !item.url)) {
               throw new Error('Generation returned no audio');
@@ -1462,7 +1515,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                 duration: item.duration ?? result.durations?.[index],
                 title: item.title || `${baseTitle} (#${index + 1})`,
                 image: finalCover,
-                album_id: genAlbumId,
+                album_ids: genAlbumId ? [genAlbumId] : [],
               };
               store.addSong(song);
               finalizedSongs.push(song);
@@ -1470,7 +1523,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                 store.updateTrack(targetPlaceholder.id, { status: 'ready', progress: 100, song });
               } else {
                 store.addTracks([{
-                  id: `${streamKey}-${index + 1}`,
+                  id: `${placeholders[0].id}-${index + 1}`,
                   batchId: taskId,
                   song,
                   variation: (index + 1) as 1 | 2,
@@ -1481,16 +1534,16 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
               if (coverPendingAtStart && finalCover) {
                 void api.fetch(`/api/songs/${encodeURIComponent(item.id)}`, {
                   method: 'PATCH',
-                  userAddress: userAddr,
+                  userAddress: activeAddr,
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ image: finalCover }),
                 }).catch(() => { });
               }
             }
-            const cached = readSongs(userAddr) ?? [];
+            const cached = readSongs(activeAddr) ?? [];
             const nextSongs = [...finalizedSongs, ...cached.filter(song => !finalizedSongs.some(done => done.id === song.id))];
-            writeSongs(nextSongs, userAddr);
-            const canon = canonicalAddress(userAddr);
+            writeSongs(nextSongs, activeAddr);
+            const canon = canonicalAddress(activeAddr);
             if (canon) {
               queryClient.setQueriesData<Song[]>({ queryKey: ['songs', 'creator', canon] }, () => nextSongs);
               void queryClient.invalidateQueries({ queryKey: ['songs', 'creator', canon] });
@@ -1498,6 +1551,8 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             toast.success(`${baseTitle} ready`);
             return true;
           } else if (result.status === 'error') {
+            settled = true;
+            writePendingGenerations(activeAddr, readPendingGenerations(activeAddr).filter((item) => item.taskId !== taskId));
             throw new Error(result.error || 'Generation failed');
           } else {
             for (const p of placeholders) {
@@ -1508,13 +1563,19 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         });
       } catch (error) {
         if (scope !== scopeRef.current || controller.signal.aborted) return;
+        settled = true;
+        writePendingGenerations(activeAddr, readPendingGenerations(activeAddr).filter((item) => item.taskId !== taskId));
         for (const p of placeholders) {
           store.updateTrack(p.id, { status: 'error', progress: 0 });
         }
         toast.error(error instanceof Error ? error.message : 'Could not follow generation');
       } finally {
-        if (generationStreamsRef.current.get(streamKey) === controller) {
-          generationStreamsRef.current.delete(streamKey);
+        if (generationStreamsRef.current.get(taskId) === controller) {
+          generationStreamsRef.current.delete(taskId);
+        }
+        if (settled) {
+          void refreshSession().catch(() => { });
+          void refreshCredits().catch(() => { });
         }
       }
 
