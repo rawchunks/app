@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Button } from './button';
-import { Slider } from './slider';
-import { Tooltip } from './daw/Tooltip';
+import { Tooltip } from './daw/tooltip';
 import { Popover } from './popover';
 import { Queue } from './queue';
 import { store, State, RepeatMode, SleepTimerMode } from '../lib/store';
@@ -181,8 +180,8 @@ const PlayerTimeReadout: React.FC = () => {
       const hasDuration = s.duration > 0;
       setTimes((prev) =>
         prev.playheadSec === playheadSec &&
-        prev.durationSec === durationSec &&
-        prev.hasDuration === hasDuration
+          prev.durationSec === durationSec &&
+          prev.hasDuration === hasDuration
           ? prev
           : { playheadSec, durationSec, hasDuration },
       );
@@ -324,15 +323,18 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
       ) {
         return;
       }
-      if (document.querySelector('.modal-overlay, [role="dialog"], [role="alertdialog"]')) {
+      if (
+        document.querySelector(
+          '.modal-overlay:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])',
+        )
+      ) {
         return;
       }
+      const interactiveTarget = target?.closest(
+        'button, a, summary, [role="button"], [role="slider"], [role="tab"], [role="menuitem"], [role="option"]',
+      );
       if (e.code === 'Space' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        if (
-          target?.closest(
-            'button, a, summary, [role="button"], [role="slider"], [role="tab"], [role="menuitem"], [role="option"]',
-          )
-        ) {
+        if (interactiveTarget) {
           return;
         }
         if (store.getState().activeSong) {
@@ -346,6 +348,9 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
         e.preventDefault();
         void store.playPreviousTrack();
       } else if ((e.key === 'm' || e.key === 'M') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (interactiveTarget) {
+          return;
+        }
         store.toggleMuted();
       }
     };
@@ -591,7 +596,11 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
 
         <div className="player-right-cluster">
           <div className="player-queue-trigger-wrap" ref={queueTriggerRef}>
-            <Tooltip title="Queue" description={upcomingCount > 0 ? `${upcomingCount} upcoming` : 'Manage queue & playback modes'} position="top">
+            <Tooltip
+              title={state.sleepTimer ? `Queue · Sleep: ${state.sleepTimer.label}` : 'Queue'}
+              description={upcomingCount > 0 ? `${upcomingCount} upcoming` : 'Manage queue & playback modes'}
+              position="top"
+            >
               <Button
                 size="xs"
                 variant={queueOpen ? 'primary' : 'ghost'}
@@ -603,11 +612,19 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
                     return next;
                   });
                 }}
-                aria-label={upcomingCount > 0 ? `Queue (${upcomingCount})` : 'Queue'}
+                aria-label={
+                  [
+                    upcomingCount > 0 ? `Queue (${upcomingCount})` : 'Queue',
+                    state.sleepTimer ? `Sleep timer active (${state.sleepTimer.label})` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                }
                 aria-expanded={queueOpen}
               >
                 <ListMusic size={13} />
                 {upcomingCount > 0 && <span className="player-queue-count">{upcomingCount}</span>}
+                {state.sleepTimer && <span className="player-queue-sleep-dot" aria-hidden="true" />}
               </Button>
             </Tooltip>
 
@@ -743,14 +760,23 @@ export const Player: React.FC<Props> = ({ className = '', headless = false }) =>
                 {state.muted || state.volume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
               </button>
             </Tooltip>
-            <Slider
-              min={0}
-              max={1}
-              step={0.05}
-              value={state.muted ? 0 : state.volume}
-              onChange={(v) => store.setVolume(v)}
-              label="VOL"
-            />
+            <div className="cyber-slider-track">
+              <input
+                type="range"
+                aria-label="Volume"
+                aria-valuetext={`${Math.round((state.muted ? 0 : state.volume) * 100)}%`}
+                min={0}
+                max={1}
+                step={0.05}
+                value={state.muted ? 0 : state.volume}
+                onChange={(e) => store.setVolume(parseFloat(e.target.value))}
+                className="cyber-slider-input"
+                style={{
+                  '--slider-color': 'var(--primary)',
+                  '--slider-pct': `${(state.muted ? 0 : state.volume) * 100}%`,
+                } as React.CSSProperties}
+              />
+            </div>
           </div>
         </div>
       </div>

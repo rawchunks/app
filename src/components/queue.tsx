@@ -17,7 +17,7 @@ import { store, type State } from '../lib/store';
 import { createPlaylistApi } from '../hooks/use-playlists';
 import { useSelectedUserAddress } from '../hooks/use-address';
 import { openGate } from '../lib/gate';
-import { Tooltip } from './daw/Tooltip';
+import { Tooltip } from './daw/tooltip';
 import { formatDuration } from './songs/card';
 import type { Song } from '../lib/schema';
 
@@ -43,9 +43,11 @@ export const Queue: React.FC<QueueProps> = ({
   const [playlistTitle, setPlaylistTitle] = useState('');
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
   const [page, setPage] = useState(0);
+  const [computedPageSize, setComputedPageSize] = useState(pageSize);
 
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const dragIndexRef = useRef<number | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const pointerCleanupRef = useRef<(() => void) | null>(null);
 
@@ -54,6 +56,58 @@ export const Queue: React.FC<QueueProps> = ({
   );
   const originLabel = state.playbackContext?.label || (isPrivateContext ? 'Private' : 'Market');
   const upcomingCount = state.userQueue.length + state.contextQueue.length;
+
+  const headerReserve = (state.userQueue.length > 0 ? 22 : 0) + (state.contextQueue.length > 0 ? 22 : 0);
+
+  useEffect(() => {
+    const bodyEl = bodyRef.current;
+    if (!bodyEl || typeof window === 'undefined') return;
+
+    const recalc = () => {
+      const rowHeight = 42;
+      if (variant === 'panel') {
+        const h = bodyEl.clientHeight;
+        if (h <= 0) return;
+        const next = Math.max(3, Math.min(20, Math.floor((h - headerReserve) / rowHeight)));
+        setComputedPageSize((prev) => (prev === next ? prev : next));
+        return;
+      }
+
+      const drawer = bodyEl.closest<HTMLElement>('.player-queue-drawer');
+      const isSheet = Boolean(drawer?.classList.contains('popover-sheet'));
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const computedMax = drawer ? parseFloat(window.getComputedStyle(drawer).maxHeight) : NaN;
+      const budgetH = Number.isFinite(computedMax) && computedMax > 0
+        ? computedMax
+        : isSheet
+          ? Math.min(Math.round(vh * 0.82), 620)
+          : Math.min(460, Math.round(vh * 0.68));
+      const fixedChrome =
+        (isSheet ? 72 : 12) +
+        36 +
+        36 +
+        (state.activeSong ? 64 : 0) +
+        (savingPlaylist ? 42 : 0) +
+        34;
+      const avail = Math.max(rowHeight * 3, budgetH - fixedChrome - headerReserve);
+      const next = Math.max(3, Math.min(12, Math.floor(avail / rowHeight)));
+      setComputedPageSize((prev) => (prev === next ? prev : next));
+    };
+
+    recalc();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(recalc) : null;
+    if (ro) {
+      const target = variant === 'panel' ? bodyEl : (bodyEl.closest<HTMLElement>('.player-queue-drawer') ?? bodyEl);
+      ro.observe(target);
+    }
+    window.addEventListener('resize', recalc);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', recalc);
+    };
+  }, [variant, pageSize, headerReserve, Boolean(state.activeSong), savingPlaylist]);
+
+  const activePageSize = Math.max(1, computedPageSize || pageSize);
 
   // Build flat upcoming list with metadata so drag-reorder maps directly to store queue indices
   const hasActiveAtTop = Boolean(state.activeSong && state.queue[0]?.id === state.activeSong.id);
@@ -75,7 +129,7 @@ export const Queue: React.FC<QueueProps> = ({
     [state.userQueue, state.contextQueue, indexOffset],
   );
 
-  const totalPages = Math.max(1, Math.ceil(upcomingItems.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(upcomingItems.length / activePageSize));
   useEffect(() => {
     setPage((prev) => Math.min(prev, Math.max(0, totalPages - 1)));
   }, [totalPages]);
@@ -88,9 +142,9 @@ export const Queue: React.FC<QueueProps> = ({
   }, []);
 
   const visibleUpcoming = useMemo(() => {
-    const start = page * pageSize;
-    return upcomingItems.slice(start, start + pageSize);
-  }, [upcomingItems, page, pageSize]);
+    const start = page * activePageSize;
+    return upcomingItems.slice(start, start + activePageSize);
+  }, [upcomingItems, page, activePageSize]);
 
   const handleGripPointerDown = (e: React.PointerEvent, startQueueIdx: number, visibleSlot: number) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -100,7 +154,7 @@ export const Queue: React.FC<QueueProps> = ({
     dragIndexRef.current = startQueueIdx;
     setDragIndex(startQueueIdx);
 
-    const slotStartOffset = page * pageSize;
+    const slotStartOffset = page * activePageSize;
     const handleMove = (moveEvent: PointerEvent) => {
       const currentQueueIdx = dragIndexRef.current;
       if (currentQueueIdx === null) return;
@@ -324,7 +378,7 @@ export const Queue: React.FC<QueueProps> = ({
         </div>
       )}
 
-      <div className="queue-items-body">
+      <div ref={bodyRef} className="queue-items-body">
         {upcomingItems.length === 0 ? (
           <div className="player-queue-empty">
             {state.activeSong
