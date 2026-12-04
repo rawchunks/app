@@ -6,7 +6,7 @@ import {
   findSectionEditForRegion,
 } from '../../lib/daw/store';
 import { dawEngine } from '../../lib/daw/engine';
-import { Tooltip } from './Tooltip';
+import { Tooltip } from './tooltip';
 import { Volume2 } from 'lucide-react';
 import { getStemColor, formatTrackBadgeFull } from '../../lib/daw/palette';
 
@@ -111,11 +111,13 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
     updateTrackMixer(track.id, { pan: val });
   };
 
-  useGuideOwner({ id: 'mixer', scope: `${useDawStore.getState().songId}:${track.id}`, handles: step => ['X1', 'X2', 'X5'].includes(step.id), prepare: ({ bind }) => {
-    const laneId = bind('mixer-lane', track.id);
-    if (laneId !== track.id) return { unavailable: 'The Mixer target changed. Reopen this guide on the lane you want.' };
-    return { focus: 'input[type="range"]' };
-  } });
+  useGuideOwner({
+    id: 'mixer', scope: `${useDawStore.getState().songId}:${track.id}`, handles: step => ['X1', 'X2', 'X5'].includes(step.id), prepare: ({ bind }) => {
+      const laneId = bind('mixer-lane', track.id);
+      if (laneId !== track.id) return { unavailable: 'The Mixer target changed. Reopen this guide on the lane you want.' };
+      return { focus: 'input[type="range"]' };
+    }
+  });
 
   const volDb = vol > 0.0001 ? (20 * Math.log10(vol)).toFixed(1) : '-inf';
   const meterPct = Math.min(100, Math.max(0, ((level + 60) / 60) * 100));
@@ -188,100 +190,104 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
       <div className="mixer-horiz-matrix">
         <Tooltip title="Low Shelf 120Hz" description="Double-click to reset">
           <div className="mixer-param-cell">
-          <div className="mixer-param-header">
-            <span className="mixer-knob-name">BASS</span>
-            <span className="mixer-knob-readout">{activeLow > 0 ? `+${activeLow}` : activeLow} dB</span>
-          </div>
-          <input
-            type="range"
-            className="mixer-rotary-slider"
-            min="-12"
-            max="12"
-            step="0.5"
-            value={activeLow}
-            onChange={(e) => handleEqChange('low', parseFloat(e.target.value))}
-            onDoubleClick={() => handleEqChange('low', 0)}
-          />
+            <div className="mixer-param-header">
+              <span className="mixer-knob-name">BASS</span>
+              <span className="mixer-knob-readout">{activeLow > 0 ? `+${activeLow}` : activeLow} dB</span>
+            </div>
+            <input
+              type="range"
+              aria-label={`${isSectionMode ? `${track.name} section` : track.name} Bass`}
+              className="mixer-rotary-slider"
+              min="-12"
+              max="12"
+              step="0.5"
+              value={activeLow}
+              onChange={(e) => handleEqChange('low', parseFloat(e.target.value))}
+              onDoubleClick={() => handleEqChange('low', 0)}
+            />
           </div>
         </Tooltip>
 
         <Tooltip title="Mid Peaking 1kHz" description="Double-click to reset">
           <div className="mixer-param-cell">
-          <div className="mixer-param-header">
-            <span className="mixer-knob-name">MID</span>
-            <span className="mixer-knob-readout">{activeMid > 0 ? `+${activeMid}` : activeMid} dB</span>
-          </div>
-          <input
-            type="range"
-            className="mixer-rotary-slider"
-            min="-12"
-            max="12"
-            step="0.5"
-            value={activeMid}
-            onChange={(e) => handleEqChange('mid', parseFloat(e.target.value))}
-            onDoubleClick={() => handleEqChange('mid', 0)}
-          />
+            <div className="mixer-param-header">
+              <span className="mixer-knob-name">MID</span>
+              <span className="mixer-knob-readout">{activeMid > 0 ? `+${activeMid}` : activeMid} dB</span>
+            </div>
+            <input
+              type="range"
+              aria-label={`${isSectionMode ? `${track.name} section` : track.name} Mid`}
+              className="mixer-rotary-slider"
+              min="-12"
+              max="12"
+              step="0.5"
+              value={activeMid}
+              onChange={(e) => handleEqChange('mid', parseFloat(e.target.value))}
+              onDoubleClick={() => handleEqChange('mid', 0)}
+            />
           </div>
         </Tooltip>
 
         <Tooltip title="High Shelf 6kHz" description="Double-click to reset">
           <div className="mixer-param-cell">
-          <div className="mixer-param-header">
-            <span className="mixer-knob-name">HIGH</span>
-            <span className="mixer-knob-readout">{activeHigh > 0 ? `+${activeHigh}` : activeHigh} dB</span>
-          </div>
-          <input
-            type="range"
-            className="mixer-rotary-slider"
-            min="-12"
-            max="12"
-            step="0.5"
-            value={activeHigh}
-            onChange={(e) => handleEqChange('high', parseFloat(e.target.value))}
-            onDoubleClick={() => handleEqChange('high', 0)}
-          />
+            <div className="mixer-param-header">
+              <span className="mixer-knob-name">HIGH</span>
+              <span className="mixer-knob-readout">{activeHigh > 0 ? `+${activeHigh}` : activeHigh} dB</span>
+            </div>
+            <input
+              type="range"
+              aria-label={`${isSectionMode ? `${track.name} section` : track.name} High`}
+              className="mixer-rotary-slider"
+              min="-12"
+              max="12"
+              step="0.5"
+              value={activeHigh}
+              onChange={(e) => handleEqChange('high', parseFloat(e.target.value))}
+              onDoubleClick={() => handleEqChange('high', 0)}
+            />
           </div>
         </Tooltip>
 
         <Tooltip title="Low-Pass Filter Cutoff" description="Double-click to reset">
           <div className="mixer-param-cell">
-          <div className="mixer-param-header">
-            <span className="mixer-knob-name">FILTER</span>
-            <span className="mixer-filter-readout">
-              {activeCutoff >= 1000 ? `${(activeCutoff / 1000).toFixed(1)}kHz` : `${Math.round(activeCutoff)}Hz`}
-            </span>
-          </div>
-          <input
-            type="range"
-            data-guide="mixer.tone" aria-label={`${track.name} Filter cutoff`} className="mixer-filter-slider"
-            min="200"
-            max="20000"
-            step="100"
-            value={activeCutoff}
-            onChange={(e) => handleCutoffChange(parseFloat(e.target.value))}
-            onDoubleClick={() => handleCutoffChange(20000)}
-          />
+            <div className="mixer-param-header">
+              <span className="mixer-knob-name">FILTER</span>
+              <span className="mixer-filter-readout">
+                {activeCutoff >= 1000 ? `${(activeCutoff / 1000).toFixed(1)}kHz` : `${Math.round(activeCutoff)}Hz`}
+              </span>
+            </div>
+            <input
+              type="range"
+              data-guide="mixer.tone" aria-label={`${isSectionMode ? `${track.name} section` : track.name} Filter cutoff`} className="mixer-filter-slider"
+              min="200"
+              max="20000"
+              step="100"
+              value={activeCutoff}
+              onChange={(e) => handleCutoffChange(parseFloat(e.target.value))}
+              onDoubleClick={() => handleCutoffChange(20000)}
+            />
           </div>
         </Tooltip>
 
         <Tooltip title="Stereo Panning" description="Double-click to center">
           <div className="mixer-param-cell">
-          <div className="mixer-param-header">
-            <span className="mixer-knob-name">PAN</span>
-            <span className="mixer-pan-readout">
-              {pan === 0 ? 'C' : pan < 0 ? `L${Math.round(Math.abs(pan) * 100)}` : `R${Math.round(pan * 100)}`}
-            </span>
-          </div>
-          <input
-            type="range"
-            className="mixer-pan-slider"
-            min="-1.0"
-            max="1.0"
-            step="0.05"
-            value={pan}
-            onChange={(e) => handlePanChange(parseFloat(e.target.value))}
-            onDoubleClick={() => handlePanChange(0)}
-          />
+            <div className="mixer-param-header">
+              <span className="mixer-knob-name">PAN</span>
+              <span className="mixer-pan-readout">
+                {pan === 0 ? 'C' : pan < 0 ? `L${Math.round(Math.abs(pan) * 100)}` : `R${Math.round(pan * 100)}`}
+              </span>
+            </div>
+            <input
+              type="range"
+              aria-label={`${isSectionMode ? `${track.name} section` : track.name} Pan`}
+              className="mixer-pan-slider"
+              min="-1.0"
+              max="1.0"
+              step="0.05"
+              value={pan}
+              onChange={(e) => handlePanChange(parseFloat(e.target.value))}
+              onDoubleClick={() => handlePanChange(0)}
+            />
           </div>
         </Tooltip>
       </div>

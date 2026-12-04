@@ -682,7 +682,8 @@ class DAWEngine {
       for (const clip of t.clips) {
         if (!clip.url) continue;
         const key = `${t.id}:${clip.id}`;
-        const loaded = this.trackNodes.get(t.id)?.players.get(clip.id)?.loaded;
+        const loadedUrl = this.clipLoads.get(key)?.url;
+        const loaded = loadedUrl === clip.url && this.trackNodes.get(t.id)?.players.get(clip.id)?.loaded;
         if (!loaded && !this.loading.has(key)) {
           void this.loadClip(t.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
         }

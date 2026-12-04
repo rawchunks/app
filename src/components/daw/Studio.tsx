@@ -24,8 +24,8 @@ import {
 import type { Options } from '../../hooks/use-options';
 import { Modal } from '../modal';
 import { Task } from '../../lib/schema';
-import { Canvas } from './Canvas';
-import { Tooltip } from './Tooltip';
+import { Canvas } from './canvas';
+import { Tooltip } from './tooltip';
 
 export interface StudioProps {
   options?: Options['editing'];
@@ -279,13 +279,17 @@ export const Studio: React.FC<StudioProps> = ({
 
   const guideView = { isPromptModalOpen, isParamModalOpen, isLyricsModalOpen };
   const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
-  useGuideOwner({ id: 'ai', scope: useDawStore.getState().songId ?? 'loading', handles: step => step.owner === 'ai' || step.id === 'E4', prepare: ({ step }) => {
-    if (step.id === 'I3' && !selection) return { target: 'board.section', description: 'Use SECTION to select the range you want to edit.' };
-    const result = prepareViews(guideView, () => guideViewRef.current, { isPromptModalOpen: setIsPromptModalOpen, isParamModalOpen: setIsParamModalOpen, isLyricsModalOpen: setIsLyricsModalOpen },
-      { isPromptModalOpen: step.id === 'I1', isParamModalOpen: ['I3', 'I4', 'I5', 'I6', 'I7', 'I8'].includes(step.id), isLyricsModalOpen: step.id === 'I2' });
-    return { ...result, target: ['I3', 'I4', 'I5', 'I6', 'I7', 'I8'].includes(step.id) ? `ai.${({ I3: 'edit', I4: 'lego', I5: 'extend', I6: 'complete', I7: 'remix', I8: 'extract' } as const)[step.id as 'I3']}-parameters` : undefined,
-      focus: step.id === 'I1' ? 'textarea' : ['I3', 'I5', 'I7'].includes(step.id) ? 'input[type="range"]' : step.id === 'I4' ? 'input[type="text"]' : undefined };
-  } });
+  useGuideOwner({
+    id: 'ai', scope: useDawStore.getState().songId ?? 'loading', handles: step => step.owner === 'ai' || step.id === 'E4', prepare: ({ step }) => {
+      if (step.id === 'I3' && !selection) return { target: 'board.section', description: 'Use SECTION to select the range you want to edit.' };
+      const result = prepareViews(guideView, () => guideViewRef.current, { isPromptModalOpen: setIsPromptModalOpen, isParamModalOpen: setIsParamModalOpen, isLyricsModalOpen: setIsLyricsModalOpen },
+        { isPromptModalOpen: step.id === 'I1', isParamModalOpen: ['I3', 'I4', 'I5', 'I6', 'I7', 'I8'].includes(step.id), isLyricsModalOpen: step.id === 'I2' });
+      return {
+        ...result, target: ['I3', 'I4', 'I5', 'I6', 'I7', 'I8'].includes(step.id) ? `ai.${({ I3: 'edit', I4: 'lego', I5: 'extend', I6: 'complete', I7: 'remix', I8: 'extract' } as const)[step.id as 'I3']}-parameters` : undefined,
+        focus: step.id === 'I1' ? 'textarea' : ['I3', 'I5', 'I7'].includes(step.id) ? 'input[type="range"]' : step.id === 'I4' ? 'input[type="text"]' : undefined
+      };
+    }
+  });
 
   const formatTime = (sec: number) => {
     const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -377,10 +381,10 @@ export const Studio: React.FC<StudioProps> = ({
   const closestEditPreset =
     editPresets.length > 0
       ? editPresets.reduce((prev, curr) =>
-          Math.abs(curr.strength - effectiveEditVal) < Math.abs(prev.strength - effectiveEditVal)
-            ? curr
-            : prev,
-        )
+        Math.abs(curr.strength - effectiveEditVal) < Math.abs(prev.strength - effectiveEditVal)
+          ? curr
+          : prev,
+      )
       : { id: editMode, mode: editMode, strength: effectiveEditVal, label: `${effectiveEditPct}%`, shortLabel: editMode, desc: '' };
 
   const handleEditIntensityChange = (val0to1: number) => {
@@ -400,8 +404,8 @@ export const Studio: React.FC<StudioProps> = ({
   const closestRemixPreset =
     remixPresets.length > 0
       ? remixPresets.reduce((prev, curr) =>
-          Math.abs(curr.value - remixStrength) < Math.abs(prev.value - remixStrength) ? curr : prev,
-        )
+        Math.abs(curr.value - remixStrength) < Math.abs(prev.value - remixStrength) ? curr : prev,
+      )
       : { id: String(remixStrength), value: remixStrength, label: `${Math.round(remixStrength * 100)}%`, shortLabel: `${Math.round(remixStrength * 100)}%`, desc: '' };
 
   const activeRemixMode =
@@ -759,13 +763,12 @@ export const Studio: React.FC<StudioProps> = ({
                             <button
                               type="button"
                               aria-label="Edit Lyrics"
-                              className={`daw-ui-btn toolbox-edit-lyrics-btn ${
-                                (task === 'lego' &&
-                                  (instrument === 'vocals' || instrument === 'backing_vocals')) ||
+                              className={`daw-ui-btn toolbox-edit-lyrics-btn ${(task === 'lego' &&
+                                (instrument === 'vocals' || instrument === 'backing_vocals')) ||
                                 lyrics.trim().length > 0
-                                  ? 'active'
-                                  : ''
-                              }`}
+                                ? 'active'
+                                : ''
+                                }`}
                               onClick={() => setIsLyricsModalOpen(true)}
                             >
                               <FilePenLine size={13} />
