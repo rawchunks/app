@@ -1065,6 +1065,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
   past: [],
   future: [],
   clipboard: null,
+  anchor: null,
   sequencerSteps: {} as Record<string, number>,
 
   pushHistory: () => {
@@ -1156,6 +1157,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         sectionHigh: prevSnap.sectionHigh,
         past: state.past.slice(0, -1),
         future: [...state.future.slice(-(MAX_HISTORY - 1)), currentSnap],
+        anchor: null,
       });
       dawEngine.syncAllTracks(restoredTracks, prevSnap.bpm);
       dawEngine.syncOriginals();
@@ -1221,6 +1223,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         sectionHigh: nextSnap.sectionHigh,
         past: [...state.past.slice(-(MAX_HISTORY - 1)), currentSnap],
         future: state.future.slice(0, -1),
+        anchor: null,
       });
       dawEngine.syncAllTracks(restoredTracks, nextSnap.bpm);
       dawEngine.syncOriginals();
@@ -1251,6 +1254,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
       selection: null,
       sectionEdits: nextSectionEdits,
       playhead: sel.start,
+      anchor: null,
     }));
     if (targetId === 'master') {
       dawEngine.syncSectionEdits(nextSectionEdits);
@@ -1274,7 +1278,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
 
     const copied = copyClipsInRange(targetId, targetTrack.clips, sel.start, sel.end);
     if (!copied) return false;
-    set({ clipboard: copied });
+    set({ clipboard: copied, anchor: null });
     return true;
   },
 
@@ -1299,6 +1303,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
       selection: null,
       sectionEdits: nextSectionEdits,
       playhead: sel.start,
+      anchor: null,
     }));
     if (targetId === 'master') {
       dawEngine.syncSectionEdits(nextSectionEdits);
@@ -1321,9 +1326,11 @@ export const useDawStore = create<DAWState>((set, get) => ({
       0,
       targetTime !== undefined
         ? targetTime
-        : state.selection
-          ? state.selection.start
-          : state.playhead,
+        : state.anchor !== null
+          ? state.anchor
+          : state.selection
+            ? state.selection.start
+            : state.playhead,
     );
     const pastedClips = buildPastedLayerClips(clipData, pasteAt);
     const pasteEnd = Number((pasteAt + clipData.duration).toFixed(4));
@@ -1378,6 +1385,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
       tracks: [...s.tracks, newTrack],
       selection: { start: Number(pasteAt.toFixed(3)), end: Number(pasteEnd.toFixed(3)) },
       playhead: pasteAt,
+      anchor: null,
     }));
     dawEngine.syncTrackClips(newTrack);
     dawEngine.updateTrackMixer(newTrack.id, newTrack.mixer as any);
@@ -1418,6 +1426,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     })),
 
   initProject: (songId, songTitle, duration, masterUrl, project) => {
+    abortStemRefreshWatchers();
     const dur = duration > 0 ? duration : 60;
     const masterTrack: DAWTrack = {
       id: 'master',
@@ -1481,7 +1490,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
       isPlaying: false,
       playhead: 0,
       pendingTake: null,
-      originals: [], operations: [], auditionId: null,
+      originals: [], operations: [], auditionId: null, anchor: null, pendingModalTrackId: null, pendingModalTool: null,
       bpm: baseParams?.submitted?.bpm ?? baseParams?.resolved?.bpm ?? 128,
       bpmSource: (baseParams?.submitted?.bpm ?? baseParams?.resolved?.bpm) ? 'song' : 'unknown',
       keyScale: resolvedKeyScale ? String(resolvedKeyScale) : undefined,
@@ -1518,7 +1527,20 @@ export const useDawStore = create<DAWState>((set, get) => ({
   },
 
   setPlaying: (isPlaying) => set({ isPlaying }),
-  setPlayhead: (playhead) => set({ playhead }),
+  setPlayhead: (playhead, manual = false) => {
+    if (!manual) {
+      set({ playhead });
+      return;
+    }
+    const sel = get().selection;
+    const insideSelection = Boolean(
+      sel &&
+      sel.end > sel.start + 0.01 &&
+      playhead >= sel.start - 0.05 &&
+      playhead <= sel.end + 0.05,
+    );
+    set({ playhead, anchor: insideSelection ? null : playhead });
+  },
   setDuration: (duration) => set({ duration }),
   setBpm: (bpm, source = 'user') => set({ bpm, bpmSource: source }),
   setLoop: (loop) => set({ loop }),
@@ -1532,6 +1554,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         : Number(Math.max(-24, Math.min(12, 20 * Math.log10(vol))).toFixed(2));
     set({
       selection,
+      ...(selection !== null ? { anchor: null } : {}),
       sectionGain: nextGainDb,
       sectionLow: matched?.fx?.eq?.enabled ? matched.fx.eq.low : 0,
       sectionMid: matched?.fx?.eq?.enabled ? matched.fx.eq.mid : 0,
@@ -1784,6 +1807,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
             layerNames: [isSingleSectionOnly ? 'section_mix' : 'master_mix'],
             placements: [],
             region,
+            audioOffset: 0,
             original: true,
             commitId: state.commits[0]?.id ?? null,
             srcAudioUrl: data.url,
@@ -1860,6 +1884,12 @@ export const useDawStore = create<DAWState>((set, get) => ({
       } finally {
         historyApplying = false;
       }
+      const refreshTasks = Array.isArray(result.stemRefreshTasks) && result.stemRefreshTasks.length > 0
+        ? result.stemRefreshTasks
+        : project.stemRefreshTasks;
+      if (Array.isArray(refreshTasks) && refreshTasks.length > 0) {
+        get().watchStemRefreshTasks(songId, refreshTasks);
+      }
       if (nextMasterUrl) {
         void extractPeaksFromUrl(nextMasterUrl, 256, 'high').catch(() => {});
         await dawEngine.loadClip('master', 'clip-master', nextMasterUrl, 0, 0, nextDuration).catch(() => {});
@@ -1902,7 +1932,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const candidate = takes.find(take => take.id === selectedTrackId);
     const trackId = candidate ? source(candidate, tracks) : selectedTrackId;
     if (!tracks.some(track => track.id === trackId)) { toast.error('Select a track before extracting'); return null; }
-    if (!await openGate({ steps: ['login', 'funding'] })) return null;
+    if (!await openGate({ steps: ['login'] })) return null;
     const operation = crypto.randomUUID();
     set(state => ({ operations: [...state.operations, { id: operation, task: 'extract', status: 'submitting' }] }));
     try {
@@ -1993,10 +2023,6 @@ export const useDawStore = create<DAWState>((set, get) => ({
       (s) => s.name?.toLowerCase() !== 'master' && !s.id.startsWith('stem-master') && !s.id.startsWith('stm-master')
     );
 
-    const realStemLayerNames = new Set(
-      nonMasterStems.map((s) => String(s.name || 'stem').toLowerCase().trim().replace(/\s+/g, '_'))
-    );
-
     const standaloneDrumSynth = currentTracks.find((t) => t.type === 'sequencer');
 
     for (const stem of stems) {
@@ -2008,7 +2034,12 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const newStemTracks: DAWTrack[] = nonMasterStems.map((stem) => {
       const normName = String(stem.name || 'stem').toLowerCase().trim().replace(/\s+/g, '_');
       const isDrumLane = normName.includes('drum');
-      const existing = currentTracks.find((t) => t.id === stem.id || t.id === `layer-${normName}`);
+      const existing = currentTracks.find(
+        (t) =>
+          t.id === stem.id ||
+          t.id === `layer-${normName}` ||
+          (t.id !== 'master' && t.type === 'stem' && (t.layerName || t.name.toLowerCase().trim().replace(/\s+/g, '_')) === normName),
+      );
       const inheritedVersions = existing?.versions || (isDrumLane ? standaloneDrumSynth?.versions : undefined);
       const inheritedActiveVerId = existing?.activeVersionId || (isDrumLane ? standaloneDrumSynth?.activeVersionId : undefined);
       const inheritedVoices = existing?.sequencerVoices || (isDrumLane ? standaloneDrumSynth?.sequencerVoices : undefined);
@@ -2048,12 +2079,17 @@ export const useDawStore = create<DAWState>((set, get) => ({
             offset: 0,
           },
         ];
+        if (stem.url) {
+          void extractBipolarPeaksFromUrl(stem.url, 512, 0, dur, 'normal').catch(() => {});
+        }
         if (!updatedBase.muted || updatedBase.solo) {
           for (const clip of nextClips) void dawEngine.loadClip(stem.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+        } else {
+          dawEngine.disposeTrack(stem.id);
         }
         return { ...updatedBase, clips: nextClips };
       }
-      if (existing && existing.id === `layer-${normName}`) {
+      if (existing && existing.id !== stem.id) {
         dawEngine.disposeTrack(existing.id);
       }
       if (isDrumLane && standaloneDrumSynth) {
@@ -2106,20 +2142,106 @@ export const useDawStore = create<DAWState>((set, get) => ({
 
     const hasDrumStem = newStemTracks.some((t) => (t.layerName || '').includes('drum'));
 
-    const nonStemCustomTracks = currentTracks.filter(
-      (t) =>
-        t.id !== 'master' &&
-        !(hasDrumStem && t.type === 'sequencer') &&
-        !stems.some((s) => s.id === t.id) &&
-        !(t.id.startsWith('layer-') && realStemLayerNames.has(t.id.slice('layer-'.length)))
-    );
-
-    const mergedTracks = masterTrack ? [masterTrack, ...newStemTracks, ...nonStemCustomTracks] : [...newStemTracks, ...nonStemCustomTracks];
+    const updatedById = new Map<string, DAWTrack>();
+    const updatedByLayer = new Map<string, DAWTrack>();
+    for (const track of newStemTracks) {
+      updatedById.set(track.id, track);
+      if (track.layerName) updatedByLayer.set(track.layerName, track);
+    }
+    const consumed = new Set<string>();
+    const orderedExisting: DAWTrack[] = [];
+    for (const t of currentTracks) {
+      if (t.id === 'master') continue;
+      if (hasDrumStem && t.type === 'sequencer') continue;
+      const byId = updatedById.get(t.id);
+      if (byId) {
+        if (!consumed.has(byId.id)) {
+          orderedExisting.push(byId);
+          consumed.add(byId.id);
+        }
+        continue;
+      }
+      const norm = t.id.startsWith('layer-')
+        ? t.id.slice('layer-'.length)
+        : (t.type === 'stem' && !t.activeTakeId ? (t.layerName || t.name.toLowerCase().trim().replace(/\s+/g, '_')) : '');
+      const byLayer = norm ? updatedByLayer.get(norm) : undefined;
+      if (byLayer) {
+        if (!consumed.has(byLayer.id)) {
+          orderedExisting.push(byLayer);
+          consumed.add(byLayer.id);
+        }
+        continue;
+      }
+      orderedExisting.push(t);
+    }
+    const appendedNew = newStemTracks.filter((t) => !consumed.has(t.id));
+    const mergedTracks = masterTrack
+      ? [masterTrack, ...orderedExisting, ...appendedNew]
+      : [...orderedExisting, ...appendedNew];
     set({
       tracks: mergedTracks,
       ...(masterStem?.url ? { originalMasterUrl: masterStem.url } : {}),
     });
     get().syncLayerTracks();
+  },
+
+  watchStemRefreshTasks: (songId, tasks, fallbackUserAddress) => {
+    if (!songId || !Array.isArray(tasks) || tasks.length === 0 || get().songId !== songId) return;
+    for (const item of tasks) {
+      if (!item) continue;
+      if (item.status === 'ready') {
+        if (Array.isArray(item.stems) && item.stems.length > 0 && get().songId === songId) {
+          get().syncStems(item.stems);
+        }
+        continue;
+      }
+      if (!item.taskId || item.status === 'error') continue;
+      const userAddress = item.userAddress || fallbackUserAddress || '';
+      if (!userAddress) continue;
+      if (stemRefreshControllers.has(item.taskId)) continue;
+      const controller = new AbortController();
+      stemRefreshControllers.set(item.taskId, controller);
+      const taskKind = item.task || 'extract';
+      const initialStatus: 'pending' | 'processing' = item.status === 'processing' ? 'processing' : 'pending';
+      set((state) => ({
+        operations: state.operations.some((op) => op.id === item.taskId)
+          ? state.operations
+          : [...state.operations, { id: item.taskId, task: taskKind, status: initialStatus, isolate: true }],
+      }));
+      const query = new URLSearchParams({ songId, task: taskKind, userAddress });
+      void (async () => {
+        try {
+          await watch(`/api/editing/events/${encodeURIComponent(item.taskId)}?${query}`, controller.signal, async (data) => {
+            if (get().songId !== songId) return true;
+            if (!data || !data.status) return false;
+            if (data.status === 'error') return true;
+            if (data.status === 'ready') {
+              if (!data.stale && Array.isArray(data.stems) && data.stems.length > 0) {
+                get().syncStems(data.stems);
+              }
+              return true;
+            }
+            set((state) => ({
+              operations: state.operations.map((op) =>
+                op.id === item.taskId
+                  ? { ...op, status: data.status, ...(typeof data.progress === 'number' ? { progress: data.progress } : {}) }
+                  : op,
+              ),
+            }));
+            return false;
+          });
+        } catch {
+          // Non-fatal: backend still completes stem refresh in background
+        } finally {
+          if (stemRefreshControllers.get(item.taskId) === controller) {
+            stemRefreshControllers.delete(item.taskId);
+          }
+          if (get().songId === songId) {
+            set((state) => ({ operations: state.operations.filter((op) => op.id !== item.taskId) }));
+          }
+        }
+      })();
+    }
   },
 
   syncLayerTracks: (preferredTakeId) => {
@@ -2458,10 +2580,14 @@ export const useDawStore = create<DAWState>((set, get) => ({
 
   pendingModalTrackId: null,
   clearPendingModalTrackId: () => set({ pendingModalTrackId: null }),
+  pendingModalTool: null,
+  openSynthModal: (type) => set({ pendingModalTool: type, activeView: type }),
+  clearPendingModalTool: () => set({ pendingModalTool: null }),
 
-  addTrack: (type, name) => {
+  addTrack: (type, name, options) => {
     const isInstrumentModalTrack = type === 'sequencer' || type === 'pianoroll' || type === 'strudel';
-    const shouldAutoOpenModal = type === 'sequencer' || type === 'pianoroll';
+    const shouldAutoOpenModal =
+      options?.openModal !== undefined ? options.openModal : (type === 'sequencer' || type === 'pianoroll');
     if (isInstrumentModalTrack) {
       const existing = type === 'sequencer'
         ? get().tracks.find(
@@ -2820,10 +2946,11 @@ export const useDawStore = create<DAWState>((set, get) => ({
     const synthTracks = state.tracks
       .filter(
         (t) =>
-          t.type === 'pianoroll' ||
-          t.type === 'sequencer' ||
-          t.type === 'strudel' ||
-          Boolean(t.versions && t.versions.length > 0)
+          (t.type === 'pianoroll' ||
+            t.type === 'sequencer' ||
+            t.type === 'strudel' ||
+            Boolean(t.versions && t.versions.length > 0)) &&
+          isTrackSynthModified(t)
       )
       .map((t) => {
         const synced = syncActiveSynthVersion(t);
@@ -2900,21 +3027,54 @@ export const useDawStore = create<DAWState>((set, get) => ({
       const fx = edit.fx ? { ...DEFAULT_FX, ...edit.fx } : t.fx;
       const sculpt = edit.sculpt || t.sculpt;
       const clipSculpts = edit.clipSculpts && typeof edit.clipSculpts === 'object' ? edit.clipSculpts : {};
+      const canonicalOriginalUrl =
+        t.id === 'master'
+          ? (!t.activeVersionTakeId || t.activeVersionTakeId === 'MST' ? t.originalUrl : undefined)
+          : (t.type === 'stem' && (!t.activeVersionTakeId || t.activeVersionTakeId === 'ORG') && !t.activeVersionId ? t.originalUrl : undefined);
+      const historicalTakeUrls = canonicalOriginalUrl
+        ? new Set(
+            state.takes
+              .filter((tk) =>
+                t.id === 'master'
+                  ? (!tk.stem_id || tk.stem_id === t.stemId || tk.stem_id.startsWith('stem-master') || tk.stem_id.startsWith('stm-master'))
+                  : tk.stem_id === t.id,
+              )
+              .map((tk) => tk.url)
+              .filter((u): u is string => Boolean(u) && u !== canonicalOriginalUrl),
+          )
+        : null;
+      const canonicalClipId = t.id === 'master' ? 'clip-master' : `clip-${t.id}`;
+      const canonicalDur = t.clips[0]?.duration ?? (state.duration > 0 ? state.duration : undefined);
       const restoredClips = Array.isArray(edit.clips)
         ? edit.clips
             .filter((c: any) => c && typeof c.url === 'string' && typeof c.duration === 'number' && c.duration > 0)
-            .map((c: any) => ({
-              id: String(c.id || `clip-${t.id}`),
-              name: String(c.name || t.name),
-              url: String(c.url),
-              startTime: Number(c.startTime || 0),
-              offset: Number(c.offset || 0),
-              duration: Number(c.duration),
-              ...(typeof c.origin === 'number' ? { origin: c.origin } : {}),
-              ...(typeof c.fadeIn === 'number' ? { fadeIn: c.fadeIn } : {}),
-              ...(typeof c.fadeOut === 'number' ? { fadeOut: c.fadeOut } : {}),
-              ...(c.sculpt ? { sculpt: c.sculpt } : clipSculpts[c.id] ? { sculpt: clipSculpts[c.id] } : {}),
-            }))
+            .map((c: any) => {
+              const clipId = String(c.id || `clip-${t.id}`);
+              const rawUrl = String(c.url);
+              const useFreshCanonical = Boolean(
+                canonicalOriginalUrl &&
+                rawUrl !== canonicalOriginalUrl &&
+                (clipId === canonicalClipId || historicalTakeUrls?.has(rawUrl)),
+              );
+              const startTime = Number(c.startTime || 0);
+              const offset = Number(c.offset || 0);
+              const duration =
+                useFreshCanonical && clipId === canonicalClipId && startTime === 0 && offset === 0 && canonicalDur
+                  ? canonicalDur
+                  : Number(c.duration);
+              return {
+                id: clipId,
+                name: String(c.name || t.name),
+                url: useFreshCanonical ? canonicalOriginalUrl! : rawUrl,
+                startTime,
+                offset,
+                duration,
+                ...(typeof c.origin === 'number' ? { origin: c.origin } : {}),
+                ...(typeof c.fadeIn === 'number' ? { fadeIn: c.fadeIn } : {}),
+                ...(typeof c.fadeOut === 'number' ? { fadeOut: c.fadeOut } : {}),
+                ...(c.sculpt ? { sculpt: c.sculpt } : clipSculpts[c.id] ? { sculpt: clipSculpts[c.id] } : {}),
+              };
+            })
         : t.clips.map((c) => (clipSculpts[c.id] ? { ...c, sculpt: clipSculpts[c.id] } : c));
       return {
         ...t,
@@ -2936,6 +3096,10 @@ export const useDawStore = create<DAWState>((set, get) => ({
       : (Array.isArray(wip.synthLanes) ? wip.synthLanes : []);
     for (const rawSynth of savedSynthetics) {
       if (!rawSynth || !rawSynth.type) continue;
+      const hasContent =
+        synthVersionHasContent(rawSynth) ||
+        (Array.isArray(rawSynth.versions) && rawSynth.versions.some((v: any) => synthVersionHasContent(v)));
+      if (!hasContent) continue;
       const drumStemTargetIdx =
         rawSynth.type === 'sequencer'
           ? nextTracks.findIndex(
@@ -3143,6 +3307,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
       past: [],
       future: [],
       clipboard: null,
+      anchor: null,
       sectionGain: 0,
       sectionLow: 0,
       sectionMid: 0,
@@ -3882,6 +4047,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
         ...(layerNames.length > 0 ? { layerNames } : {}),
         placements: placements.filter(p => !p.takeId.startsWith('paste-')),
         region,
+        audioOffset: 0,
         original: includeMasterInRegion,
         commitId: state.commits[0]?.id ?? null,
         srcAudioUrl: data.url,
@@ -3936,6 +4102,7 @@ export const useDawStore = create<DAWState>((set, get) => ({
           get().toggleTrackMounted(lane.id, false);
           get().resetTrackSculpt(lane.id);
         }
+        const mergedLaneIds = new Set(laneTracksToMerge.map((lane) => lane.id));
         set(current => {
           const nextSectionEdits = coversWholeMaster
             ? []
@@ -3977,7 +4144,9 @@ export const useDawStore = create<DAWState>((set, get) => ({
                     },
                   ],
                 }
-                : track
+                : mergedLaneIds.has(track.id) && track.type === 'stem' && track.activeVersionId
+                  ? { ...track, activeVersionId: undefined, activeVersionTakeId: null }
+                  : track
             ),
             originals: subtractInterval(current.originals, region),
             selectedTrackId: 'master',
@@ -3996,6 +4165,12 @@ export const useDawStore = create<DAWState>((set, get) => ({
         get().syncStems(project.stems);
       } finally {
         historyApplying = false;
+      }
+      const refreshTasks = Array.isArray(result.stemRefreshTasks) && result.stemRefreshTasks.length > 0
+        ? result.stemRefreshTasks
+        : project.stemRefreshTasks;
+      if (Array.isArray(refreshTasks) && refreshTasks.length > 0) {
+        get().watchStemRefreshTasks(songId, refreshTasks);
       }
       if (nextMasterUrl) {
         void extractPeaksFromUrl(nextMasterUrl, 256, 'high').catch(() => {});
@@ -4173,6 +4348,12 @@ export const useDawStore = create<DAWState>((set, get) => ({
       } finally {
         historyApplying = false;
       }
+      const refreshTasks = Array.isArray(result.stemRefreshTasks) && result.stemRefreshTasks.length > 0
+        ? result.stemRefreshTasks
+        : project.stemRefreshTasks;
+      if (Array.isArray(refreshTasks) && refreshTasks.length > 0) {
+        get().watchStemRefreshTasks(songId, refreshTasks);
+      }
       if (loadedMasterUrl) {
         void extractPeaksFromUrl(loadedMasterUrl, 256, 'high').catch(() => {});
         await dawEngine.loadClip('master', 'clip-master', loadedMasterUrl, 0, 0, loadedMasterDuration).catch(() => {});
@@ -4320,8 +4501,10 @@ export const useDawStore = create<DAWState>((set, get) => ({
       past: [],
       future: [],
       clipboard: null,
+      anchor: null,
       pendingTake: null,
       pendingModalTrackId: null,
+      pendingModalTool: null,
       sequencerSteps: {},
     });
   },
