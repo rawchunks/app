@@ -1,4 +1,4 @@
-import { api } from '../api';
+import { api, watch } from '../api';
 import { openGate } from '../gate';
 import { toast } from 'sonner';
 import { create } from 'zustand';
@@ -10,6 +10,7 @@ import { DRUM_STEPS } from './notes';
 import {
   type WaveSculptState,
   createDefaultWaveSculpt,
+  extractBipolarPeaksFromUrl,
   extractPeaksFromUrl,
   isIdentityWaveSculpt,
   readPeaks,
@@ -25,6 +26,15 @@ import {
 import type { AlignedLine, AlignedWord, LyricsAlignment } from '../lyrics';
 
 export type { AlignedLine, AlignedWord, LyricsAlignment, ClipboardSegment };
+
+export interface StemRefreshTask {
+  taskId: string;
+  task?: string;
+  stemType?: string;
+  status?: string;
+  userAddress?: string;
+  stems?: any[];
+}
 
 export interface SectionEditRegion {
   id: string;
@@ -396,6 +406,7 @@ export interface DAWState {
   past: HistorySnapshot[];
   future: HistorySnapshot[];
   clipboard: ClipboardSegment | null;
+  anchor: number | null;
   pushHistory: () => void;
   recordPassiveHistory: (previous: DAWState) => void;
   clearHistory: () => void;
@@ -411,7 +422,7 @@ export interface DAWState {
   initProject: (songId: string, songTitle: string, duration: number, masterUrl: string, project?: Pick<Project, 'stems' | 'takes' | 'commits' | 'session'>) => void;
   resetDaw: () => void;
   setPlaying: (isPlaying: boolean) => void;
-  setPlayhead: (time: number) => void;
+  setPlayhead: (time: number, manual?: boolean) => void;
   setDuration: (duration: number) => void;
   setBpm: (bpm: number, source?: 'unknown' | 'song' | 'user') => void;
   setLoop: (loop: boolean) => void;
@@ -436,10 +447,11 @@ export interface DAWState {
   // Track actions
   setTracks: (tracks: DAWTrack[]) => void;
   syncStems: (stems: any[]) => void;
+  watchStemRefreshTasks: (songId: string, tasks?: StemRefreshTask[], fallbackUserAddress?: string) => void;
   syncLayerTracks: (preferredTakeId?: string) => void;
   selectLaneVersion: (trackId: string, versionId: string | null) => Promise<void>;
   selectMasterVersion: (versionId: string | null) => Promise<void>;
-  addTrack: (type: TrackType, name?: string) => DAWTrack;
+  addTrack: (type: TrackType, name?: string, options?: { openModal?: boolean }) => DAWTrack;
   addSynthVersion: (trackId: string) => SynthTrackVersion | null;
   selectSynthVersion: (trackId: string, versionId: string) => void;
   deleteSynthVersion: (trackId: string, versionId: string) => void;
@@ -449,6 +461,9 @@ export interface DAWState {
   discardWipEdits: () => Promise<void>;
   pendingModalTrackId: string | null;
   clearPendingModalTrackId: () => void;
+  pendingModalTool: 'pianoroll' | 'sequencer' | 'strudel' | null;
+  openSynthModal: (type: 'pianoroll' | 'sequencer' | 'strudel') => void;
+  clearPendingModalTool: () => void;
   removeTrack: (trackId: string) => void;
   updateTrackMixer: (trackId: string, partial: Partial<Pick<DAWTrack, 'volume' | 'pan' | 'muted' | 'solo'>> | { volume?: number; pan?: number; muted?: boolean; solo?: boolean }) => void;
   updateTrackFx: <K extends keyof DSPFxConfig>(trackId: string, fxKeyOrConfig: K | DSPFxConfig, partial?: Partial<DSPFxConfig[K]>) => void;
@@ -781,16 +796,32 @@ export function isTrackFxModified(track?: DAWTrack | null): boolean {
   );
 }
 
+function synthVersionHasContent(v?: Partial<SynthTrackVersion> | null): boolean {
+  if (!v) return false;
+  if (Array.isArray(v.pianoRollNotes) && v.pianoRollNotes.length > 0) return true;
+  if (
+    Array.isArray(v.sequencerVoices) &&
+    v.sequencerVoices.some((voice) => Array.isArray(voice?.steps) && voice.steps.some(Boolean))
+  ) {
+    return true;
+  }
+  if (typeof v.strudelCode === 'string' && v.strudelCode.trim().length > 0) return true;
+  return false;
+}
+
 export function isTrackSynthModified(track?: DAWTrack | null): boolean {
   if (!track) return false;
   if (track.type === 'pianoroll') {
-    return (track.pianoRollNotes?.length ?? 0) > 0 || (track.versions?.length ?? 0) > 1;
+    return (track.pianoRollNotes?.length ?? 0) > 0 || Boolean(track.versions?.some(synthVersionHasContent));
   }
-  if (track.type === 'sequencer' || Boolean(track.versions?.length)) {
-    return Boolean(track.sequencerVoices?.some((v) => v.steps.some(Boolean))) || (track.versions?.length ?? 0) > 0;
+  if (track.type === 'sequencer' || (track.type === 'stem' && Boolean(track.versions?.length))) {
+    return (
+      Boolean(track.sequencerVoices?.some((v) => v.steps.some(Boolean))) ||
+      Boolean(track.versions?.some(synthVersionHasContent))
+    );
   }
   if (track.type === 'strudel') {
-    return Boolean(track.strudelCode && track.strudelCode.trim().length > 0) || (track.versions?.length ?? 0) > 1;
+    return Boolean(track.strudelCode && track.strudelCode.trim().length > 0) || Boolean(track.versions?.some(synthVersionHasContent));
   }
   return false;
 }
