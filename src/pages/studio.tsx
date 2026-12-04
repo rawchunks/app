@@ -69,6 +69,19 @@ function readPendingGenerations(addr: string): PendingBatch[] {
   }
 }
 
+function writePendingGenerations(addr: string, items: PendingBatch[]): void {
+  if (typeof localStorage === 'undefined' || !addr) return;
+  try {
+    if (items.length === 0) {
+      localStorage.removeItem(pendingGenKey(addr));
+    } else {
+      setStorageItemWithEviction(localStorage, pendingGenKey(addr), JSON.stringify(items));
+    }
+  } catch {
+    // Storage persistence is best-effort
+  }
+}
+
 export interface Props {
   onEditSong?: (song: Song) => void;
   className?: string;
@@ -121,12 +134,16 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const [licensesInput, setLicensesInput] = useState('20');
   const [mobilePocket, setMobilePocket] = useState<'create' | 'feed'>('create');
   const [feedPage, setFeedPage] = useState(0);
+  const [feedPageSize, setFeedPageSize] = useState(4);
+  const feedPanelRef = useRef<HTMLDivElement | null>(null);
 
   // Cover generation & Album association
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [isGeneratingCover, setIsGeneratingCover] = useState(false);
   const latestCoverUrlRef = useRef<string | null>(null);
   const pendingCoverSongIdsRef = useRef<Set<string>>(new Set());
+  const coverAbortRef = useRef<AbortController | null>(null);
+  const coverReqIdRef = useRef(0);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [selectedAlbumId, setSelectedAlbumId] = useState<string>('');
   const [showNewAlbumModal, setShowNewAlbumModal] = useState(false);
@@ -182,6 +199,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const [lyricsRawText, setLyricsRawText] = useState('');
   const [lyricsMode, setLyricsMode] = useState<'canvas' | 'raw'>('canvas');
   const [lyricsPaletteCategory, setLyricsPaletteCategory] = useState<LyricCategory | 'all' | null>(null);
+  const [lyricsTrayTab, setLyricsTrayTab] = useState<LyricCategory>('structure');
   const [insertingSepIndex, setInsertingSepIndex] = useState<number | null>(null);
   const [addingTagBlockId, setAddingTagBlockId] = useState<string | null>(null);
 
@@ -191,20 +209,28 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     setLyricsRawText(lyrics);
     setLyricsMode('canvas');
     setLyricsPaletteCategory(null);
+    setLyricsTrayTab('structure');
     setInsertingSepIndex(null);
     setAddingTagBlockId(null);
     setActiveModal('lyrics');
   };
 
   const { userAddress: userAddr, readAddress } = useSelectedUserAddress();
+  const addressRef = useRef(userAddr);
   const guideView = { mobilePocket, studioFlow, activeSection, financialsOpen, activeModal, modelMenuOpen, voiceTab, showNewAlbumModal, lyricsPaletteCategory, insertingSepIndex, addingTagBlockId };
-  const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
+  const guideViewRef = useRef(guideView);
+  addressRef.current = userAddr;
+  const durationMin = generation?.duration?.min ?? 5;
+  const durationMax = generation?.duration?.max ?? 300;
+  const bpmMin = generation?.parameters?.bpm?.min ?? 30;
+  const bpmMax = generation?.parameters?.bpm?.max ?? 300;
+  const bpmStep = generation?.parameters?.bpm?.step ?? 1;
   const modalForStep = (id: string): typeof activeModal => {
     if (id === 'S4' || id.startsWith('L')) return 'lyrics';
     return ({ P2: 'language', P3: 'duration', P4: 'bpm', P5: 'key', P6: 'tags', O1: 'voice', O2: 'voice', O3: 'voice', C2: 'collection', C5: 'cover' } as const)[id as 'P2'] ?? null;
   };
   const guideInputs = { instrumental, busy: isVibing || isRecordingVibeAudio, lyricsBlocks, tracks: state.tracks, coverUrl, voiceSelected: !!(voiceFile || selectedVoiceId) };
-  const guideInputsRef = useRef(guideInputs); guideInputsRef.current = guideInputs;
+  const guideInputsRef = useRef(guideInputs); guideInputsRef.current = guideInputs; guideViewRef.current = guideView;
   useGuideOwner({
     id: 'studio', scope: userAddr ?? 'guest', handles: step => step.owner === 'studio',
     prepare: ({ step, bind }) => {
@@ -355,19 +381,20 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     setCoverUrl(imageUrl);
     if (!imageUrl || pendingCoverSongIdsRef.current.size === 0) return;
     const ids = Array.from(pendingCoverSongIdsRef.current);
+    const patchAddr = addressRef.current || userAddr;
     for (const id of ids) {
       store.updateSong(id, { image: imageUrl });
-      if (userAddr) {
-        const cached = readSongs(userAddr);
+      if (patchAddr) {
+        const cached = readSongs(patchAddr);
         if (cached && cached.some((s) => s.id === id)) {
           const nextCached = cached.map((s) => (s.id === id ? { ...s, image: imageUrl } : s));
-          writeSongs(nextCached, userAddr);
-          const canon = canonicalAddress(userAddr);
+          writeSongs(nextCached, patchAddr);
+          const canon = canonicalAddress(patchAddr);
           if (canon) queryClient.setQueriesData<Song[]>({ queryKey: ['songs', 'creator', canon] }, () => nextCached);
         }
         void api.fetch(`/api/songs/${encodeURIComponent(id)}`, {
           method: 'PATCH',
-          userAddress: userAddr,
+          userAddress: patchAddr,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ image: imageUrl }),
         }).catch(() => { });
@@ -400,33 +427,22 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const selectedVoice = voices.find(voice => voice.id === selectedVoiceId);
   const canUseVoice = voiceMode === 'reference' ? Boolean(voiceFile) : Boolean(selectedVoice && voiceReady(selectedVoice, voiceOutput));
   const voiceName = voiceMode === 'reference' ? voiceFile?.name : selectedVoice?.name;
+
   useEffect(() => {
-    scopeRef.current++;
-    return () => {
-      scopeRef.current++;
-      for (const ctrl of generationStreamsRef.current.values()) ctrl.abort();
-      generationStreamsRef.current.clear();
-      activeGenerationsRef.current = 0;
-      vibeAbortRef.current?.abort();
-      if (vibeAudioRecRef.current) {
-        window.clearInterval(vibeAudioRecRef.current.timer);
-        try {
-          vibeAudioRecRef.current.processor.disconnect();
-          vibeAudioRecRef.current.source.disconnect();
-        } catch {
-          // ignore
-        }
-        vibeAudioRecRef.current.stream.getTracks().forEach((t) => t.stop());
-        void vibeAudioRecRef.current.ctx.close().catch(() => { });
-        vibeAudioRecRef.current = null;
-      }
-      if (vibeAudioPlayerRef.current) {
-        vibeAudioPlayerRef.current.pause();
-        vibeAudioPlayerRef.current = null;
-      }
-      store.setGenerating(false);
+    const el = feedPanelRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const h = el.getBoundingClientRect().height;
+      if (h <= 0) return;
+      const availH = h - 76;
+      const nextSize = availH < 430 ? 3 : 4;
+      setFeedPageSize((prev) => (prev === nextSize ? prev : nextSize));
     };
-  }, [userAddr]);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [mobilePocket]);
   useEffect(() => {
     uploadedVoice.current = null;
     setUploadedVoiceId(null);
