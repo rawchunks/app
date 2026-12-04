@@ -9,11 +9,11 @@ import {
 } from '../../lib/daw/store';
 import { dawEngine } from '../../lib/daw/engine';
 import { isIdentityWaveSculpt } from '../../lib/daw/peaks';
-import { Waveform } from '../waveform';
-import { Clip } from './Clip';
-import { Notes } from './Notes';
-import { Tooltip } from './Tooltip';
-import { Canvas } from './Canvas';
+import { Waveform, computeRangeHandleLayout, type Viewport } from '../waveform';
+import { Clip } from './clip';
+import { Notes } from './notes';
+import { Tooltip } from './tooltip';
+import { Canvas } from './canvas';
 import { Popover } from '../popover';
 import { computeSilenceGaps } from '../../lib/daw/clips';
 import { shortcutLabel } from '../../lib/daw/shortcuts';
@@ -39,12 +39,81 @@ import {
   Undo2,
   Redo2,
   GitCommit,
+  X,
+  ChevronDown,
 } from 'lucide-react';
 import { Song, Task } from '../../lib/schema';
 import { toast } from 'sonner';
 import { TrackType } from '../../lib/daw/store';
 import { getStemColor, formatTrackBadgeCode, formatTrackBadgeFull } from '../../lib/daw/palette';
 import { isBase, isMasterTargetTake, mounted, preview, interval, pending, masterArrangement, taskLabel, taskBadgeLabel, isLayerTake, layerTrackName, isFullSongRemixTake } from '../../lib/daw/takes';
+
+export interface HudPosition {
+  leftPx: number;
+  visible: boolean;
+  centerPx: number;
+}
+
+export interface RulerTick {
+  sec: number;
+  posPct: number;
+  isEnd: boolean;
+}
+
+export function computeRulerTicks(totalDuration: number, laneW: number): RulerTick[] {
+  const safeDur = Math.max(1, totalDuration);
+  const safeW = laneW > 0 ? laneW : 600;
+  const baseStep = safeDur > 120 ? 30 : 15;
+  const candidateSteps = [15, 30, 60, 120, 300];
+  const minStepPx = 54;
+  const step =
+    candidateSteps.find((s) => s >= baseStep && (s / safeDur) * safeW >= minStepPx) ??
+    candidateSteps[candidateSteps.length - 1];
+  const count = Math.floor(safeDur / step);
+  const raw: RulerTick[] = [];
+  for (let i = 0; i <= count; i++) {
+    const sec = i * step;
+    const posPct = (sec / safeDur) * 100;
+    const isEnd = i > 0 && (posPct >= 92 || (i === count && posPct >= 88));
+    raw.push({ sec, posPct, isEnd });
+  }
+  const labelPx = 46;
+  const endIdx = raw.findIndex((t) => t.isEnd);
+  if (endIdx <= 0) return raw;
+  const endLeftPx = (raw[endIdx].posPct / 100) * safeW - labelPx;
+  return raw.filter((tick, idx) => {
+    if (idx === 0 || idx === endIdx) return true;
+    const tickRightPx = (tick.posPct / 100) * safeW + labelPx;
+    return tickRightPx + 6 <= endLeftPx;
+  });
+}
+
+export function computeClampedHudPosition(
+  startRatio: number,
+  endRatio: number,
+  laneW: number,
+  hudW: number,
+  pad = 8,
+  viewport?: Viewport
+): HudPosition {
+  const safeLaneW = Math.max(0, laneW);
+  const safeHudW = Math.max(0, hudW);
+  const zoomFactor = Math.max(1, viewport?.zoomFactor ?? 1);
+  const viewOffset = Math.max(
+    0,
+    Math.min(Math.max(0, 1 - 1 / zoomFactor), viewport?.viewOffset ?? 0)
+  );
+  const rawStartPx = (startRatio - viewOffset) * zoomFactor * safeLaneW;
+  const rawEndPx = (endRatio - viewOffset) * zoomFactor * safeLaneW;
+  const visible = endRatio > startRatio && rawEndPx >= 0 && rawStartPx <= safeLaneW;
+  const visStartPx = Math.max(0, Math.min(safeLaneW, rawStartPx));
+  const visEndPx = Math.max(visStartPx, Math.min(safeLaneW, rawEndPx));
+  const centerPx = (visStartPx + visEndPx) * 0.5;
+  const minLeft = pad;
+  const maxLeft = Math.max(pad, safeLaneW - safeHudW - pad);
+  const leftPx = Math.max(minLeft, Math.min(maxLeft, centerPx - safeHudW * 0.5));
+  return { leftPx, visible, centerPx };
+}
 
 export interface BoardProps {
   song: Song;
