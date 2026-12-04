@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tooltip } from './daw/Tooltip';
+import { Tooltip } from './daw/tooltip';
 
 export interface Props {
   value: number;

@@ -31,9 +31,22 @@ export const Badge: React.FC<Props> = ({
     .filter(Boolean)
     .join(' ');
 
+  if (clickable) {
+    return (
+      <button
+        type="button"
+        aria-pressed={active}
+        onClick={onClick}
+        className={badgeClasses}
+        style={style}
+      >
+        {children}
+      </button>
+    );
+  }
+
   return (
     <span
-      onClick={clickable ? onClick : undefined}
       className={badgeClasses}
       style={style}
     >
