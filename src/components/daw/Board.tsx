@@ -48,6 +48,8 @@ import { TrackType } from '../../lib/daw/store';
 import { getStemColor, formatTrackBadgeCode, formatTrackBadgeFull } from '../../lib/daw/palette';
 import { isBase, isMasterTargetTake, mounted, preview, interval, pending, masterArrangement, taskLabel, taskBadgeLabel, isLayerTake, layerTrackName, isFullSongRemixTake } from '../../lib/daw/takes';
 
+export { computeRangeHandleLayout };
+
 export interface HudPosition {
   leftPx: number;
   visible: boolean;
@@ -280,6 +282,33 @@ export const Board: React.FC<BoardProps> = ({
     setLaneViewport({ zoomFactor: 1, viewOffset: 0 });
   }, [selectedTrackId]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia?.('(pointer: coarse)');
+    if (mq) {
+      setIsCoarse(mq.matches);
+      const onChange = (ev: MediaQueryListEvent) => setIsCoarse(ev.matches);
+      mq.addEventListener?.('change', onChange);
+      return () => mq.removeEventListener?.('change', onChange);
+    }
+  }, []);
+
+
+  useEffect(() => {
+    if (!selectedTrackId || selectedTrackId === 'master') return;
+    const matchedTake = takes.find(
+      (t) =>
+        t.id === selectedTrackId &&
+        pending(t) &&
+        !isLayerTake(t) &&
+        !isFullSongRemixTake(t)
+    );
+    const mruKey = matchedTake
+      ? `cat-${(matchedTake.task || 'extract').toLowerCase()}`
+      : selectedTrackId;
+    setMruIds((prev) => [mruKey, ...prev.filter((id) => id !== mruKey && id !== selectedTrackId)]);
+  }, [selectedTrackId, takes]);
+
   const hasVocalStem = tracks.some(
     (t) =>
       ['vocals', 'backing_vocals'].includes((t.stemType || t.name || '').toLowerCase()) &&
@@ -425,33 +454,6 @@ export const Board: React.FC<BoardProps> = ({
       setActiveExtractedTakeId(null);
     }
   }, [selection, selectionMatchesTake, activeExtractedTakeId]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const mq = window.matchMedia?.('(pointer: coarse)');
-    if (mq) {
-      setIsCoarse(mq.matches);
-      const onChange = (ev: MediaQueryListEvent) => setIsCoarse(ev.matches);
-      mq.addEventListener?.('change', onChange);
-      return () => mq.removeEventListener?.('change', onChange);
-    }
-  }, []);
-
-
-  useEffect(() => {
-    if (!selectedTrackId || selectedTrackId === 'master') return;
-    const matchedTake = takes.find(
-      (t) =>
-        t.id === selectedTrackId &&
-        pending(t) &&
-        !isLayerTake(t) &&
-        !isFullSongRemixTake(t)
-    );
-    const mruKey = matchedTake
-      ? `cat-${(matchedTake.task || 'extract').toLowerCase()}`
-      : selectedTrackId;
-    setMruIds((prev) => [mruKey, ...prev.filter((id) => id !== mruKey && id !== selectedTrackId)]);
-  }, [selectedTrackId, takes]);
 
   const activeExtractedTake = React.useMemo(() => {
     if (guideTakeId) return allExtractedTakes.find(t => t.id === guideTakeId) ?? null;
@@ -754,14 +756,6 @@ export const Board: React.FC<BoardProps> = ({
     () => computeRulerTicks(totalDuration, laneWidth),
     [totalDuration, laneWidth],
   );
-
-  // Generate ticks for time ruler (every 15s or 30s)
-  const tickIntervalSec = totalDuration > 120 ? 30 : 15;
-  const tickCount = Math.floor(totalDuration / tickIntervalSec);
-  const tickMarkers: number[] = [];
-  for (let i = 0; i <= tickCount; i++) {
-    tickMarkers.push(i * tickIntervalSec);
-  }
 
   // Determine if master is currently playing
   const isMasterPlaying = isPlaying && !playingTakeId && (selectedTrackId === 'master' || !tracks.some((t) => t.solo));
@@ -2797,138 +2791,147 @@ export const Board: React.FC<BoardProps> = ({
         </div>
 
         {/* Row 2: 100%-Width Waveform & Notes Row */}
-        <div
-          className="board-track-lane board-lane-waveform-row"
-          onPointerDown={(e) => {
-            if (showFullControllers) {
-              startLaneBackgroundRangeDrag(e, totalDuration);
-            }
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ratio =
-              rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
-            const targetTime = ratio * totalDuration;
-            onSelectTrack(trackItem.id);
-            setPlayhead(targetTime);
-            dawEngine.auditionTrack(trackItem.id, targetTime);
-          }}
-        >
-          <div className="board-lane-grid" />
+        <div className="board-stage-body">
+          <div
+            ref={showFullControllers ? focusedLaneRef : undefined}
+            className="board-track-lane board-lane-waveform-row"
+            onPointerDown={(e) => {
+              if (showFullControllers) {
+                startLaneBackgroundRangeDrag(e, totalDuration);
+              }
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio =
+                rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+              const targetTime = ratio * totalDuration;
+              onSelectTrack(trackItem.id);
+              setPlayhead(targetTime, true);
+              dawEngine.auditionTrack(trackItem.id, targetTime);
+            }}
+          >
+            <div className="board-lane-grid" />
 
-          {showFullControllers && renderEmbeddedMasterHorizon()}
+            {showFullControllers && renderEmbeddedMasterHorizon()}
 
-          {(isSynthTrack || isSynthVersionActiveOnStem) && (
-            <Notes track={trackItem} bpm={bpm} duration={totalDuration} color={brandColor} />
-          )}
+            {(isSynthTrack || isSynthVersionActiveOnStem) && (
+              <Notes track={trackItem} bpm={bpm} duration={totalDuration} color={brandColor} />
+            )}
 
-          {!isSynthVersionActiveOnStem &&
-            (trackItem.clips.length > 0 || Boolean(trackItem.originalUrl)) &&
-            computeSilenceGaps(trackItem.clips, totalDuration).map((gap) => (
-              <div
-                key={`hole-${trackItem.id}-${gap.start.toFixed(3)}`}
-                className="board-silence-hole"
-                aria-label="Silence hole"
-                style={
-                  {
-                    '--start-pct': `${(gap.start / totalDuration) * 100}%`,
-                    '--width-pct': `${((gap.end - gap.start) / totalDuration) * 100}%`,
-                  } as React.CSSProperties
-                }
-              />
-            ))}
+            {!isSynthVersionActiveOnStem &&
+              (trackItem.clips.length > 0 || Boolean(trackItem.originalUrl)) &&
+              computeSilenceGaps(trackItem.clips, totalDuration).map((gap) => (
+                <div
+                  key={`hole-${trackItem.id}-${gap.start.toFixed(3)}`}
+                  className="board-silence-hole"
+                  aria-label="Silence hole"
+                  style={
+                    {
+                      '--start-pct': `${(gap.start / totalDuration) * 100}%`,
+                      '--width-pct': `${((gap.end - gap.start) / totalDuration) * 100}%`,
+                    } as React.CSSProperties
+                  }
+                />
+              ))}
 
-          {!isSynthVersionActiveOnStem &&
-            trackItem.clips
-              .filter((c) => Boolean(c.url))
-              .map((c) => {
-                const isDraggingThis = clipDrag?.trackId === trackItem.id && clipDrag.clipId === c.id;
-                const liveStart = isDraggingThis ? clipDrag!.startTime : c.startTime;
-                const canDragClip =
-                  showFullControllers &&
-                  (trackItem.clips.length > 1 ||
-                    c.startTime > 0.02 ||
-                    c.duration < totalDuration - 0.1);
-                return (
-                  <div
-                    key={c.id}
-                    className="board-clip-container"
-                    style={
-                      {
-                        '--start-pct': `${(liveStart / totalDuration) * 100}%`,
-                        '--width-pct': `${(c.duration / totalDuration) * 100}%`,
-                      } as React.CSSProperties
-                    }
-                  >
-                    {canDragClip && (
-                      <div
-                        role="button"
-                        tabIndex={0}
-                        className={`board-clip-drag-bar in-lane ${isDraggingThis ? 'is-dragging' : ''}`}
-                        aria-label={`Drag ${c.name}`}
-                        style={{ '--track-color': brandColor } as React.CSSProperties}
-                        onClick={(e) => e.stopPropagation()}
-                        onPointerDown={(e) => {
-                          if (e.button !== 0) return;
-                          e.stopPropagation();
-                          const laneWidth = e.currentTarget.closest('.board-track-lane')?.getBoundingClientRect().width || 300;
-                          clipDragRef.current = {
-                            trackId: trackItem.id,
-                            clipId: c.id,
-                            originStart: c.startTime,
-                            startX: e.clientX,
-                            width: laneWidth,
-                            baseDuration: totalDuration,
-                            currentStart: c.startTime,
-                            moved: false,
-                          };
-                          e.currentTarget.setPointerCapture(e.pointerId);
-                        }}
-                        onPointerMove={(e) => {
-                          const st = clipDragRef.current;
-                          if (!st || st.trackId !== trackItem.id || st.clipId !== c.id) return;
-                          const dx = e.clientX - st.startX;
-                          if (!st.moved && Math.abs(dx) < 3) return;
-                          st.moved = true;
-                          const nextStart = Math.max(0, Number((st.originStart + (dx / st.width) * st.baseDuration).toFixed(3)));
-                          st.currentStart = nextStart;
-                          setClipDrag({ trackId: trackItem.id, clipId: c.id, startTime: nextStart });
-                        }}
-                        onPointerUp={(e) => {
-                          const st = clipDragRef.current;
-                          clipDragRef.current = null;
-                          setClipDrag(null);
-                          if (st && st.moved) {
+            {!isSynthVersionActiveOnStem &&
+              trackItem.clips
+                .filter((c) => Boolean(c.url))
+                .map((c) => {
+                  const isDraggingThis = clipDrag?.trackId === trackItem.id && clipDrag.clipId === c.id;
+                  const liveStart = isDraggingThis ? clipDrag!.startTime : c.startTime;
+                  const canDragClip =
+                    showFullControllers &&
+                    (trackItem.clips.length > 1 ||
+                      c.startTime > 0.02 ||
+                      c.duration < totalDuration - 0.1);
+                  return (
+                    <div
+                      key={c.id}
+                      className="board-clip-container"
+                      style={
+                        {
+                          '--start-pct': `${(liveStart / totalDuration) * 100}%`,
+                          '--width-pct': `${(c.duration / totalDuration) * 100}%`,
+                        } as React.CSSProperties
+                      }
+                    >
+                      {canDragClip && (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          className={`board-clip-drag-bar in-lane ${isDraggingThis ? 'is-dragging' : ''}`}
+                          aria-label={`Drag ${c.name}`}
+                          style={{ '--track-color': brandColor } as React.CSSProperties}
+                          onClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => {
+                            if (e.button !== 0) return;
                             e.stopPropagation();
-                            moveClip(trackItem.id, c.id, st.currentStart);
-                          }
-                        }}
-                        onPointerCancel={() => {
-                          clipDragRef.current = null;
-                          setClipDrag(null);
-                        }}
-                      >
-                        <GripHorizontal size={10} />
-                        <span>
-                          {formatTime(liveStart).slice(0, 5)}–{formatTime(liveStart + c.duration).slice(0, 5)}
-                        </span>
-                      </div>
-                    )}
-                    <Clip
-                      clip={c}
-                      color={brandColor}
-                      trackId={trackItem.id}
-                      enableSelection={showFullControllers}
-                    />
-                  </div>
-                );
-              })}
+                            const laneW = e.currentTarget.closest('.board-track-lane')?.getBoundingClientRect().width || 300;
+                            clipDragRef.current = {
+                              trackId: trackItem.id,
+                              clipId: c.id,
+                              originStart: c.startTime,
+                              startX: e.clientX,
+                              width: laneW,
+                              baseDuration: totalDuration,
+                              currentStart: c.startTime,
+                              moved: false,
+                            };
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                          }}
+                          onPointerMove={(e) => {
+                            const st = clipDragRef.current;
+                            if (!st || st.trackId !== trackItem.id || st.clipId !== c.id) return;
+                            const dx = e.clientX - st.startX;
+                            if (!st.moved && Math.abs(dx) < 3) return;
+                            st.moved = true;
+                            const nextStart = Math.max(0, Number((st.originStart + (dx / st.width) * st.baseDuration).toFixed(3)));
+                            st.currentStart = nextStart;
+                            setClipDrag({ trackId: trackItem.id, clipId: c.id, startTime: nextStart });
+                          }}
+                          onPointerUp={(e) => {
+                            const st = clipDragRef.current;
+                            clipDragRef.current = null;
+                            setClipDrag(null);
+                            if (st && st.moved) {
+                              e.stopPropagation();
+                              moveClip(trackItem.id, c.id, st.currentStart);
+                            }
+                          }}
+                          onPointerCancel={() => {
+                            clipDragRef.current = null;
+                            setClipDrag(null);
+                          }}
+                        >
+                          <GripHorizontal size={10} />
+                          <span>
+                            {formatTime(liveStart).slice(0, 5)}–{formatTime(liveStart + c.duration).slice(0, 5)}
+                          </span>
+                        </div>
+                      )}
+                      <Clip
+                        clip={c}
+                        color={brandColor}
+                        trackId={trackItem.id}
+                        enableSelection={showFullControllers}
+                        onViewportChange={showFullControllers ? handleViewportChange : undefined}
+                      />
+                    </div>
+                  );
+                })}
 
-          {showFullControllers && (isSynthTrack || isSynthVersionActiveOnStem) && renderUniversalSelectionHandles(totalDuration, trackItem.id)}
-          {showFullControllers && renderInLaneSegmentHud(totalDuration)}
+            {showFullControllers && (isSynthTrack || isSynthVersionActiveOnStem) && renderUniversalSelectionHandles(totalDuration, trackItem.id)}
 
-          <BoardPlayheadLine totalDuration={totalDuration} />
+            <BoardPlayheadLine totalDuration={totalDuration} />
+          </div>
+
+          {showFullControllers && selection && selection.end > selection.start && (
+            <div className="board-hud-anchor">
+              {renderInLaneSegmentHud(totalDuration, 'stem')}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -3259,57 +3262,66 @@ export const Board: React.FC<BoardProps> = ({
         </div>
 
         {/* Row 2: 100%-Width Extracted Take Waveform Row */}
-        <div
-          className="board-track-lane board-lane-waveform-row"
-          onPointerDown={(e) => {
-            if (showFullControllers) {
-              startLaneBackgroundRangeDrag(e, totalDuration);
-            }
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            void playExtractedTakeAtClick(currentTake, e);
-          }}
-        >
-          <div className="board-lane-grid" />
+        <div className="board-stage-body">
+          <div
+            ref={showFullControllers ? focusedLaneRef : undefined}
+            className="board-track-lane board-lane-waveform-row"
+            onPointerDown={(e) => {
+              if (showFullControllers) {
+                startLaneBackgroundRangeDrag(e, totalDuration);
+              }
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              void playExtractedTakeAtClick(currentTake, e);
+            }}
+          >
+            <div className="board-lane-grid" />
 
-          {showFullControllers && renderEmbeddedMasterHorizon()}
+            {showFullControllers && renderEmbeddedMasterHorizon()}
 
-          {currentTake.url
-            ? (() => {
-              const takeRange = getExtractedTakeInterval(currentTake);
-              return (
-                <div
-                  className="board-clip-container"
-                  style={
-                    {
-                      '--start-pct': `${(takeRange.start / totalDuration) * 100}%`,
-                      '--width-pct': `${((takeRange.end - takeRange.start) / totalDuration) * 100}%`,
-                    } as React.CSSProperties
-                  }
-                >
-                  <Clip
-                    clip={{
-                      id: currentTake.id,
-                      name: `Take #${currentTake.take_number}`,
-                      url: currentTake.url,
-                      startTime: takeRange.start,
-                      duration: takeRange.end - takeRange.start,
-                      offset: preview(currentTake).start,
-                    }}
-                    color={isCurrentActive ? '#00ff41' : '#00ccff'}
-                    enableSelection={showFullControllers}
-                    onSeek={(sec) => void playExtractedTakeAtClick(currentTake, undefined, true, sec)}
-                  />
-                </div>
-              );
-            })()
-            : null}
+            {currentTake.url
+              ? (() => {
+                const takeRange = getExtractedTakeInterval(currentTake);
+                return (
+                  <div
+                    className="board-clip-container"
+                    style={
+                      {
+                        '--start-pct': `${(takeRange.start / totalDuration) * 100}%`,
+                        '--width-pct': `${((takeRange.end - takeRange.start) / totalDuration) * 100}%`,
+                      } as React.CSSProperties
+                    }
+                  >
+                    <Clip
+                      clip={{
+                        id: currentTake.id,
+                        name: `Take #${currentTake.take_number}`,
+                        url: currentTake.url,
+                        startTime: takeRange.start,
+                        duration: takeRange.end - takeRange.start,
+                        offset: preview(currentTake).start,
+                      }}
+                      color={isCurrentActive ? '#00ff41' : '#00ccff'}
+                      enableSelection={showFullControllers}
+                      onSeek={(sec) => void playExtractedTakeAtClick(currentTake, undefined, true, sec)}
+                      onViewportChange={showFullControllers ? handleViewportChange : undefined}
+                    />
+                  </div>
+                );
+              })()
+              : null}
 
-          {showFullControllers && !currentTake.url && renderUniversalSelectionHandles(totalDuration)}
-          {showFullControllers && renderInLaneSegmentHud(totalDuration)}
+            {showFullControllers && !currentTake.url && renderUniversalSelectionHandles(totalDuration)}
 
-          <BoardPlayheadLine totalDuration={totalDuration} />
+            <BoardPlayheadLine totalDuration={totalDuration} />
+          </div>
+
+          {showFullControllers && selection && selection.end > selection.start && (
+            <div className="board-hud-anchor">
+              {renderInLaneSegmentHud(totalDuration, 'stem')}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -3665,11 +3677,11 @@ export const Board: React.FC<BoardProps> = ({
                 }}
               >
                 <div className="board-ruler-ticks">
-                  {tickMarkers.map((sec) => (
+                  {rulerTicks.map(({ sec, posPct, isEnd }) => (
                     <div
                       key={sec}
-                      className="board-ruler-marker"
-                      style={{ '--pos-pct': `${(sec / totalDuration) * 100}%` } as React.CSSProperties}
+                      className={`board-ruler-marker${isEnd ? ' is-end' : ''}`}
+                      style={{ '--pos-pct': `${posPct}%` } as React.CSSProperties}
                     >
                       <span>{formatTime(sec).slice(0, 5)}</span>
                     </div>
@@ -3686,7 +3698,12 @@ export const Board: React.FC<BoardProps> = ({
           {/* ROW 3: MIDDLE SPLIT (Left: Stems Matrix [MST | STEM x 3 | +N] • Right: Standalone Toolbox) */}
           <div className="board-middle-split">
             <div data-guide="board.stems" className="board-stems-card" role="group" tabIndex={-1} aria-label="Stems Matrix">
-              <div data-guide="board.takes-status" tabIndex={-1} aria-label="Takes and lanes" className="board-stage-matrix">
+              <div
+                data-guide="board.takes-status"
+                tabIndex={-1}
+                aria-label="Takes and lanes"
+                className={`board-stage-matrix${!hasExtractedStems && visibleMatrixEntries.length === 0 && operations.filter((operation) => operation.status !== 'error').length === 0 ? ' is-empty-stems' : ''}`}
+              >
                 {visibleMatrixEntries.map((entry) => renderMatrixSquare(entry, false))}
 
                 {!hasExtractedStems && visibleMatrixEntries.length < 3 && (
