@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 const CHROMATIC_NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -93,10 +93,12 @@ export function usePianoMusicalTyping({
   recordEnabled,
 }: UsePianoMusicalTypingOptions) {
   const [heldPitches, setHeldPitches] = useState<Set<string>>(new Set());
+  const triggerPitchRef = useRef(onTriggerPitch);
+  triggerPitchRef.current = onTriggerPitch;
 
   useEffect(() => {
     if (!enabled) {
-      setHeldPitches(new Set());
+      setHeldPitches((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
 
@@ -145,11 +147,12 @@ export function usePianoMusicalTyping({
         e.preventDefault();
         const pitch = semitoneOffsetToPitch(baseOctave, mapping.semitoneOffset);
         setHeldPitches((prev) => {
+          if (prev.has(pitch)) return prev;
           const next = new Set(prev);
           next.add(pitch);
           return next;
         });
-        onTriggerPitch(pitch, recordEnabled);
+        triggerPitchRef.current(pitch, recordEnabled);
       }
     };
 
@@ -181,7 +184,6 @@ export function usePianoMusicalTyping({
     setStepCursor,
     maxSteps,
     stepSize,
-    onTriggerPitch,
     recordEnabled,
   ]);
 
@@ -205,10 +207,12 @@ export function useDrumMusicalTyping({
   onTriggerVoice,
 }: UseDrumMusicalTypingOptions) {
   const [heldVoices, setHeldVoices] = useState<Set<number>>(new Set());
+  const triggerVoiceRef = useRef(onTriggerVoice);
+  triggerVoiceRef.current = onTriggerVoice;
 
   useEffect(() => {
     if (!enabled) {
-      setHeldVoices(new Set());
+      setHeldVoices((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
 
@@ -235,11 +239,12 @@ export function useDrumMusicalTyping({
       if (mapping) {
         e.preventDefault();
         setHeldVoices((prev) => {
+          if (prev.has(mapping.voiceIdx)) return prev;
           const next = new Set(prev);
           next.add(mapping.voiceIdx);
           return next;
         });
-        onTriggerVoice(mapping.voiceIdx, recordEnabled);
+        triggerVoiceRef.current(mapping.voiceIdx, recordEnabled);
       }
     };
 
@@ -262,7 +267,7 @@ export function useDrumMusicalTyping({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [enabled, setStepCursor, maxSteps, recordEnabled, onTriggerVoice]);
+  }, [enabled, setStepCursor, maxSteps, recordEnabled]);
 
   return { heldVoices };
 }

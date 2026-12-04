@@ -1,6 +1,6 @@
 import { useGuideOwner } from '../guide/owners';
 import React, { useRef, useState, useMemo, useEffect, useCallback } from 'react';
-import { useDawStore, DAWTrack } from '../../lib/daw/store';
+import { useDawStore, DAWTrack, type PianoRollNote } from '../../lib/daw/store';
 import { dawEngine } from '../../lib/daw/engine';
 import { PIANO_STEPS } from '../../lib/daw/notes';
 import {
@@ -9,10 +9,12 @@ import {
 } from '../../lib/daw/typing';
 import { Button } from '../button';
 import { Modal } from '../modal';
-import { Tooltip } from './Tooltip';
+import { Tooltip } from './tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
 import { Plus, Trash2, ChevronUp, ChevronDown, Magnet, Maximize2, Disc } from 'lucide-react';
 import { createLucideIcon } from 'lucide-react';
+
+const EMPTY_NOTES: PianoRollNote[] = [];
 
 export const Key = createLucideIcon('Key', [
   ['rect', { x: 3, y: 3, width: 18, height: 18, rx: 1, key: 'keys' }],
@@ -54,6 +56,8 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
   const selectSynthVersion = useDawStore((s) => s.selectSynthVersion);
   const pendingModalTrackId = useDawStore((s) => s.pendingModalTrackId);
   const clearPendingModalTrackId = useDawStore((s) => s.clearPendingModalTrackId);
+  const pendingModalTool = useDawStore((s) => s.pendingModalTool);
+  const clearPendingModalTool = useDawStore((s) => s.clearPendingModalTool);
 
   const pianoTrack =
     (track && track.type === 'pianoroll' ? track : null) ||
@@ -68,13 +72,16 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
   const [isKeyRecEnabled, setIsKeyRecEnabled] = useState<boolean>(true);
   const [stepCursor, setStepCursor] = useState<number>(0);
 
-  // Auto-open modal when a new Keys track is created from Toolbox or Board '+' menu
+  // Auto-open modal when requested from Board '+' menu or store action (without eager stemming)
   useEffect(() => {
-    if (pianoTrack && pendingModalTrackId === pianoTrack.id) {
+    if (pendingModalTool === 'pianoroll') {
+      setIsModalOpen(true);
+      clearPendingModalTool();
+    } else if (pianoTrack && pendingModalTrackId === pianoTrack.id) {
       setIsModalOpen(true);
       clearPendingModalTrackId();
     }
-  }, [pianoTrack?.id, pendingModalTrackId, clearPendingModalTrackId]);
+  }, [pianoTrack?.id, pendingModalTrackId, clearPendingModalTrackId, pendingModalTool, clearPendingModalTool]);
 
   // Generate 2 octaves dynamically from baseOctave (e.g., C3 to B4 = 24 pitches)
   const pitches = useMemo(() => {
@@ -87,45 +94,53 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
     return list;
   }, [baseOctave]);
 
-  const notes = pianoTrack?.pianoRollNotes || [];
+  const notes = pianoTrack?.pianoRollNotes ?? EMPTY_NOTES;
+
+  const ensurePianoTrack = useCallback(
+    () => pianoTrack ?? addTrack('pianoroll', 'Keys', { openModal: false }),
+    [pianoTrack, addTrack]
+  );
 
   const guideTrackRef = useRef(pianoTrack?.id); guideTrackRef.current = pianoTrack?.id;
   const guideOpenRef = useRef(isModalOpen); guideOpenRef.current = isModalOpen;
-  useGuideOwner({ id: 'keys', scope: useDawStore.getState().songId ?? 'loading', handles: step => step.owner === 'keys', prepare: ({ step, bind }) => {
-    if (!pianoTrack) return { retry: () => !!guideTrackRef.current, target: 'keys.create', description: 'Use CREATE KEYS TRACK to add a Keys lane.' };
-    const lane = bind('keys-lane', pianoTrack.id);
-    if (lane !== pianoTrack.id) return { unavailable: 'The selected lane changed. Reopen this guide from the lane you want.' };
-    const wasOpen = bind('keys-was-open', isModalOpen ? 'yes' : 'no');
-    const wantsOpen = ["J1", "J2", "J3", "J4", "J5", "J6"].includes(step.id);
-    setIsModalOpen(wantsOpen);
-    return { leave: next => { if (next?.owner === 'keys') return; if (wasOpen === 'no' && guideOpenRef.current === wantsOpen) setIsModalOpen(false); },
-      focus: step.id === 'J1' ? '[data-guide="keys.note-grid"] button' : undefined };
-  } });
+  useGuideOwner({
+    id: 'keys', scope: useDawStore.getState().songId ?? 'loading', handles: step => step.owner === 'keys', prepare: ({ step, bind }) => {
+      if (!pianoTrack) return { retry: () => !!guideTrackRef.current, target: 'keys.create', description: 'Use CREATE KEYS TRACK to add a Keys lane.' };
+      const lane = bind('keys-lane', pianoTrack.id);
+      if (lane !== pianoTrack.id) return { unavailable: 'The selected lane changed. Reopen this guide from the lane you want.' };
+      const wasOpen = bind('keys-was-open', isModalOpen ? 'yes' : 'no');
+      const wantsOpen = ["J1", "J2", "J3", "J4", "J5", "J6"].includes(step.id);
+      setIsModalOpen(wantsOpen);
+      return {
+        leave: next => { if (next?.owner === 'keys') return; if (wasOpen === 'no' && guideOpenRef.current === wantsOpen) setIsModalOpen(false); },
+        focus: step.id === 'J1' ? '[data-guide="keys.note-grid"] button' : undefined
+      };
+    }
+  });
 
 
   const handleKeyAudition = useCallback(
     (pitch: string) => {
-  if (!pianoTrack) return;
       setActiveAuditionPitch(pitch);
-      dawEngine.playNote(pitch, '8n', velocity, pianoTrack.id);
+      dawEngine.playNote(pitch, '8n', velocity, pianoTrack?.id ?? 'synth-pianoroll');
       setTimeout(() => setActiveAuditionPitch(null), 220);
     },
-    [pianoTrack, velocity]
+    [pianoTrack?.id, velocity]
   );
 
   const handleCellClick = useCallback(
     (pitch: string, timeStep: number) => {
-      if (!pianoTrack) return;
       setStepCursor(timeStep);
       const existing = notes.find(
         (n) => n.pitch === pitch && Math.floor(n.startTime) === timeStep
       );
 
-      if (existing) {
+      if (existing && pianoTrack) {
         removePianoRollNote(pianoTrack.id, existing.id);
       } else {
-        dawEngine.playNote(pitch, '8n', velocity, pianoTrack.id);
-        addPianoRollNote(pianoTrack.id, {
+        const target = ensurePianoTrack();
+        dawEngine.playNote(pitch, '8n', velocity, target.id);
+        addPianoRollNote(target.id, {
           pitch,
           midi: pitchToMidi(pitch),
           startTime: timeStep,
@@ -134,12 +149,11 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
         });
       }
     },
-    [pianoTrack, notes, removePianoRollNote, velocity, addPianoRollNote, selectedGrid]
+    [pianoTrack, ensurePianoTrack, notes, removePianoRollNote, velocity, addPianoRollNote, selectedGrid]
   );
 
   const handleMusicalTypingTrigger = useCallback(
     (pitch: string, shouldRecord: boolean) => {
-      if (!pianoTrack) return;
       handleKeyAudition(pitch);
       if (shouldRecord) {
         const step = Math.min(PIANO_STEPS - 1, Math.max(0, Math.floor(stepCursor)));
@@ -147,7 +161,8 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
           (n) => n.pitch === pitch && Math.floor(n.startTime) === step
         );
         if (!existing) {
-          addPianoRollNote(pianoTrack.id, {
+          const target = ensurePianoTrack();
+          addPianoRollNote(target.id, {
             pitch,
             midi: pitchToMidi(pitch),
             startTime: step,
@@ -159,11 +174,11 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
         setStepCursor((prev) => (prev + advance) % PIANO_STEPS);
       }
     },
-    [pianoTrack, handleKeyAudition, stepCursor, notes, addPianoRollNote, selectedGrid, velocity]
+    [ensurePianoTrack, handleKeyAudition, stepCursor, notes, addPianoRollNote, selectedGrid, velocity]
   );
 
   const { heldPitches } = usePianoMusicalTyping({
-    enabled: isModalOpen && Boolean(pianoTrack),
+    enabled: isModalOpen,
     baseOctave,
     setBaseOctave,
     velocity,
@@ -176,33 +191,10 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
     recordEnabled: isKeyRecEnabled,
   });
 
-  if (!pianoTrack) {
-    return (
-      <div className="pianoroll-wrap">
-        <div className="pianoroll-empty-card">
-          <Key size={22} className="pianoroll-empty-icon" />
-          <p className="pianoroll-empty-desc">
-            Create a polyphonic synth track to compose melodies &amp; chords with mouse or laptop QWERTY keys.
-          </p>
-          <Button data-guide="keys.create"
-            size="sm"
-            variant="default"
-            onClick={() => {
-              addTrack('pianoroll', 'Keys Synth');
-              setIsModalOpen(true);
-            }}
-          >
-            <Plus size={13} /> CREATE KEYS TRACK
-          </Button>
-        </div>
-      </div>
-    );
-  }
-
-  const versions = pianoTrack.versions && pianoTrack.versions.length > 0
+  const versions = pianoTrack?.versions && pianoTrack.versions.length > 0
     ? pianoTrack.versions
     : [{ id: '1', number: 1, createdAt: 0 }];
-  const activeVerId = pianoTrack.activeVersionId || versions[versions.length - 1].id;
+  const activeVerId = pianoTrack?.activeVersionId || versions[versions.length - 1].id;
 
   const renderToolbar = (inModal = false) => (
     <div className={`pianoroll-toolbar daw-ui-toolbar ${inModal ? 'is-modal-toolbar' : ''}`}>
@@ -212,22 +204,25 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
             <button
               type="button"
               className={`synth-ver-pill ${activeVerId === ver.id ? 'active' : ''}`}
-              onClick={() => selectSynthVersion(pianoTrack.id, ver.id)}
+              disabled={!pianoTrack}
+              onClick={() => pianoTrack && selectSynthVersion(pianoTrack.id, ver.id)}
             >
               #{ver.number}
             </button>
           </Tooltip>
         ))}
-        <Tooltip title="New Keys Version" description="Create a fresh version (#N+1) on this Keys lane">
-          <button
-            type="button"
-            className="synth-ver-pill add"
-            onClick={() => addSynthVersion(pianoTrack.id)}
-            aria-label="Create new Keys version"
-          >
-            <Plus size={11} />
-          </button>
-        </Tooltip>
+        {pianoTrack && (
+          <Tooltip title="New Keys Version" description="Create a fresh version (#N+1) on this Keys lane">
+            <button
+              type="button"
+              className="synth-ver-pill add"
+              onClick={() => addSynthVersion(pianoTrack.id)}
+              aria-label="Create new Keys version"
+            >
+              <Plus size={11} />
+            </button>
+          </Tooltip>
+        )}
       </div>
 
       <div className="pianoroll-controls-cluster">
@@ -319,7 +314,8 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
             size="sm"
             variant="outline"
             data-guide="keys.edit-actions" className="pianoroll-action-btn daw-ui-btn"
-            onClick={() => quantizePianoRoll(pianoTrack.id, selectedGrid)}
+            disabled={!pianoTrack || notes.length === 0}
+            onClick={() => pianoTrack && quantizePianoRoll(pianoTrack.id, selectedGrid)}
           >
             <Magnet size={12} />
             <span className="daw-btn-label">QUANTIZE</span>
@@ -332,8 +328,8 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
             size="sm"
             variant="outline"
             className="pianoroll-action-btn daw-ui-btn danger"
-            disabled={notes.length === 0}
-            onClick={() => clearPianoRollNotes(pianoTrack.id)}
+            disabled={!pianoTrack || notes.length === 0}
+            onClick={() => pianoTrack && clearPianoRollNotes(pianoTrack.id)}
             aria-label="Clear notes"
           >
             <Trash2 size={12} />
@@ -343,6 +339,160 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
     </div>
   );
 
+  const renderModal = () => (
+    <Modal
+      guideOwner="keys" guideAnchor="keys.roll" isOpen={isModalOpen}
+      onClose={() => setIsModalOpen(false)}
+      title={`PIANO ROLL • ${(pianoTrack?.name || 'KEYS').toUpperCase()}`}
+      size="lg"
+    >
+      <div className="daw-instrument-modal-body">
+        {renderToolbar(true)}
+
+        <div className="pianoroll-body">
+          {/* Left Keys Gutter with QWERTY Keycap Badges (scroll-synced with note grid) */}
+          <div className="pianoroll-keys-gutter" data-keys-gutter="true">
+            {pitches.map((pitch) => {
+              const isAccidental = pitch.includes('#');
+              const isAuditioning = activeAuditionPitch === pitch || heldPitches.has(pitch);
+              const keycap = getKeycapForPitch(pitch, baseOctave);
+              return (
+                <Tooltip
+                  key={pitch}
+                  title={keycap ? `Play ${pitch} (Laptop Key: [${keycap}])` : `Play ${pitch}`}
+                  className="pianoroll-key-wrap"
+                >
+                  <div
+                    className={`pianoroll-key ${isAccidental ? 'accidental' : 'natural'} ${isAuditioning ? 'active' : ''}`}
+                    onClick={() => handleKeyAudition(pitch)}
+                  >
+                    {keycap && <kbd className="daw-keycap-badge">{keycap}</kbd>}
+                    <span className="pianoroll-key-label">{pitch}</span>
+                  </div>
+                </Tooltip>
+              );
+            })}
+          </div>
+
+          {/* Right Scrollable Step Grid */}
+          <div
+            className="pianoroll-grid-scroll"
+            onScroll={(e) => {
+              const gutter = e.currentTarget.previousElementSibling as HTMLElement | null;
+              if (gutter) gutter.scrollTop = e.currentTarget.scrollTop;
+            }}
+          >
+            <div data-guide="keys.note-grid" className="pianoroll-grid-content">
+              {pitches.map((pitch) => {
+                const isAccidental = pitch.includes('#');
+                return (
+                  <div
+                    key={pitch}
+                    className={`pianoroll-pitch-row ${isAccidental ? 'accidental' : 'natural'}`}
+                  >
+                    {Array.from({ length: PIANO_STEPS }).map((_, stepIdx) => {
+                      const isQuarter = stepIdx % 4 === 0;
+                      const isCursorStep = isKeyRecEnabled && stepIdx === stepCursor;
+                      return (
+                        <button
+                          type="button"
+                          aria-label={`Add ${pitch} at step ${stepIdx + 1}`}
+                          key={stepIdx}
+                          className={`pianoroll-grid-cell ${isQuarter ? 'quarter-beat' : ''} ${isCursorStep ? 'cursor-step' : ''}`}
+                          onClick={() => handleCellClick(pitch, stepIdx)}
+                        />
+                      );
+                    })}
+                  </div>
+                );
+              })}
+
+              {/* Note Blocks Overlay */}
+              {notes.map((n) => {
+                const pitchIdx = pitches.indexOf(n.pitch);
+                if (pitchIdx === -1) return null;
+
+                const rowHeightPct = 100 / pitches.length;
+                const topPct = pitchIdx * rowHeightPct;
+                const leftPct = (n.startTime / PIANO_STEPS) * 100;
+                const widthPct = Math.max(1.8, (n.duration / PIANO_STEPS) * 100);
+
+                return (
+                  <Tooltip
+                    key={n.id}
+                    title={`${n.pitch} (Step ${n.startTime + 1}, Length ${n.duration}) - Click to delete`}
+                    className="pianoroll-note-wrap"
+                    style={{
+                      '--note-top': `${topPct}%`,
+                      '--note-left': `${leftPct}%`,
+                      '--note-w': `${widthPct}%`,
+                      '--note-h': `${rowHeightPct}%`,
+                    } as React.CSSProperties}
+                  >
+                    <button
+                      type="button"
+                      aria-label={`Remove ${n.pitch} at step ${n.startTime + 1}`}
+                      className="pianoroll-note-item"
+                      style={{
+                        '--note-opacity': 0.4 + (n.velocity || 0.8) * 0.6,
+                      } as React.CSSProperties}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (pianoTrack) removePianoRollNote(pianoTrack.id, n.id);
+                      }}
+                    >
+                      <span className="pianoroll-note-label">{n.pitch}</span>
+                    </button>
+                  </Tooltip>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Musical Typing Legend Footer */}
+        <div className="pianoroll-footer daw-qwerty-hint">
+          <span className="pianoroll-hint">
+            <strong>QWERTY SYNTH:</strong> Home Row <kbd>A</kbd>–<kbd>&apos;</kbd> White Keys • Top Row <kbd>W</kbd> <kbd>E</kbd> <kbd>T</kbd> <kbd>Y</kbd> <kbd>U</kbd> <kbd>O</kbd> <kbd>P</kbd> Black Keys
+          </span>
+          <span className="pianoroll-hint">
+            <kbd>Z</kbd>/<kbd>X</kbd> Octave • <kbd>C</kbd>/<kbd>V</kbd> Velocity • <kbd>←</kbd>/<kbd>→</kbd> Step Cursor ({stepCursor + 1}/{PIANO_STEPS})
+          </span>
+        </div>
+      </div>
+    </Modal>
+  );
+
+  if (!pianoTrack) {
+    return (
+      <div className="pianoroll-wrap">
+        <div className="pianoroll-empty-card">
+          <Key size={22} className="pianoroll-empty-icon" />
+          <Tooltip
+            title="Keys Synth"
+            description="Create a polyphonic synth track to compose melodies & chords."
+            className="daw-empty-desc-wrap"
+          >
+            <p className="pianoroll-empty-desc">
+              Create a polyphonic synth track to compose melodies &amp; chords<span className="daw-qwerty-hint"> with mouse or keyboard</span>.
+            </p>
+          </Tooltip>
+          <Button
+            data-guide="keys.create"
+            size="sm"
+            variant="default"
+            onClick={() => setIsModalOpen(true)}
+          >
+            <Plus size={13} />
+            <span className="daw-create-label-full">CREATE KEYS TRACK</span>
+            <span className="daw-create-label-short">CREATE</span>
+          </Button>
+        </div>
+        {renderModal()}
+      </div>
+    );
+  }
+
   return (
     <div className="pianoroll-wrap daw-compact-instrument-deck">
       {/* Row 1: Single-Row Command Bar */}
@@ -351,44 +501,44 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
       {/* Row 2: Self-Contained Compact Preview + Expand Modal Trigger */}
       <div className="daw-instrument-preview-row">
         <Tooltip
-          title="Click to open full 2-octave Piano Roll & QWERTY Synth Modal"
+          title="Click to open full 2-octave Piano Roll"
           className="daw-preview-grow-wrap"
         >
-        <div
-          className="daw-instrument-preview-viz"
-          onClick={() => setIsModalOpen(true)}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              setIsModalOpen(true);
-            }
-          }}
-        >
-          <span className="daw-instrument-preview-badge">
-            {notes.length} {notes.length === 1 ? 'NOTE' : 'NOTES'}
-          </span>
+          <div
+            className="daw-instrument-preview-viz"
+            onClick={() => setIsModalOpen(true)}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setIsModalOpen(true);
+              }
+            }}
+          >
+            <span className="daw-instrument-preview-badge">
+              {notes.length} {notes.length === 1 ? 'NOTE' : 'NOTES'}
+            </span>
 
-          <div className="daw-instrument-preview-steps" onClick={(e) => e.stopPropagation()}>
-            {QUICK_PREVIEW_NOTES.map((noteName) => {
-              const pitch = `${noteName}${baseOctave}`;
-              const hasNote = notes.some((n) => n.pitch === pitch);
-              const isAuditioning = activeAuditionPitch === pitch || heldPitches.has(pitch);
-              return (
-                <Tooltip key={pitch} title={`Audition ${pitch}`}>
-                  <button
-                    type="button"
-                    className={`pianoroll-mini-btn ${hasNote || isAuditioning ? 'active' : ''}`}
-                    onClick={() => handleKeyAudition(pitch)}
-                  >
-                    {pitch}
-                  </button>
-                </Tooltip>
-              );
-            })}
+            <div className="daw-instrument-preview-steps" onClick={(e) => e.stopPropagation()}>
+              {QUICK_PREVIEW_NOTES.map((noteName) => {
+                const pitch = `${noteName}${baseOctave}`;
+                const hasNote = notes.some((n) => n.pitch === pitch);
+                const isAuditioning = activeAuditionPitch === pitch || heldPitches.has(pitch);
+                return (
+                  <Tooltip key={pitch} title={`Audition ${pitch}`}>
+                    <button
+                      type="button"
+                      className={`pianoroll-mini-btn ${hasNote || isAuditioning ? 'active' : ''}`}
+                      onClick={() => handleKeyAudition(pitch)}
+                    >
+                      {pitch}
+                    </button>
+                  </Tooltip>
+                );
+              })}
+            </div>
           </div>
-        </div>
         </Tooltip>
 
         <button
@@ -401,128 +551,8 @@ export const Keys: React.FC<KeysProps> = ({ track }) => {
         </button>
       </div>
 
-      {/* Expanded Full-Featured 2D Piano Roll + QWERTY Synth Modal */}
-      <Modal
-        guideOwner="keys" guideAnchor="keys.roll" isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
-        title={`PIANO ROLL & QWERTY SYNTH • ${pianoTrack.name.toUpperCase()}`}
-        size="lg"
-      >
-        <div className="daw-instrument-modal-body">
-          {renderToolbar(true)}
-
-          <div className="pianoroll-body">
-            {/* Left Keys Gutter with QWERTY Keycap Badges (scroll-synced with note grid) */}
-            <div className="pianoroll-keys-gutter" data-keys-gutter="true">
-              {pitches.map((pitch) => {
-                const isAccidental = pitch.includes('#');
-                const isAuditioning = activeAuditionPitch === pitch || heldPitches.has(pitch);
-                const keycap = getKeycapForPitch(pitch, baseOctave);
-                return (
-                  <Tooltip
-                    key={pitch}
-                    title={keycap ? `Play ${pitch} (Laptop Key: [${keycap}])` : `Play ${pitch}`}
-                    className="pianoroll-key-wrap"
-                  >
-                    <div
-                      className={`pianoroll-key ${isAccidental ? 'accidental' : 'natural'} ${isAuditioning ? 'active' : ''}`}
-                      onClick={() => handleKeyAudition(pitch)}
-                    >
-                      {keycap && <kbd className="daw-keycap-badge">{keycap}</kbd>}
-                      <span className="pianoroll-key-label">{pitch}</span>
-                    </div>
-                  </Tooltip>
-                );
-              })}
-            </div>
-
-            {/* Right Scrollable Step Grid */}
-            <div
-              className="pianoroll-grid-scroll"
-              onScroll={(e) => {
-                const gutter = e.currentTarget.previousElementSibling as HTMLElement | null;
-                if (gutter) gutter.scrollTop = e.currentTarget.scrollTop;
-              }}
-            >
-              <div data-guide="keys.note-grid" className="pianoroll-grid-content">
-                {pitches.map((pitch) => {
-                  const isAccidental = pitch.includes('#');
-                  return (
-                    <div
-                      key={pitch}
-                      className={`pianoroll-pitch-row ${isAccidental ? 'accidental' : 'natural'}`}
-                    >
-                      {Array.from({ length: PIANO_STEPS }).map((_, stepIdx) => {
-                        const isQuarter = stepIdx % 4 === 0;
-                        const isCursorStep = isKeyRecEnabled && stepIdx === stepCursor;
-                        return (
-                          <button
-                            type="button"
-                            aria-label={`Add ${pitch} at step ${stepIdx + 1}`}
-                            key={stepIdx}
-                            className={`pianoroll-grid-cell ${isQuarter ? 'quarter-beat' : ''} ${isCursorStep ? 'cursor-step' : ''}`}
-                            onClick={() => handleCellClick(pitch, stepIdx)}
-                          />
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-
-                {/* Note Blocks Overlay */}
-                {notes.map((n) => {
-                  const pitchIdx = pitches.indexOf(n.pitch);
-                  if (pitchIdx === -1) return null;
-
-                  const rowHeightPct = 100 / pitches.length;
-                  const topPct = pitchIdx * rowHeightPct;
-                  const leftPct = (n.startTime / PIANO_STEPS) * 100;
-                  const widthPct = Math.max(1.8, (n.duration / PIANO_STEPS) * 100);
-
-                  return (
-                    <Tooltip
-                      key={n.id}
-                      title={`${n.pitch} (Step ${n.startTime + 1}, Length ${n.duration}) - Click to delete`}
-                      className="pianoroll-note-wrap"
-                      style={{
-                        '--note-top': `${topPct}%`,
-                        '--note-left': `${leftPct}%`,
-                        '--note-w': `${widthPct}%`,
-                        '--note-h': `${rowHeightPct}%`,
-                      } as React.CSSProperties}
-                    >
-                      <button
-                        type="button"
-                        aria-label={`Remove ${n.pitch} at step ${n.startTime + 1}`}
-                        className="pianoroll-note-item"
-                        style={{
-                          '--note-opacity': 0.4 + (n.velocity || 0.8) * 0.6,
-                        } as React.CSSProperties}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          removePianoRollNote(pianoTrack.id, n.id);
-                        }}
-                      >
-                        <span className="pianoroll-note-label">{n.pitch}</span>
-                      </button>
-                    </Tooltip>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* Musical Typing Legend Footer */}
-          <div className="pianoroll-footer">
-            <span className="pianoroll-hint">
-              <strong>QWERTY SYNTH:</strong> Home Row <kbd>A</kbd>–<kbd>&apos;</kbd> White Keys • Top Row <kbd>W</kbd> <kbd>E</kbd> <kbd>T</kbd> <kbd>Y</kbd> <kbd>U</kbd> <kbd>O</kbd> <kbd>P</kbd> Black Keys
-            </span>
-            <span className="pianoroll-hint">
-              <kbd>Z</kbd>/<kbd>X</kbd> Octave • <kbd>C</kbd>/<kbd>V</kbd> Velocity • <kbd>←</kbd>/<kbd>→</kbd> Step Cursor ({stepCursor + 1}/{PIANO_STEPS})
-            </span>
-          </div>
-        </div>
-      </Modal>
+      {/* Expanded Full-Featured 2D Piano Roll Modal */}
+      {renderModal()}
     </div>
   );
 };
