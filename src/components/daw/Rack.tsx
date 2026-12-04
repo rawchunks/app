@@ -1,5 +1,5 @@
 import { useGuideOwner } from '../guide/owners';
-import { FX_STEPS } from '../guide/Steps';
+import { FX_STEPS } from '../guide/steps';
 import React, { useState, useRef } from 'react';
 import {
   useDawStore,
@@ -13,7 +13,7 @@ import {
 import { DEFAULT_WAVE_SCULPT, createDefaultWaveSculpt, isIdentityWaveSculpt } from '../../lib/daw/peaks';
 import { getStemColor, formatTrackBadgeCode } from '../../lib/daw/palette';
 import { Power, RotateCcw } from 'lucide-react';
-import { Tooltip } from './Tooltip';
+import { Tooltip } from './tooltip';
 import { Slider } from '../slider';
 
 interface RackProps {
@@ -49,14 +49,16 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
   const [activeFxKey, setActiveFxKey] = useState<RackModuleKey>('sculpt');
   const currentTrack = track ?? tracks.find((t) => t.id === selectedTrackId) ?? tracks[0];
   const guideFxRef = useRef(activeFxKey); guideFxRef.current = activeFxKey;
-  useGuideOwner({ id: 'fx', scope: useDawStore.getState().songId ?? 'loading', handles: step => active && ['X3', 'X4', 'X5'].includes(step.id), prepare: ({ step, bind }) => {
-    if (!currentTrack) return { unavailable: 'Select a lane to edit its effects.' };
-    const laneId = bind('fx-lane', currentTrack.id);
-    if (laneId !== currentTrack.id) return { unavailable: 'The effects target changed. Reopen this guide on the lane you want.' };
-    if (step.id === 'X4') return { retry: () => guideFxRef.current !== activeFxKey, ...FX_STEPS[activeFxKey], focus: activeFxKey === 'filter' ? '.dsp-filter-selector .transport-btn-active' : 'input[type="range"]' };
-    if (step.id === 'X5') return { target: activeFxKey === 'sculpt' ? 'fx.wave-reset' : 'mixer.reset-control' };
-    return { focus: '[aria-selected="true"]' };
-  } });
+  useGuideOwner({
+    id: 'fx', scope: useDawStore.getState().songId ?? 'loading', handles: step => active && ['X3', 'X4', 'X5'].includes(step.id), prepare: ({ step, bind }) => {
+      if (!currentTrack) return { unavailable: 'Select a lane to edit its effects.' };
+      const laneId = bind('fx-lane', currentTrack.id);
+      if (laneId !== currentTrack.id) return { unavailable: 'The effects target changed. Reopen this guide on the lane you want.' };
+      if (step.id === 'X4') return { retry: () => guideFxRef.current !== activeFxKey, ...FX_STEPS[activeFxKey], focus: activeFxKey === 'filter' ? '.dsp-filter-selector .transport-btn-active' : 'input[type="range"]' };
+      if (step.id === 'X5') return { target: activeFxKey === 'sculpt' ? 'fx.wave-reset' : 'mixer.reset-control' };
+      return { focus: '[aria-selected="true"]' };
+    }
+  });
   if (!currentTrack) return <div className="dsp-rack-wrap">Select a lane to edit its effects.</div>;
 
   const isSectionMode = Boolean(currentTrack.id === 'master' && selection);

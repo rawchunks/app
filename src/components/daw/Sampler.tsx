@@ -6,7 +6,7 @@ import { dawEngine } from '../../lib/daw/engine';
 import { decodeAudioFile, extractPeaksFromBuffer } from '../../lib/daw/peaks';
 import { api } from '../../lib/api';
 import { Button } from '../button';
-import { Tooltip } from './Tooltip';
+import { Tooltip } from './tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
 import { Upload, Play, Pause, Plus, Mic, Square, RefreshCw, ChevronDown } from 'lucide-react';
 
@@ -34,8 +34,10 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
   useEffect(() => () => { if (fileUrl) URL.revokeObjectURL(fileUrl); }, [fileUrl]);
 
   const guideBufferRef = useRef(audioBuffer); guideBufferRef.current = audioBuffer;
-  useGuideOwner({ id: 'sample', scope: songId ?? 'loading', handles: step => active && step.owner === 'sample', prepare: ({ step }) =>
-    !audioBuffer && step.id !== 'Q1' ? { retry: () => !!guideBufferRef.current, target: 'sample.source', description: 'Add audio before choosing a slice or importing it.' } : {} });
+  useGuideOwner({
+    id: 'sample', scope: songId ?? 'loading', handles: step => active && step.owner === 'sample', prepare: ({ step }) =>
+      !audioBuffer && step.id !== 'Q1' ? { retry: () => !!guideBufferRef.current, target: 'sample.source', description: 'Add audio before choosing a slice or importing it.' } : {}
+  });
 
   const handleFileProcess = async (file: File | Blob, customName?: string) => {
     dawEngine.stopAuditionTake();

@@ -6,11 +6,13 @@ import { dawEngine } from '../../lib/daw/engine';
 import { extractMusicalContext } from '../../lib/daw/context';
 import { validateStrudelPattern } from '../../lib/daw/strudel';
 import { api } from '../../lib/api';
+import { openGate } from '../../lib/gate';
+import { useSession } from '../../hooks/use-session';
 import { Button } from '../button';
 import { Badge } from '../badge';
 import { Modal } from '../modal';
 import { Slider } from '../slider';
-import { Tooltip } from './Tooltip';
+import { Tooltip } from './tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
 import { Terminal, Play, Trash2, Plus, Maximize2, Sparkles, ChevronDown } from 'lucide-react';
 
@@ -26,6 +28,7 @@ const STRUDEL_STARTERS: { label: string; code: string }[] = [
 ];
 
 export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
+  const { refreshSession, refreshCredits } = useSession();
   const tracks = useDawStore((s) => s.tracks);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const addTrack = useDawStore((s) => s.addTrack);
@@ -41,11 +44,15 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   const selection = useDawStore((s) => s.selection);
   const pendingModalTrackId = useDawStore((s) => s.pendingModalTrackId);
   const clearPendingModalTrackId = useDawStore((s) => s.clearPendingModalTrackId);
+  const pendingModalTool = useDawStore((s) => s.pendingModalTool);
+  const clearPendingModalTool = useDawStore((s) => s.clearPendingModalTool);
 
   const strudelTrack =
     (track && track.type === 'strudel' ? track : null) ||
     tracks.find((t) => t.id === selectedTrackId && t.type === 'strudel') ||
     tracks.find((t) => t.type === 'strudel');
+
+  const ensureCodeTrack = () => strudelTrack ?? addTrack('strudel', 'Code', { openModal: false });
 
   const audioTracks = tracks.filter(
     (t) => t.type !== 'strudel' && t.type !== 'pianoroll' && t.type !== 'sequencer'
@@ -56,7 +63,7 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   const [refTrackId, setRefTrackId] = useState<string>('auto');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [consoleLogs, setConsoleLogs] = useState<string[]>([
-    `[${new Date().toLocaleTimeString()}] REPL READY • BPM: ${bpm}`,
+    `[${new Date().toLocaleTimeString()}] READY • BPM: ${bpm}`,
   ]);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [hasError, setHasError] = useState<boolean>(false);
@@ -97,11 +104,14 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   }, []);
 
   useEffect(() => {
-    if (strudelTrack && pendingModalTrackId === strudelTrack.id) {
+    if (pendingModalTool === 'strudel') {
+      setIsModalOpen(true);
+      clearPendingModalTool();
+    } else if (strudelTrack && pendingModalTrackId === strudelTrack.id) {
       setIsModalOpen(true);
       clearPendingModalTrackId();
     }
-  }, [strudelTrack?.id, pendingModalTrackId, clearPendingModalTrackId]);
+  }, [strudelTrack?.id, pendingModalTrackId, clearPendingModalTrackId, pendingModalTool, clearPendingModalTool]);
 
   useEffect(() => {
     if (!strudelTrack || strudelTrack.strudelCode === undefined) return;
@@ -113,36 +123,21 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
 
   const guideTrackRef = useRef(strudelTrack?.id); guideTrackRef.current = strudelTrack?.id;
   const guideOpenRef = useRef(isModalOpen); guideOpenRef.current = isModalOpen;
-  useGuideOwner({ id: 'code', scope: useDawStore.getState().songId ?? 'loading', handles: step => active && step.owner === 'code', prepare: ({ step, bind }) => {
-    if (!strudelTrack) return { retry: () => !!guideTrackRef.current, target: 'code.create', description: 'Create a Code track to write a pattern.' };
-    const lane = bind('code-lane', strudelTrack.id);
-    if (lane !== strudelTrack.id) return { unavailable: 'The selected lane changed. Reopen this guide from the lane you want.' };
-    const wasOpen = bind('code-was-open', isModalOpen ? 'yes' : 'no');
-    const wantsOpen = ["N1", "N2", "N3", "N4", "N5", "N6", "N7"].includes(step.id);
-    setIsModalOpen(wantsOpen);
-    if (step.id === 'N4') setFocusPane('prompt');
-    return { leave: next => { if (next?.owner === 'code') return; if (wasOpen === 'no' && guideOpenRef.current === wantsOpen) setIsModalOpen(false); },
-      focus: step.id === 'N1' ? 'textarea' : undefined };
-  } });
-
-  if (!strudelTrack) {
-    return (
-      <div className="strudel-wrap">
-        <div className="strudel-empty-card">
-          <Terminal size={20} className="strudel-empty-icon" />
-          <Button data-guide="code.create"
-            size="sm"
-            variant="default"
-            onClick={() => {
-              addTrack('strudel', 'Code');
-            }}
-          >
-            <Plus size={13} /> CREATE CODE TRACK
-          </Button>
-        </div>
-      </div>
-    );
-  }
+  useGuideOwner({
+    id: 'code', scope: useDawStore.getState().songId ?? 'loading', handles: step => active && step.owner === 'code', prepare: ({ step, bind }) => {
+      if (!strudelTrack) return { retry: () => !!guideTrackRef.current, target: 'code.create', description: 'Create a Code track to write a pattern.' };
+      const lane = bind('code-lane', strudelTrack.id);
+      if (lane !== strudelTrack.id) return { unavailable: 'The selected lane changed. Reopen this guide from the lane you want.' };
+      const wasOpen = bind('code-was-open', isModalOpen ? 'yes' : 'no');
+      const wantsOpen = ["N1", "N2", "N3", "N4", "N5", "N6", "N7"].includes(step.id);
+      setIsModalOpen(wantsOpen);
+      if (step.id === 'N4') setFocusPane('prompt');
+      return {
+        leave: next => { if (next?.owner === 'code') return; if (wasOpen === 'no' && guideOpenRef.current === wantsOpen) setIsModalOpen(false); },
+        focus: step.id === 'N1' ? 'textarea' : undefined
+      };
+    }
+  });
 
   const handleEvaluate = async (overrideCode?: string) => {
     const targetCode = overrideCode !== undefined ? overrideCode : code;
@@ -157,13 +152,14 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     try {
       const validation = validateStrudelPattern(targetCode);
       if (!validation.valid) {
-        throw new Error(validation.errors.join(' ') || 'Invalid Strudel pattern syntax');
+        throw new Error(validation.errors.join(' ') || 'Invalid pattern syntax');
       }
-      flushPendingCodeSync(strudelTrack.id, targetCode);
+      const target = ensureCodeTrack();
+      flushPendingCodeSync(target.id, targetCode);
       if (!isPlaying) {
         await dawEngine.startTransport();
       }
-      dawEngine.scheduleStrudel(strudelTrack.id, targetCode, bpm);
+      dawEngine.scheduleStrudel(target.id, targetCode, bpm);
       setIsRunning(true);
       setHasError(false);
       setConsoleLogs((prev) => [
@@ -195,7 +191,12 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       ? baseCode.replace(regex, `.${method}(${formatted})`)
       : `${baseCode}.${method}(${formatted})`;
     setCode(nextCode);
-    scheduleCodeSync(strudelTrack.id, nextCode);
+    const target = ensureCodeTrack();
+    if (strudelTrack) {
+      scheduleCodeSync(target.id, nextCode);
+    } else {
+      flushPendingCodeSync(target.id, nextCode);
+    }
   };
 
   const resolvedRefTrack =
@@ -205,9 +206,10 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       audioTracks.find((t) => t.id === 'master') ||
       audioTracks[0];
 
-  const handleAiCompose = async () => {
+  const handleAiCompose = async (retry = false) => {
     const trimmed = aiPrompt.trim();
     if (!trimmed || isGenerating) return;
+    if (!await openGate({ steps: ['login', 'terms', 'funding'], action: 'studio' })) return;
     setIsGenerating(true);
     const refLabel = resolvedRefTrack?.name || 'Master';
     setConsoleLogs((prev) => [
@@ -216,7 +218,7 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     ]);
     try {
       const activeStems = tracks
-        .filter((t) => t.id !== 'master' && t.id !== strudelTrack.id)
+        .filter((t) => t.id !== 'master' && t.id !== strudelTrack?.id)
         .map((t) => t.name);
       const targetRefTrackId = resolvedRefTrack?.id || 'master';
       const musicalContext = await extractMusicalContext(targetRefTrackId);
@@ -256,8 +258,19 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       });
 
       if (!res.ok) {
+        if (res.status === 402 && !retry) {
+          setIsGenerating(false);
+          const ready = await openGate({
+            steps: ['terms', 'funding'],
+            action: 'studio',
+            reason: 'Add credits or start a session to compose (5 CR)',
+            force: true,
+          });
+          if (ready) void handleAiCompose(true);
+          return;
+        }
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.error || `Failed to generate Strudel pattern (${res.status})`);
+        throw new Error(errData?.error || `Failed to generate pattern (${res.status})`);
       }
 
       const contentType = res.headers.get('content-type') || '';
@@ -278,28 +291,36 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
             return;
           }
           if (evt.type === 'graph') {
+            const layers = Array.isArray(evt.targetLayers) && evt.targetLayers.length
+              ? evt.targetLayers.join(' + ')
+              : 'pattern';
+            const style = evt.archetypeLabel ? ` (${evt.archetypeLabel})` : '';
             setConsoleLogs((prev) => [
               ...prev.slice(-20),
-              `[${new Date().toLocaleTimeString()}] [GRAPH] ${String(evt.intent || 'compose').toUpperCase()} [${(evt.targetLayers || []).join('+')}] -> libs:(${(evt.mountedLibraries || []).join(',')}) • ${evt.archetypeLabel || evt.archetypeId} (${evt.estimatedTokens} tok)`,
+              `[${new Date().toLocaleTimeString()}] Composing ${layers}${style}...`,
             ]);
           } else if (evt.type === 'status' && evt.step) {
             setConsoleLogs((prev) => [
               ...prev.slice(-20),
-              `[${new Date().toLocaleTimeString()}] [REACT] ${evt.step}`,
+              `[${new Date().toLocaleTimeString()}] ${evt.step}`,
             ]);
           } else if (evt.type === 'reasoning' && evt.text) {
             setConsoleLogs((prev) => [
               ...prev.slice(-20),
-              `[${new Date().toLocaleTimeString()}] [REASON] ${evt.text}`,
+              `[${new Date().toLocaleTimeString()}] ${evt.text}`,
             ]);
           } else if (evt.type === 'code' && evt.code) {
             finalCode = evt.code;
             setCode(evt.code);
+          } else if (evt.type === 'payment') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('rawchunks:session-payment', { detail: evt }));
+            }
           } else if (evt.type === 'done' && evt.code) {
             finalCode = evt.code;
             setCode(evt.code);
           } else if (evt.type === 'error') {
-            throw new Error(evt.message || 'Algorithmic Composer stream failed');
+            throw new Error(evt.message || 'Pattern composer failed');
           }
         };
 
@@ -319,21 +340,21 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       } else {
         const data = await res.json();
         if (!data?.code) {
-          throw new Error(data?.error || 'Failed to generate Strudel pattern');
+          throw new Error(data?.error || 'Failed to generate pattern');
         }
         finalCode = data.code;
         setCode(finalCode);
       }
 
       if (!finalCode) {
-        throw new Error('Failed to generate Strudel pattern');
+        throw new Error('Failed to generate pattern');
       }
 
       await handleEvaluate(finalCode);
       setAiPrompt('');
-      toast.success('Strudel pattern composed and synced to transport');
+      toast.success('Pattern composed and synced to transport');
     } catch (err: any) {
-      const msg = err instanceof Error ? err.message : 'AI live-code generation failed';
+      const msg = err instanceof Error ? err.message : 'Pattern generation failed';
       setHasError(true);
       setConsoleLogs((prev) => [
         ...prev.slice(-20),
@@ -342,12 +363,16 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       toast.error(msg);
     } finally {
       setIsGenerating(false);
+      void refreshSession().catch(() => { });
+      void refreshCredits().catch(() => { });
     }
   };
 
   const handleClear = () => {
     setCode('');
-    flushPendingCodeSync(strudelTrack.id, '');
+    if (strudelTrack) {
+      flushPendingCodeSync(strudelTrack.id, '');
+    }
     setConsoleLogs((prev) => [
       ...prev.slice(-20),
       `[${new Date().toLocaleTimeString()}] [INFO] Buffer cleared`,
@@ -361,10 +386,10 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     }
   };
 
-  const versions = strudelTrack.versions && strudelTrack.versions.length > 0
+  const versions = strudelTrack?.versions && strudelTrack.versions.length > 0
     ? strudelTrack.versions
     : [{ id: '1', number: 1, createdAt: 0 }];
-  const activeVerId = strudelTrack.activeVersionId || versions[versions.length - 1].id;
+  const activeVerId = strudelTrack?.activeVersionId || versions[versions.length - 1].id;
 
   const renderToolbar = (inModal = false) => (
     <div className="strudel-toolbar daw-ui-toolbar">
@@ -375,22 +400,25 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
               <button
                 type="button"
                 className={`synth-ver-pill ${activeVerId === ver.id ? 'active' : ''}`}
-                onClick={() => selectSynthVersion(strudelTrack.id, ver.id)}
+                disabled={!strudelTrack}
+                onClick={() => strudelTrack && selectSynthVersion(strudelTrack.id, ver.id)}
               >
                 #{ver.number}
               </button>
             </Tooltip>
           ))}
-          <Tooltip title="New Code Version" description="Create a fresh version (#N+1) on this Code lane">
-            <button
-              type="button"
-              className="synth-ver-pill add"
-              onClick={() => addSynthVersion(strudelTrack.id)}
-              aria-label="Create new Code version"
-            >
-              <Plus size={11} />
-            </button>
-          </Tooltip>
+          {strudelTrack && (
+            <Tooltip title="New Code Version" description="Create a fresh version (#N+1) on this Code lane">
+              <button
+                type="button"
+                className="synth-ver-pill add"
+                onClick={() => addSynthVersion(strudelTrack.id)}
+                aria-label="Create new Code version"
+              >
+                <Plus size={11} />
+              </button>
+            </Tooltip>
+          )}
         </div>
         <Badge variant={hasError ? 'warning' : isRunning ? 'default' : 'outline'}>
           {hasError ? 'ERROR' : isRunning && isPlaying ? 'PLAYING' : 'READY'}
@@ -470,13 +498,13 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
         </Tooltip>
 
         {!inModal && (
-          <Tooltip title="Open Full REPL Modal">
+          <Tooltip title="Open Full Code Editor">
             <Button
               size="sm"
               variant="outline"
               className="strudel-action-btn daw-ui-btn"
               onClick={() => setIsModalOpen(true)}
-              aria-label="Open full Strudel REPL modal"
+              aria-label="Open full pattern code editor"
             >
               <Maximize2 size={11} />
             </Button>
@@ -514,7 +542,12 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
               onChange={(e) => {
                 const nextVal = e.target.value;
                 setCode(nextVal);
-                scheduleCodeSync(strudelTrack.id, nextVal);
+                if (strudelTrack) {
+                  scheduleCodeSync(strudelTrack.id, nextVal);
+                } else if (nextVal.trim().length > 0) {
+                  const target = ensureCodeTrack();
+                  flushPendingCodeSync(target.id, nextVal);
+                }
               }}
               onKeyDown={handleKeyDown}
               placeholder="// s('bd*2 [~ sd] hh*4').fast(2)"
@@ -545,7 +578,7 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
                 }
               }}
               placeholder="Prompt pattern or transformation..."
-              aria-label="AI Strudel live-coding prompt"
+              aria-label="Pattern code prompt"
               disabled={isGenerating}
             />
             <Tooltip
@@ -571,14 +604,14 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
             </Tooltip>
           </div>
 
-          <Tooltip title={isGenerating ? 'Composing pattern...' : 'Compose with AI'}>
+          <Tooltip title={isGenerating ? 'Composing pattern...' : 'Compose with AI (5 CR)'}>
             <Button
               size="sm"
               variant="secondary"
               className="strudel-action-btn strudel-sparkle-btn daw-ui-btn"
               onClick={() => void handleAiCompose()}
               disabled={isGenerating || !aiPrompt.trim()}
-              aria-label="Compose Strudel pattern with AI"
+              aria-label="Compose pattern with AI (5 credits)"
             >
               <Sparkles size={13} />
             </Button>
@@ -588,6 +621,113 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     );
   };
 
+  const renderModal = () => (
+    <Modal
+      guideOwner="code" guideAnchor="code.repl" isOpen={isModalOpen && active}
+      onClose={() => setIsModalOpen(false)}
+      title={`PATTERN CODE • ${(strudelTrack?.name || 'CODE').toUpperCase()}`}
+      size="lg"
+    >
+      <div className="daw-instrument-modal-body">
+        {renderToolbar(true)}
+
+        {/* Bi-directional Live Macro Sliders */}
+        <div data-guide="code.macros" className="strudel-macro-row">
+          <Slider
+            label="SPEED"
+            min={0.25}
+            max={4}
+            step={0.25}
+            value={extractMacroVal('fast', 1)}
+            defaultValue={1}
+            onChange={(val) => applyMacroModifier('fast', val)}
+            unit="x"
+          />
+          <Slider
+            label="LPF"
+            min={100}
+            max={12000}
+            step={100}
+            value={extractMacroVal('lpf', 4200)}
+            defaultValue={4200}
+            onChange={(val) => applyMacroModifier('lpf', val)}
+            unit="Hz"
+          />
+          <Slider
+            label="REVERB"
+            min={0}
+            max={1}
+            step={0.05}
+            value={extractMacroVal('room', 0.2)}
+            defaultValue={0.2}
+            onChange={(val) => applyMacroModifier('room', val)}
+            formatValue={(val) => `${Math.round(val * 100)}%`}
+          />
+          <Slider
+            label="DELAY"
+            min={0}
+            max={0.9}
+            step={0.05}
+            value={extractMacroVal('delay', 0.15)}
+            defaultValue={0.15}
+            onChange={(val) => applyMacroModifier('delay', val)}
+            formatValue={(val) => `${Math.round(val * 100)}%`}
+          />
+        </div>
+
+        {/* Dynamic Focus Split Workspace (Code + Bottom Prompt/Sparkle/Expander) */}
+        {renderSplitWorkspace(true)}
+
+        {/* Console Terminal Log */}
+        <div data-guide="code.log" role="log" aria-label="Composer log" className="strudel-console">
+          <div className="strudel-console-header">
+            <span className="strudel-console-title">LOG</span>
+          </div>
+          <div className="strudel-console-body">
+            {consoleLogs.map((log, idx) => (
+              <div
+                key={idx}
+                className={`strudel-log-line ${log.includes('[ERR]') ? 'err' : log.includes('[OK]') ? 'ok' : ''}`}
+              >
+                {log}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+
+  if (!strudelTrack) {
+    return (
+      <div className="strudel-wrap">
+        <div className="strudel-empty-card">
+          <Terminal size={22} className="strudel-empty-icon" />
+          <Tooltip
+            title="Pattern Code"
+            description="Create a live pattern track to write or prompt synth & drum code."
+            className="daw-empty-desc-wrap"
+          >
+            <p className="strudel-empty-desc">
+              Create a live pattern track to write or prompt synth &amp; drum code.
+            </p>
+          </Tooltip>
+          <Button
+            data-guide="code.create"
+            size="sm"
+            variant="default"
+            onClick={() => setIsModalOpen(true)}
+          >
+            <Plus size={13} />
+            <span className="daw-create-label-full">CREATE CODE TRACK</span>
+            <span className="daw-create-label-short">CREATE</span>
+          </Button>
+        </div>
+        {renderModal()}
+      </div>
+    );
+  }
+
   return (
     <div className="strudel-wrap daw-compact-instrument-deck">
       {/* Row 1: Single-Row Command Bar */}
@@ -596,81 +736,8 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       {/* Row 2+: Dynamic Focus Split Workspace (only mounted here when modal is closed) */}
       {!isModalOpen && renderSplitWorkspace(false)}
 
-      {/* Expanded Full-Featured Strudel Code REPL + Console Modal */}
-      <Modal
-        guideOwner="code" guideAnchor="code.repl" isOpen={isModalOpen && active}
-        onClose={() => setIsModalOpen(false)}
-        title={`STRUDEL REPL • ${strudelTrack.name.toUpperCase()}`}
-        size="lg"
-      >
-        <div className="daw-instrument-modal-body">
-          {renderToolbar(true)}
-
-          {/* Bi-directional Live Macro Sliders */}
-          <div data-guide="code.macros" className="strudel-macro-row">
-            <Slider
-              label="SPEED"
-              min={0.25}
-              max={4}
-              step={0.25}
-              value={extractMacroVal('fast', 1)}
-              defaultValue={1}
-              onChange={(val) => applyMacroModifier('fast', val)}
-              unit="x"
-            />
-            <Slider
-              label="LPF"
-              min={100}
-              max={12000}
-              step={100}
-              value={extractMacroVal('lpf', 4200)}
-              defaultValue={4200}
-              onChange={(val) => applyMacroModifier('lpf', val)}
-              unit="Hz"
-            />
-            <Slider
-              label="REVERB"
-              min={0}
-              max={1}
-              step={0.05}
-              value={extractMacroVal('room', 0.2)}
-              defaultValue={0.2}
-              onChange={(val) => applyMacroModifier('room', val)}
-              formatValue={(val) => `${Math.round(val * 100)}%`}
-            />
-            <Slider
-              label="DELAY"
-              min={0}
-              max={0.9}
-              step={0.05}
-              value={extractMacroVal('delay', 0.15)}
-              defaultValue={0.15}
-              onChange={(val) => applyMacroModifier('delay', val)}
-              formatValue={(val) => `${Math.round(val * 100)}%`}
-            />
-          </div>
-
-          {/* Dynamic Focus Split Workspace (Code + Bottom Prompt/Sparkle/Expander) */}
-          {renderSplitWorkspace(true)}
-
-          {/* Console Terminal Log */}
-          <div data-guide="code.log" role="log" aria-label="Composer log" className="strudel-console">
-            <div className="strudel-console-header">
-              <span className="strudel-console-title">LOG</span>
-            </div>
-            <div className="strudel-console-body">
-              {consoleLogs.map((log, idx) => (
-                <div
-                  key={idx}
-                  className={`strudel-log-line ${log.includes('[ERR]') ? 'err' : log.includes('[OK]') ? 'ok' : ''}`}
-                >
-                  {log}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </Modal>
+      {/* Expanded Full-Featured Pattern Code Editor + Console Modal */}
+      {renderModal()}
     </div>
   );
 };
