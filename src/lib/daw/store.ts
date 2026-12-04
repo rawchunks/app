@@ -826,7 +826,7 @@ export function isTrackSynthModified(track?: DAWTrack | null): boolean {
   return false;
 }
 
-const DEFAULT_SEQUENCER_VOICES: SequencerVoice[] = [
+export const DEFAULT_SEQUENCER_VOICES: SequencerVoice[] = [
   { name: 'KICK', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.9), muted: false },
   { name: 'SNARE', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.8), muted: false },
   { name: 'CLAP', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.85), muted: false },
@@ -1015,6 +1015,15 @@ function consolidateCanonicalTracks(tracks: DAWTrack[], resetSynthMount = false)
   }
 
   return result;
+}
+
+const stemRefreshControllers = new Map<string, AbortController>();
+
+function abortStemRefreshWatchers() {
+  for (const controller of stemRefreshControllers.values()) {
+    controller.abort();
+  }
+  stemRefreshControllers.clear();
 }
 
 export const useDawStore = create<DAWState>((set, get) => ({
