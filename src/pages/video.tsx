@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
+  AlertTriangle,
   AlignLeft,
+  ArrowDown,
   ArrowLeft,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clapperboard,
+  Copy,
   Download,
   Film,
   Image as ImageIcon,
+  Keyboard,
   Layers,
   Loader2,
   Lock,
@@ -18,6 +22,7 @@ import {
   Merge,
   Mic,
   Minimize2,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
@@ -26,6 +31,7 @@ import {
   Save,
   Scissors,
   Send,
+  ShieldCheck,
   SkipBack,
   Sliders,
   Sparkles,
@@ -40,37 +46,58 @@ import { AccountChip } from '../components/account';
 import { Button } from '../components/button';
 import { Glitch } from '../components/glitch';
 import { Modal } from '../components/modal';
+import { Popover } from '../components/popover';
 import { Session } from '../components/session';
-import { Tooltip } from '../components/daw/Tooltip';
+import { Tooltip } from '../components/daw/tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger } from '../components/ui/select';
 import { Waveform } from '../components/waveform';
+import { useSession } from '../hooks/use-session';
+import { openGate } from '../lib/gate';
 import type { Song } from '../lib/schema';
 import {
+  applySketchEventToWip,
+  approveConcept,
   attachJobStream,
-  buildClientFallbackScore,
   cancelRender,
+  clearCachedBundle,
   createClientIdleWip,
   Deck,
   discardProject,
   editClip,
   ensureSongStemsInBackground,
+  estimateDurationCr,
+  estimateShotsCr,
+  estimateSketchChoice,
   formatClock,
+  formatCr,
   formatTime,
   loadProject,
+  MAX_ASSETS,
+  mergeMonotonicWip,
+  PaymentRequiredError,
   readCachedVideoBundle,
   removeAsset,
   requestFrame,
+  resolveFramePrompt,
+  restoreLocalStage,
   runAssemble,
-  runPlan,
+  runConcepts,
+  runConceptsAll,
+  runConceptSingle,
   runRender,
   runSketch,
+  runStoryboard,
+  runUpscale,
   saveVideo,
+  selectSketchTargetIds,
   updateBible,
   updateShot,
   uploadImage,
+  VIDEO_COSTS,
   writeCachedVideoBundle,
   type Accent,
   type Asset,
+  type Cut,
   type DeckVisualState,
   type EditKind,
   type Event as StreamEvent,
@@ -78,9 +105,11 @@ import {
   type Master,
   type Mode,
   type Quality,
+  type Review,
   type Score,
   type Section,
   type Shot,
+  type SketchMode,
   type TimelineSlot,
   type Transition,
   type Vocal,
@@ -97,6 +126,7 @@ type CenterView = 'player' | 'storyboard';
 type RailTab = 'director' | 'shot' | 'refs';
 type Scope = 'song' | 'section' | 'shot';
 type MobilePane = 'player' | 'storyboard' | 'director' | 'shot' | 'refs';
+type HeroCta = 'plan' | 'render' | 'assemble' | 'save';
 
 interface ActivityStep {
   id: string;
@@ -116,18 +146,54 @@ interface ClientOp {
   startedAt: number;
 }
 
-const QUALITIES: Array<{ value: Quality; label: string }> = [
-  { value: '544p', label: '544p' },
-  { value: '720p', label: '720p' },
-  { value: '1080p', label: '1080p' },
+interface DetailPopoverState {
+  title: string;
+  subtitle?: string;
+  badge?: { label: string; tone?: 'primary' | 'accent' | 'warning' | 'error' | 'muted' };
+  sections: Array<{ label?: string; text: string; mono?: boolean }>;
+  copyText: string;
+  shotId?: string;
+}
+
+const QUALITIES: Array<{ value: Quality; label: string; description: string }> = [
+  { value: '544p', label: '544p', description: 'Fast draft render' },
+  { value: '720p', label: '720p', description: 'Balanced HD render' },
+  { value: '1080p', label: '1080p', description: 'Full HD render' },
 ];
 
-const EDIT_KINDS: Array<{ value: EditKind; label: string }> = [
-  { value: 'restyle', label: 'Edit' },
-  { value: 'day_to_night', label: 'Night' },
-  { value: 'clean_plate', label: 'Remove' },
-  { value: 'refine', label: 'Refine' },
-  { value: 'retake', label: 'Retake' },
+const EDIT_KINDS: Array<{ value: EditKind; label: string; description: string }> = [
+  { value: 'restyle', label: 'Edit', description: 'Restyle colors, atmosphere, or visual look' },
+  { value: 'day_to_night', label: 'Night', description: 'Relight daytime scene into night' },
+  { value: 'clean_plate', label: 'Remove', description: 'Remove unwanted objects or artifacts' },
+  { value: 'refine', label: 'Refine', description: 'Sharpen motion, framing, and details' },
+  { value: 'retake', label: 'Retake', description: 'Regenerate action inside a time window' },
+];
+
+const VIDEO_SHORTCUT_GROUPS: Array<{ title: string; items: Array<{ label: string; keys: string }> }> = [
+  {
+    title: 'Playback',
+    items: [
+      { label: 'Play / Pause', keys: 'Space' },
+      { label: 'Return to Start', keys: '0' },
+      { label: 'Toggle Loop', keys: 'L' },
+      { label: 'Cinema Viewer / Fullscreen', keys: 'F' },
+    ],
+  },
+  {
+    title: 'Timeline & Shots',
+    items: [
+      { label: 'Previous Shot', keys: '←' },
+      { label: 'Next Shot', keys: '→' },
+      { label: 'Split Selected Shot at Playhead', keys: 'S' },
+    ],
+  },
+  {
+    title: 'Interface',
+    items: [
+      { label: 'Close Modal / Cancel Frame Edit', keys: 'Esc' },
+      { label: 'Keyboard Shortcuts', keys: '?' },
+    ],
+  },
 ];
 
 const TRANSITIONS: Array<{ value: Transition; label: string }> = [
@@ -148,6 +214,20 @@ const ACCENTS: Array<{ value: Accent; label: string }> = [
 
 function transitionLabel(tx: Transition): string {
   return TRANSITIONS.find((t) => t.value === tx)?.label ?? tx;
+}
+
+function assetRoleLabel(role: Asset['role']): string {
+  if (role === 'character') return 'Character';
+  if (role === 'world') return 'Location';
+  if (role === 'style') return 'Style';
+  return 'Prop';
+}
+
+function assetRoleShort(role: Asset['role']): string {
+  if (role === 'character') return 'CHAR';
+  if (role === 'world') return 'LOC';
+  if (role === 'style') return 'STYLE';
+  return 'PROP';
 }
 
 function sectionTagBadge(label: string, tags: string[]): string | null {
@@ -203,6 +283,142 @@ function shotStatusTitle(shot: Shot): string {
   if (shot.clipUrl) return `${base} · Ready`;
   if (shot.startFrame?.url) return `${base} · Sketched`;
   return `${base} · Script`;
+}
+
+function formatQaPercent(val?: number): string | null {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+  return `${Math.round(Math.max(0, Math.min(1, val)) * 100)}%`;
+}
+
+function qaSummaryTone(qa: Review): 'primary' | 'warning' | 'error' {
+  if (qa.frozen) return 'error';
+  return qa.passed ? 'primary' : 'warning';
+}
+
+function qaSummaryLabel(qa: Review): string {
+  if (qa.frozen) return 'Frozen';
+  return qa.passed ? 'Pass' : 'Flagged';
+}
+
+function buildQaLines(qa: Review): string[] {
+  const metrics: string[] = [];
+  const overall = formatQaPercent(qa.score);
+  if (overall) metrics.push(`Score: ${overall}`);
+  const motion = formatQaPercent(qa.hasMotion);
+  if (motion) metrics.push(`Motion: ${motion}`);
+  const direction = formatQaPercent(qa.followsDirection);
+  if (direction) metrics.push(`Direction: ${direction}`);
+  const refs = formatQaPercent(qa.matchesReferences);
+  if (refs) metrics.push(`References: ${refs}`);
+  const clean = formatQaPercent(qa.artifactFree);
+  if (clean) metrics.push(`Cleanliness: ${clean}`);
+  const anatomy = formatQaPercent(qa.anatomyIntact);
+  if (anatomy) metrics.push(`Anatomy: ${anatomy}`);
+  const physics = formatQaPercent(qa.physicsPlausible);
+  if (physics) metrics.push(`Physics: ${physics}`);
+  const energy = formatQaPercent(qa.energyFit);
+  if (energy) metrics.push(`Energy Fit: ${energy}`);
+  const sync = formatQaPercent(qa.lipSyncScore);
+  if (sync) metrics.push(`Lip-Sync: ${sync}`);
+  const durParts: string[] = [];
+  if (typeof qa.durationSec === 'number' && Number.isFinite(qa.durationSec)) {
+    durParts.push(`Duration: ${qa.durationSec.toFixed(2)}s`);
+  }
+  if (typeof qa.motionPeakSec === 'number' && Number.isFinite(qa.motionPeakSec)) {
+    durParts.push(`Peak motion: ${qa.motionPeakSec.toFixed(2)}s`);
+  }
+  if (durParts.length > 0) metrics.push(durParts.join(' · '));
+  if (typeof qa.syncOffsetMs === 'number' && Number.isFinite(qa.syncOffsetMs)) {
+    metrics.push(`Sync offset: ${qa.syncOffsetMs >= 0 ? `+${qa.syncOffsetMs}` : qa.syncOffsetMs}ms`);
+  }
+  if (qa.frozen) metrics.push('Flag: Frozen frames detected');
+  return metrics;
+}
+
+function buildQaDetail(shot: Shot): DetailPopoverState | null {
+  const qa = shot.qa;
+  if (!qa) return null;
+  const shotLabel = `Shot ${String(shot.index + 1).padStart(2, '0')}`;
+  const scorePct = formatQaPercent(qa.score);
+  const durLabel =
+    typeof qa.durationSec === 'number' && Number.isFinite(qa.durationSec)
+      ? `${qa.durationSec.toFixed(2)}s`
+      : '';
+  const metricsText = buildQaLines(qa).join('\n');
+  const sections: DetailPopoverState['sections'] = [{ label: 'Critic Metrics', text: metricsText, mono: true }];
+  if (qa.notes?.trim()) {
+    sections.push({ label: 'Critic Notes', text: cleanMessage(qa.notes) });
+  }
+  return {
+    title: `Critic QA · ${shotLabel}`,
+    subtitle: [scorePct, durLabel].filter(Boolean).join(' · ') || undefined,
+    badge: { label: qaSummaryLabel(qa), tone: qaSummaryTone(qa) },
+    sections,
+    copyText: [`Critic QA · ${shotLabel} (${qaSummaryLabel(qa)})`, metricsText, qa.notes?.trim() ? `Notes: ${cleanMessage(qa.notes)}` : '']
+      .filter(Boolean)
+      .join('\n\n'),
+  };
+}
+
+function buildShotDetail(shot: Shot, section?: Section | null, edlCut?: Cut | null): DetailPopoverState {
+  const shotNum = String(shot.index + 1).padStart(2, '0');
+  const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
+  const badgeMap: Record<string, { label: string; tone: 'primary' | 'accent' | 'warning' | 'error' | 'muted' }> = {
+    ready: { label: 'Ready', tone: 'primary' },
+    failed: { label: 'Failed', tone: 'error' },
+    rendering: { label: 'Rendering', tone: 'warning' },
+    checking: { label: 'Checking', tone: 'warning' },
+    queued: { label: 'Queued', tone: 'warning' },
+    draft: { label: shot.startFrame?.url ? 'Sketched' : 'Script', tone: shot.startFrame?.url ? 'accent' : 'muted' },
+  };
+  const sections: DetailPopoverState['sections'] = [];
+  if (shot.status === 'failed' && shot.error) {
+    sections.push({ label: 'Render Error', text: shot.error });
+  }
+  const motionPrompt = (shot.prompt ?? '').trim();
+  sections.push({ label: 'Motion Prompt', text: motionPrompt || 'Direction pending…' });
+  if (shot.startFramePrompt?.trim() && shot.startFramePrompt.trim() !== motionPrompt) {
+    sections.push({ label: 'Start Frame', text: shot.startFramePrompt });
+  }
+  if (shot.endFramePrompt) {
+    sections.push({ label: 'End Frame', text: shot.endFramePrompt });
+  }
+  const techLines = [
+    shot.camera ? `Camera: ${shot.camera}` : '',
+    shot.motion ? `Motion: ${shot.motion}` : '',
+    `Cut: ${transitionLabel(shot.transition)} · Accent: ${ACCENTS.find((a) => a.value === shot.accent)?.label ?? shot.accent}`,
+  ].filter(Boolean);
+  if (techLines.length) {
+    sections.push({ label: 'Camera & Cut', text: techLines.join('\n'), mono: true });
+  }
+  const lyrics = shotLyricSummary(shot);
+  if (lyrics) {
+    sections.push({ label: shot.lipSync ? 'Vocals (Lip-Sync ON)' : 'Vocals', text: `“${lyrics}”` });
+  }
+  if (shot.qa) {
+    const scorePct = formatQaPercent(shot.qa.score);
+    const qaText = [
+      `${qaSummaryLabel(shot.qa)}${scorePct ? ` (${scorePct})` : ''}`,
+      shot.qa.notes ? cleanMessage(shot.qa.notes) : '',
+    ]
+      .filter(Boolean)
+      .join(' — ');
+    sections.push({ label: 'Critic QA', text: qaText });
+  }
+  if (edlCut?.note) {
+    sections.push({ label: 'Producer Cut Note', text: cleanMessage(edlCut.note) });
+  }
+  return {
+    title: `Shot ${shotNum}`,
+    subtitle: `${section?.label ? `${section.label} · ` : ''}${formatClock(shot.startSec)}–${formatClock(shot.endSec)} (${(shot.endSec - shot.startSec).toFixed(1)}s)`,
+    badge: badgeMap[visualStatus] ?? { label: 'Script', tone: 'muted' },
+    sections,
+    copyText: [
+      `Shot ${shotNum} (${formatClock(shot.startSec)}–${formatClock(shot.endSec)})`,
+      ...sections.map((s) => (s.label ? `${s.label}: ${s.text}` : s.text)),
+    ].join('\n\n'),
+    shotId: shot.id,
+  };
 }
 
 export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdated }) => {
