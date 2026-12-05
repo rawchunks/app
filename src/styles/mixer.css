@@ -351,27 +351,6 @@
   min-height: 0;
 }
 
-@media (max-width: 960px) {
-  .mixer-horizontal-deck {
-    padding: 4px 6px;
-    gap: 4px;
-  }
-
-  .mixer-horiz-fader-row {
-    padding: 3px 6px;
-    gap: 6px;
-  }
-
-  .mixer-horiz-matrix {
-    gap: 4px 6px;
-  }
-
-  .mixer-param-cell {
-    padding: 3px 6px;
-    gap: 2px;
-  }
-}
-
 .mixer-param-cell {
   display: flex;
   flex-direction: column;
@@ -485,4 +464,54 @@
 
 .mixer-pan-slider {
   accent-color: #a855f7;
+}
+
+@media (max-width: 960px) {
+  .mixer-horizontal-deck {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+
+  .mixer-horiz-fader-row {
+    padding: 3px 6px;
+    gap: 6px;
+  }
+
+  .mixer-horiz-matrix {
+    gap: 4px 6px;
+  }
+
+  .mixer-param-cell {
+    padding: 3px 6px;
+    gap: 2px;
+  }
+}
+
+@media (max-width: 960px) and (max-height: 700px) {
+  .mixer-horizontal-deck {
+    padding: 2px 5px;
+    gap: 2px;
+  }
+
+  .mixer-horiz-fader-row {
+    padding: 2px 5px;
+    gap: 5px;
+  }
+
+  .mixer-horiz-fader-track-wrap {
+    gap: 2px;
+  }
+
+  .mixer-horiz-matrix {
+    gap: 2px 5px;
+  }
+
+  .mixer-param-cell {
+    padding: 2px 5px;
+    gap: 1px;
+  }
+
+  .mixer-param-header {
+    line-height: 1.1;
+  }
 }

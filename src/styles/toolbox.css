@@ -2116,7 +2116,7 @@
 .strudel-line-num {
   font-size: clamp(0.62rem, 0.54rem + 0.15vw, 0.72rem);
   line-height: 1.35;
-  color: #3f3f46;
+  color: var(--text-muted);
   font-family: monospace;
 }
 
@@ -2448,6 +2448,12 @@
 /* ==========================================================================
    SHARED 2-ROW COMPACT INSTRUMENT DECK & EXPANDABLE MODAL (Keys, Drums, Strudel)
    ========================================================================== */
+.pianoroll-wrap,
+.sequencer-wrap,
+.strudel-wrap {
+  container-type: inline-size;
+}
+
 .pianoroll-empty-card,
 .sequencer-empty-card,
 .strudel-empty-card {
@@ -2466,14 +2472,30 @@
   box-sizing: border-box;
 }
 
+.pianoroll-empty-icon,
+.sequencer-empty-icon,
+.strudel-empty-icon {
+  flex-shrink: 0;
+}
+
+.daw-tooltip-wrapper.daw-empty-desc-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
 .pianoroll-empty-desc,
-.sequencer-empty-desc {
+.sequencer-empty-desc,
+.strudel-empty-desc {
   flex: 1 1 0;
   min-width: 0;
   max-width: none;
-  font-size: var(--daw-badge-font, clamp(0.75rem, 0.58rem + 0.25vw, 0.74rem));
-  line-height: 1.2;
+  color: var(--text-secondary);
+  font-size: var(--daw-badge-font, clamp(0.72rem, 0.58rem + 0.25vw, 0.78rem));
+  line-height: 1.28;
   margin: 0;
+  text-wrap: pretty;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -2485,6 +2507,70 @@
 .strudel-empty-card > button {
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+.daw-create-label-full {
+  display: inline;
+}
+
+.daw-create-label-short {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .daw-create-label-full {
+    display: none;
+  }
+
+  .daw-create-label-short {
+    display: inline;
+  }
+
+  .pianoroll-empty-card,
+  .sequencer-empty-card,
+  .strudel-empty-card {
+    gap: 0.45rem;
+    padding: 0.35rem 0.5rem;
+  }
+
+  .pianoroll-empty-desc,
+  .sequencer-empty-desc,
+  .strudel-empty-desc {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+    line-height: 1.38;
+    font-size: var(--font-xs);
+  }
+}
+
+@supports (container-type: inline-size) {
+  @container (max-width: 480px) {
+    .daw-create-label-full {
+      display: none;
+    }
+
+    .daw-create-label-short {
+      display: inline;
+    }
+
+    .pianoroll-empty-card,
+    .sequencer-empty-card,
+    .strudel-empty-card {
+      gap: 0.5rem;
+      padding: 0.45rem 0.6rem;
+    }
+
+    .pianoroll-empty-desc,
+    .sequencer-empty-desc,
+    .strudel-empty-desc {
+      display: block;
+      -webkit-line-clamp: unset;
+      overflow: visible;
+      line-height: 1.38;
+      font-size: var(--font-xs);
+    }
+  }
 }
 
 .daw-instrument-modal-body .sequencer-toolbar {
@@ -3729,5 +3815,14 @@
   .strudel-prompt-expand-btn {
     width: clamp(0.88rem, 2dvh, 1.12rem);
     height: clamp(0.88rem, 2dvh, 1.12rem);
+  }
+}
+
+@media (hover: none) {
+  .daw-keycap-badge,
+  .daw-qwerty-hint,
+  .pianoroll-footer,
+  .sequencer-footer {
+    display: none;
   }
 }
