@@ -921,13 +921,71 @@ export function readCachedVideoBundle(songId: string): { score: Score; wip: Wip 
   return null;
 }
 
-export function writeCachedVideoBundle(songId: string, score: Score | null, wip: Wip | null): void {
-  if (!songId || !score || !wip) return;
-  const entry = { score, wip };
-  inMemoryBundles.set(songId, entry);
+const MAX_LOCALSTORAGE_VIDEO_BUNDLES = 2;
+
+export function clearCachedBundle(songId: string): void {
+  if (!songId) return;
+  inMemoryBundles.delete(songId);
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(`${VIDEO_BUNDLE_CACHE_PREFIX}${songId}`, JSON.stringify(entry));
+    window.localStorage.removeItem(`${VIDEO_BUNDLE_CACHE_PREFIX}${songId}`);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAllVideoBundles(): void {
+  inMemoryBundles.clear();
+  if (typeof window === 'undefined') return;
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(VIDEO_BUNDLE_CACHE_PREFIX)) toRemove.push(k);
+    }
+    for (const k of toRemove) window.localStorage.removeItem(k);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+onUserCachePurge(clearAllVideoBundles);
+
+export function writeCachedVideoBundle(
+  songId: string,
+  score: Score | null,
+  wip: Wip | null,
+  opts?: { force?: boolean }
+): void {
+  if (!songId || !score || !wip) return;
+  const existing = inMemoryBundles.get(songId) ?? readCachedVideoBundle(songId);
+  const safeWip = !opts?.force && existing?.wip ? mergeMonotonicWip(existing.wip, wip) : wip;
+  const entry = { score, wip: safeWip };
+  inMemoryBundles.set(songId, entry);
+  if (typeof window === 'undefined') return;
+  const targetKey = `${VIDEO_BUNDLE_CACHE_PREFIX}${songId}`;
+  try {
+    const others: Array<{ key: string; updatedAt: number }> = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (!k || k === targetKey) continue;
+      if (k.startsWith(VIDEO_BUNDLE_CACHE_PREFIX)) {
+        let updatedAt = 0;
+        try {
+          const parsed = JSON.parse(window.localStorage.getItem(k) || 'null') as { updatedAt?: number; wip?: { updatedAt?: number } } | null;
+          updatedAt = Number(parsed?.updatedAt ?? parsed?.wip?.updatedAt ?? 0) || 0;
+        } catch { }
+        others.push({ key: k, updatedAt });
+      }
+    }
+    if (others.length >= MAX_LOCALSTORAGE_VIDEO_BUNDLES) {
+      others.sort((a, b) => a.updatedAt - b.updatedAt);
+      const excess = others.length - MAX_LOCALSTORAGE_VIDEO_BUNDLES + 1;
+      for (let i = 0; i < excess; i++) {
+        window.localStorage.removeItem(others[i].key);
+      }
+    }
+    window.localStorage.setItem(targetKey, JSON.stringify({ ...entry, updatedAt: Date.now() }));
   } catch {
     // ignore quota errors
   }
