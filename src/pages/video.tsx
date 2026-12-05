@@ -680,13 +680,31 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
 
   const runningOps = useMemo(() => ops.filter((o) => o.status === 'running'), [ops]);
   const runningOpsCount = runningOps.length;
+  const conceptOptions = wip?.concepts?.options ?? [];
+  const hasPendingConcepts = Boolean(conceptOptions.length > 0 && !wip?.concepts?.approvedId);
   const hasPlan = Boolean(wip?.plan && shots.some((s) => s.prompt));
+  const isConcepting = runningOps.some((o) => o.type === 'concepts') || (wip?.stage === 'concepts' && !hasPendingConcepts);
   const isPlanning = runningOps.some((o) => o.type === 'plan') || wip?.stage === 'planning';
-  const isPlanningFresh = isPlanning && !hasPlan;
+  const isPlanningFresh = (isPlanning || isConcepting) && !hasPlan;
   const isRendering = runningOps.some((o) => o.type === 'render' || o.type === 'edit') || wip?.stage === 'rendering';
-  const isAssembling = runningOps.some((o) => o.type === 'assemble') || wip?.stage === 'assembling';
+  const isAssembling = runningOps.some((o) => o.type === 'assemble' || o.type === 'upscale') || wip?.stage === 'assembling';
   const isSketchingAll = runningOps.some((o) => o.type === 'sketch');
-  const hasRunningPipeline = runningOpsCount > 0 || isPlanning || isAssembling;
+  const hasRunningPipeline = runningOpsCount > 0 || isPlanning || isConcepting || isAssembling;
+
+  const ensureFunded = useCallback(
+    async (reason?: string) =>
+      openGate({
+        steps: ['login', 'terms', 'funding'],
+        action: 'studio',
+        ...(reason ? { reason } : {}),
+      }),
+    []
+  );
+
+  const syncBalances = useCallback(() => {
+    void refreshSession().catch(() => { });
+    void refreshCredits().catch(() => { });
+  }, [refreshSession, refreshCredits]);
 
   const busyShotIds = useMemo<Set<string>>(() => {
     const busy = new Set<string>();
@@ -706,13 +724,32 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const readyCount = useMemo(() => shots.filter((s) => Boolean(s.clipUrl)).length, [shots]);
   const failedCount = useMemo(() => shots.filter((s) => s.status === 'failed').length, [shots]);
   const sketchedCount = useMemo(() => shots.filter((s) => Boolean(s.startFrame?.url)).length, [shots]);
-  const unsketchedCount = useMemo(
-    () => shots.filter((s) => s.mode !== 'text' && !s.startFrame?.url).length,
-    [shots]
+  const sketchEstimate = useMemo(() => estimateSketchChoice(wip?.plan ?? null), [wip?.plan]);
+  const unsketchedCount = sketchEstimate.unsketchedCount;
+  const targetQuality = wip?.quality ?? '720p';
+  const renderBatchShots = useMemo(() => {
+    const needsRender = (s: Shot) =>
+      !s.approved &&
+      (!s.clipUrl || s.status !== 'ready' || s.resolution !== targetQuality) &&
+      !busyShotIds.has(s.id);
+    return readyCount > 0 && shots.some(needsRender)
+      ? shots.filter(needsRender)
+      : shots.filter((s) => !s.approved && !busyShotIds.has(s.id));
+  }, [shots, readyCount, targetQuality, busyShotIds]);
+  const renderBatchCr = useMemo(() => estimateShotsCr(renderBatchShots), [renderBatchShots]);
+  const selectedShotCr = useMemo(
+    () => (selectedShot ? estimateDurationCr(Math.max(0.4, selectedShot.endSec - selectedShot.startSec)) : 0),
+    [selectedShot]
   );
   const remainingRenderCount = useMemo(
-    () => shots.filter((s) => !s.approved && (!s.clipUrl || s.status !== 'ready') && !busyShotIds.has(s.id)).length,
-    [shots, busyShotIds]
+    () =>
+      shots.filter(
+        (s) =>
+          !s.approved &&
+          (!s.clipUrl || s.status !== 'ready' || s.resolution !== targetQuality) &&
+          !busyShotIds.has(s.id)
+      ).length,
+    [shots, targetQuality, busyShotIds]
   );
   const allShotsReady = shots.length > 0 && readyCount === shots.length;
   const hasAssembledMaster = Boolean(wip?.previewUrl);
@@ -760,16 +797,26 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
 
   const hasExpandableVisual = Boolean(masterVideoUrl || readyCount > 0 || stageShot?.startFrame?.url);
 
-  // Live elapsed timer while any operation is running
+  // Keep selected concept aligned & auto-open 3-Concept Modal when fresh concepts arrive
   useEffect(() => {
-    if (!hasRunningPipeline) return;
-    setElapsedSec(0);
-    const t0 = Date.now();
-    const id = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - t0) / 1000));
-    }, 500);
-    return () => window.clearInterval(id);
-  }, [hasRunningPipeline]);
+    if (!hasPendingConcepts) {
+      if (wip?.concepts?.approvedId || hasPlan) {
+        setConceptsModalOpen(false);
+      }
+      return;
+    }
+    const idsKey = conceptOptions.map((c) => c.id).join('|');
+    setSelectedConceptId((prev) => {
+      if (prev && conceptOptions.some((c) => c.id === prev)) return prev;
+      return wip?.concepts?.selectedId && conceptOptions.some((c) => c.id === wip.concepts?.selectedId)
+        ? wip.concepts.selectedId
+        : conceptOptions[0]?.id ?? null;
+    });
+    if (conceptsAutoOpenedRef.current !== idsKey) {
+      conceptsAutoOpenedRef.current = idsKey;
+      setConceptsModalOpen(true);
+    }
+  }, [hasPendingConcepts, conceptOptions, wip?.concepts?.selectedId, wip?.concepts?.approvedId, hasPlan]);
 
   const upsertStep = useCallback((step: ActivityStep) => {
     let normalized = step;
@@ -803,12 +850,11 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       } else {
         next = [...cleaned, normalized];
       }
-      // Strictly cap Activity Card to max 5 rows so Director chat is never pushed out of view
-      if (next.length > 5) {
+      if (next.length > 24) {
         const running = next.filter((s) => s.status === 'running');
         const settled = next.filter((s) => s.status !== 'running');
-        const keepSettled = Math.max(0, 5 - running.length);
-        next = [...settled.slice(-keepSettled), ...running].slice(-5);
+        const keepSettled = Math.max(0, 24 - running.length);
+        next = [...settled.slice(-keepSettled), ...running].slice(-24);
       }
       return next;
     });
@@ -846,10 +892,32 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       isSettled: () => boolean,
       signal: AbortSignal
     ): Promise<void> => {
+      const waitBackoff = (attempt: number) =>
+        new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          const delayMs = Math.min(3000, 500 * 2 ** attempt);
+          const onAbort = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, delayMs);
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+
       for (let attempt = 0; attempt < 6; attempt++) {
         if (signal.aborted || isSettled()) return;
         const bundle = await loadProject(songId).catch(() => null);
-        if (!bundle || signal.aborted) return;
+        if (signal.aborted || isSettled()) return;
+        if (!bundle) {
+          await waitBackoff(attempt);
+          continue;
+        }
         setSong(bundle.song);
         applyWip(bundle.wip);
         const targetId = serverJobId();
@@ -861,7 +929,12 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
           matched?.status === 'running' &&
           Date.now() - (matched.updatedAt || matched.startedAt || 0) < 10 * 60_000;
         if (freshRunning) {
-          await attachJobStream(songId, onEvent, signal).catch(() => {});
+          const t0 = Date.now();
+          await attachJobStream(songId, onEvent, signal).catch(() => { });
+          if (signal.aborted || isSettled()) return;
+          if (Date.now() - t0 < 1500) {
+            await waitBackoff(attempt);
+          }
           continue;
         }
         if (matched?.status === 'cancelled') {
@@ -881,7 +954,15 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
           onEvent({ type: 'done', jobId: matched.id, wip: bundle.wip, video: bundle.song.video ?? undefined });
           return;
         }
-        onEvent({ type: 'done', wip: bundle.wip });
+        if (attempt < 3) {
+          await waitBackoff(attempt);
+          continue;
+        }
+        if (bundle.wip.error) {
+          onEvent({ type: 'error', message: bundle.wip.error, wip: bundle.wip });
+        } else {
+          onEvent({ type: 'error', message: 'Connection interrupted. Please retry.', wip: bundle.wip });
+        }
         return;
       }
       if (!signal.aborted && !isSettled()) {
@@ -891,152 +972,27 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     [applyWip]
   );
 
-  // Hydrate song, musical score, and draft project (non-blocking 0ms open; auto-reattach if any background jobs are actively running)
+  // Auto-open Sketch Selection Modal right after storyboard creation when sketchPromptPending is set
   useEffect(() => {
-    let active = true;
-    const stemAbort = new AbortController();
-    const cached = readCachedVideoBundle(initialSong.id);
-    latestRevRef.current = cached?.wip?.rev ?? -1;
-    setSong(initialSong);
-    setScore(cached?.score ?? buildClientFallbackScore(initialSong));
-    setWip(cached?.wip ?? createClientIdleWip(initialSong.id));
-    setLoadError(null);
-    const cachedFirstSec = cached?.wip?.plan?.sections[0];
-    setSelectedSectionId(cachedFirstSec?.id ?? null);
-    setSelectedShotId(cachedFirstSec?.shots[0]?.id ?? null);
-    setOps([]);
-    setSteps([]);
+    if (!wip?.sketchPromptPending || !hasPlan) return;
+    if (sketchAutoOpenedRevRef.current === wip.rev) return;
+    const est = estimateSketchChoice(wip.plan);
+    if (est.unsketchedCount <= 0) return;
+    sketchAutoOpenedRevRef.current = wip.rev;
+    setSketchChoiceMode('half');
+    setSketchModalOpen(true);
+  }, [wip?.sketchPromptPending, wip?.rev, wip?.plan, hasPlan]);
 
-    loadProject(initialSong.id)
-      .then((bundle) => {
-        if (!active) return;
-        setSong(bundle.song);
-        setScore(bundle.score);
-        applyWip(bundle.wip);
-        const firstSec = bundle.wip.plan?.sections[0];
-        if (firstSec) {
-          setSelectedSectionId((prev) => prev ?? firstSec.id);
-          if (firstSec.shots[0]) setSelectedShotId((prev) => prev ?? firstSec.shots[0].id);
-        }
-        if ((bundle.wip.previewUrl && !bundle.wip.assemblyStale) || bundle.song.video) {
-          setStageView('full');
-        }
-
-        const hasStems = Boolean(bundle.score.stems && Object.keys(bundle.score.stems).length > 0);
-        if (!hasStems && bundle.song.url) {
-          void ensureSongStemsInBackground(
-            bundle.song,
-            bundle.song.creator,
-            () => {
-              if (!active) return;
-              void loadProject(initialSong.id)
-                .then((refreshed) => {
-                  if (!active) return;
-                  setScore(refreshed.score);
-                })
-                .catch(() => {});
-            },
-            stemAbort.signal
-          );
-        }
-
-        // Seamless reload recovery: re-attach to ALL active server-side jobs without restarting or aborting
-        const freshRunning = (Array.isArray(bundle.wip.jobs) ? bundle.wip.jobs : []).filter(
-          (j) => j.status === 'running' && Date.now() - (j.updatedAt || j.startedAt || 0) < 10 * 60_000
-        );
-        if (freshRunning.length > 0) {
-          repairCountsRef.current = { qa: 0, render: 0 };
-          for (const liveJob of freshRunning) {
-            upsertOp(liveJob.id, {
-              serverJobId: liveJob.id,
-              type: liveJob.type,
-              label: liveJob.label || `Resuming ${liveJob.type}`,
-              detail: liveJob.detail,
-              status: 'running',
-              targetIds: liveJob.targetIds,
-              startedAt: liveJob.startedAt,
-            });
-          }
-          const resumeKey = `resume-${Date.now()}`;
-          const ac = new AbortController();
-          opControllersRef.current.set(resumeKey, ac);
-          const onResumeEvent = (ev: StreamEvent) => {
-            if (!active || ac.signal.aborted) return;
-            if (ev.wip) {
-              applyWip(ev.wip);
-              for (const j of ev.wip.jobs ?? []) {
-                if (j.status === 'running' || freshRunning.some((f) => f.id === j.id)) {
-                  upsertOp(j.id, {
-                    serverJobId: j.id,
-                    type: j.type,
-                    label: j.label,
-                    detail: j.detail,
-                    status: j.status === 'running' ? 'running' : j.status === 'done' ? 'done' : 'error',
-                    targetIds: j.targetIds,
-                    startedAt: j.startedAt,
-                  });
-                }
-              }
-            }
-            if (ev.type === 'step' && ev.stepId && ev.label) {
-              upsertStep({
-                id: ev.stepId,
-                label: ev.label,
-                detail: ev.detail,
-                status: ev.status === 'done' || ev.status === 'error' ? ev.status : 'running',
-              });
-            } else if (ev.type === 'thought' && ev.text) {
-              setThoughtStream((prev) => (prev + ev.text).slice(-1400));
-            } else if (ev.type === 'error' && ev.message) {
-              toast.error(ev.message);
-            }
-          };
-          void attachJobStream(initialSong.id, onResumeEvent, ac.signal)
-            .catch(() => {})
-            .finally(() => {
-              opControllersRef.current.delete(resumeKey);
-              if (active) {
-                void loadProject(initialSong.id)
-                  .then((latest) => {
-                    if (!active) return;
-                    applyWip(latest.wip);
-                    setOps((prev) =>
-                      prev.map((o) => {
-                        const match = latest.wip.jobs?.find((j) => j.id === (o.serverJobId ?? o.id));
-                        if (!match) return o.status === 'running' ? { ...o, status: 'done' } : o;
-                        return {
-                          ...o,
-                          detail: match.detail,
-                          status: match.status === 'running' ? 'running' : match.status === 'done' ? 'done' : 'error',
-                        };
-                      })
-                    );
-                  })
-                  .catch(() => {});
-              }
-            });
-        }
-      })
-      .catch((err: any) => {
-        if (!active) return;
-        setLoadError(err?.message || 'Could not load video project');
-      });
-
-    return () => {
-      active = false;
-      stemAbort.abort();
-      for (const ac of opControllersRef.current.values()) ac.abort();
-      opControllersRef.current.clear();
-    };
-  }, [initialSong.id, applyWip, upsertOp, upsertStep]);
-
-  // Keep selectedSection & selectedShot valid when plan updates
+  // Live elapsed timer while any operation is running
   useEffect(() => {
-    if (!sections.length) return;
-    if (!selectedSectionId || !sections.some((s) => s.id === selectedSectionId)) {
-      setSelectedSectionId(sections[0].id);
-    }
-  }, [sections, selectedSectionId]);
+    if (!hasRunningPipeline) return;
+    setElapsedSec(0);
+    const t0 = Date.now();
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - t0) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [hasRunningPipeline]);
 
   useEffect(() => {
     if (!shots.length) return;
