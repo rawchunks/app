@@ -2048,7 +2048,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
 
   const handleQualityChange = async (quality: Quality) => {
     if (!wip || wip.quality === quality || isAssembling) return;
-    setWip({ ...wip, quality });
+    updateWipLocal((prev) => (prev ? { ...prev, quality } : prev));
     try {
       const next = await updateBible(song.id, { quality });
       applyWip(next);
@@ -2057,22 +2057,44 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     }
   };
 
-  const handleRender = async (opts: { shotId?: string; sectionId?: string; onlyUnrendered?: boolean } = {}) => {
-    if (!wip?.plan) return;
+  const handleRender = async (
+    opts: { shotId?: string; sectionId?: string; onlyUnrendered?: boolean; retry?: boolean } = {}
+  ) => {
+    const activeWip = wipRef.current ?? wip;
+    if (!activeWip?.plan) return;
     if (opts.shotId && busyShotIds.has(opts.shotId)) return;
 
-    const targetShot = opts.shotId ? shots.find((s) => s.id === opts.shotId) : undefined;
+    const activeQuality = activeWip.quality ?? '720p';
+    const liveSections = activeWip.plan.sections ?? [];
+    const liveShots = liveSections.flatMap((s) => (Array.isArray(s?.shots) ? s.shots : []));
+    const targetShot = opts.shotId ? liveShots.find((s) => s.id === opts.shotId) : undefined;
+    const candidateShots = targetShot
+      ? [targetShot]
+      : opts.sectionId
+        ? (liveSections.find((s) => s.id === opts.sectionId)?.shots ?? []).filter(
+          (s) =>
+            !s.approved &&
+            !busyShotIds.has(s.id) &&
+            (!opts.onlyUnrendered || !s.clipUrl || s.resolution !== activeQuality || s.status !== 'ready')
+        )
+        : liveShots.filter(
+          (s) =>
+            !s.approved &&
+            !busyShotIds.has(s.id) &&
+            (!opts.onlyUnrendered || !s.clipUrl || s.resolution !== activeQuality || s.status !== 'ready')
+        );
+    const estCr = estimateShotsCr(candidateShots);
+    if (candidateShots.length > 0) {
+      if (!await ensureFunded(`Add credits or start a session to render (${formatCr(estCr)})`)) return;
+    }
+
     const opId = `op-render-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const label = targetShot
-      ? `Shot ${String(targetShot.index + 1).padStart(2, '0')} (${wip.quality})`
+      ? `Shot ${String(targetShot.index + 1).padStart(2, '0')} (${activeQuality})`
       : opts.sectionId
-        ? `${sections.find((s) => s.id === opts.sectionId)?.label ?? 'Section'} (${wip.quality})`
-        : `Render clips (${wip.quality})`;
-    const initialTargets = opts.shotId
-      ? [opts.shotId]
-      : opts.sectionId
-        ? (sections.find((s) => s.id === opts.sectionId)?.shots.map((s) => s.id) ?? [])
-        : shots.filter((s) => !s.approved).map((s) => s.id);
+        ? `${liveSections.find((s) => s.id === opts.sectionId)?.label ?? 'Section'} (${activeQuality})`
+        : `Render clips (${activeQuality})`;
+    const initialTargets = candidateShots.map((s) => s.id);
 
     upsertOp(opId, {
       type: 'render',
@@ -2082,7 +2104,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       targetIds: initialTargets,
     });
     if (!opts.shotId) {
-      setCenterView('player');
+      focusPane('player');
     }
 
     const ac = new AbortController();
@@ -2097,8 +2119,11 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         upsertOp(opId, { type: 'render', label, serverJobId });
       }
       if (ev.wip) applyWip(ev.wip);
-      if (ev.type === 'shot' && ev.shotId) {
-        const liveShots = ev.wip?.plan?.sections.flatMap((s) => s.shots) ?? [];
+      if (ev.type === 'sketch' && ev.shotId) {
+        if (ev.url) applyShotSketch(ev.shotId, ev.url);
+        setSketchingIds((prev) => prev.filter((id) => id !== ev.shotId));
+      } else if (ev.type === 'shot' && ev.shotId) {
+        const streamShots = ev.wip?.plan?.sections?.flatMap((s) => s?.shots ?? []) ?? [];
         if (opts.shotId) {
           upsertOp(opId, {
             type: 'render',
@@ -2107,31 +2132,40 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
             status: ev.status === 'failed' ? 'error' : 'running',
           });
         } else {
-          const liveReady = liveShots.filter((s) => Boolean(s.clipUrl)).length;
+          const liveReady = streamShots.filter((s) => Boolean(s.clipUrl)).length;
           upsertOp(opId, {
             type: 'render',
             label,
-            detail: `${liveReady}/${liveShots.length} ready`,
+            detail: `${liveReady}/${streamShots.length} ready`,
             status: 'running',
           });
         }
       } else if (ev.type === 'done') {
         settled = true;
-        const liveShots = ev.wip?.plan?.sections.flatMap((s) => s.shots) ?? [];
+        const streamShots = ev.wip?.plan?.sections?.flatMap((s) => s?.shots ?? []) ?? [];
         const allFailed = (ev.failed ?? 0) > 0 && (ev.completed ?? 0) === 0;
+        const nothingRendered = (ev.completed ?? 0) === 0 && (ev.failed ?? 0) === 0;
         upsertOp(opId, {
           type: 'render',
           label,
           detail: allFailed
             ? 'Failed'
-            : opts.shotId
-              ? 'Ready'
-              : `${liveShots.filter((s) => Boolean(s.clipUrl)).length}/${liveShots.length} ready`,
+            : nothingRendered
+              ? 'Nothing to render'
+              : opts.shotId
+                ? 'Ready'
+                : `${streamShots.filter((s) => Boolean(s.clipUrl)).length}/${streamShots.length} ready`,
           status: allFailed ? 'error' : 'done',
         });
         if (allFailed) {
-          const shotErr = opts.shotId ? liveShots.find((s) => s.id === opts.shotId)?.error : null;
+          const shotErr = opts.shotId ? streamShots.find((s) => s.id === opts.shotId)?.error : null;
           toast.error(shotErr || 'Could not render shot. Please retry.');
+        } else if (nothingRendered) {
+          toast.info(
+            opts.shotId
+              ? 'Shot could not be rendered right now — check if it is busy or retry'
+              : 'No unlocked shots needed rendering'
+          );
         }
       } else if (ev.type === 'cancelled') {
         settled = true;
@@ -2145,10 +2179,11 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
 
     try {
       await flushPendingShotPatches(opts.shotId);
+      const latestQuality = (wipRef.current ?? activeWip)?.quality ?? activeQuality;
       await runRender(
         song.id,
         {
-          quality: wip.quality,
+          quality: latestQuality,
           shotId: opts.shotId,
           sectionId: opts.sectionId,
           onlyUnrendered: opts.onlyUnrendered,
@@ -2160,20 +2195,39 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         await reconcileDisconnectedStream(song.id, () => serverJobId, onRenderEvent, () => settled, ac.signal);
       }
     } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !opts.retry) {
+        upsertOp(opId, { type: 'render', label, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session to render (${formatCr(estCr)})`,
+          force: true,
+        });
+        if (ready) void handleRender({ ...opts, retry: true });
+        return;
+      }
       if (err?.name !== 'AbortError' && !ac.signal.aborted) {
         upsertOp(opId, { type: 'render', label, detail: err?.message, status: 'error' });
         toast.error(err?.message || 'Render failed');
       }
     } finally {
       opControllersRef.current.delete(opId);
+      syncBalances();
       if (!settled) {
         upsertOp(opId, { type: 'render', label, status: ac.signal.aborted ? 'error' : 'done' });
       }
     }
   };
 
-  const handleAssemble = async (instruction?: string, upscale: Master = 'none', saveAfter = false) => {
+  const handleAssemble = async (
+    instruction?: string,
+    upscale: Master = 'none',
+    saveAfter = false,
+    retry = false
+  ) => {
     if (!wip?.plan || isAssembling || readyCount === 0) return;
+    const assembleCr = upscale !== 'none' ? VIDEO_COSTS.assembleUpscale : VIDEO_COSTS.assemble;
+    if (!await ensureFunded(`Add credits or start a session to assemble (${formatCr(assembleCr)})`)) return;
     const opId = `op-assemble-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const opLabel = upscale !== 'none' ? `Assemble (${upscale.toUpperCase()})` : 'Assemble master';
     upsertOp(opId, { type: 'assemble', label: opLabel, detail: 'Reviewing clips', status: 'running' });
@@ -2184,7 +2238,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         : { id: 'producer-sample', label: 'Reviewing rendered clips', status: 'running' },
     ]);
     setThoughtStream('');
-    setRailTab('director');
+    focusPane('director');
 
     const ac = new AbortController();
     opControllersRef.current.set(opId, ac);
@@ -2221,7 +2275,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         }
         upsertOp(opId, { type: 'assemble', label: opLabel, detail: 'Ready', status: 'done' });
         setSteps((prev) => prev.map((st) => (st.status === 'running' ? { ...st, status: 'done' } : st)));
-        setCenterView('player');
+        focusPane('player');
         setStageView('full');
       } else if (ev.type === 'cancelled') {
         settled = true;
@@ -2253,14 +2307,115 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         toast.success(savedVideoUrl ? 'Video saved to song' : 'Master video assembled');
       }
     } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'assemble', label: opLabel, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(assembleCr)})`,
+          force: true,
+        });
+        if (ready) void handleAssemble(instruction, upscale, saveAfter, true);
+        return;
+      }
       if (err?.name !== 'AbortError' && !ac.signal.aborted) {
         upsertOp(opId, { type: 'assemble', label: opLabel, detail: err?.message, status: 'error' });
         toast.error(err?.message || 'Assembly failed');
       }
     } finally {
       opControllersRef.current.delete(opId);
+      syncBalances();
       if (!settled) {
         upsertOp(opId, { type: 'assemble', label: opLabel, status: ac.signal.aborted ? 'error' : 'done' });
+      }
+    }
+  };
+
+  const handleUpscale = async (target: '1080p' | '4k', saveAfter = false, retry = false) => {
+    if (!wip?.plan || isAssembling || readyCount === 0) return;
+    if (!await ensureFunded(`Add credits or start a session to upscale (${formatCr(VIDEO_COSTS.upscale)})`)) return;
+
+    const opId = `op-upscale-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const opLabel = `Upscale (${target.toUpperCase()})`;
+    upsertOp(opId, { type: 'upscale', label: opLabel, detail: `Upscaling to ${target.toUpperCase()}`, status: 'running' });
+    setSteps([{ id: 'upscale-clips', label: `Upscaling cuts to ${target.toUpperCase()}`, status: 'running' }]);
+    setThoughtStream('');
+    focusPane('director');
+
+    const ac = new AbortController();
+    opControllersRef.current.set(opId, ac);
+    let serverJobId: string | undefined;
+    let ok = false;
+    let settled = false;
+    let savedVideoUrl: string | undefined;
+
+    const onUpscaleEvent = (ev: StreamEvent) => {
+      if (ac.signal.aborted) return;
+      if (ev.jobId && !serverJobId) {
+        serverJobId = ev.jobId;
+        upsertOp(opId, { type: 'upscale', label: opLabel, serverJobId });
+      }
+      if (ev.wip) applyWip(ev.wip);
+      if (ev.type === 'step' && ev.stepId && ev.label) {
+        upsertStep({
+          id: ev.stepId,
+          label: ev.label,
+          detail: ev.detail,
+          status: ev.status === 'done' || ev.status === 'error' ? ev.status : 'running',
+        });
+        upsertOp(opId, { type: 'upscale', label: opLabel, detail: ev.detail || ev.label });
+      } else if (ev.type === 'done') {
+        settled = true;
+        ok = true;
+        if (ev.video) {
+          savedVideoUrl = ev.video;
+          const updated = { ...song, video: ev.video };
+          setSong(updated);
+          onSongUpdated?.(updated);
+        }
+        upsertOp(opId, { type: 'upscale', label: opLabel, detail: 'Ready', status: 'done' });
+        setSteps((prev) => prev.map((st) => (st.status === 'running' ? { ...st, status: 'done' } : st)));
+        focusPane('player');
+        setStageView('full');
+      } else if (ev.type === 'cancelled') {
+        settled = true;
+        upsertOp(opId, { type: 'upscale', label: opLabel, detail: 'Stopped', status: 'error' });
+      } else if (ev.type === 'error' && ev.message) {
+        settled = true;
+        upsertOp(opId, { type: 'upscale', label: opLabel, detail: ev.message, status: 'error' });
+        toast.error(ev.message);
+      }
+    };
+
+    try {
+      await runUpscale(song.id, { target, saveAfter }, onUpscaleEvent, ac.signal);
+      if (!settled && !ac.signal.aborted) {
+        await reconcileDisconnectedStream(song.id, () => serverJobId, onUpscaleEvent, () => settled, ac.signal);
+      }
+      if (ok && !ac.signal.aborted) {
+        toast.success(savedVideoUrl ? `${target.toUpperCase()} video saved to song` : `${target.toUpperCase()} master ready`);
+      }
+    } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'upscale', label: opLabel, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(VIDEO_COSTS.upscale)})`,
+          force: true,
+        });
+        if (ready) void handleUpscale(target, saveAfter, true);
+        return;
+      }
+      if (err?.name !== 'AbortError' && !ac.signal.aborted) {
+        upsertOp(opId, { type: 'upscale', label: opLabel, detail: err?.message, status: 'error' });
+        toast.error(err?.message || 'Upscaling failed');
+      }
+    } finally {
+      opControllersRef.current.delete(opId);
+      syncBalances();
+      if (!settled) {
+        upsertOp(opId, { type: 'upscale', label: opLabel, status: ac.signal.aborted ? 'error' : 'done' });
       }
     }
   };
