@@ -615,6 +615,140 @@ const VIDEO_BUNDLE_CACHE_PREFIX = 'video-bundle:';
 const inMemoryBundles = new Map<string, { score: Score; wip: Wip }>();
 const inFlightStemIsolation = new Map<string, Promise<any>>();
 
+export function applySketchEventToWip(wip: Wip | null, shotId: string, url: string): Wip | null {
+  if (!wip?.plan || !shotId || !url) return wip;
+  let changed = false;
+  const sections = wip.plan.sections.map((sec) => {
+    let secChanged = false;
+    const shots = sec.shots.map((sh) => {
+      if (sh.id !== shotId || sh.startFrame?.url === url) return sh;
+      secChanged = true;
+      return {
+        ...sh,
+        startFrame: {
+          ...(sh.startFrame ?? {
+            key: '',
+            prompt: sh.startFramePrompt || sh.prompt || '',
+            source: 'generated' as const,
+          }),
+          url,
+        },
+      };
+    });
+    if (!secChanged) return sec;
+    changed = true;
+    return { ...sec, shots };
+  });
+  if (!changed) return wip;
+  return {
+    ...wip,
+    plan: {
+      ...wip.plan,
+      sections,
+    },
+  };
+}
+
+export function mergeMonotonicWip(
+  prev: Wip | null,
+  incoming: Wip,
+  opts?: { forceReset?: boolean }
+): Wip {
+  if (opts?.forceReset || !prev || prev.songId !== incoming.songId) {
+    return incoming;
+  }
+
+  const prevRev = Number.isFinite(prev.rev) ? prev.rev : 0;
+  const nextRev = Number.isFinite(incoming.rev) ? incoming.rev : 0;
+
+  if (nextRev === 0 && prevRev > 0) return prev;
+  if (nextRev < prevRev) return prev;
+
+  if (!prev.plan || !incoming.plan) return incoming;
+
+  const prevShots = new Map<string, Shot>();
+  for (const sec of prev.plan.sections ?? []) {
+    for (const sh of sec?.shots ?? []) {
+      if (sh?.id) prevShots.set(sh.id, sh);
+    }
+  }
+  if (prevShots.size === 0) return incoming;
+
+  const sameRev = nextRev === prevRev;
+  let planChanged = false;
+  const sections = (incoming.plan.sections ?? []).map((sec) => {
+    let secChanged = false;
+    const shots = (sec?.shots ?? []).map((sh) => {
+      const old = prevShots.get(sh.id);
+      if (!old) return sh;
+
+      let nextShot = sh;
+      const preserveStart =
+        !sh.startFrame?.url &&
+        Boolean(old.startFrame?.url) &&
+        (sameRev || sh.startFrame === undefined || old.startFrame?.key === '');
+      const preserveEnd = !sh.endFrame?.url && Boolean(old.endFrame?.url) && (sameRev || sh.endFrame === undefined);
+
+      let mergedTakes = sh.takes;
+      let takesChanged = false;
+      if (sameRev) {
+        const oldTakes = Array.isArray(old.takes) ? old.takes : [];
+        const incTakes = Array.isArray(sh.takes) ? sh.takes : [];
+        if (oldTakes.length > 0) {
+          const byId = new Map<string, Take>();
+          for (const tk of oldTakes) {
+            if (tk?.id) byId.set(tk.id, tk);
+          }
+          for (const tk of incTakes) {
+            if (tk?.id) byId.set(tk.id, tk);
+          }
+          if (byId.size > incTakes.length) {
+            mergedTakes = Array.from(byId.values()).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+            takesChanged = true;
+          }
+        }
+      }
+
+      const preserveClip = sameRev && !sh.clipUrl && Boolean(old.clipUrl);
+      const preserveActiveTake =
+        sameRev && !sh.activeTakeId && Boolean(old.activeTakeId) && (takesChanged || preserveClip);
+
+      if (preserveStart || preserveEnd || takesChanged || preserveClip || preserveActiveTake) {
+        secChanged = true;
+        nextShot = {
+          ...sh,
+          ...(preserveStart ? { startFrame: old.startFrame } : {}),
+          ...(preserveEnd ? { endFrame: old.endFrame } : {}),
+          ...(takesChanged ? { takes: mergedTakes } : {}),
+          ...(preserveClip
+            ? {
+                clipUrl: old.clipUrl,
+                clipKey: old.clipKey,
+                resolution: old.resolution,
+                qa: sh.qa ?? old.qa,
+                status: sh.status === 'draft' ? old.status : sh.status,
+              }
+            : {}),
+          ...(preserveActiveTake ? { activeTakeId: old.activeTakeId } : {}),
+        };
+      }
+      return nextShot;
+    });
+    if (!secChanged) return sec;
+    planChanged = true;
+    return { ...sec, shots };
+  });
+
+  if (!planChanged) return incoming;
+  return {
+    ...incoming,
+    plan: {
+      ...incoming.plan,
+      sections,
+    },
+  };
+}
+
 export function createClientIdleWip(songId: string, quality: Quality = '720p'): Wip {
   return {
     songId,
