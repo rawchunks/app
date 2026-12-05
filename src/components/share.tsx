@@ -3,7 +3,7 @@ import { Check, Code2, Copy, ExternalLink, Mail, Share2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Modal } from './modal';
 import { Button } from './button';
-import { Tooltip } from './daw/Tooltip';
+import { Tooltip } from './daw/tooltip';
 import { formatCreatorShortAddress, SocialPlatformGlyph } from './profile';
 import {
   buildEmbedCode,

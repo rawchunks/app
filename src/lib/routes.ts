@@ -1,9 +1,10 @@
-import type { Route } from '../components/Layout';
+import type { Route } from '../components/layout';
 
 const RESERVED_ROOT_SEGMENTS = new Set([
   '',
   'studio',
   'profile',
+  'dashboard',
   'market',
   'editor',
   'video',
@@ -120,6 +121,7 @@ export function marketSong(pathname: string): string | null {
 export function parseRoute(pathname: string): Route {
   const clean = pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
   if (clean === 'my-page' || clean === 'profile') return 'profile';
+  if (clean === 'dashboard') return 'dashboard';
   if (clean === 'editor' || /^editor\/[^/]+$/.test(clean)) return 'editor';
   if (clean === 'video' || /^video\/[^/]+$/.test(clean)) return 'video';
   if (marketCreator(pathname) !== null && marketSong(pathname) !== null) return 'song';

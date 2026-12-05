@@ -1,7 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Layout, Route } from './components/Layout';
+import { ArrowLeft, AlertTriangle } from 'lucide-react';
+import { Layout, Route } from './components/layout';
+import { Button } from './components/button';
 import { Studio } from './pages/studio';
 import { Profile } from './pages/profile';
+import { Dashboard } from './pages/dashboard';
 import { Market } from './pages/market';
 import { Editor } from './pages/editor';
 import { Video } from './pages/video';
@@ -25,7 +28,7 @@ import {
   replaceSongUrl,
   normalizeSlugKey,
 } from './lib/routes';
-import { GuideProvider } from './components/guide/Tour';
+import { GuideProvider } from './components/guide/tour';
 import './styles/styles.css';
 
 function readCachedSong(id: string | null, readAddress?: string | null): Song | null {
@@ -71,6 +74,9 @@ export const App: React.FC = () => {
   const [videoSongId, setVideoSongId] = useState(() => videoId(window.location.pathname));
   const [viewSong, setViewSong] = useState(() => readSongTarget(window.location.pathname));
   const lastNonSongRouteRef = useRef<Route>(route === 'song' ? 'market' : route);
+  const lastNonWorkstationRouteRef = useRef<Route>(
+    route === 'editor' || route === 'video' || route === 'song' ? 'profile' : route
+  );
 
   const [editingSong, setEditingSong] = useState<Song | null>(() => {
     const id = editorId(window.location.pathname);
@@ -128,6 +134,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (route !== 'song') {
       lastNonSongRouteRef.current = route;
+    }
+    if (route !== 'editor' && route !== 'video' && route !== 'song') {
+      lastNonWorkstationRouteRef.current = route;
+    }
+    if (route === 'editor' || route === 'video') {
+      void store.setPlaying(false);
     }
   }, [route]);
 
@@ -231,7 +243,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (route === 'editor' && !editingSong) {
       if (!songId) {
-        setEditorError('Choose a song from My Page to open the editor');
+        setEditorError('Choose a song from Workspace to open the editor');
         return;
       }
       if (!readAddress) {
@@ -357,13 +369,21 @@ export const App: React.FC = () => {
     navigate('video', song.id);
   };
 
+  const resolveWorkstationReturnRoute = (): Route => {
+    const prev = lastNonWorkstationRouteRef.current;
+    if (prev === 'dashboard' || prev === 'profile' || prev === 'studio' || prev === 'market') {
+      return prev;
+    }
+    return 'profile';
+  };
+
   const handleBackFromEditor = () => {
     setEditingSong(null);
     store.setEditingSong(null);
     try {
       sessionStorage.removeItem('rawchunks_editing_song');
     } catch { }
-    navigate('profile');
+    navigate(resolveWorkstationReturnRoute());
   };
 
   const handleBackFromVideo = () => {
@@ -372,14 +392,15 @@ export const App: React.FC = () => {
     try {
       sessionStorage.removeItem('rawchunks_video_song');
     } catch { }
-    navigate('profile');
+    navigate(resolveWorkstationReturnRoute());
   };
 
   return (
     <GuideProvider activePage={route === 'song' ? 'market' : route === 'video' ? 'editor' : route}>
       <Layout current={route} onNavigate={navigate}>
         {route === 'studio' && <Studio onEditSong={handleEditSong} />}
-        {route === 'profile' && <Profile onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} />}
+        {route === 'profile' && <Profile onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
+        {route === 'dashboard' && <Dashboard onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
         {route === 'market' && <Market />}
         {route === 'song' && viewSong && (
           <SongPage
@@ -401,7 +422,23 @@ export const App: React.FC = () => {
         )}
         {route === 'editor' && (!editingSong || editingSong.metadata_cid) && (
           <div className="editor-status-screen">
-            {editorError ?? 'Opening song…'}
+            <div className="workstation-status-topbar">
+              <Button variant="ghost" size="xs" data-guide="editor.back" onClick={handleBackFromEditor}>
+                <ArrowLeft size={12} />
+                <span>BACK</span>
+              </Button>
+              <span className="workstation-status-title">AUDIO EDITOR</span>
+            </div>
+            <div className="workstation-status-body">
+              {editorError ? (
+                <div className="alert alert-error" role="alert">
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  <span>{editorError}</span>
+                </div>
+              ) : (
+                <span>Opening song…</span>
+              )}
+            </div>
           </div>
         )}
         {route === 'video' && videoSong && (
@@ -419,7 +456,23 @@ export const App: React.FC = () => {
         )}
         {route === 'video' && !videoSong && (
           <div className="editor-status-screen">
-            {videoError ?? 'Opening Video Studio…'}
+            <div className="workstation-status-topbar">
+              <Button variant="ghost" size="xs" data-guide="editor.back" onClick={handleBackFromVideo}>
+                <ArrowLeft size={12} />
+                <span>BACK</span>
+              </Button>
+              <span className="workstation-status-title">VIDEO STUDIO</span>
+            </div>
+            <div className="workstation-status-body">
+              {videoError ? (
+                <div className="alert alert-error" role="alert">
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  <span>{videoError}</span>
+                </div>
+              ) : (
+                <span>Opening Video Studio…</span>
+              )}
+            </div>
           </div>
         )}
       </Layout>

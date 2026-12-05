@@ -33,9 +33,9 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ThirdwebProvider } from 'thirdweb/react';
-import { ChainProvider } from '@/contexts/Network';
+import { ChainProvider } from '@/contexts/network';
 import { IdentityProvider } from '@/hooks/use-address';
-import { GateProvider } from '@/contexts/Gate';
+import { GateProvider } from '@/contexts/gate';
 import { SessionProvider } from '@/components/session';
 import { Toaster } from 'sonner';
 import { App } from './App';
@@ -60,7 +60,22 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
               <GateProvider>
                 <App />
               </GateProvider>
-              <Toaster position="bottom-right" theme="dark" />
+              <Toaster
+                position="top-right"
+                theme="dark"
+                offset={{ top: 'calc(var(--header-height) + 10px)', right: 12 }}
+                mobileOffset={{ top: 'calc(var(--header-height) + 8px)', right: 8, left: 8 }}
+                toastOptions={{
+                  style: {
+                    background: 'var(--surface)',
+                    color: 'var(--text)',
+                    border: '1px solid var(--border-bright)',
+                    borderRadius: '2px',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '12px',
+                  },
+                }}
+              />
             </SessionProvider>
           </IdentityProvider>
         </ChainProvider>

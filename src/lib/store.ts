@@ -517,7 +517,7 @@ class Store {
 
     if (!override?.domain) {
       if (lower.startsWith('studio')) domain = 'studio';
-      else if (lower.startsWith('workspace') || lower.startsWith('profile') || lower.startsWith('voice:')) domain = 'workspace';
+      else if (lower.startsWith('workspace') || lower.startsWith('profile') || lower.startsWith('dashboard') || lower.startsWith('voice:')) domain = 'workspace';
       else if (lower.startsWith('playlist:') || playlistId) domain = 'playlist';
       else if (lower.startsWith('album:')) domain = 'album';
       else if (lower.startsWith('creator:')) domain = 'creator';
@@ -537,7 +537,7 @@ class Store {
     if (!label) {
       if (lower === 'studio:feed') label = 'Studio · Variations';
       else if (lower === 'workspace:drafts') label = 'Workspace · Drafts';
-      else if (lower === 'workspace:published') label = 'Workspace · Published';
+      else if (lower === 'workspace:published' || lower === 'dashboard:published') label = 'Dashboard · Published';
       else if (lower === 'workspace:licenses') label = 'Workspace · Licenses';
       else if (lower.startsWith('voice:')) label = 'Workspace · Voice';
       else if (lower === 'liked-crate' || lower === 'market:liked') label = 'Liked Tracks';
@@ -664,8 +664,13 @@ class Store {
 
   private async recordSongPlay(songId: string) {
     const activeContext = (this.state.activeContextId || '').toLowerCase();
-    const isProfileRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/profile');
-    if (activeContext.startsWith('profile') || isProfileRoute) return;
+    const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
+    const isCreatorRoute = pathname.startsWith('/profile') || pathname.startsWith('/dashboard');
+    if (
+      activeContext.startsWith('profile') ||
+      activeContext.startsWith('dashboard') ||
+      isCreatorRoute
+    ) return;
 
     const song = this.state.activeSong?.id === songId ? this.state.activeSong : this.state.songs.find((s) => s.id === songId);
     if (!songId || !song?.public || this.isCreatorOfSong(song)) return;
@@ -712,7 +717,7 @@ class Store {
       for (const key of keys) {
         let lane: any = null;
         try { lane = JSON.parse(localStorage.getItem(key)!); } catch { }
-        if (!lane?.id || !lane.songId || !lane.billing || !lane.intent || lane.exempt || lane.rejected || !Number.isFinite(lane.observedMs) || !Number.isFinite(lane.acceptedMs)) {
+        if (!lane?.id || !lane.songId || !lane.billing || lane.billing.source !== 'usdc' || !lane.intent || String(lane.intent).startsWith('crd:') || lane.exempt || lane.rejected || !Number.isFinite(lane.observedMs) || !Number.isFinite(lane.acceptedMs)) {
           try { localStorage.removeItem(key); } catch { }
           continue;
         }
@@ -765,7 +770,9 @@ class Store {
   private failPlayback(lane: Playback, error: any) {
     lane.failures = (lane.failures || 0) + 1;
     const status = error?.status;
-    if (status >= 400 && status < 500 && status !== 429) {
+    const isClientRejection = status >= 400 && status < 500 && status !== 429;
+    const isUnadmittedPaid = !lane.intent && !lane.exempt;
+    if (isClientRejection || isUnadmittedPaid) {
       lane.rejected = true;
       if (this.playback === lane) {
         this.samplePlayback();
@@ -774,12 +781,9 @@ class Store {
         audio.pause();
         this.state = { ...this.state, isPlaying: false };
         this.notify();
-        if (status === 402) this.resumeAfterGate({ steps: ['funding'], reason: 'Session budget exhausted', force: true });
-        else toast.error(error.message || 'Playback payment rejected');
+        if (status === 402) this.resumeAfterGate({ steps: ['funding'], action: 'stream', reason: 'Session budget exhausted', force: true });
+        else toast.error(error?.message || 'Playback payment rejected');
       }
-      this.removePlayback(lane);
-      return;
-    } else if (!lane.intent && lane.terminal) {
       this.removePlayback(lane);
       return;
     } else if (!lane.retry) {
@@ -843,8 +847,10 @@ class Store {
           const pending = lane.pending;
           const options = streamOptions(lane.billing)!;
           const activeContext = (this.state.activeContextId || '').toLowerCase();
-          const isProfileRoute = typeof window !== 'undefined' && Boolean(window.location?.pathname?.startsWith('/profile'));
-          const playbackContext = activeContext || (isProfileRoute ? 'profile' : '');
+          const pathname = typeof window !== 'undefined' ? window.location?.pathname || '' : '';
+          const isProfileRoute = pathname.startsWith('/profile');
+          const isDashboardRoute = pathname.startsWith('/dashboard');
+          const playbackContext = activeContext || (isDashboardRoute ? 'dashboard' : isProfileRoute ? 'profile' : '');
           const response = await api.fetch(`/api/songs/${lane.songId}/stream/checkpoint`, {
             ...options,
             method: 'POST',
@@ -1888,9 +1894,7 @@ class Store {
     const isCreator = this.isCreatorOfSong(song);
 
     const token = compose.keys.currentToken();
-    const reservedCredit = this.playback?.billing.source === 'card' && this.playback.intent
-      && !this.playback.rejected && !this.playback.terminal && this.authorizedSongId === song.id;
-    if (!isCreator && !reservedCredit && !token && !hasStreamBudget()) {
+    if (!isCreator && !token && !hasStreamBudget()) {
       this.finishPlayback();
       this.playRequestId++;
       this.authorizedSongId = null;
@@ -1902,7 +1906,7 @@ class Store {
         steps: ['login', 'funding'],
         action: 'stream',
         reason: hasPromoCreditsOnly()
-          ? 'Promo credits cannot be used for streaming. Add Card Credits or start an On-Chain USDC Session.'
+          ? 'Welcome credits are for Studio creation only. Start a session to stream.'
           : undefined,
       });
       return false;

@@ -1,12 +1,12 @@
 import { useGuideOwner } from './guide/owners';
 import React from 'react';
-import { AudioWaveform, Radio, FileMusic } from 'lucide-react';
+import { AudioWaveform, BarChart3, Radio, FileMusic } from 'lucide-react';
 import { Player } from './player';
-import { Tooltip } from './daw/Tooltip';
+import { Tooltip } from './daw/tooltip';
 import { AccountChip } from './account';
 import { Session } from './session';
 
-export type Route = 'studio' | 'profile' | 'market' | 'editor' | 'video' | 'song';
+export type Route = 'studio' | 'profile' | 'dashboard' | 'market' | 'editor' | 'video' | 'song';
 
 export interface Props {
   current: Route;
@@ -20,6 +20,7 @@ export const Layout: React.FC<Props> = ({ current, onNavigate, children }) => {
   const navItems: { id: Route; label: string; Icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'studio', label: 'STUDIO', Icon: AudioWaveform },
     { id: 'profile', label: 'WORKSPACE', Icon: FileMusic },
+    { id: 'dashboard', label: 'DASHBOARD', Icon: BarChart3 },
     { id: 'market', label: 'MARKET', Icon: Radio },
   ];
 
@@ -37,7 +38,7 @@ export const Layout: React.FC<Props> = ({ current, onNavigate, children }) => {
             </button>
           </Tooltip>
 
-          {/* The 3 Core Visible Pages */}
+          {/* The 4 Core Visible Pages */}
           <nav className="service-switcher" aria-label="Services" data-guide="app.navigation">
             {navItems.map((item) => {
               const active = current === item.id || (current === 'song' && item.id === 'market');
