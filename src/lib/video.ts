@@ -386,6 +386,111 @@ export function resolveFramePrompt(shot: Pick<Shot, 'prompt' | 'startFramePrompt
   return (shot.startFramePrompt || shot.prompt || '').trim();
 }
 
+function partitionSketchChunks(shots: Shot[]): Shot[][] {
+  const chunks: Shot[][] = [];
+  let cur: Shot[] = [];
+  for (let i = 0; i < shots.length; i++) {
+    const sh = shots[i];
+    const hasExplicitFrame = sh.mode !== 'text' && Boolean(sh.startFrame?.url);
+    const isIndependent = i > 0 && (sh.continuity === 'cut' || hasExplicitFrame || sh.mode === 'text');
+    const hitHardCap = cur.length >= 10 && shots.length - i >= 2;
+    if (cur.length > 0 && (isIndependent || hitHardCap)) {
+      chunks.push(cur);
+      cur = [];
+    }
+    cur.push(sh);
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+export function selectSketchTargetIds(
+  plan: Plan | null,
+  opts: { mode?: SketchMode; sectionId?: string; shotIds?: string[]; onlyUnsketched?: boolean } = {}
+): string[] {
+  if (!plan) return [];
+  const mode: SketchMode =
+    opts.mode ??
+    (opts.shotIds?.length ? 'shots' : opts.sectionId ? 'section' : 'all');
+  if (mode === 'none') return [];
+
+  const onlyUnsketched = opts.onlyUnsketched !== false;
+  const filterEligible = (list: Shot[]) =>
+    onlyUnsketched ? list.filter((sh) => !sh.startFrame?.url) : list;
+  const all = plan.sections.flatMap((sec) => sec.shots);
+
+  if (mode === 'shots') {
+    const wanted = new Set(opts.shotIds ?? []);
+    return filterEligible(all.filter((sh) => wanted.has(sh.id))).map((sh) => sh.id);
+  }
+
+  if (mode === 'section') {
+    const pool = opts.sectionId
+      ? plan.sections.find((sec) => sec.id === opts.sectionId)?.shots ?? []
+      : [];
+    return filterEligible(pool).map((sh) => sh.id);
+  }
+
+  const candidates = filterEligible(all);
+  if (mode === 'all' || candidates.length <= 1) {
+    return candidates.map((sh) => sh.id);
+  }
+
+  const targetCount = Math.ceil(candidates.length / 2);
+  const candidateIds = new Set(candidates.map((sh) => sh.id));
+  const picked = new Set<string>();
+  const ordered: string[] = [];
+
+  const add = (sh: Shot | undefined) => {
+    if (!sh || ordered.length >= targetCount) return;
+    if (!candidateIds.has(sh.id) || picked.has(sh.id)) return;
+    picked.add(sh.id);
+    ordered.push(sh.id);
+  };
+
+  for (const sec of plan.sections) {
+    for (const chunk of partitionSketchChunks(sec.shots)) {
+      add(chunk[0]);
+    }
+  }
+  for (const sh of candidates) {
+    if (sh.continuity === 'cut') add(sh);
+  }
+  if (ordered.length < targetCount) {
+    const remaining = candidates.filter((sh) => !picked.has(sh.id));
+    const need = targetCount - ordered.length;
+    for (let i = 0; i < need && i < remaining.length; i++) {
+      const idx = Math.floor((i * remaining.length) / need);
+      add(remaining[idx]);
+    }
+    for (const sh of remaining) {
+      if (ordered.length >= targetCount) break;
+      add(sh);
+    }
+  }
+  return ordered;
+}
+
+export function estimateSketchChoice(plan: Plan | null): {
+  unsketchedCount: number;
+  halfCount: number;
+  allCr: number;
+  halfCr: number;
+} {
+  if (!plan) return { unsketchedCount: 0, halfCount: 0, allCr: 0, halfCr: 0 };
+  const unsketchedCount = plan.sections.reduce(
+    (sum, sec) => sum + sec.shots.filter((sh) => !sh.startFrame?.url).length,
+    0
+  );
+  const halfCount = Math.ceil(unsketchedCount / 2);
+  return {
+    unsketchedCount,
+    halfCount,
+    allCr: unsketchedCount * VIDEO_COSTS.sketchUnit,
+    halfCr: halfCount * VIDEO_COSTS.sketchUnit,
+  };
+}
+
 export interface Bundle {
   song: Song;
   score: Score;
