@@ -1104,6 +1104,72 @@ export async function loadProject(songId: string): Promise<Bundle> {
   return bundle;
 }
 
+export async function runConcepts(
+  params: { songId: string; instruction?: string; quality?: Quality },
+  onEvent: (ev: Event) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await api.fetch('/api/video/concepts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  });
+  await readNdjson(res, onEvent, signal);
+}
+
+export async function runConceptsAll(
+  params: { songId: string; instruction?: string; quality?: Quality },
+  onEvent: (ev: Event) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await api.fetch('/api/video/concepts/all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  });
+  await readNdjson(res, onEvent, signal);
+}
+
+export async function runConceptSingle(
+  params: { songId: string; conceptId: string; instruction: string },
+  onEvent: (ev: Event) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await api.fetch('/api/video/concepts/single', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  });
+  await readNdjson(res, onEvent, signal);
+}
+
+export async function approveConcept(songId: string, conceptId: string): Promise<Wip> {
+  const res = await api.fetch('/api/video/concepts/approve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ songId, conceptId }),
+  });
+  const data = await readJson<{ wip: Wip }>(res, 'Could not approve concept');
+  return data.wip;
+}
+
+export async function runStoryboard(
+  params: { songId: string; instruction?: string; sectionId?: string; shotId?: string; quality?: Quality },
+  onEvent: (ev: Event) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await api.fetch('/api/video/storyboard', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  });
+  await readNdjson(res, onEvent, signal);
+}
+
 export async function runPlan(
   params: { songId: string; instruction?: string; sectionId?: string; shotId?: string; quality?: Quality },
   onEvent: (ev: Event) => void,
