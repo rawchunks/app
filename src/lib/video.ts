@@ -360,6 +360,32 @@ export const VIDEO_COSTS = {
   assembleUpscale: 10,
 } as const;
 
+export function formatCr(cr: number): string {
+  if (!Number.isFinite(cr) || cr <= 0) return '0 CR';
+  const rounded = Math.round(cr * 100) / 100;
+  const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2).replace(/\.?0+$/, '');
+  return `${text} CR`;
+}
+
+export function estimateDurationCr(durationSec: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return 0;
+  const durationMs = Math.max(1, Math.ceil(durationSec * 1000));
+  const atomics = Math.floor((500_000 * durationMs + 59_999) / 60_000);
+  return atomics / 10_000;
+}
+
+export function estimateShotsCr(shots: Shot[]): number {
+  const totalSec = shots.reduce((sum, sh) => sum + Math.max(0.4, sh.endSec - sh.startSec), 0);
+  return estimateDurationCr(totalSec);
+}
+
+export function resolveFramePrompt(shot: Pick<Shot, 'prompt' | 'startFramePrompt' | 'endFramePrompt'>, target: 'start' | 'end'): string {
+  if (target === 'end') {
+    return (shot.endFramePrompt || shot.prompt || '').trim();
+  }
+  return (shot.startFramePrompt || shot.prompt || '').trim();
+}
+
 export interface Bundle {
   song: Song;
   score: Score;
