@@ -1779,15 +1779,41 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     }
   };
 
-  const handlePlanSubmit = async (overrideInstruction?: string, overrideScope?: Scope, overrideSectionId?: string) => {
+  const handlePlanSubmit = async (
+    overrideInstruction?: string,
+    overrideScope?: Scope,
+    overrideSectionId?: string,
+    opts?: { forceStoryboard?: boolean; retry?: boolean }
+  ) => {
     if (isPlanningFresh) return;
     const text = (overrideInstruction ?? chatInput).trim();
+
+    if (!opts?.forceStoryboard && !hasPlan) {
+      if (hasPendingConcepts) {
+        if (text) {
+          void handleConceptIterate(conceptEditScope, text);
+          setChatInput('');
+        } else {
+          setConceptsModalOpen(true);
+        }
+        return;
+      }
+      if (!wip?.concepts?.approvedId) {
+        await handleStartConcepts(text);
+        return;
+      }
+    }
+
     const activeScope = overrideScope ?? scope;
     const secId = overrideSectionId ?? (activeScope === 'section' ? selectedSection?.id : undefined);
     const shId = activeScope === 'shot' ? selectedShot?.id : undefined;
 
     if (hasPlan && !text && !overrideScope && !overrideSectionId) {
       toast.info('Type an instruction for the Director first');
+      return;
+    }
+
+    if (!await ensureFunded(`Add credits or start a session for storyboard (${formatCr(VIDEO_COSTS.storyboard)})`)) {
       return;
     }
 
@@ -1798,17 +1824,17 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         ? `Revising ${sections.find((s) => s.id === secId)?.label ?? 'section'}`
         : hasPlan
           ? 'Updating storyboard'
-          : 'Planning storyboard';
+          : 'Building storyboard';
 
     setChatInput('');
     upsertOp(opId, { type: 'plan', label: opLabel, status: 'running', targetIds: shId ? [shId] : undefined });
     repairCountsRef.current = { qa: 0, render: 0 };
     if (!hasPlan) {
-      setSteps([{ id: 'init', label: 'Starting Director', status: 'running' }]);
+      setSteps([{ id: 'init', label: 'Building full storyboard', status: 'running' }]);
       setCompletedSectionIds([]);
     }
     setThoughtStream('');
-    setRailTab('director');
+    focusPane('director');
 
     const ac = new AbortController();
     opControllersRef.current.set(opId, ac);
@@ -1822,6 +1848,10 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         upsertOp(opId, { type: 'plan', label: opLabel, serverJobId });
       }
       if (ev.wip) applyWip(ev.wip);
+      if (ev.type === 'sketch' && ev.shotId) {
+        if (ev.url) applyShotSketch(ev.shotId, ev.url);
+        setSketchingIds((prev) => prev.filter((id) => id !== ev.shotId));
+      }
       if (ev.type === 'step' && ev.stepId && ev.label) {
         upsertStep({
           id: ev.stepId,
@@ -1839,7 +1869,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         upsertOp(opId, { type: 'plan', label: opLabel, detail: 'Ready', status: 'done' });
         setSteps((prev) => prev.map((st) => (st.status === 'running' ? { ...st, status: 'done' } : st)));
         if (!secId && !shId && !wip?.previewUrl) {
-          setCenterView('storyboard');
+          focusPane('storyboard');
         }
       } else if (ev.type === 'cancelled') {
         settled = true;
@@ -1858,7 +1888,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     };
 
     try {
-      await runPlan(
+      await runStoryboard(
         {
           songId: song.id,
           instruction: text || undefined,
@@ -1873,36 +1903,70 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         await reconcileDisconnectedStream(song.id, () => serverJobId, onPlanEvent, () => settled, ac.signal);
       }
     } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !opts?.retry) {
+        upsertOp(opId, { type: 'plan', label: opLabel, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(VIDEO_COSTS.storyboard)})`,
+          force: true,
+        });
+        if (ready) void handlePlanSubmit(text, overrideScope, overrideSectionId, { ...opts, retry: true });
+        return;
+      }
       if (err?.name !== 'AbortError' && !ac.signal.aborted) {
         upsertOp(opId, { type: 'plan', label: opLabel, detail: err?.message, status: 'error' });
         toast.error(err?.message || 'Could not update storyboard');
       }
     } finally {
       opControllersRef.current.delete(opId);
+      syncBalances();
       if (!settled) {
         upsertOp(opId, { type: 'plan', label: opLabel, status: ac.signal.aborted ? 'error' : 'done' });
       }
     }
   };
 
-  const handleSketchSection = async (sectionId?: string) => {
+  const handleSketchSection = async (sectionId?: string, mode?: SketchMode, retry = false) => {
     if (!wip?.plan) return;
-    const targets = sectionId
-      ? wip.plan.sections.find((s) => s.id === sectionId)?.shots.filter((sh) => sh.mode !== 'text' && !sh.startFrame?.url) ?? []
-      : shots.filter((sh) => sh.mode !== 'text' && !sh.startFrame?.url);
+    const resolvedMode: SketchMode = mode ?? (sectionId ? 'section' : 'all');
 
-    if (targets.length === 0) {
+    if (resolvedMode === 'none') {
+      try {
+        await runSketch(song.id, { mode: 'none' }, (ev) => {
+          if (ev.wip) applyWip(ev.wip);
+        });
+      } catch {
+        // Non-blocking skip dismissal
+      }
+      return;
+    }
+
+    const targetIds = selectSketchTargetIds(wip.plan, {
+      mode: resolvedMode,
+      sectionId,
+      onlyUnsketched: true,
+    });
+
+    if (targetIds.length === 0) {
       toast.info('All frames already have sketches');
+      return;
+    }
+
+    const targetCount = targetIds.length;
+    const sketchCr = targetCount * VIDEO_COSTS.sketchUnit;
+    if (!await ensureFunded(`Add credits or start a session to sketch ${targetCount} frames (${formatCr(sketchCr)})`)) {
       return;
     }
 
     const opId = `op-sketch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const opLabel = sectionId
-      ? `Sketching ${sections.find((s) => s.id === sectionId)?.label ?? 'section'} (${targets.length})`
-      : `Sketching all (${targets.length})`;
-    const targetIds = targets.map((t) => t.id);
+      ? `Sketching ${sections.find((s) => s.id === sectionId)?.label ?? 'section'} (${targetCount})`
+      : resolvedMode === 'half'
+        ? `Sketching half (${targetCount})`
+        : `Sketching all (${targetCount})`;
 
-    upsertOp(opId, { type: 'sketch', label: opLabel, detail: `0 / ${targets.length}`, status: 'running', targetIds });
+    upsertOp(opId, { type: 'sketch', label: opLabel, detail: `0 / ${targetCount}`, status: 'running', targetIds });
     setSketchingIds((prev) => Array.from(new Set([...prev, ...targetIds])));
 
     const ac = new AbortController();
@@ -1919,9 +1983,10 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       }
       if (ev.wip) applyWip(ev.wip);
       if (ev.type === 'sketch' && ev.shotId) {
+        if (ev.url) applyShotSketch(ev.shotId, ev.url);
         setSketchingIds((prev) => prev.filter((id) => id !== ev.shotId));
         const done = ev.doneCount ?? 0;
-        const tot = ev.totalCount ?? targets.length;
+        const tot = ev.totalCount ?? targetCount;
         upsertOp(opId, {
           type: 'sketch',
           label: opLabel,
@@ -1943,7 +2008,12 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     };
     try {
       await flushPendingShotPatches();
-      await runSketch(song.id, { sectionId, onlyUnsketched: true }, onSketchEvent, ac.signal);
+      await runSketch(
+        song.id,
+        { mode: resolvedMode, sectionId, onlyUnsketched: true },
+        onSketchEvent,
+        ac.signal
+      );
       if (!settled && !ac.signal.aborted) {
         await reconcileDisconnectedStream(song.id, () => serverJobId, onSketchEvent, () => settled, ac.signal);
       }
@@ -1951,12 +2021,24 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         toast.success('Storyboard sketches ready');
       }
     } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'sketch', label: opLabel, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(sketchCr)})`,
+          force: true,
+        });
+        if (ready) void handleSketchSection(sectionId, resolvedMode, true);
+        return;
+      }
       if (err?.name !== 'AbortError' && !ac.signal.aborted) {
         upsertOp(opId, { type: 'sketch', label: opLabel, detail: err?.message, status: 'error' });
         toast.error(err?.message || 'Sketching failed');
       }
     } finally {
       opControllersRef.current.delete(opId);
+      syncBalances();
       setSketchingIds((prev) => prev.filter((id) => !targetIds.includes(id)));
       if (!settled) {
         upsertOp(opId, { type: 'sketch', label: opLabel, status: ac.signal.aborted ? 'error' : 'done' });
