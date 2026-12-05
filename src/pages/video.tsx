@@ -2779,19 +2779,25 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       return;
     }
     setUpscaleChoice('none');
+    setAssembleNote('');
     setUpscaleDialog(mode);
   };
 
   const confirmUpscaleDialog = () => {
     const mode = upscaleDialog;
     const choice = upscaleChoice;
+    const note = assembleNote.trim() || undefined;
     setUpscaleDialog(null);
     if (!mode) return;
-    if (mode === 'save' && choice === 'none') {
-      void handleSave();
+    if (mode === 'save') {
+      if (choice === 'none') {
+        void handleSave();
+      } else {
+        void handleUpscale(choice, true);
+      }
       return;
     }
-    void handleAssemble(undefined, choice, mode === 'save');
+    void handleAssemble(note, choice, false);
   };
 
   const handleSave = async () => {
@@ -2818,8 +2824,9 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       for (const ac of opControllersRef.current.values()) ac.abort();
       opControllersRef.current.clear();
       const next = await discardProject(song.id);
-      latestRevRef.current = 0;
-      setWip(next);
+      clearCachedBundle(song.id);
+      latestRevRef.current = -1;
+      applyWip(next, { forceReset: true });
       setSelectedSectionId(null);
       setSelectedShotId(null);
       setOps([]);
@@ -2827,7 +2834,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       setThoughtStream('');
       setCompletedSectionIds([]);
       setSketchingIds([]);
-      setCenterView('player');
+      focusPane('player');
       toast.info('Draft discarded');
     } catch (err: any) {
       toast.error(err?.message || 'Could not discard draft');
@@ -2839,17 +2846,18 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const toggleAssetOnShot = (assetId: string) => {
     if (!selectedShot) return;
     const shotId = selectedShot.id;
-    const has = selectedShot.assetIds.includes(assetId);
-    if (!has && selectedShot.assetIds.length >= 4) {
-      toast.info('Up to 4 references can be attached per shot');
+    const curIds = Array.isArray(selectedShot.assetIds) ? selectedShot.assetIds : [];
+    const has = curIds.includes(assetId);
+    if (!has && curIds.length >= MAX_ASSETS) {
+      toast.info(`Up to ${MAX_ASSETS} references can be attached per shot`);
       return;
     }
     const nextIds = has
-      ? selectedShot.assetIds.filter((id) => id !== assetId)
-      : [...selectedShot.assetIds, assetId].slice(0, 4);
+      ? curIds.filter((id) => id !== assetId)
+      : [...curIds, assetId].slice(0, MAX_ASSETS);
 
     // Optimistic local state update so rapid multi-ref toggling computes against latest pills
-    setWip((prev) => {
+    updateWipLocal((prev) => {
       if (!prev?.plan) return prev;
       return {
         ...prev,
@@ -2864,6 +2872,68 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     });
     void handleShotPatch(shotId, { assetIds: nextIds });
   };
+
+  const openDetail = useCallback((anchorEl: HTMLElement | null, payload: DetailPopoverState) => {
+    detailAnchorRef.current = anchorEl;
+    setDetailCopied(false);
+    setDetailPopover(payload);
+  }, []);
+
+  const handleCopyDetail = useCallback(async () => {
+    if (!detailPopover?.copyText) return;
+    try {
+      await navigator.clipboard.writeText(detailPopover.copyText);
+      setDetailCopied(true);
+      toast.success('Copied');
+      window.setTimeout(() => setDetailCopied(false), 1800);
+    } catch {
+      toast.error('Could not copy text');
+    }
+  }, [detailPopover]);
+
+  const handleSavePromptEditor = useCallback(() => {
+    if (!promptEditor) return;
+    const { kind, shotId, value } = promptEditor;
+    if (kind === 'scene' || kind === 'startFrame' || kind === 'endFrame') {
+      updateWipLocal((prev) => {
+        if (!prev?.plan) return prev;
+        const copy = structuredClone(prev);
+        const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === shotId);
+        if (hit) {
+          if (kind === 'scene') hit.prompt = value;
+          else if (kind === 'startFrame') hit.startFramePrompt = value;
+          else hit.endFramePrompt = value;
+        }
+        return copy;
+      });
+      if (kind === 'scene') void handleShotPatch(shotId, { prompt: value });
+      else if (kind === 'startFrame') void handleShotPatch(shotId, { startFramePrompt: value });
+      else void handleShotPatch(shotId, { endFramePrompt: value });
+    } else {
+      setClipEditInput(value);
+    }
+    setPromptEditor(null);
+  }, [promptEditor, handleShotPatch, updateWipLocal]);
+
+  useEffect(() => {
+    const mqCompact = window.matchMedia('(max-width: 640px)');
+    const mqTablet = window.matchMedia('(max-width: 960px)');
+    const mqShort = window.matchMedia('(max-height: 760px)');
+    const onCompact = (e: MediaQueryListEvent) => setIsCompactViewport(e.matches);
+    const onTablet = (e: MediaQueryListEvent) => setIsTabletViewport(e.matches);
+    const onShort = (e: MediaQueryListEvent) => setIsShortViewport(e.matches);
+    setIsCompactViewport(mqCompact.matches);
+    setIsTabletViewport(mqTablet.matches);
+    setIsShortViewport(mqShort.matches);
+    mqCompact.addEventListener('change', onCompact);
+    mqTablet.addEventListener('change', onTablet);
+    mqShort.addEventListener('change', onShort);
+    return () => {
+      mqCompact.removeEventListener('change', onCompact);
+      mqTablet.removeEventListener('change', onTablet);
+      mqShort.removeEventListener('change', onShort);
+    };
+  }, []);
 
   const toggleNativeFullscreen = useCallback(async () => {
     const el = cinemaShellRef.current;
@@ -2915,6 +2985,17 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     (clampedFilmstripPage + 1) * filmstripPerPage
   );
 
+  // Keep the active playing/selected shot visible in the paginated filmstrip automatically
+  useEffect(() => {
+    const focusId = playing && stageView === 'full' ? (deckVisual.activeShotId ?? selectedShotId) : selectedShotId;
+    if (!focusId || sectionShots.length <= filmstripPerPage) return;
+    const idx = sectionShots.findIndex((s) => s.id === focusId);
+    if (idx >= 0) {
+      const targetPage = Math.floor(idx / filmstripPerPage);
+      setFilmstripPage((prev) => (prev === targetPage ? prev : targetPage));
+    }
+  }, [playing, stageView, deckVisual.activeShotId, selectedShotId, sectionShots, filmstripPerPage]);
+
   useEffect(() => {
     const el = chatBodyRef.current;
     const content = chatContentRef.current;
@@ -2948,7 +3029,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     return () => ro.disconnect();
   }, [railTab]);
 
-  const storyboardPerPage = isCompactViewport ? 2 : 6;
+  const storyboardPerPage = isCompactViewport ? 2 : isTabletViewport || isShortViewport ? 4 : 6;
   const storyboardPageCount = Math.max(1, Math.ceil(sectionShots.length / storyboardPerPage));
   const clampedStoryboardPage = Math.min(storyboardPage, storyboardPageCount - 1);
   const pagedSectionShots = sectionShots.slice(
@@ -2958,12 +3039,87 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const unsketchedInSection = sectionShots.filter((sh) => !sh.startFrame?.url).length;
   const allMessages = wip?.messages ?? [];
 
+  const edlCutByShotId = useMemo(() => {
+    const map = new Map<string, Cut>();
+    for (const c of wip?.edl?.cuts ?? []) {
+      if (c?.shotId) map.set(c.shotId, c);
+    }
+    return map;
+  }, [wip?.edl?.cuts]);
+
+  const selectedEdlCut = selectedShot ? edlCutByShotId.get(selectedShot.id) ?? null : null;
+
+  const heroCta: HeroCta = !hasPlan
+    ? 'plan'
+    : readyCount === 0 || remainingRenderCount > 0
+      ? 'render'
+      : !hasAssembledMaster || isAssemblyStale
+        ? 'assemble'
+        : 'save';
+
+  const hasOverflowActions = hasPlan || Boolean(downloadableUrl) || isCompactViewport;
+  const activeWipError = wip?.error && wip.error !== dismissedWipError ? wip.error : null;
+
+  const { visibleSteps, hiddenStepCount } = useMemo(() => {
+    if (steps.length <= 4) return { visibleSteps: steps, hiddenStepCount: 0 };
+    const running = steps.filter((s) => s.status === 'running');
+    const settled = steps.filter((s) => s.status !== 'running');
+    const keepSettled = Math.max(0, 4 - running.length);
+    const visible = [...settled.slice(-keepSettled), ...running].slice(-4);
+    return { visibleSteps: visible, hiddenStepCount: Math.max(0, steps.length - visible.length) };
+  }, [steps]);
+
   const sectionUnsketchedOrReadyLabel = (sec: Section) => {
     const ready = sec.shots.filter((sh) => Boolean(sh.clipUrl)).length;
     const sketched = sec.shots.filter((sh) => Boolean(sh.startFrame?.url)).length;
     if (ready > 0) return `${ready}/${sec.shots.length}`;
     if (sketched > 0) return `${sketched}/${sec.shots.length}`;
     return `${sec.shots.length}`;
+  };
+
+  const renderTakePills = (shot: Shot, showSingleBadge = false) => {
+    const takes = Array.isArray(shot.takes) ? shot.takes : [];
+    if (takes.length === 0) return null;
+    if (takes.length === 1) {
+      if (!showSingleBadge) return null;
+      return (
+        <span className="video-take-badge" title={`Take 1 · ${takes[0].resolution}`}>
+          T1
+        </span>
+      );
+    }
+    return (
+      <div
+        className="video-take-group is-compact"
+        role="group"
+        aria-label={`Shot ${String(shot.index + 1).padStart(2, '0')} takes`}
+      >
+        {takes.map((tk, idx) => {
+          const isActive =
+            (shot.activeTakeId ?? shot.clipKey) === tk.id ||
+            (!shot.activeTakeId && shot.clipUrl === tk.url);
+          return (
+            <Tooltip
+              key={tk.id}
+              title={`Take ${idx + 1}`}
+              description={`${tk.resolution}${isActive ? ' · Active' : ' · Switch cut'}`}
+            >
+              <button
+                type="button"
+                className={`video-seg-btn ${isActive ? 'active' : ''}`}
+                aria-pressed={isActive}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleShotPatch(shot.id, { activeTakeId: tk.id });
+                }}
+              >
+                T{idx + 1}
+              </button>
+            </Tooltip>
+          );
+        })}
+      </div>
+    );
   };
 
   return (
