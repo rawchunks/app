@@ -95,7 +95,8 @@
   }
 
   .session-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
   }
 
   .session-duration-pills {
@@ -383,11 +384,19 @@
     display: inline-flex;
   }
 
-  .finder-mobile-inline-inspector {
-    display: block;
-    padding: var(--space-xs) var(--space-sm);
-    border-bottom: 1px solid var(--border);
-    background: rgba(0, 0, 0, 0.35);
+  .profile-mobile-col-filter .profile-dropdown-label {
+    display: inline !important;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .finder-col-tracks .finder-col-item {
+    min-height: 48px;
+  }
+
+  .finder-col-mobile-pager {
+    display: flex;
   }
 
   .finder-col-pane {
