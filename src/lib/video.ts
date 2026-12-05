@@ -1244,9 +1244,10 @@ export async function requestFrame(
     prompt: string;
     edit?: boolean;
     imageSize?: '1K' | '2K';
+    bboxes?: BBox[];
   }
 ): Promise<Wip> {
-  const res = await api.fetch('/api/video/frame', {
+  const res = await api.fetch('/api/video/sketch/frame', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ songId, ...body }),
@@ -1287,7 +1288,7 @@ export async function removeAsset(songId: string, assetId: string): Promise<Wip>
 
 export async function runSketch(
   songId: string,
-  params: { sectionId?: string; onlyUnsketched?: boolean },
+  params: { mode?: SketchMode; sectionId?: string; shotIds?: string[]; onlyUnsketched?: boolean },
   onEvent: (ev: Event) => void,
   signal?: AbortSignal
 ): Promise<void> {
