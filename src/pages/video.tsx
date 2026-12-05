@@ -706,6 +706,38 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     void refreshCredits().catch(() => { });
   }, [refreshSession, refreshCredits]);
 
+  // Keep selected concept aligned & auto-open 3-Concept Modal when fresh concepts arrive
+  useEffect(() => {
+    if (!hasPendingConcepts) {
+      if (wip?.concepts?.approvedId || hasPlan) {
+        setConceptsModalOpen(false);
+      }
+      return;
+    }
+    const idsKey = conceptOptions.map((c) => c.id).join('|');
+    setSelectedConceptId((prev) => {
+      if (prev && conceptOptions.some((c) => c.id === prev)) return prev;
+      return wip?.concepts?.selectedId && conceptOptions.some((c) => c.id === wip.concepts?.selectedId)
+        ? wip.concepts.selectedId
+        : conceptOptions[0]?.id ?? null;
+    });
+    if (conceptsAutoOpenedRef.current !== idsKey) {
+      conceptsAutoOpenedRef.current = idsKey;
+      setConceptsModalOpen(true);
+    }
+  }, [hasPendingConcepts, conceptOptions, wip?.concepts?.selectedId, wip?.concepts?.approvedId, hasPlan]);
+
+  // Auto-open Sketch Selection Modal right after storyboard creation when sketchPromptPending is set
+  useEffect(() => {
+    if (!wip?.sketchPromptPending || !hasPlan) return;
+    if (sketchAutoOpenedRevRef.current === wip.rev) return;
+    const est = estimateSketchChoice(wip.plan);
+    if (est.unsketchedCount <= 0) return;
+    sketchAutoOpenedRevRef.current = wip.rev;
+    setSketchChoiceMode('half');
+    setSketchModalOpen(true);
+  }, [wip?.sketchPromptPending, wip?.rev, wip?.plan, hasPlan]);
+
   const busyShotIds = useMemo<Set<string>>(() => {
     const busy = new Set<string>();
     for (const sh of shots) {
@@ -797,26 +829,16 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
 
   const hasExpandableVisual = Boolean(masterVideoUrl || readyCount > 0 || stageShot?.startFrame?.url);
 
-  // Keep selected concept aligned & auto-open 3-Concept Modal when fresh concepts arrive
+  // Live elapsed timer while any operation is running
   useEffect(() => {
-    if (!hasPendingConcepts) {
-      if (wip?.concepts?.approvedId || hasPlan) {
-        setConceptsModalOpen(false);
-      }
-      return;
-    }
-    const idsKey = conceptOptions.map((c) => c.id).join('|');
-    setSelectedConceptId((prev) => {
-      if (prev && conceptOptions.some((c) => c.id === prev)) return prev;
-      return wip?.concepts?.selectedId && conceptOptions.some((c) => c.id === wip.concepts?.selectedId)
-        ? wip.concepts.selectedId
-        : conceptOptions[0]?.id ?? null;
-    });
-    if (conceptsAutoOpenedRef.current !== idsKey) {
-      conceptsAutoOpenedRef.current = idsKey;
-      setConceptsModalOpen(true);
-    }
-  }, [hasPendingConcepts, conceptOptions, wip?.concepts?.selectedId, wip?.concepts?.approvedId, hasPlan]);
+    if (!hasRunningPipeline) return;
+    setElapsedSec(0);
+    const t0 = Date.now();
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - t0) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [hasRunningPipeline]);
 
   const upsertStep = useCallback((step: ActivityStep) => {
     let normalized = step;
@@ -858,30 +880,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       }
       return next;
     });
-  }, []);
-
-  const restoreLocalStage = useCallback((prev: Wip | null): Wip | null => {
-    if (!prev) return prev;
-    if (prev.stage !== 'planning' && prev.stage !== 'rendering' && prev.stage !== 'assembling') return prev;
-    const plan = prev.plan
-      ? {
-          ...prev.plan,
-          sections: prev.plan.sections.map((sec) => ({
-            ...sec,
-            shots: sec.shots.map((sh) =>
-              sh.status === 'queued' || sh.status === 'rendering'
-                ? { ...sh, status: sh.clipUrl ? ('ready' as const) : ('draft' as const) }
-                : sh
-            ),
-          })),
-        }
-      : null;
-    const hasDirected = Boolean(plan && plan.sections.some((sec) => sec.shots.some((sh) => Boolean(sh.prompt))));
-    return {
-      ...prev,
-      plan,
-      stage: prev.previewUrl ? 'ready' : hasDirected ? 'review' : 'idle',
-    };
   }, []);
 
   const reconcileDisconnectedStream = useCallback(
@@ -971,28 +969,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     },
     [applyWip]
   );
-
-  // Auto-open Sketch Selection Modal right after storyboard creation when sketchPromptPending is set
-  useEffect(() => {
-    if (!wip?.sketchPromptPending || !hasPlan) return;
-    if (sketchAutoOpenedRevRef.current === wip.rev) return;
-    const est = estimateSketchChoice(wip.plan);
-    if (est.unsketchedCount <= 0) return;
-    sketchAutoOpenedRevRef.current = wip.rev;
-    setSketchChoiceMode('half');
-    setSketchModalOpen(true);
-  }, [wip?.sketchPromptPending, wip?.rev, wip?.plan, hasPlan]);
-
-  // Live elapsed timer while any operation is running
-  useEffect(() => {
-    if (!hasRunningPipeline) return;
-    setElapsedSec(0);
-    const t0 = Date.now();
-    const id = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - t0) / 1000));
-    }, 500);
-    return () => window.clearInterval(id);
-  }, [hasRunningPipeline]);
 
   // Hydrate song, musical score, and draft project (non-blocking 0ms open; auto-reattach if any background jobs are actively running)
   useEffect(() => {
@@ -1218,27 +1194,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     });
   }, [song.url, stageView, masterVideoUrl, timelineSlots, selectedShot?.id]);
 
-  const messageCount = wip?.messages?.length ?? 0;
-  useEffect(() => {
-    const prev = prevMessageCountRef.current;
-    prevMessageCountRef.current = messageCount;
-    const el = chatBodyRef.current;
-    if (!el || railTab !== 'director' || messageCount <= prev) return;
-    if (chatStickRef.current) {
-      el.scrollTop = el.scrollHeight;
-      chatScrollTopRef.current = el.scrollTop;
-      setShowJumpLatest(false);
-    } else {
-      setShowJumpLatest(true);
-    }
-  }, [messageCount, railTab]);
-
-  useEffect(() => {
-    const onFs = () => setIsNativeFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
-  }, []);
-
   // Reset dismissed error when server error changes
   useEffect(() => {
     if (!wip?.error) {
@@ -1271,6 +1226,121 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       deck.bindSlots(null, null);
     }
   }, [song.url, cinemaOpen, centerView, isTabletViewport, mobilePane, loadError, hasPlan, hasWip]);
+
+  // Sync timeline playhead indicators whenever duration hydrates or the all-scenes rail mounts
+  useEffect(() => {
+    if (durationSec <= 0) return;
+    const pct = `${Math.max(0, Math.min(100, (timeSecRef.current / durationSec) * 100))}%`;
+    if (playheadRef.current) playheadRef.current.style.left = pct;
+    if (railPlayheadRef.current) railPlayheadRef.current.style.left = pct;
+    if (cinemaPlayheadRef.current) cinemaPlayheadRef.current.style.left = pct;
+  }, [durationSec, hasPlan, centerView, mobilePane, cinemaOpen]);
+
+  // Auto-follow active section & shot during live playback (without clobbering Edit Shot inputs)
+  useEffect(() => {
+    if (!playing || stageView !== 'full') return;
+    if (deckVisual.activeSectionId) {
+      setSelectedSectionId((prev) => (prev === deckVisual.activeSectionId ? prev : deckVisual.activeSectionId));
+    }
+    if (deckVisual.activeShotId && railTab !== 'shot') {
+      setSelectedShotId((prev) => (prev === deckVisual.activeShotId ? prev : deckVisual.activeShotId));
+    }
+  }, [playing, stageView, deckVisual.activeSectionId, deckVisual.activeShotId, railTab]);
+
+  // Exit browser fullscreen if Cinema modal closes
+  useEffect(() => {
+    if (!cinemaOpen && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => { });
+    }
+  }, [cinemaOpen]);
+
+  // Smart Director chat scroll: stick to bottom ONLY when within 32px AND message count or streaming height grows; NEVER yank on railTab switch
+  const handleChatScroll = useCallback(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    chatScrollTopRef.current = el.scrollTop;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom <= 32;
+    chatStickRef.current = nearBottom;
+    setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + 24);
+  }, []);
+
+  const jumpChatToLatest = useCallback(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    chatStickRef.current = true;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    chatScrollTopRef.current = el.scrollHeight;
+    setShowJumpLatest(false);
+  }, []);
+
+  useEffect(() => {
+    const el = chatBodyRef.current;
+    const content = chatContentRef.current;
+    if (!el || railTab !== 'director') return;
+
+    if (chatScrollTopRef.current !== null && !chatStickRef.current) {
+      el.scrollTop = chatScrollTopRef.current;
+    } else if (chatStickRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+
+    const distInit = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowJumpLatest(distInit > 32 && el.scrollHeight > el.clientHeight + 24);
+    prevChatHeightRef.current = content?.scrollHeight ?? el.scrollHeight;
+
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      const nextHeight = content.scrollHeight;
+      const grew = nextHeight > prevChatHeightRef.current + 1;
+      prevChatHeightRef.current = nextHeight;
+      if (grew && chatStickRef.current) {
+        el.scrollTop = el.scrollHeight;
+        chatScrollTopRef.current = el.scrollTop;
+        setShowJumpLatest(false);
+      } else {
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowJumpLatest(dist > 32 && el.scrollHeight > el.clientHeight + 24);
+      }
+    });
+    ro.observe(content);
+    return () => ro.disconnect();
+  }, [railTab]);
+
+  const messageCount = wip?.messages?.length ?? 0;
+  useEffect(() => {
+    const prev = prevMessageCountRef.current;
+    prevMessageCountRef.current = messageCount;
+    const el = chatBodyRef.current;
+    if (!el || railTab !== 'director' || messageCount <= prev) return;
+    if (chatStickRef.current) {
+      el.scrollTop = el.scrollHeight;
+      chatScrollTopRef.current = el.scrollTop;
+      setShowJumpLatest(false);
+    } else {
+      setShowJumpLatest(true);
+    }
+  }, [messageCount, railTab]);
+
+  useEffect(() => {
+    const onFs = () => setIsNativeFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  const toggleNativeFullscreen = useCallback(async () => {
+    const el = cinemaShellRef.current;
+    if (!el) return;
+    try {
+      if (!document.fullscreenElement) {
+        await el.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Browser declined fullscreen; cinema dialog still fills viewport
+    }
+  }, []);
 
   const togglePlay = useCallback(() => {
     const deck = deckRef.current;
@@ -1753,29 +1823,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       toast.error(err?.message || 'Could not approve concept');
     } finally {
       setBusyApprovingConcept(false);
-    }
-  };
-
-  // Sync timeline playhead indicators whenever duration hydrates or the all-scenes rail mounts
-  useEffect(() => {
-    if (durationSec <= 0) return;
-    const pct = `${Math.max(0, Math.min(100, (timeSecRef.current / durationSec) * 100))}%`;
-    if (playheadRef.current) playheadRef.current.style.left = pct;
-    if (railPlayheadRef.current) railPlayheadRef.current.style.left = pct;
-    if (cinemaPlayheadRef.current) cinemaPlayheadRef.current.style.left = pct;
-  }, [durationSec, hasPlan, centerView, mobilePane, cinemaOpen]);
-
-  const handleTimelinePointer = (e: React.PointerEvent<HTMLDivElement>, ref: React.RefObject<HTMLDivElement | null>) => {
-    if (!ref.current || durationSec <= 0) return;
-    const rect = ref.current.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const sec = ratio * durationSec;
-    seekTo(sec);
-    const matchingSec = sections.find((s) => sec >= s.startSec && sec < s.endSec);
-    if (matchingSec) {
-      setSelectedSectionId(matchingSec.id);
-      const matchingShot = matchingSec.shots.find((sh) => sec >= sh.startSec && sec < sh.endSec);
-      if (matchingShot) setSelectedShotId(matchingShot.id);
     }
   };
 
@@ -2715,17 +2762,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     setRetakeTo(to.toFixed(1));
   }, [selectedShot?.id, selectedShot?.qa?.durationSec, selectedShot?.startSec, selectedShot?.endSec]);
 
-  // Auto-follow active section & shot during live playback (without clobbering Edit Shot inputs)
-  useEffect(() => {
-    if (!playing || stageView !== 'full') return;
-    if (deckVisual.activeSectionId) {
-      setSelectedSectionId((prev) => (prev === deckVisual.activeSectionId ? prev : deckVisual.activeSectionId));
-    }
-    if (deckVisual.activeShotId && railTab !== 'shot') {
-      setSelectedShotId((prev) => (prev === deckVisual.activeShotId ? prev : deckVisual.activeShotId));
-    }
-  }, [playing, stageView, deckVisual.activeSectionId, deckVisual.activeShotId, railTab]);
-
   const handleEditClip = async (retry = false, overrideInstruction?: string) => {
     if (!selectedShot || busyShotIds.has(selectedShot.id)) return;
     const instruction = (overrideInstruction ?? clipEditInput).trim();
@@ -2935,47 +2971,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     };
   }, []);
 
-  const toggleNativeFullscreen = useCallback(async () => {
-    const el = cinemaShellRef.current;
-    if (!el) return;
-    try {
-      if (!document.fullscreenElement) {
-        await el.requestFullscreen();
-      } else {
-        await document.exitFullscreen();
-      }
-    } catch {
-      // Browser declined fullscreen; cinema dialog still fills viewport
-    }
-  }, []);
-
-  // Exit browser fullscreen if Cinema modal closes
-  useEffect(() => {
-    if (!cinemaOpen && document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => { });
-    }
-  }, [cinemaOpen]);
-
-  // Smart Director chat scroll: stick to bottom ONLY when within 32px AND message count or streaming height grows; NEVER yank on railTab switch
-  const handleChatScroll = useCallback(() => {
-    const el = chatBodyRef.current;
-    if (!el) return;
-    chatScrollTopRef.current = el.scrollTop;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distFromBottom <= 32;
-    chatStickRef.current = nearBottom;
-    setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + 24);
-  }, []);
-
-  const jumpChatToLatest = useCallback(() => {
-    const el = chatBodyRef.current;
-    if (!el) return;
-    chatStickRef.current = true;
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    chatScrollTopRef.current = el.scrollHeight;
-    setShowJumpLatest(false);
-  }, []);
-
   const sectionShots = selectedSection?.shots ?? [];
   const filmstripPerPage = isCompactViewport ? 2 : isTabletViewport ? 3 : 6;
   const filmstripPageCount = Math.max(1, Math.ceil(sectionShots.length / filmstripPerPage));
@@ -2995,39 +2990,6 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       setFilmstripPage((prev) => (prev === targetPage ? prev : targetPage));
     }
   }, [playing, stageView, deckVisual.activeShotId, selectedShotId, sectionShots, filmstripPerPage]);
-
-  useEffect(() => {
-    const el = chatBodyRef.current;
-    const content = chatContentRef.current;
-    if (!el || railTab !== 'director') return;
-
-    if (chatScrollTopRef.current !== null && !chatStickRef.current) {
-      el.scrollTop = chatScrollTopRef.current;
-    } else if (chatStickRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-
-    const distInit = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowJumpLatest(distInit > 32 && el.scrollHeight > el.clientHeight + 24);
-    prevChatHeightRef.current = content?.scrollHeight ?? el.scrollHeight;
-
-    if (!content || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      const nextHeight = content.scrollHeight;
-      const grew = nextHeight > prevChatHeightRef.current + 1;
-      prevChatHeightRef.current = nextHeight;
-      if (grew && chatStickRef.current) {
-        el.scrollTop = el.scrollHeight;
-        chatScrollTopRef.current = el.scrollTop;
-        setShowJumpLatest(false);
-      } else {
-        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setShowJumpLatest(dist > 32 && el.scrollHeight > el.clientHeight + 24);
-      }
-    });
-    ro.observe(content);
-    return () => ro.disconnect();
-  }, [railTab]);
 
   const storyboardPerPage = isCompactViewport ? 2 : isTabletViewport || isShortViewport ? 4 : 6;
   const storyboardPageCount = Math.max(1, Math.ceil(sectionShots.length / storyboardPerPage));
@@ -3143,21 +3105,29 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
           </Tooltip>
           <div className="editor-header-text">
             <div className="editor-title-row">
-              <Glitch text={song.title} className="editor-track-title" />
+              <Tooltip title={song.title} description="Active track">
+                <Glitch text={song.title} className="editor-track-title" />
+              </Tooltip>
             </div>
             <div className="editor-track-sub">
-              <span>{score?.bpm ? `${score.bpm} BPM` : '— BPM'}</span>
-              <span>•</span>
-              <span>{score?.meter ? `${score.meter}/4` : '4/4'}</span>
-              {hasPlan && (
+              {score ? (
                 <>
+                  <span>{score.bpm} BPM</span>
                   <span>•</span>
-                  <span>
-                    {readyCount > 0
-                      ? `${readyCount}/${shots.length} CLIPS`
-                      : `${sketchedCount}/${shots.length} SKETCHES`}
-                  </span>
+                  <span>{score.meter}/4</span>
+                  {hasPlan && (
+                    <>
+                      <span>•</span>
+                      <span>
+                        {readyCount > 0
+                          ? `${readyCount}/${shots.length} CLIPS`
+                          : `${sketchedCount}/${shots.length} SKETCHES`}
+                      </span>
+                    </>
+                  )}
                 </>
+              ) : (
+                <span>Analyzing…</span>
               )}
             </div>
           </div>
@@ -3166,7 +3136,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         {/* Exact Rawchunks Transport Deck — Play/Pause is center-stage and unmistakable */}
         <div className={`editor-transport-deck ${playing ? 'is-playing' : ''}`} role="group" aria-label="Playback Transport">
           <div className="editor-transport-controls">
-            <Tooltip title="Back to Start" description="Jump to 0:00">
+            <Tooltip title="Back to Start" description="Jump to 0:00" shortcut="0">
               <button
                 type="button"
                 className="editor-transport-btn"
@@ -3195,7 +3165,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
               </button>
             </Tooltip>
 
-            <Tooltip title="Loop" description="Loop playback">
+            <Tooltip title="Loop" description="Loop playback" shortcut="L">
               <button
                 type="button"
                 className={`editor-transport-btn ${loop ? 'active' : ''}`}
@@ -3216,59 +3186,95 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         </div>
 
         <div className="editor-header-actions">
+          <Tooltip title="Keyboard Shortcuts" description="View video editor shortcuts" shortcut="?">
+            <button
+              type="button"
+              className="editor-transport-btn editor-shortcuts-btn"
+              onClick={() => setShortcutsOpen(true)}
+              aria-label="Keyboard shortcuts"
+            >
+              <Keyboard size={13} />
+            </button>
+          </Tooltip>
           <Session />
           <AccountChip />
         </div>
       </header>
 
-      {/* Main 2-Column NLE Studio Shell */}
+      {/* Main NLE Studio Shell */}
       {loadError ? (
         <div className="video-center-state">
-          <span className="video-error-text">{loadError}</span>
-          <Button variant="ghost" size="sm" onClick={onBack}>
-            Return to Workspace
-          </Button>
+          <div className="alert alert-error video-load-alert" role="alert">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span className="video-alert-body">{loadError}</span>
+          </div>
+          <div className="video-load-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setLoadError(null);
+                setReloadToken((n) => n + 1);
+              }}
+            >
+              <RefreshCw size={13} /> Retry
+            </Button>
+            <Button variant="ghost" size="sm" onClick={onBack}>
+              Return to Workspace
+            </Button>
+          </div>
         </div>
       ) : (
-        <div className="video-body">
-          {/* LEFT WORKSPACE: Unified Toolbar + Player or Storyboard */}
-          <main className="video-main">
-            {/* Compact Mode & Render Toolbar — single unified home for project actions */}
-            <div className="video-toolbar" role="toolbar" aria-label="Workspace Controls">
-              <div className="video-view-tabs" role="tablist" aria-label="Canvas View">
-                <Tooltip title="Cinema Player" description="Preview synced video against audio timeline">
-                  <button
-                    type="button"
-                    role="tab"
-                    id={`${baseId}-tab-player`}
-                    aria-selected={centerView === 'player'}
-                    className="video-view-tab"
-                    onClick={() => setCenterView('player')}
-                  >
-                    <Film size={13} aria-hidden="true" />
-                    <span>Player</span>
-                  </button>
-                </Tooltip>
-                <Tooltip title="Storyboard Grid" description="Review section script, keyframes, and per-shot status">
-                  <button
-                    type="button"
-                    role="tab"
-                    id={`${baseId}-tab-storyboard`}
-                    aria-selected={centerView === 'storyboard'}
-                    className="video-view-tab"
-                    onClick={() => setCenterView('storyboard')}
-                  >
-                    <Layers size={13} aria-hidden="true" />
-                    <span>Storyboard{hasPlan ? ` (${sections.length})` : ''}</span>
-                  </button>
-                </Tooltip>
-              </div>
+        <>
+          {/* Lifted Workspace Toolbar — always accessible across desktop & all 5 mobile panes */}
+          <div className="video-toolbar" role="toolbar" aria-label="Workspace Controls">
+            <div className="video-view-tabs" role="tablist" aria-label="Canvas View">
+              <Tooltip title="Cinema Player" description="Preview synced video against audio timeline">
+                <button
+                  type="button"
+                  role="tab"
+                  id={`${baseId}-tab-player`}
+                  aria-selected={centerView === 'player'}
+                  className="video-view-tab"
+                  onClick={() => focusPane('player')}
+                >
+                  <Film size={13} aria-hidden="true" />
+                  <span>Player</span>
+                </button>
+              </Tooltip>
+              <Tooltip title="Storyboard Grid" description="Review section script, keyframes, and per-shot status">
+                <button
+                  type="button"
+                  role="tab"
+                  id={`${baseId}-tab-storyboard`}
+                  aria-selected={centerView === 'storyboard'}
+                  className="video-view-tab"
+                  onClick={() => focusPane('storyboard')}
+                >
+                  <Layers size={13} aria-hidden="true" />
+                  <span>Storyboard{hasPlan ? ` (${sections.length})` : ''}</span>
+                </button>
+              </Tooltip>
+            </div>
 
-              <div className="video-toolbar-right" role="group" aria-label="Output & Actions">
-                <div className="video-quality-group" role="group" aria-label="Video Quality">
-                  {QUALITIES.map((q) => (
+            <div className="video-toolbar-mobile-meta" aria-live="polite">
+              <span className="video-toolbar-quality-tag">{wip?.quality ?? '720p'}</span>
+              {hasPlan ? (
+                <span className="video-dim">
+                  {readyCount > 0
+                    ? `${readyCount}/${shots.length} clips`
+                    : `${sketchedCount}/${shots.length} sketches`}
+                </span>
+              ) : (
+                <span className="video-dim">{score ? `${score.bpm} BPM` : 'Analyzing…'}</span>
+              )}
+            </div>
+
+            <div className="video-toolbar-right" role="group" aria-label="Output & Actions">
+              <div className="video-quality-group" role="group" aria-label="Video Quality">
+                {QUALITIES.map((q) => (
+                  <Tooltip key={q.value} title={q.label} description={q.description}>
                     <button
-                      key={q.value}
                       type="button"
                       className="video-seg-btn"
                       aria-pressed={(wip?.quality ?? '720p') === q.value}
@@ -3277,2062 +3283,2876 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                     >
                       {q.label}
                     </button>
-                  ))}
-                </div>
+                  </Tooltip>
+                ))}
+              </div>
 
-                {!hasPlan ? (
-                  <>
-                    {isPlanningFresh ? (
-                      <Tooltip title="Stop Planning" description="Cancel storyboard planning">
-                        <button
-                          type="button"
-                          className="video-stop-btn"
-                          onClick={() => void handleStopPipeline()}
-                          aria-label="Stop planning"
-                        >
-                          <Square size={12} aria-hidden="true" />
-                          <span className="video-btn-label">Stop</span>
-                        </button>
-                      </Tooltip>
-                    ) : (
-                      <Tooltip
-                        title="Plan Storyboard"
-                        description="Generate beat-locked scenes and opening sketches across every section"
+              {!hasPlan ? (
+                <>
+                  {isPlanningFresh ? (
+                    <Tooltip title="Stop Planning" description="Cancel concept or storyboard generation">
+                      <button
+                        type="button"
+                        className="video-stop-btn"
+                        onClick={() => void handleStopPipeline()}
+                        aria-label="Stop planning"
                       >
-                        <button
-                          type="button"
-                          className="video-primary-btn"
-                          onClick={() => void handlePlanSubmit()}
-                          aria-label="Plan Storyboard"
-                        >
-                          <Sparkles size={13} aria-hidden="true" />
-                          <span className="video-btn-label">Plan</span>
-                        </button>
-                      </Tooltip>
-                    )}
-                    {downloadableUrl && (
-                      <Tooltip title="Download MP4" description="Download saved video with audio">
-                        <button
-                          type="button"
-                          className="video-icon-btn video-download-btn"
-                          disabled={downloadingKey !== null}
-                          onClick={() => void handleDownload()}
-                          aria-label="Download MP4"
-                        >
-                          {downloadingKey === 'master' ? <Loader2 size={13} className="video-spin" /> : <Download size={13} />}
-                        </button>
-                      </Tooltip>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {unsketchedCount > 0 && (
-                      <Tooltip
-                        title={`Sketch All (${unsketchedCount})`}
-                        description="Generate opening sketches for all unsketched shots"
-                      >
-                        <button
-                          type="button"
-                          className="video-mini-btn video-sketch-all-btn"
-                          disabled={isSketchingAll}
-                          onClick={() => void handleSketchSection(undefined)}
-                          aria-label={`Sketch all ${unsketchedCount} missing frames`}
-                        >
-                          {isSketchingAll ? (
-                            <Loader2 size={13} className="video-spin" />
-                          ) : (
-                            <ImageIcon size={13} aria-hidden="true" />
-                          )}
-                          <span className="video-btn-label">Sketch</span>
-                          <span className="video-btn-count">{unsketchedCount}</span>
-                        </button>
-                      </Tooltip>
-                    )}
-
+                        <Square size={12} aria-hidden="true" />
+                        <span className="video-hero-label">Stop</span>
+                      </button>
+                    </Tooltip>
+                  ) : hasPendingConcepts ? (
                     <Tooltip
-                      title={
+                      title="Choose Concept"
+                      description="Review your 3 visual concepts, refine, or approve to build the storyboard (2 CR)"
+                    >
+                      <button
+                        type="button"
+                        className="video-primary-btn is-hero"
+                        onClick={() => setConceptsModalOpen(true)}
+                        aria-label="Choose visual concept"
+                      >
+                        <Sparkles size={13} aria-hidden="true" />
+                        <span className="video-hero-label">Concepts</span>
+                        <span className="video-btn-count">{conceptOptions.length}</span>
+                      </button>
+                    </Tooltip>
+                  ) : (
+                    <Tooltip
+                      title={`Start Concepts (${formatCr(VIDEO_COSTS.conceptsAll)})`}
+                      description="Propose 3 visual concepts with opening frames and references"
+                    >
+                      <button
+                        type="button"
+                        className="video-primary-btn is-hero"
+                        onClick={() => void handlePlanSubmit()}
+                        aria-label={`Start Concepts (${formatCr(VIDEO_COSTS.conceptsAll)})`}
+                      >
+                        <Sparkles size={13} aria-hidden="true" />
+                        <span className="video-hero-label">Plan</span>
+                        <span className="video-btn-count">{formatCr(VIDEO_COSTS.conceptsAll)}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                  {downloadableUrl && (
+                    <Tooltip title="Download MP4" description="Download saved video with audio">
+                      <button
+                        type="button"
+                        className="video-icon-btn video-download-btn video-toolbar-secondary"
+                        disabled={downloadingKey !== null}
+                        onClick={() => void handleDownload()}
+                        aria-label="Download MP4"
+                      >
+                        {downloadingKey === 'master' ? <Loader2 size={13} className="video-spin" /> : <Download size={13} />}
+                      </button>
+                    </Tooltip>
+                  )}
+                </>
+              ) : (
+                <>
+                  {unsketchedCount > 0 && (
+                    <Tooltip
+                      title={`Sketch Frames (${formatCr(sketchEstimate.halfCr)} – ${formatCr(sketchEstimate.allCr)})`}
+                      description="Choose half or all remaining storyboard opening frames"
+                    >
+                      <button
+                        type="button"
+                        className="video-mini-btn video-sketch-all-btn video-toolbar-secondary"
+                        disabled={isSketchingAll}
+                        onClick={() => {
+                          setSketchChoiceMode('half');
+                          setSketchModalOpen(true);
+                        }}
+                        aria-label={`Choose sketch option for ${unsketchedCount} missing frames`}
+                      >
+                        {isSketchingAll ? (
+                          <Loader2 size={13} className="video-spin" />
+                        ) : (
+                          <ImageIcon size={13} aria-hidden="true" />
+                        )}
+                        <span className="video-btn-label">Sketch</span>
+                        <span className="video-btn-count">{unsketchedCount}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+
+                  <Tooltip
+                    title={
+                      readyCount === 0
+                        ? `Render Clips (${formatCr(renderBatchCr)})`
+                        : remainingRenderCount > 0
+                          ? `Render Left (${remainingRenderCount} · ${formatCr(renderBatchCr)})`
+                          : `Re-render Clips (${formatCr(renderBatchCr)})`
+                    }
+                    description="Render unlocked shots at 50 CR ($0.5) per generated minute"
+                  >
+                    <button
+                      type="button"
+                      className={
+                        heroCta === 'render'
+                          ? 'video-primary-btn is-hero'
+                          : 'video-mini-btn video-toolbar-secondary'
+                      }
+                      disabled={isPlanningFresh || isAssembling}
+                      onClick={() => void handleRender({ onlyUnrendered: readyCount > 0 && remainingRenderCount > 0 })}
+                      aria-label={
                         readyCount === 0
                           ? 'Render Clips'
                           : remainingRenderCount > 0
                             ? `Render Left (${remainingRenderCount})`
                             : 'Re-render Clips'
                       }
-                      description="Render unlocked shots at selected quality"
+                    >
+                      <Clapperboard size={13} aria-hidden="true" />
+                      <span className={heroCta === 'render' ? 'video-hero-label' : 'video-btn-label'}>
+                        {readyCount === 0 ? 'Render' : remainingRenderCount > 0 ? 'Render' : 'Re-render'}
+                      </span>
+                      {remainingRenderCount > 0 && (
+                        <span className="video-btn-count">{remainingRenderCount}</span>
+                      )}
+                    </button>
+                  </Tooltip>
+
+                  {readyCount > 0 && (
+                    <Tooltip
+                      title={
+                        hasAssembledMaster
+                          ? `Re-assemble Master (${formatCr(VIDEO_COSTS.assemble)})`
+                          : `Assemble Master (${formatCr(VIDEO_COSTS.assemble)})`
+                      }
+                      description={
+                        isAssemblyStale
+                          ? 'Shots changed since last assembly — re-assemble final video'
+                          : 'Combine rendered clips into your final video'
+                      }
                     >
                       <button
                         type="button"
-                        className={readyCount > 0 && remainingRenderCount === 0 ? 'video-mini-btn' : 'video-primary-btn'}
-                        disabled={isPlanningFresh || isAssembling}
-                        onClick={() => void handleRender({ onlyUnrendered: readyCount > 0 && remainingRenderCount > 0 })}
-                        aria-label={
-                          readyCount === 0
-                            ? 'Render Clips'
-                            : remainingRenderCount > 0
-                              ? `Render Left (${remainingRenderCount})`
-                              : 'Re-render Clips'
+                        className={
+                          heroCta === 'assemble'
+                            ? `video-primary-btn is-hero${isAssemblyStale ? ' is-stale' : ''}`
+                            : `video-mini-btn video-toolbar-secondary${isAssemblyStale ? ' is-stale' : ''}`
                         }
+                        disabled={isAssembling}
+                        onClick={() => openUpscaleDialog('assemble')}
+                        aria-label={hasAssembledMaster ? 'Re-assemble Master' : 'Assemble Master'}
                       >
-                        <Clapperboard size={13} aria-hidden="true" />
-                        <span className="video-btn-label">
-                          {readyCount === 0 ? 'Render' : remainingRenderCount > 0 ? 'Render' : 'Re-render'}
+                        {isAssembling ? <Loader2 size={13} className="video-spin" /> : <Film size={13} aria-hidden="true" />}
+                        <span className={heroCta === 'assemble' ? 'video-hero-label' : 'video-btn-label'}>
+                          {hasAssembledMaster ? 'Re-assemble' : 'Assemble'}
                         </span>
-                        {remainingRenderCount > 0 && (
-                          <span className="video-btn-count">{remainingRenderCount}</span>
-                        )}
                       </button>
                     </Tooltip>
+                  )}
 
-                    {readyCount > 0 && (
-                      <Tooltip
-                        title={hasAssembledMaster ? 'Re-assemble Master' : 'Assemble Master'}
-                        description="Mount rendered clips into final music video"
-                      >
-                        <button
-                          type="button"
-                          className={!hasAssembledMaster || isAssemblyStale ? 'video-primary-btn' : 'video-mini-btn'}
-                          disabled={isAssembling}
-                          onClick={() => openUpscaleDialog('assemble')}
-                          aria-label={hasAssembledMaster ? 'Re-assemble Master' : 'Assemble Master'}
-                        >
-                          {isAssembling ? <Loader2 size={13} className="video-spin" /> : <Film size={13} aria-hidden="true" />}
-                          <span className="video-btn-label">{hasAssembledMaster ? 'Re-assemble' : 'Assemble'}</span>
-                        </button>
-                      </Tooltip>
-                    )}
-
-                    {hasAssembledMaster && (
-                      <Tooltip title="Save to Song" description="Attach assembled video to this song">
-                        <button
-                          type="button"
-                          className="video-save-btn"
-                          disabled={busySaving || isAssembling}
-                          onClick={() => openUpscaleDialog('save')}
-                          aria-label="Save video to song"
-                        >
-                          {busySaving ? <Loader2 size={13} className="video-spin" /> : <Save size={13} />}
-                          <span className="video-btn-label">Save</span>
-                        </button>
-                      </Tooltip>
-                    )}
-
-                    {runningOpsCount > 0 && (
-                      <Tooltip
-                        title={runningOpsCount > 1 ? `Stop All (${runningOpsCount})` : 'Stop Active Task'}
-                        description="Cancel all running operations"
-                      >
-                        <button
-                          type="button"
-                          className="video-stop-btn"
-                          onClick={() => void handleStopPipeline()}
-                          aria-label="Stop running tasks"
-                        >
-                          <Square size={11} aria-hidden="true" />
-                          <span className="video-btn-label">Stop</span>
-                          {runningOpsCount > 1 && <span className="video-btn-count">{runningOpsCount}</span>}
-                        </button>
-                      </Tooltip>
-                    )}
-
-                    {downloadableUrl && (
-                      <Tooltip title="Download MP4" description="Download assembled video with master audio">
-                        <button
-                          type="button"
-                          className="video-icon-btn video-download-btn"
-                          disabled={downloadingKey !== null}
-                          onClick={() => void handleDownload()}
-                          aria-label="Download MP4"
-                        >
-                          {downloadingKey === 'master' ? <Loader2 size={13} className="video-spin" /> : <Download size={13} />}
-                        </button>
-                      </Tooltip>
-                    )}
-
-                    <Tooltip title="Discard Draft" description="Clear storyboard and start fresh">
+                  {hasAssembledMaster && (
+                    <Tooltip title="Save to Song" description="Attach assembled video to this song">
                       <button
                         type="button"
-                        className="video-icon-btn"
-                        disabled={busySaving}
-                        onClick={() => setDiscardConfirmOpen(true)}
-                        aria-label="Discard draft"
+                        className={
+                          heroCta === 'save'
+                            ? 'video-primary-btn is-hero'
+                            : 'video-mini-btn video-toolbar-secondary'
+                        }
+                        disabled={busySaving || isAssembling}
+                        onClick={() => openUpscaleDialog('save')}
+                        aria-label="Save video to song"
                       >
-                        <Trash2 size={13} />
+                        {busySaving ? <Loader2 size={13} className="video-spin" /> : <Save size={13} />}
+                        <span className={heroCta === 'save' ? 'video-hero-label' : 'video-btn-label'}>Save</span>
                       </button>
                     </Tooltip>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* VIEW A: PURE CINEMA PLAYER + FULL-SONG ALL-SCENES MICRO-BALL RAIL + ACTIVE FILMSTRIP */}
-            {centerView === 'player' && (
-              <div className="video-player-view" role="tabpanel" aria-labelledby={`${baseId}-tab-player`}>
-                {/* Unobstructed 16:9 Stage with Double-Buffered Progressive Multi-Shot Playback */}
-                <div className="video-stage-shell">
-                  <div
-                    className="video-stage-media"
-                    onClick={togglePlay}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={playing ? 'Pause video' : 'Play video'}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        togglePlay();
-                      }
-                    }}
-                  >
-                    {stageShot?.startFrame?.url ? (
-                      <img
-                        src={stageShot.startFrame.url}
-                        alt={stageShot.prompt || 'Opening sketch'}
-                        className="video-player-backdrop"
-                      />
-                    ) : (
-                      <div className="video-stage-empty">
-                        <img
-                          src={song.image || '/branding/mark.svg'}
-                          alt={song.title}
-                          className="video-stage-cover"
-                        />
-                        {!hasPlan && !isPlanning && (
-                          <div className="video-stage-cta">
-                            <span className="video-stage-cta-title">{song.title}</span>
-                            <span className="video-stage-cta-sub">
-                              {score ? `${score.bpm} BPM · ${score.sections.length} sections ready` : 'Ready'}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Double-Buffered Video Slots (Zero-Flicker Progressive Playback, Zero Overlays) */}
-                    <video
-                      ref={slotARef}
-                      playsInline
-                      muted
-                      preload="auto"
-                      data-active="false"
-                      className="video-player-slot"
-                    />
-                    <video
-                      ref={slotBRef}
-                      playsInline
-                      muted
-                      preload="auto"
-                      data-active="false"
-                      className="video-player-slot"
-                    />
-                  </div>
-
-                  {/* Clean Attached Bottom Player Bar */}
-                  <div className="video-player-bar">
-                    <div className="video-player-bar-left">
-                      {(readyCount > 0 || masterVideoUrl) && selectedShot?.clipUrl && (
-                        <div className="video-source-toggle" role="group" aria-label="Playback Source">
-                          <Tooltip
-                            title={allShotsReady && masterVideoUrl ? 'Full Video' : 'Live Preview'}
-                            description="Play assembled music video"
-                          >
-                            <button
-                              type="button"
-                              className="video-seg-btn"
-                              aria-pressed={stageView === 'full'}
-                              onClick={() => setStageView('full')}
-                            >
-                              <Layers size={11} aria-hidden="true" />
-                              <span>{allShotsReady && masterVideoUrl ? 'Full' : 'Mix'}</span>
-                            </button>
-                          </Tooltip>
-                          <Tooltip
-                            title={`Shot ${String(selectedShot.index + 1).padStart(2, '0')}`}
-                            description="Preview selected shot only"
-                          >
-                            <button
-                              type="button"
-                              className="video-seg-btn"
-                              aria-pressed={stageView === 'shot'}
-                              onClick={() => {
-                                setStageView('shot');
-                                seekTo(selectedShot.startSec);
-                              }}
-                            >
-                              <Clapperboard size={11} aria-hidden="true" />
-                              <span>#{String(selectedShot.index + 1).padStart(2, '0')}</span>
-                            </button>
-                          </Tooltip>
-                        </div>
-                      )}
-
-                      {stageShot && (
-                        <div className="video-player-meta">
-                          <span
-                            className={`video-micro-ball is-${stageShot.clipUrl && stageShot.status === 'draft' ? 'ready' : stageShot.status}`}
-                            aria-hidden="true"
-                          />
-                          <span className="video-shot-code">
-                            {stageSection?.label ?? 'Section'} · Shot {String(stageShot.index + 1).padStart(2, '0')}
-                          </span>
-                          <span className="video-shot-span">
-                            {formatClock(stageShot.startSec)}–{formatClock(stageShot.endSec)}
-                          </span>
-                          {stageShot.lipSync && (
-                            <span className="video-sync-chip">
-                              <Mic size={10} /> SYNC
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="video-player-bar-right">
-                      {failedCount > 0 && (
-                        <Tooltip title={`Retry Failed (${failedCount})`} description="Re-render failed shots">
-                          <button
-                            type="button"
-                            className="video-mini-btn video-retry-btn"
-                            onClick={() => void handleRender({ onlyUnrendered: true })}
-                            aria-label={`Retry ${failedCount} failed shots`}
-                          >
-                            <RefreshCw size={12} />
-                            <span className="video-btn-label">Retry</span>
-                            <span className="video-btn-count">{failedCount}</span>
-                          </button>
-                        </Tooltip>
-                      )}
-                      {stageShot?.clipUrl && railTab !== 'shot' && (
-                        <Tooltip
-                          title={`Download Shot ${String(stageShot.index + 1).padStart(2, '0')}`}
-                          description="Download this shot's rendered MP4 clip"
-                        >
-                          <button
-                            type="button"
-                            className="video-icon-btn"
-                            disabled={downloadingKey !== null}
-                            onClick={() => void handleDownloadShot(stageShot)}
-                            aria-label={`Download Shot ${String(stageShot.index + 1).padStart(2, '0')} MP4`}
-                          >
-                            {downloadingKey === stageShot.id ? (
-                              <Loader2 size={12} className="video-spin" />
-                            ) : (
-                              <Download size={12} />
-                            )}
-                          </button>
-                        </Tooltip>
-                      )}
-                      {selectedShot && (
-                        <Tooltip title="Edit Shot" description="Open shot inspector">
-                          <button
-                            type="button"
-                            className="video-mini-btn"
-                            onClick={() => {
-                              setRailTab('shot');
-                              setMobilePane('shot');
-                            }}
-                            aria-label="Edit selected shot"
-                          >
-                            <Sliders size={12} />
-                            <span className="video-btn-label">Edit</span>
-                          </button>
-                        </Tooltip>
-                      )}
-                      <Tooltip title="Expand Fullscreen" description="Open cinema viewer">
-                        <button
-                          type="button"
-                          className="video-mini-btn video-expand-btn"
-                          disabled={!hasExpandableVisual}
-                          onClick={() => setCinemaOpen(true)}
-                          aria-label="Expand video fullscreen"
-                        >
-                          <Maximize2 size={12} />
-                          <span className="video-btn-label">Expand</span>
-                        </button>
-                      </Tooltip>
-                    </div>
-                  </div>
-                </div>
-
-                {/* 4-Track Synchronized DAW Timeline: Sections + Waveform + All-Scenes Micro-Ball Rail + Active Section Filmstrip */}
-                <section className="video-timeline" aria-label="Song Timeline">
-                  {/* Track 1: Clickable Song Sections with Section Status Micro-Balls */}
-                  <div className="video-track-sections">
-                    {(hasPlan ? sections : score?.sections ?? []).map((sec) => {
-                      const pct = durationSec > 0 ? ((sec.endSec - sec.startSec) / durationSec) * 100 : 12.5;
-                      const active = selectedSection?.id === sec.id;
-                      const justDone = completedSectionIds.includes(sec.id);
-                      const secStatus = hasPlan ? sectionVisualStatus(sec as Section) : 'draft';
-                      return (
-                        <Tooltip
-                          key={sec.id}
-                          title={sec.label}
-                          description={`${formatTime(sec.startSec)}–${formatTime(sec.endSec)}`}
-                          style={{ width: `${pct}%`, display: 'flex' }}
-                        >
-                          <button
-                            type="button"
-                            className={`video-sec-tab ${active ? 'is-active' : ''} ${justDone ? 'is-done' : ''}`}
-                            style={{ width: '100%' }}
-                            onClick={() => {
-                              if (hasPlan) {
-                                selectSection(sec as Section, true);
-                              } else {
-                                seekTo(sec.startSec);
-                              }
-                            }}
-                          >
-                            {hasPlan && <span className={`video-sec-ball is-${secStatus}`} aria-hidden="true" />}
-                            <span className="video-sec-tab-full">{sec.label}</span>
-                            <span className="video-sec-tab-short" aria-hidden="true">
-                              {shortSectionCode(sec.label)}
-                            </span>
-                          </button>
-                        </Tooltip>
-                      );
-                    })}
-                  </div>
-
-                  {/* Track 2: Master Waveform + Energy Shifts + Playhead */}
-                  <div
-                    ref={timelineRef}
-                    className="video-wave-track"
-                    onPointerDown={(e) => handleTimelinePointer(e, timelineRef)}
-                  >
-                    <Waveform
-                      audioUrl={song.url}
-                      height={46}
-                      interactive={false}
-                      showSelection={false}
-                      className="video-wave-canvas"
-                    />
-                    {score && durationSec > 0 && (
-                      <div className="video-markers" aria-hidden="true">
-                        {(score.segments ?? []).filter((t) => t > 0).map((segT, i) => (
-                          <span
-                            key={`seg-${i}`}
-                            className="video-shift-line is-drop"
-                            style={{ left: `${(segT / durationSec) * 100}%` }}
-                          />
-                        ))}
-                      </div>
-                    )}
-                    <div ref={playheadRef} className="video-playhead" aria-hidden="true" />
-                  </div>
-
-                  {/* Track 3 (RESTORED): Full-Song All-Scenes Rail with Glowing Green / Yellow / Red Micro-Balls */}
-                  {hasPlan && shots.length > 0 && durationSec > 0 && (
-                    <div className="video-all-shots-rail" role="group" aria-label="All Song Scenes">
-                      {shots.map((shot) => {
-                        const pct = Math.max(0.6, ((shot.endSec - shot.startSec) / durationSec) * 100);
-                        const isPlayingHere = playing && stageView === 'full' && deckVisual.activeShotId === shot.id;
-                        const isSelectedHere = selectedShot?.id === shot.id;
-                        const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
-                        return (
-                          <Tooltip
-                            key={shot.id}
-                            title={shot.approved ? `${shotStatusTitle(shot)} · Locked` : shotStatusTitle(shot)}
-                            style={{ width: `${pct}%`, display: 'flex' }}
-                          >
-                            <button
-                              type="button"
-                              className={`video-rail-shot is-${visualStatus} ${shot.approved ? 'is-approved' : ''} ${shot.startFrame?.url ? 'has-sketch' : ''} ${isSelectedHere ? 'is-selected' : ''} ${isPlayingHere ? 'is-playing' : ''}`}
-                              style={{ width: '100%' }}
-                              onClick={() => {
-                                selectShot(shot);
-                                if (stageView === 'shot') setStageView('full');
-                              }}
-                              aria-label={shot.approved ? `${shotStatusTitle(shot)} · Locked` : shotStatusTitle(shot)}
-                            >
-                              <span className={`video-micro-ball is-${visualStatus}`} aria-hidden="true" />
-                              <span className="video-rail-shot-num">{String(shot.index + 1).padStart(2, '0')}</span>
-                            </button>
-                          </Tooltip>
-                        );
-                      })}
-                      <div ref={railPlayheadRef} className="video-playhead" aria-hidden="true" />
-                    </div>
                   )}
 
-                  {/* Track 4: Active Section Filmstrip (Paginated so any Director shot count fits with ZERO scroll) */}
-                  {hasPlan && selectedSection ? (
-                    <div className="video-filmstrip-wrap">
-                      <div className="video-filmstrip-head">
-                        <div className="video-filmstrip-title">
-                          <strong>{selectedSection.label}</strong>
-                          <span className="video-dim">
-                            {formatTime(selectedSection.startSec)}–{formatTime(selectedSection.endSec)}
-                          </span>
-                          {sectionTagBadge(selectedSection.label, selectedSection.tags) && (
-                            <span className="video-tag-chip">
-                              [{sectionTagBadge(selectedSection.label, selectedSection.tags)}]
-                            </span>
-                          )}
-                          {filmstripPageCount > 1 && (
-                            <div className="video-pager">
-                              <button
-                                type="button"
-                                className="video-icon-btn"
-                                disabled={clampedFilmstripPage === 0}
-                                onClick={() => setFilmstripPage(Math.max(0, clampedFilmstripPage - 1))}
-                                aria-label="Previous section shots"
-                              >
-                                <ChevronLeft size={12} />
-                              </button>
-                              <span className="video-dim">
-                                {clampedFilmstripPage + 1}/{filmstripPageCount}
-                              </span>
-                              <button
-                                type="button"
-                                className="video-icon-btn"
-                                disabled={clampedFilmstripPage >= filmstripPageCount - 1}
-                                onClick={() => setFilmstripPage(Math.min(filmstripPageCount - 1, clampedFilmstripPage + 1))}
-                                aria-label="Next section shots"
-                              >
-                                <ChevronRight size={12} />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                        <div className="video-filmstrip-actions">
-                          {unsketchedInSection > 0 && (
-                            <Tooltip
-                              title={`Sketch Section (${unsketchedInSection})`}
-                              description={`Generate opening frames for ${selectedSection.label}`}
-                            >
-                              <button
-                                type="button"
-                                className="video-mini-btn"
-                                disabled={isSketchingAll}
-                                onClick={() => void handleSketchSection(selectedSection.id)}
-                                aria-label={`Sketch ${unsketchedInSection} shots in ${selectedSection.label}`}
-                              >
-                                <ImageIcon size={12} />
-                                <span className="video-btn-label">Sketch</span>
-                                <span className="video-btn-count">{unsketchedInSection}</span>
-                              </button>
-                            </Tooltip>
-                          )}
-                          <Tooltip
-                            title={`Render ${selectedSection.label}`}
-                            description="Render all unlocked shots in this section"
-                          >
-                            <button
-                              type="button"
-                              className="video-mini-btn"
-                              disabled={isPlanningFresh}
-                              onClick={() => void handleRender({ sectionId: selectedSection.id })}
-                              aria-label={`Render ${selectedSection.label}`}
-                            >
-                              <Clapperboard size={12} />
-                              <span className="video-btn-label">Render</span>
-                            </button>
-                          </Tooltip>
-                          <Tooltip title="Storyboard View" description="Open section script & storyboard grid">
-                            <button
-                              type="button"
-                              className="video-mini-btn"
-                              onClick={() => setCenterView('storyboard')}
-                              aria-label="Open storyboard view"
-                            >
-                              <Layers size={12} />
-                              <span className="video-btn-label">Board</span>
-                            </button>
-                          </Tooltip>
-                        </div>
-                      </div>
-
-                      <div
-                        className="video-filmstrip-grid"
-                        style={{ gridTemplateColumns: `repeat(${Math.max(1, pagedFilmstripShots.length)}, minmax(0, 1fr))` }}
+                  {runningOpsCount > 0 && (
+                    <Tooltip
+                      title={runningOpsCount > 1 ? `Stop All (${runningOpsCount})` : 'Stop Active Task'}
+                      description="Cancel all running operations"
+                    >
+                      <button
+                        type="button"
+                        className="video-stop-btn"
+                        onClick={() => void handleStopPipeline()}
+                        aria-label="Stop running tasks"
                       >
-                        {pagedFilmstripShots.map((shot) => {
-                          const active = selectedShot?.id === shot.id;
-                          const isPlayingHere = playing && stageView === 'full' && deckVisual.activeShotId === shot.id;
-                          const isSketching = sketchingIds.includes(shot.id) || busyFrames.has(`${shot.id}:start`);
-                          const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
-                          return (
-                            <Tooltip key={shot.id} title={shotStatusTitle(shot)}>
-                              <div
-                                role="button"
-                                tabIndex={0}
-                                className={`video-strip-card ${active ? 'is-active' : ''} ${isPlayingHere ? 'is-playing' : ''} is-${visualStatus}`}
-                                onClick={() => selectShot(shot)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' || e.key === ' ') {
-                                    e.preventDefault();
-                                    selectShot(shot);
-                                  }
-                                }}
-                              >
-                                <div className="video-strip-thumb">
-                                  {shot.startFrame?.url ? (
-                                    <img src={shot.startFrame.url} alt="" className="video-strip-img" />
-                                  ) : shot.clipUrl ? (
-                                    <video
-                                      src={`${shot.clipUrl}#t=0.5`}
-                                      muted
-                                      playsInline
-                                      preload="metadata"
-                                      className="video-strip-img"
-                                    />
-                                  ) : isSketching ? (
-                                    <div className="video-shimmer">
-                                      <Loader2 size={14} className="video-spin" />
-                                    </div>
-                                  ) : (
-                                    <div className="video-strip-empty">
-                                      <span>{String(shot.index + 1).padStart(2, '0')}</span>
-                                    </div>
-                                  )}
-                                  <span className="video-strip-num">{String(shot.index + 1).padStart(2, '0')}</span>
-                                  <span className="video-strip-dur">{(shot.endSec - shot.startSec).toFixed(1)}s</span>
-                                  {shot.approved && (
-                                    <Tooltip title="Locked shot">
-                                      <span className="video-strip-lock">
-                                        <Lock size={9} aria-hidden="true" />
-                                      </span>
-                                    </Tooltip>
-                                  )}
-                                  {shot.lipSync && (
-                                    <Tooltip title="Lip-synced vocals">
-                                      <span className="video-strip-sync">
-                                        <Mic size={10} aria-hidden="true" />
-                                      </span>
-                                    </Tooltip>
-                                  )}
-                                  <span className={`video-strip-dot is-${visualStatus}`} aria-hidden="true" />
-                                  {visualStatus === 'failed' && !busyShotIds.has(shot.id) && (
-                                    <Tooltip title="Retry failed shot" description={shot.error || undefined}>
-                                      <button
-                                        type="button"
-                                        className="video-strip-retry"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          void handleRender({ shotId: shot.id });
-                                        }}
-                                        aria-label={`Retry Shot ${String(shot.index + 1).padStart(2, '0')}`}
-                                      >
-                                        <RefreshCw size={10} />
-                                      </button>
-                                    </Tooltip>
-                                  )}
-                                </div>
-                                <span className="video-strip-caption">
-                                  {visualStatus === 'failed' && shot.error ? shot.error : shot.prompt || 'Waiting for direction…'}
-                                </span>
-                              </div>
-                            </Tooltip>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="video-idle-strip">
-                      <span>Click Plan Storyboard above or describe a visual concept in the Director panel to map every section.</span>
-                    </div>
+                        <Square size={11} aria-hidden="true" />
+                        <span className="video-hero-label">Stop</span>
+                        {runningOpsCount > 1 && <span className="video-btn-count">{runningOpsCount}</span>}
+                      </button>
+                    </Tooltip>
                   )}
-                </section>
-              </div>
-            )}
 
-            {/* VIEW B: STORYBOARD — Readable Section-by-Section Scripts, Lyrics & Sketches */}
-            {centerView === 'storyboard' && (
-              <div className="video-storyboard-view" role="tabpanel" aria-labelledby={`${baseId}-tab-storyboard`}>
-                {!hasPlan ? (
-                  <div className="video-center-state">
-                    <span>No storyboard yet.</span>
+                  {downloadableUrl && (
+                    <Tooltip title="Download MP4" description="Download assembled video with master audio">
+                      <button
+                        type="button"
+                        className="video-icon-btn video-download-btn video-toolbar-secondary"
+                        disabled={downloadingKey !== null}
+                        onClick={() => void handleDownload()}
+                        aria-label="Download MP4"
+                      >
+                        {downloadingKey === 'master' ? <Loader2 size={13} className="video-spin" /> : <Download size={13} />}
+                      </button>
+                    </Tooltip>
+                  )}
+
+                  <Tooltip title="Discard Draft" description="Clear storyboard and start fresh">
                     <button
                       type="button"
-                      className="video-primary-btn"
-                      disabled={isPlanningFresh}
-                      onClick={() => void handlePlanSubmit()}
+                      className="video-icon-btn is-danger video-toolbar-secondary"
+                      disabled={busySaving}
+                      onClick={() => setDiscardConfirmOpen(true)}
+                      aria-label="Discard draft"
                     >
-                      <Sparkles size={13} />
-                      <span>Plan Storyboard</span>
+                      <Trash2 size={13} />
                     </button>
-                  </div>
-                ) : (
-                  <>
-                    {/* Progressive-disclosure Visual World summary (<details> keeps workspace clean) */}
-                    {wip?.plan?.bible.concept && (
-                      <details className="video-world-disclosure">
-                        <summary className="video-world-summary">
-                          <span className="video-world-label">Visual World</span>
-                          <span className="video-world-preview">{wip.plan.bible.concept}</span>
-                        </summary>
-                        <div className="video-world-grid">
-                          <div><strong>Look:</strong> {wip.plan.bible.look}</div>
-                          <div><strong>Palette:</strong> {wip.plan.bible.palette}</div>
-                          <div><strong>Lens:</strong> {wip.plan.bible.lens}</div>
-                          <div><strong>Lighting:</strong> {wip.plan.bible.lighting}</div>
+                  </Tooltip>
+                </>
+              )}
+
+              {hasOverflowActions && (
+                <button
+                  ref={overflowBtnRef}
+                  type="button"
+                  className="video-icon-btn video-overflow-btn"
+                  aria-haspopup="dialog"
+                  aria-expanded={overflowOpen}
+                  aria-label="More project actions"
+                  onClick={() => setOverflowOpen((prev) => !prev)}
+                >
+                  <MoreHorizontal size={15} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {activeWipError && (
+            <div className="alert alert-error video-wip-alert" role="alert">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span className="video-alert-body">{activeWipError}</span>
+              <button
+                type="button"
+                className="video-alert-dismiss"
+                onClick={() => setDismissedWipError(activeWipError)}
+                aria-label="Dismiss error"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          <div className="video-body">
+            {/* LEFT WORKSPACE: Player or Storyboard */}
+            <main className="video-main">
+              {/* VIEW A: PURE CINEMA PLAYER + FULL-SONG ALL-SCENES MICRO-BALL RAIL + ACTIVE FILMSTRIP */}
+              {centerView === 'player' && (
+                <div className="video-player-view" role="tabpanel" aria-labelledby={`${baseId}-tab-player`}>
+                  {/* Unobstructed 16:9 Stage with Double-Buffered Progressive Multi-Shot Playback */}
+                  <div className="video-stage-shell">
+                    <div
+                      className="video-stage-media"
+                      onClick={togglePlay}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={playing ? 'Pause video' : 'Play video'}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          togglePlay();
+                        }
+                      }}
+                    >
+                      {stageShot?.startFrame?.url ? (
+                        <img
+                          src={stageShot.startFrame.url}
+                          alt={stageShot.prompt || 'Opening sketch'}
+                          className="video-player-backdrop"
+                        />
+                      ) : (
+                        <div className="video-stage-empty">
+                          <img
+                            src={song.image || '/branding/mark.svg'}
+                            alt={song.title}
+                            className="video-stage-cover"
+                          />
+                          {!hasPlan && !isPlanning && (
+                            <div className="video-stage-cta">
+                              <span className="video-stage-cta-title">{song.title}</span>
+                              <span className="video-stage-cta-sub">
+                                {score ? `${score.bpm} BPM · ${score.sections?.length ?? 0} sections ready` : 'Analyzing track…'}
+                              </span>
+                            </div>
+                          )}
                         </div>
-                      </details>
-                    )}
+                      )}
 
-                    {/* Section Switcher Pills + Per-Section Actions */}
-                    <div className="video-sb-head">
-                      <div className="video-sb-sections" role="tablist" aria-label="Song Sections">
-                        {sections.map((sec) => {
-                          const active = selectedSection?.id === sec.id;
-                          return (
-                            <button
-                              key={sec.id}
-                              type="button"
-                              role="tab"
-                              aria-selected={active}
-                              className="video-sb-sec-pill"
-                              onClick={() => selectSection(sec, false)}
-                            >
-                              <span>{sec.label}</span>
-                              <span className="video-sb-sec-count">{sectionUnsketchedOrReadyLabel(sec)}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      {/* Double-Buffered Video Slots (Zero-Flicker Progressive Playback, Zero Overlays) */}
+                      <video
+                        ref={slotARef}
+                        playsInline
+                        muted
+                        preload="auto"
+                        data-active="false"
+                        className="video-player-slot"
+                      />
+                      <video
+                        ref={slotBRef}
+                        playsInline
+                        muted
+                        preload="auto"
+                        data-active="false"
+                        className="video-player-slot"
+                      />
+                    </div>
 
-                      {selectedSection && (
-                        <div className="video-sb-actions">
-                          {unsketchedInSection > 0 && (
+                    {/* Clean Attached Bottom Player Bar */}
+                    <div className="video-player-bar">
+                      <div className="video-player-bar-left">
+                        {(readyCount > 0 || masterVideoUrl) && selectedShot?.clipUrl && (
+                          <div className="video-source-toggle" role="group" aria-label="Playback Source">
                             <Tooltip
-                              title={`Sketch Section (${unsketchedInSection})`}
-                              description={`Sketch missing frames in ${selectedSection.label}`}
+                              title={allShotsReady && masterVideoUrl ? 'Full Video' : 'Live Preview'}
+                              description="Play full song timeline"
                             >
                               <button
                                 type="button"
-                                className="video-mini-btn"
-                                disabled={isSketchingAll}
-                                onClick={() => void handleSketchSection(selectedSection.id)}
-                                aria-label={`Sketch ${unsketchedInSection} missing frames`}
+                                className="video-seg-btn"
+                                aria-pressed={stageView === 'full'}
+                                onClick={() => setStageView('full')}
                               >
-                                <ImageIcon size={12} />
-                                <span className="video-btn-label">Sketch</span>
-                                <span className="video-btn-count">{unsketchedInSection}</span>
+                                <Layers size={11} aria-hidden="true" />
+                                <span>{allShotsReady && masterVideoUrl ? 'Full' : 'Mix'}</span>
                               </button>
                             </Tooltip>
-                          )}
-                          <Tooltip
-                            title={`Render ${selectedSection.label}`}
-                            description="Render unlocked shots in this section"
-                          >
-                            <button
-                              type="button"
-                              className="video-mini-btn"
-                              disabled={isPlanningFresh}
-                              onClick={() => void handleRender({ sectionId: selectedSection.id })}
-                              aria-label={`Render ${selectedSection.label}`}
+                            <Tooltip
+                              title={`Shot ${String(selectedShot.index + 1).padStart(2, '0')}`}
+                              description="Preview selected shot only"
                             >
-                              <Clapperboard size={12} />
-                              <span className="video-btn-label">Render</span>
-                            </button>
-                          </Tooltip>
-                          <Tooltip
-                            title={`Re-plan ${selectedSection.label}`}
-                            description="Re-imagine shots for this section"
-                          >
-                            <button
-                              type="button"
-                              className="video-mini-btn"
-                              disabled={isPlanning}
-                              onClick={() =>
-                                void handlePlanSubmit(
-                                  `Re-imagine ${selectedSection.label} with fresh shots matching its music and tags.`,
-                                  'section',
-                                  selectedSection.id
-                                )
-                              }
-                              aria-label={`Re-plan ${selectedSection.label}`}
-                            >
-                              <RefreshCw size={12} />
-                              <span className="video-btn-label">Re-plan</span>
-                            </button>
-                          </Tooltip>
-                        </div>
-                      )}
-                    </div>
+                              <button
+                                type="button"
+                                className="video-seg-btn"
+                                aria-pressed={stageView === 'shot'}
+                                onClick={() => {
+                                  setStageView('shot');
+                                  seekTo(selectedShot.startSec);
+                                }}
+                              >
+                                <Clapperboard size={11} aria-hidden="true" />
+                                <span>#{String(selectedShot.index + 1).padStart(2, '0')}</span>
+                              </button>
+                            </Tooltip>
+                          </div>
+                        )}
 
-                    {/* Section Note & Pagination (keeps zero internal vertical scrolling!) */}
-                    {selectedSection && (
-                      <div className="video-sb-subbar">
-                        <span className="video-sb-note">
-                          <strong>{selectedSection.label}</strong> · {formatTime(selectedSection.startSec)}–{formatTime(selectedSection.endSec)}
-                          {selectedSection.notes ? ` — ${selectedSection.notes}` : ''}
-                        </span>
-                        {storyboardPageCount > 1 && (
-                          <div className="video-pager">
-                            <button
-                              type="button"
-                              className="video-icon-btn"
-                              disabled={clampedStoryboardPage === 0}
-                              onClick={() => setStoryboardPage(Math.max(0, clampedStoryboardPage - 1))}
-                              aria-label="Previous shots"
-                            >
-                              <ChevronLeft size={13} />
-                            </button>
-                            <span className="video-dim">
-                              {clampedStoryboardPage + 1}/{storyboardPageCount}
+                        {stageShot && renderTakePills(stageShot, false)}
+
+                        {stageShot && (
+                          <div className="video-player-meta">
+                            <span
+                              className={`video-micro-ball is-${stageShot.clipUrl && stageShot.status === 'draft' ? 'ready' : stageShot.status}`}
+                              aria-hidden="true"
+                            />
+                            <span className="video-shot-code">
+                              {stageSection?.label ?? 'Section'} · Shot {String(stageShot.index + 1).padStart(2, '0')}
                             </span>
-                            <button
-                              type="button"
-                              className="video-icon-btn"
-                              disabled={clampedStoryboardPage >= storyboardPageCount - 1}
-                              onClick={() => setStoryboardPage(Math.min(storyboardPageCount - 1, clampedStoryboardPage + 1))}
-                              aria-label="Next shots"
-                            >
-                              <ChevronRight size={13} />
-                            </button>
+                            <span className="video-shot-compact-pill">
+                              S{String(stageShot.index + 1).padStart(2, '0')} · {formatTime(stageShot.startSec)}
+                            </span>
+                            <span className="video-shot-span">
+                              {formatClock(stageShot.startSec)}–{formatClock(stageShot.endSec)}
+                            </span>
+                            {stageShot.lipSync && (
+                              <span className="video-sync-chip">
+                                <Mic size={10} /> SYNC
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
-                    )}
 
-                    {/* Clean 3-Column Shot Card Grid — readable scripts, lyrics, lip-sync & sketches */}
-                    <div className="video-sb-grid">
-                      {pagedSectionShots.map((shot) => {
-                        const active = selectedShot?.id === shot.id;
-                        const isSketching = sketchingIds.includes(shot.id) || busyFrames.has(`${shot.id}:start`);
-                        const isShotBusy = busyShotIds.has(shot.id);
-                        const lyrics = shotLyricSummary(shot);
-                        return (
-                          <article
-                            key={shot.id}
-                            className={`video-sb-card ${active ? 'is-active' : ''}`}
-                            onClick={() => selectShot(shot)}
-                          >
-                            <div className="video-sb-media">
-                              {shot.clipUrl ? (
-                                <video
-                                  src={shot.startFrame?.url ? shot.clipUrl : `${shot.clipUrl}#t=0.5`}
-                                  poster={shot.startFrame?.url}
-                                  muted
-                                  playsInline
-                                  preload="metadata"
-                                  className="video-sb-img"
-                                />
-                              ) : shot.startFrame?.url ? (
-                                <img src={shot.startFrame.url} alt={shot.prompt} className="video-sb-img" />
-                              ) : isSketching ? (
-                                <div className="video-shimmer">
-                                  <Loader2 size={16} className="video-spin" />
-                                  <span>Sketching frame…</span>
-                                </div>
-                              ) : (
-                                <div className="video-sb-placeholder">
-                                  <button
-                                    type="button"
-                                    className="video-mini-btn"
-                                    disabled={isSketching}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleGenerateFrame(shot, 'start', false);
-                                    }}
-                                  >
-                                    <ImageIcon size={12} />
-                                    <span>Sketch Frame</span>
-                                  </button>
-                                </div>
-                              )}
-
-                              <div className="video-sb-badges">
-                                <span className="video-sb-id">SHOT {String(shot.index + 1).padStart(2, '0')}</span>
-                                <span className="video-sb-time">
-                                  {formatClock(shot.startSec)}–{formatClock(shot.endSec)}
-                                </span>
-                                {shot.lipSync && (
-                                  <span className="video-sync-chip">
-                                    <Mic size={10} /> SYNC
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-
-                            <div className="video-sb-body">
-                              {lyrics && <p className="video-sb-lyrics">“{lyrics}”</p>}
-                              <p className="video-sb-prompt">{shot.prompt || 'Direction pending…'}</p>
-                              <div className="video-sb-meta-row">
-                                <span className="video-sb-chip">{transitionLabel(shot.transition)}</span>
-                                <Tooltip title={shot.error || (shot.status === 'failed' ? 'Render failed' : 'Shot status')}>
-                                  <span
-                                    className={`video-sb-status is-${shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status}`}
-                                  >
-                                    <span
-                                      className={`video-micro-ball is-${shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status}`}
-                                      aria-hidden="true"
-                                    />
-                                    <span>
-                                      {shot.status === 'failed'
-                                        ? 'Failed'
-                                        : shot.status === 'rendering' || shot.status === 'checking'
-                                          ? 'Rendering'
-                                          : shot.status === 'queued'
-                                            ? 'Queued'
-                                            : shot.clipUrl
-                                              ? 'Ready'
-                                              : shot.startFrame?.url
-                                                ? 'Sketched'
-                                                : 'Script'}
-                                    </span>
-                                  </span>
-                                </Tooltip>
-                              </div>
-                              <div className="video-sb-card-actions" onClick={(e) => e.stopPropagation()}>
-                                <Tooltip title={shot.startFrame?.url ? 'Re-sketch Frame' : 'Sketch Frame'}>
-                                  <button
-                                    type="button"
-                                    className="video-mini-btn"
-                                    disabled={isSketching}
-                                    onClick={() => void handleGenerateFrame(shot, 'start', false)}
-                                    aria-label={shot.startFrame?.url ? 'Re-sketch Frame' : 'Sketch Frame'}
-                                  >
-                                    {isSketching ? <Loader2 size={11} className="video-spin" /> : <ImageIcon size={11} />}
-                                    <span className="video-btn-label">{shot.startFrame?.url ? 'Redo' : 'Sketch'}</span>
-                                  </button>
-                                </Tooltip>
-                                <Tooltip title="Edit Shot">
-                                  <button
-                                    type="button"
-                                    className="video-mini-btn"
-                                    onClick={() => selectShot(shot, true)}
-                                    aria-label="Edit Shot"
-                                  >
-                                    <Sliders size={11} />
-                                    <span className="video-btn-label">Edit</span>
-                                  </button>
-                                </Tooltip>
-                                <Tooltip title={shot.clipUrl ? 'Re-render Shot' : 'Render Shot'}>
-                                  <button
-                                    type="button"
-                                    className="video-mini-btn"
-                                    disabled={isShotBusy}
-                                    onClick={() => void handleRender({ shotId: shot.id })}
-                                    aria-label={shot.clipUrl ? 'Re-render Shot' : 'Render Shot'}
-                                  >
-                                    {isShotBusy ? <Loader2 size={11} className="video-spin" /> : <Clapperboard size={11} />}
-                                    <span className="video-btn-label">
-                                      {isShotBusy ? (shot.status === 'queued' ? 'Queued' : 'Busy') : shot.clipUrl ? 'Redo' : 'Render'}
-                                    </span>
-                                  </button>
-                                </Tooltip>
-                              </div>
-                            </div>
-                          </article>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-          </main>
-
-          {/* RIGHT STUDIO RAIL: Director Chat & Activity | Edit Shot | References */}
-          <aside className="video-rail" aria-label="Director & Shot Inspector">
-            <div className="video-rail-tabs" role="tablist" aria-label="Studio Panels">
-              <button
-                type="button"
-                role="tab"
-                id={`${baseId}-rail-director`}
-                aria-selected={railTab === 'director'}
-                className="video-rail-tab"
-                onClick={() => setRailTab('director')}
-              >
-                <Sparkles size={13} aria-hidden="true" />
-                <span>Director</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                id={`${baseId}-rail-shot`}
-                aria-selected={railTab === 'shot'}
-                className="video-rail-tab"
-                onClick={() => setRailTab('shot')}
-              >
-                <Sliders size={13} aria-hidden="true" />
-                <span>Edit Shot</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                id={`${baseId}-rail-refs`}
-                aria-selected={railTab === 'refs'}
-                className="video-rail-tab"
-                onClick={() => setRailTab('refs')}
-              >
-                <ImageIcon size={13} aria-hidden="true" />
-                <span>Refs ({wip?.plan?.bible.assets.length ?? 0}/6)</span>
-              </button>
-            </div>
-
-            {/* RAIL TAB 1: DIRECTOR (Live Transparent Progress + Chat) */}
-            {railTab === 'director' && (
-              <div className="video-rail-panel" role="tabpanel" aria-labelledby={`${baseId}-rail-director`}>
-                {/* Live Concurrent Activity Queue Card — capped at 4 rows for zero scroll */}
-                {(ops.length > 0 || steps.length > 0) && (
-                  <div className={`video-activity-card ${hasRunningPipeline ? 'is-live' : ''}`}>
-                    <div className="video-activity-head">
-                      <span className="video-activity-title">
-                        {hasRunningPipeline ? (
-                          <>
-                            <Loader2 size={12} className="video-spin" />
-                            <span>
-                              {runningOpsCount > 1 ? `${runningOpsCount} Tasks` : 'Working'} · {formatTime(elapsedSec)}
-                            </span>
-                          </>
-                        ) : ops.some((o) => o.status === 'error') || steps.some((st) => st.status === 'error') ? (
-                          <>
-                            <X size={12} />
-                            <span>
-                              {ops.some((o) => o.detail === 'Stopped') ? 'Stopped' : 'Attention'}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <Check size={12} />
-                            <span>Completed</span>
-                          </>
+                      <div className="video-player-bar-right">
+                        {failedCount > 0 && (
+                          <Tooltip title={`Retry Failed (${failedCount})`} description="Re-render failed shots">
+                            <button
+                              type="button"
+                              className="video-mini-btn video-retry-btn"
+                              onClick={() => void handleRender({ onlyUnrendered: true })}
+                              aria-label={`Retry ${failedCount} failed shots`}
+                            >
+                              <RefreshCw size={12} />
+                              <span className="video-btn-label">Retry</span>
+                              <span className="video-btn-count">{failedCount}</span>
+                            </button>
+                          </Tooltip>
                         )}
-                      </span>
-                      {hasRunningPipeline ? (
-                        <button
-                          type="button"
-                          className="video-stop-btn"
-                          onClick={() => void handleStopPipeline()}
-                        >
-                          <Square size={11} />
-                          <span>{runningOpsCount > 1 ? 'Stop all' : 'Stop'}</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="video-clear-btn"
-                          onClick={() => {
-                            setOps([]);
-                            setSteps([]);
-                            setThoughtStream('');
-                          }}
-                          aria-label="Dismiss activity log"
-                        >
-                          <X size={12} />
-                        </button>
-                      )}
-                    </div>
-
-                    {ops.length > 0 && !(ops.length === 1 && (ops[0].type === 'plan' || ops[0].type === 'assemble') && steps.length > 0) ? (
-                      <ul className="video-step-list">
-                        {ops.slice(0, 4).map((op) => (
-                          <li key={op.id} className={`video-step-row is-${op.status}`}>
-                            {op.status === 'running' ? (
-                              <Loader2 size={11} className="video-spin" />
-                            ) : op.status === 'done' ? (
-                              <Check size={11} />
-                            ) : (
-                              <X size={11} />
-                            )}
-                            <span className="video-step-label">{op.label}</span>
-                            {op.detail && <span className="video-step-detail">{op.detail}</span>}
-                            {op.status === 'running' && (
-                              <Tooltip title={`Stop ${op.label}`}>
-                                <button
-                                  type="button"
-                                  className="video-op-cancel"
-                                  onClick={() => void handleCancelOp(op)}
-                                  aria-label={`Stop ${op.label}`}
-                                >
-                                  <X size={10} />
-                                </button>
-                              </Tooltip>
-                            )}
-                          </li>
-                        ))}
-                        {ops.length > 4 && (
-                          <li className="video-step-row video-step-overflow">
-                            <span>+{ops.length - 4} more in queue</span>
-                          </li>
-                        )}
-                      </ul>
-                    ) : (
-                      <ul className="video-step-list">
-                        {steps.slice(0, 4).map((st) => (
-                          <li key={st.id} className={`video-step-row is-${st.status}`}>
-                            {st.status === 'running' ? (
-                              <Loader2 size={11} className="video-spin" />
-                            ) : st.status === 'done' ? (
-                              <Check size={11} />
-                            ) : (
-                              <X size={11} />
-                            )}
-                            <span className="video-step-label">{st.label}</span>
-                            {st.detail && <span className="video-step-detail">{st.detail}</span>}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-
-                    {isPlanning && sections.length > 0 && (
-                      <div className="video-sec-pills-live">
-                        {sections.map((sec) => {
-                          const done = completedSectionIds.includes(sec.id) || sec.shots.some((sh) => Boolean(sh.prompt));
-                          return (
-                            <span key={sec.id} className={`video-sec-live-pill ${done ? 'is-done' : ''}`}>
-                              {sec.label}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {thoughtStream && (
-                      <details className="video-thought-box">
-                        <summary>Director notes</summary>
-                        <p>{thoughtStream}</p>
-                      </details>
-                    )}
-                  </div>
-                )}
-
-                {/* Editor EDL Summary Card (shown once master video has been mounted) */}
-                {wip?.edl?.summary && !hasRunningPipeline && (
-                  <div className={`video-edl-card ${isAssemblyStale ? 'is-stale' : ''}`}>
-                    <div className="video-edl-head">
-                      <span className="video-edl-badge">
-                        <Film size={11} aria-hidden="true" />
-                        <span>Producer · Cut #{wip.edl.rev}</span>
-                      </span>
-                      {isAssemblyStale && <span className="video-edl-stale">Changes pending</span>}
-                    </div>
-                    <p className="video-edl-summary">{cleanMessage(wip.edl.summary)}</p>
-                  </div>
-                )}
-
-                {/* Clean Scrollable Chat History (app .scrollable convention) */}
-                <div ref={chatBodyRef} className="video-chat-body scrollable" aria-live="polite">
-                  {allMessages.length === 0 ? (
-                    <div className="video-chat-empty">
-                      <strong>Direct your music video</strong>
-                      <p>
-                        Describe a visual concept, mood, or story below — or click Plan Storyboard to pitch beat-locked scenes and opening sketches across every section.
-                      </p>
-                    </div>
-                  ) : (
-                    allMessages.map((m) => (
-                      <div key={m.id} className={`video-msg is-${m.role}`}>
-                        <span className="video-msg-role">{m.role === 'user' ? 'You' : 'Director'}</span>
-                        <p className="video-msg-text">{cleanMessage(m.text)}</p>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                {/* Unmistakable Chat Composer */}
-                <form
-                  className="video-chat-composer"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const fd = new FormData(e.currentTarget);
-                    const raw = String(fd.get('direction') ?? chatInput);
-                    void handlePlanSubmit(raw);
-                  }}
-                >
-                  {hasPlan && (
-                    <div className="video-scope-row" role="group" aria-label="Chat Target">
-                      <span className="video-scope-label">Target:</span>
-                      <button
-                        type="button"
-                        className="video-seg-btn"
-                        aria-pressed={scope === 'song'}
-                        onClick={() => setScope('song')}
-                      >
-                        Whole Song
-                      </button>
-                      {selectedSection && (
-                        <button
-                          type="button"
-                          className="video-seg-btn"
-                          aria-pressed={scope === 'section'}
-                          onClick={() => setScope('section')}
-                        >
-                          {selectedSection.label}
-                        </button>
-                      )}
-                      {selectedShot && (
-                        <button
-                          type="button"
-                          className="video-seg-btn"
-                          aria-pressed={scope === 'shot'}
-                          onClick={() => setScope('shot')}
-                        >
-                          Shot {String(selectedShot.index + 1).padStart(2, '0')}
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="video-composer-row">
-                    <textarea
-                      name="direction"
-                      rows={2}
-                      className="video-textarea"
-                      value={chatInput}
-                      disabled={isPlanningFresh}
-                      onChange={(e) => setChatInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                          void handlePlanSubmit(e.currentTarget.value);
-                        }
-                      }}
-                      placeholder={
-                        hasPlan
-                          ? `Chat with Director about ${
-                              scope === 'shot' && selectedShot
-                                ? `Shot ${String(selectedShot.index + 1).padStart(2, '0')}`
-                                : scope === 'section' && selectedSection
-                                  ? selectedSection.label
-                                  : 'this song'
-                            }…`
-                          : 'Describe a style, setting, or story (optional)…'
-                      }
-                    />
-                    <Tooltip title={hasPlan ? 'Send to Director' : 'Plan Storyboard'} shortcut="Enter">
-                      <button
-                        type="submit"
-                        className="video-send-btn"
-                        disabled={isPlanningFresh}
-                        aria-label={hasPlan ? 'Send message to Director' : 'Plan Storyboard'}
-                      >
-                        {isPlanning ? (
-                          <Loader2 size={14} className="video-spin" />
-                        ) : hasPlan ? (
-                          <Send size={14} />
-                        ) : (
-                          <Sparkles size={14} />
-                        )}
-                      </button>
-                    </Tooltip>
-                  </div>
-                </form>
-              </div>
-            )}
-
-            {/* RAIL TAB 2: EDIT SHOT (Plain-English Single-Shot Editor + Lip-Sync) */}
-            {railTab === 'shot' && (
-              <div className="video-rail-panel" role="tabpanel" aria-labelledby={`${baseId}-rail-shot`}>
-                {selectedShot ? (
-                  <div className="video-inspector">
-                    <div className="video-inspector-head">
-                      <div className="video-inspector-title">
-                        <strong className="video-shot-code">
-                          Shot {String(selectedShot.index + 1).padStart(2, '0')}
-                        </strong>
-                        <span className="video-dim">
-                          {' '}· {(selectedShot.endSec - selectedShot.startSec).toFixed(2)}s
-                        </span>
-                      </div>
-                      <div className="video-inspector-actions">
-                        <Tooltip
-                          title={selectedShot.approved ? 'Unlock Shot' : 'Lock Shot'}
-                          description={
-                            selectedShot.approved
-                              ? 'Allow batch renders and Producer to modify this shot'
-                              : 'Keep this shot intact during batch renders and assembly'
-                          }
-                        >
-                          <button
-                            type="button"
-                            className={`video-icon-btn video-lock-btn ${selectedShot.approved ? 'is-locked' : ''}`}
-                            aria-pressed={Boolean(selectedShot.approved)}
-                            aria-label={selectedShot.approved ? 'Unlock shot' : 'Lock shot'}
-                            onClick={() =>
-                              void handleShotPatch(selectedShot.id, { approved: !selectedShot.approved })
-                            }
-                          >
-                            {selectedShot.approved ? <Lock size={11} /> : <Unlock size={11} />}
-                          </button>
-                        </Tooltip>
-                        <Tooltip title="Split at Playhead (S)" description="Split this shot at playhead or midpoint">
-                          <button
-                            type="button"
-                            className="video-icon-btn"
-                            disabled={busyShotIds.has(selectedShot.id) || selectedShot.endSec - selectedShot.startSec < 1.7}
-                            onClick={() => handleSplitShot(selectedShot)}
-                            aria-label="Split shot at playhead"
-                          >
-                            <Scissors size={11} />
-                          </button>
-                        </Tooltip>
-                        {(() => {
-                          const pos = sectionShots.findIndex((s) => s.id === selectedShot.id);
-                          const nextInSec = pos >= 0 ? sectionShots[pos + 1] : undefined;
-                          const canMerge = Boolean(
-                            nextInSec &&
-                              !busyShotIds.has(nextInSec.id) &&
-                              nextInSec.endSec - selectedShot.startSec <= 15.0
-                          );
-                          return (
-                            <>
-                              <Tooltip title="Merge Next" description="Merge with the next shot in this section">
-                                <button
-                                  type="button"
-                                  className="video-icon-btn"
-                                  disabled={busyShotIds.has(selectedShot.id) || !canMerge}
-                                  onClick={() => void handleShotPatch(selectedShot.id, { mergeWithNext: true })}
-                                  aria-label="Merge with next shot"
-                                >
-                                  <Merge size={11} />
-                                </button>
-                              </Tooltip>
-                              <Tooltip title="Delete Shot" description="Remove shot and extend adjacent shot">
-                                <button
-                                  type="button"
-                                  className="video-icon-btn"
-                                  disabled={busyShotIds.has(selectedShot.id) || sectionShots.length <= 1}
-                                  onClick={() => void handleShotPatch(selectedShot.id, { delete: true })}
-                                  aria-label="Delete shot"
-                                >
-                                  <Trash2 size={11} />
-                                </button>
-                              </Tooltip>
-                            </>
-                          );
-                        })()}
-                        {selectedShot.clipUrl && (
+                        {stageShot?.clipUrl && railTab !== 'shot' && (
                           <Tooltip
-                            title={`Download Shot ${String(selectedShot.index + 1).padStart(2, '0')}`}
-                            description="Download active take as MP4"
+                            title={`Download Shot ${String(stageShot.index + 1).padStart(2, '0')}`}
+                            description="Download this shot's rendered MP4 clip"
                           >
                             <button
                               type="button"
                               className="video-icon-btn"
                               disabled={downloadingKey !== null}
-                              onClick={() => void handleDownloadShot(selectedShot)}
-                              aria-label={`Download Shot ${String(selectedShot.index + 1).padStart(2, '0')} MP4`}
+                              onClick={() => void handleDownloadShot(stageShot)}
+                              aria-label={`Download Shot ${String(stageShot.index + 1).padStart(2, '0')} MP4`}
                             >
-                              {downloadingKey === selectedShot.id ? (
-                                <Loader2 size={11} className="video-spin" />
+                              {downloadingKey === stageShot.id ? (
+                                <Loader2 size={12} className="video-spin" />
                               ) : (
-                                <Download size={11} />
+                                <Download size={12} />
                               )}
                             </button>
                           </Tooltip>
                         )}
-                        <Tooltip
-                          title={selectedShot.clipUrl ? 'Redo Shot' : 'Render Shot'}
-                          description="Render this shot clip"
-                        >
+                        {selectedShot && (
+                          <Tooltip title="Edit Shot" description="Open shot inspector">
+                            <button
+                              type="button"
+                              className="video-mini-btn"
+                              onClick={() => focusPane('shot')}
+                              aria-label="Edit selected shot"
+                            >
+                              <Sliders size={12} />
+                              <span className="video-btn-label">Edit</span>
+                            </button>
+                          </Tooltip>
+                        )}
+                        <Tooltip title="Expand Cinema" description="Open cinema viewer" shortcut="F">
                           <button
                             type="button"
-                            className="video-mini-btn"
-                            disabled={busyShotIds.has(selectedShot.id)}
-                            onClick={() => void handleRender({ shotId: selectedShot.id })}
-                            aria-label={selectedShot.clipUrl ? 'Redo shot' : 'Render shot'}
+                            className="video-mini-btn video-expand-btn"
+                            disabled={!hasExpandableVisual}
+                            onClick={() => setCinemaOpen(true)}
+                            aria-label="Expand video fullscreen"
                           >
-                            {busyShotIds.has(selectedShot.id) ? (
-                              <Loader2 size={11} className="video-spin" />
-                            ) : (
-                              <Clapperboard size={11} aria-hidden="true" />
-                            )}
-                            <span className="video-btn-label">
-                              {busyShotIds.has(selectedShot.id)
-                                ? selectedShot.status === 'queued'
-                                  ? 'Queued'
-                                  : 'Rendering'
-                                : selectedShot.clipUrl
-                                  ? 'Redo'
-                                  : 'Render'}
-                            </span>
+                            <Maximize2 size={12} />
+                            <span className="video-btn-label">Expand</span>
                           </button>
                         </Tooltip>
                       </div>
                     </div>
+                  </div>
 
-                    {/* Zero-Scroll 4-Tab Shot Inspector (Frames | Prompt | Timing | Edit) */}
-                    <div className="video-shot-subtabs" role="tablist" aria-label="Shot inspector sections">
-                      <Tooltip title="Frames & Refs" description="Start/end keyframes and attached references">
-                        <button
-                          type="button"
-                          role="tab"
-                          className="video-shot-subtab"
-                          aria-selected={shotTab === 'frames'}
-                          onClick={() => setShotTab('frames')}
-                          aria-label="Frames"
-                        >
-                          <ImageIcon size={12} aria-hidden="true" />
-                          <span className="video-shot-subtab-label">Frames</span>
-                        </button>
-                      </Tooltip>
-                      <Tooltip title="Prompt & Motion" description="Scene, camera, motion, and lip-sync cues">
-                        <button
-                          type="button"
-                          role="tab"
-                          className="video-shot-subtab"
-                          aria-selected={shotTab === 'prompt'}
-                          onClick={() => setShotTab('prompt')}
-                          aria-label="Prompt"
-                        >
-                          <AlignLeft size={12} aria-hidden="true" />
-                          <span className="video-shot-subtab-label">Prompt</span>
-                        </button>
-                      </Tooltip>
-                      <Tooltip title="Timing & Cut" description="Takes, trim-in, lip-sync nudge, transition & beat">
-                        <button
-                          type="button"
-                          role="tab"
-                          className="video-shot-subtab"
-                          aria-selected={shotTab === 'timing'}
-                          onClick={() => setShotTab('timing')}
-                          aria-label="Timing"
-                        >
-                          <Sliders size={12} aria-hidden="true" />
-                          <span className="video-shot-subtab-label">Timing</span>
-                        </button>
-                      </Tooltip>
-                      <Tooltip title="Clip Edit" description="Restyle, relight, or retake rendered clip">
-                        <button
-                          type="button"
-                          role="tab"
-                          className="video-shot-subtab"
-                          aria-selected={shotTab === 'edit'}
-                          onClick={() => setShotTab('edit')}
-                          aria-label="Edit"
-                        >
-                          <Wand2 size={12} aria-hidden="true" />
-                          <span className="video-shot-subtab-label">Edit</span>
-                        </button>
-                      </Tooltip>
+                  {/* 4-Track Synchronized DAW Timeline: Sections + Waveform + All-Scenes Rail + Active Section Filmstrip */}
+                  <section className="video-timeline" aria-label="Song Timeline">
+                    {/* Track 1: Clickable Song Sections with Section Status Micro-Balls */}
+                    <div className="video-track-sections">
+                      {!hasPlan && !score ? (
+                        <div className="video-sec-loading" aria-live="polite">
+                          Analyzing sections…
+                        </div>
+                      ) : (
+                        (hasPlan ? sections : score?.sections ?? []).map((sec) => {
+                          const pct = durationSec > 0 ? ((sec.endSec - sec.startSec) / durationSec) * 100 : 12.5;
+                          const active = selectedSection?.id === sec.id;
+                          const justDone = completedSectionIds.includes(sec.id);
+                          const secStatus = hasPlan ? sectionVisualStatus(sec as Section) : 'draft';
+                          return (
+                            <Tooltip
+                              key={sec.id}
+                              title={sec.label}
+                              description={`${formatTime(sec.startSec)}–${formatTime(sec.endSec)}`}
+                              style={{ width: `${pct}%`, display: 'flex' }}
+                            >
+                              <button
+                                type="button"
+                                className={`video-sec-tab ${active ? 'is-active' : ''} ${justDone ? 'is-done' : ''}`}
+                                style={{ width: '100%' }}
+                                aria-label={sec.label}
+                                onClick={() => {
+                                  if (hasPlan) {
+                                    selectSection(sec as Section, true);
+                                  } else {
+                                    seekTo(sec.startSec);
+                                  }
+                                }}
+                              >
+                                {hasPlan && <span className={`video-sec-ball is-${secStatus}`} aria-hidden="true" />}
+                                <span className="video-sec-tab-full">{sec.label}</span>
+                                <span className="video-sec-tab-short" aria-hidden="true">
+                                  {shortSectionCode(sec.label)}
+                                </span>
+                              </button>
+                            </Tooltip>
+                          );
+                        })
+                      )}
                     </div>
 
-                    {selectedShot.status === 'failed' && selectedShot.error && (
-                      <div className="video-shot-error-box">
-                        <span className="video-shot-error-msg">{selectedShot.error}</span>
-                        <button
-                          type="button"
-                          className="video-mini-btn video-retry-btn"
-                          disabled={busyShotIds.has(selectedShot.id)}
-                          onClick={() => void handleRender({ shotId: selectedShot.id })}
-                        >
-                          <RefreshCw size={11} />
-                          <span>Retry</span>
-                        </button>
+                    {/* Track 2: Master Waveform + Energy Shifts + Playhead (Pointer-Capture Drag Scrubbing) */}
+                    <div
+                      ref={timelineRef}
+                      className="video-wave-track"
+                      role="slider"
+                      tabIndex={0}
+                      aria-label="Timeline scrubber"
+                      aria-valuemin={0}
+                      aria-valuemax={Math.round(durationSec)}
+                      aria-valuenow={Math.round(displayTime)}
+                      aria-valuetext={formatClock(displayTime)}
+                      onPointerDown={(e) => handleScrubPointerDown(e, timelineRef)}
+                      onPointerMove={(e) => handleScrubPointerMove(e, timelineRef)}
+                      onPointerUp={handleScrubPointerUp}
+                      onPointerCancel={handleScrubPointerUp}
+                      onKeyDown={handleScrubKeyDown}
+                    >
+                      <Waveform
+                        audioUrl={song.url}
+                        height={isCompactViewport ? 30 : 46}
+                        interactive={false}
+                        showSelection={false}
+                        className="video-wave-canvas"
+                      />
+                      {score && durationSec > 0 && (
+                        <div className="video-markers" aria-hidden="true">
+                          {(score.segments ?? []).filter((t) => t > 0).map((segT, i) => (
+                            <span
+                              key={`seg-${i}`}
+                              className="video-shift-line is-drop"
+                              style={{ left: `${(segT / durationSec) * 100}%` }}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      <div ref={playheadRef} className="video-playhead" aria-hidden="true" />
+                    </div>
+
+                    {/* Track 3: Full-Song All-Scenes Rail (1:1 Locked Under Waveform across Desktop & Mobile) */}
+                    {hasPlan && shots.length > 0 && durationSec > 0 && (
+                      <div className="video-all-shots-rail" role="group" aria-label="All Song Scenes">
+                        {shots.map((shot) => {
+                          const pct = Math.max(0.6, ((shot.endSec - shot.startSec) / durationSec) * 100);
+                          const isPlayingHere = playing && stageView === 'full' && deckVisual.activeShotId === shot.id;
+                          const isSelectedHere = selectedShot?.id === shot.id;
+                          const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
+                          return (
+                            <Tooltip
+                              key={shot.id}
+                              title={shot.approved ? `${shotStatusTitle(shot)} · Locked` : shotStatusTitle(shot)}
+                              style={{ width: `${pct}%`, display: 'flex' }}
+                            >
+                              <button
+                                type="button"
+                                className={`video-rail-shot is-${visualStatus} ${shot.approved ? 'is-approved' : ''} ${shot.startFrame?.url ? 'has-sketch' : ''} ${isSelectedHere ? 'is-selected' : ''} ${isPlayingHere ? 'is-playing' : ''}`}
+                                style={{ width: '100%' }}
+                                onClick={() => {
+                                  selectShot(shot);
+                                  if (stageView === 'shot') setStageView('full');
+                                }}
+                                aria-label={shot.approved ? `${shotStatusTitle(shot)} · Locked` : shotStatusTitle(shot)}
+                              >
+                                <span className={`video-micro-ball is-${visualStatus}`} aria-hidden="true" />
+                                <span className="video-rail-shot-num">{String(shot.index + 1).padStart(2, '0')}</span>
+                              </button>
+                            </Tooltip>
+                          );
+                        })}
+                        <div ref={railPlayheadRef} className="video-playhead" aria-hidden="true" />
                       </div>
                     )}
 
-                    {/* SUBTAB 1: FRAMES & ATTACHED REFS */}
-                    {shotTab === 'frames' && (
-                      <div className="video-shot-pane">
-                        <div className="video-frames-row">
-                          {(['start', 'end'] as const).map((slot) => {
-                            const frame = slot === 'start' ? selectedShot.startFrame : selectedShot.endFrame;
-                            const slotKey = `${selectedShot.id}:${slot}`;
-                            const busy = busyFrames.has(slotKey) || (slot === 'start' && sketchingIds.includes(selectedShot.id));
-                            return (
-                              <div key={slot} className="video-frame-card">
-                                <div className="video-frame-box">
-                                  {frame?.url ? (
-                                    <img src={frame.url} alt={`${slot} keyframe`} className="video-frame-img" />
-                                  ) : (
-                                    <span className="video-frame-empty">
-                                      {slot === 'start' ? 'Start' : 'End'}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="video-frame-btns">
-                                  <Tooltip title={frame ? `Redo ${slot}` : `Sketch ${slot}`} description="Generate keyframe image">
-                                    <button
-                                      type="button"
-                                      className="video-mini-btn"
-                                      disabled={busy}
-                                      onClick={() => void handleGenerateFrame(selectedShot, slot, false)}
-                                      aria-label={frame ? `Redo ${slot} frame` : `Sketch ${slot} frame`}
-                                    >
-                                      {busy ? <Loader2 size={11} className="video-spin" /> : <Sparkles size={11} />}
-                                    </button>
-                                  </Tooltip>
-                                  {frame && (
-                                    <Tooltip title={`Edit ${slot}`} description="Edit lighting, pose, or props">
-                                      <button
-                                        type="button"
-                                        className={`video-mini-btn ${frameEditTarget === slot ? 'active' : ''}`}
-                                        disabled={busy}
-                                        onClick={() => {
-                                          setFrameEditTarget((cur) => (cur === slot ? null : slot));
-                                          setFrameEditInput('');
-                                        }}
-                                        aria-label={`Edit ${slot} frame`}
-                                      >
-                                        <Wand2 size={11} />
-                                      </button>
-                                    </Tooltip>
-                                  )}
-                                  <Tooltip title="Upload Image" description="Use a custom keyframe">
-                                    <button
-                                      type="button"
-                                      className="video-mini-btn"
-                                      disabled={busy}
-                                      onClick={() => triggerUpload(slot, selectedShot.id)}
-                                      aria-label={`Upload ${slot} frame`}
-                                    >
-                                      <Upload size={11} />
-                                    </button>
-                                  </Tooltip>
-                                </div>
+                    {/* Track 4: Active Section Filmstrip (Paginated; zero nested Tooltips; consolidated top-right badge cluster) */}
+                    {hasPlan && selectedSection ? (
+                      <div className="video-filmstrip-wrap">
+                        <div className="video-filmstrip-head">
+                          <div className="video-filmstrip-title">
+                            <strong>{selectedSection.label}</strong>
+                            <span className="video-dim">
+                              {formatTime(selectedSection.startSec)}–{formatTime(selectedSection.endSec)}
+                            </span>
+                            {sectionTagBadge(selectedSection.label, selectedSection.tags) && (
+                              <span className="video-tag-chip">
+                                [{sectionTagBadge(selectedSection.label, selectedSection.tags)}]
+                              </span>
+                            )}
+                            {filmstripPageCount > 1 && (
+                              <div className="video-pager">
+                                <Tooltip title="Previous page" description="Earlier shots in section">
+                                  <button
+                                    type="button"
+                                    className="video-icon-btn"
+                                    disabled={clampedFilmstripPage === 0}
+                                    onClick={() => setFilmstripPage(Math.max(0, clampedFilmstripPage - 1))}
+                                    aria-label="Previous section shots"
+                                  >
+                                    <ChevronLeft size={12} />
+                                  </button>
+                                </Tooltip>
+                                <span className="video-dim">
+                                  {clampedFilmstripPage + 1}/{filmstripPageCount}
+                                </span>
+                                <Tooltip title="Next page" description="More shots in section">
+                                  <button
+                                    type="button"
+                                    className="video-icon-btn"
+                                    disabled={clampedFilmstripPage >= filmstripPageCount - 1}
+                                    onClick={() => setFilmstripPage(Math.min(filmstripPageCount - 1, clampedFilmstripPage + 1))}
+                                    aria-label="Next section shots"
+                                  >
+                                    <ChevronRight size={12} />
+                                  </button>
+                                </Tooltip>
                               </div>
+                            )}
+                          </div>
+                          <div className="video-filmstrip-actions">
+                            {unsketchedInSection > 0 && (
+                              <Tooltip
+                                title={`Sketch Section (${unsketchedInSection})`}
+                                description={`Generate opening frames for ${selectedSection.label}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="video-mini-btn"
+                                  disabled={isSketchingAll}
+                                  onClick={() => void handleSketchSection(selectedSection.id)}
+                                  aria-label={`Sketch ${unsketchedInSection} shots in ${selectedSection.label}`}
+                                >
+                                  <ImageIcon size={12} />
+                                  <span className="video-btn-label">Sketch</span>
+                                  <span className="video-btn-count">{unsketchedInSection}</span>
+                                </button>
+                              </Tooltip>
+                            )}
+                            <Tooltip
+                              title={`Render ${selectedSection.label}`}
+                              description="Render all unlocked shots in this section"
+                            >
+                              <button
+                                type="button"
+                                className="video-mini-btn"
+                                disabled={isPlanningFresh}
+                                onClick={() => void handleRender({ sectionId: selectedSection.id })}
+                                aria-label={`Render ${selectedSection.label}`}
+                              >
+                                <Clapperboard size={12} />
+                                <span className="video-btn-label">Render</span>
+                              </button>
+                            </Tooltip>
+                            <Tooltip
+                              title="Storyboard View"
+                              description="Open section script & storyboard grid"
+                              className="video-filmstrip-board-wrap"
+                            >
+                              <button
+                                type="button"
+                                className="video-mini-btn"
+                                onClick={() => focusPane('storyboard')}
+                                aria-label="Open storyboard view"
+                              >
+                                <Layers size={12} />
+                                <span className="video-btn-label">Board</span>
+                              </button>
+                            </Tooltip>
+                          </div>
+                        </div>
+
+                        <div
+                          className="video-filmstrip-grid"
+                          style={{ gridTemplateColumns: `repeat(${Math.max(1, pagedFilmstripShots.length)}, minmax(0, 1fr))` }}
+                        >
+                          {pagedFilmstripShots.map((shot) => {
+                            const active = selectedShot?.id === shot.id;
+                            const isPlayingHere = playing && stageView === 'full' && deckVisual.activeShotId === shot.id;
+                            const isSketching = sketchingIds.includes(shot.id) || busyFrames.has(`${shot.id}:start`);
+                            const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
+                            const hasTopRightCluster =
+                              shot.approved || shot.lipSync || (visualStatus === 'failed' && !busyShotIds.has(shot.id));
+                            return (
+                              <Tooltip key={shot.id} title={shotStatusTitle(shot)}>
+                                <div
+                                  role="button"
+                                  tabIndex={0}
+                                  className={`video-strip-card ${active ? 'is-active' : ''} ${isPlayingHere ? 'is-playing' : ''} is-${visualStatus}`}
+                                  onClick={() => selectShot(shot)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      selectShot(shot);
+                                    }
+                                  }}
+                                >
+                                  <div className="video-strip-thumb">
+                                    {shot.startFrame?.url ? (
+                                      <img src={shot.startFrame.url} alt="" className="video-strip-img" />
+                                    ) : shot.clipUrl ? (
+                                      <video
+                                        src={`${shot.clipUrl}#t=0.5`}
+                                        muted
+                                        playsInline
+                                        preload="metadata"
+                                        className="video-strip-img"
+                                      />
+                                    ) : isSketching ? (
+                                      <div className="video-shimmer">
+                                        <Loader2 size={14} className="video-spin" />
+                                      </div>
+                                    ) : (
+                                      <div className="video-strip-empty">
+                                        <span>{String(shot.index + 1).padStart(2, '0')}</span>
+                                      </div>
+                                    )}
+                                    <span className="video-strip-num">{String(shot.index + 1).padStart(2, '0')}</span>
+                                    <span className="video-strip-dur">{(shot.endSec - shot.startSec).toFixed(1)}s</span>
+                                    {hasTopRightCluster && (
+                                      <div className="video-strip-top-right">
+                                        {shot.approved && (
+                                          <span className="video-strip-lock" aria-label="Locked shot">
+                                            <Lock size={9} aria-hidden="true" />
+                                          </span>
+                                        )}
+                                        {shot.lipSync && (
+                                          <span className="video-strip-sync" aria-label="Lip-synced vocals">
+                                            <Mic size={10} aria-hidden="true" />
+                                          </span>
+                                        )}
+                                        {visualStatus === 'failed' && !busyShotIds.has(shot.id) && (
+                                          <button
+                                            type="button"
+                                            className="video-strip-retry"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handleRender({ shotId: shot.id });
+                                            }}
+                                            aria-label={`Retry Shot ${String(shot.index + 1).padStart(2, '0')}`}
+                                          >
+                                            <RefreshCw size={10} />
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
+                                    <span className={`video-strip-dot is-${visualStatus}`} aria-hidden="true" />
+                                  </div>
+                                  <div className="video-strip-foot">
+                                    <span className="video-strip-caption">
+                                      {visualStatus === 'failed' && shot.error ? shot.error : shot.prompt || 'Waiting for direction…'}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="video-detail-trigger"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openDetail(
+                                          e.currentTarget,
+                                          buildShotDetail(shot, selectedSection, edlCutByShotId.get(shot.id) ?? null)
+                                        );
+                                      }}
+                                      aria-label={`Inspect Shot ${String(shot.index + 1).padStart(2, '0')} details`}
+                                    >
+                                      <Maximize2 size={10} aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                </div>
+                              </Tooltip>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="video-idle-strip">
+                        <span>Click Plan above or describe a visual concept in the Director panel to map every section.</span>
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )}
+
+              {/* VIEW B: STORYBOARD — Readable Section-by-Section Scripts, Lyrics & Sketches */}
+              {centerView === 'storyboard' && (
+                <div className="video-storyboard-view" role="tabpanel" aria-labelledby={`${baseId}-tab-storyboard`}>
+                  {!hasPlan ? (
+                    <div className="video-center-state">
+                      <span>No storyboard yet.</span>
+                      <button
+                        type="button"
+                        className="video-primary-btn is-hero"
+                        disabled={isPlanningFresh}
+                        onClick={() => void handlePlanSubmit()}
+                      >
+                        <Sparkles size={13} />
+                        <span>Plan Storyboard</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Progressive-disclosure Visual World summary (<details> with explicit chevron + full concept & motif) */}
+                      {wip?.plan?.bible.concept && (
+                        <details className="video-world-disclosure">
+                          <summary className="video-world-summary">
+                            <ChevronRight size={13} className="video-world-chevron" aria-hidden="true" />
+                            <span className="video-world-label">Visual World</span>
+                            <span className="video-world-preview">{wip.plan.bible.concept}</span>
+                            <button
+                              type="button"
+                              className="video-detail-trigger"
+                              aria-label="Inspect full Visual World"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const b = wip.plan!.bible;
+                                const detailSections: DetailPopoverState['sections'] = [
+                                  { label: 'Concept', text: b.concept },
+                                  ...(b.motif ? [{ label: 'Motif', text: b.motif }] : []),
+                                  ...(b.look ? [{ label: 'Look', text: b.look }] : []),
+                                  ...(b.palette ? [{ label: 'Palette', text: b.palette }] : []),
+                                  ...(b.lens ? [{ label: 'Lens', text: b.lens }] : []),
+                                  ...(b.lighting ? [{ label: 'Lighting', text: b.lighting }] : []),
+                                ];
+                                openDetail(e.currentTarget, {
+                                  title: 'Visual World',
+                                  subtitle: song.title,
+                                  sections: detailSections,
+                                  copyText: detailSections.map((s) => `${s.label}: ${s.text}`).join('\n\n'),
+                                });
+                              }}
+                            >
+                              <Maximize2 size={11} aria-hidden="true" />
+                            </button>
+                          </summary>
+                          <div className="video-world-expanded">
+                            <p className="video-world-concept">{wip.plan.bible.concept}</p>
+                            {wip.plan.bible.motif && (
+                              <div className="video-world-motif">
+                                <strong>Motif:</strong> {wip.plan.bible.motif}
+                              </div>
+                            )}
+                            <div className="video-world-grid">
+                              <div><strong>Look:</strong> {wip.plan.bible.look}</div>
+                              <div><strong>Palette:</strong> {wip.plan.bible.palette}</div>
+                              <div><strong>Lens:</strong> {wip.plan.bible.lens}</div>
+                              <div><strong>Lighting:</strong> {wip.plan.bible.lighting}</div>
+                            </div>
+                          </div>
+                        </details>
+                      )}
+
+                      {/* Section Switcher Pills + Per-Section Actions */}
+                      <div className="video-sb-head">
+                        <div className="video-sb-sections" role="tablist" aria-label="Song Sections">
+                          {sections.map((sec) => {
+                            const active = selectedSection?.id === sec.id;
+                            return (
+                              <Tooltip
+                                key={sec.id}
+                                title={sec.label}
+                                description={`${formatTime(sec.startSec)}–${formatTime(sec.endSec)} · ${sec.shots.length} shots`}
+                              >
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={active}
+                                  className="video-sb-sec-pill"
+                                  onClick={() => selectSection(sec, false)}
+                                >
+                                  <span>{sec.label}</span>
+                                  <span className="video-sb-sec-count">{sectionUnsketchedOrReadyLabel(sec)}</span>
+                                </button>
+                              </Tooltip>
                             );
                           })}
                         </div>
 
-                        {frameEditTarget && (
-                          <form
-                            className="video-inline-form"
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              void handleGenerateFrame(selectedShot, frameEditTarget, true);
-                            }}
-                          >
-                            <input
-                              name="frameEdit"
-                              className="video-input"
-                              value={frameEditInput}
-                              onChange={(e) => setFrameEditInput(e.target.value)}
-                              placeholder={`Edit ${frameEditTarget} sketch (lighting, pose, prop)…`}
-                            />
-                            <button
-                              type="submit"
-                              className="video-mini-btn"
-                              disabled={busyFrames.has(`${selectedShot.id}:${frameEditTarget}`)}
+                        {selectedSection && (
+                          <div className="video-sb-actions">
+                            {unsketchedInSection > 0 && (
+                              <Tooltip
+                                title={`Sketch Section (${unsketchedInSection})`}
+                                description={`Sketch missing frames in ${selectedSection.label}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="video-mini-btn"
+                                  disabled={isSketchingAll}
+                                  onClick={() => void handleSketchSection(selectedSection.id)}
+                                  aria-label={`Sketch ${unsketchedInSection} missing frames`}
+                                >
+                                  <ImageIcon size={12} />
+                                  <span className="video-btn-label">Sketch</span>
+                                  <span className="video-btn-count">{unsketchedInSection}</span>
+                                </button>
+                              </Tooltip>
+                            )}
+                            <Tooltip
+                              title={`Render ${selectedSection.label}`}
+                              description="Render unlocked shots in this section"
                             >
-                              Apply
-                            </button>
-                          </form>
+                              <button
+                                type="button"
+                                className="video-mini-btn"
+                                disabled={isPlanningFresh}
+                                onClick={() => void handleRender({ sectionId: selectedSection.id })}
+                                aria-label={`Render ${selectedSection.label}`}
+                              >
+                                <Clapperboard size={12} />
+                                <span className="video-btn-label">Render</span>
+                              </button>
+                            </Tooltip>
+                            <Tooltip
+                              title={`Re-plan ${selectedSection.label}`}
+                              description="Re-imagine shots for this section"
+                            >
+                              <button
+                                type="button"
+                                className="video-mini-btn"
+                                disabled={isPlanning}
+                                onClick={() =>
+                                  void handlePlanSubmit('', 'section', selectedSection.id)
+                                }
+                                aria-label={`Re-plan ${selectedSection.label}`}
+                              >
+                                <RefreshCw size={12} />
+                                <span className="video-btn-label">Re-plan</span>
+                              </button>
+                            </Tooltip>
+                          </div>
                         )}
+                      </div>
 
-                        {(wip?.plan?.bible.assets.length ?? 0) > 0 && (
-                          <div className="video-ref-row">
-                            <span className="video-field-label">
-                              Refs ({selectedShot.assetIds.length}/{wip!.plan!.bible.assets.length})
+                      {/* Section Note & Pagination (zero silent clipping via Maximize2 section note expansion) */}
+                      {selectedSection && (
+                        <div className="video-sb-subbar">
+                          <div className="video-sb-note-wrap">
+                            <span className="video-sb-note">
+                              <strong>{selectedSection.label}</strong> · {formatTime(selectedSection.startSec)}–{formatTime(selectedSection.endSec)}
+                              {selectedSection.location ? ` · ${selectedSection.location}` : ''}
+                              {selectedSection.notes ? ` — ${selectedSection.notes}` : ''}
                             </span>
-                            <div className="video-ref-pills">
-                              {wip!.plan!.bible.assets.map((asset) => {
-                                const bound = selectedShot.assetIds.includes(asset.id);
-                                return (
-                                  <Tooltip key={asset.id} title={asset.label} description={bound ? 'Remove ref from shot' : 'Attach ref to shot'}>
+                            {(selectedSection.notes || selectedSection.location || selectedSection.tags.length > 0) && (
+                              <Tooltip title="Section Notes" description="Read full section notes, location & tags">
+                                <button
+                                  type="button"
+                                  className="video-detail-trigger"
+                                  aria-label={`Inspect ${selectedSection.label} notes`}
+                                  onClick={(e) => {
+                                    const detailSections: DetailPopoverState['sections'] = [];
+                                    if (selectedSection.location) {
+                                      detailSections.push({ label: 'Location', text: selectedSection.location });
+                                    }
+                                    if (selectedSection.tags.length > 0) {
+                                      detailSections.push({ label: 'Tags', text: selectedSection.tags.join(' · '), mono: true });
+                                    }
+                                    if (selectedSection.notes) {
+                                      detailSections.push({ label: 'Direction Notes', text: selectedSection.notes });
+                                    }
+                                    openDetail(e.currentTarget, {
+                                      title: selectedSection.label,
+                                      subtitle: `${formatTime(selectedSection.startSec)}–${formatTime(selectedSection.endSec)} · ${selectedSection.shots.length} shots`,
+                                      sections: detailSections,
+                                      copyText: [
+                                        `${selectedSection.label} (${formatTime(selectedSection.startSec)}–${formatTime(selectedSection.endSec)})`,
+                                        ...detailSections.map((s) => `${s.label}: ${s.text}`),
+                                      ].join('\n\n'),
+                                    });
+                                  }}
+                                >
+                                  <Maximize2 size={11} aria-hidden="true" />
+                                </button>
+                              </Tooltip>
+                            )}
+                          </div>
+                          {storyboardPageCount > 1 && (
+                            <div className="video-pager">
+                              <Tooltip title="Previous page" description="Earlier shots in section">
+                                <button
+                                  type="button"
+                                  className="video-icon-btn"
+                                  disabled={clampedStoryboardPage === 0}
+                                  onClick={() => setStoryboardPage(Math.max(0, clampedStoryboardPage - 1))}
+                                  aria-label="Previous shots"
+                                >
+                                  <ChevronLeft size={13} />
+                                </button>
+                              </Tooltip>
+                              <span className="video-dim">
+                                {clampedStoryboardPage + 1}/{storyboardPageCount}
+                              </span>
+                              <Tooltip title="Next page" description="More shots in section">
+                                <button
+                                  type="button"
+                                  className="video-icon-btn"
+                                  disabled={clampedStoryboardPage >= storyboardPageCount - 1}
+                                  onClick={() => setStoryboardPage(Math.min(storyboardPageCount - 1, clampedStoryboardPage + 1))}
+                                  aria-label="Next shots"
+                                >
+                                  <ChevronRight size={13} />
+                                </button>
+                              </Tooltip>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Adaptive Shot Card Grid (6 on tall desktop, 4 on <=760px height/tablet, 2 on compact mobile) */}
+                      <div className="video-sb-grid" data-per-page={storyboardPerPage}>
+                        {pagedSectionShots.map((shot) => {
+                          const active = selectedShot?.id === shot.id;
+                          const isSketching = sketchingIds.includes(shot.id) || busyFrames.has(`${shot.id}:start`);
+                          const isShotBusy = busyShotIds.has(shot.id);
+                          const lyrics = shotLyricSummary(shot);
+                          const visualStatus = shot.status === 'draft' && shot.clipUrl ? 'ready' : shot.status;
+                          return (
+                            <article
+                              key={shot.id}
+                              className={`video-sb-card ${active ? 'is-active' : ''}`}
+                              onClick={() => selectShot(shot)}
+                            >
+                              <div className="video-sb-media">
+                                {shot.clipUrl ? (
+                                  <video
+                                    src={shot.startFrame?.url ? shot.clipUrl : `${shot.clipUrl}#t=0.5`}
+                                    poster={shot.startFrame?.url}
+                                    muted
+                                    playsInline
+                                    preload="metadata"
+                                    className="video-sb-img"
+                                  />
+                                ) : shot.startFrame?.url ? (
+                                  <img src={shot.startFrame.url} alt={shot.prompt} className="video-sb-img" />
+                                ) : isSketching ? (
+                                  <div className="video-shimmer">
+                                    <Loader2 size={16} className="video-spin" />
+                                    <span>Sketching frame…</span>
+                                  </div>
+                                ) : (
+                                  <div className="video-sb-placeholder">
                                     <button
                                       type="button"
-                                      className="video-ref-pill video-ref-thumb-chip"
-                                      aria-pressed={bound}
-                                      onClick={() => toggleAssetOnShot(asset.id)}
+                                      className="video-mini-btn"
+                                      disabled={isSketching}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleGenerateFrame(shot.id, 'start', false);
+                                      }}
                                     >
-                                      <img src={asset.url} alt="" className="video-ref-mini" />
-                                      <span>{asset.label}</span>
+                                      <ImageIcon size={12} />
+                                      <span>Sketch Frame</span>
+                                    </button>
+                                  </div>
+                                )}
+
+                                {(isSketching || isShotBusy) && (shot.clipUrl || shot.startFrame?.url) && (
+                                  <div className="video-sb-busy-badge" aria-live="polite">
+                                    <Loader2 size={11} className="video-spin" />
+                                    <span>
+                                      {isSketching
+                                        ? 'Sketching…'
+                                        : shot.status === 'queued'
+                                          ? 'Queued…'
+                                          : shot.status === 'checking'
+                                            ? 'Reviewing…'
+                                            : 'Rendering…'}
+                                    </span>
+                                  </div>
+                                )}
+
+                                <div className="video-sb-badges">
+                                  <span className="video-sb-id">SHOT {String(shot.index + 1).padStart(2, '0')}</span>
+                                  <span className="video-sb-time">
+                                    {formatClock(shot.startSec)}–{formatClock(shot.endSec)}
+                                  </span>
+                                  {(shot.takes?.length ?? 0) > 1 && (
+                                    <span className="video-take-badge" title={`${shot.takes!.length} cuts available`}>
+                                      {shot.takes!.length}T
+                                    </span>
+                                  )}
+                                  {shot.lipSync && (
+                                    <span className="video-sync-chip">
+                                      <Mic size={10} /> SYNC
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="video-sb-body">
+                                {lyrics && <p className="video-sb-lyrics">“{lyrics}”</p>}
+                                <p className="video-sb-prompt">{shot.prompt || 'Direction pending…'}</p>
+                                <div className="video-sb-meta-row">
+                                  <span className="video-sb-chip">{transitionLabel(shot.transition)}</span>
+                                  <div className="video-sb-meta-right">
+                                    <Tooltip title={shot.error || (shot.status === 'failed' ? 'Render failed' : 'Shot status')}>
+                                      <span className={`video-sb-status is-${visualStatus}`}>
+                                        <span className={`video-micro-ball is-${visualStatus}`} aria-hidden="true" />
+                                        <span>
+                                          {shot.status === 'failed'
+                                            ? 'Failed'
+                                            : shot.status === 'rendering' || shot.status === 'checking'
+                                              ? 'Rendering'
+                                              : shot.status === 'queued'
+                                                ? 'Queued'
+                                                : shot.clipUrl
+                                                  ? 'Ready'
+                                                  : shot.startFrame?.url
+                                                    ? 'Sketched'
+                                                    : 'Script'}
+                                        </span>
+                                      </span>
+                                    </Tooltip>
+                                    <Tooltip title="Full Shot Details" description="Read prompt, QA & Producer notes">
+                                      <button
+                                        type="button"
+                                        className="video-detail-trigger"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openDetail(
+                                            e.currentTarget,
+                                            buildShotDetail(shot, selectedSection, edlCutByShotId.get(shot.id) ?? null)
+                                          );
+                                        }}
+                                        aria-label={`Inspect Shot ${String(shot.index + 1).padStart(2, '0')} details`}
+                                      >
+                                        <Maximize2 size={11} aria-hidden="true" />
+                                      </button>
+                                    </Tooltip>
+                                  </div>
+                                </div>
+                                <div className="video-sb-card-actions" onClick={(e) => e.stopPropagation()}>
+                                  <Tooltip title={shot.startFrame?.url ? 'Re-sketch Frame' : 'Sketch Frame'}>
+                                    <button
+                                      type="button"
+                                      className="video-mini-btn"
+                                      disabled={isSketching}
+                                      onClick={() => void handleGenerateFrame(shot.id, 'start', false)}
+                                      aria-label={shot.startFrame?.url ? 'Re-sketch Frame' : 'Sketch Frame'}
+                                    >
+                                      {isSketching ? <Loader2 size={11} className="video-spin" /> : <ImageIcon size={11} />}
+                                      <span className="video-btn-label">{shot.startFrame?.url ? 'Re-sketch' : 'Sketch'}</span>
                                     </button>
                                   </Tooltip>
-                                );
-                              })}
-                            </div>
+                                  <Tooltip title="Edit Shot">
+                                    <button
+                                      type="button"
+                                      className="video-mini-btn"
+                                      onClick={() => selectShot(shot, true)}
+                                      aria-label="Edit Shot"
+                                    >
+                                      <Sliders size={11} />
+                                      <span className="video-btn-label">Edit</span>
+                                    </button>
+                                  </Tooltip>
+                                  <Tooltip title={shot.clipUrl ? 'Re-render Shot' : 'Render Shot'}>
+                                    <button
+                                      type="button"
+                                      className="video-mini-btn"
+                                      disabled={isShotBusy}
+                                      onClick={() => void handleRender({ shotId: shot.id })}
+                                      aria-label={shot.clipUrl ? 'Re-render Shot' : 'Render Shot'}
+                                    >
+                                      {isShotBusy ? <Loader2 size={11} className="video-spin" /> : <Clapperboard size={11} />}
+                                      <span className="video-btn-label">
+                                        {isShotBusy
+                                          ? shot.status === 'queued'
+                                            ? 'Queued'
+                                            : 'Busy'
+                                          : shot.clipUrl
+                                            ? 'Re-render'
+                                            : 'Render'}
+                                      </span>
+                                    </button>
+                                  </Tooltip>
+                                </div>
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </main>
+
+            {/* RIGHT STUDIO RAIL: Director Chat & Activity | Edit Shot | References */}
+            <aside className="video-rail" aria-label="Director & Shot Inspector">
+              <div className="video-rail-tabs" role="tablist" aria-label="Studio Panels">
+                <Tooltip title="Director" description="Plan scenes, monitor tasks & chat with Director">
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`${baseId}-rail-director`}
+                    aria-selected={railTab === 'director'}
+                    className="video-rail-tab"
+                    onClick={() => focusPane('director')}
+                  >
+                    <Sparkles size={13} aria-hidden="true" />
+                    <span>Director</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Edit Shot" description="Edit keyframes, prompt, timing, and rendered clip">
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`${baseId}-rail-shot`}
+                    aria-selected={railTab === 'shot'}
+                    className="video-rail-tab"
+                    onClick={() => focusPane('shot')}
+                  >
+                    <Sliders size={13} aria-hidden="true" />
+                    <span>Edit Shot</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="References" description="Manage shared characters, locations & style refs">
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`${baseId}-rail-refs`}
+                    aria-selected={railTab === 'refs'}
+                    className="video-rail-tab"
+                    onClick={() => focusPane('refs')}
+                  >
+                    <ImageIcon size={13} aria-hidden="true" />
+                    <span>Refs ({bibleAssets.length}/{MAX_ASSETS})</span>
+                  </button>
+                </Tooltip>
+              </div>
+
+              {/* RAIL TAB 1: DIRECTOR (Live Transparent Progress + Smart Chat) */}
+              {railTab === 'director' && (
+                <div className="video-rail-panel" role="tabpanel" aria-labelledby={`${baseId}-rail-director`}>
+                  {/* Live Concurrent Activity Queue Card */}
+                  {(ops.length > 0 || steps.length > 0) && (
+                    <div className={`video-activity-card ${hasRunningPipeline ? 'is-live' : ''}`}>
+                      <div className="video-activity-head">
+                        <span className="video-activity-title">
+                          {hasRunningPipeline ? (
+                            <>
+                              <Loader2 size={12} className="video-spin" />
+                              <span>
+                                {runningOpsCount > 1 ? `${runningOpsCount} Tasks` : 'Working'} · {formatTime(elapsedSec)}
+                              </span>
+                            </>
+                          ) : ops.some((o) => o.status === 'error') || steps.some((st) => st.status === 'error') ? (
+                            <>
+                              <X size={12} />
+                              <span>
+                                {ops.some((o) => o.detail === 'Stopped') ? 'Stopped' : 'Attention'}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <Check size={12} />
+                              <span>Completed</span>
+                            </>
+                          )}
+                        </span>
+                        {hasRunningPipeline ? (
+                          <button
+                            type="button"
+                            className="video-stop-btn"
+                            onClick={() => void handleStopPipeline()}
+                          >
+                            <Square size={11} />
+                            <span>{runningOpsCount > 1 ? 'Stop all' : 'Stop'}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="video-clear-btn"
+                            onClick={() => {
+                              setOps([]);
+                              setSteps([]);
+                              setThoughtStream('');
+                            }}
+                            aria-label="Dismiss activity log"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+
+                      {ops.length > 0 && !(ops.length === 1 && (ops[0].type === 'concepts' || ops[0].type === 'plan' || ops[0].type === 'assemble') && steps.length > 0) ? (
+                        <ul className="video-step-list">
+                          {ops.slice(0, 4).map((op) => (
+                            <li key={op.id} className={`video-step-row is-${op.status}`}>
+                              {op.status === 'running' ? (
+                                <Loader2 size={11} className="video-spin" />
+                              ) : op.status === 'done' ? (
+                                <Check size={11} />
+                              ) : (
+                                <X size={11} />
+                              )}
+                              <span className="video-step-label">{op.label}</span>
+                              {op.detail && <span className="video-step-detail">{op.detail}</span>}
+                              {op.detail && (
+                                <button
+                                  type="button"
+                                  className="video-detail-trigger"
+                                  onClick={(e) =>
+                                    openDetail(e.currentTarget, {
+                                      title: op.label,
+                                      badge: {
+                                        label: op.status === 'running' ? 'Running' : op.status === 'done' ? 'Done' : 'Error',
+                                        tone: op.status === 'running' ? 'warning' : op.status === 'done' ? 'primary' : 'error',
+                                      },
+                                      sections: [{ label: 'Details', text: op.detail! }],
+                                      copyText: `${op.label}\n${op.detail}`,
+                                    })
+                                  }
+                                  aria-label={`Inspect ${op.label} details`}
+                                >
+                                  <Maximize2 size={10} aria-hidden="true" />
+                                </button>
+                              )}
+                              {op.status === 'running' && (
+                                <Tooltip title={`Stop ${op.label}`}>
+                                  <button
+                                    type="button"
+                                    className="video-op-cancel"
+                                    onClick={() => void handleCancelOp(op)}
+                                    aria-label={`Stop ${op.label}`}
+                                  >
+                                    <X size={10} />
+                                  </button>
+                                </Tooltip>
+                              )}
+                            </li>
+                          ))}
+                          {ops.length > 4 && (
+                            <li className="video-step-row video-step-overflow">
+                              <button
+                                type="button"
+                                className="video-overflow-expand-btn"
+                                onClick={(e) => {
+                                  const lines = ops.map(
+                                    (o) => `[${o.status.toUpperCase()}] ${o.label}${o.detail ? ` — ${o.detail}` : ''}`
+                                  );
+                                  openDetail(e.currentTarget, {
+                                    title: `Active Queue (${ops.length})`,
+                                    sections: [{ label: 'All Tasks', text: lines.join('\n'), mono: true }],
+                                    copyText: lines.join('\n'),
+                                  });
+                                }}
+                              >
+                                <span>+{ops.length - 4} more in queue</span>
+                                <Maximize2 size={10} aria-hidden="true" />
+                              </button>
+                            </li>
+                          )}
+                        </ul>
+                      ) : (
+                        <ul className="video-step-list">
+                          {visibleSteps.map((st) => (
+                            <li key={st.id} className={`video-step-row is-${st.status}`}>
+                              {st.status === 'running' ? (
+                                <Loader2 size={11} className="video-spin" />
+                              ) : st.status === 'done' ? (
+                                <Check size={11} />
+                              ) : (
+                                <X size={11} />
+                              )}
+                              <span className="video-step-label">{st.label}</span>
+                              {st.detail && <span className="video-step-detail">{st.detail}</span>}
+                              {st.detail && (
+                                <button
+                                  type="button"
+                                  className="video-detail-trigger"
+                                  onClick={(e) =>
+                                    openDetail(e.currentTarget, {
+                                      title: st.label,
+                                      badge: {
+                                        label: st.status === 'running' ? 'Running' : st.status === 'done' ? 'Done' : 'Error',
+                                        tone: st.status === 'running' ? 'warning' : st.status === 'done' ? 'primary' : 'error',
+                                      },
+                                      sections: [{ label: 'Details', text: st.detail! }],
+                                      copyText: `${st.label}\n${st.detail}`,
+                                    })
+                                  }
+                                  aria-label={`Inspect ${st.label} details`}
+                                >
+                                  <Maximize2 size={10} aria-hidden="true" />
+                                </button>
+                              )}
+                            </li>
+                          ))}
+                          {hiddenStepCount > 0 && (
+                            <li className="video-step-row video-step-overflow">
+                              <button
+                                type="button"
+                                className="video-overflow-expand-btn"
+                                onClick={(e) => {
+                                  const lines = steps.map(
+                                    (s) => `[${s.status.toUpperCase()}] ${s.label}${s.detail ? ` — ${s.detail}` : ''}`
+                                  );
+                                  openDetail(e.currentTarget, {
+                                    title: `Activity Log (${steps.length})`,
+                                    sections: [{ label: 'All Steps', text: lines.join('\n'), mono: true }],
+                                    copyText: lines.join('\n'),
+                                  });
+                                }}
+                              >
+                                <span>+{hiddenStepCount} more in log</span>
+                                <Maximize2 size={10} aria-hidden="true" />
+                              </button>
+                            </li>
+                          )}
+                        </ul>
+                      )}
+
+                      {isPlanning && sections.length > 0 && (
+                        <div className="video-sec-pills-live">
+                          {sections.map((sec) => {
+                            const done = completedSectionIds.includes(sec.id) || sec.shots.some((sh) => Boolean(sh.prompt));
+                            return (
+                              <span key={sec.id} className={`video-sec-live-pill ${done ? 'is-done' : ''}`}>
+                                {sec.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {thoughtStream && (
+                        <details className="video-thought-box">
+                          <summary className="video-thought-summary">
+                            <ChevronRight size={12} className="video-world-chevron" aria-hidden="true" />
+                            <span>Director notes</span>
+                            <button
+                              type="button"
+                              className="video-detail-trigger"
+                              aria-label="Inspect full Director notes"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openDetail(e.currentTarget, {
+                                  title: 'Director Notes',
+                                  sections: [{ text: thoughtStream }],
+                                  copyText: thoughtStream,
+                                });
+                              }}
+                            >
+                              <Maximize2 size={10} aria-hidden="true" />
+                            </button>
+                          </summary>
+                          <p className="video-thought-text">{thoughtStream}</p>
+                        </details>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Producer EDL Summary Card (with full summary + per-shot cut notes popover) */}
+                  {wip?.edl?.summary && !hasRunningPipeline && (
+                    <div className={`video-edl-card ${isAssemblyStale ? 'is-stale' : ''}`}>
+                      <div className="video-edl-head">
+                        <span className="video-edl-badge">
+                          <Film size={11} aria-hidden="true" />
+                          <span>Producer · Cut #{wip.edl.rev}</span>
+                        </span>
+                        <div className="video-edl-head-right">
+                          {isAssemblyStale && <span className="video-edl-stale">Changes pending</span>}
+                          <Tooltip title="Full Cut Notes" description="Read Producer summary & per-shot cut notes">
+                            <button
+                              type="button"
+                              className="video-detail-trigger"
+                              aria-label="Inspect full Producer cut notes"
+                              onClick={(e) => {
+                                const edl = wip.edl!;
+                                const summaryText = cleanMessage(edl.summary);
+                                const cutLines = (edl.cuts ?? [])
+                                  .map((c, idx) => {
+                                    const matchedShot = shots.find((sh) => sh.id === c.shotId);
+                                    const label = matchedShot
+                                      ? `Shot ${String(matchedShot.index + 1).padStart(2, '0')}`
+                                      : `Cut ${String(idx + 1).padStart(2, '0')}`;
+                                    const meta = [
+                                      transitionLabel(c.transition),
+                                      c.accent !== 'none' ? c.accent : '',
+                                      c.trimInSec > 0 ? `in ${c.trimInSec.toFixed(2)}s` : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ');
+                                    return `${label} (${meta})${c.note ? `: ${cleanMessage(c.note)}` : ''}`;
+                                  })
+                                  .filter(Boolean);
+                                const detailSections: DetailPopoverState['sections'] = [
+                                  { label: 'Cut Summary', text: summaryText },
+                                  ...(cutLines.length > 0
+                                    ? [{ label: `Shot Cuts (${cutLines.length})`, text: cutLines.join('\n'), mono: true }]
+                                    : []),
+                                ];
+                                openDetail(e.currentTarget, {
+                                  title: `Producer · Cut #${edl.rev}`,
+                                  badge: isAssemblyStale ? { label: 'Changes pending', tone: 'warning' } : { label: 'Current', tone: 'primary' },
+                                  sections: detailSections,
+                                  copyText: [`Producer Cut #${edl.rev}`, summaryText, ...cutLines].join('\n\n'),
+                                });
+                              }}
+                            >
+                              <Maximize2 size={11} aria-hidden="true" />
+                            </button>
+                          </Tooltip>
+                        </div>
+                      </div>
+                      <p className="video-edl-summary">{cleanMessage(wip.edl.summary)}</p>
+                    </div>
+                  )}
+
+                  {/* Smart Scrollable Chat History (sticks only when near bottom & growing; never yanks on tab switch) */}
+                  <div className="video-chat-wrap">
+                    <div
+                      ref={chatBodyRef}
+                      className="video-chat-body scrollable"
+                      aria-live="polite"
+                      onScroll={handleChatScroll}
+                    >
+                      <div ref={chatContentRef} className="video-chat-messages">
+                        {allMessages.length === 0 ? (
+                          <div className="video-chat-empty">
+                            <strong>Direct your music video</strong>
+                            <p>
+                              Describe a visual concept, mood, or story below — or click Plan to pitch beat-locked scenes and opening sketches across every section.
+                            </p>
                           </div>
+                        ) : (
+                          allMessages.map((m) => (
+                            <div key={m.id} className={`video-msg is-${m.role}`}>
+                              <span className="video-msg-role">{m.role === 'user' ? 'You' : 'Director'}</span>
+                              <p className="video-msg-text">{cleanMessage(m.text)}</p>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+
+                    {showJumpLatest && (
+                      <button
+                        type="button"
+                        className="video-chat-latest-btn"
+                        onClick={jumpChatToLatest}
+                        aria-label="Scroll to latest messages"
+                      >
+                        <ArrowDown size={11} aria-hidden="true" />
+                        <span>Latest</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Unmistakable Chat Composer */}
+                  <form
+                    className="video-chat-composer"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const fd = new FormData(e.currentTarget);
+                      const raw = String(fd.get('direction') ?? chatInput);
+                      void handlePlanSubmit(raw);
+                    }}
+                  >
+                    {hasPlan && (
+                      <div className="video-scope-row" role="group" aria-label="Chat Target">
+                        <span className="video-scope-label">Target:</span>
+                        <Tooltip title="Whole Song" description="Apply direction across the entire storyboard">
+                          <button
+                            type="button"
+                            className="video-seg-btn"
+                            aria-pressed={scope === 'song'}
+                            onClick={() => setScope('song')}
+                          >
+                            Whole Song
+                          </button>
+                        </Tooltip>
+                        {selectedSection && (
+                          <Tooltip title={selectedSection.label} description="Revise shots in the selected section only">
+                            <button
+                              type="button"
+                              className="video-seg-btn"
+                              aria-pressed={scope === 'section'}
+                              onClick={() => setScope('section')}
+                            >
+                              {selectedSection.label}
+                            </button>
+                          </Tooltip>
+                        )}
+                        {selectedShot && (
+                          <Tooltip
+                            title={`Shot ${String(selectedShot.index + 1).padStart(2, '0')}`}
+                            description="Revise the selected shot only"
+                          >
+                            <button
+                              type="button"
+                              className="video-seg-btn"
+                              aria-pressed={scope === 'shot'}
+                              onClick={() => setScope('shot')}
+                            >
+                              Shot {String(selectedShot.index + 1).padStart(2, '0')}
+                            </button>
+                          </Tooltip>
                         )}
                       </div>
                     )}
 
-                    {/* SUBTAB 2: SCENE PROMPT, CAMERA, MOTION & VOCAL SYNC */}
-                    {shotTab === 'prompt' && (
-                      <div className="video-shot-pane">
-                        {(selectedShot.vocals?.length ?? 0) > 0 && (
-                          <div className={`video-lipsync-box ${selectedShot.lipSync ? 'is-on' : ''}`}>
-                            <div className="video-lipsync-head">
+                    <div className="video-composer-row">
+                      <textarea
+                        name="direction"
+                        rows={2}
+                        className="video-textarea"
+                        value={chatInput}
+                        disabled={isPlanningFresh}
+                        onChange={(e) => setChatInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            void handlePlanSubmit(e.currentTarget.value);
+                          }
+                        }}
+                        placeholder={
+                          hasPlan
+                            ? `Chat with Director about ${scope === 'shot' && selectedShot
+                              ? `Shot ${String(selectedShot.index + 1).padStart(2, '0')}`
+                              : scope === 'section' && selectedSection
+                                ? selectedSection.label
+                                : 'this song'
+                            }…`
+                            : 'Describe a style, setting, or story (optional)…'
+                        }
+                      />
+                      <Tooltip title={hasPlan ? 'Send to Director' : 'Plan Storyboard'} shortcut="Enter">
+                        <button
+                          type="submit"
+                          className="video-send-btn"
+                          disabled={isPlanningFresh}
+                          aria-label={hasPlan ? 'Send message to Director' : 'Plan Storyboard'}
+                        >
+                          {isPlanning ? (
+                            <Loader2 size={14} className="video-spin" />
+                          ) : hasPlan ? (
+                            <Send size={14} />
+                          ) : (
+                            <Sparkles size={14} />
+                          )}
+                        </button>
+                      </Tooltip>
+                    </div>
+                  </form>
+                </div>
+              )}
+
+              {/* RAIL TAB 2: EDIT SHOT (Scroll-safe on 720p/Mobile + Critic QA + Expandable Prompt Editors) */}
+              {railTab === 'shot' && (
+                <div className="video-rail-panel is-scrollable scrollable" role="tabpanel" aria-labelledby={`${baseId}-rail-shot`}>
+                  {selectedShot ? (
+                    <div className="video-inspector">
+                      <div className="video-inspector-head">
+                        <div className="video-inspector-title">
+                          <strong className="video-shot-code">
+                            <span className="video-shot-code-full">
+                              Shot {String(selectedShot.index + 1).padStart(2, '0')}
+                            </span>
+                            <span className="video-shot-code-short" aria-hidden="true">
+                              S{String(selectedShot.index + 1).padStart(2, '0')}
+                            </span>
+                          </strong>
+                          <span className="video-inspector-sep" aria-hidden="true">·</span>
+                          <span className="video-dim">
+                            {(selectedShot.endSec - selectedShot.startSec).toFixed(2)}s
+                          </span>
+                          {renderTakePills(selectedShot, true)}
+                        </div>
+                        <div className="video-inspector-actions">
+                          <Tooltip
+                            title={selectedShot.approved ? 'Unlock Shot' : 'Lock Shot'}
+                            description={
+                              selectedShot.approved
+                                ? 'Allow batch renders and Producer to modify this shot'
+                                : 'Keep this shot intact during batch renders and assembly'
+                            }
+                          >
+                            <button
+                              type="button"
+                              className={`video-icon-btn video-lock-btn ${selectedShot.approved ? 'is-locked' : ''}`}
+                              aria-pressed={Boolean(selectedShot.approved)}
+                              aria-label={selectedShot.approved ? 'Unlock shot' : 'Lock shot'}
+                              onClick={() =>
+                                void handleShotPatch(selectedShot.id, { approved: !selectedShot.approved })
+                              }
+                            >
+                              {selectedShot.approved ? <Lock size={11} /> : <Unlock size={11} />}
+                            </button>
+                          </Tooltip>
+                          <Tooltip title="Split at Playhead" description="Split this shot at playhead or midpoint" shortcut="S">
+                            <button
+                              type="button"
+                              className="video-icon-btn"
+                              disabled={busyShotIds.has(selectedShot.id) || selectedShot.endSec - selectedShot.startSec < 1.7}
+                              onClick={() => handleSplitShot(selectedShot)}
+                              aria-label="Split shot at playhead"
+                            >
+                              <Scissors size={11} />
+                            </button>
+                          </Tooltip>
+                          {(() => {
+                            const pos = sectionShots.findIndex((s) => s.id === selectedShot.id);
+                            const nextInSec = pos >= 0 ? sectionShots[pos + 1] : undefined;
+                            const canMerge = Boolean(
+                              nextInSec &&
+                              !busyShotIds.has(nextInSec.id) &&
+                              nextInSec.endSec - selectedShot.startSec <= 15.0
+                            );
+                            return (
+                              <>
+                                <Tooltip title="Merge Next" description="Merge with the next shot in this section">
+                                  <button
+                                    type="button"
+                                    className="video-icon-btn"
+                                    disabled={busyShotIds.has(selectedShot.id) || !canMerge}
+                                    onClick={() => void handleShotPatch(selectedShot.id, { mergeWithNext: true })}
+                                    aria-label="Merge with next shot"
+                                  >
+                                    <Merge size={11} />
+                                  </button>
+                                </Tooltip>
+                                <Tooltip title="Delete Shot" description="Remove shot and extend adjacent shot">
+                                  <button
+                                    type="button"
+                                    className="video-icon-btn is-danger"
+                                    disabled={busyShotIds.has(selectedShot.id) || sectionShots.length <= 1}
+                                    onClick={() => void handleShotPatch(selectedShot.id, { delete: true })}
+                                    aria-label="Delete shot"
+                                  >
+                                    <Trash2 size={11} />
+                                  </button>
+                                </Tooltip>
+                              </>
+                            );
+                          })()}
+                          {selectedShot.clipUrl && (
+                            <Tooltip
+                              title={`Download Shot ${String(selectedShot.index + 1).padStart(2, '0')}`}
+                              description="Download active take as MP4"
+                            >
+                              <button
+                                type="button"
+                                className="video-icon-btn"
+                                disabled={downloadingKey !== null}
+                                onClick={() => void handleDownloadShot(selectedShot)}
+                                aria-label={`Download Shot ${String(selectedShot.index + 1).padStart(2, '0')} MP4`}
+                              >
+                                {downloadingKey === selectedShot.id ? (
+                                  <Loader2 size={11} className="video-spin" />
+                                ) : (
+                                  <Download size={11} />
+                                )}
+                              </button>
+                            </Tooltip>
+                          )}
+                          <Tooltip
+                            title={
+                              selectedShot.clipUrl
+                                ? `Re-render Shot (${formatCr(selectedShotCr)})`
+                                : `Render Shot (${formatCr(selectedShotCr)})`
+                            }
+                            description="Render this shot clip at 50 CR ($0.5) per generated minute"
+                          >
+                            <button
+                              type="button"
+                              className="video-mini-btn"
+                              disabled={busyShotIds.has(selectedShot.id)}
+                              onClick={() => void handleRender({ shotId: selectedShot.id })}
+                              aria-label={selectedShot.clipUrl ? 'Re-render shot' : 'Render shot'}
+                            >
+                              {busyShotIds.has(selectedShot.id) ? (
+                                <Loader2 size={11} className="video-spin" />
+                              ) : (
+                                <Clapperboard size={11} aria-hidden="true" />
+                              )}
+                              <span className="video-btn-label">
+                                {busyShotIds.has(selectedShot.id)
+                                  ? selectedShot.status === 'queued'
+                                    ? 'Queued'
+                                    : 'Rendering'
+                                  : selectedShot.clipUrl
+                                    ? 'Re-render'
+                                    : 'Render'}
+                              </span>
+                            </button>
+                          </Tooltip>
+                        </div>
+                      </div>
+
+                      {/* Compact Critic QA Status Chip + Expandable Notes Popover */}
+                      {selectedShot.qa && (() => {
+                        const qa = selectedShot.qa!;
+                        const tone = qaSummaryTone(qa);
+                        const scorePct = formatQaPercent(qa.score);
+                        return (
+                          <div className={`video-qa-bar is-${tone}`}>
+                            <span className="video-qa-badge">
+                              {tone === 'primary' ? (
+                                <ShieldCheck size={12} aria-hidden="true" />
+                              ) : (
+                                <AlertTriangle size={12} aria-hidden="true" />
+                              )}
+                              <span>QA {qaSummaryLabel(qa)}</span>
+                              {scorePct && <span className="video-qa-score">{scorePct}</span>}
+                            </span>
+                            {qa.notes && <span className="video-qa-note">{cleanMessage(qa.notes)}</span>}
+                            <Tooltip title="Critic QA Details" description="Inspect full quality metrics & notes">
+                              <button
+                                type="button"
+                                className="video-detail-trigger"
+                                onClick={(e) => {
+                                  const payload = buildQaDetail(selectedShot);
+                                  if (payload) openDetail(e.currentTarget, payload);
+                                }}
+                                aria-label="Inspect Critic QA notes"
+                              >
+                                <Maximize2 size={11} aria-hidden="true" />
+                              </button>
+                            </Tooltip>
+                          </div>
+                        );
+                      })()}
+
+                      {/* 4-Tab Shot Inspector with Visible 1-Word Labels (Frames | Prompt | Cut | Edit) */}
+                      <div className="video-shot-subtabs" role="tablist" aria-label="Shot inspector sections">
+                        <Tooltip title="Frames & Refs" description="Start/end keyframes and attached references">
+                          <button
+                            type="button"
+                            role="tab"
+                            className="video-shot-subtab"
+                            aria-selected={shotTab === 'frames'}
+                            onClick={() => setShotTab('frames')}
+                            aria-label="Frames"
+                          >
+                            <ImageIcon size={12} aria-hidden="true" />
+                            <span className="video-shot-subtab-label">Frames</span>
+                          </button>
+                        </Tooltip>
+                        <Tooltip title="Prompt & Motion" description="Scene, camera, motion, and lip-sync cues">
+                          <button
+                            type="button"
+                            role="tab"
+                            className="video-shot-subtab"
+                            aria-selected={shotTab === 'prompt'}
+                            onClick={() => setShotTab('prompt')}
+                            aria-label="Prompt"
+                          >
+                            <AlignLeft size={12} aria-hidden="true" />
+                            <span className="video-shot-subtab-label">Prompt</span>
+                          </button>
+                        </Tooltip>
+                        <Tooltip title="Cut & Timing" description="Takes, trim-in, lip-sync nudge, transition & beat">
+                          <button
+                            type="button"
+                            role="tab"
+                            className="video-shot-subtab"
+                            aria-selected={shotTab === 'timing'}
+                            onClick={() => setShotTab('timing')}
+                            aria-label="Cut"
+                          >
+                            <Sliders size={12} aria-hidden="true" />
+                            <span className="video-shot-subtab-label">Cut</span>
+                          </button>
+                        </Tooltip>
+                        <Tooltip title="Clip Edit" description="Restyle, relight, or retake rendered clip">
+                          <button
+                            type="button"
+                            role="tab"
+                            className="video-shot-subtab"
+                            aria-selected={shotTab === 'edit'}
+                            onClick={() => setShotTab('edit')}
+                            aria-label="Edit"
+                          >
+                            <Wand2 size={12} aria-hidden="true" />
+                            <span className="video-shot-subtab-label">Edit</span>
+                          </button>
+                        </Tooltip>
+                      </div>
+
+                      {selectedShot.status === 'failed' && selectedShot.error && (
+                        <div className="alert alert-error video-shot-error-alert" role="alert">
+                          <AlertTriangle size={14} aria-hidden="true" />
+                          <span className="video-alert-body">{selectedShot.error}</span>
+                          <button
+                            type="button"
+                            className="video-mini-btn video-retry-btn"
+                            disabled={busyShotIds.has(selectedShot.id)}
+                            onClick={() => void handleRender({ shotId: selectedShot.id })}
+                          >
+                            <RefreshCw size={11} />
+                            <span>Retry</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {/* SUBTAB 1: FRAMES & ATTACHED REFS */}
+                      {shotTab === 'frames' && (
+                        <div className="video-shot-pane">
+                          <div className="video-frames-head">
+                            <span className="video-field-label">Keyframes</span>
+                            <div className="video-quality-group" role="group" aria-label="Keyframe resolution">
+                              {(['1K', '2K'] as const).map((sz) => (
+                                <Tooltip
+                                  key={sz}
+                                  title={sz === '1K' ? '1K Keyframe' : '2K Keyframe'}
+                                  description={sz === '1K' ? 'Fast 1360×768 preview' : 'High-detail 1920×1088 frame'}
+                                >
+                                  <button
+                                    type="button"
+                                    className={`video-seg-btn ${frameImageSize === sz ? 'active' : ''}`}
+                                    aria-pressed={frameImageSize === sz}
+                                    onClick={() => setFrameImageSize(sz)}
+                                  >
+                                    {sz}
+                                  </button>
+                                </Tooltip>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="video-frames-row">
+                            {(['start', 'end'] as const).map((slot) => {
+                              const frame = slot === 'start' ? selectedShot.startFrame : selectedShot.endFrame;
+                              const slotKey = `${selectedShot.id}:${slot}`;
+                              const busy = busyFrames.has(slotKey) || (slot === 'start' && sketchingIds.includes(selectedShot.id));
+                              return (
+                                <div key={slot} className="video-frame-card">
+                                  <div className="video-frame-box">
+                                    {frame?.url ? (
+                                      <img src={frame.url} alt={`${slot} keyframe`} className="video-frame-img" />
+                                    ) : (
+                                      <span className="video-frame-empty">
+                                        {slot === 'start' ? 'Start' : 'End'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="video-frame-btns">
+                                    <Tooltip
+                                      title={
+                                        frame
+                                          ? `New ${slot} frame (${formatCr(VIDEO_COSTS.sketchUnit)})`
+                                          : `Sketch ${slot} frame (${formatCr(VIDEO_COSTS.sketchUnit)})`
+                                      }
+                                      description="Generate fresh frame from frame prompt & refs"
+                                    >
+                                      <button
+                                        type="button"
+                                        className="video-mini-btn video-frame-act-btn"
+                                        disabled={busy}
+                                        onClick={() => void handleGenerateFrame(selectedShot.id, slot, false)}
+                                        aria-label={frame ? `New ${slot} frame` : `Sketch ${slot} frame`}
+                                      >
+                                        {busy ? <Loader2 size={11} className="video-spin" /> : <Sparkles size={11} />}
+                                        <span>{frame ? 'New' : 'Sketch'}</span>
+                                      </button>
+                                    </Tooltip>
+                                    {frame && (
+                                      <Tooltip
+                                        title={`Edit ${slot} image (${formatCr(VIDEO_COSTS.sketchUnit)})`}
+                                        description="Modify current image with an instruction"
+                                      >
+                                        <button
+                                          type="button"
+                                          className={`video-mini-btn video-frame-act-btn ${frameEditTarget === slot ? 'active' : ''}`}
+                                          disabled={busy}
+                                          onClick={() => {
+                                            setFrameEditTarget((cur) => (cur === slot ? null : slot));
+                                            setFrameEditInput('');
+                                          }}
+                                          aria-label={`Edit ${slot} image`}
+                                        >
+                                          <Wand2 size={11} />
+                                          <span>Edit</span>
+                                        </button>
+                                      </Tooltip>
+                                    )}
+                                    <Tooltip title="Upload Image" description="Use a custom keyframe">
+                                      <button
+                                        type="button"
+                                        className="video-mini-btn"
+                                        disabled={busy}
+                                        onClick={() => triggerUpload(slot, selectedShot.id)}
+                                        aria-label={`Upload ${slot} frame`}
+                                      >
+                                        <Upload size={11} />
+                                      </button>
+                                    </Tooltip>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {frameEditTarget ? (
+                            <form
+                              className="video-inline-form"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleGenerateFrame(selectedShot.id, frameEditTarget, true);
+                              }}
+                            >
+                              <input
+                                name="frameEdit"
+                                className="video-input"
+                                value={frameEditInput}
+                                onChange={(e) => setFrameEditInput(e.target.value)}
+                                placeholder={`Edit ${frameEditTarget} image (lighting, pose, prop)…`}
+                              />
+                              <button
+                                type="submit"
+                                className="video-mini-btn"
+                                disabled={busyFrames.has(`${selectedShot.id}:${frameEditTarget}`)}
+                              >
+                                Apply
+                              </button>
+                            </form>
+                          ) : (
+                            <div className="video-frame-prompt-bar">
+                              <span className="video-frame-prompt-preview">
+                                {resolveFramePrompt(selectedShot, 'start') || 'No frame prompt yet'}
+                              </span>
+                              <div className="video-frame-prompt-btns">
+                                <Tooltip title="Start Frame Prompt" description="Edit the start keyframe visual prompt">
+                                  <button
+                                    type="button"
+                                    className="video-mini-btn"
+                                    onClick={() =>
+                                      setPromptEditor({
+                                        kind: 'startFrame',
+                                        shotId: selectedShot.id,
+                                        title: `Shot ${String(selectedShot.index + 1).padStart(2, '0')} · Start Frame`,
+                                        value: selectedShot.startFramePrompt ?? selectedShot.prompt,
+                                      })
+                                    }
+                                    aria-label="Edit start frame prompt"
+                                  >
+                                    <span>Start</span>
+                                  </button>
+                                </Tooltip>
+                                <Tooltip title="End Frame Prompt" description="Edit the end keyframe visual prompt">
+                                  <button
+                                    type="button"
+                                    className="video-mini-btn"
+                                    onClick={() =>
+                                      setPromptEditor({
+                                        kind: 'endFrame',
+                                        shotId: selectedShot.id,
+                                        title: `Shot ${String(selectedShot.index + 1).padStart(2, '0')} · End Frame`,
+                                        value: selectedShot.endFramePrompt ?? '',
+                                      })
+                                    }
+                                    aria-label="Edit end frame prompt"
+                                  >
+                                    <span>End</span>
+                                  </button>
+                                </Tooltip>
+                              </div>
+                            </div>
+                          )}
+
+                          {bibleAssets.length > 0 && (() => {
+                            const shotAssetIds = Array.isArray(selectedShot.assetIds) ? selectedShot.assetIds : [];
+                            return (
+                              <div className="video-ref-row">
+                                <span className="video-field-label">
+                                  Refs ({shotAssetIds.length}/{bibleAssets.length})
+                                </span>
+                                <div className="video-ref-pills">
+                                  {bibleAssets.map((asset) => {
+                                    const bound = shotAssetIds.includes(asset.id);
+                                    return (
+                                      <Tooltip key={asset.id} title={asset.label} description={bound ? 'Remove ref from shot' : 'Attach ref to shot'}>
+                                        <button
+                                          type="button"
+                                          className="video-ref-pill video-ref-thumb-chip"
+                                          aria-pressed={bound}
+                                          onClick={() => toggleAssetOnShot(asset.id)}
+                                        >
+                                          <img src={asset.url} alt="" className="video-ref-mini" />
+                                          <span>{asset.label}</span>
+                                        </button>
+                                      </Tooltip>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
+
+                      {/* SUBTAB 2: SCENE PROMPT, CAMERA, MOTION & VOCAL SYNC */}
+                      {shotTab === 'prompt' && (
+                        <div className="video-shot-pane">
+                          {(selectedShot.vocals?.length ?? 0) > 0 && (
+                            <div className={`video-lipsync-box ${selectedShot.lipSync ? 'is-on' : ''}`}>
+                              <div className="video-lipsync-head">
+                                <Tooltip
+                                  title="Lip-Sync Vocals"
+                                  description={
+                                    selectedShot.lipSync
+                                      ? 'Vocal lip-sync enabled for this shot'
+                                      : 'Sync character mouth movement to vocal lyrics'
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    className="video-lipsync-toggle"
+                                    aria-pressed={Boolean(selectedShot.lipSync)}
+                                    onClick={() =>
+                                      void handleShotPatch(selectedShot.id, { lipSync: !selectedShot.lipSync })
+                                    }
+                                  >
+                                    <Mic size={12} />
+                                    <span>Sync: {selectedShot.lipSync ? 'ON' : 'OFF'}</span>
+                                  </button>
+                                </Tooltip>
+                                {selectedShot.lipSync && selectedShot.syncOffsetMs !== undefined && (
+                                  <span className="video-dim">
+                                    Lock {selectedShot.syncOffsetMs >= 0 ? `+${selectedShot.syncOffsetMs}` : selectedShot.syncOffsetMs}ms
+                                  </span>
+                                )}
+                              </div>
+                              <div className="video-vocal-chips">
+                                {(selectedShot.vocals ?? []).slice(0, 5).map((v: Vocal, idx: number) => (
+                                  <span key={`${v.songStartMs}-${idx}`} className="video-vocal-chip">
+                                    <span className="video-vocal-ms">{(v.localStartMs / 1000).toFixed(2)}s</span>
+                                    <span>{v.text}</span>
+                                  </span>
+                                ))}
+                                {(selectedShot.vocals?.length ?? 0) > 5 && (
+                                  <Tooltip title="All Vocal Cues" description="Inspect every lyric timestamp in this shot">
+                                    <button
+                                      type="button"
+                                      className="video-vocal-more-btn"
+                                      onClick={(e) => {
+                                        const allVocals = selectedShot.vocals ?? [];
+                                        const fullLine = allVocals.map((v) => v.text).join(' ');
+                                        const timed = allVocals
+                                          .map((v) => `${(v.localStartMs / 1000).toFixed(2)}s  ${v.text}`)
+                                          .join('\n');
+                                        openDetail(e.currentTarget, {
+                                          title: `Vocals · Shot ${String(selectedShot.index + 1).padStart(2, '0')}`,
+                                          subtitle: `${allVocals.length} vocal cues`,
+                                          badge: selectedShot.lipSync
+                                            ? { label: 'Sync ON', tone: 'accent' }
+                                            : { label: 'Sync OFF', tone: 'muted' },
+                                          sections: [
+                                            { label: 'Lyric Line', text: `“${fullLine}”` },
+                                            { label: 'Timestamps', text: timed, mono: true },
+                                          ],
+                                          copyText: `${fullLine}\n\n${timed}`,
+                                        });
+                                      }}
+                                      aria-label={`View all ${selectedShot.vocals!.length} vocal cues`}
+                                    >
+                                      <span>+{(selectedShot.vocals?.length ?? 0) - 5}</span>
+                                      <Maximize2 size={10} aria-hidden="true" />
+                                    </button>
+                                  </Tooltip>
+                                )}
+                              </div>
+                              {selectedShot.lipSync && (
+                                <input
+                                  name="vocalCue"
+                                  className="video-input"
+                                  value={selectedShot.vocalCue ?? ''}
+                                  placeholder="Vocal delivery (e.g. shouts into mic, jaw tense)…"
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    updateWipLocal((prev) => {
+                                      if (!prev?.plan) return prev;
+                                      const copy = structuredClone(prev);
+                                      const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === selectedShot.id);
+                                      if (hit) hit.vocalCue = val;
+                                      return copy;
+                                    });
+                                  }}
+                                  onBlur={(e) => void handleShotPatch(selectedShot.id, { vocalCue: e.target.value })}
+                                />
+                              )}
+                            </div>
+                          )}
+
+                          <div className="video-field video-field-grow">
+                            <div className="video-field-head">
+                              <div className="video-source-toggle" role="tablist" aria-label="Prompt field">
+                                {(
+                                  [
+                                    { id: 'motion', label: 'Motion' },
+                                    { id: 'start', label: 'Start' },
+                                    { id: 'end', label: 'End' },
+                                  ] as const
+                                ).map((tab) => (
+                                  <button
+                                    key={tab.id}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={promptField === tab.id}
+                                    className={`video-seg-btn ${promptField === tab.id ? 'active' : ''}`}
+                                    onClick={() => setPromptField(tab.id)}
+                                  >
+                                    {tab.label}
+                                  </button>
+                                ))}
+                              </div>
                               <Tooltip
-                                title="Lip-Sync Vocals"
-                                description={
-                                  selectedShot.lipSync
-                                    ? 'Vocal lip-sync enabled for this shot'
-                                    : 'Sync character mouth movement to vocal lyrics'
+                                title={
+                                  promptField === 'motion'
+                                    ? 'Expand Motion Prompt'
+                                    : promptField === 'start'
+                                      ? 'Expand Start Frame Prompt'
+                                      : 'Expand End Frame Prompt'
                                 }
+                                description="Edit in a larger dialog"
                               >
                                 <button
                                   type="button"
-                                  className="video-lipsync-toggle"
-                                  aria-pressed={Boolean(selectedShot.lipSync)}
-                                  onClick={() =>
-                                    void handleShotPatch(selectedShot.id, { lipSync: !selectedShot.lipSync })
-                                  }
+                                  className="video-detail-trigger"
+                                  aria-label="Expand prompt editor"
+                                  onClick={() => {
+                                    const shotNum = String(selectedShot.index + 1).padStart(2, '0');
+                                    if (promptField === 'start') {
+                                      setPromptEditor({
+                                        kind: 'startFrame',
+                                        shotId: selectedShot.id,
+                                        title: `Shot ${shotNum} · Start Frame`,
+                                        value: selectedShot.startFramePrompt ?? selectedShot.prompt,
+                                      });
+                                    } else if (promptField === 'end') {
+                                      setPromptEditor({
+                                        kind: 'endFrame',
+                                        shotId: selectedShot.id,
+                                        title: `Shot ${shotNum} · End Frame`,
+                                        value: selectedShot.endFramePrompt ?? '',
+                                      });
+                                    } else {
+                                      setPromptEditor({
+                                        kind: 'scene',
+                                        shotId: selectedShot.id,
+                                        title: `Shot ${shotNum} · Motion Prompt`,
+                                        value: selectedShot.prompt,
+                                      });
+                                    }
+                                  }}
                                 >
-                                  <Mic size={12} />
-                                  <span>Sync: {selectedShot.lipSync ? 'ON' : 'OFF'}</span>
+                                  <Maximize2 size={11} aria-hidden="true" />
                                 </button>
                               </Tooltip>
-                              {selectedShot.lipSync && selectedShot.syncOffsetMs !== undefined && (
-                                <span className="video-dim">
-                                  Lock {selectedShot.syncOffsetMs >= 0 ? `+${selectedShot.syncOffsetMs}` : selectedShot.syncOffsetMs}ms
-                                </span>
-                              )}
                             </div>
-                            <div className="video-vocal-chips">
-                              {(selectedShot.vocals ?? []).slice(0, 5).map((v: Vocal, idx: number) => (
-                                <span key={`${v.songStartMs}-${idx}`} className="video-vocal-chip">
-                                  <span className="video-vocal-ms">{(v.localStartMs / 1000).toFixed(2)}s</span>
-                                  <span>{v.text}</span>
-                                </span>
-                              ))}
-                              {(selectedShot.vocals?.length ?? 0) > 5 && (
-                                <span className="video-dim">+{(selectedShot.vocals?.length ?? 0) - 5}</span>
-                              )}
-                            </div>
-                            {selectedShot.lipSync && (
+                            <textarea
+                              id={`${baseId}-shot-prompt`}
+                              name={
+                                promptField === 'start'
+                                  ? 'startFramePrompt'
+                                  : promptField === 'end'
+                                    ? 'endFramePrompt'
+                                    : 'shotPrompt'
+                              }
+                              aria-label={
+                                promptField === 'start'
+                                  ? 'Start frame prompt'
+                                  : promptField === 'end'
+                                    ? 'End frame prompt'
+                                    : 'Motion prompt'
+                              }
+                              rows={4}
+                              className="video-textarea"
+                              value={
+                                promptField === 'start'
+                                  ? (selectedShot.startFramePrompt ?? selectedShot.prompt)
+                                  : promptField === 'end'
+                                    ? (selectedShot.endFramePrompt ?? '')
+                                    : selectedShot.prompt
+                              }
+                              placeholder={
+                                promptField === 'start'
+                                  ? 'Opening still frame visual composition, subject, lighting…'
+                                  : promptField === 'end'
+                                    ? 'Optional closing keyframe visual composition…'
+                                    : 'Describe the scene action, camera movement, and atmosphere…'
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                updateWipLocal((prev) => {
+                                  if (!prev?.plan) return prev;
+                                  const copy = structuredClone(prev);
+                                  const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === selectedShot.id);
+                                  if (hit) {
+                                    if (promptField === 'start') hit.startFramePrompt = val;
+                                    else if (promptField === 'end') hit.endFramePrompt = val;
+                                    else hit.prompt = val;
+                                  }
+                                  return copy;
+                                });
+                              }}
+                              onBlur={(e) => {
+                                const val = e.target.value;
+                                if (promptField === 'start') {
+                                  void handleShotPatch(selectedShot.id, { startFramePrompt: val });
+                                } else if (promptField === 'end') {
+                                  void handleShotPatch(selectedShot.id, { endFramePrompt: val });
+                                } else {
+                                  void handleShotPatch(selectedShot.id, { prompt: val });
+                                }
+                              }}
+                            />
+                          </div>
+
+                          <div className="video-two-col">
+                            <label className="video-field">
+                              <span>Camera</span>
                               <input
-                                name="vocalCue"
+                                name="shotCamera"
                                 className="video-input"
-                                value={selectedShot.vocalCue ?? ''}
-                                placeholder="Vocal delivery (e.g. shouts into mic, jaw tense)…"
+                                value={selectedShot.camera}
                                 onChange={(e) => {
                                   const val = e.target.value;
-                                  setWip((prev) => {
+                                  updateWipLocal((prev) => {
                                     if (!prev?.plan) return prev;
                                     const copy = structuredClone(prev);
                                     const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === selectedShot.id);
-                                    if (hit) hit.vocalCue = val;
+                                    if (hit) hit.camera = val;
                                     return copy;
                                   });
                                 }}
-                                onBlur={(e) => void handleShotPatch(selectedShot.id, { vocalCue: e.target.value })}
+                                onBlur={(e) => void handleShotPatch(selectedShot.id, { camera: e.target.value })}
                               />
-                            )}
+                            </label>
+                            <label className="video-field">
+                              <span>Motion</span>
+                              <input
+                                name="shotMotion"
+                                className="video-input"
+                                value={selectedShot.motion}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  updateWipLocal((prev) => {
+                                    if (!prev?.plan) return prev;
+                                    const copy = structuredClone(prev);
+                                    const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === selectedShot.id);
+                                    if (hit) hit.motion = val;
+                                    return copy;
+                                  });
+                                }}
+                                onBlur={(e) => void handleShotPatch(selectedShot.id, { motion: e.target.value })}
+                              />
+                            </label>
                           </div>
-                        )}
-
-                        <label className="video-field">
-                          <span>Scene</span>
-                          <textarea
-                            name="shotPrompt"
-                            rows={4}
-                            className="video-textarea"
-                            value={selectedShot.prompt}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setWip((prev) => {
-                                if (!prev?.plan) return prev;
-                                const copy = structuredClone(prev);
-                                const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === selectedShot.id);
-                                if (hit) hit.prompt = val;
-                                return copy;
-                              });
-                            }}
-                            onBlur={(e) => void handleShotPatch(selectedShot.id, { prompt: e.target.value })}
-                          />
-                        </label>
-
-                        <div className="video-two-col">
-                          <label className="video-field">
-                            <span>Camera</span>
-                            <input
-                              name="shotCamera"
-                              className="video-input"
-                              value={selectedShot.camera}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setWip((prev) => {
-                                  if (!prev?.plan) return prev;
-                                  const copy = structuredClone(prev);
-                                  const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === selectedShot.id);
-                                  if (hit) hit.camera = val;
-                                  return copy;
-                                });
-                              }}
-                              onBlur={(e) => void handleShotPatch(selectedShot.id, { camera: e.target.value })}
-                            />
-                          </label>
-                          <label className="video-field">
-                            <span>Motion</span>
-                            <input
-                              name="shotMotion"
-                              className="video-input"
-                              value={selectedShot.motion}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setWip((prev) => {
-                                  if (!prev?.plan) return prev;
-                                  const copy = structuredClone(prev);
-                                  const hit = copy.plan!.sections.flatMap((s) => s.shots).find((s) => s.id === selectedShot.id);
-                                  if (hit) hit.motion = val;
-                                  return copy;
-                                });
-                              }}
-                              onBlur={(e) => void handleShotPatch(selectedShot.id, { motion: e.target.value })}
-                            />
-                          </label>
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {/* SUBTAB 3: TIMING, TAKES, CUT & BEAT ACCENT */}
-                    {shotTab === 'timing' && (
-                      <div className="video-shot-pane">
-                        {(selectedShot.clipUrl || (selectedShot.takes?.length ?? 0) > 1) && (
-                          <div className="video-nle-strip">
-                            {(selectedShot.takes?.length ?? 0) > 1 && (
-                              <div className="video-take-group" role="group" aria-label="Shot Takes">
-                                {selectedShot.takes!.map((tk, idx) => (
-                                  <Tooltip key={tk.id} title={`Take ${idx + 1}`} description={tk.resolution}>
+                      {/* SUBTAB 3: TIMING, TAKES, CUT & BEAT ACCENT */}
+                      {shotTab === 'timing' && (
+                        <div className="video-shot-pane">
+                          {(selectedShot.clipUrl || (selectedShot.takes?.length ?? 0) > 1) && (
+                            <div className="video-nle-strip">
+                              {(selectedShot.takes?.length ?? 0) > 1 && (
+                                <div className="video-take-group" role="group" aria-label="Shot Takes">
+                                  {selectedShot.takes!.map((tk, idx) => (
+                                    <Tooltip key={tk.id} title={`Take ${idx + 1}`} description={tk.resolution}>
+                                      <button
+                                        type="button"
+                                        className="video-seg-btn"
+                                        aria-pressed={(selectedShot.activeTakeId ?? selectedShot.clipKey) === tk.id || selectedShot.clipUrl === tk.url}
+                                        onClick={() => void handleShotPatch(selectedShot.id, { activeTakeId: tk.id })}
+                                      >
+                                        T{idx + 1}
+                                      </button>
+                                    </Tooltip>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="video-nudge-group" role="group" aria-label="Trim In">
+                                <span className="video-nudge-label">In</span>
+                                <Tooltip title="Trim In −0.1s" description="Start clip 0.1s earlier">
+                                  <button
+                                    type="button"
+                                    className="video-nudge-btn"
+                                    aria-label="Decrease trim in"
+                                    onClick={() =>
+                                      void handleShotPatch(selectedShot.id, {
+                                        trimInSec: Math.max(0, Math.round(((selectedShot.trimInSec ?? 0) - 0.1) * 100) / 100),
+                                      })
+                                    }
+                                  >
+                                    −
+                                  </button>
+                                </Tooltip>
+                                <span className="video-nudge-val">{(selectedShot.trimInSec ?? 0).toFixed(2)}s</span>
+                                <Tooltip title="Trim In +0.1s" description="Start clip 0.1s later">
+                                  <button
+                                    type="button"
+                                    className="video-nudge-btn"
+                                    aria-label="Increase trim in"
+                                    onClick={() =>
+                                      void handleShotPatch(selectedShot.id, {
+                                        trimInSec: Math.min(10, Math.round(((selectedShot.trimInSec ?? 0) + 0.1) * 100) / 100),
+                                      })
+                                    }
+                                  >
+                                    +
+                                  </button>
+                                </Tooltip>
+                              </div>
+
+                              {selectedShot.lipSync && (
+                                <div className="video-nudge-group" role="group" aria-label="Lip-Sync Nudge">
+                                  <span className="video-nudge-label">Sync</span>
+                                  <Tooltip title="Sync −50ms" description="Shift vocal lip-sync earlier by 50ms">
                                     <button
                                       type="button"
-                                      className="video-seg-btn"
-                                      aria-pressed={(selectedShot.activeTakeId ?? selectedShot.clipKey) === tk.id || selectedShot.clipUrl === tk.url}
-                                      onClick={() => void handleShotPatch(selectedShot.id, { activeTakeId: tk.id })}
+                                      className="video-nudge-btn"
+                                      aria-label="Shift sync earlier by 50ms"
+                                      onClick={() =>
+                                        void handleShotPatch(selectedShot.id, {
+                                          syncNudgeMs: Math.max(-500, (selectedShot.syncNudgeMs ?? 0) - 50),
+                                        })
+                                      }
                                     >
-                                      T{idx + 1}
+                                      −
+                                    </button>
+                                  </Tooltip>
+                                  <span className="video-nudge-val">
+                                    {(selectedShot.syncNudgeMs ?? 0) >= 0
+                                      ? `+${selectedShot.syncNudgeMs ?? 0}`
+                                      : selectedShot.syncNudgeMs}
+                                    ms
+                                  </span>
+                                  <Tooltip title="Sync +50ms" description="Shift vocal lip-sync later by 50ms">
+                                    <button
+                                      type="button"
+                                      className="video-nudge-btn"
+                                      aria-label="Shift sync later by 50ms"
+                                      onClick={() =>
+                                        void handleShotPatch(selectedShot.id, {
+                                          syncNudgeMs: Math.min(500, (selectedShot.syncNudgeMs ?? 0) + 50),
+                                        })
+                                      }
+                                    >
+                                      +
+                                    </button>
+                                  </Tooltip>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {selectedEdlCut?.note && (
+                            <div className="video-edl-cut-row">
+                              <span className="video-edl-cut-badge">Producer</span>
+                              <span className="video-edl-cut-note">{cleanMessage(selectedEdlCut.note)}</span>
+                              <Tooltip title="Producer Cut Note" description="Inspect full cut note for this shot">
+                                <button
+                                  type="button"
+                                  className="video-detail-trigger"
+                                  aria-label="Inspect Producer cut note"
+                                  onClick={(e) => {
+                                    const cut = selectedEdlCut!;
+                                    const meta = [
+                                      `Transition: ${transitionLabel(cut.transition)} (${cut.transitionFrames}f)`,
+                                      `Accent: ${ACCENTS.find((a) => a.value === cut.accent)?.label ?? cut.accent}`,
+                                      `Trim In: ${cut.trimInSec.toFixed(2)}s · Speed: ${cut.speedFactor.toFixed(2)}×`,
+                                    ].join('\n');
+                                    openDetail(e.currentTarget, {
+                                      title: `Producer Cut · Shot ${String(selectedShot.index + 1).padStart(2, '0')}`,
+                                      sections: [
+                                        { label: 'Cut Settings', text: meta, mono: true },
+                                        { label: 'Note', text: cleanMessage(cut.note!) },
+                                      ],
+                                      copyText: `${meta}\n\n${cleanMessage(cut.note!)}`,
+                                    });
+                                  }}
+                                >
+                                  <Maximize2 size={11} aria-hidden="true" />
+                                </button>
+                              </Tooltip>
+                            </div>
+                          )}
+
+                          <div className="video-three-col">
+                            <div className="video-field">
+                              <span>Source</span>
+                              <Select
+                                value={selectedShot.mode}
+                                onValueChange={(v) => void handleShotPatch(selectedShot.id, { mode: v as Mode })}
+                              >
+                                <SelectTrigger className="video-select select-field-trigger" aria-label="Shot source">
+                                  <span className="select-field-label">
+                                    {selectedShot.mode === 'image' ? 'Keyframe' : selectedShot.mode === 'refs' ? 'Refs' : 'Prompt'}
+                                  </span>
+                                  <ChevronDown size={11} aria-hidden="true" />
+                                </SelectTrigger>
+                                <SelectContent sheetTitle="SHOT SOURCE">
+                                  <SelectItem value="image">Keyframe</SelectItem>
+                                  <SelectItem value="refs">Refs</SelectItem>
+                                  <SelectItem value="text">Prompt</SelectItem>
+                                </SelectContent>
+                              </Select>
+                            </div>
+                            <div className="video-field">
+                              <span>Cut</span>
+                              <Select
+                                value={selectedShot.transition}
+                                onValueChange={(v) =>
+                                  void handleShotPatch(selectedShot.id, { transition: v as Transition })
+                                }
+                              >
+                                <SelectTrigger className="video-select select-field-trigger" aria-label="Shot transition">
+                                  <span className="select-field-label">
+                                    {TRANSITIONS.find((tx) => tx.value === selectedShot.transition)?.label ?? selectedShot.transition}
+                                  </span>
+                                  <ChevronDown size={11} aria-hidden="true" />
+                                </SelectTrigger>
+                                <SelectContent sheetTitle="SHOT TRANSITION">
+                                  {TRANSITIONS.map((tx) => (
+                                    <SelectItem key={tx.value} value={tx.value}>
+                                      {tx.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                            <div className="video-field">
+                              <span>Beat</span>
+                              <Select
+                                value={selectedShot.accent}
+                                onValueChange={(v) =>
+                                  void handleShotPatch(selectedShot.id, { accent: v as Accent })
+                                }
+                              >
+                                <SelectTrigger className="video-select select-field-trigger" aria-label="Beat accent">
+                                  <span className="select-field-label">
+                                    {ACCENTS.find((ac) => ac.value === selectedShot.accent)?.label ?? selectedShot.accent}
+                                  </span>
+                                  <ChevronDown size={11} aria-hidden="true" />
+                                </SelectTrigger>
+                                <SelectContent sheetTitle="BEAT ACCENT" align="end">
+                                  {ACCENTS.map((ac) => (
+                                    <SelectItem key={ac.value} value={ac.value}>
+                                      {ac.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* SUBTAB 4: SURGICAL CLIP EDIT */}
+                      {shotTab === 'edit' && (
+                        <div className="video-shot-pane">
+                          {selectedShot.clipUrl ? (
+                            <form
+                              className="video-clip-edit-stack"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleEditClip();
+                              }}
+                            >
+                              <div className="video-edit-mode-grid" role="radiogroup" aria-label="Edit mode">
+                                {EDIT_KINDS.map((k) => (
+                                  <Tooltip key={k.value} title={k.label} description={k.description}>
+                                    <button
+                                      type="button"
+                                      role="radio"
+                                      aria-checked={clipEditKind === k.value}
+                                      className={`video-seg-btn ${clipEditKind === k.value ? 'active' : ''}`}
+                                      disabled={busyShotIds.has(selectedShot.id)}
+                                      onClick={() => setClipEditKind(k.value as EditKind)}
+                                    >
+                                      {k.label}
                                     </button>
                                   </Tooltip>
                                 ))}
                               </div>
-                            )}
-
-                            <div className="video-nudge-group" role="group" aria-label="Trim In">
-                              <span className="video-nudge-label">In</span>
+                              {clipEditKind === 'retake' && (() => {
+                                const rawMax =
+                                  typeof selectedShot.qa?.durationSec === 'number' && Number.isFinite(selectedShot.qa.durationSec)
+                                    ? selectedShot.qa.durationSec
+                                    : typeof selectedShot.renderSec === 'number' && Number.isFinite(selectedShot.renderSec)
+                                      ? selectedShot.renderSec
+                                      : Math.max(1, selectedShot.endSec - selectedShot.startSec);
+                                const retakeMax = Math.max(1, Number((Number.isFinite(rawMax) ? rawMax : 5).toFixed(1)));
+                                return (
+                                  <div className="video-retake-bounds" aria-label="Retake window in seconds">
+                                    <span className="video-dim">Window</span>
+                                    <input
+                                      type="number"
+                                      step="0.1"
+                                      min="0"
+                                      max={retakeMax}
+                                      className="video-input video-retake-num"
+                                      aria-label="Retake start seconds"
+                                      value={retakeFrom}
+                                      disabled={busyShotIds.has(selectedShot.id)}
+                                      onChange={(e) => setRetakeFrom(e.target.value)}
+                                    />
+                                    <span className="video-dim">–</span>
+                                    <input
+                                      type="number"
+                                      step="0.1"
+                                      min="0.5"
+                                      max={retakeMax}
+                                      className="video-input video-retake-num"
+                                      aria-label="Retake end seconds"
+                                      value={retakeTo}
+                                      disabled={busyShotIds.has(selectedShot.id)}
+                                      onChange={(e) => setRetakeTo(e.target.value)}
+                                    />
+                                    <span className="video-dim">s</span>
+                                  </div>
+                                );
+                              })()}
+                              <div className="video-field video-field-grow">
+                                <div className="video-field-head">
+                                  <label htmlFor={`${baseId}-clip-edit`} className="video-field-label">
+                                    Instruction
+                                  </label>
+                                  <Tooltip title="Expand Edit Prompt" description="Write clip edit instruction in a larger dialog">
+                                    <button
+                                      type="button"
+                                      className="video-detail-trigger"
+                                      aria-label="Expand clip edit prompt editor"
+                                      onClick={() =>
+                                        setPromptEditor({
+                                          kind: 'clipEdit',
+                                          shotId: selectedShot.id,
+                                          title: `Shot ${String(selectedShot.index + 1).padStart(2, '0')} · Clip Edit`,
+                                          value: clipEditInput,
+                                        })
+                                      }
+                                    >
+                                      <Maximize2 size={11} aria-hidden="true" />
+                                    </button>
+                                  </Tooltip>
+                                </div>
+                                <textarea
+                                  id={`${baseId}-clip-edit`}
+                                  name="clipEdit"
+                                  rows={3}
+                                  className="video-textarea"
+                                  value={clipEditInput}
+                                  disabled={busyShotIds.has(selectedShot.id)}
+                                  onChange={(e) => setClipEditInput(e.target.value)}
+                                  placeholder={
+                                    clipEditKind === 'retake'
+                                      ? 'Describe action for this window…'
+                                      : 'Edit clip (style, lighting, props)…'
+                                  }
+                                />
+                              </div>
                               <button
-                                type="button"
-                                className="video-nudge-btn"
-                                aria-label="Decrease trim in"
-                                onClick={() =>
-                                  void handleShotPatch(selectedShot.id, {
-                                    trimInSec: Math.max(0, Math.round(((selectedShot.trimInSec ?? 0) - 0.1) * 100) / 100),
-                                  })
-                                }
+                                type="submit"
+                                className="video-primary-btn"
+                                disabled={busyShotIds.has(selectedShot.id) || !clipEditInput.trim()}
                               >
-                                −
+                                {busyShotIds.has(selectedShot.id) ? <Loader2 size={12} className="video-spin" /> : <Wand2 size={12} />}
+                                <span>Apply · {formatCr(selectedShotCr)}</span>
                               </button>
-                              <span className="video-nudge-val">{(selectedShot.trimInSec ?? 0).toFixed(2)}s</span>
+                            </form>
+                          ) : (
+                            <div className="video-clip-edit-empty">
+                              <strong>Render shot first</strong>
+                              <p>Render this shot to unlock restyle, relight, and windowed retakes.</p>
                               <button
                                 type="button"
-                                className="video-nudge-btn"
-                                aria-label="Increase trim in"
-                                onClick={() =>
-                                  void handleShotPatch(selectedShot.id, {
-                                    trimInSec: Math.min(10, Math.round(((selectedShot.trimInSec ?? 0) + 0.1) * 100) / 100),
-                                  })
-                                }
+                                className="video-primary-btn"
+                                disabled={busyShotIds.has(selectedShot.id) || isPlanningFresh}
+                                onClick={() => void handleRender({ shotId: selectedShot.id })}
                               >
-                                +
+                                {busyShotIds.has(selectedShot.id) ? (
+                                  <Loader2 size={12} className="video-spin" />
+                                ) : (
+                                  <Clapperboard size={12} aria-hidden="true" />
+                                )}
+                                <span>{busyShotIds.has(selectedShot.id) ? 'Rendering…' : 'Render Shot'}</span>
                               </button>
                             </div>
-
-                            {selectedShot.lipSync && (
-                              <div className="video-nudge-group" role="group" aria-label="Lip-Sync Nudge">
-                                <span className="video-nudge-label">Sync</span>
-                                <button
-                                  type="button"
-                                  className="video-nudge-btn"
-                                  aria-label="Shift sync earlier by 50ms"
-                                  onClick={() =>
-                                    void handleShotPatch(selectedShot.id, {
-                                      syncNudgeMs: Math.max(-500, (selectedShot.syncNudgeMs ?? 0) - 50),
-                                    })
-                                  }
-                                >
-                                  −
-                                </button>
-                                <span className="video-nudge-val">
-                                  {(selectedShot.syncNudgeMs ?? 0) >= 0
-                                    ? `+${selectedShot.syncNudgeMs ?? 0}`
-                                    : selectedShot.syncNudgeMs}
-                                  ms
-                                </span>
-                                <button
-                                  type="button"
-                                  className="video-nudge-btn"
-                                  aria-label="Shift sync later by 50ms"
-                                  onClick={() =>
-                                    void handleShotPatch(selectedShot.id, {
-                                      syncNudgeMs: Math.min(500, (selectedShot.syncNudgeMs ?? 0) + 50),
-                                    })
-                                  }
-                                >
-                                  +
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        <div className="video-three-col">
-                          <div className="video-field">
-                            <span>Source</span>
-                            <Select
-                              value={selectedShot.mode}
-                              onValueChange={(v) => void handleShotPatch(selectedShot.id, { mode: v as Mode })}
-                            >
-                              <SelectTrigger className="video-select select-field-trigger" aria-label="Shot source">
-                                <span className="select-field-label">
-                                  {selectedShot.mode === 'image' ? 'Keyframe' : selectedShot.mode === 'refs' ? 'Refs' : 'Prompt'}
-                                </span>
-                                <ChevronDown size={11} aria-hidden="true" />
-                              </SelectTrigger>
-                              <SelectContent sheetTitle="SHOT SOURCE">
-                                <SelectItem value="image">Keyframe</SelectItem>
-                                <SelectItem value="refs">Refs</SelectItem>
-                                <SelectItem value="text">Prompt</SelectItem>
-                              </SelectContent>
-                            </Select>
-                          </div>
-                          <div className="video-field">
-                            <span>Cut</span>
-                            <Select
-                              value={selectedShot.transition}
-                              onValueChange={(v) =>
-                                void handleShotPatch(selectedShot.id, { transition: v as Transition })
-                              }
-                            >
-                              <SelectTrigger className="video-select select-field-trigger" aria-label="Shot transition">
-                                <span className="select-field-label">
-                                  {TRANSITIONS.find((tx) => tx.value === selectedShot.transition)?.label ?? selectedShot.transition}
-                                </span>
-                                <ChevronDown size={11} aria-hidden="true" />
-                              </SelectTrigger>
-                              <SelectContent sheetTitle="SHOT TRANSITION">
-                                {TRANSITIONS.map((tx) => (
-                                  <SelectItem key={tx.value} value={tx.value}>
-                                    {tx.label}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          </div>
-                          <div className="video-field">
-                            <span>Beat</span>
-                            <Select
-                              value={selectedShot.accent}
-                              onValueChange={(v) =>
-                                void handleShotPatch(selectedShot.id, { accent: v as Accent })
-                              }
-                            >
-                              <SelectTrigger className="video-select select-field-trigger" aria-label="Beat accent">
-                                <span className="select-field-label">
-                                  {ACCENTS.find((ac) => ac.value === selectedShot.accent)?.label ?? selectedShot.accent}
-                                </span>
-                                <ChevronDown size={11} aria-hidden="true" />
-                              </SelectTrigger>
-                              <SelectContent sheetTitle="BEAT ACCENT">
-                                {ACCENTS.map((ac) => (
-                                  <SelectItem key={ac.value} value={ac.value}>
-                                    {ac.label}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          </div>
+                          )}
                         </div>
-                      </div>
-                    )}
+                      )}
+                    </div>
+                  ) : (
+                    <div className="video-chat-empty">
+                      <strong>No shot selected</strong>
+                      <p>Plan your storyboard first, then click any shot to edit its sketch, lyrics sync, camera, or cut.</p>
+                    </div>
+                  )}
+                </div>
+              )}
 
-                    {/* SUBTAB 4: SURGICAL CLIP EDIT */}
-                    {shotTab === 'edit' && (
-                      <div className="video-shot-pane">
-                        {selectedShot.clipUrl ? (
-                          <form
-                            className="video-clip-edit-stack"
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              void handleEditClip();
-                            }}
+              {/* RAIL TAB 3: REFERENCES (Scroll-safe on 720p/Mobile, Primary Generate vs Ghost Upload) */}
+              {railTab === 'refs' && (
+                <div className="video-rail-panel is-scrollable scrollable" role="tabpanel" aria-labelledby={`${baseId}-rail-refs`}>
+                  <div className="video-assets-grid">
+                    {bibleAssets.map((asset) => {
+                      const bound = Boolean(Array.isArray(selectedShot?.assetIds) && selectedShot.assetIds.includes(asset.id));
+                      const isUserRef = Boolean(asset.userProvided || asset.source === 'uploaded');
+                      const busyAsset = busyFrames.has(`asset:${asset.id}`);
+                      return (
+                        <div key={asset.id} className={`video-asset-card ${bound ? 'is-bound' : ''}`}>
+                          <Tooltip
+                            title={asset.label}
+                            description={
+                              selectedShot
+                                ? bound
+                                  ? 'Attached to selected shot — click to remove'
+                                  : 'Click to attach to selected shot'
+                                : 'Visual reference'
+                            }
                           >
-                            <div className="video-edit-mode-grid" role="radiogroup" aria-label="Edit mode">
-                              {EDIT_KINDS.map((k) => (
-                                <button
-                                  key={k.value}
-                                  type="button"
-                                  role="radio"
-                                  aria-checked={clipEditKind === k.value}
-                                  className={`video-seg-btn ${clipEditKind === k.value ? 'active' : ''}`}
-                                  disabled={busyShotIds.has(selectedShot.id)}
-                                  onClick={() => setClipEditKind(k.value as EditKind)}
-                                >
-                                  {k.label}
-                                </button>
-                              ))}
-                            </div>
-                            {clipEditKind === 'retake' && (
-                              <div className="video-retake-bounds" aria-label="Retake window in seconds">
-                                <span className="video-dim">Window</span>
-                                <input
-                                  type="number"
-                                  step="0.1"
-                                  min="0"
-                                  max={Math.max(1, Number((selectedShot.qa?.durationSec ?? selectedShot.renderSec).toFixed(1)))}
-                                  className="video-input video-retake-num"
-                                  aria-label="Retake start seconds"
-                                  value={retakeFrom}
-                                  disabled={busyShotIds.has(selectedShot.id)}
-                                  onChange={(e) => setRetakeFrom(e.target.value)}
-                                />
-                                <span className="video-dim">–</span>
-                                <input
-                                  type="number"
-                                  step="0.1"
-                                  min="0.5"
-                                  max={Math.max(1, Number((selectedShot.qa?.durationSec ?? selectedShot.renderSec).toFixed(1)))}
-                                  className="video-input video-retake-num"
-                                  aria-label="Retake end seconds"
-                                  value={retakeTo}
-                                  disabled={busyShotIds.has(selectedShot.id)}
-                                  onChange={(e) => setRetakeTo(e.target.value)}
-                                />
-                                <span className="video-dim">s</span>
-                              </div>
-                            )}
-                            <textarea
-                              name="clipEdit"
-                              rows={3}
-                              className="video-textarea"
-                              value={clipEditInput}
-                              disabled={busyShotIds.has(selectedShot.id)}
-                              onChange={(e) => setClipEditInput(e.target.value)}
-                              placeholder={
-                                clipEditKind === 'retake'
-                                  ? 'Describe action for this window…'
-                                  : 'Edit clip (style, lighting, props)…'
-                              }
-                            />
-                            <button
-                              type="submit"
-                              className="video-primary-btn"
-                              disabled={busyShotIds.has(selectedShot.id) || !clipEditInput.trim()}
-                            >
-                              {busyShotIds.has(selectedShot.id) ? <Loader2 size={12} className="video-spin" /> : <Wand2 size={12} />}
-                              <span>Apply</span>
-                            </button>
-                          </form>
-                        ) : (
-                          <div className="video-chat-empty">
-                            <strong>Render shot first</strong>
-                            <p>Render this shot to unlock restyle, relight, and windowed retakes.</p>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="video-chat-empty">
-                    <strong>No shot selected</strong>
-                    <p>Plan your storyboard first, then click any shot to edit its sketch, lyrics sync, camera, or cut.</p>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* RAIL TAB 3: REFERENCES (Shared Characters, Locations, Style) */}
-            {railTab === 'refs' && (
-              <div className="video-rail-panel" role="tabpanel" aria-labelledby={`${baseId}-rail-refs`}>
-                <div className="video-assets-grid">
-                  {(wip?.plan?.bible.assets ?? []).map((asset) => {
-                    const bound = Boolean(selectedShot?.assetIds.includes(asset.id));
-                    return (
-                      <div key={asset.id} className={`video-asset-card ${bound ? 'is-bound' : ''}`}>
-                        <button
-                          type="button"
-                          className="video-asset-img-btn"
-                          onClick={() => selectedShot && toggleAssetOnShot(asset.id)}
-                          aria-label={bound ? `Unbind ${asset.label} from shot` : `Attach ${asset.label} to shot`}
-                          aria-pressed={bound}
-                        >
-                          <img
-                            src={asset.url}
-                            alt={asset.label}
-                            className="video-asset-img"
-                          />
-                        </button>
-                        <div className="video-asset-meta">
-                          <Tooltip title={asset.label}>
-                            <span>{asset.label}</span>
-                          </Tooltip>
-                          <Tooltip title={`Remove ${asset.label}`}>
                             <button
                               type="button"
-                              className="video-clear-btn"
-                              onClick={async () => {
-                                try {
-                                  const next = await removeAsset(song.id, asset.id);
-                                  applyWip(next);
-                                } catch (err: any) {
-                                  toast.error(err?.message || 'Could not remove reference');
-                                }
-                              }}
-                              aria-label={`Remove ${asset.label}`}
+                              className="video-asset-img-btn"
+                              onClick={() => selectedShot && toggleAssetOnShot(asset.id)}
+                              aria-label={bound ? `Unbind ${asset.label} from shot` : `Attach ${asset.label} to shot`}
+                              aria-pressed={bound}
                             >
-                              <Trash2 size={11} />
+                              <img
+                                src={asset.url}
+                                alt={asset.label}
+                                className="video-asset-img"
+                              />
+                              <span className={`video-ref-role-badge ${isUserRef ? 'is-user' : ''}`}>
+                                {assetRoleLabel(asset.role)}
+                              </span>
                             </button>
                           </Tooltip>
+                          <div className="video-asset-meta">
+                            <Tooltip title={asset.label}>
+                              <span className="video-asset-label">{asset.label}</span>
+                            </Tooltip>
+                            <div className="video-asset-meta-actions">
+                              <Tooltip
+                                title={`Edit ${asset.label} (${formatCr(VIDEO_COSTS.sketchUnit)})`}
+                                description="Edit or regenerate this reference"
+                              >
+                                <button
+                                  type="button"
+                                  className="video-clear-btn"
+                                  disabled={busyAsset}
+                                  onClick={() =>
+                                    setEditingAsset({
+                                      assetId: asset.id,
+                                      label: asset.label,
+                                      role: asset.role,
+                                      url: asset.url,
+                                      mode: 'edit',
+                                      prompt: '',
+                                      savedPrompt: asset.prompt ?? '',
+                                      imageSize: assetImageSize,
+                                    })
+                                  }
+                                  aria-label={`Edit ${asset.label}`}
+                                >
+                                  {busyAsset ? <Loader2 size={11} className="video-spin" /> : <Wand2 size={11} />}
+                                </button>
+                              </Tooltip>
+                              <Tooltip title={`Remove ${asset.label}`}>
+                                <button
+                                  type="button"
+                                  className="video-clear-btn is-danger"
+                                  disabled={busyAsset}
+                                  onClick={async () => {
+                                    try {
+                                      const next = await removeAsset(song.id, asset.id);
+                                      applyWip(next);
+                                    } catch (err: any) {
+                                      toast.error(err?.message || 'Could not remove reference');
+                                    }
+                                  }}
+                                  aria-label={`Remove ${asset.label}`}
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </Tooltip>
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {(wip?.plan?.bible.assets.length ?? 0) < 6 && (
-                  <div className="video-asset-form">
-                    <div className="video-two-col">
-                      <input
-                        name="assetLabel"
-                        className="video-input"
-                        value={newAssetLabel}
-                        onChange={(e) => setNewAssetLabel(e.target.value)}
-                        placeholder="Name (e.g. Lead Singer)"
-                      />
-                      <Select
-                        value={newAssetRole}
-                        onValueChange={(v) => setNewAssetRole(v as Asset['role'])}
-                      >
-                        <SelectTrigger className="video-select select-field-trigger" aria-label="Reference role">
-                          <span className="select-field-label">
-                            {newAssetRole === 'character'
-                              ? 'Character'
-                              : newAssetRole === 'world'
-                                ? 'Location'
-                                : newAssetRole === 'style'
-                                  ? 'Style'
-                                  : 'Prop'}
-                          </span>
-                          <ChevronDown size={11} aria-hidden="true" />
-                        </SelectTrigger>
-                        <SelectContent sheetTitle="REFERENCE ROLE">
-                          <SelectItem value="character">Character</SelectItem>
-                          <SelectItem value="world">Location</SelectItem>
-                          <SelectItem value="style">Style</SelectItem>
-                          <SelectItem value="prop">Prop</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <textarea
-                      name="assetPrompt"
-                      rows={2}
-                      className="video-textarea"
-                      value={newAssetPrompt}
-                      onChange={(e) => setNewAssetPrompt(e.target.value)}
-                      placeholder="Describe reference sheet to generate…"
-                    />
-                    <div className="video-asset-actions">
-                      <button
-                        type="button"
-                        className="video-mini-btn"
-                        disabled={busyFrames.has('asset') || !newAssetPrompt.trim()}
-                        onClick={() => void handleGenerateAsset()}
-                      >
-                        {busyFrames.has('asset') ? <Loader2 size={12} className="video-spin" /> : <Plus size={12} />}
-                        <span>Generate</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="video-mini-btn"
-                        disabled={busyFrames.has('asset')}
-                        onClick={() => triggerUpload('asset', undefined, newAssetRole)}
-                      >
-                        <Upload size={12} />
-                        <span>Upload</span>
-                      </button>
-                    </div>
+                      );
+                    })}
                   </div>
-                )}
-              </div>
-            )}
-          </aside>
-        </div>
+
+                  {bibleAssets.length < MAX_ASSETS && (
+                    <div className="video-asset-form">
+                      <div className="video-two-col">
+                        <input
+                          name="assetLabel"
+                          className="video-input"
+                          value={newAssetLabel}
+                          onChange={(e) => setNewAssetLabel(e.target.value)}
+                          placeholder="Name (e.g. Lead Singer)"
+                        />
+                        <Select
+                          value={newAssetRole}
+                          onValueChange={(v) => setNewAssetRole(v as Asset['role'])}
+                        >
+                          <SelectTrigger className="video-select select-field-trigger" aria-label="Reference role">
+                            <span className="select-field-label">
+                              {assetRoleLabel(newAssetRole)}
+                            </span>
+                            <ChevronDown size={11} aria-hidden="true" />
+                          </SelectTrigger>
+                          <SelectContent sheetTitle="REFERENCE ROLE" align="end">
+                            <SelectItem value="character">Character</SelectItem>
+                            <SelectItem value="world">Location</SelectItem>
+                            <SelectItem value="style">Style</SelectItem>
+                            <SelectItem value="prop">Prop</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <textarea
+                        name="assetPrompt"
+                        rows={2}
+                        className="video-textarea"
+                        value={newAssetPrompt}
+                        onChange={(e) => setNewAssetPrompt(e.target.value)}
+                        placeholder="Describe reference sheet to generate…"
+                      />
+                      <div className="video-asset-actions">
+                        <Tooltip title={`Generate Reference (${formatCr(VIDEO_COSTS.sketchUnit)})`} description="Create a consistent visual reference from prompt">
+                          <button
+                            type="button"
+                            className="video-primary-btn"
+                            disabled={busyFrames.has('asset') || !newAssetPrompt.trim()}
+                            onClick={() => void handleGenerateAsset()}
+                          >
+                            {busyFrames.has('asset') ? <Loader2 size={12} className="video-spin" /> : <Plus size={12} />}
+                            <span>Generate · {formatCr(VIDEO_COSTS.sketchUnit)}</span>
+                          </button>
+                        </Tooltip>
+                        <div className="video-quality-group" role="group" aria-label="Reference resolution">
+                          {(['1K', '2K'] as const).map((sz) => (
+                            <Tooltip
+                              key={sz}
+                              title={sz === '2K' ? '2K Reference' : '1K Reference'}
+                              description={sz === '2K' ? 'High-detail 1920×1088 sheet' : 'Fast 1360×768 sheet'}
+                            >
+                              <button
+                                type="button"
+                                className={`video-seg-btn ${assetImageSize === sz ? 'active' : ''}`}
+                                aria-pressed={assetImageSize === sz}
+                                onClick={() => setAssetImageSize(sz)}
+                              >
+                                {sz}
+                              </button>
+                            </Tooltip>
+                          ))}
+                        </div>
+                        <Tooltip title="Upload Reference" description="Upload a custom character, location, or style image">
+                          <button
+                            type="button"
+                            className="video-ghost-btn"
+                            disabled={busyFrames.has('asset')}
+                            onClick={() => triggerUpload('asset', undefined, newAssetRole)}
+                          >
+                            <Upload size={12} />
+                            <span>Upload</span>
+                          </button>
+                        </Tooltip>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </aside>
+          </div>
+        </>
       )}
 
-      {/* Mobile Bottom Focus Switcher (matches Rawchunks Editor responsive pattern) */}
+      {/* Mobile Bottom Focus Switcher (5-button nav preserved intact; unified via focusPane) */}
       <nav className="video-mobile-nav" aria-label="Studio Views">
         {(
           [
@@ -5350,11 +6170,8 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
               key={item.id}
               type="button"
               className={`video-mobile-btn ${active ? 'is-active' : ''}`}
-              onClick={() => {
-                setMobilePane(item.id);
-                if (item.id === 'player' || item.id === 'storyboard') setCenterView(item.id);
-                else setRailTab(item.id);
-              }}
+              aria-current={active ? 'page' : undefined}
+              onClick={() => focusPane(item.id)}
             >
               <Icon size={14} aria-hidden="true" />
               <span>{item.label}</span>
@@ -5363,7 +6180,653 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         })}
       </nav>
 
-      {/* Minimal Pre-Assemble / Pre-Save Master Upscale Dialog (reuses existing Modal + Button) */}
+      {/* Gated Overflow Project Actions Popover / Mobile Sheet (role="dialog", plain action buttons) */}
+      <Popover
+        open={overflowOpen && hasOverflowActions}
+        onClose={() => setOverflowOpen(false)}
+        anchorRef={overflowBtnRef}
+        placement="bottom"
+        align="end"
+        mobileSheet
+        sheetTitle="Project Actions"
+        role="dialog"
+        ariaLabel="Project actions"
+        className="video-overflow-menu"
+      >
+        <div className="video-menu-quality-row">
+          <span className="video-field-label">Quality</span>
+          <div className="video-quality-group" role="group" aria-label="Video Quality">
+            {QUALITIES.map((q) => (
+              <button
+                key={q.value}
+                type="button"
+                className="video-seg-btn"
+                aria-pressed={(wip?.quality ?? '720p') === q.value}
+                disabled={isAssembling}
+                onClick={() => void handleQualityChange(q.value)}
+              >
+                {q.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {hasPlan && unsketchedCount > 0 && (
+          <button
+            type="button"
+            className="video-menu-item"
+            disabled={isSketchingAll}
+            onClick={() => {
+              setOverflowOpen(false);
+              setSketchChoiceMode('half');
+              setSketchModalOpen(true);
+            }}
+          >
+            <ImageIcon size={14} aria-hidden="true" />
+            <span>Sketch Frames ({unsketchedCount} · {formatCr(sketchEstimate.halfCr)}–{formatCr(sketchEstimate.allCr)})</span>
+          </button>
+        )}
+
+        {hasPlan && heroCta !== 'render' && (
+          <button
+            type="button"
+            className="video-menu-item"
+            disabled={isPlanningFresh || isAssembling}
+            onClick={() => {
+              setOverflowOpen(false);
+              void handleRender({ onlyUnrendered: readyCount > 0 && remainingRenderCount > 0 });
+            }}
+          >
+            <Clapperboard size={14} aria-hidden="true" />
+            <span>{remainingRenderCount > 0 ? `Render Left (${remainingRenderCount})` : 'Re-render Clips'}</span>
+          </button>
+        )}
+
+        {hasPlan && readyCount > 0 && heroCta !== 'assemble' && (
+          <button
+            type="button"
+            className={`video-menu-item ${isAssemblyStale ? 'is-warning' : ''}`}
+            disabled={isAssembling}
+            onClick={() => {
+              setOverflowOpen(false);
+              openUpscaleDialog('assemble');
+            }}
+          >
+            <Film size={14} aria-hidden="true" />
+            <span>{hasAssembledMaster ? 'Re-assemble Master' : 'Assemble Master'}</span>
+          </button>
+        )}
+
+        {hasPlan && hasAssembledMaster && heroCta !== 'save' && (
+          <button
+            type="button"
+            className="video-menu-item"
+            disabled={busySaving || isAssembling}
+            onClick={() => {
+              setOverflowOpen(false);
+              openUpscaleDialog('save');
+            }}
+          >
+            <Save size={14} aria-hidden="true" />
+            <span>Save to Song</span>
+          </button>
+        )}
+
+        {downloadableUrl && (
+          <button
+            type="button"
+            className="video-menu-item"
+            disabled={downloadingKey !== null}
+            onClick={() => {
+              setOverflowOpen(false);
+              void handleDownload();
+            }}
+          >
+            <Download size={14} aria-hidden="true" />
+            <span>Download MP4</span>
+          </button>
+        )}
+
+        {hasPlan && (
+          <button
+            type="button"
+            className="video-menu-item is-danger"
+            disabled={busySaving}
+            onClick={() => {
+              setOverflowOpen(false);
+              setDiscardConfirmOpen(true);
+            }}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            <span>Discard Draft</span>
+          </button>
+        )}
+      </Popover>
+
+      {/* Reusable Read-Only Click/Tap Detail Popover / Mobile Sheet (Selectable text + Copy + Edit Shot jump) */}
+      <Popover
+        open={Boolean(detailPopover)}
+        onClose={() => setDetailPopover(null)}
+        anchorRef={detailAnchorRef}
+        placement="bottom"
+        align="end"
+        mobileSheet
+        sheetTitle={detailPopover?.title}
+        role="dialog"
+        ariaLabel={detailPopover?.title ?? 'Details'}
+        className="video-detail-popover"
+      >
+        {detailPopover && (
+          <div className="video-detail-content">
+            <div className="video-detail-head">
+              <div className="video-detail-titles">
+                <strong className="video-detail-title">{detailPopover.title}</strong>
+                {detailPopover.subtitle && <span className="video-detail-sub">{detailPopover.subtitle}</span>}
+              </div>
+              {detailPopover.badge && (
+                <span className={`video-detail-badge is-${detailPopover.badge.tone ?? 'muted'}`}>
+                  {detailPopover.badge.label}
+                </span>
+              )}
+              <button
+                type="button"
+                className="video-clear-btn video-detail-close"
+                onClick={() => setDetailPopover(null)}
+                aria-label="Close details"
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            {detailPopover.subtitle && (
+              <div className="video-detail-sheet-meta">
+                <span className="video-detail-sub">{detailPopover.subtitle}</span>
+                {detailPopover.badge && (
+                  <span className={`video-detail-badge is-${detailPopover.badge.tone ?? 'muted'}`}>
+                    {detailPopover.badge.label}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="video-detail-body scrollable">
+              {detailPopover.sections.map((sec, idx) => (
+                <div key={idx} className="video-detail-section">
+                  {sec.label && <span className="video-detail-label">{sec.label}</span>}
+                  <p className={`video-detail-text ${sec.mono ? 'is-mono' : ''}`}>{sec.text}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className="video-detail-actions">
+              <button type="button" className="video-mini-btn" onClick={() => void handleCopyDetail()}>
+                {detailCopied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{detailCopied ? 'Copied' : 'Copy'}</span>
+              </button>
+              {detailPopover.shotId && (
+                <button
+                  type="button"
+                  className="video-primary-btn"
+                  onClick={() => {
+                    const target = shots.find((sh) => sh.id === detailPopover.shotId);
+                    setDetailPopover(null);
+                    if (target) selectShot(target, true);
+                  }}
+                >
+                  <Sliders size={12} />
+                  <span>Edit Shot</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </Popover>
+
+      {/* Expandable Scene, Frame & Clip Edit Prompt Modal */}
+      <Modal
+        isOpen={Boolean(promptEditor)}
+        onClose={() => setPromptEditor(null)}
+        title={promptEditor?.title ?? 'Edit Prompt'}
+        size="md"
+      >
+        {promptEditor && (
+          <div className="video-prompt-modal-body">
+            <textarea
+              rows={10}
+              className="video-textarea video-modal-textarea"
+              value={promptEditor.value}
+              onChange={(e) => setPromptEditor((prev) => (prev ? { ...prev, value: e.target.value } : null))}
+              placeholder={
+                promptEditor.kind === 'scene'
+                  ? 'Describe the scene action, camera movement, lighting, and atmosphere…'
+                  : promptEditor.kind === 'startFrame'
+                    ? 'Describe the opening keyframe composition, subject, lighting, and palette…'
+                    : promptEditor.kind === 'endFrame'
+                      ? 'Describe the closing keyframe composition, subject, and lighting…'
+                      : 'Describe how to transform or retake this rendered clip…'
+              }
+            />
+            <div className="modal-footer-row">
+              <Button variant="ghost" size="sm" onClick={() => setPromptEditor(null)}>
+                Cancel
+              </Button>
+              <Button variant="primary" size="sm" onClick={handleSavePromptEditor}>
+                {promptEditor.kind === 'clipEdit' ? 'Done' : 'Save Prompt'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Edit / Regenerate Visual Reference Modal */}
+      <Modal
+        isOpen={Boolean(editingAsset)}
+        onClose={() => setEditingAsset(null)}
+        title={editingAsset ? `Reference · ${editingAsset.label}` : 'Edit Reference'}
+        size="sm"
+      >
+        {editingAsset && (
+          <form
+            className="video-asset-edit-modal"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleUpdateAsset();
+            }}
+          >
+            <div className="video-asset-edit-head">
+              <div className="video-asset-edit-thumb-wrap">
+                <img src={editingAsset.url} alt={editingAsset.label} className="video-asset-edit-thumb" />
+                <span className="video-ref-role-badge">{assetRoleLabel(editingAsset.role)}</span>
+              </div>
+              <div className="video-asset-edit-controls">
+                <div className="video-source-toggle" role="group" aria-label="Reference update mode">
+                  {(
+                    [
+                      { id: 'edit', label: 'Edit' },
+                      { id: 'regenerate', label: 'Regenerate' },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`video-seg-btn ${editingAsset.mode === m.id ? 'active' : ''}`}
+                      aria-pressed={editingAsset.mode === m.id}
+                      onClick={() =>
+                        setEditingAsset((prev) => {
+                          if (!prev || prev.mode === m.id) return prev;
+                          const nextPrompt =
+                            m.id === 'regenerate'
+                              ? prev.prompt.trim() || prev.savedPrompt
+                              : prev.prompt === prev.savedPrompt
+                                ? ''
+                                : prev.prompt;
+                          return { ...prev, mode: m.id, prompt: nextPrompt };
+                        })
+                      }
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="video-quality-group" role="group" aria-label="Reference output size">
+                  {(['1K', '2K'] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      className={`video-seg-btn ${editingAsset.imageSize === sz ? 'active' : ''}`}
+                      aria-pressed={editingAsset.imageSize === sz}
+                      onClick={() => setEditingAsset((prev) => (prev ? { ...prev, imageSize: sz } : null))}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <textarea
+              rows={4}
+              className="video-textarea"
+              value={editingAsset.prompt}
+              onChange={(e) =>
+                setEditingAsset((prev) => (prev ? { ...prev, prompt: e.target.value } : null))
+              }
+              placeholder={
+                editingAsset.mode === 'edit'
+                  ? 'Describe what to change (lighting, outfit, pose, angle)…'
+                  : 'Describe the reference sheet to generate fresh…'
+              }
+              aria-label="Reference prompt"
+            />
+            <div className="modal-footer-row">
+              <Button variant="ghost" size="sm" onClick={() => setEditingAsset(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={busyFrames.has(`asset:${editingAsset.assetId}`) || !editingAsset.prompt.trim()}
+              >
+                {busyFrames.has(`asset:${editingAsset.assetId}`) ? (
+                  <Loader2 size={12} className="video-spin" />
+                ) : (
+                  <Wand2 size={12} />
+                )}
+                <span>
+                  {editingAsset.mode === 'edit' ? 'Apply' : 'Regenerate'} · {formatCr(VIDEO_COSTS.sketchUnit)}
+                </span>
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* 3-Concept Visual Selection & Iteration Modal (Zero-Scroll Desktop + Mobile) */}
+      <Modal
+        isOpen={conceptsModalOpen && hasPendingConcepts}
+        onClose={() => setConceptsModalOpen(false)}
+        title="Choose Visual Concept"
+        headerMeta={(() => {
+          const board = wip?.concepts;
+          const freeLeft = Math.max(0, (board?.maxFreeEdits ?? 3) - (board?.editsUsed ?? 0));
+          return (
+            <span className={`video-concept-quota ${freeLeft === 0 ? 'is-paid' : ''}`}>
+              {freeLeft > 0
+                ? `${freeLeft} free edit${freeLeft === 1 ? '' : 's'} left`
+                : `Edits paid · ${formatCr(conceptEditScope === 'all' ? VIDEO_COSTS.conceptsAll : VIDEO_COSTS.conceptsSingle)}`}
+            </span>
+          );
+        })()}
+        size="xl"
+        className="video-concepts-modal"
+      >
+        {(() => {
+          const board = wip?.concepts;
+          const freeLeft = Math.max(0, (board?.maxFreeEdits ?? 3) - (board?.editsUsed ?? 0));
+          const activeConceptId = selectedConceptId ?? conceptOptions[0]?.id ?? null;
+          const paidFollowUpCr =
+            conceptEditScope === 'all' ? VIDEO_COSTS.conceptsAll : VIDEO_COSTS.conceptsSingle;
+          const busyConceptAction = isConcepting || busyApprovingConcept;
+
+          return (
+            <div className="video-concepts-shell">
+              {/* Mobile-only compact 3-concept tab switcher */}
+              <div className="video-concepts-tabs" role="tablist" aria-label="Visual concepts">
+                {conceptOptions.map((c, idx) => {
+                  const selected = c.id === activeConceptId;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      className={`video-concepts-tab ${selected ? 'is-selected' : ''}`}
+                      onClick={() => setSelectedConceptId(c.id)}
+                    >
+                      <span className="video-concepts-tab-num">{idx + 1}</span>
+                      <span className="video-concepts-tab-title">{c.title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Desktop 3-column grid / Mobile active single-card stage */}
+              <div className="video-concepts-grid" role="radiogroup" aria-label="Select a visual concept">
+                {conceptOptions.map((c, idx) => {
+                  const selected = c.id === activeConceptId;
+                  const conceptAssets = Array.isArray(c.assets) ? c.assets : [];
+                  const plannedRefs = Array.isArray(c.plannedRefs) ? c.plannedRefs : [];
+                  const isDense = conceptAssets.length > 2 || plannedRefs.length > 0;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`video-concept-card ${selected ? 'is-selected' : ''}`}
+                      data-dense={isDense ? 'true' : undefined}
+                      onClick={() => setSelectedConceptId(c.id)}
+                      disabled={busyConceptAction}
+                    >
+                      <div className="video-concept-head">
+                        <span className="video-concept-index">0{idx + 1}</span>
+                        <span className="video-concept-title">{c.title}</span>
+                        <span className={`video-concept-check ${selected ? 'is-on' : ''}`} aria-hidden="true">
+                          {selected && <Check size={11} />}
+                        </span>
+                      </div>
+
+                      <div className="video-concept-opener">
+                        {c.openingFrame?.url ? (
+                          <img
+                            src={c.openingFrame.url}
+                            alt={`${c.title} opening scene`}
+                            className="video-concept-opener-img"
+                          />
+                        ) : (
+                          <div className="video-concept-placeholder">
+                            <ImageIcon size={18} aria-hidden="true" />
+                          </div>
+                        )}
+                        <span className="video-concept-chip">SHOT 01</span>
+                      </div>
+
+                      {conceptAssets.length > 0 && (
+                        <div
+                          className="video-concept-refs"
+                          data-count={Math.min(MAX_ASSETS, conceptAssets.length)}
+                        >
+                          {conceptAssets.map((ref) => {
+                            const isUserRef = Boolean(ref.userProvided || ref.source === 'uploaded');
+                            return (
+                              <div key={ref.id} className="video-concept-ref">
+                                <div className="video-concept-ref-box">
+                                  <img src={ref.url} alt={ref.label} className="video-concept-ref-img" />
+                                  <span className={`video-ref-role-badge ${isUserRef ? 'is-user' : ''}`}>
+                                    {isUserRef ? 'Yours' : assetRoleShort(ref.role)}
+                                  </span>
+                                </div>
+                                <span className="video-concept-ref-label">{ref.label}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {plannedRefs.length > 0 && (
+                        <div className="video-concept-planned" aria-label="Additional planned references">
+                          {plannedRefs.map((pr, pIdx) => (
+                            <span
+                              key={`${c.id}-planned-${pIdx}`}
+                              className="video-concept-planned-chip"
+                              title={`${assetRoleLabel(pr.role)}: ${pr.prompt}`}
+                            >
+                              +{assetRoleShort(pr.role)} · {pr.label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <p className="video-concept-tagline">{c.tagline}</p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Compact Follow-up + Approve Bar */}
+              <form
+                className="video-concepts-footer"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleConceptIterate(conceptEditScope);
+                }}
+              >
+                <div className="video-concepts-refine-row">
+                  <div className="video-concepts-scope" role="group" aria-label="Edit scope">
+                    <button
+                      type="button"
+                      className={`video-seg-btn ${conceptEditScope === 'single' ? 'active' : ''}`}
+                      aria-pressed={conceptEditScope === 'single'}
+                      disabled={busyConceptAction}
+                      onClick={() => setConceptEditScope('single')}
+                    >
+                      This
+                    </button>
+                    <button
+                      type="button"
+                      className={`video-seg-btn ${conceptEditScope === 'all' ? 'active' : ''}`}
+                      aria-pressed={conceptEditScope === 'all'}
+                      disabled={busyConceptAction}
+                      onClick={() => setConceptEditScope('all')}
+                    >
+                      All 3
+                    </button>
+                  </div>
+
+                  <input
+                    type="text"
+                    className="video-input video-concepts-input"
+                    value={conceptFollowUp}
+                    onChange={(e) => setConceptFollowUp(e.target.value)}
+                    disabled={busyConceptAction}
+                    placeholder={
+                      freeLeft > 0
+                        ? `Adjust ${conceptEditScope === 'all' ? 'all 3 concepts' : 'selected concept, refs, or Shot 1'} (${freeLeft} free left)…`
+                        : `Adjust ${conceptEditScope === 'all' ? 'all 3' : 'selected'} (${formatCr(paidFollowUpCr)})…`
+                    }
+                    aria-label="Follow-up instructions for visual concepts"
+                  />
+
+                  <Button
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busyConceptAction || !conceptFollowUp.trim()}
+                    className="video-concepts-refine-btn"
+                  >
+                    {isConcepting ? <Loader2 size={13} className="video-spin" /> : <Send size={13} />}
+                    <span>{freeLeft > 0 ? 'Refine' : `Refine · ${formatCr(paidFollowUpCr)}`}</span>
+                  </Button>
+                </div>
+
+                <div className="video-concepts-approve-row">
+                  {freeLeft === 0 && (
+                    <span className="video-concept-paid-note" role="status">
+                      3 free edits used — follow-ups now cost {formatCr(VIDEO_COSTS.conceptsSingle)} (single) or {formatCr(VIDEO_COSTS.conceptsAll)} (all 3)
+                    </span>
+                  )}
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={busyConceptAction || !activeConceptId}
+                    onClick={() => void handleApproveAndBuildStoryboard(activeConceptId ?? undefined)}
+                    className="video-concepts-approve-btn"
+                  >
+                    {busyApprovingConcept ? <Loader2 size={13} className="video-spin" /> : <Check size={13} />}
+                    <span>Storyboard · {formatCr(VIDEO_COSTS.storyboard)}</span>
+                  </Button>
+                </div>
+              </form>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* Post-Storyboard Sketch Selection Modal (NO SKETCHES / HALF / ALL with dynamic CR) */}
+      <Modal
+        isOpen={sketchModalOpen && hasPlan && unsketchedCount > 0}
+        onClose={() => {
+          setSketchModalOpen(false);
+          if (wip?.sketchPromptPending) {
+            void handleSketchSection(undefined, 'none');
+          }
+        }}
+        title="Opening Sketches"
+        size="sm"
+        className="video-sketch-modal"
+      >
+        {(() => {
+          const { unsketchedCount: allCnt, halfCount: halfCnt, allCr, halfCr } = sketchEstimate;
+          const options: Array<{ value: 'none' | 'half' | 'all'; label: string; badge: string; detail: string }> = [
+            {
+              value: 'none',
+              label: 'NO SKETCHES',
+              badge: '0 CR',
+              detail: 'Skip frame sketches and review or render directly',
+            },
+            {
+              value: 'half',
+              label: `HALF (${formatCr(halfCr)})`,
+              badge: `${halfCnt} FRAMES`,
+              detail: 'Sketch key section and chunk opening frames first',
+            },
+            {
+              value: 'all',
+              label: `ALL (${formatCr(allCr)})`,
+              badge: `${allCnt} FRAMES`,
+              detail: 'Sketch every remaining unsketched shot opening frame',
+            },
+          ];
+          return (
+            <div className="video-upscale-body">
+              <div className="video-upscale-options" role="radiogroup" aria-label="Sketch coverage">
+                {options.map((opt) => {
+                  const active = sketchChoiceMode === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`video-upscale-opt ${active ? 'is-selected' : ''}`}
+                      onClick={() => setSketchChoiceMode(opt.value)}
+                    >
+                      <span className="video-upscale-opt-head">
+                        <span className="video-upscale-opt-title">{opt.label}</span>
+                        <span className="video-upscale-badge">{opt.badge}</span>
+                      </span>
+                      <span className="video-upscale-opt-detail">{opt.detail}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="modal-footer-row video-upscale-actions">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setSketchModalOpen(false);
+                    if (wip?.sketchPromptPending) {
+                      void handleSketchSection(undefined, 'none');
+                    }
+                  }}
+                >
+                  Skip
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={isSketchingAll}
+                  onClick={() => {
+                    const chosen = sketchChoiceMode;
+                    setSketchModalOpen(false);
+                    void handleSketchSection(undefined, chosen);
+                  }}
+                >
+                  {sketchChoiceMode === 'none'
+                    ? 'Continue'
+                    : sketchChoiceMode === 'half'
+                      ? `Sketch Half · ${formatCr(halfCr)}`
+                      : `Sketch All · ${formatCr(allCr)}`}
+                </Button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* Pre-Assemble / Pre-Save Master Resolution Modal (+ Optional Assembly Note) */}
       <Modal
         isOpen={Boolean(upscaleDialog)}
         onClose={() => setUpscaleDialog(null)}
@@ -5374,30 +6837,38 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
           const rawRes = wip?.masterResolution ?? wip?.quality ?? '720p';
           const currentRes = rawRes === '4k' ? '4K' : rawRes;
           const show1080 = rawRes !== '1080p' && rawRes !== '4k';
+          const isSave = upscaleDialog === 'save';
           const options: Array<{ value: Master; label: string; badge: string; detail: string }> = [
             {
               value: 'none',
               label: `Keep ${currentRes}`,
-              badge: 'FAST',
-              detail: upscaleDialog === 'save' ? 'Save current master immediately' : 'Mount cuts at current resolution',
+              badge: isSave ? 'FREE' : formatCr(VIDEO_COSTS.assemble),
+              detail: isSave ? 'Save current master immediately' : 'Assemble cuts at current resolution',
             },
             ...(show1080
               ? [
-                  {
-                    value: '1080p' as const,
-                    label: 'Upscale to 1080p',
-                    badge: 'HD',
-                    detail: 'Super-resolve master to 1080p without altering shots',
-                  },
-                ]
+                {
+                  value: '1080p' as const,
+                  label: 'Upscale to 1080p',
+                  badge: isSave ? formatCr(VIDEO_COSTS.upscale) : formatCr(VIDEO_COSTS.assembleUpscale),
+                  detail: 'Upscale master to 1080p without changing shots',
+                },
+              ]
               : []),
             {
               value: '4k',
               label: 'Upscale to 4K',
-              badge: 'UHD',
-              detail: 'Super-resolve master to 4K without altering shots',
+              badge: isSave ? formatCr(VIDEO_COSTS.upscale) : formatCr(VIDEO_COSTS.assembleUpscale),
+              detail: 'Upscale master to 4K without changing shots',
             },
           ];
+          const confirmCr = isSave
+            ? upscaleChoice === 'none'
+              ? 0
+              : VIDEO_COSTS.upscale
+            : upscaleChoice === 'none'
+              ? VIDEO_COSTS.assemble
+              : VIDEO_COSTS.assembleUpscale;
           return (
             <div className="video-upscale-body">
               <div className="video-upscale-options" role="radiogroup" aria-label="Output resolution">
@@ -5421,18 +6892,30 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                   );
                 })}
               </div>
+              {upscaleDialog === 'assemble' && (
+                <label className="video-field">
+                  <span>Assembly Note (optional)</span>
+                  <input
+                    name="assembleNote"
+                    className="video-input"
+                    value={assembleNote}
+                    onChange={(e) => setAssembleNote(e.target.value)}
+                    placeholder="Pacing, cut transitions, or color grade direction…"
+                  />
+                </label>
+              )}
               <div className="modal-footer-row video-upscale-actions">
                 <Button variant="ghost" size="sm" onClick={() => setUpscaleDialog(null)}>
                   Cancel
                 </Button>
                 <Button variant="primary" size="sm" onClick={confirmUpscaleDialog}>
-                  {upscaleDialog === 'save'
+                  {isSave
                     ? upscaleChoice === 'none'
                       ? 'Save'
-                      : `Upscale & Save`
+                      : `Upscale & Save · ${formatCr(confirmCr)}`
                     : upscaleChoice === 'none'
-                      ? 'Assemble'
-                      : `Upscale & Assemble`}
+                      ? `Assemble · ${formatCr(confirmCr)}`
+                      : `Upscale & Assemble · ${formatCr(confirmCr)}`}
                 </Button>
               </div>
             </div>
@@ -5450,7 +6933,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       >
         <div className="modal-confirm-body">
           <p className="modal-confirm-text">
-            Clear the current storyboard, sketches, and uncommitted video cuts for{' '}
+            Clear the current storyboard, sketches, and unsaved video cuts for{' '}
             <strong>{song.title}</strong>? This cannot be undone.
           </p>
           <div className="modal-footer-row">
@@ -5472,29 +6955,28 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         </div>
       </Modal>
 
-      {/* Standardized Cinema Expand Viewer Modal */}
+      {/* Standardized Cinema Expand Viewer Modal (Fullscreen in headerMeta, Loop toggle, Pointer-capture scrub) */}
       <Modal
         isOpen={cinemaOpen}
         onClose={() => setCinemaOpen(false)}
         title={`${song.title}${selectedShot && stageView === 'shot' ? ` · Shot ${String(selectedShot.index + 1).padStart(2, '0')}` : ''}`}
+        headerMeta={
+          <Tooltip title={isNativeFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'} shortcut="F">
+            <button
+              type="button"
+              className="video-mini-btn"
+              onClick={() => void toggleNativeFullscreen()}
+              aria-label={isNativeFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            >
+              {isNativeFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              <span>{isNativeFullscreen ? 'Window' : 'Fullscreen'}</span>
+            </button>
+          </Tooltip>
+        }
         size="xl"
         className="video-cinema-modal"
       >
         <div ref={cinemaShellRef} className="video-cinema-shell">
-          <div className="video-cinema-head-actions">
-            <Tooltip title={isNativeFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}>
-              <button
-                type="button"
-                className="video-mini-btn"
-                onClick={() => void toggleNativeFullscreen()}
-                aria-label={isNativeFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-              >
-                {isNativeFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                <span>{isNativeFullscreen ? 'Window' : 'Fullscreen'}</span>
-              </button>
-            </Tooltip>
-          </div>
-
           <div
             className="video-cinema-stage"
             role="button"
@@ -5535,7 +7017,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
           <div className="video-cinema-foot">
             <div className={`editor-transport-deck ${playing ? 'is-playing' : ''}`}>
               <div className="editor-transport-controls">
-                <Tooltip title="Back to Start">
+                <Tooltip title="Back to Start" shortcut="0">
                   <button type="button" className="editor-transport-btn" onClick={handleReturnToZero} aria-label="Back to start">
                     <SkipBack size={12} />
                   </button>
@@ -5556,6 +7038,17 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                     <Square size={11} />
                   </button>
                 </Tooltip>
+                <Tooltip title="Loop" description="Loop playback" shortcut="L">
+                  <button
+                    type="button"
+                    className={`editor-transport-btn ${loop ? 'active' : ''}`}
+                    onClick={handleToggleLoop}
+                    aria-label="Toggle loop"
+                    aria-pressed={loop}
+                  >
+                    <Repeat size={12} />
+                  </button>
+                </Tooltip>
               </div>
               <div className={`editor-header-time ${playing ? 'playing' : ''}`}>
                 <span className="editor-header-time-current">{formatClock(displayTime)}</span>
@@ -5567,7 +7060,18 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
             <div
               ref={cinemaTimelineRef}
               className="video-cinema-scrub"
-              onPointerDown={(e) => handleTimelinePointer(e, cinemaTimelineRef)}
+              role="slider"
+              tabIndex={0}
+              aria-label="Cinema timeline scrubber"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(durationSec)}
+              aria-valuenow={Math.round(displayTime)}
+              aria-valuetext={formatClock(displayTime)}
+              onPointerDown={(e) => handleScrubPointerDown(e, cinemaTimelineRef)}
+              onPointerMove={(e) => handleScrubPointerMove(e, cinemaTimelineRef)}
+              onPointerUp={handleScrubPointerUp}
+              onPointerCancel={handleScrubPointerUp}
+              onKeyDown={handleScrubKeyDown}
             >
               <Waveform
                 audioUrl={song.url}
@@ -5578,6 +7082,35 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
               />
               <div ref={cinemaPlayheadRef} className="video-playhead" aria-hidden="true" />
             </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Keyboard Shortcuts Reference Modal (DRY reuse of .editor-shortcuts-* classes) */}
+      <Modal
+        isOpen={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        title="KEYBOARD SHORTCUTS"
+        size="md"
+      >
+        <div className="editor-shortcuts-sheet">
+          {VIDEO_SHORTCUT_GROUPS.map((group) => (
+            <div key={group.title} className="editor-shortcuts-group">
+              <div className="editor-shortcuts-group-title">{group.title}</div>
+              <div className="editor-shortcuts-list">
+                {group.items.map((item) => (
+                  <div key={item.keys} className="editor-shortcuts-row">
+                    <span className="editor-shortcuts-label">{item.label}</span>
+                    <kbd className="editor-shortcuts-kbd">{item.keys}</kbd>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+          <div className="modal-footer-row">
+            <Button size="sm" variant="primary" onClick={() => setShortcutsOpen(false)}>
+              DONE
+            </Button>
           </div>
         </div>
       </Modal>
