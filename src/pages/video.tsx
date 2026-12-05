@@ -2482,7 +2482,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       prev.map((op) => (op.status === 'running' ? { ...op, status: 'error', detail: 'Stopped' } : op))
     );
     setSketchingIds([]);
-    setWip(restoreLocalStage);
+    updateWipLocal(restoreLocalStage);
     setSteps((prev) =>
       prev.map((st) => (st.status === 'running' ? { ...st, status: 'error', detail: 'Stopped' } : st))
     );
@@ -2496,33 +2496,51 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     }
   };
 
-  const handleGenerateFrame = async (shot: Shot, target: 'start' | 'end', edit = false) => {
-    const prompt = edit
-      ? frameEditInput.trim()
-      : (target === 'end'
-          ? shot.endFramePrompt || `${shot.prompt}. Closing moment.`
-          : shot.startFramePrompt || shot.prompt
-        ).trim();
+  const handleGenerateFrame = async (
+    shotId: string,
+    target: 'start' | 'end',
+    edit = false,
+    retry = false,
+    overrideInstruction?: string
+  ) => {
+    const frameKey = `${shotId}:${target}`;
+    if (busyFrames.has(frameKey)) return;
+
+    await flushPendingShotPatches(shotId);
+    const liveShot = wipRef.current?.plan?.sections.flatMap((s) => s.shots).find((s) => s.id === shotId);
+    if (!liveShot) return;
+
+    const editText = (overrideInstruction ?? frameEditInput).trim();
+    const prompt = edit ? editText : resolveFramePrompt(liveShot, target);
     if (!prompt) {
-      toast.error('Add a scene description first');
+      toast.error(edit ? 'Describe the edit first' : 'Add a scene description first');
       return;
     }
 
-    const frameKey = `${shot.id}:${target}`;
-    if (busyFrames.has(frameKey)) return;
+    if (!await ensureFunded(`Add credits or start a session to generate a frame (${formatCr(VIDEO_COSTS.sketchUnit)})`)) {
+      return;
+    }
     const opId = `op-frame-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const opLabel = `Sketching Shot ${String(shot.index + 1).padStart(2, '0')}`;
+    const opLabel = `${edit ? 'Editing' : 'Sketching'} Shot ${String(liveShot.index + 1).padStart(2, '0')}`;
 
     addBusyFrame(frameKey);
-    upsertOp(opId, { type: 'frame', label: opLabel, detail: target === 'end' ? 'End frame' : 'Start frame', status: 'running', targetIds: [shot.id] });
+    upsertOp(opId, {
+      type: 'frame',
+      label: opLabel,
+      detail: `${target === 'end' ? 'End' : 'Start'} · ${frameImageSize}`,
+      status: 'running',
+      targetIds: [shotId],
+    });
     try {
-      await flushPendingShotPatches(shot.id);
+      await flushPendingShotPatches(shotId);
+      const latestShot = wipRef.current?.plan?.sections.flatMap((s) => s.shots).find((s) => s.id === shotId);
+      const livePrompt = edit ? editText : latestShot ? resolveFramePrompt(latestShot, target) : prompt;
       const next = await requestFrame(song.id, {
         target,
-        shotId: shot.id,
-        prompt,
+        shotId,
+        prompt: livePrompt,
         edit,
-        imageSize: '1K',
+        imageSize: frameImageSize,
       });
       applyWip(next);
       upsertOp(opId, { type: 'frame', label: opLabel, detail: 'Ready', status: 'done' });
@@ -2532,29 +2550,45 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       }
       toast.success(edit ? 'Frame updated' : 'Sketch ready');
     } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'frame', label: opLabel, status: 'error' });
+        delBusyFrame(frameKey);
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(VIDEO_COSTS.sketchUnit)})`,
+          force: true,
+        });
+        if (ready) void handleGenerateFrame(shotId, target, edit, true, edit ? editText : undefined);
+        return;
+      }
       upsertOp(opId, { type: 'frame', label: opLabel, detail: err?.message, status: 'error' });
       toast.error(err?.message || 'Could not generate sketch');
     } finally {
       delBusyFrame(frameKey);
+      syncBalances();
     }
   };
 
-  const handleGenerateAsset = async () => {
+  const handleGenerateAsset = async (retry = false) => {
     if (!newAssetPrompt.trim() || busyFrames.has('asset')) {
       if (!newAssetPrompt.trim()) toast.error('Describe the character or location');
+      return;
+    }
+    if (!await ensureFunded(`Add credits or start a session to generate a reference (${formatCr(VIDEO_COSTS.sketchUnit)})`)) {
       return;
     }
     const labelText = newAssetLabel.trim() || 'Reference';
     const opId = `op-asset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     addBusyFrame('asset');
-    upsertOp(opId, { type: 'frame', label: `Reference: ${labelText}`, detail: 'Generating', status: 'running' });
+    upsertOp(opId, { type: 'frame', label: `Reference: ${labelText}`, detail: assetImageSize, status: 'running' });
     try {
       const next = await requestFrame(song.id, {
         target: 'asset',
         label: labelText,
         role: newAssetRole,
         prompt: newAssetPrompt.trim(),
-        imageSize: '1K',
+        imageSize: assetImageSize,
       });
       applyWip(next);
       upsertOp(opId, { type: 'frame', label: `Reference: ${labelText}`, detail: 'Ready', status: 'done' });
@@ -2562,10 +2596,75 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       setNewAssetPrompt('');
       toast.success('Reference sheet added');
     } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'frame', label: `Reference: ${labelText}`, status: 'error' });
+        delBusyFrame('asset');
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(VIDEO_COSTS.sketchUnit)})`,
+          force: true,
+        });
+        if (ready) void handleGenerateAsset(true);
+        return;
+      }
       upsertOp(opId, { type: 'frame', label: `Reference: ${labelText}`, detail: err?.message, status: 'error' });
       toast.error(err?.message || 'Reference generation failed');
     } finally {
       delBusyFrame('asset');
+      syncBalances();
+    }
+  };
+
+  const handleUpdateAsset = async (draft?: NonNullable<typeof editingAsset>, retry = false) => {
+    const current = draft ?? editingAsset;
+    if (!current) return;
+    const promptText = current.prompt.trim();
+    if (!promptText) {
+      toast.error(current.mode === 'edit' ? 'Describe the edit first' : 'Describe the reference first');
+      return;
+    }
+    const frameKey = `asset:${current.assetId}`;
+    if (busyFrames.has(frameKey)) return;
+    if (!await ensureFunded(`Add credits or start a session to update reference (${formatCr(VIDEO_COSTS.sketchUnit)})`)) {
+      return;
+    }
+    const opId = `op-asset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const verb = current.mode === 'edit' ? 'Editing' : 'Regenerating';
+    addBusyFrame(frameKey);
+    upsertOp(opId, { type: 'frame', label: `${verb}: ${current.label}`, detail: current.imageSize, status: 'running' });
+    try {
+      const next = await requestFrame(song.id, {
+        target: 'asset',
+        assetId: current.assetId,
+        label: current.label,
+        role: current.role,
+        prompt: promptText,
+        edit: current.mode === 'edit',
+        imageSize: current.imageSize,
+      });
+      applyWip(next);
+      upsertOp(opId, { type: 'frame', label: `${verb}: ${current.label}`, detail: 'Ready', status: 'done' });
+      setEditingAsset(null);
+      toast.success(current.mode === 'edit' ? 'Reference updated' : 'Reference regenerated');
+    } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'frame', label: `${verb}: ${current.label}`, status: 'error' });
+        delBusyFrame(frameKey);
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(VIDEO_COSTS.sketchUnit)})`,
+          force: true,
+        });
+        if (ready) void handleUpdateAsset(current, true);
+        return;
+      }
+      upsertOp(opId, { type: 'frame', label: `${verb}: ${current.label}`, detail: err?.message, status: 'error' });
+      toast.error(err?.message || 'Reference update failed');
+    } finally {
+      delBusyFrame(frameKey);
+      syncBalances();
     }
   };
 
@@ -2598,6 +2697,24 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     }
   };
 
+  useEffect(() => {
+    setFrameEditTarget(null);
+    setFrameEditInput('');
+  }, [selectedShotId]);
+
+  useEffect(() => {
+    if (!selectedShot) return;
+    const rawDur =
+      typeof selectedShot.qa?.durationSec === 'number' && Number.isFinite(selectedShot.qa.durationSec)
+        ? selectedShot.qa.durationSec
+        : selectedShot.endSec - selectedShot.startSec;
+    const dur = Math.max(2.0, Number.isFinite(rawDur) ? rawDur : 2.0);
+    const from = Math.min(1.0, Math.max(0.3, dur * 0.25));
+    const to = Math.max(from + 0.7, dur - 0.3);
+    setRetakeFrom(from.toFixed(1));
+    setRetakeTo(to.toFixed(1));
+  }, [selectedShot?.id, selectedShot?.qa?.durationSec, selectedShot?.startSec, selectedShot?.endSec]);
+
   // Auto-follow active section & shot during live playback (without clobbering Edit Shot inputs)
   useEffect(() => {
     if (!playing || stageView !== 'full') return;
@@ -2609,10 +2726,14 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     }
   }, [playing, stageView, deckVisual.activeSectionId, deckVisual.activeShotId, railTab]);
 
-  const handleEditClip = async () => {
-    if (!selectedShot || !clipEditInput.trim() || busyShotIds.has(selectedShot.id)) return;
+  const handleEditClip = async (retry = false, overrideInstruction?: string) => {
+    if (!selectedShot || busyShotIds.has(selectedShot.id)) return;
+    const instruction = (overrideInstruction ?? clipEditInput).trim();
+    if (!instruction) return;
     const targetShot = selectedShot;
-    const instruction = clipEditInput.trim();
+    const shotCr = estimateDurationCr(Math.max(0.4, targetShot.endSec - targetShot.startSec));
+    if (!await ensureFunded(`Add credits or start a session to edit this clip (${formatCr(shotCr)})`)) return;
+
     const kind = clipEditKind;
     const fromSec = Number.parseFloat(retakeFrom);
     const toSec = Number.parseFloat(retakeTo);
@@ -2634,8 +2755,21 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       upsertOp(opId, { type: 'edit', label: opLabel, detail: 'Ready', status: 'done' });
       toast.success('Clip updated');
     } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'edit', label: opLabel, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(shotCr)})`,
+          force: true,
+        });
+        if (ready) void handleEditClip(true, instruction);
+        return;
+      }
       upsertOp(opId, { type: 'edit', label: opLabel, detail: err?.message, status: 'error' });
       toast.error(err?.message || 'Clip edit failed');
+    } finally {
+      syncBalances();
     }
   };
 
