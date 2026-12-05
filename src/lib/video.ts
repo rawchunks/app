@@ -815,87 +815,6 @@ export function createClientIdleWip(songId: string, quality: Quality = '720p'): 
   };
 }
 
-export function buildClientFallbackScore(song: Song): Score {
-  const durationSec = Math.max(5, Number(song.duration) > 0 ? Number(song.duration) : 120);
-  const bpm = 120;
-  const meter = 4;
-  const beatPeriod = 60 / bpm;
-  const barPeriod = beatPeriod * meter;
-  const beats: Beat[] = [];
-  const bars: Bar[] = [];
-  let beatIdx = 0;
-  for (let t = 0; t < durationSec; t += beatPeriod) {
-    const bar = Math.floor(beatIdx / meter);
-    const beatInBar = beatIdx % meter;
-    beats.push({
-      index: beatIdx,
-      bar,
-      beatInBar,
-      t: Math.round(t * 1000) / 1000,
-      strength: beatInBar === 0 ? 0.9 : 0.6,
-    });
-    beatIdx++;
-  }
-  const barCount = Math.max(1, Math.ceil(durationSec / barPeriod));
-  for (let b = 0; b < barCount; b++) {
-    const startSec = Math.round(b * barPeriod * 1000) / 1000;
-    const endSec = Math.round(Math.min(durationSec, (b + 1) * barPeriod) * 1000) / 1000;
-    bars.push({
-      index: b,
-      startSec,
-      endSec,
-      energy: 0.65,
-      centroidHz: 1500,
-      bandwidthHz: 1500,
-      flatness: 0.05,
-      chroma: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    });
-  }
-  const sectionCount = durationSec < 45 ? 2 : 4;
-  const sections: Structure[] = [];
-  for (let i = 0; i < sectionCount; i++) {
-    const startSec = Math.round(((durationSec * i) / sectionCount) * 1000) / 1000;
-    const endSec = Math.round(((durationSec * (i + 1)) / sectionCount) * 1000) / 1000;
-    const startBar = Math.floor(startSec / barPeriod);
-    const endBar = Math.max(startBar, Math.ceil(endSec / barPeriod) - 1);
-    const label = `Section ${i + 1}`;
-    sections.push({
-      id: `sec-${String(i + 1).padStart(2, '0')}`,
-      label,
-      tags: [],
-      cues: [],
-      startSec,
-      endSec,
-      startBar,
-      endBar,
-      energy: 0.65,
-      lyrics: [],
-    });
-  }
-  return {
-    songId: song.id,
-    title: song.title || 'Untitled',
-    prompt: '',
-    genres: Array.isArray(song.genres) ? song.genres : [],
-    mood: Array.isArray(song.mood) ? song.mood : [],
-    production: Array.isArray(song.production) ? song.production : [],
-    vocal: Array.isArray(song.vocal) ? song.vocal : [],
-    bpm,
-    pulseBpm: bpm,
-    meter,
-    keyScale: '',
-    vocalLanguage: '',
-    durationSec,
-    beats,
-    bars,
-    hits: [],
-    segments: [0],
-    sections,
-    tags: [],
-    vocalStemUrl: null,
-  };
-}
-
 export function readCachedVideoBundle(songId: string): { score: Score; wip: Wip } | null {
   if (!songId) return null;
   const mem = inMemoryBundles.get(songId);
@@ -1170,20 +1089,6 @@ export async function runStoryboard(
   await readNdjson(res, onEvent, signal);
 }
 
-export async function runPlan(
-  params: { songId: string; instruction?: string; sectionId?: string; shotId?: string; quality?: Quality },
-  onEvent: (ev: Event) => void,
-  signal?: AbortSignal
-): Promise<void> {
-  const res = await api.fetch('/api/video/plan', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-    signal,
-  });
-  await readNdjson(res, onEvent, signal);
-}
-
 export async function updateBible(songId: string, patch: Partial<Omit<Bible, 'assets'>> & { quality?: Quality }): Promise<Wip> {
   const res = await api.fetch('/api/video/bible', {
     method: 'PATCH',
@@ -1354,6 +1259,21 @@ export async function runAssemble(
   await readNdjson(res, onEvent, signal);
 }
 
+export async function runUpscale(
+  songId: string,
+  params: { target: '1080p' | '4k'; saveAfter?: boolean },
+  onEvent: (ev: Event) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await api.fetch('/api/video/upscale', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ songId, ...params }),
+    signal,
+  });
+  await readNdjson(res, onEvent, signal);
+}
+
 export async function attachJobStream(
   songId: string,
   onEvent: (ev: Event) => void,
@@ -1389,11 +1309,6 @@ export async function discardProject(songId: string): Promise<Wip> {
   const res = await api.fetch(`/api/video/wip/${encodeURIComponent(songId)}`, { method: 'DELETE' });
   const data = await readJson<{ wip: Wip }>(res, 'Could not discard project');
   return data.wip;
-}
-
-export async function removeVideo(songId: string): Promise<void> {
-  const res = await api.fetch(`/api/video/${encodeURIComponent(songId)}`, { method: 'DELETE' });
-  await readJson<{ ok: boolean }>(res, 'Could not remove saved video');
 }
 
 export function formatTime(sec: number): string {
