@@ -424,13 +424,13 @@ function buildShotDetail(shot: Shot, section?: Section | null, edlCut?: Cut | nu
 export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdated }) => {
   const initialCachedBundle = useMemo(() => readCachedVideoBundle(initialSong.id), [initialSong.id]);
   const [song, setSong] = useState<Song>(initialSong);
-  const [score, setScore] = useState<Score | null>(
-    () => initialCachedBundle?.score ?? buildClientFallbackScore(initialSong)
-  );
+  const [score, setScore] = useState<Score | null>(() => initialCachedBundle?.score ?? null);
   const [wip, setWip] = useState<Wip | null>(
     () => initialCachedBundle?.wip ?? createClientIdleWip(initialSong.id)
   );
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  const [dismissedWipError, setDismissedWipError] = useState<string | null>(null);
 
   const [centerView, setCenterView] = useState<CenterView>('player');
   const [railTab, setRailTab] = useState<RailTab>('director');
@@ -448,8 +448,35 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const [isTabletViewport, setIsTabletViewport] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 960px)').matches : false
   );
+  const [isShortViewport, setIsShortViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-height: 760px)').matches : false
+  );
   const [cinemaOpen, setCinemaOpen] = useState(false);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [detailPopover, setDetailPopover] = useState<DetailPopoverState | null>(null);
+  const [detailCopied, setDetailCopied] = useState(false);
+  const [promptField, setPromptField] = useState<'motion' | 'start' | 'end'>('motion');
+  const [promptEditor, setPromptEditor] = useState<null | {
+    kind: 'scene' | 'startFrame' | 'endFrame' | 'clipEdit';
+    shotId: string;
+    title: string;
+    value: string;
+  }>(null);
+  const [frameImageSize, setFrameImageSize] = useState<'1K' | '2K'>('1K');
+  const [assetImageSize, setAssetImageSize] = useState<'1K' | '2K'>('2K');
+  const [editingAsset, setEditingAsset] = useState<null | {
+    assetId: string;
+    label: string;
+    role: Asset['role'];
+    url: string;
+    mode: 'edit' | 'regenerate';
+    prompt: string;
+    savedPrompt: string;
+    imageSize: '1K' | '2K';
+  }>(null);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
 
   // Playback state
   const [playing, setPlaying] = useState(false);
@@ -473,9 +500,31 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const repairCountsRef = useRef<{ qa: number; render: number }>({ qa: 0, render: 0 });
   const latestRevRef = useRef<number>(-1);
   const chatBodyRef = useRef<HTMLDivElement | null>(null);
+  const chatContentRef = useRef<HTMLDivElement | null>(null);
+  const chatStickRef = useRef(true);
+  const chatScrollTopRef = useRef<number | null>(null);
+  const prevMessageCountRef = useRef(initialCachedBundle?.wip?.messages?.length ?? 0);
+  const prevChatHeightRef = useRef(0);
+  const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
+  const detailAnchorRef = useRef<HTMLElement | null>(null);
+  const scrubPointerRef = useRef<{ active: boolean; pointerId: number | null }>({
+    active: false,
+    pointerId: null,
+  });
+
+  const { refreshSession, refreshCredits } = useSession();
 
   // Interactive form states
   const [chatInput, setChatInput] = useState('');
+  const [conceptsModalOpen, setConceptsModalOpen] = useState(false);
+  const [selectedConceptId, setSelectedConceptId] = useState<string | null>(null);
+  const [conceptFollowUp, setConceptFollowUp] = useState('');
+  const [conceptEditScope, setConceptEditScope] = useState<'single' | 'all'>('single');
+  const [busyApprovingConcept, setBusyApprovingConcept] = useState(false);
+  const [sketchModalOpen, setSketchModalOpen] = useState(false);
+  const [sketchChoiceMode, setSketchChoiceMode] = useState<'none' | 'half' | 'all'>('half');
+  const conceptsAutoOpenedRef = useRef<string | null>(null);
+  const sketchAutoOpenedRevRef = useRef<number>(-1);
   const [frameEditTarget, setFrameEditTarget] = useState<'start' | 'end' | null>(null);
   const [frameEditInput, setFrameEditInput] = useState('');
   const [clipEditInput, setClipEditInput] = useState('');
@@ -484,6 +533,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const [retakeTo, setRetakeTo] = useState('3.0');
   const [upscaleDialog, setUpscaleDialog] = useState<null | 'assemble' | 'save'>(null);
   const [upscaleChoice, setUpscaleChoice] = useState<Master>('none');
+  const [assembleNote, setAssembleNote] = useState('');
   const [newAssetLabel, setNewAssetLabel] = useState('');
   const [newAssetRole, setNewAssetRole] = useState<Asset['role']>('character');
   const [newAssetPrompt, setNewAssetPrompt] = useState('');
@@ -514,7 +564,11 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const durationSec = score?.durationSec || song.duration || 0;
 
   const sections = useMemo<Section[]>(() => wip?.plan?.sections ?? [], [wip?.plan]);
-  const shots = useMemo<Shot[]>(() => sections.flatMap((s) => s.shots), [sections]);
+  const shots = useMemo<Shot[]>(
+    () => sections.flatMap((s) => (Array.isArray(s?.shots) ? s.shots : [])),
+    [sections]
+  );
+  const bibleAssets = useMemo<Asset[]>(() => wip?.plan?.bible?.assets ?? [], [wip?.plan]);
 
   const selectedShot = useMemo<Shot | null>(() => {
     if (!shots.length) return null;
@@ -536,17 +590,47 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
 
   const scoreRef = useRef<Score | null>(score);
   scoreRef.current = score;
+  const wipRef = useRef<Wip | null>(wip);
 
-  const applyWip = useCallback((incoming: Wip | null) => {
+  const updateWipLocal = useCallback((updater: (prev: Wip | null) => Wip | null) => {
+    setWip((prev) => {
+      const next = updater(prev);
+      wipRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const applyWip = useCallback((incoming: Wip | null, opts?: { forceReset?: boolean }) => {
     if (!incoming) return;
     const rev = Number.isFinite(incoming.rev) ? incoming.rev : 0;
-    if (rev > 0 && rev < latestRevRef.current) return;
-    latestRevRef.current = rev;
-    setWip(incoming);
+    const forceReset = Boolean(opts?.forceReset);
+    if (!forceReset) {
+      if (rev === 0 && latestRevRef.current > 0) return;
+      if (rev < latestRevRef.current) return;
+    }
+    latestRevRef.current = forceReset ? rev : Math.max(latestRevRef.current, rev);
+    const immediate = mergeMonotonicWip(wipRef.current, incoming, { forceReset });
+    wipRef.current = immediate;
+    setWip((prev) => {
+      const merged = mergeMonotonicWip(prev, incoming, { forceReset });
+      wipRef.current = merged;
+      return merged;
+    });
     if (scoreRef.current) {
-      writeCachedVideoBundle(incoming.songId, scoreRef.current, incoming);
+      writeCachedVideoBundle(immediate.songId, scoreRef.current, immediate, { force: forceReset });
     }
   }, []);
+
+  const applyShotSketch = useCallback((shotId: string, url: string) => {
+    if (!shotId || !url) return;
+    updateWipLocal((prev) => {
+      const next = applySketchEventToWip(prev, shotId, url);
+      if (next && next !== prev && scoreRef.current) {
+        writeCachedVideoBundle(next.songId, scoreRef.current, next);
+      }
+      return next;
+    });
+  }, [updateWipLocal]);
 
   const upsertOp = useCallback((id: string, patch: Partial<ClientOp> & Pick<ClientOp, 'type' | 'label'>) => {
     setOps((prev) => {
