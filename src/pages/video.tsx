@@ -994,6 +994,164 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     return () => window.clearInterval(id);
   }, [hasRunningPipeline]);
 
+  // Hydrate song, musical score, and draft project (non-blocking 0ms open; auto-reattach if any background jobs are actively running)
+  useEffect(() => {
+    let active = true;
+    const stemAbort = new AbortController();
+    const cached = readCachedVideoBundle(initialSong.id);
+    latestRevRef.current = cached?.wip?.rev ?? -1;
+    setSong(initialSong);
+    setScore(cached?.score ?? null);
+    const initialWip = cached?.wip ?? createClientIdleWip(initialSong.id);
+    wipRef.current = initialWip;
+    setWip(initialWip);
+    setLoadError(null);
+    setDismissedWipError(null);
+    const cachedFirstSec = cached?.wip?.plan?.sections?.[0];
+    setSelectedSectionId(cachedFirstSec?.id ?? null);
+    setSelectedShotId(cachedFirstSec?.shots?.[0]?.id ?? null);
+    setOps([]);
+    setSteps([]);
+
+    loadProject(initialSong.id)
+      .then((bundle) => {
+        if (!active) return;
+        setSong(bundle.song);
+        setScore(bundle.score);
+        applyWip(bundle.wip);
+        const firstSec = bundle.wip.plan?.sections?.[0];
+        if (firstSec) {
+          setSelectedSectionId((prev) => prev ?? firstSec.id);
+          if (firstSec.shots?.[0]) setSelectedShotId((prev) => prev ?? firstSec.shots[0].id);
+        }
+        if ((bundle.wip.previewUrl && !bundle.wip.assemblyStale) || bundle.song.video) {
+          setStageView('full');
+        }
+
+        const hasStems = Boolean(bundle.score.stems && Object.keys(bundle.score.stems).length > 0);
+        if (!hasStems && bundle.song.url) {
+          void ensureSongStemsInBackground(
+            bundle.song,
+            bundle.song.creator,
+            () => {
+              if (!active) return;
+              void loadProject(initialSong.id)
+                .then((refreshed) => {
+                  if (!active) return;
+                  setScore(refreshed.score);
+                })
+                .catch(() => { });
+            },
+            stemAbort.signal
+          );
+        }
+
+        // Seamless reload recovery: re-attach to ALL active server-side jobs without restarting or aborting
+        const freshRunning = (Array.isArray(bundle.wip.jobs) ? bundle.wip.jobs : []).filter(
+          (j) => j.status === 'running' && Date.now() - (j.updatedAt || j.startedAt || 0) < 10 * 60_000
+        );
+        if (freshRunning.length > 0) {
+          repairCountsRef.current = { qa: 0, render: 0 };
+          for (const liveJob of freshRunning) {
+            upsertOp(liveJob.id, {
+              serverJobId: liveJob.id,
+              type: liveJob.type,
+              label: liveJob.label || `Resuming ${liveJob.type}`,
+              detail: liveJob.detail,
+              status: 'running',
+              targetIds: liveJob.targetIds,
+              startedAt: liveJob.startedAt,
+            });
+          }
+          const resumeKey = `resume-${Date.now()}`;
+          const ac = new AbortController();
+          opControllersRef.current.set(resumeKey, ac);
+          const onResumeEvent = (ev: StreamEvent) => {
+            if (!active || ac.signal.aborted) return;
+            if (ev.wip) {
+              applyWip(ev.wip);
+              for (const j of ev.wip.jobs ?? []) {
+                if (j.status === 'running' || freshRunning.some((f) => f.id === j.id)) {
+                  upsertOp(j.id, {
+                    serverJobId: j.id,
+                    type: j.type,
+                    label: j.label,
+                    detail: j.detail,
+                    status: j.status === 'running' ? 'running' : j.status === 'done' ? 'done' : 'error',
+                    targetIds: j.targetIds,
+                    startedAt: j.startedAt,
+                  });
+                }
+              }
+            }
+            if (ev.type === 'sketch' && ev.shotId) {
+              if (ev.url) applyShotSketch(ev.shotId, ev.url);
+              setSketchingIds((prev) => prev.filter((id) => id !== ev.shotId));
+            }
+            if (ev.type === 'step' && ev.stepId && ev.label) {
+              upsertStep({
+                id: ev.stepId,
+                label: ev.label,
+                detail: ev.detail,
+                status: ev.status === 'done' || ev.status === 'error' ? ev.status : 'running',
+              });
+            } else if (ev.type === 'thought' && ev.text) {
+              setThoughtStream((prev) => (prev + ev.text).slice(-1400));
+            } else if (ev.type === 'error' && ev.message) {
+              toast.error(ev.message);
+            }
+            if (ev.type === 'payment' || ev.type === 'done' || ev.type === 'cancelled' || ev.type === 'error') {
+              syncBalances();
+            }
+          };
+          void attachJobStream(initialSong.id, onResumeEvent, ac.signal)
+            .catch(() => { })
+            .finally(() => {
+              opControllersRef.current.delete(resumeKey);
+              if (active) {
+                syncBalances();
+                void loadProject(initialSong.id)
+                  .then((latest) => {
+                    if (!active) return;
+                    applyWip(latest.wip);
+                    setOps((prev) =>
+                      prev.map((o) => {
+                        const match = latest.wip.jobs?.find((j) => j.id === (o.serverJobId ?? o.id));
+                        if (!match) return o.status === 'running' ? { ...o, status: 'done' } : o;
+                        return {
+                          ...o,
+                          detail: match.detail,
+                          status: match.status === 'running' ? 'running' : match.status === 'done' ? 'done' : 'error',
+                        };
+                      })
+                    );
+                  })
+                  .catch(() => { });
+              }
+            });
+        }
+      })
+      .catch((err: any) => {
+        if (!active) return;
+        setLoadError(err?.message || 'Could not load video project');
+      });
+
+    return () => {
+      active = false;
+      stemAbort.abort();
+      for (const ac of opControllersRef.current.values()) ac.abort();
+      opControllersRef.current.clear();
+    };
+  }, [initialSong.id, reloadToken, applyWip, upsertOp, upsertStep]);
+
+  // Keep selectedSection & selectedShot valid when plan updates
+  useEffect(() => {
+    if (!sections.length) return;
+    if (!selectedSectionId || !sections.some((s) => s.id === selectedSectionId)) {
+      setSelectedSectionId(sections[0].id);
+    }
+  }, [sections, selectedSectionId]);
+
   useEffect(() => {
     if (!shots.length) return;
     if (!selectedShotId || !shots.some((s) => s.id === selectedShotId)) {
@@ -1007,7 +1165,10 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     setFilmstripPage(0);
   }, [selectedSection?.id]);
 
-  // Isolated Deck double-buffered audio/video synchronizer
+  const durationSecRef = useRef(durationSec);
+  durationSecRef.current = durationSec;
+
+  // Isolated Deck double-buffered audio/video synchronizer (stable across score.durationSec hydration)
   useEffect(() => {
     if (!song.url) return;
     const deck = new Deck(
@@ -1015,8 +1176,9 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       (t, isNowPlaying) => {
         timeSecRef.current = t;
         setPlaying(isNowPlaying);
-        if (durationSec > 0) {
-          const pct = `${Math.max(0, Math.min(100, (t / durationSec) * 100))}%`;
+        const dur = durationSecRef.current;
+        if (dur > 0) {
+          const pct = `${Math.max(0, Math.min(100, (t / dur) * 100))}%`;
           if (playheadRef.current) playheadRef.current.style.left = pct;
           if (railPlayheadRef.current) railPlayheadRef.current.style.left = pct;
           if (cinemaPlayheadRef.current) cinemaPlayheadRef.current.style.left = pct;
@@ -1036,7 +1198,12 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       deck.dispose();
       deckRef.current = null;
     };
-  }, [song.url, durationSec]);
+  }, [song.url]);
+
+  // Keep Deck loop flag synced whenever song URL or loop preference changes
+  useEffect(() => {
+    deckRef.current?.setLoop(loop);
+  }, [song.url, loop]);
 
   // Keep Deck source updated live as clips stream in (never interrupts audio playback!)
   useEffect(() => {
@@ -1049,45 +1216,21 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       timeline: timelineSlots,
       lockedShotId: stageView === 'shot' ? (selectedShot?.id ?? null) : null,
     });
-  }, [stageView, masterVideoUrl, timelineSlots, selectedShot?.id]);
+  }, [song.url, stageView, masterVideoUrl, timelineSlots, selectedShot?.id]);
 
-  // Bind active double-buffered <video> pair (Cinema dialog takes priority when open)
-  useEffect(() => {
-    const deck = deckRef.current;
-    if (!deck) return;
-    if (cinemaOpen) {
-      deck.bindSlots(cinemaSlotARef.current, cinemaSlotBRef.current);
-    } else if (centerView === 'player') {
-      deck.bindSlots(slotARef.current, slotBRef.current);
-    } else {
-      deck.bindSlots(null, null);
-    }
-  }, [cinemaOpen, centerView, loadError]);
-
-  // Auto-follow active section & shot during live playback (without clobbering Edit Shot inputs)
-  useEffect(() => {
-    if (!playing || stageView !== 'full') return;
-    if (deckVisual.activeSectionId) {
-      setSelectedSectionId((prev) => (prev === deckVisual.activeSectionId ? prev : deckVisual.activeSectionId));
-    }
-    if (deckVisual.activeShotId && railTab !== 'shot') {
-      setSelectedShotId((prev) => (prev === deckVisual.activeShotId ? prev : deckVisual.activeShotId));
-    }
-  }, [playing, stageView, deckVisual.activeSectionId, deckVisual.activeShotId, railTab]);
-
-  // Exit browser fullscreen if Cinema modal closes
-  useEffect(() => {
-    if (!cinemaOpen && document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {});
-    }
-  }, [cinemaOpen]);
-
-  // Auto-scroll Director chat to latest message
   const messageCount = wip?.messages?.length ?? 0;
   useEffect(() => {
+    const prev = prevMessageCountRef.current;
+    prevMessageCountRef.current = messageCount;
     const el = chatBodyRef.current;
-    if (!el || railTab !== 'director') return;
-    el.scrollTop = el.scrollHeight;
+    if (!el || railTab !== 'director' || messageCount <= prev) return;
+    if (chatStickRef.current) {
+      el.scrollTop = el.scrollHeight;
+      chatScrollTopRef.current = el.scrollTop;
+      setShowJumpLatest(false);
+    } else {
+      setShowJumpLatest(true);
+    }
   }, [messageCount, railTab]);
 
   useEffect(() => {
@@ -1095,6 +1238,39 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
+
+  // Reset dismissed error when server error changes
+  useEffect(() => {
+    if (!wip?.error) {
+      setDismissedWipError(null);
+    } else if (dismissedWipError && wip.error !== dismissedWipError) {
+      setDismissedWipError(null);
+    }
+  }, [wip?.error, dismissedWipError]);
+
+  const focusPane = useCallback((pane: MobilePane) => {
+    setMobilePane(pane);
+    if (pane === 'player' || pane === 'storyboard') {
+      setCenterView(pane);
+    } else {
+      setRailTab(pane);
+    }
+  }, []);
+
+  // Bind active double-buffered <video> pair (Cinema dialog takes priority when open; unbind when offscreen on mobile/tablet)
+  const hasWip = Boolean(wip);
+  useEffect(() => {
+    const deck = deckRef.current;
+    if (!deck) return;
+    const playerVisible = centerView === 'player' && (!isTabletViewport || mobilePane === 'player');
+    if (cinemaOpen) {
+      deck.bindSlots(cinemaSlotARef.current, cinemaSlotBRef.current);
+    } else if (playerVisible) {
+      deck.bindSlots(slotARef.current, slotBRef.current);
+    } else {
+      deck.bindSlots(null, null);
+    }
+  }, [song.url, cinemaOpen, centerView, isTabletViewport, mobilePane, loadError, hasPlan, hasWip]);
 
   const togglePlay = useCallback(() => {
     const deck = deckRef.current;
@@ -1164,11 +1340,10 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       setSelectedShotId(shot.id);
       seekTo(shot.startSec);
       if (openInspector) {
-        setRailTab('shot');
-        setMobilePane('shot');
+        focusPane('shot');
       }
     },
-    [seekTo]
+    [seekTo, focusPane]
   );
 
   const flushPendingShotPatches = useCallback(async (shotId?: string) => {
@@ -1187,7 +1362,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     (shotId: string, patch: Parameters<typeof updateShot>[2]): Promise<void> => {
       const prev = pendingShotPatchesRef.current.get(shotId) ?? Promise.resolve();
       const nextTask = prev
-        .catch(() => {})
+        .catch(() => { })
         .then(async () => {
           try {
             const next = await updateShot(song.id, shotId, patch);
@@ -1223,7 +1398,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     [handleShotPatch, busyShotIds]
   );
 
-  // NLE Keyboard Shortcuts: Space (play/pause), ArrowLeft/ArrowRight (step shot), S (split at playhead)
+  // NLE Keyboard Shortcuts: Space, 0, L, F, ArrowLeft/ArrowRight, S, Esc, ?
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -1231,15 +1406,33 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
       if (target?.closest('[role="menu"], [role="listbox"], [data-guide-navigation]')) return;
-      const hasModal = Boolean(
-        document.querySelector('.modal-overlay:not([aria-hidden="true"]):not(.video-cinema-modal)'),
-      );
-      if (hasModal) return;
 
-      if (e.code === 'Space') {
+      const hasBlockingModal = Array.from(
+        document.querySelectorAll('.modal-overlay:not([aria-hidden="true"])')
+      ).some((el) => !el.querySelector('.video-cinema-modal'));
+      if (hasBlockingModal) return;
+
+      if (e.key === '?' && !cinemaOpen) {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+      } else if (e.code === 'Space') {
         if (tag === 'A' || target?.getAttribute('role') === 'tab') return;
         e.preventDefault();
         togglePlay();
+      } else if (e.code === 'Digit0' && !e.shiftKey) {
+        e.preventDefault();
+        handleReturnToZero();
+      } else if (e.code === 'KeyL') {
+        e.preventDefault();
+        handleToggleLoop();
+      } else if (e.code === 'KeyF') {
+        if (cinemaOpen) {
+          e.preventDefault();
+          void toggleNativeFullscreen();
+        } else if (hasExpandableVisual) {
+          e.preventDefault();
+          setCinemaOpen(true);
+        }
       } else if (e.code === 'ArrowLeft' && shots.length > 0 && selectedShot) {
         if (target?.getAttribute('role') === 'slider') return;
         e.preventDefault();
@@ -1250,14 +1443,327 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         e.preventDefault();
         const idx = shots.findIndex((s) => s.id === selectedShot.id);
         if (idx >= 0 && idx + 1 < shots.length) selectShot(shots[idx + 1]);
-      } else if (e.code === 'KeyS' && selectedShot && !busyShotIds.has(selectedShot.id) && !isPlanningFresh) {
+      } else if (
+        e.code === 'KeyS' &&
+        !cinemaOpen &&
+        selectedShot &&
+        !busyShotIds.has(selectedShot.id) &&
+        !isPlanningFresh
+      ) {
         e.preventDefault();
         handleSplitShot(selectedShot);
+      } else if (e.key === 'Escape' && !cinemaOpen && frameEditTarget) {
+        e.preventDefault();
+        setFrameEditTarget(null);
+        setFrameEditInput('');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlay, shots, selectedShot, selectShot, busyShotIds, isPlanningFresh, handleSplitShot]);
+  }, [
+    cinemaOpen,
+    hasExpandableVisual,
+    frameEditTarget,
+    togglePlay,
+    handleReturnToZero,
+    handleToggleLoop,
+    toggleNativeFullscreen,
+    shots,
+    selectedShot,
+    selectShot,
+    busyShotIds,
+    isPlanningFresh,
+    handleSplitShot,
+  ]);
+
+  const scrubFromClientX = useCallback(
+    (clientX: number, el: HTMLDivElement | null) => {
+      if (!el || durationSec <= 0) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const sec = ratio * durationSec;
+      seekTo(sec);
+      const matchingSec = sections.find((s) => sec >= s.startSec && sec < s.endSec);
+      if (matchingSec) {
+        setSelectedSectionId(matchingSec.id);
+        const matchingShot = matchingSec.shots.find((sh) => sec >= sh.startSec && sec < sh.endSec);
+        if (matchingShot) setSelectedShotId(matchingShot.id);
+      }
+    },
+    [durationSec, seekTo, sections]
+  );
+
+  const handleScrubPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    ref: React.RefObject<HTMLDivElement | null>
+  ) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    scrubPointerRef.current = { active: true, pointerId: e.pointerId };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unsupported
+    }
+    scrubFromClientX(e.clientX, ref.current);
+  };
+
+  const handleScrubPointerMove = (
+    e: React.PointerEvent<HTMLDivElement>,
+    ref: React.RefObject<HTMLDivElement | null>
+  ) => {
+    if (!scrubPointerRef.current.active || scrubPointerRef.current.pointerId !== e.pointerId) return;
+    scrubFromClientX(e.clientX, ref.current);
+  };
+
+  const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (scrubPointerRef.current.pointerId !== e.pointerId) return;
+    scrubPointerRef.current = { active: false, pointerId: null };
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleScrubKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (durationSec <= 0) return;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      seekTo(Math.max(0, timeSecRef.current - 1));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      seekTo(Math.min(durationSec, timeSecRef.current + 1));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      seekTo(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      seekTo(durationSec);
+    }
+  };
+
+  const handleStartConcepts = async (overrideInstruction?: string, retry = false) => {
+    if (isConcepting || isPlanningFresh) return;
+    if (!await ensureFunded('Add credits or start a session to propose visual concepts (5 CR)')) return;
+    const text = (overrideInstruction ?? chatInput).trim();
+    const opId = `op-concepts-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const opLabel = 'Designing 3 concepts';
+
+    setChatInput('');
+    upsertOp(opId, { type: 'concepts', label: opLabel, status: 'running' });
+    setSteps([{ id: 'init', label: 'Designing 3 visual concepts', status: 'running' }]);
+    setThoughtStream('');
+    focusPane('director');
+
+    const ac = new AbortController();
+    opControllersRef.current.set(opId, ac);
+
+    let serverJobId: string | undefined;
+    let settled = false;
+    const onConceptEvent = (ev: StreamEvent) => {
+      if (ac.signal.aborted) return;
+      if (ev.jobId && !serverJobId) {
+        serverJobId = ev.jobId;
+        upsertOp(opId, { type: 'concepts', label: opLabel, serverJobId });
+      }
+      if (ev.wip) applyWip(ev.wip);
+      if (ev.type === 'step' && ev.stepId && ev.label) {
+        upsertStep({
+          id: ev.stepId,
+          label: ev.label,
+          detail: ev.detail,
+          status: ev.status === 'done' || ev.status === 'error' ? ev.status : 'running',
+        });
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: ev.detail || ev.label });
+      } else if (ev.type === 'thought' && ev.text) {
+        setThoughtStream((prev) => (prev + ev.text).slice(-1400));
+      } else if (ev.type === 'done') {
+        settled = true;
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: 'Ready', status: 'done' });
+        setSteps((prev) => prev.map((st) => (st.status === 'running' ? { ...st, status: 'done' } : st)));
+        setConceptsModalOpen(true);
+      } else if (ev.type === 'cancelled') {
+        settled = true;
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: 'Stopped', status: 'error' });
+      } else if (ev.type === 'error' && ev.message) {
+        settled = true;
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: ev.message, status: 'error' });
+        toast.error(ev.message);
+      }
+    };
+
+    try {
+      await runConcepts(
+        {
+          songId: song.id,
+          instruction: text || undefined,
+          quality: wip?.quality ?? '720p',
+        },
+        onConceptEvent,
+        ac.signal
+      );
+      if (!settled && !ac.signal.aborted) {
+        await reconcileDisconnectedStream(song.id, () => serverJobId, onConceptEvent, () => settled, ac.signal);
+      }
+    } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'concepts', label: opLabel, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: 'Add credits or start a session to propose concepts (5 CR)',
+          force: true,
+        });
+        if (ready) void handleStartConcepts(text, true);
+        return;
+      }
+      if (err?.name !== 'AbortError' && !ac.signal.aborted) {
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: err?.message, status: 'error' });
+        toast.error(err?.message || 'Could not generate concepts');
+      }
+    } finally {
+      opControllersRef.current.delete(opId);
+      syncBalances();
+      if (!settled) {
+        upsertOp(opId, { type: 'concepts', label: opLabel, status: ac.signal.aborted ? 'error' : 'done' });
+      }
+    }
+  };
+
+  const handleConceptIterate = async (
+    targetScope: 'single' | 'all' = conceptEditScope,
+    overrideInstruction?: string,
+    retry = false
+  ) => {
+    if (isConcepting || busyApprovingConcept) return;
+    const text = (overrideInstruction ?? conceptFollowUp).trim();
+    if (!text) {
+      toast.info('Describe what you want to adjust');
+      return;
+    }
+    const targetConceptId = selectedConceptId ?? conceptOptions[0]?.id;
+    if (targetScope === 'single' && !targetConceptId) return;
+
+    const board = wip?.concepts;
+    const freeLeft = Math.max(0, (board?.maxFreeEdits ?? 3) - (board?.editsUsed ?? 0));
+    const paidCost = targetScope === 'all' ? VIDEO_COSTS.conceptsAll : VIDEO_COSTS.conceptsSingle;
+    if (freeLeft === 0) {
+      if (!await ensureFunded(`Free concept edits used — this follow-up costs ${formatCr(paidCost)}`)) return;
+    }
+
+    const opId = `op-concept-edit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const opLabel = targetScope === 'all' ? 'Regenerating 3 concepts' : 'Refining concept';
+    setConceptFollowUp('');
+    upsertOp(opId, { type: 'concepts', label: opLabel, status: 'running' });
+    setSteps([{ id: 'init', label: opLabel, status: 'running' }]);
+
+    const ac = new AbortController();
+    opControllersRef.current.set(opId, ac);
+    let serverJobId: string | undefined;
+    let settled = false;
+
+    const onEvent = (ev: StreamEvent) => {
+      if (ac.signal.aborted) return;
+      if (ev.jobId && !serverJobId) {
+        serverJobId = ev.jobId;
+        upsertOp(opId, { type: 'concepts', label: opLabel, serverJobId });
+      }
+      if (ev.wip) applyWip(ev.wip);
+      if (ev.type === 'step' && ev.stepId && ev.label) {
+        upsertStep({
+          id: ev.stepId,
+          label: ev.label,
+          detail: ev.detail,
+          status: ev.status === 'done' || ev.status === 'error' ? ev.status : 'running',
+        });
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: ev.detail || ev.label });
+      } else if (ev.type === 'done') {
+        settled = true;
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: 'Ready', status: 'done' });
+        setSteps((prev) => prev.map((st) => (st.status === 'running' ? { ...st, status: 'done' } : st)));
+        toast.success(targetScope === 'all' ? 'Concepts refreshed' : 'Concept updated');
+      } else if (ev.type === 'cancelled') {
+        settled = true;
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: 'Stopped', status: 'error' });
+      } else if (ev.type === 'error' && ev.message) {
+        settled = true;
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: ev.message, status: 'error' });
+        toast.error(ev.message);
+      }
+    };
+
+    try {
+      if (targetScope === 'all') {
+        await runConceptsAll(
+          { songId: song.id, instruction: text, quality: wip?.quality ?? '720p' },
+          onEvent,
+          ac.signal
+        );
+      } else {
+        await runConceptSingle(
+          { songId: song.id, conceptId: targetConceptId!, instruction: text },
+          onEvent,
+          ac.signal
+        );
+      }
+      if (!settled && !ac.signal.aborted) {
+        await reconcileDisconnectedStream(song.id, () => serverJobId, onEvent, () => settled, ac.signal);
+      }
+    } catch (err: any) {
+      if (err instanceof PaymentRequiredError && !retry) {
+        upsertOp(opId, { type: 'concepts', label: opLabel, status: 'error' });
+        const ready = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Add credits or start a session (${formatCr(paidCost)})`,
+          force: true,
+        });
+        if (ready) void handleConceptIterate(targetScope, text, true);
+        return;
+      }
+      if (err?.name !== 'AbortError' && !ac.signal.aborted) {
+        upsertOp(opId, { type: 'concepts', label: opLabel, detail: err?.message, status: 'error' });
+        toast.error(err?.message || 'Could not update concept');
+      }
+    } finally {
+      opControllersRef.current.delete(opId);
+      syncBalances();
+      if (!settled) {
+        upsertOp(opId, { type: 'concepts', label: opLabel, status: ac.signal.aborted ? 'error' : 'done' });
+      }
+    }
+  };
+
+  const handleApproveAndBuildStoryboard = async (conceptId?: string) => {
+    const chosenId = conceptId ?? selectedConceptId ?? conceptOptions[0]?.id;
+    if (!chosenId || busyApprovingConcept || isConcepting) return;
+    if (!await ensureFunded(`Add credits or start a session to build storyboard (${formatCr(VIDEO_COSTS.storyboard)})`)) {
+      return;
+    }
+    setBusyApprovingConcept(true);
+    try {
+      const approvedWip = await approveConcept(song.id, chosenId);
+      applyWip(approvedWip);
+      setConceptsModalOpen(false);
+      await handlePlanSubmit('', undefined, undefined, { forceStoryboard: true });
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not approve concept');
+    } finally {
+      setBusyApprovingConcept(false);
+    }
+  };
+
+  // Sync timeline playhead indicators whenever duration hydrates or the all-scenes rail mounts
+  useEffect(() => {
+    if (durationSec <= 0) return;
+    const pct = `${Math.max(0, Math.min(100, (timeSecRef.current / durationSec) * 100))}%`;
+    if (playheadRef.current) playheadRef.current.style.left = pct;
+    if (railPlayheadRef.current) railPlayheadRef.current.style.left = pct;
+    if (cinemaPlayheadRef.current) cinemaPlayheadRef.current.style.left = pct;
+  }, [durationSec, hasPlan, centerView, mobilePane, cinemaOpen]);
 
   const handleTimelinePointer = (e: React.PointerEvent<HTMLDivElement>, ref: React.RefObject<HTMLDivElement | null>) => {
     if (!ref.current || durationSec <= 0) return;
@@ -1855,14 +2361,16 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     }
   };
 
+  // Auto-follow active section & shot during live playback (without clobbering Edit Shot inputs)
   useEffect(() => {
-    if (!selectedShot) return;
-    const dur = Math.max(2.0, selectedShot.qa?.durationSec ?? (selectedShot.endSec - selectedShot.startSec));
-    const from = Math.min(1.0, Math.max(0.3, dur * 0.25));
-    const to = Math.max(from + 0.7, dur - 0.3);
-    setRetakeFrom(from.toFixed(1));
-    setRetakeTo(to.toFixed(1));
-  }, [selectedShot?.id, selectedShot?.qa?.durationSec, selectedShot?.startSec, selectedShot?.endSec]);
+    if (!playing || stageView !== 'full') return;
+    if (deckVisual.activeSectionId) {
+      setSelectedSectionId((prev) => (prev === deckVisual.activeSectionId ? prev : deckVisual.activeSectionId));
+    }
+    if (deckVisual.activeShotId && railTab !== 'shot') {
+      setSelectedShotId((prev) => (prev === deckVisual.activeShotId ? prev : deckVisual.activeShotId));
+    }
+  }, [playing, stageView, deckVisual.activeSectionId, deckVisual.activeShotId, railTab]);
 
   const handleEditClip = async () => {
     if (!selectedShot || !clipEditInput.trim() || busyShotIds.has(selectedShot.id)) return;
@@ -1986,7 +2494,7 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     void handleShotPatch(shotId, { assetIds: nextIds });
   };
 
-  const toggleNativeFullscreen = async () => {
+  const toggleNativeFullscreen = useCallback(async () => {
     const el = cinemaShellRef.current;
     if (!el) return;
     try {
@@ -1998,21 +2506,33 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     } catch {
       // Browser declined fullscreen; cinema dialog still fills viewport
     }
-  };
+  }, []);
 
+  // Exit browser fullscreen if Cinema modal closes
   useEffect(() => {
-    const mqCompact = window.matchMedia('(max-width: 640px)');
-    const mqTablet = window.matchMedia('(max-width: 960px)');
-    const onCompact = (e: MediaQueryListEvent) => setIsCompactViewport(e.matches);
-    const onTablet = (e: MediaQueryListEvent) => setIsTabletViewport(e.matches);
-    setIsCompactViewport(mqCompact.matches);
-    setIsTabletViewport(mqTablet.matches);
-    mqCompact.addEventListener('change', onCompact);
-    mqTablet.addEventListener('change', onTablet);
-    return () => {
-      mqCompact.removeEventListener('change', onCompact);
-      mqTablet.removeEventListener('change', onTablet);
-    };
+    if (!cinemaOpen && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => { });
+    }
+  }, [cinemaOpen]);
+
+  // Smart Director chat scroll: stick to bottom ONLY when within 32px AND message count or streaming height grows; NEVER yank on railTab switch
+  const handleChatScroll = useCallback(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    chatScrollTopRef.current = el.scrollTop;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom <= 32;
+    chatStickRef.current = nearBottom;
+    setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + 24);
+  }, []);
+
+  const jumpChatToLatest = useCallback(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    chatStickRef.current = true;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    chatScrollTopRef.current = el.scrollHeight;
+    setShowJumpLatest(false);
   }, []);
 
   const sectionShots = selectedSection?.shots ?? [];
@@ -2024,16 +2544,38 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     (clampedFilmstripPage + 1) * filmstripPerPage
   );
 
-  // Keep the active playing/selected shot visible in the paginated filmstrip automatically
   useEffect(() => {
-    const focusId = playing && stageView === 'full' ? (deckVisual.activeShotId ?? selectedShotId) : selectedShotId;
-    if (!focusId || sectionShots.length <= filmstripPerPage) return;
-    const idx = sectionShots.findIndex((s) => s.id === focusId);
-    if (idx >= 0) {
-      const targetPage = Math.floor(idx / filmstripPerPage);
-      setFilmstripPage((prev) => (prev === targetPage ? prev : targetPage));
+    const el = chatBodyRef.current;
+    const content = chatContentRef.current;
+    if (!el || railTab !== 'director') return;
+
+    if (chatScrollTopRef.current !== null && !chatStickRef.current) {
+      el.scrollTop = chatScrollTopRef.current;
+    } else if (chatStickRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [playing, stageView, deckVisual.activeShotId, selectedShotId, sectionShots, filmstripPerPage]);
+
+    const distInit = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowJumpLatest(distInit > 32 && el.scrollHeight > el.clientHeight + 24);
+    prevChatHeightRef.current = content?.scrollHeight ?? el.scrollHeight;
+
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      const nextHeight = content.scrollHeight;
+      const grew = nextHeight > prevChatHeightRef.current + 1;
+      prevChatHeightRef.current = nextHeight;
+      if (grew && chatStickRef.current) {
+        el.scrollTop = el.scrollHeight;
+        chatScrollTopRef.current = el.scrollTop;
+        setShowJumpLatest(false);
+      } else {
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowJumpLatest(dist > 32 && el.scrollHeight > el.clientHeight + 24);
+      }
+    });
+    ro.observe(content);
+    return () => ro.disconnect();
+  }, [railTab]);
 
   const storyboardPerPage = isCompactViewport ? 2 : 6;
   const storyboardPageCount = Math.max(1, Math.ceil(sectionShots.length / storyboardPerPage));
