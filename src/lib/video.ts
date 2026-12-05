@@ -498,7 +498,7 @@ export interface Bundle {
 }
 
 export interface Event {
-  type: 'step' | 'thought' | 'section' | 'sketch' | 'status' | 'shot' | 'edl' | 'wip' | 'done' | 'cancelled' | 'error' | 'ping';
+  type: 'step' | 'thought' | 'section' | 'sketch' | 'status' | 'shot' | 'edl' | 'wip' | 'payment' | 'done' | 'cancelled' | 'error' | 'ping';
   jobId?: string;
   stepId?: string;
   label?: string;
@@ -513,7 +513,15 @@ export interface Event {
   completed?: number;
   failed?: number;
   message?: string;
-  status?: Status | 'running' | 'done' | 'error';
+  status?: Status | 'running' | 'done' | 'error' | 'settled' | 'aborted';
+  finalAmountWei?: string;
+  txHash?: string;
+  budget?: {
+    limitWei?: string;
+    usedWei?: string;
+    lockedWei?: string;
+    remainingWei?: string;
+  };
   summary?: string;
   edl?: Edl;
   wip?: Wip;
@@ -521,6 +529,9 @@ export interface Event {
 
 async function readJson<T>(res: Response, fallback: string): Promise<T> {
   const data = await res.json().catch(() => ({}));
+  if (res.status === 402) {
+    throw new PaymentRequiredError(typeof data?.error === 'string' && data.error ? data.error : 'Payment required');
+  }
   if (!res.ok) {
     throw new Error(typeof data?.error === 'string' && data.error ? data.error : fallback);
   }
@@ -532,6 +543,10 @@ async function readNdjson(
   onEvent: (ev: Event) => void,
   signal?: AbortSignal
 ): Promise<void> {
+  if (res.status === 402) {
+    const data = await res.json().catch(() => ({}));
+    throw new PaymentRequiredError(typeof data?.error === 'string' && data.error ? data.error : 'Payment required');
+  }
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(typeof data?.error === 'string' && data.error ? data.error : 'Request failed');
@@ -569,6 +584,9 @@ async function readNdjson(
         try {
           const parsed = JSON.parse(trimmed) as Event;
           if (parsed.type === 'ping') continue;
+          if (parsed.type === 'payment' && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('rawchunks:session-payment', { detail: parsed }));
+          }
           onEvent(parsed);
         } catch {
           // Skip malformed chunk
@@ -579,6 +597,9 @@ async function readNdjson(
     if (tail && !signal?.aborted) {
       try {
         const parsed = JSON.parse(tail) as Event;
+        if (parsed.type === 'payment' && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('rawchunks:session-payment', { detail: parsed }));
+        }
         if (parsed.type !== 'ping') onEvent(parsed);
       } catch {
         // ignore
