@@ -7,6 +7,7 @@
   --accent: #00ccff;          /* Cyber Cyan */
   --warning: #ffaa00;         /* Electric Amber */
   --error: #ff2a6d;           /* Danger Neon (WCAG AA on pure black) */
+  --danger: var(--error);
 
   /* Backgrounds & Surfaces (Strictly Pure Void Black & Achromatic Carbon — 0% Gray Wash) */
   --bg: #000000;
@@ -14,13 +15,14 @@
   --surface-alt: #111111;
   --surface-raised: #161616;
   --surface-elevated: #0f0f0f;
+  --bg-panel: var(--surface);
 
   /* Text Colors (WCAG 2.2 AA/AAA & APCA Lc >= 60 calibrated through z-index: 999 scanlines) */
   --text: #ffffff;
   --text-dim: #d4d4d4;
   --text-secondary: #b0b0b0;
   --text-muted: #949494;
-  --text-tertiary: #808080;
+  --text-tertiary: #8c8c8c;
 
   /* Borders & Glows (Pure Neutral Hairlines + Phosphor Accents) */
   --border: #262626;
@@ -28,6 +30,7 @@
   --border-bright: #474747;
   --border-active: #00ff41;
   --border-magenta: rgba(255, 0, 160, 0.42);
+  --radius-sm: 2px;
   --glow-primary: 0 0 12px rgba(0, 255, 65, 0.35);
   --glow-secondary: 0 0 12px rgba(255, 0, 160, 0.35);
   --glow-accent: 0 0 12px rgba(0, 204, 255, 0.35);
@@ -137,14 +140,14 @@
   --sal: env(safe-area-inset-left, 0px);
   --sar: env(safe-area-inset-right, 0px);
 
-  /* Layer Scale (app chrome -> popovers/sheets -> CRT scanlines -> modals -> guide -> tooltips) */
+  /* Layer Scale (app chrome -> CRT scanlines -> modals -> popovers/sheets -> guide -> tooltips) */
   --z-header: 50;
   --z-player: 60;
   --z-tabbar: 60;
-  --z-popover: 900;
-  --z-sheet: 920;
   --z-scanlines: 999;
   --z-modal: 1000;
+  --z-popover: 1020;
+  --z-sheet: 1025;
   --z-guide-overlay: 1040;
   --z-guide-ring: 1041;
   --z-guide-card: 1042;

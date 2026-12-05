@@ -55,17 +55,26 @@ html, body {
   inset: 0;
   pointer-events: none;
   z-index: var(--z-scanlines);
-  background: linear-gradient(
-    rgba(18, 16, 16, 0) 50%,
-    rgba(0, 0, 0, 0.25) 50%
-  ), linear-gradient(
-    90deg,
-    rgba(255, 0, 0, 0.03),
-    rgba(0, 255, 0, 0.01),
-    rgba(0, 0, 255, 0.03)
-  );
+  background:
+    repeating-linear-gradient(
+      0deg,
+      transparent 0 2px,
+      rgba(0, 0, 0, 0.34) 2px 3px
+    ),
+    linear-gradient(
+      90deg,
+      rgba(255, 0, 0, 0.015),
+      rgba(0, 255, 0, 0.006),
+      rgba(0, 0, 255, 0.015)
+    );
   background-size: 100% 3px, 6px 100%;
-  opacity: 0.65;
+  opacity: 0.36;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .scanlines {
+    opacity: 0.14;
+  }
 }
 
 /* Responsive Fluid Scrollable Areas */
@@ -122,14 +131,23 @@ a {
   text-decoration: none;
 }
 
+::selection {
+  background: var(--primary);
+  color: #000000;
+}
+
 button, input, textarea, select {
   font-family: inherit;
   font-size: inherit;
   color: inherit;
 }
 
-:where(a, button, input, textarea, select, summary, [tabindex], [role="button"], [role="slider"]):focus-visible {
-  outline: 2px solid var(--primary);
+input, textarea, [contenteditable="true"] {
+  caret-color: var(--primary);
+}
+
+:where(a, button, input, textarea, select, summary, [tabindex], [role="button"], [role="slider"], [role="tab"], [role="option"], [role="menuitem"]):focus-visible {
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
@@ -137,6 +155,7 @@ button, input, textarea, select {
   outline: none;
 }
 
+.sr-only,
 .visually-hidden:where(:not(:focus-within, :active)) {
   position: absolute !important;
   clip-path: inset(50%) !important;
