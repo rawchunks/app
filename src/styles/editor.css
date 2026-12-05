@@ -462,11 +462,6 @@
   gap: 6px;
 }
 
-/* Mobile 3-Tab Bottom Thumb Dock (Hidden on Desktop, Shown <= 768px) */
-.editor-mobile-dock {
-  display: none;
-}
-
 /* Keyboard Shortcuts Reference Modal */
 .editor-shortcuts-sheet {
   display: flex;
@@ -527,7 +522,7 @@
 }
 
 /* ==========================================================================
-   MOBILE & TABLET DEDICATED DAW WORKSTATION (<= 960px & <= 768px)
+   MOBILE & TABLET MISSION-CONTROL ARCHITECTURE (<= 960px, Zero Switcher)
    ========================================================================== */
 @media (max-width: 960px) {
   .editor-container {
@@ -614,10 +609,31 @@
     flex-shrink: 0;
   }
 
-  .editor-track-sub > span:nth-child(-n+4) {
+  .editor-container:not(.video-studio) .editor-track-sub > span:nth-child(-n+4) {
     display: none;
   }
 
+  /* Keep Editor topbar account & session controls compact so coarse touch floor does not steal vertical height */
+  .editor-container:not(.video-studio) .session-trigger-btn,
+  .editor-container:not(.video-studio) .connect,
+  .editor-container:not(.video-studio) .tw-connect-wallet {
+    height: 28px !important;
+    min-height: 28px !important;
+  }
+
+  .editor-container:not(.video-studio) .btn-ghost.connect {
+    width: 28px !important;
+    min-width: 28px !important;
+    max-width: 28px !important;
+  }
+
+  .editor-container:not(.video-studio) .connect-avatar {
+    width: 22px;
+    height: 22px;
+  }
+
+  /* Maintain Desktop-aligned vertical proportions on Mobile:
+     Both Board (Selected Lane + Unselected Lanes + Manual Toolbox) and AI Studio remain open simultaneously */
   .editor-board-wrapper {
     flex: 76 1 0%;
     min-height: 0;
@@ -631,136 +647,18 @@
   }
 }
 
-/* Dedicated Mobile DAW (<= 768px): Permanent Focus Waveform Stage (~46%) + 3-Tab Bottom Thumb Bar */
-@media (max-width: 768px) {
-  .editor-container {
-    padding: 4px 6px 0;
-    gap: 5px;
+@media (max-width: 960px) and (pointer: coarse) {
+  .editor-container:not(.video-studio) .session-trigger-btn,
+  .editor-container:not(.video-studio) .connect,
+  .editor-container:not(.video-studio) .tw-connect-wallet {
+    height: 28px !important;
+    min-height: 28px !important;
   }
+}
 
+@media (max-width: 768px) {
   .editor-shortcuts-btn {
     display: none;
-  }
-
-  .editor-transport-btn {
-    width: 34px;
-    height: 34px;
-  }
-
-  .editor-transport-play-btn {
-    height: 34px;
-    padding: 0 10px;
-  }
-
-  .editor-back-btn {
-    min-height: 34px;
-    height: 34px;
-    padding: 0 8px;
-  }
-
-  .editor-mobile-dock {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
-    padding: 4px 2px calc(4px + var(--sab));
-    background: var(--surface);
-    border-top: 1px solid var(--border-bright);
-    flex-shrink: 0;
-  }
-
-  .editor-mobile-tab {
-    min-height: 44px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text-dim);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    cursor: pointer;
-    transition: color 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
-  }
-
-  .editor-mobile-tab.active {
-    background: rgba(0, 255, 65, 0.12);
-    border-color: var(--primary);
-    color: var(--primary);
-  }
-
-  /* Focus Mode: TRACKS (Top 46% Waveform + Bottom 54% Stems & Takes Grid) */
-  .editor-container[data-mobile-focus="tracks"] .editor-board-wrapper {
-    flex: 1 1 0%;
-  }
-
-  .editor-container[data-mobile-focus="tracks"] .editor-studio-wrapper,
-  .editor-container[data-mobile-focus="tracks"] .board-toolbox-slot {
-    display: none;
-  }
-
-  .editor-container[data-mobile-focus="tracks"] .board-stage-focus {
-    flex: 46 1 0%;
-  }
-
-  .editor-container[data-mobile-focus="tracks"] .board-middle-split {
-    flex: 54 1 0%;
-  }
-
-  .editor-container[data-mobile-focus="tracks"] .board-stems-card {
-    flex: 1 1 0%;
-    height: 100%;
-    max-height: none;
-    padding: 6px;
-    overflow-y: auto;
-  }
-
-  .editor-container[data-mobile-focus="tracks"] .board-stage-matrix {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-auto-rows: minmax(52px, auto);
-    gap: 6px;
-    align-content: start;
-  }
-
-  /* Focus Mode: MIX & FX (Top 46% Waveform + Bottom 54% Toolbox) */
-  .editor-container[data-mobile-focus="toolbox"] .editor-board-wrapper {
-    flex: 1 1 0%;
-  }
-
-  .editor-container[data-mobile-focus="toolbox"] .editor-studio-wrapper,
-  .editor-container[data-mobile-focus="toolbox"] .board-stems-card {
-    display: none;
-  }
-
-  .editor-container[data-mobile-focus="toolbox"] .board-stage-focus {
-    flex: 46 1 0%;
-  }
-
-  .editor-container[data-mobile-focus="toolbox"] .board-middle-split {
-    flex: 54 1 0%;
-  }
-
-  /* Focus Mode: STUDIO (Top 46% Waveform + Bottom 54% AI Studio) */
-  .editor-container[data-mobile-focus="studio"] .editor-board-wrapper {
-    flex: 46 1 0%;
-  }
-
-  .editor-container[data-mobile-focus="studio"] .board-stage-focus {
-    flex: 1 1 0%;
-  }
-
-  .editor-container[data-mobile-focus="studio"] .board-middle-split {
-    display: none;
-  }
-
-  .editor-container[data-mobile-focus="studio"] .editor-studio-wrapper {
-    flex: 54 1 0%;
-    height: auto;
-    min-height: 0;
-    max-height: none;
   }
 }
 
