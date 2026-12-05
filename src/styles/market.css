@@ -1438,6 +1438,26 @@
   line-height: 1.5;
 }
 
+.market-error-alert {
+  max-width: min(460px, 92vw);
+  justify-content: space-between;
+}
+
+.market-grid-error-alert {
+  grid-column: 1 / -1;
+  justify-content: space-between;
+}
+
+.market-alert-icon {
+  flex-shrink: 0;
+}
+
+.market-playlist-detail-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .market-clear-btn {
   margin-top: 12px;
 }
@@ -1674,6 +1694,13 @@
 .market-card:hover .market-card-play-overlay,
 .market-card-play-overlay.is-playing {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .market-card-play-overlay {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.14);
+  }
 }
 
 .market-overlay-play-btn {
@@ -1962,6 +1989,10 @@
   min-width: 0;
 }
 
+.market-pricing-box.is-single {
+  grid-template-columns: 1fr;
+}
+
 .market-price-item,
 .market-price-pill {
   display: flex;
@@ -2011,9 +2042,9 @@
 
 /* Actions Toolbar */
 .market-card-actions {
-  height: clamp(24px, 13cqi, 28px);
+  height: clamp(26px, 13cqi, 30px);
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: clamp(3px, 2cqi, 5px);
   box-sizing: border-box;
   width: 100%;
@@ -2022,6 +2053,28 @@
 
 .market-card-actions.market-card-actions-with-more {
   grid-template-columns: 1fr 1fr auto;
+}
+
+.remix-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  font-family: var(--font-mono);
+  font-size: var(--font-2xs);
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  white-space: nowrap;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.market-card-actions .remix-badge {
+  width: 100%;
+  height: 100%;
 }
 
 .market-card-actions>* {
@@ -2183,8 +2236,12 @@
 }
 
 .social-popover-divider {
+  border: 0;
+  margin: 2px 0;
+  width: 100%;
   height: 1px;
   background: var(--border);
+  flex-shrink: 0;
 }
 
 .social-popover-section-label {
@@ -2261,8 +2318,7 @@
 .social-popover-create {
   display: flex;
   gap: 4px;
-  padding-top: 4px;
-  border-top: 1px solid var(--border);
+  padding-top: 2px;
 }
 
 .social-popover-input {
@@ -2416,7 +2472,8 @@
   overflow-y: auto;
   overflow-x: hidden;
   scroll-snap-type: y mandatory;
-  scroll-behavior: smooth;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
   scrollbar-width: none;
   -ms-overflow-style: none;
   display: flex;
@@ -2964,7 +3021,7 @@
   cursor: pointer;
   display: flex;
   align-items: flex-end;
-  min-height: 54px;
+  min-height: 0;
   transition: border-color 0.15s ease, transform 0.15s ease;
 }
 
@@ -3018,6 +3075,7 @@
   color: var(--text);
   letter-spacing: 0.03em;
   line-height: 1.18;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.88);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -3033,6 +3091,7 @@
   font-size: var(--font-xs);
   color: var(--primary);
   font-weight: 700;
+  text-shadow: 0 1px 5px rgba(0, 0, 0, 0.88);
 }
 
 .market-genre-banner-play {
@@ -3812,8 +3871,14 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.58);
+  background: rgba(0, 0, 0, 0.44);
   color: var(--primary);
+  transition: background-color 0.14s ease;
+}
+
+.timeline-cover-btn:hover .timeline-play-circle,
+.timeline-cover-btn.active .timeline-play-circle {
+  background: rgba(0, 0, 0, 0.58);
 }
 
 .timeline-title-cluster {
@@ -4208,12 +4273,27 @@
     white-space: nowrap;
   }
 
+  /* Icon-only REMIX badge on mobile (keeps GitBranch icon + aria-label + tooltip) */
+  .remix-badge-label {
+    display: none;
+  }
+
+  .remix-badge {
+    width: 26px;
+    min-width: 26px;
+    padding: 0;
+    gap: 0;
+  }
+
+  .market-card-actions .remix-badge {
+    width: 100%;
+  }
+
   /* Icon-only social & action controls across Mobile /market & /:creator */
   .market-quick-filter-btn span:not(.market-quick-count),
   .market-inline-filter-chip span,
   .market-shelf-playall-btn span,
   .market-col-mode-btn.liked .market-col-mode-label,
-  .market-creator-follow-pill span,
   .creator-follow-btn span,
   .creator-playall-btn span,
   .creator-back-btn span,
@@ -4245,14 +4325,6 @@
     justify-content: center;
   }
 
-  .market-creator-follow-pill {
-    width: 26px;
-    height: 26px;
-    padding: 0;
-    border-radius: 50%;
-    justify-content: center;
-  }
-
   .creator-follow-btn,
   .creator-playall-btn,
   .creator-back-btn {
@@ -4264,6 +4336,20 @@
 
   .market-pulse-mobile-tabs {
     display: flex;
+    height: auto;
+    min-height: auto;
+    flex-shrink: 0;
+  }
+
+  .market-pulse-mobile-tab {
+    height: auto;
+    min-height: 30px;
+    padding: 4px 6px;
+  }
+
+  .market-pulse-col-header {
+    height: auto;
+    min-height: 0;
   }
 
   .market-pulse-grid {
@@ -4278,10 +4364,26 @@
     display: flex;
   }
 
-  .market-genre-banners-grid,
-  .market-creators-medallion-grid {
+  /* Stage 02 Mobile: GENRES | CREATORS full-height switcher + 1-col creators */
+  .market-discovery-block {
+    display: none;
+  }
+
+  .market-discovery-block.is-mobile-active {
+    display: flex;
+    flex: 1 1 0;
+  }
+
+  .market-genre-banners-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-rows: repeat(3, minmax(0, 1fr));
+  }
+
+  .market-creators-medallion-grid {
+    grid-template-columns: 1fr;
+    grid-template-rows: none;
+    grid-auto-rows: minmax(48px, 1fr);
+    gap: 6px;
   }
 
   .market-genre-banner-content {
@@ -4299,26 +4401,50 @@
   }
 
   .market-creator-medallion-card {
-    gap: 7px;
-    padding: 6px 8px;
+    gap: 10px;
+    padding: 6px 10px;
   }
 
   .market-creator-avatar-ring {
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
   }
 
   .market-creator-card-stats {
     gap: 6px;
   }
 
+  .market-creator-follow-pill {
+    width: auto;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    justify-content: center;
+  }
+
+  .market-creator-follow-pill span {
+    display: inline;
+  }
+
+  /* Stage 03 Mobile: ALBUMS | PLAYLISTS full-height switcher + 1-col albums */
   .market-collections-grid {
     grid-template-columns: 1fr;
     gap: 8px;
   }
 
+  .market-collections-column {
+    display: none;
+  }
+
+  .market-collections-column.is-mobile-active {
+    display: flex;
+    flex: 1 1 0;
+  }
+
   .market-vinyl-grid {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: 1fr;
+    grid-auto-rows: minmax(56px, 1fr);
+    gap: 6px;
   }
 
   .market-row-duration,
