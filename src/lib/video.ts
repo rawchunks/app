@@ -749,6 +749,52 @@ export function mergeMonotonicWip(
   };
 }
 
+export function restoreLocalStage(prev: Wip | null): Wip | null {
+  if (!prev) return prev;
+  const isBusyStage =
+    prev.stage === 'concepts' ||
+    prev.stage === 'planning' ||
+    prev.stage === 'rendering' ||
+    prev.stage === 'assembling';
+  const hasStuckShot = Boolean(
+    prev.plan?.sections?.some((sec) =>
+      sec?.shots?.some(
+        (sh) => sh.status === 'queued' || sh.status === 'rendering' || sh.status === 'checking'
+      )
+    )
+  );
+  if (!isBusyStage && !hasStuckShot) return prev;
+
+  const plan = prev.plan
+    ? {
+        ...prev.plan,
+        sections: (prev.plan.sections ?? []).map((sec) => ({
+          ...sec,
+          shots: (sec?.shots ?? []).map((sh) =>
+            sh.status === 'queued' || sh.status === 'rendering' || sh.status === 'checking'
+              ? { ...sh, status: sh.clipUrl ? ('ready' as const) : ('draft' as const) }
+              : sh
+          ),
+        })),
+      }
+    : null;
+  const hasDirected = Boolean(
+    plan && (plan.sections ?? []).some((sec) => (sec?.shots ?? []).some((sh) => Boolean(sh.prompt)))
+  );
+  const nextStage: Stage = isBusyStage
+    ? prev.previewUrl
+      ? 'ready'
+      : hasDirected
+        ? 'review'
+        : 'idle'
+    : prev.stage;
+  return {
+    ...prev,
+    plan,
+    stage: nextStage,
+  };
+}
+
 export function createClientIdleWip(songId: string, quality: Quality = '720p'): Wip {
   return {
     songId,
