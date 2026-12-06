@@ -16,12 +16,14 @@ import { toast } from 'sonner';
 import { Modal } from '../components/modal';
 import { Popover } from '../components/popover';
 import { PublishModal } from '../components/songs/publish';
+import { Report } from '../components/songs/check';
 import { GenresModal, formatTagSummary } from '../components/options';
 import { Languages } from '../components/languages';
 import { Tooltip } from '../components/daw/tooltip';
-import { Mic2, UploadCloud, FileAudio, Play, Pause, Sliders, Globe, Lock, ListStart, ChevronLeft, ChevronRight, FolderOpen, Check, X, Loader2, Sparkles } from 'lucide-react';
+import { Mic2, UploadCloud, FileAudio, Play, Pause, Sliders, Globe, Lock, ListStart, ChevronLeft, ChevronRight, FolderOpen, Check, X, Loader2, Sparkles, ShieldCheck, ShieldAlert } from 'lucide-react';
 import { useOptions } from '@/hooks/use-options';
 import { useVoices, voiceReady, voiceStatus } from '@/hooks/use-voices';
+import { checkStatusLabel, useCheck } from '@/hooks/use-check';
 import {
   parseLyricsToBlocks,
   serializeBlocksToLyrics,
@@ -81,6 +83,54 @@ function writePendingGenerations(addr: string, items: PendingBatch[]): void {
     // Storage persistence is best-effort
   }
 }
+
+const FeedCheckAction: React.FC<{
+  song: Song;
+  onOpen: (song: Song) => void;
+}> = ({ song, onOpen }) => {
+  const { check, isChecking, isEnabled } = useCheck(song.id, true, song.creator);
+  if (!isEnabled) return null;
+
+  const toneClass = isChecking
+    ? 'is-checking'
+    : check?.status === 'ready'
+      ? `is-${check.risk ?? 'clear'}`
+      : '';
+  const title = isChecking
+    ? 'Checking Similarity'
+    : check?.status === 'ready'
+      ? check.risk === 'clear'
+        ? 'Similarity Clear'
+        : `Similarity · ${checkStatusLabel(check)}`
+      : 'Check Similarity';
+  const description = isChecking
+    ? 'Scanning commercial catalog…'
+    : check?.status === 'ready'
+      ? check.risk === 'clear'
+        ? 'No matches found · View report'
+        : `${check.matches.length} ${check.matches.length === 1 ? 'match' : 'matches'} · Compare & inspect`
+      : 'Compare against commercial releases';
+
+  return (
+    <Tooltip title={title} description={description}>
+      <Button
+        variant="ghost"
+        size="xs"
+        className={`variation-check-btn ${toneClass}`.trim()}
+        aria-label="ORIGINALITY CHECK"
+        onClick={() => onOpen(song)}
+      >
+        {isChecking ? (
+          <Loader2 size={12} className="song-spin" />
+        ) : check?.status === 'ready' && check.risk !== 'clear' ? (
+          <ShieldAlert size={12} />
+        ) : (
+          <ShieldCheck size={12} />
+        )}
+      </Button>
+    </Tooltip>
+  );
+};
 
 export interface Props {
   onEditSong?: (song: Song) => void;
