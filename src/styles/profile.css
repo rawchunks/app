@@ -877,6 +877,28 @@
   margin-top: var(--space-xs);
 }
 
+.publish-check-btn {
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: var(--font-xs);
+}
+
+.publish-unchecked-warn {
+  align-items: flex-start;
+  line-height: 1.4;
+}
+
+.publish-match-ack {
+  align-items: flex-start;
+  cursor: pointer;
+  user-select: none;
+}
+
+.publish-match-ack .cyber-checkbox {
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
 .daw-tooltip-wrapper.share-spec-copy-wrap {
   display: flex;
   justify-content: flex-end;
@@ -2339,6 +2361,7 @@
 .finder-inspector-terms {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
   padding: 4px 8px;
   border: 1px solid var(--border-dim);
@@ -2350,7 +2373,67 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
+}
+
+.finder-inspector-terms-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.finder-inspector-check-trigger {
+  appearance: none;
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border-radius: 2px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.finder-inspector-check-trigger:hover {
+  border-color: var(--border-bright);
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.finder-inspector-check-trigger.is-clear {
+  color: var(--primary);
+}
+
+.finder-inspector-check-trigger.is-clear:hover {
+  border-color: var(--border-dim);
+  background: rgba(0, 255, 65, 0.08);
+}
+
+.finder-inspector-check-trigger.is-caution {
+  border-color: rgba(255, 170, 0, 0.45);
+  background: rgba(255, 170, 0, 0.08);
+  color: var(--warning);
+}
+
+.finder-inspector-check-trigger.is-match {
+  border-color: rgba(255, 42, 109, 0.5);
+  background: rgba(255, 42, 109, 0.1);
+  color: var(--error);
+}
+
+.finder-inspector-check-trigger.is-checking {
+  color: var(--accent);
 }
 
 .finder-inspector-actions {
