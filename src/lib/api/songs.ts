@@ -1,0 +1,268 @@
+import type { QueryClient } from '@tanstack/react-query';
+import { api } from './client';
+import { keys } from './keys';
+import { fetchPublicLyrics, type PublicLyrics } from '../lyrics/api';
+import type { Song } from '../schema';
+
+export interface SongMeta {
+  bpm?: number;
+  keyScale?: string;
+}
+
+interface CacheEntry<T> {
+  value: T;
+  at: number;
+}
+
+const MAX_ENTRIES = 16;
+const TTL_MS = 10 * 60 * 1000;
+
+const metaCache = new Map<string, CacheEntry<SongMeta>>();
+const lyricsCache = new Map<string, CacheEntry<PublicLyrics>>();
+const songCache = new Map<string, CacheEntry<Song>>();
+const inflightMeta = new Map<string, Promise<SongMeta | null>>();
+const inflightLyrics = new Map<string, Promise<PublicLyrics | null>>();
+
+function prune<T>(map: Map<string, CacheEntry<T>>) {
+  while (map.size > MAX_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+    else break;
+  }
+}
+
+export function normalizeSong(raw: any): Song {
+  return {
+    ...raw,
+    tags: raw.tags ?? [],
+    album_ids: Array.isArray(raw.album_ids) ? raw.album_ids : [],
+    public: raw.public ?? false,
+    image: raw.image || '',
+    licenses: raw.licenses ?? 0,
+    stream_price: Number(raw.stream_price),
+    license_price: Number(raw.license_price),
+    url: raw.url ?? '',
+  };
+}
+
+export function extractSongMeta(data: any): SongMeta {
+  const takes: any[] = Array.isArray(data?.takes) ? data.takes : [];
+  const baseTake =
+    takes.find((t) => t?.is_active && !t?.stem_id) ??
+    takes.find((t) => t?.task === 'text2music') ??
+    takes.find((t) => t?.is_active) ??
+    takes[0];
+  const params = (baseTake?.provenance?.parameters ?? {}) as Record<string, any>;
+  const submitted = (params.submitted ?? params) as Record<string, any>;
+  const resolved = (params.resolved ?? {}) as Record<string, any>;
+  const rawBpm = Number(submitted.bpm ?? resolved.bpm);
+  const rawKey = String(submitted.keyScale ?? submitted.keyscale ?? resolved.keyscale ?? '').trim();
+  return {
+    bpm: Number.isFinite(rawBpm) && rawBpm >= 30 && rawBpm <= 260 ? Math.round(rawBpm) : undefined,
+    keyScale: rawKey && rawKey.toLowerCase() !== 'unknown' ? rawKey : undefined,
+  };
+}
+
+export function getCachedSongMeta(songId: string): SongMeta | null {
+  const hit = metaCache.get(songId);
+  if (!hit) return null;
+  if (Date.now() - hit.at > TTL_MS) {
+    metaCache.delete(songId);
+    return null;
+  }
+  return hit.value;
+}
+
+export function setCachedSongMeta(songId: string, value: SongMeta): void {
+  metaCache.delete(songId);
+  metaCache.set(songId, { value, at: Date.now() });
+  prune(metaCache);
+}
+
+export function getCachedLyrics(songId: string): PublicLyrics | null {
+  const hit = lyricsCache.get(songId);
+  if (!hit) return null;
+  if (Date.now() - hit.at > TTL_MS) {
+    lyricsCache.delete(songId);
+    return null;
+  }
+  return hit.value;
+}
+
+export function setCachedLyrics(songId: string, value: PublicLyrics): void {
+  lyricsCache.delete(songId);
+  lyricsCache.set(songId, { value, at: Date.now() });
+  prune(lyricsCache);
+}
+
+export function getCachedSongRecord(songId: string): Song | null {
+  const hit = songCache.get(songId);
+  if (!hit) return null;
+  if (Date.now() - hit.at > TTL_MS) {
+    songCache.delete(songId);
+    return null;
+  }
+  return hit.value;
+}
+
+export function setCachedSongRecord(song: Song): void {
+  if (!song?.id) return;
+  songCache.delete(song.id);
+  songCache.set(song.id, { value: song, at: Date.now() });
+  prune(songCache);
+}
+
+export function clearSongPrefetchCache(): void {
+  metaCache.clear();
+  lyricsCache.clear();
+  songCache.clear();
+  inflightMeta.clear();
+  inflightLyrics.clear();
+}
+
+export async function fetchSong(
+  id: string,
+  options?: { userAddress?: string; creatorSlug?: string; signal?: AbortSignal },
+): Promise<{ song: Song; meta: SongMeta; raw: any }> {
+  const qs = options?.creatorSlug?.trim() ? `?creator=${encodeURIComponent(options.creatorSlug.trim())}` : '';
+  const response = await api.fetch(`/api/songs/${encodeURIComponent(id)}${qs}`, {
+    ...(options?.userAddress ? { userAddress: options.userAddress } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data?.song) {
+    throw new Error(data?.error || 'Could not load the song');
+  }
+  const song = data.song as Song;
+  const meta = extractSongMeta(data);
+  setCachedSongRecord(song);
+  setCachedSongMeta(song.id, meta);
+  return { song, meta, raw: data };
+}
+
+export async function patchSong(
+  id: string,
+  updates: Record<string, unknown>,
+  userAddress?: string,
+): Promise<Song> {
+  const response = await api.fetch(`/api/songs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    ...(userAddress ? { userAddress } : {}),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(updates),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(result?.error || 'Could not update song');
+  }
+  if (result?.id) setCachedSongRecord(result as Song);
+  return result as Song;
+}
+
+export async function forkVersion(id: string, userAddress?: string): Promise<Song> {
+  const response = await api.fetch(`/api/songs/${encodeURIComponent(id)}/version`, {
+    method: 'POST',
+    ...(userAddress ? { userAddress } : {}),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !result?.id) {
+    throw new Error(result?.error || 'Could not create version');
+  }
+  setCachedSongRecord(result as Song);
+  return result as Song;
+}
+
+export async function deleteSong(id: string, userAddress?: string): Promise<void> {
+  const response = await api.fetch(`/api/songs/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    ...(userAddress ? { userAddress } : {}),
+  });
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    throw new Error(result?.error || 'Could not delete song');
+  }
+  songCache.delete(id);
+  metaCache.delete(id);
+  lyricsCache.delete(id);
+}
+
+export async function downloadSong(url: string, filename: string): Promise<void> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('Could not download audio');
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export function prefetchSong(
+  queryClient: QueryClient | null,
+  song: Song | null | undefined,
+  userAddress?: string,
+): void {
+  if (!song?.id || typeof window === 'undefined') return;
+  setCachedSongRecord(song);
+  queryClient?.setQueryData(keys.songs.detail(song.id, userAddress), song);
+
+  if (song.image && song.image.trim()) {
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = song.image;
+    } catch { /* Ignore image preload failure */ }
+  }
+
+  if (!getCachedSongMeta(song.id) && !inflightMeta.has(song.id)) {
+    const p = api
+      .fetch(`/api/songs/${encodeURIComponent(song.id)}`, !song.public && userAddress ? { userAddress } : undefined)
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = await res.json();
+        const rec = Array.isArray(data) ? data[0] : (data?.song || data);
+        if (rec?.id) {
+          setCachedSongRecord(rec as Song);
+          queryClient?.setQueryData(keys.songs.detail(song.id, userAddress), rec as Song);
+        }
+        const meta = extractSongMeta(data);
+        setCachedSongMeta(song.id, meta);
+        queryClient?.setQueryData(keys.songs.meta(song.id), meta);
+        return meta;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inflightMeta.delete(song.id);
+      });
+    inflightMeta.set(song.id, p);
+  }
+
+  const cachedLyrics = getCachedLyrics(song.id);
+  if ((!cachedLyrics || cachedLyrics.status === 'transcribing') && !inflightLyrics.has(song.id)) {
+    const p = fetchPublicLyrics(song.id, {
+      userAddress: userAddress || undefined,
+      isPrivate: !song.public,
+    })
+      .then((data) => {
+        if (data?.status === 'cached' || data?.status === 'none') {
+          setCachedLyrics(song.id, data);
+          if (data.songId && data.songId !== song.id) {
+            setCachedLyrics(data.songId, data);
+          }
+          queryClient?.setQueryData(keys.songs.lyrics(song.id), data);
+        }
+        return data;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inflightLyrics.delete(song.id);
+      });
+    inflightLyrics.set(song.id, p);
+  }
+}

@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { store } from '@/lib/store';
-import { audio } from '@/lib/audio';
-import { api, setCreditRequestContext, hasStreamBudget } from '@/lib/api';
-import { compose } from '@/lib/compose';
+import { audio } from '@/lib/audio/deck';
+import { api, setCreditRequestContext, hasStreamBudget } from '@/lib/api/client';
+import { compose } from '@/lib/api/compose';
 import { closeGate, GATE_EVENT } from '@/lib/gate';
 
-vi.mock('@/lib/audio', () => ({
+vi.mock('@/lib/audio/deck', () => ({
   audio: {
     load: vi.fn(),
     play: vi.fn(),
@@ -55,7 +55,7 @@ describe('Streaming Session Gate and Playback', () => {
 
   it('does not treat a stale active-session flag as authorization after the token is cleared', () => {
     vi.spyOn(compose.keys, 'currentToken').mockReturnValue(null);
-    setCreditRequestContext({ userAddress: 'listener', usdcActive: true, cardAvailableAtomics: '0' });
+    setCreditRequestContext({ userAddress: 'listener', usdcActive: true, promoAvailableAtomics: '0' });
     expect(hasStreamBudget()).toBe(false);
   });
 

@@ -8,6 +8,53 @@ import type { Song } from './schema';
 
 export type AudioDomain = 'none' | 'player' | 'daw' | 'cue' | 'video';
 
+export interface PaymentBudget {
+  limitWei?: string;
+  usedWei?: string;
+  lockedWei?: string;
+  remainingWei?: string;
+}
+
+export interface PaymentEvent {
+  status?: string;
+  txHash?: string;
+  finalAmountWei?: string;
+  budget?: PaymentBudget;
+}
+
+const paymentListeners = new Set<(event: PaymentEvent) => void>();
+const creditChargeListeners = new Set<() => void>();
+
+export function emitPayment(event: PaymentEvent): void {
+  for (const listener of paymentListeners) {
+    try {
+      listener(event);
+    } catch { }
+  }
+}
+
+export function onPayment(listener: (event: PaymentEvent) => void): () => void {
+  paymentListeners.add(listener);
+  return () => {
+    paymentListeners.delete(listener);
+  };
+}
+
+export function emitCreditCharge(): void {
+  for (const listener of creditChargeListeners) {
+    try {
+      listener();
+    } catch { }
+  }
+}
+
+export function onCreditCharge(listener: () => void): () => void {
+  creditChargeListeners.add(listener);
+  return () => {
+    creditChargeListeners.delete(listener);
+  };
+}
+
 export type CrossTabEvent =
   | { type: 'claim'; tabId: string; domain: AudioDomain }
   | { type: 'playback'; tabId: string; accountId: string; song: Song | null; playhead: number; duration: number; isPlaying: boolean }
@@ -23,6 +70,7 @@ class AudioBus {
   private playbackSyncHandler: ((payload: { accountId: string; song: Song | null; playhead: number; duration: number; isPlaying: boolean }) => void) | null = null;
   private logoutHandlers: Set<() => void> = new Set();
   private accountSwitchHandlers: Set<(address: string) => void> = new Set();
+  private sessionResetHandlers: Set<() => void> = new Set();
   private channel: BroadcastChannel | null = null;
   private readonly tabId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
@@ -96,6 +144,15 @@ class AudioBus {
   public onRemoteAccountSwitch(handler: (address: string) => void): () => void {
     this.accountSwitchHandlers.add(handler);
     return () => this.accountSwitchHandlers.delete(handler);
+  }
+
+  public onSessionReset(handler: () => void): () => void {
+    this.sessionResetHandlers.add(handler);
+    return () => this.sessionResetHandlers.delete(handler);
+  }
+
+  public resetSession() {
+    this.sessionResetHandlers.forEach((cb) => cb());
   }
 
   public broadcastPlayback(accountId: string, song: Song | null, playhead: number, duration: number, isPlaying: boolean) {
