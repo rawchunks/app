@@ -324,4 +324,119 @@ export const Report: React.FC<Props> = ({
     () => matches.slice(clampedPage * PAGE_SIZE, (clampedPage + 1) * PAGE_SIZE),
     [matches, clampedPage],
   );
+
+  const activeScopeOption = useMemo(
+    () => scopes.find((s) => s.id === selectedScope) ?? defaultScope,
+    [scopes, selectedScope, defaultScope],
+  );
+
+  const playYourRange = useCallback(
+    (start: number, end: number, matchIndex?: number) => {
+      if (!song) return;
+      stopPreview();
+      const safeStart = Math.max(0, Math.min(effectiveDuration, start));
+      const safeEnd = Math.max(safeStart + 0.5, Math.min(effectiveDuration, end));
+      if (typeof matchIndex === 'number') {
+        setSelectedMatchIdx(matchIndex);
+        const targetPage = Math.floor(matchIndex / PAGE_SIZE);
+        if (targetPage !== clampedPage) setPage(targetPage);
+      }
+      setLocalRatio(effectiveDuration > 0 ? safeStart / effectiveDuration : 0);
+
+      if (onSeek) {
+        onSeek(safeStart, safeEnd);
+        return;
+      }
+
+      const s = store.getState();
+      if (isPlayingYours && sectionBoundRef.current && Math.abs(sectionBoundRef.current.start - safeStart) < 0.25) {
+        stopYours();
+        return;
+      }
+
+      sectionBoundRef.current = { start: safeStart, end: safeEnd };
+      const seq = ++seekSeqRef.current;
+      if (s.activeSong?.id !== song.id) {
+        void store.playSong(song).then((ok) => {
+          if (!mountedRef.current || seekSeqRef.current !== seq) return;
+          if (ok && store.getState().activeSong?.id === song.id) {
+            store.setPlayhead(safeStart);
+            setIsPlayingYours(true);
+          }
+        });
+      } else if (!s.isPlaying) {
+        void store.setPlaying(true).then((ok) => {
+          if (!mountedRef.current || seekSeqRef.current !== seq) return;
+          if (ok && store.getState().activeSong?.id === song.id) {
+            store.setPlayhead(safeStart);
+            setIsPlayingYours(true);
+          }
+        });
+      } else {
+        store.setPlayhead(safeStart);
+        setIsPlayingYours(true);
+      }
+    },
+    [song, stopPreview, effectiveDuration, clampedPage, onSeek, isPlayingYours, stopYours],
+  );
+
+  const toggleMatchPreview = useCallback(
+    (previewUrl: string) => {
+      if (!previewUrl) return;
+      if (playingPreviewUrl === previewUrl) {
+        stopPreview();
+        return;
+      }
+      stopYours();
+      let audio = previewAudioRef.current;
+      if (!audio) {
+        audio = new Audio();
+        audio.preload = 'auto';
+        audio.onended = () => {
+          if (mountedRef.current) setPlayingPreviewUrl(null);
+        };
+        audio.onerror = () => {
+          if (mountedRef.current) setPlayingPreviewUrl(null);
+        };
+        previewAudioRef.current = audio;
+      }
+      audio.pause();
+      audio.src = previewUrl;
+      audio.currentTime = 0;
+      setPlayingPreviewUrl(previewUrl);
+      void audio.play().catch(() => {
+        if (mountedRef.current) setPlayingPreviewUrl(null);
+      });
+    },
+    [playingPreviewUrl, stopPreview, stopYours],
+  );
+
+  const handleWaveformSeek = useCallback(
+    (ratio: number) => {
+      const clamped = Math.max(0, Math.min(1, ratio));
+      const sec = Number((clamped * effectiveDuration).toFixed(2));
+      const hit = overlays.find((o) => sec >= o.segment.start && sec <= o.segment.end);
+      if (hit) {
+        playYourRange(hit.segment.start, hit.segment.end, hit.matchIndex);
+      } else {
+        playYourRange(sec, Math.min(effectiveDuration, sec + 10));
+      }
+    },
+    [effectiveDuration, overlays, playYourRange],
+  );
+
+  const handleRun = useCallback(async () => {
+    if (!song || isChecking || busy || runningLocal || !isEnabled) return;
+    stopPreview();
+    setRunningLocal(true);
+    try {
+      if (onRun) {
+        await onRun(selectedScope);
+      } else {
+        await run({ songId: song.id, scope: selectedScope });
+      }
+    } finally {
+      if (mountedRef.current) setRunningLocal(false);
+    }
+  }, [song, isChecking, busy, runningLocal, isEnabled, stopPreview, onRun, run, selectedScope]);
 };
