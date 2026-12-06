@@ -17,6 +17,9 @@ import {
   ListStart,
   Share2,
   ExternalLink,
+  ShieldCheck,
+  ShieldAlert,
+  Loader2,
 } from 'lucide-react';
 import { store } from '../../lib/store';
 import { Button } from '../button';
@@ -30,6 +33,7 @@ import {
 } from './card';
 import { GenreBadges } from '../dashboard/genres';
 import { navigateToSong } from '../../lib/routes';
+import { useCheck } from '../../hooks/use-check';
 import type { Song } from '../../lib/schema';
 
 export interface DraftProps {
@@ -52,6 +56,7 @@ export interface DraftProps {
   onShare?: (song: Song) => void;
   onDelete?: (id: string) => void;
   onPublishClick?: (song: Song) => void;
+  onCheckOriginality?: (song: Song) => void;
   publicPending?: boolean;
   isRemixLicensed?: boolean;
   creatorHandle?: string | null;
@@ -172,10 +177,16 @@ export const DraftInspector: React.FC<DraftProps> = ({
   onShare,
   onDelete,
   onPublishClick,
+  onCheckOriginality,
   publicPending = false,
   isRemixLicensed = false,
   creatorHandle,
 }) => {
+  const {
+    check,
+    isChecking,
+    isEnabled: checksEnabled,
+  } = useCheck(song.id, !isRemixLicensed, song.creator);
   useGuideOwner({
     id: 'card',
     scope: `profile:inspector:${song.id}`,
@@ -303,20 +314,73 @@ export const DraftInspector: React.FC<DraftProps> = ({
 
       {/* Compact Terms / Lineage Strip */}
       <div className="finder-inspector-terms">
-        {isRemixLicensed ? (
-          <span>LICENSED</span>
-        ) : (
-          <>
-            <span>${Number(song.stream_price || 0).toFixed(3).replace(/0$/, '')}/MIN</span>
-            {!isRemix && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>${Number(song.license_price || 0).toFixed(0)} LIC</span>
-                <span aria-hidden="true">·</span>
-                <span>{song.licenses} QTY</span>
-              </>
-            )}
-          </>
+        <span className="finder-inspector-terms-list">
+          {isRemixLicensed ? (
+            <span>LICENSED</span>
+          ) : (
+            <>
+              <span>${Number(song.stream_price || 0).toFixed(3).replace(/0$/, '')}/MIN</span>
+              {!isRemix && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>${Number(song.license_price || 0).toFixed(0)} LIC</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{song.licenses} QTY</span>
+                </>
+              )}
+            </>
+          )}
+        </span>
+
+        {!isRemixLicensed && checksEnabled && onCheckOriginality && (
+          <Tooltip
+            title={
+              isChecking
+                ? 'Checking Similarity'
+                : check?.status === 'ready'
+                  ? check.risk === 'clear'
+                    ? 'Similarity Clear'
+                    : 'Similarity Match'
+                  : 'Check Similarity'
+            }
+            description={
+              isChecking
+                ? 'Scanning commercial catalog…'
+                : check?.status === 'ready'
+                  ? check.risk === 'clear'
+                    ? 'No matches found · View report'
+                    : `${check.matches.length} ${check.matches.length === 1 ? 'match' : 'matches'} · Compare & inspect`
+                  : 'Compare against commercial releases'
+            }
+          >
+            <button
+              type="button"
+              className={`finder-inspector-check-trigger ${
+                isChecking
+                  ? 'is-checking'
+                  : check?.status === 'ready'
+                    ? `is-${check.risk ?? 'clear'}`
+                    : ''
+              }`.trim()}
+              onClick={() => onCheckOriginality(song)}
+              aria-label="Check Similarity"
+            >
+              {isChecking ? (
+                <Loader2 size={12} className="song-spin" />
+              ) : check?.status === 'ready' && check.risk !== 'clear' ? (
+                <>
+                  <ShieldAlert size={11} />
+                  <span>
+                    {check.score != null
+                      ? `${Math.round(check.score)}%`
+                      : `${check.matches.length || 1}`}
+                  </span>
+                </>
+              ) : (
+                <ShieldCheck size={12} />
+              )}
+            </button>
+          </Tooltip>
         )}
       </div>
 
