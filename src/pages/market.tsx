@@ -1077,6 +1077,20 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     },
   });
 
+  const expandedPlaylist = useMemo(
+    () => (expandedPlaylistId ? publicPlaylists.find((p) => p.id === expandedPlaylistId) ?? null : null),
+    [publicPlaylists, expandedPlaylistId]
+  );
+  const expandedPlaylistSongs = useMemo(
+    () =>
+      expandedPlaylist
+        ? (expandedPlaylist.song_ids || [])
+          .map((id) => songsById.get(id))
+          .filter((s): s is Song => Boolean(s))
+        : [],
+    [expandedPlaylist, songsById]
+  );
+
   // ---------------------------------------------------------------------------
   // 1. DEDICATED CREATOR STUDIO VIEW (`/:creator`)
   // ---------------------------------------------------------------------------
@@ -1328,20 +1342,6 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   const visiblePlaylists = publicPlaylists.slice(
     clampedPlaylistPage * playlistsPerPage,
     (clampedPlaylistPage + 1) * playlistsPerPage
-  );
-
-  const expandedPlaylist = useMemo(
-    () => (expandedPlaylistId ? publicPlaylists.find((p) => p.id === expandedPlaylistId) ?? null : null),
-    [publicPlaylists, expandedPlaylistId]
-  );
-  const expandedPlaylistSongs = useMemo(
-    () =>
-      expandedPlaylist
-        ? (expandedPlaylist.song_ids || [])
-          .map((id) => songsById.get(id))
-          .filter((s): s is Song => Boolean(s))
-        : [],
-    [expandedPlaylist, songsById]
   );
 
   const recentWindowCount = foldsData?.newReleases?.lastHourCount ?? 0;
