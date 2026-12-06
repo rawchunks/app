@@ -2689,9 +2689,18 @@
   color: var(--accent);
 }
 
+.board-check-clear svg {
+  color: var(--primary);
+}
+
 .board-transport-btn-warning {
   border-color: var(--warning);
   color: var(--warning);
+}
+
+.board-transport-btn-danger {
+  border-color: var(--error);
+  color: var(--error);
 }
 
 .board-bpm-input {
