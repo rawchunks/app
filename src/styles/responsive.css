@@ -688,4 +688,49 @@
     margin-top: -24px;
     margin-bottom: 0;
   }
+
+  .check-edit-btn,
+  .check-scope-btn,
+  .check-ab-btn,
+  .check-chip-btn,
+  .check-modal .market-stepper-btn,
+  .publish-check-btn {
+    min-height: 36px;
+  }
+
+  .check-modal .market-stepper-btn {
+    min-width: 36px;
+  }
+}
+
+@media (max-width: 768px) {
+  .check-header-song {
+    max-width: 100%;
+  }
+
+  .check-ab-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .check-ab-mid {
+    order: 3;
+    width: 100%;
+    justify-content: center;
+  }
+}
+
+@media (max-width: 480px) {
+  .check-content {
+    gap: 8px;
+  }
+
+  .check-match-row {
+    padding: 6px 8px;
+  }
+
+  .check-match-art {
+    width: 28px;
+    height: 28px;
+  }
 }
