@@ -11,6 +11,7 @@ import {
   type ActiveGate,
   type GateContextValue,
   type GateRequest,
+  type GateStep,
 } from "@/lib/gate";
 
 interface GateState {
@@ -40,13 +41,15 @@ export function GateProvider({ children }: { children: ReactNode }) {
   const loggedIn = Boolean(userAddress);
   const consented = hasConsented;
   const funded = gate?.request.action === 'stream' ? hasStreamBudget : hasBudget;
+  const unsatisfied = gate ? unsatisfiedStep(gate.request, { loggedIn, consented, funded }) : null;
+  const step: GateStep | null = gate ? (unsatisfied ?? (gate.request.force ? 'funding' : null)) : null;
 
   useEffect(() => {
-    if (gate && !gate.request.force && !unsatisfiedStep(gate.request, { loggedIn, consented, funded })) {
+    if (gate && !gate.request.force && !unsatisfied) {
       setGate(null);
       closeGate(true);
     }
-  }, [gate, loggedIn, consented, funded]);
+  }, [gate, unsatisfied]);
 
   const cancel = useCallback(() => {
     setGate(null);
@@ -59,8 +62,8 @@ export function GateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<GateContextValue>(
-    () => ({ request: gate?.request ?? null, cancel, complete }),
-    [gate, cancel, complete],
+    () => ({ request: gate?.request ?? null, step, cancel, complete }),
+    [gate, step, cancel, complete],
   );
 
   return <GateContext.Provider value={value}>{children}</GateContext.Provider>;

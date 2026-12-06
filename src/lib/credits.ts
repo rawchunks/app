@@ -1,5 +1,6 @@
-import { api } from './api';
-import { isMainnet } from './chains';
+import { api } from './api/client';
+import { isMainnet } from './chain/registry';
+import { credits as formatCredits, dollars as formatDollars } from './format';
 
 export type CheckoutIntent = { kind: 'balance' };
 export interface CreditPack { id: string; amountAtomics: string; usd: string }
@@ -81,15 +82,5 @@ export async function creditsApi<T>(
   }
   return result;
 }
-function compact(value: bigint, unit: bigint, places: number): string {
-  const scale = 10n ** BigInt(places);
-  const rounded = (value * scale + unit / 2n) / unit;
-  return `${rounded / scale}${rounded % scale ? `.${(rounded % scale).toString().padStart(places, '0').replace(/0+$/, '')}` : ''}`;
-}
-export function formatCredits(atomics: string): string {
-  const value = BigInt(atomics || '0');
-  return value >= 10000000n ? `${compact(value, 10000000n, 2)}K` : compact(value, 10000n, 2);
-}
-export function formatDollars(atomics: string): string { return compact(BigInt(atomics || '0'), 1000000n, 2); }
 export function creditLabel(atomics: string): string { return `${formatCredits(atomics)} ($${formatDollars(atomics)})`; }
 export const purchaseCacheKey = (owner: string) => `credit-purchase:${owner.toLowerCase()}`;

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 
@@ -12,7 +13,7 @@ const mock = vi.hoisted(() => ({
   evmBalance: vi.fn(), evmAllowance: vi.fn(), evmApprove: vi.fn(), evmSend: vi.fn(), receipt: vi.fn(), tempoApprove: vi.fn(),
   time: 0, update: (_: number) => { }, credit: null as any,
 }));
-vi.mock("@/lib/audio", () => ({
+vi.mock("@/lib/audio/deck", () => ({
   audio: {
     load: vi.fn(() => { mock.time = 0; }), play: vi.fn(), pause: vi.fn(), reset: vi.fn(), stopImmediate: vi.fn(),
     preloadNext: vi.fn(), hasSource: () => true, position: () => mock.time,
@@ -21,13 +22,14 @@ vi.mock("@/lib/audio", () => ({
 }));
 vi.mock("thirdweb", () => ({ getContract: vi.fn(input => input), sendTransaction: mock.evmSend, waitForReceipt: mock.receipt }));
 vi.mock("thirdweb/extensions/erc20", () => ({ balanceOf: mock.evmBalance, allowance: mock.evmAllowance, approve: mock.evmApprove }));
-vi.mock("@/components/connector", () => ({ approveTempoSession: mock.tempoApprove }));
-vi.mock("@/lib/chains", () => ({
+vi.mock("@/lib/evm/tempo", () => ({ approveTempoSession: mock.tempoApprove }));
+vi.mock("@/lib/chain/client", () => ({ thirdwebClient: {} }));
+vi.mock("@/lib/chain/registry", () => ({
   isEvmNetwork: (network: string) => network.startsWith("eip155:"),
   isSolanaNetwork: (network: string) => network.startsWith("solana:"), evmChainId: (network: string) => Number(network.slice(7)),
   isMainnet: (network?: string) => network ? (network === "eip155:8453" || network === "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp") : false,
   isTestnet: (network?: string) => network ? (network !== "eip155:8453" && network !== "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp") : true,
-  getChainObject: (id: number) => ({ id, rpc: "https://rpc.test" }), thirdwebClient: {}
+  getChainObject: (id: number) => ({ id, rpc: "https://rpc.test" }),
 }));
 vi.mock("thirdweb/react", () => ({
   useActiveWallet: () => mock.solanaEoa
@@ -42,7 +44,7 @@ vi.mock("thirdweb/react", () => ({
     : undefined,
   useAdminWallet: () => mock.solanaEoa ? undefined : ({ getAccount: () => ({ address: mock.admin, signMessage: mock.sign }) }),
 }));
-vi.mock("@/contexts/Network", () => ({
+vi.mock("@/contexts/network", () => ({
   NetworkGlyph: () => null, useChain: () => ({
     selectedNetwork: mock.network,
     chains: [{ network: mock.network, rpcUrl: "https://rpc.test", assetAddress: "mint", asset: mock.network === "eip155:42431" ? "OUSD" : "USDC" }], setSelectedNetwork: mock.select
@@ -55,14 +57,15 @@ vi.mock("@/hooks/use-address", () => ({
   })
 }));
 vi.mock("@/lib/svm/swig", () => ({ createSolanaRpcFromNetwork: vi.fn(() => ({})), readSvmTokenBalance: mock.balance, buildSwigApproveTransaction: mock.approve, buildDirectSvmApproveTransaction: mock.directApprove }));
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/api/client", () => ({
   api: { fetch: mock.fetch },
   setCreditRequestContext: vi.fn(value => { mock.credit = value; }),
   hasStreamBudget: () => Boolean(mock.token || Number(mock.credit?.cardAvailableAtomics) > 0), hasPromoCreditsOnly: () => false,
   captureStreamBilling: (account: string) => [{ source: 'usdc', token: mock.token, account, network: mock.network, walletToken: null }],
   streamOptions: (billing: any) => ({ key: billing.token, network: billing.network, userAddress: billing.account, headers: {} }),
+  registerAddressGetter: vi.fn(),
 }));
-vi.mock("@/lib/compose", () => ({
+vi.mock("@/lib/api/compose", () => ({
   compose: {
     fetch: mock.fetch, x402: { facilitator: { supported: mock.support } }, svm: { relay: mock.relay },
     wallets: {
@@ -75,21 +78,32 @@ vi.mock("@/lib/compose", () => ({
   },
 }));
 
-import { SessionProvider, useSession, emptySession, readSession, writeSession, sameScope, requireSessionSupport } from "@/components/session";
+import { SessionProvider } from "@/contexts/session";
+import { useSession } from "@/hooks/use-session";
+import { emptySession, readSession, writeSession, sameScope, requireSessionSupport } from "@/lib/session";
 import { store } from '@/lib/store';
-import { audio } from '@/lib/audio';
+import { audio } from '@/lib/audio/deck';
 import { closeGate } from '@/lib/gate';
 import { isPromoEligible, zeroCredits } from "@/lib/credits";
 import { deriveSwigConfigAddress } from "@/lib/svm/account";
 const DEVNET = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
 const MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 let context: ReturnType<typeof useSession>;
+let queryClient: QueryClient;
 function Probe() { context = useSession(); return <span>{context.session.network}</span>; }
+function SessionHarness({ children }: { children: React.ReactNode }) {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <SessionProvider>{children}</SessionProvider>
+    </QueryClientProvider>
+  );
+}
 const scope = () => ({ address: mock.svm, network: mock.network as any });
 const keyResponse = () => ({ network: mock.network, keyId: "key", token: "token", budgetLimit: "1000000", budgetUsed: "0", budgetRemaining: "1000000", expiresAt: Date.now() + 60_000 });
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 function emit(name: string, value: unknown) { mock.listeners.get(name)?.forEach(callback => callback(value)); }
 beforeEach(() => {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   store.clearUserWorkspace(); closeGate(false); mock.time = 0;
   vi.clearAllMocks(); localStorage.clear(); mock.listeners.clear(); mock.network = DEVNET; mock.connected = true; mock.eoaOnly = false; mock.solanaEoa = false; mock.currentWallet = null; mock.token = null;
   mock.fetch.mockImplementation(async path => response(path === "/api/keys" ? keyResponse() : { hasSession: false }));
@@ -105,7 +119,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); store.clearUserWorkspace(); closeGate(false); });
 async function mount() {
-  const result = render(<SessionProvider><Probe /></SessionProvider>);
+  const result = render(<SessionHarness><Probe /></SessionHarness>);
   await waitFor(() => expect(mock.fetch).toHaveBeenCalledWith("/api/session", expect.objectContaining({ network: DEVNET, userAddress: mock.svm, key: null })));
   await act(async () => { });
   return result;
@@ -243,7 +257,7 @@ test("Solana browser wallet EOA (Phantom) creates a Solana session directly with
 test("EVM session approves from the smart account to the discovered facilitator and waits for success", async () => {
   mock.network = "eip155:84532";
   mock.support.mockResolvedValue({ kinds: [{ x402Version: 2, scheme: "upto", network: mock.network, extra: { facilitatorAddress: mock.admin } }] });
-  render(<SessionProvider><Probe /></SessionProvider>);
+  render(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   await act(async () => { await context.createSession("1000000", 1); });
   expect(mock.activate).not.toHaveBeenCalled();
@@ -260,7 +274,7 @@ test("EVM session approves from the smart account to the discovered facilitator 
 test("Tempo uses the same smart-account session and admin-authorized approval without Thirdweb bundling", async () => {
   mock.network = "eip155:42431";
   mock.support.mockResolvedValue({ kinds: [{ x402Version: 2, scheme: "upto", network: mock.network, extra: { facilitatorAddress: mock.admin } }] });
-  render(<SessionProvider><Probe /></SessionProvider>);
+  render(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   await act(async () => { await context.createSession("1000000", 1); });
   expect(mock.tempoApprove).toHaveBeenCalledWith(expect.objectContaining({
@@ -279,7 +293,7 @@ test("browser-wallet EOA user on Tempo approves directly from the EOA without sm
   mock.network = "eip155:42431";
   mock.eoaOnly = true;
   mock.support.mockResolvedValue({ kinds: [{ x402Version: 2, scheme: "upto", network: mock.network, extra: { facilitatorAddress: mock.smart } }] });
-  render(<SessionProvider><Probe /></SessionProvider>);
+  render(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   await act(async () => { await context.createSession("1000000", 1); });
   expect(mock.tempoApprove).not.toHaveBeenCalled();
@@ -293,14 +307,14 @@ test("Tempo funding errors name the API-advertised stablecoin", async () => {
   mock.network = "eip155:42431";
   mock.support.mockResolvedValue({ kinds: [{ x402Version: 2, scheme: "upto", network: mock.network, extra: { facilitatorAddress: mock.admin } }] });
   mock.evmBalance.mockResolvedValue(0n);
-  render(<SessionProvider><Probe /></SessionProvider>);
+  render(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   await act(async () => { await expect(context.createSession("1000000", 1)).rejects.toThrow("OUSD"); });
   expect(mock.tempoApprove).not.toHaveBeenCalled();
 });
 
 test("StrictMode restores and refreshes the current scope without installing a stale response", async () => {
-  render(<React.StrictMode><SessionProvider><Probe /></SessionProvider></React.StrictMode>);
+  render(<React.StrictMode><SessionHarness><Probe /></SessionHarness></React.StrictMode>);
   await act(async () => { });
   await act(async () => { await context.createSession("1000000", 1); });
   expect(context.session).toMatchObject({ active: true, network: DEVNET, token: "token" });
@@ -327,10 +341,10 @@ test("switching scope cancels refresh and ignores delayed responses and old sess
   await act(async () => { refresh = context.refreshSession(); });
   const request = mock.fetch.mock.calls.at(-1)![1];
   mock.network = MAINNET;
-  result.rerender(<SessionProvider><Probe /></SessionProvider>);
+  result.rerender(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   expect(request.signal.aborted).toBe(true);
-  await act(async () => { resolve(response({ hasSession: true, network: DEVNET, token: "old", ...keyResponse() })); await refresh; });
+  await act(async () => { resolve(response({ ...keyResponse(), hasSession: true, network: DEVNET, token: "old" })); await refresh; });
   await act(async () => { emit("sessionActive", { userAddress: mock.svm, network: DEVNET, budgetRemaining: "999" }); });
   expect(context.session.active).toBe(false);
   expect(mock.currentWallet.network).toBe(MAINNET);
@@ -345,7 +359,7 @@ test("a network switch during activation stops approval and key creation", async
   let operation!: Promise<unknown>;
   await act(async () => { operation = context.createSession("1000000", 1).catch(error => error); });
   mock.network = MAINNET;
-  result.rerender(<SessionProvider><Probe /></SessionProvider>);
+  result.rerender(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { resolve(); });
   expect(await operation).toBeInstanceOf(Error);
   expect(mock.approve).not.toHaveBeenCalled();
@@ -359,9 +373,9 @@ test("switching away and back still invalidates the original approval operation"
   let operation!: Promise<unknown>;
   await act(async () => { operation = context.createSession("1000000", 1).catch(error => error); });
   mock.network = MAINNET;
-  result.rerender(<SessionProvider><Probe /></SessionProvider>);
+  result.rerender(<SessionHarness><Probe /></SessionHarness>);
   mock.network = DEVNET;
-  result.rerender(<SessionProvider><Probe /></SessionProvider>);
+  result.rerender(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { resolve(); });
   expect(await operation).toBeInstanceOf(Error);
   expect(mock.approve).not.toHaveBeenCalled();
@@ -402,11 +416,11 @@ test("restores each network's token when switching back without erasing the othe
   const result = await mount();
   expect(mock.token).toBe("dev-token");
   mock.network = MAINNET;
-  result.rerender(<SessionProvider><Probe /></SessionProvider>);
+  result.rerender(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   expect(mock.token).toBe("main-token");
   mock.network = DEVNET;
-  result.rerender(<SessionProvider><Probe /></SessionProvider>);
+  result.rerender(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   expect(mock.token).toBe("dev-token");
   expect(readSession(localStorage, { address: mock.svm, network: MAINNET })?.token).toBe("main-token");
@@ -444,10 +458,10 @@ test("SessionProvider never remounts children across credit updates", async () =
     }, []);
     return <Probe />;
   }
-  const view = render(<SessionProvider><MountTracker /></SessionProvider>);
+  const view = render(<SessionHarness><MountTracker /></SessionHarness>);
   await waitFor(() => expect(mock.fetch).toHaveBeenCalledWith("/api/session", expect.objectContaining({ network: DEVNET })));
   await act(async () => { });
-  view.rerender(<SessionProvider><MountTracker /></SessionProvider>);
+  view.rerender(<SessionHarness><MountTracker /></SessionHarness>);
   await act(async () => { });
   expect(mounts).toBe(1);
 });
@@ -456,7 +470,7 @@ test("disconnect clears live session and cached addresses cannot sign", async ()
   const result = await mount();
   await act(async () => { await context.createSession("1000000", 1); });
   mock.connected = false;
-  result.rerender(<SessionProvider><Probe /></SessionProvider>);
+  result.rerender(<SessionHarness><Probe /></SessionHarness>);
   await act(async () => { });
   expect(context.session.active).toBe(false);
   expect(mock.currentWallet).toBeNull();

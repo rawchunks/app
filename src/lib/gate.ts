@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
-import type { SessionModalOption } from "@/hooks/use-session";
 
+export type Funding = 'usdc' | 'card' | 'campaign';
 export type GateStep = 'login' | 'terms' | 'funding';
 
 export const GATE_STEPS: readonly GateStep[] = ['login', 'terms', 'funding'];
@@ -9,7 +9,7 @@ export const GATE_EVENT = 'open-gate';
 
 export interface GateRequest {
   steps: GateStep[];
-  funding?: SessionModalOption;
+  funding?: Funding;
   action?: 'studio' | 'stream';
   reason?: string;
   force?: boolean;
@@ -29,7 +29,7 @@ export function unsatisfiedStep(request: GateRequest, status: GateStatus): GateS
 
 export interface GateOptions {
   steps?: GateStep[];
-  funding?: SessionModalOption;
+  funding?: Funding;
   action?: 'studio' | 'stream';
   reason?: string;
   force?: boolean;
@@ -94,6 +94,7 @@ export function closeGate(ready: boolean): void {
 
 export interface GateContextValue {
   request: GateRequest | null;
+  step: GateStep | null;
   cancel: () => void;
   complete: () => void;
 }
