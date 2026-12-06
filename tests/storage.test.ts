@@ -4,9 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { setStorageItemWithEviction, writeProject, writeWipCache, type Project } from '../src/lib/cache';
-import { writeCachedVideoBundle, type Score, type Wip } from '../src/lib/video';
-import { writeSession, sessionCacheKey, type SessionState } from '../src/components/session';
+import { purge, write } from '../src/lib/storage/quota';
+import { writeProject, writeWip, type Project } from '../src/lib/storage/project';
+import { writeCachedVideoBundle } from '../src/lib/video/cache';
+import type { Score, Wip } from '../src/lib/video/types';
+import { writeSession, sessionCacheKey, type SessionState } from '../src/lib/session';
 import { usePublic } from '../src/hooks/use-public';
 import type { Song } from '../src/lib/schema';
 
@@ -75,6 +77,7 @@ function makeProject(songId: string): Project {
       creator: '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e',
       url: 'https://example.test/song.wav',
       duration: 120,
+      tags: [],
       licenses: 20,
       stream_price: 0.01,
       license_price: 5,
@@ -133,7 +136,7 @@ describe('Quota-safe storage eviction & cache caps', () => {
       after: '44',
       submitted: false,
     });
-    setStorageItemWithEviction(storage, 'mint:sng-e07b6f8b', mintPayload);
+    write(storage, 'mint:sng-e07b6f8b', mintPayload);
 
     expect(storage.getItem('mint:sng-e07b6f8b')).toBe(mintPayload);
     expect(storage.getItem('video-bundle:sng-1')).toBeNull();
@@ -206,7 +209,7 @@ describe('Quota-safe storage eviction & cache caps', () => {
     expect(localStorage.getItem(`project:${addr}:sng-5`)).not.toBeNull();
 
     for (let i = 1; i <= 7; i++) {
-      writeWipCache(`sng-${i}`, { updatedAt: i * 1000, tracks: [] });
+      writeWip(`sng-${i}`, { updatedAt: i * 1000, tracks: [] });
     }
     const wipKeys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter(
       (k): k is string => Boolean(k?.startsWith('wip:')),
@@ -215,6 +218,32 @@ describe('Quota-safe storage eviction & cache caps', () => {
     expect(localStorage.getItem('wip:sng-1')).toBeNull();
     expect(localStorage.getItem('wip:sng-2')).toBeNull();
     expect(localStorage.getItem('wip:sng-7')).not.toBeNull();
+  });
+
+  it('purge() atomically clears playback, queue, stream, wip, video-bundle, and workstation session keys while preserving songs:public', () => {
+    localStorage.setItem('songs:public', '[{"id":"pub-1"}]');
+    localStorage.setItem('songs:0xabc', '[{"id":"priv-1"}]');
+    localStorage.setItem('playback:0xabc', '{"song":{"id":"priv-1"}}');
+    localStorage.setItem('queue:0xabc', '{"userQueue":[]}');
+    localStorage.setItem('stream:lane-1', '{"id":"lane-1"}');
+    localStorage.setItem('wip:sng-1', '{"updatedAt":1}');
+    localStorage.setItem('video-bundle:sng-1', '{"updatedAt":1}');
+    sessionStorage.setItem('editing', '{"id":"priv-1"}');
+    sessionStorage.setItem('video', '{"id":"priv-1"}');
+    sessionStorage.setItem('editor_selection', '{"songId":"priv-1","start":0,"end":10}');
+
+    purge();
+
+    expect(localStorage.getItem('songs:public')).toBe('[{"id":"pub-1"}]');
+    expect(localStorage.getItem('songs:0xabc')).toBeNull();
+    expect(localStorage.getItem('playback:0xabc')).toBeNull();
+    expect(localStorage.getItem('queue:0xabc')).toBeNull();
+    expect(localStorage.getItem('stream:lane-1')).toBeNull();
+    expect(localStorage.getItem('wip:sng-1')).toBeNull();
+    expect(localStorage.getItem('video-bundle:sng-1')).toBeNull();
+    expect(sessionStorage.getItem('editing')).toBeNull();
+    expect(sessionStorage.getItem('video')).toBeNull();
+    expect(sessionStorage.getItem('editor_selection')).toBeNull();
   });
 });
 
@@ -241,6 +270,7 @@ describe('usePublic error surfacing', () => {
       creator: '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e',
       url: 'https://example.test/song.wav',
       duration: 120,
+      tags: [],
       licenses: 20,
       stream_price: 0.01,
       license_price: 5,

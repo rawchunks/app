@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useDawStore, type Take, type DAWTrack } from '../src/lib/daw/store.js';
-import { dawEngine } from '../src/lib/daw/engine.js';
+import { useDawStore } from '../src/lib/daw/store';
+import type { Take, DAWTrack } from '../src/lib/daw/types';
+import { dawEngine } from '../src/lib/daw/engine';
 
 const initial = useDawStore.getInitialState();
 afterEach(() => useDawStore.setState(initial, true));
@@ -24,7 +25,7 @@ describe('project initialization', () => {
   it('restores cached lanes and takes during initialization', () => {
     const take = { id: 'take', song_id: 'song', take_number: 1, task: 'extract', url: 'take.wav', is_active: false } as Take;
     useDawStore.getState().initProject('song', 'Session', 10, 'master.wav', {
-      stems: [{ id: 'bass', song_id: 'song', name: 'Bass', url: '', volume: .5, pan: 0, is_muted: false, is_solo: false }],
+      stems: [{ id: 'bass', song_id: 'song', name: 'Bass', type: 'bass', url: '', volume: .5, pan: 0, is_muted: false, is_solo: false }],
       takes: [take], commits: [],
     });
     expect(useDawStore.getState().tracks.map(track => track.id)).toEqual(['master', 'bass']);
@@ -204,7 +205,7 @@ describe('candidate placement', () => {
     expect(useDawStore.getState().tracks.find(track => track.id === 'part')?.clips.map(clip => clip.startTime)).toEqual([5, 12]);
   });
   it('silences ORG when mounting a master rework take with a master stem_id and updates master audio on merge even when stems are empty', async () => {
-    const { api: sdk } = await import('../src/lib/api.js');
+    const { api: sdk } = await import('../src/lib/api/client');
     vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'render').mockResolvedValue(new Blob(['wav'], { type: 'audio/wav' }));
     const rework = {
@@ -259,7 +260,7 @@ describe('candidate placement', () => {
   });
 
   it('merges a CODE (strudel) or KEYS/DRUMS lane directly into Master and unmounts the baked lane afterward', async () => {
-    const { api: sdk } = await import('../src/lib/api.js');
+    const { api: sdk } = await import('../src/lib/api/client');
     vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'scheduleStrudel').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => { });
@@ -286,9 +287,11 @@ describe('candidate placement', () => {
       song_id: 'song',
       stem_id: 'stm-master-song',
       take_number: 2,
+      model: 'base',
       task: 'merge',
       url: 'merged-with-code.wav',
       is_active: true,
+      created_at: '2026-10-09T00:00:00Z',
       provenance: { target: 'master', region: { start: 0, end: 20 }, outputDuration: 20, layerNames: ['code'] },
     } as Take;
 
@@ -317,7 +320,7 @@ describe('candidate placement', () => {
   });
 
   it('merges a soloed CODE/KEYS/DRUMS lane into Master by clearing solo before offline render', async () => {
-    const { api: sdk } = await import('../src/lib/api.js');
+    const { api: sdk } = await import('../src/lib/api/client');
     vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'scheduleStrudel').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => { });
@@ -346,9 +349,11 @@ describe('candidate placement', () => {
       song_id: 'song',
       stem_id: 'stm-master-song',
       take_number: 2,
+      model: 'base',
       task: 'merge',
       url: 'merged-solo-code.wav',
       is_active: true,
+      created_at: '2026-10-09T00:00:00Z',
       provenance: { target: 'master', region: { start: 0, end: 20 }, outputDuration: 20, layerNames: ['code'] },
     } as Take;
 
@@ -371,7 +376,7 @@ describe('candidate placement', () => {
   });
 
   it('sends explicit audioOffset: 0 when merging a non-zero-start section in mergeTakes and mergeMasterEdits', async () => {
-    const { api: sdk } = await import('../src/lib/api.js');
+    const { api: sdk } = await import('../src/lib/api/client');
     vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'syncSectionEdits').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
@@ -431,7 +436,7 @@ describe('candidate placement', () => {
   });
 
   it('updates isolated stem waveforms via stemRefreshTasks after merge and disposes stale muted stem players', async () => {
-    const { api: sdk } = await import('../src/lib/api.js');
+    const { api: sdk } = await import('../src/lib/api/client');
     vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'syncSectionEdits').mockImplementation(() => { });
     vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
@@ -569,7 +574,7 @@ describe('candidate placement', () => {
   });
 
   it('watchStemRefreshTasks deduplicates concurrent watchers for the same taskId', async () => {
-    const { api: sdk } = await import('../src/lib/api');
+    const { api: sdk } = await import('../src/lib/api/client');
     useDawStore.getState().initProject('song-dedupe', 'Song Dedupe', 40, 'master-v2.wav');
     useDawStore.getState().syncStems([
       { id: 'stem-vocals', name: 'vocals', url: 'vocals-v1.wav', volume: 1, pan: 0, is_muted: true, is_solo: false },
