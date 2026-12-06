@@ -377,3 +377,58 @@ export interface Commit {
   take_id?: string | null;
   created_at: string;
 }
+
+export type Scope = 'audio';
+
+export type Risk = 'clear' | 'caution' | 'match';
+
+export interface Links {
+  spotify?: string;
+  apple?: string;
+  deezer?: string;
+  youtube?: string;
+}
+
+export interface Segment {
+  start: number;
+  end: number;
+  sourceStart?: number;
+  sourceEnd?: number;
+}
+
+export interface Match {
+  kind: 'audio' | 'melody' | 'derivative';
+  title: string;
+  artists: string[];
+  album?: string | null;
+  label?: string | null;
+  owner?: string | null;
+  released?: string | null;
+  duration?: number | null;
+  isrc?: string | null;
+  score: number | null;
+  start: number;
+  end: number;
+  sourceStart?: number;
+  sourceEnd?: number;
+  links?: Links;
+  preview?: string | null;
+  artwork?: string | null;
+  segments: Segment[];
+}
+
+export interface Check {
+  id: string;
+  song_id: string;
+  audio_url: string;
+  audio_hash: string;
+  scope: Scope;
+  status: 'pending' | 'processing' | 'ready' | 'error';
+  risk: Risk | null;
+  score: number | null;
+  matches: Match[];
+  error?: string | null;
+  duration_ms?: number | null;
+  created_at: string;
+  completed_at?: string | null;
+}
