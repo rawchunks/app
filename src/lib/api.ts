@@ -440,6 +440,13 @@ async function rawchunksFetch(
     if (effectiveUserAddress && !headers.has("x-session-user-address")) {
       headers.set("x-session-user-address", effectiveUserAddress);
     }
+    let signedSession = getSignedSessionToken(effectiveUserAddress);
+    if (!signedSession && !headers.has("x-wallet-auth-token") && effectiveUserAddress && sessionEnsurer) {
+      signedSession = await sessionEnsurer(effectiveUserAddress).catch(() => null);
+    }
+    if (signedSession) {
+      headers.set("x-session-token", signedSession);
+    }
     return rawchunksTransport.fetch(target, {
       ...init,
       headers: Object.fromEntries(headers.entries()),
@@ -479,8 +486,21 @@ async function rawchunksFetch(
     }
 
     const activeKey = init && 'key' in init ? init.key : currentToken;
+    let signedSession = getSignedSessionToken(effectiveUserAddress);
+    if (
+      !signedSession &&
+      !headers.has("x-wallet-auth-token") &&
+      !activeKey &&
+      effectiveUserAddress &&
+      sessionEnsurer
+    ) {
+      signedSession = await sessionEnsurer(effectiveUserAddress).catch(() => null);
+    }
+    if (signedSession) {
+      headers.set("x-session-token", signedSession);
+    }
 
-    const response = await rawchunksTransport.fetch(target, {
+    let response = await rawchunksTransport.fetch(target, {
       ...init,
       headers: Object.fromEntries(headers.entries()),
       userAddress: effectiveUserAddress || undefined,
@@ -489,6 +509,24 @@ async function rawchunksFetch(
         ? { key: null, paymentMode: "key", paymentSignature: undefined }
         : { key: activeKey }),
     });
+
+    if (response.status === 401 && effectiveUserAddress && sessionEnsurer && !headers.has("x-session-retry")) {
+      setSignedSessionToken(null);
+      const refreshed = await sessionEnsurer(effectiveUserAddress).catch(() => null);
+      if (refreshed) {
+        headers.set("x-session-token", refreshed);
+        headers.set("x-session-retry", "1");
+        response = await rawchunksTransport.fetch(target, {
+          ...init,
+          headers: Object.fromEntries(headers.entries()),
+          userAddress: effectiveUserAddress || undefined,
+          network: effectiveNetwork,
+          ...(usePrepaidCredits
+            ? { key: null, paymentMode: "key", paymentSignature: undefined }
+            : { key: activeKey }),
+        });
+      }
+    }
 
     lastResponse = response;
     if (response.status !== 402 || i === candidates.length - 1) {
@@ -518,6 +556,9 @@ async function rawchunksFetch(
 export const api = {
   baseUrl: RAWCHUNKS_API_URL,
   fetch: rawchunksFetch,
+  getSignedSessionToken,
+  setSignedSessionToken,
+  registerSessionEnsurer,
 };
 
 export async function watch(
