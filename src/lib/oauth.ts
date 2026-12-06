@@ -106,7 +106,17 @@ export function rawchunksOAuthBridge(): void {
     return originalOpen(rewritten, target, features);
   };
 
+  let expectedApiOrigin: string | null = null;
+  try {
+    expectedApiOrigin = new URL(RAWCHUNKS_API_URL).origin;
+  } catch {
+    expectedApiOrigin = null;
+  }
+
   window.addEventListener('message', (event: MessageEvent) => {
+    if (!expectedApiOrigin || event.origin !== expectedApiOrigin) {
+      return;
+    }
     const data = event.data;
     if (!data || typeof data !== 'object' || data.source !== 'rawchunks-oauth') {
       return;
