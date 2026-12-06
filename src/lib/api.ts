@@ -53,6 +53,46 @@ const apiStorage = {
 
 (compose as any).storage = apiStorage;
 
+const SIGNED_SESSION_STORAGE_KEY = "rc_session_token";
+let signedSessionMemory: string | null = null;
+let sessionEnsurer: ((address: string) => Promise<string | null>) | null = null;
+
+interface DecodedSignedSession {
+  sub?: string;
+  evm?: string;
+  svm?: string;
+  exp?: number;
+}
+
+function decodeSignedSession(token: string): DecodedSignedSession | null {
+  const dot = token.indexOf(".");
+  if (dot <= 0) return null;
+  try {
+    const base64 = token.slice(0, dot).replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    const json = atob(padded);
+    const parsed = JSON.parse(json) as DecodedSignedSession;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSignedSessionValidFor(token: string, forAddress?: string | null): boolean {
+  const payload = decodeSignedSession(token);
+  if (!payload || typeof payload.sub !== "string" || !payload.sub) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === "number" && payload.exp <= nowSec + 30) return false;
+  if (!forAddress) return true;
+  const want = forAddress.trim();
+  if (!want) return true;
+  const norm = want.startsWith("0x") ? want.toLowerCase() : want;
+  const allowed = [payload.sub, payload.evm, payload.svm]
+    .filter((a): a is string => typeof a === "string" && a.length > 0)
+    .map((a) => (a.startsWith("0x") ? a.toLowerCase() : a));
+  return allowed.includes(norm);
+}
+
 const rawchunksTransport = new ComposeSDK({
   baseUrl: RAWCHUNKS_API_URL,
   userAgent: "rawchunks-web",
