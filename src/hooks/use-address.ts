@@ -14,6 +14,8 @@ import { useDawStore } from '@/lib/daw/store';
 const SYNC_TTL_MS = 30 * 60_000;
 const syncedWalletPairs = new Set<string>();
 const syncedSessionCookies = new Set<string>();
+const inFlightSessionHandshakes = new Map<string, Promise<string | null>>();
+const declinedChallengeAddresses = new Set<string>();
 
 function isFreshSessionSync(prefix: string, key: string): boolean {
     try {
@@ -35,6 +37,8 @@ function markSessionSync(prefix: string, key: string): void {
 function clearSessionSyncs(): void {
     syncedWalletPairs.clear();
     syncedSessionCookies.clear();
+    inFlightSessionHandshakes.clear();
+    declinedChallengeAddresses.clear();
     try {
         const toRemove: string[] = [];
         for (let i = 0; i < sessionStorage.length; i++) {
