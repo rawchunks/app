@@ -233,3 +233,172 @@ function followCheck(
       }
     });
 }
+
+function resolveKnownCreator(songId: string | null | undefined, explicitCreator?: string | null): string | null {
+  if (explicitCreator && explicitCreator.trim()) return explicitCreator.trim();
+  if (!songId) return null;
+  const s = store.getState();
+  const fromSongs = s.songs.find((item) => item.id === songId);
+  if (fromSongs?.creator) return fromSongs.creator;
+  const fromTracks = s.tracks.find((item) => item.song.id === songId);
+  if (fromTracks?.song.creator) return fromTracks.song.creator;
+  if (s.editingSong?.id === songId && s.editingSong.creator) return s.editingSong.creator;
+  if (s.activeSong?.id === songId && s.activeSong.creator) return s.activeSong.creator;
+  return null;
+}
+
+export interface Request {
+  songId?: string;
+  scope?: Scope;
+  sourceUrl?: string;
+}
+
+export function useCheck(
+  songId?: string | null,
+  enabled = true,
+  creator?: string | null,
+) {
+  const queryClient = useQueryClient();
+  const options = useOptions();
+  const { userAddress, readAddress, matchesIdentity } = useSelectedUserAddress();
+  const [submitting, setSubmitting] = useState(false);
+
+  const checksConfig = options.data?.checks;
+  const isEnabled = Boolean(checksConfig?.enabled);
+  const scopes = checksConfig?.scopes ?? [];
+  const thresholds = checksConfig?.thresholds ?? null;
+  const defaultScope = scopes[0] ?? null;
+
+  const activeAddress = userAddress || readAddress || null;
+  const canonAddress = activeAddress ? identity(activeAddress) : null;
+  const knownCreator = resolveKnownCreator(songId, creator);
+  const isOwner = Boolean(canonAddress && (!knownCreator || matchesIdentity(knownCreator)));
+  const canQuery = Boolean(isEnabled && songId && canonAddress && enabled && isOwner);
+
+  const query = useQuery<CheckState>({
+    queryKey: songId && canonAddress ? checkKey(songId, canonAddress) : ['check', null, null],
+    enabled: canQuery,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: false,
+    queryFn: async ({ signal }): Promise<CheckState> => {
+      if (!songId || !canonAddress) return { check: null, previous: null };
+      const response = await api.fetch(`/api/checks/${encodeURIComponent(songId)}`, {
+        signal,
+        userAddress: canonAddress,
+      });
+      if (response.status === 401 || response.status === 403 || response.status === 404) {
+        return { check: null, previous: null };
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.error || 'Could not load similarity report');
+      }
+      return {
+        check: isCheckRecord(data?.check) ? data.check : null,
+        previous: isCheckRecord(data?.previous) ? data.previous : null,
+      };
+    },
+  });
+
+  const check = query.data?.check ?? null;
+  const previous = query.data?.previous ?? null;
+
+  // Automatically reconnect to active NDJSON stream when an in-flight check is loaded
+  useEffect(() => {
+    if (!canQuery || !songId || !canonAddress) return;
+    if (check && isCheckActive(check)) {
+      followCheck(queryClient, canonAddress, songId, check, true);
+    }
+  }, [canQuery, songId, canonAddress, check, queryClient]);
+
+  const run = useCallback(
+    async (input: Request = {}): Promise<Check | null> => {
+      const targetSongId = input.songId ?? songId;
+      if (!targetSongId) return null;
+      if (!isEnabled) {
+        toast.error('Similarity check is currently unavailable');
+        return null;
+      }
+      let owner = canonAddress;
+      if (!owner) {
+        const authed = await openGate({ steps: ['login'], action: 'studio' });
+        if (!authed) return null;
+        const nextAddr = store.getState().userAddress;
+        owner = nextAddr ? identity(nextAddr) : null;
+        if (!owner) return null;
+      }
+      if (submitting) return check;
+
+      setSubmitting(true);
+      try {
+        const body: Record<string, string> = { songId: targetSongId };
+        if (input.scope) body.scope = input.scope;
+        if (input.sourceUrl) body.sourceUrl = input.sourceUrl;
+
+        const response = await api.fetch('/api/checks', {
+          method: 'POST',
+          userAddress: owner,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+
+        if (response.status === 402) {
+          // api.fetch already opens the funding/session gate on HTTP 402
+          return null;
+        }
+
+        const data = (await response.json().catch(() => null)) as {
+          check?: unknown;
+          cached?: boolean;
+          active?: boolean;
+          error?: string;
+        } | null;
+
+        if (!response.ok) {
+          throw new Error(data?.error || 'Could not start similarity check');
+        }
+
+        if (!isCheckRecord(data?.check)) {
+          throw new Error('Invalid similarity check response');
+        }
+
+        const nextCheck = data.check;
+        updateStoredCheck(queryClient, targetSongId, owner, nextCheck);
+
+        if (isCheckActive(nextCheck)) {
+          followCheck(queryClient, owner, targetSongId, nextCheck, true);
+        } else if (nextCheck.status === 'ready' && !data.cached) {
+          notifyPaymentStatus('settled');
+          notifyCheckCompletion(nextCheck);
+        }
+
+        return nextCheck;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Similarity check failed');
+        return null;
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [songId, isEnabled, canonAddress, submitting, check, queryClient],
+  );
+
+  const isChecking = submitting || isCheckActive(check);
+
+  return {
+    check,
+    previous,
+    isLoading: canQuery && query.isPending,
+    isChecking,
+    isEnabled,
+    isOwner,
+    scopes,
+    thresholds,
+    defaultScope,
+    defaultCredits: defaultScope?.credits ?? null,
+    error: query.error instanceof Error ? query.error.message : null,
+    run,
+    refetch: query.refetch,
+  };
+}
