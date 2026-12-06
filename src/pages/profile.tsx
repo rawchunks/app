@@ -81,6 +81,7 @@ import {
 import { navigateToCreator } from '../lib/routes';
 import { EditSongModal } from '../components/options';
 import { PublishModal } from '../components/songs/publish';
+import { Report } from '../components/songs/check';
 import { ShareModal } from '../components/share';
 import { canonicalAddress, readSongs, writeSongs } from '../lib/cache';
 import { groupSongs } from '../lib/versions';
@@ -195,7 +196,7 @@ interface WorkspaceTrackEntry {
 }
 
 export interface Props {
-  onEditSong: (song: Song) => void;
+  onEditSong: (song: Song, initialSelection?: { start: number; end: number }) => void;
   onDirectVideo: (song: Song) => void;
   onNavigate?: (route: Route) => void;
   className?: string;
@@ -223,6 +224,7 @@ export const Profile: React.FC<Props> = ({
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [editingDetailsSong, setEditingDetailsSong] = useState<Song | null>(null);
   const [publishConfirmSong, setPublishConfirmSong] = useState<Song | null>(null);
+  const [checkReportSong, setCheckReportSong] = useState<Song | null>(null);
   const [albumTargetSong, setAlbumTargetSong] = useState<Song | null>(null);
   const [albumStudioOpen, setAlbumStudioOpen] = useState(false);
   const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
@@ -1377,6 +1379,12 @@ export const Profile: React.FC<Props> = ({
             setMobileInspectorOpen(false);
             setPublishConfirmSong(s);
           },
+      onCheckOriginality: isRemixLicensed
+        ? undefined
+        : (s: Song) => {
+          setMobileInspectorOpen(false);
+          setCheckReportSong(s);
+        },
       publicPending: Boolean(publicPending),
       isRemixLicensed,
     };
@@ -3229,7 +3237,22 @@ export const Profile: React.FC<Props> = ({
           }
           return false;
         }}
+        onEditSection={(target, range) => {
+          setPublishConfirmSong(null);
+          onEditSong(target, range);
+        }}
         pending={Boolean(publicPending)}
+      />
+
+      {/* Originality Report Modal */}
+      <Report
+        isOpen={Boolean(checkReportSong)}
+        onClose={() => setCheckReportSong(null)}
+        song={checkReportSong}
+        onEditSection={(target, range) => {
+          setCheckReportSong(null);
+          onEditSong(target, range);
+        }}
       />
 
       {/* Post-Publish & Track Share Modal */}
