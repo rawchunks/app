@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeRectPosition, type Align, type RectLike, type Side } from '@/hooks/use-popover';
+import { computePopoverPosition, computeRectPosition, type Align, type RectLike, type Side } from '@/hooks/use-popover';
 
 function makeRect(left: number, top: number, width: number, height: number): RectLike {
   return {
@@ -125,5 +125,45 @@ describe('computeRectPosition', () => {
     expect(pos!.maxWidth).toBe(366);
     expect(pos!.minWidth).toBe(366);
     expect(pos!.left).toBe(12);
+  });
+
+  it('respects visualViewport offsetLeft and offsetTop when clamping', () => {
+    const pos = computeRectPosition(
+      makeRect(60, 120, 80, 32),
+      { width: 220, height: 140 },
+      {
+        placement: 'bottom',
+        align: 'start',
+        gap: 8,
+        padding: 12,
+        viewport: { width: 390, height: 600, offsetLeft: 80, offsetTop: 100 },
+      },
+    );
+    expect(pos).not.toBeNull();
+    expect(pos!.left).toBeGreaterThanOrEqual(80 + 12);
+    expect(pos!.top).toBeGreaterThanOrEqual(100 + 12);
+    expect(pos!.left + 220).toBeLessThanOrEqual(80 + 390 - 12);
+    expect(pos!.top + 140).toBeLessThanOrEqual(100 + 600 - 12);
+  });
+
+  it('measures Math.max(offsetHeight, scrollHeight) in computePopoverPosition', () => {
+    const anchor = {
+      getBoundingClientRect: () => makeRect(200, 680, 120, 32),
+    } as unknown as HTMLElement;
+    const content = {
+      offsetWidth: 220,
+      offsetHeight: 96,
+      scrollHeight: 260,
+    } as unknown as HTMLElement;
+    const pos = computePopoverPosition(anchor, content, {
+      placement: 'bottom',
+      align: 'start',
+      gap: 8,
+      padding: 12,
+      viewport: { width: 1440, height: 900 },
+    });
+    expect(pos).not.toBeNull();
+    expect(pos!.placement).toBe('top');
+    expect(pos!.top).toBe(680 - 260 - 8);
   });
 });
