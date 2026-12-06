@@ -41,8 +41,11 @@ import {
   GitCommit,
   X,
   ChevronDown,
+  ShieldCheck,
+  ShieldAlert,
+  Loader2,
 } from 'lucide-react';
-import { Song, Task } from '../../lib/schema';
+import { Risk, Song, Task } from '../../lib/schema';
 import { toast } from 'sonner';
 import { TrackType } from '../../lib/daw/store';
 import { getStemColor, formatTrackBadgeCode, formatTrackBadgeFull } from '../../lib/daw/palette';
@@ -145,6 +148,9 @@ export interface BoardProps {
   canRedo?: boolean;
   onUndo?: () => void;
   onRedo?: () => void;
+  onOpenCheckModal?: () => void;
+  checkRisk?: Risk | null;
+  isCheckingOriginality?: boolean;
   onOpenCommitModal?: () => void;
 }
 
@@ -210,6 +216,9 @@ export const Board: React.FC<BoardProps> = ({
   canRedo = false,
   onUndo,
   onRedo,
+  onOpenCheckModal,
+  checkRisk = null,
+  isCheckingOriginality = false,
   onOpenCommitModal,
 }) => {
   const tracks = useDawStore((s) => s.tracks);
@@ -1020,6 +1029,47 @@ export const Board: React.FC<BoardProps> = ({
         )}
 
       </span>
+      {onOpenCheckModal && (
+        <Tooltip
+          title="Check Similarity"
+          description={
+            isCheckingOriginality
+              ? 'Scanning commercial catalog…'
+              : checkRisk === 'clear'
+                ? 'No matches found · View report'
+                : checkRisk === 'caution'
+                  ? 'Overlap found · Compare sections'
+                  : checkRisk === 'match'
+                    ? 'High similarity match · Compare sections'
+                    : 'Compare against commercial releases'
+          }
+        >
+          <button
+            type="button"
+            className={`board-transport-btn board-check-btn ${
+              isCheckingOriginality
+                ? 'board-transport-btn-accent'
+                : checkRisk === 'clear'
+                  ? 'board-check-clear'
+                  : checkRisk === 'caution'
+                    ? 'board-transport-btn-warning'
+                    : checkRisk === 'match'
+                      ? 'board-transport-btn-danger'
+                      : ''
+            }`.trim()}
+            aria-label="Check Similarity"
+            onClick={onOpenCheckModal}
+          >
+            {isCheckingOriginality ? (
+              <Loader2 size={12} className="song-spin" />
+            ) : checkRisk === 'caution' || checkRisk === 'match' ? (
+              <ShieldAlert size={12} />
+            ) : (
+              <ShieldCheck size={12} />
+            )}
+          </button>
+        </Tooltip>
+      )}
       {onOpenCommitModal && (
         <Tooltip title="Commit Snapshot" description="Save a milestone snapshot of the current arrangement" shortcut={shortcutLabel('S')}>
           <button
