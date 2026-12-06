@@ -265,6 +265,24 @@ function useIdentityState(isRootProvider: boolean) {
         }
     }, [liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, adminWallet, account, accountId]);
 
+    useEffect(() => {
+        if (!isRootProvider) return;
+        api.registerSessionEnsurer((addr) => ensureSignedSession(addr, true));
+        return () => api.registerSessionEnsurer(null);
+    }, [isRootProvider, ensureSignedSession]);
+
+    useEffect(() => {
+        if (!isRootProvider) return;
+        const sessionAddr = liveEvmAddress || liveSvmAddress;
+        if (!sessionAddr) return;
+        const normAddr = sessionAddr.startsWith('0x') ? sessionAddr.toLowerCase() : sessionAddr;
+        if (api.getSignedSessionToken(normAddr)) return;
+        const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
+        const hasAuthToken = Boolean(tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr));
+        // Embedded wallets mint silently; external wallets silently reuse cookie or sign once on connect
+        void ensureSignedSession(sessionAddr, hasAuthToken || Boolean(account?.signMessage));
+    }, [isRootProvider, liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, account, accountId, ensureSignedSession]);
+
     // Sync identity and wallet pair (EVM-only, SVM-only, or dual-wallet) to backend once per session TTL
     useEffect(() => {
         if (!liveEvmAddress && !liveSvmAddress) return;
@@ -276,19 +294,28 @@ function useIdentityState(isRootProvider: boolean) {
         syncedWalletPairs.add(key);
         writeCachedAccount(liveEvmAddress ?? '', paymentNetwork ?? '', liveSvmAddress, undefined, undefined, undefined, evmSignerAddress);
         const sessionAddr = liveEvmAddress || liveSvmAddress || '';
-        api.fetch('/api/user', {
-            method: 'PUT',
-            headers: {
-                'content-type': 'application/json',
-                'x-session-user-address': sessionAddr,
-            },
-            body: JSON.stringify({
-                ...(liveEvmAddress ? { evmAddress: liveEvmAddress } : {}),
-                ...(liveSvmAddress ? { svmAddress: liveSvmAddress } : {}),
-            }),
-        })
+        void ensureSignedSession(sessionAddr, false)
+            .then((tok) => {
+                const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
+                const hasAuthToken = Boolean(tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr));
+                if (!tok && !hasAuthToken) {
+                    syncedWalletPairs.delete(key);
+                    return null;
+                }
+                return api.fetch('/api/user', {
+                    method: 'PUT',
+                    headers: {
+                        'content-type': 'application/json',
+                        'x-session-user-address': sessionAddr,
+                    },
+                    body: JSON.stringify({
+                        ...(liveEvmAddress ? { evmAddress: liveEvmAddress } : {}),
+                        ...(liveSvmAddress ? { svmAddress: liveSvmAddress } : {}),
+                    }),
+                });
+            })
             .then(async (res) => {
-                if (!res.ok) {
+                if (!res || !res.ok) {
                     syncedWalletPairs.delete(key);
                     return;
                 }
@@ -324,40 +351,7 @@ function useIdentityState(isRootProvider: boolean) {
             .catch(() => {
                 syncedWalletPairs.delete(key);
             });
-    }, [liveEvmAddress, liveSvmAddress, paymentNetwork, evmSignerAddress]);
-
-    // Establish first-party cross-subdomain session cookie (.rawchunks.space) once per embedded wallet login
-    useEffect(() => {
-        if (!isRootProvider) return;
-        const sessionAddr = liveEvmAddress || liveSvmAddress;
-        if (!sessionAddr) return;
-        const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
-        const authToken = tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr);
-        if (!authToken) return;
-        const sessionKey = `${sessionAddr.toLowerCase()}:${authToken.slice(-12)}`;
-        if (syncedSessionCookies.has(sessionKey) || isFreshSessionSync('rc_sync_cookie', sessionKey)) {
-            syncedSessionCookies.add(sessionKey);
-            return;
-        }
-        syncedSessionCookies.add(sessionKey);
-        void fetch(`${RAWCHUNKS_API_URL}/api/auth/session`, {
-            method: 'POST',
-            credentials: 'include',
-            headers: {
-                'content-type': 'application/json',
-                'x-session-user-address': sessionAddr,
-                'x-wallet-auth-token': authToken,
-            },
-            body: '{}',
-        })
-            .then((res) => {
-                if (res.ok) markSessionSync('rc_sync_cookie', sessionKey);
-                else syncedSessionCookies.delete(sessionKey);
-            })
-            .catch(() => {
-                syncedSessionCookies.delete(sessionKey);
-            });
-    }, [isRootProvider, liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, accountId]);
+    }, [liveEvmAddress, liveSvmAddress, paymentNetwork, evmSignerAddress, activeWallet, rawAdminWallet, accountId, ensureSignedSession]);
 
     // Root identity lifecycle & cross-tab security enforcement
     const canonicalIdentity = (liveEvmAddress || liveSvmAddress || (isReconnecting ? (cached?.address || cached?.svmAddress) : null))?.toLowerCase() ?? null;
@@ -369,6 +363,7 @@ function useIdentityState(isRootProvider: boolean) {
         if (prev && ((!canonicalIdentity && !isReconnecting) || (canonicalIdentity && prev !== canonicalIdentity))) {
             const isSwitch = Boolean(canonicalIdentity && prev !== canonicalIdentity);
             if (!isSwitch) {
+                api.setSignedSessionToken(null);
                 purgeUserCaches();
                 clearCachedAccount();
                 setCached(null);
@@ -389,6 +384,7 @@ function useIdentityState(isRootProvider: boolean) {
         if (!isRootProvider) return;
 
         const wipeRemoteSession = () => {
+            api.setSignedSessionToken(null);
             clearSessionSyncs();
             setPairedAddresses({ evmAddress: null, svmAddress: null });
             setCached(readCachedAccount());
@@ -441,6 +437,7 @@ function useIdentityState(isRootProvider: boolean) {
     }, [isRootProvider, activeWallet, rawAdminWallet, liveEvmAddress, liveSvmAddress, queryClient]);
 
     const disconnect = useCallback(() => {
+        api.setSignedSessionToken(null);
         clearSessionSyncs();
         setPairedAddresses({ evmAddress: null, svmAddress: null });
         purgeUserCaches();
