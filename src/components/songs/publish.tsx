@@ -1,9 +1,14 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { Modal } from '../modal';
 import { Button } from '../button';
+import { Badge } from '../badge';
+import { Checkbox } from '../ui/checkbox';
 import { Song, Album } from '@/lib/schema';
 import { Tooltip } from '../daw/tooltip';
 import { NetworkSelector } from '../network';
+import { checkBadgeVariant, checkStatusLabel, useCheck } from '@/hooks/use-check';
+import { Report } from './check';
 
 export interface PublishModalProps {
   isOpen: boolean;
@@ -13,6 +18,7 @@ export interface PublishModalProps {
   formattedAddress?: string;
   albums?: Album[];
   onConfirm: (song: Song) => Promise<boolean>;
+  onEditSection?: (song: Song, range: { start: number; end: number }) => void;
   pending?: boolean;
 }
 
@@ -24,8 +30,33 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   formattedAddress,
   albums = [],
   onConfirm,
+  onEditSection,
   pending = false,
 }) => {
+  const {
+    check,
+    isChecking,
+    isEnabled,
+    defaultCredits,
+    run,
+  } = useCheck(song?.id, isOpen && Boolean(song), song?.creator);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [matchAcknowledged, setMatchAcknowledged] = useState(false);
+  const [confirmUnchecked, setConfirmUnchecked] = useState(false);
+
+  useEffect(() => {
+    setReportOpen(false);
+    setMatchAcknowledged(false);
+    setConfirmUnchecked(false);
+  }, [song?.id, isOpen]);
+
+  useEffect(() => {
+    setMatchAcknowledged(false);
+    if (check?.status === 'ready' || isChecking) {
+      setConfirmUnchecked(false);
+    }
+  }, [check?.id, check?.status, isChecking]);
+
   if (!song) return null;
 
   const songAlbums = albums.filter(
@@ -37,6 +68,9 @@ export const PublishModal: React.FC<PublishModalProps> = ({
       : song.album_title || 'None (Single)';
 
   const isRemix = Boolean(song.is_remix || song.source);
+  const isUnchecked = Boolean(isEnabled && !isChecking && (!check || check.status === 'error'));
+  const requiresMatchAck = Boolean(isEnabled && check?.status === 'ready' && check.risk === 'match');
+  const confirmDisabled = pending || isChecking || (requiresMatchAck && !matchAcknowledged);
 
   return (
     <Modal guideOwner="publish" guideAnchor="publish.review" guideEntity={song.id} isOpen={isOpen} onClose={onClose} title="CONFIRM PUBLICATION" size="sm" className="publish-modal">
