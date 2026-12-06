@@ -276,9 +276,11 @@ describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', ()
 
     useDawStore.setState({
       tracks: [makeTrack([makeClip({ buffer: { duration: 60 } as unknown as AudioBuffer })])],
+      takes: [],
       selectedTrackId: 'master',
       selection: null,
       clipboard: null,
+      anchor: null,
       duration: 60,
       playhead: 0,
       past: [],
@@ -358,5 +360,63 @@ describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', ()
       { start: 10, end: 20 },
     ]);
     expect(useDawStore.getState().clipboard!.clips[0].id).toBe(prevClipId);
+  });
+
+  it('resolves paste target across N, N+1, inside-selection seek, external seek (pinned against playback roll), and passive playback', () => {
+    const latestPastedStart = () => {
+      const tracks = useDawStore.getState().tracks;
+      const pasted = tracks[tracks.length - 1];
+      return pasted.clips[0].startTime;
+    };
+
+    // 1. Copy N ([10, 20]) -> immediate paste lands at N.start (10s)
+    useDawStore.getState().setSelection({ start: 10, end: 20 });
+    expect(useDawStore.getState().copySelection()).toBe(true);
+    expect(useDawStore.getState().pasteClipboard()).toBe(true);
+    expect(latestPastedStart()).toBe(10);
+
+    // 2. Draw new selection N+1 ([32, 42]) -> paste lands at (N+1).start (32s)
+    useDawStore.getState().setSelection({ start: 32, end: 42 });
+    expect(useDawStore.getState().pasteClipboard()).toBe(true);
+    expect(latestPastedStart()).toBe(32);
+
+    // 3. Manual seek INSIDE active selection [32, 42] (e.g. 36s) -> still pastes at selection.start (32s)
+    useDawStore.getState().setPlayhead(36, true);
+    expect(useDawStore.getState().selection).toEqual({ start: 32, end: 42 });
+    expect(useDawStore.getState().anchor).toBeNull();
+    expect(useDawStore.getState().pasteClipboard()).toBe(true);
+    expect(latestPastedStart()).toBe(32);
+
+    // 4. Manual seek OUTSIDE active selection [32, 42] at 48.25s + passive playback rolling to 50.9s ->
+    //    selection stays visible untouched, and paste lands at the EXACT clicked timestamp (48.25s)
+    useDawStore.getState().setPlayhead(48.25, true);
+    useDawStore.getState().setPlayhead(49.5);
+    useDawStore.getState().setPlayhead(50.9);
+    expect(useDawStore.getState().selection).toEqual({ start: 32, end: 42 });
+    expect(useDawStore.getState().anchor).toBe(48.25);
+    expect(useDawStore.getState().pasteClipboard()).toBe(true);
+    expect(latestPastedStart()).toBe(48.25);
+
+    // 5. External seek at 5s, THEN user draws a new selection N+1 ([18, 24]) -> new selection wins (18s)
+    useDawStore.getState().setPlayhead(5, true);
+    expect(useDawStore.getState().anchor).toBe(5);
+    useDawStore.getState().setSelection({ start: 18, end: 24 });
+    expect(useDawStore.getState().anchor).toBeNull();
+    expect(useDawStore.getState().pasteClipboard()).toBe(true);
+    expect(latestPastedStart()).toBe(18);
+
+    // 6. Passive playback rolling past active selection [18, 28] without manual seek -> selection still wins (18s)
+    useDawStore.getState().setPlayhead(45);
+    expect(useDawStore.getState().anchor).toBeNull();
+    expect(useDawStore.getState().pasteClipboard()).toBe(true);
+    expect(latestPastedStart()).toBe(18);
+
+    // 7. Cut N ([4, 9]) -> manual seek to 27.5s + passive playback rolling to 29.1s -> pastes at 27.5s
+    useDawStore.getState().setSelection({ start: 4, end: 9 });
+    expect(useDawStore.getState().cutSelection()).toBe(true);
+    useDawStore.getState().setPlayhead(27.5, true);
+    useDawStore.getState().setPlayhead(29.1);
+    expect(useDawStore.getState().pasteClipboard()).toBe(true);
+    expect(latestPastedStart()).toBe(27.5);
   });
 });

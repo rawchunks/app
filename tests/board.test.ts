@@ -1,7 +1,12 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
-import { Board } from '../src/components/daw/Board.js';
+import {
+  Board,
+  computeClampedHudPosition,
+  computeRangeHandleLayout,
+  computeRulerTicks,
+} from '../src/components/daw/Board.js';
 import { useDawStore, type Take, type DAWTrack } from '../src/lib/daw/store.js';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
@@ -249,5 +254,115 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
     expect(layerActiveHtml).toContain('aria-label="Merge Layer into Vocals"');
     expect(layerActiveHtml).toContain('data-guide="board.layer-merge"');
     expect(layerActiveHtml).not.toContain('aria-label="Merge Vocals into Master"');
+  });
+});
+
+describe('computeClampedHudPosition', () => {
+  it('centers HUD over mid-lane selection within bounds', () => {
+    const pos = computeClampedHudPosition(0.4, 0.6, 1000, 240, 8);
+    expect(pos.visible).toBe(true);
+    expect(pos.centerPx).toBeCloseTo(500, 5);
+    expect(pos.leftPx).toBeCloseTo(380, 5);
+  });
+
+  it('clamps strictly inside [pad, laneW - hudW - pad] at far left and far right edges', () => {
+    const leftEdge = computeClampedHudPosition(0, 0.04, 366, 220, 4);
+    expect(leftEdge.visible).toBe(true);
+    expect(leftEdge.leftPx).toBe(4);
+    expect(leftEdge.leftPx + 220).toBeLessThanOrEqual(366 - 4);
+
+    const rightEdge = computeClampedHudPosition(0.95, 1, 366, 220, 4);
+    expect(rightEdge.visible).toBe(true);
+    expect(rightEdge.leftPx).toBe(366 - 220 - 4);
+    expect(rightEdge.leftPx + 220).toBe(366 - 4);
+  });
+
+  it('never returns negative leftPx when HUD is wider than available lane width', () => {
+    const tight = computeClampedHudPosition(0.2, 0.8, 200, 260, 4);
+    expect(tight.visible).toBe(true);
+    expect(tight.leftPx).toBe(4);
+  });
+
+  it('tracks zoom and pan viewports and hides when panned completely out of view', () => {
+    // 2x zoom showing [0.5, 1.0]: selection [0.1, 0.3] is fully off-screen left
+    const offLeft = computeClampedHudPosition(0.1, 0.3, 800, 200, 8, { zoomFactor: 2, viewOffset: 0.5 });
+    expect(offLeft.visible).toBe(false);
+
+    // 2x zoom showing [0.0, 0.5]: selection [0.6, 0.8] is fully off-screen right
+    const offRight = computeClampedHudPosition(0.6, 0.8, 800, 200, 8, { zoomFactor: 2, viewOffset: 0 });
+    expect(offRight.visible).toBe(false);
+
+    // 2x zoom showing [0.25, 0.75]: selection [0.0, 0.5] spans visible [0px, 400px] -> center 200px
+    const partial = computeClampedHudPosition(0.0, 0.5, 800, 200, 8, { zoomFactor: 2, viewOffset: 0.25 });
+    expect(partial.visible).toBe(true);
+    expect(partial.centerPx).toBeCloseTo(200, 5);
+    expect(partial.leftPx).toBeCloseTo(100, 5);
+  });
+
+  it('marks empty or inverted ranges as not visible', () => {
+    expect(computeClampedHudPosition(0.5, 0.5, 800, 200).visible).toBe(false);
+    expect(computeClampedHudPosition(0.6, 0.4, 800, 200).visible).toBe(false);
+  });
+});
+
+describe('computeRangeHandleLayout', () => {
+  it('keeps handles strictly inside [0, laneW] and spans pan from startPx to endPx', () => {
+    const full = computeRangeHandleLayout(0, 366, 366, 34);
+    expect(full.flippedOutward).toBe(false);
+    expect(full.startLeft).toBeGreaterThanOrEqual(0);
+    expect(full.endLeft + full.endWidth).toBeLessThanOrEqual(366);
+    expect(full.startLeft + full.startWidth).toBeLessThanOrEqual(full.endLeft);
+    expect(full.panLeft).toBe(0);
+    expect(full.panWidth).toBe(366);
+    expect(full.startLineOffset).toBeGreaterThanOrEqual(1);
+    expect(full.endLineOffset).toBeLessThanOrEqual(full.endWidth - 1);
+  });
+
+  it('flips narrow selection handles outward without overlapping each other or escaping viewport', () => {
+    const midNarrow = computeRangeHandleLayout(180, 190, 366, 34);
+    expect(midNarrow.flippedOutward).toBe(true);
+    expect(midNarrow.startLeft).toBe(180 - 34);
+    expect(midNarrow.endLeft).toBe(190);
+    expect(midNarrow.startLeft + midNarrow.startWidth).toBeLessThanOrEqual(midNarrow.endLeft);
+    expect(midNarrow.panLeft).toBe(180);
+    expect(midNarrow.panWidth).toBe(10);
+
+    const leftEdgeNarrow = computeRangeHandleLayout(0, 4, 366, 34);
+    expect(leftEdgeNarrow.flippedOutward).toBe(true);
+    expect(leftEdgeNarrow.startLeft).toBe(0);
+    expect(leftEdgeNarrow.endLeft).toBeGreaterThanOrEqual(leftEdgeNarrow.startLeft + leftEdgeNarrow.startWidth);
+    expect(leftEdgeNarrow.endLeft + leftEdgeNarrow.endWidth).toBeLessThanOrEqual(366);
+
+    const rightEdgeNarrow = computeRangeHandleLayout(362, 366, 366, 34);
+    expect(rightEdgeNarrow.flippedOutward).toBe(true);
+    expect(rightEdgeNarrow.endLeft + rightEdgeNarrow.endWidth).toBeLessThanOrEqual(366);
+    expect(rightEdgeNarrow.startLeft).toBeGreaterThanOrEqual(0);
+    expect(rightEdgeNarrow.startLeft + rightEdgeNarrow.startWidth).toBeLessThanOrEqual(rightEdgeNarrow.endLeft);
+  });
+
+  it('prevents desktop handle overlap when selection span equals handle width', () => {
+    const tight = computeRangeHandleLayout(100, 114, 800, 14);
+    expect(tight.flippedOutward).toBe(false);
+    expect(tight.startLeft + tight.startWidth).toBeLessThanOrEqual(tight.endLeft);
+  });
+});
+
+describe('computeRulerTicks', () => {
+  it('prevents 02:30 from colliding with right-aligned 03:00 on 390px mobile while preserving all ticks on desktop', () => {
+    const mobileTicks = computeRulerTicks(180, 366);
+    const mobileSecs = mobileTicks.map((t) => t.sec);
+    expect(mobileSecs).toContain(0);
+    expect(mobileSecs).toContain(180);
+    expect(mobileSecs).not.toContain(150);
+    expect(mobileTicks[mobileTicks.length - 1].isEnd).toBe(true);
+
+    const desktopTicks = computeRulerTicks(180, 1200);
+    expect(desktopTicks.map((t) => t.sec)).toEqual([0, 30, 60, 90, 120, 150, 180]);
+    expect(desktopTicks[desktopTicks.length - 1].isEnd).toBe(true);
+  });
+
+  it('widens tick interval on narrow viewports so adjacent labels never overlap', () => {
+    const narrowTicks = computeRulerTicks(180, 300);
+    expect(narrowTicks.map((t) => t.sec)).toEqual([0, 60, 120, 180]);
   });
 });
