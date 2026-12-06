@@ -34,6 +34,7 @@ import {
   type MintShareData,
 } from '@/lib/share';
 import { useSelectedUserAddress } from '@/hooks/use-address';
+import { useOptions } from '@/hooks/use-options';
 import { useProfile } from '@/hooks/use-profile';
 import { inferAudioExtension, useCreatorSongs } from '@/hooks/use-songs';
 import { useCatalogLicenseSales } from '@/hooks/use-license';
@@ -64,6 +65,7 @@ import { Modal } from '@/components/modal';
 import { Popover } from '@/components/popover';
 import { Tooltip } from '@/components/daw/tooltip';
 import { Asset } from '@/components/songs/asset';
+import { Report } from '@/components/songs/check';
 import { ShareModal } from '@/components/share';
 import { Earn } from '@/components/dashboard';
 import {
@@ -78,18 +80,22 @@ import {
 import type { Route } from '@/components/layout';
 
 export interface DashboardProps {
+  onEditSong?: (song: Song, initialSelection?: { start: number; end: number }) => void;
   onDirectVideo: (song: Song) => void;
   onNavigate: (route: Route) => void;
   className?: string;
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({
+  onEditSong,
   onDirectVideo,
   onNavigate,
   className = '',
 }) => {
   const { chains: activeChains } = useChain();
   const { readAddress, isReconnecting } = useSelectedUserAddress();
+  const options = useOptions();
+  const checksEnabled = Boolean(options.data?.checks?.enabled);
   const activeAddress = readAddress ? canonicalAddress(readAddress) : null;
   const queryClient = useQueryClient();
 
@@ -98,6 +104,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     songs: readAddress ? readSongs(readAddress) ?? store.getState().songs : store.getState().songs,
   }));
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
+  const [checkReportSong, setCheckReportSong] = useState<Song | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
   const downloadRef = useRef<{ link: HTMLAnchorElement; url: string } | null>(null);
 
@@ -1284,6 +1291,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             setMenuOpenId(null);
                             onDirectVideo(s);
                           }}
+                          onCheckOriginality={
+                            checksEnabled
+                              ? (s) => {
+                                setMenuOpenId(null);
+                                setCheckReportSong(s);
+                              }
+                              : undefined
+                          }
                           onDownload={handleDownload}
                           onDelete={handleDelete}
                           onShare={(s) => {
@@ -1374,6 +1389,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         )}
       </Modal>
+
+      <Report
+        isOpen={Boolean(checkReportSong)}
+        onClose={() => setCheckReportSong(null)}
+        song={checkReportSong}
+        onEditSection={
+          onEditSong
+            ? (target, range) => {
+              setCheckReportSong(null);
+              onEditSong(target, range);
+            }
+            : undefined
+        }
+      />
 
       <ShareModal
         isOpen={showShareDialog}
