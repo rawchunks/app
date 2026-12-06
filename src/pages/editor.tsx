@@ -787,6 +787,71 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     return () => { window.removeEventListener('pagehide', leave); leave(); };
   }, [song.id, readAddress]);
 
+  // Initialize DAW Engine and Project Store on Mount
+  useEffect(() => {
+    const isNewSong = activeSongIdRef.current !== song.id;
+    if (isNewSong) {
+      dawEngine.resetProject();
+      activeSongIdRef.current = song.id;
+      wipHydratedRef.current = false;
+      lastWipRef.current = null;
+      setPrompts({});
+    } else if (sessionRef.current) {
+      return;
+    }
+    const initialDur = typeof song.duration === 'number' && song.duration > 0 ? song.duration : 60;
+    const cached =
+      (readAddress ? readProject(song.id, readAddress) : null) ??
+      (song.creator ? readProject(song.id, song.creator) : null) ??
+      readProject(song.id, 'public');
+    sessionRef.current = Boolean(cached?.session || cached?.commits.some(commit => Array.isArray(commit.timeline_snapshot?.tracks)));
+    initProject(song.id, song.title, initialDur, song.url, cached ?? undefined);
+
+    try {
+      const rawLocalWip = localStorage.getItem(`wip:${song.id}`);
+      if (rawLocalWip) {
+        const parsedLocalWip = JSON.parse(rawLocalWip);
+        if (parsedLocalWip && typeof parsedLocalWip === 'object') {
+          lastWipRef.current = parsedLocalWip;
+          useDawStore.getState().hydrateWipSnapshot(parsedLocalWip);
+        }
+      }
+    } catch { }
+
+    if (isNewSong) {
+      try {
+        const rawSel = sessionStorage.getItem('rawchunks_editor_selection');
+        if (rawSel) {
+          const parsed = JSON.parse(rawSel) as {
+            songId?: string;
+            family?: string;
+            start?: number;
+            end?: number;
+          };
+          const matchesTarget =
+            parsed?.songId === song.id ||
+            (Boolean(parsed?.family) && (song.family === parsed.family || song.basis === parsed.songId));
+          if (
+            matchesTarget &&
+            typeof parsed.start === 'number' &&
+            typeof parsed.end === 'number' &&
+            Number.isFinite(parsed.start) &&
+            Number.isFinite(parsed.end)
+          ) {
+            pendingSelectionRef.current = { start: parsed.start, end: parsed.end };
+            sessionStorage.removeItem('rawchunks_editor_selection');
+          }
+        }
+      } catch { }
+    }
+    applyPendingSelection(false);
+
+    const master = useDawStore.getState().tracks.find(track => track.id === 'master')?.clips[0];
+    if (master) {
+      void dawEngine.loadClip('master', master.id, master.url, master.startTime, master.offset, master.duration);
+    }
+  }, [song.id, song.url, song.family, song.basis, readAddress, initProject, applyPendingSelection]);
+
   useEffect(() => {
     dawEngine.setTimeCallback((seconds) => {
       setPlayhead(seconds);
@@ -801,8 +866,6 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       pollTimersRef.current.clear();
     };
   }, [song.id]);
-
-  useEffect(() => { void loadSongData(); }, [loadSongData]);
 
   const lastScheduledSynthRef = useRef<Map<string, string>>(new Map());
   const synthScheduleSignature = useMemo(() => {
@@ -822,28 +885,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       .join('|');
   }, [tracks]);
 
-  useEffect(() => {
-    const currentMap = new Map<string, string>();
-    for (const track of useDawStore.getState().tracks) {
-      if (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel') {
-        const trackSig = JSON.stringify({
-          type: track.type,
-          mounted: track.mounted,
-          muted: track.mixer?.muted ?? track.muted,
-          solo: track.mixer?.solo ?? track.solo,
-          activeVersionId: track.activeVersionId,
-          notes: track.pianoRollNotes,
-          voices: track.sequencerVoices,
-          code: track.strudelCode,
-        });
-        currentMap.set(track.id, trackSig);
-        if (lastScheduledSynthRef.current.get(track.id) !== trackSig) {
-          dawEngine.scheduleTrack(track);
-        }
-      }
-    }
-    lastScheduledSynthRef.current = currentMap;
-  }, [synthScheduleSignature]);
+  useEffect(() => { void loadSongData(); }, [loadSongData]);
 
   // Master Transport Controls
   const handleTogglePlay = async () => {
@@ -915,104 +957,28 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     }
   }, [setTask]);
 
-  // Central DAW Keyboard Shortcuts (Cmd/Ctrl+Z/Shift+Z/Y/X/C/V/D/S/A, Del/Backspace, Space, Shift+Space, Arrows, [/], L, 0, M, S, R, Esc, ?)
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      dispatchDawShortcut(e, {
-        onUndo: handleUndo,
-        onRedo: handleRedo,
-        onCut: handleCutSegment,
-        onCopy: handleCopySegment,
-        onPaste: handlePasteSegment,
-        onDelete: handleDeleteSegment,
-        onSave: () => {
-          setCommitMessage((prev) => prev || `Edit snapshot (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`);
-          setIsCommitModalOpen(true);
-        },
-        onSelectAll: () => {
-          const st = useDawStore.getState();
-          const totalDur = st.duration > 0 ? st.duration : song.duration || 60;
-          setSelection({ start: 0, end: Number(totalDur.toFixed(3)) });
-        },
-        onTogglePlay: () => {
-          void handleTogglePlay();
-        },
-        onAuditionSelection: handleAuditionSelection,
-        onToggleLoop: handleToggleLoop,
-        onReturnToZero: handleReturnToZero,
-        onNudgePlayhead: (dir, coarse) => {
-          const st = useDawStore.getState();
-          const activeBpm = st.bpm > 0 ? st.bpm : 120;
-          const totalDur = st.duration > 0 ? st.duration : song.duration || 60;
-          const beatSec = 60 / activeBpm;
-          const step = coarse ? beatSec * 4 : beatSec;
-          const next = Math.max(0, Math.min(totalDur, st.playhead + dir * step));
-          dawEngine.seek(next);
-          setPlayhead(next, true);
-        },
-        onNudgeSelection: (dir, coarse) => {
-          const st = useDawStore.getState();
-          if (!st.selection) return;
-          const activeBpm = st.bpm > 0 ? st.bpm : 120;
-          const totalDur = st.duration > 0 ? st.duration : song.duration || 60;
-          const beatSec = 60 / activeBpm;
-          const step = coarse ? beatSec * 4 : beatSec;
-          const span = Math.max(0.5, st.selection.end - st.selection.start);
-          const nextStart = Math.max(0, Math.min(Math.max(0, totalDur - span), st.selection.start + dir * step));
-          const nextEnd = Math.min(totalDur, nextStart + span);
-          setSelection({
-            start: Number(nextStart.toFixed(3)),
-            end: Number(nextEnd.toFixed(3)),
-          });
-        },
-        onToggleMute: () => {
-          const targetId = selectedTrackId || 'master';
-          const st = useDawStore.getState();
-          const track = st.tracks.find((t) => t.id === targetId);
-          if (track) {
-            const currentMuted = track.mixer?.muted ?? track.muted ?? false;
-            st.updateTrackMixer(targetId, { muted: !currentMuted });
-          }
-        },
-        onToggleSolo: () => {
-          const targetId = selectedTrackId || 'master';
-          const st = useDawStore.getState();
-          const track = st.tracks.find((t) => t.id === targetId);
-          if (track) {
-            const currentSolo = track.mixer?.solo ?? track.solo ?? false;
-            st.updateTrackMixer(targetId, { solo: !currentSolo });
-          }
-        },
-        onEditSection: handleEditSection,
-        onClearSelection: () => setSelection(null),
-        onToggleHelp: () => setIsShortcutsOpen((prev) => !prev),
-        hasSelection: () => {
-          const sel = useDawStore.getState().selection;
-          return Boolean(sel && sel.end > sel.start + 0.01);
-        },
-        hasClipboard: () => Boolean(useDawStore.getState().clipboard?.clips.length),
-      });
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    isPlaying,
-    loop,
-    selection,
-    selectedTrackId,
-    takes,
-    setSelection,
-    setPlayhead,
-    handleUndo,
-    handleRedo,
-    handleCutSegment,
-    handleCopySegment,
-    handlePasteSegment,
-    handleDeleteSegment,
-    handleEditSection,
-    song.duration,
-  ]);
+    const currentMap = new Map<string, string>();
+    for (const track of useDawStore.getState().tracks) {
+      if (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel') {
+        const trackSig = JSON.stringify({
+          type: track.type,
+          mounted: track.mounted,
+          muted: track.mixer?.muted ?? track.muted,
+          solo: track.mixer?.solo ?? track.solo,
+          activeVersionId: track.activeVersionId,
+          notes: track.pianoRollNotes,
+          voices: track.sequencerVoices,
+          code: track.strudelCode,
+        });
+        currentMap.set(track.id, trackSig);
+        if (lastScheduledSynthRef.current.get(track.id) !== trackSig) {
+          dawEngine.scheduleTrack(track);
+        }
+      }
+    }
+    lastScheduledSynthRef.current = currentMap;
+  }, [synthScheduleSignature]);
 
   // Track Creation via '+' Tool Selector (opens draft modal without eager stemming)
   const handleAddTrack = (type: TrackType) => {
@@ -1167,6 +1133,105 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       }
     })();
   };
+
+  // Central DAW Keyboard Shortcuts (Cmd/Ctrl+Z/Shift+Z/Y/X/C/V/D/S/A, Del/Backspace, Space, Shift+Space, Arrows, [/], L, 0, M, S, R, Esc, ?)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      dispatchDawShortcut(e, {
+        onUndo: handleUndo,
+        onRedo: handleRedo,
+        onCut: handleCutSegment,
+        onCopy: handleCopySegment,
+        onPaste: handlePasteSegment,
+        onDelete: handleDeleteSegment,
+        onSave: () => {
+          setCommitMessage((prev) => prev || `Edit snapshot (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`);
+          setIsCommitModalOpen(true);
+        },
+        onSelectAll: () => {
+          const st = useDawStore.getState();
+          const totalDur = st.duration > 0 ? st.duration : song.duration || 60;
+          setSelection({ start: 0, end: Number(totalDur.toFixed(3)) });
+        },
+        onTogglePlay: () => {
+          void handleTogglePlay();
+        },
+        onAuditionSelection: handleAuditionSelection,
+        onToggleLoop: handleToggleLoop,
+        onReturnToZero: handleReturnToZero,
+        onNudgePlayhead: (dir, coarse) => {
+          const st = useDawStore.getState();
+          const activeBpm = st.bpm > 0 ? st.bpm : 120;
+          const totalDur = st.duration > 0 ? st.duration : song.duration || 60;
+          const beatSec = 60 / activeBpm;
+          const step = coarse ? beatSec * 4 : beatSec;
+          const next = Math.max(0, Math.min(totalDur, st.playhead + dir * step));
+          dawEngine.seek(next);
+          setPlayhead(next, true);
+        },
+        onNudgeSelection: (dir, coarse) => {
+          const st = useDawStore.getState();
+          if (!st.selection) return;
+          const activeBpm = st.bpm > 0 ? st.bpm : 120;
+          const totalDur = st.duration > 0 ? st.duration : song.duration || 60;
+          const beatSec = 60 / activeBpm;
+          const step = coarse ? beatSec * 4 : beatSec;
+          const span = Math.max(0.5, st.selection.end - st.selection.start);
+          const nextStart = Math.max(0, Math.min(Math.max(0, totalDur - span), st.selection.start + dir * step));
+          const nextEnd = Math.min(totalDur, nextStart + span);
+          setSelection({
+            start: Number(nextStart.toFixed(3)),
+            end: Number(nextEnd.toFixed(3)),
+          });
+        },
+        onToggleMute: () => {
+          const targetId = selectedTrackId || 'master';
+          const st = useDawStore.getState();
+          const track = st.tracks.find((t) => t.id === targetId);
+          if (track) {
+            const currentMuted = track.mixer?.muted ?? track.muted ?? false;
+            st.updateTrackMixer(targetId, { muted: !currentMuted });
+          }
+        },
+        onToggleSolo: () => {
+          const targetId = selectedTrackId || 'master';
+          const st = useDawStore.getState();
+          const track = st.tracks.find((t) => t.id === targetId);
+          if (track) {
+            const currentSolo = track.mixer?.solo ?? track.solo ?? false;
+            st.updateTrackMixer(targetId, { solo: !currentSolo });
+          }
+        },
+        onEditSection: handleEditSection,
+        onClearSelection: () => setSelection(null),
+        onToggleHelp: () => setIsShortcutsOpen((prev) => !prev),
+        hasSelection: () => {
+          const sel = useDawStore.getState().selection;
+          return Boolean(sel && sel.end > sel.start + 0.01);
+        },
+        hasClipboard: () => Boolean(useDawStore.getState().clipboard?.clips.length),
+      });
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    isPlaying,
+    loop,
+    selection,
+    selectedTrackId,
+    takes,
+    setSelection,
+    setPlayhead,
+    handleUndo,
+    handleRedo,
+    handleCutSegment,
+    handleCopySegment,
+    handlePasteSegment,
+    handleDeleteSegment,
+    handleEditSection,
+    song.duration,
+  ]);
 
   useEffect(() => {
     const storageAddress = readAddress || song.creator || 'public';
@@ -1664,6 +1729,73 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       toast.error(err.message || 'Failed to process audio');
     }
   };
+
+  const handleRunOriginalityCheck = useCallback(
+    async (scope: Scope) => {
+      const st = useDawStore.getState();
+      const masterTrack = st.tracks.find((t) => t.id === 'master');
+      const activeOverlayIds = st.tracks
+        .filter((t) => {
+          if (t.id === 'master') return false;
+          if (t.mounted === false || t.muted || t.mixer?.muted) return false;
+          const hasClips = t.clips.length > 0;
+          const hasSynth =
+            (t.type === 'pianoroll' && Boolean(t.pianoRollNotes?.length)) ||
+            (t.type === 'sequencer' && Boolean(t.sequencerVoices?.some((v) => !v.muted && v.steps?.some(Boolean)))) ||
+            (t.type === 'strudel' && Boolean(t.strudelCode?.trim()));
+          return hasClips || hasSynth;
+        })
+        .map((t) => t.id);
+
+      const hasUnmergedEdits =
+        isMasterLocallyModified({
+          tracks: st.tracks,
+          sectionEdits: st.sectionEdits,
+          duration: st.duration,
+        }) ||
+        activeOverlayIds.length > 0 ||
+        st.originals.length > 0;
+
+      if (!hasUnmergedEdits) {
+        return checkState.run({ songId: song.id, scope });
+      }
+
+      const masterMuted = Boolean(masterTrack?.muted || masterTrack?.mixer?.muted);
+      const renderIds = masterMuted ? activeOverlayIds : ['master', ...activeOverlayIds];
+      if (renderIds.length === 0) {
+        return checkState.run({ songId: song.id, scope });
+      }
+
+      const renderDuration = Math.max(
+        st.duration || song.duration || 0,
+        ...st.tracks
+          .filter((t) => renderIds.includes(t.id))
+          .flatMap((t) => t.clips.map((c) => c.startTime + c.duration)),
+      );
+
+      setIsRenderingCheckAudio(true);
+      try {
+        const compositeAudio = await dawEngine.render(renderIds, renderDuration, true);
+        const form = new FormData();
+        form.append('file', compositeAudio, 'arrangement-check.wav');
+        const upload = await api.fetch(`/api/editing/source?songId=${encodeURIComponent(song.id)}`, {
+          method: 'POST',
+          body: form,
+        });
+        const uploaded = await upload.json().catch(() => null);
+        if (!upload.ok || !uploaded?.url) {
+          throw new Error(uploaded?.error || 'Could not upload rendered arrangement');
+        }
+        return await checkState.run({ songId: song.id, scope, sourceUrl: uploaded.url });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Could not prepare arrangement for check');
+        return null;
+      } finally {
+        setIsRenderingCheckAudio(false);
+      }
+    },
+    [song.id, song.duration, checkState],
+  );
 
   const handleSelectTrack = useCallback((trackId: string) => {
     setSelectedTrackId(trackId);
