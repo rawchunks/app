@@ -1,60 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-
-const CHROMATIC_NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-
-/**
- * Standard Ableton Live / Logic Pro Chromatic Computer Keyboard Layout (18 semitones)
- * Home row = White keys (C, D, E, F, G, A, B, C+1, D+1, E+1, F+1)
- * Top row  = Black keys (C#, D#, F#, G#, A#, C#+1, D#+1)
- */
-export const QWERTY_PIANO_KEYMAP: { key: string; label: string; semitoneOffset: number }[] = [
-  { key: 'a', label: 'A', semitoneOffset: 0 },   // C
-  { key: 'w', label: 'W', semitoneOffset: 1 },   // C#
-  { key: 's', label: 'S', semitoneOffset: 2 },   // D
-  { key: 'e', label: 'E', semitoneOffset: 3 },   // D#
-  { key: 'd', label: 'D', semitoneOffset: 4 },   // E
-  { key: 'f', label: 'F', semitoneOffset: 5 },   // F
-  { key: 't', label: 'T', semitoneOffset: 6 },   // F#
-  { key: 'g', label: 'G', semitoneOffset: 7 },   // G
-  { key: 'y', label: 'Y', semitoneOffset: 8 },   // G#
-  { key: 'h', label: 'H', semitoneOffset: 9 },   // A
-  { key: 'u', label: 'U', semitoneOffset: 10 },  // A#
-  { key: 'j', label: 'J', semitoneOffset: 11 },  // B
-  { key: 'k', label: 'K', semitoneOffset: 12 },  // C (+1 oct)
-  { key: 'o', label: 'O', semitoneOffset: 13 },  // C# (+1 oct)
-  { key: 'l', label: 'L', semitoneOffset: 14 },  // D (+1 oct)
-  { key: 'p', label: 'P', semitoneOffset: 15 },  // D# (+1 oct)
-  { key: ';', label: ';', semitoneOffset: 16 },  // E (+1 oct)
-  { key: "'", label: "'", semitoneOffset: 17 },  // F (+1 oct)
-];
-
-export const QWERTY_DRUM_KEYMAP: { keys: string[]; label: string; voiceIdx: number }[] = [
-  { keys: ['1', 'q'], label: '1/Q', voiceIdx: 0 }, // KICK
-  { keys: ['2', 'w'], label: '2/W', voiceIdx: 1 }, // SNARE
-  { keys: ['3', 'e'], label: '3/E', voiceIdx: 2 }, // CLAP
-  { keys: ['4', 'r'], label: '4/R', voiceIdx: 3 }, // HI-HAT
-  { keys: ['5', 't'], label: '5/T', voiceIdx: 4 }, // PERC
-];
-
-export function semitoneOffsetToPitch(baseOctave: number, semitoneOffset: number): string {
-  const octaveOffset = Math.floor(semitoneOffset / 12);
-  const noteIdx = ((semitoneOffset % 12) + 12) % 12;
-  return `${CHROMATIC_NOTES[noteIdx]}${baseOctave + octaveOffset}`;
-}
-
-export function getKeycapForPitch(pitch: string, baseOctave: number): string | null {
-  for (const mapping of QWERTY_PIANO_KEYMAP) {
-    if (semitoneOffsetToPitch(baseOctave, mapping.semitoneOffset) === pitch) {
-      return mapping.label;
-    }
-  }
-  return null;
-}
-
-export function getDrumKeycap(voiceIdx: number): string | null {
-  const found = QWERTY_DRUM_KEYMAP.find((m) => m.voiceIdx === voiceIdx);
-  return found ? found.label : null;
-}
+import {
+  QWERTY_DRUM_KEYMAP,
+  QWERTY_PIANO_KEYMAP,
+  semitoneOffsetToPitch,
+} from '@/lib/daw/keymap';
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -67,7 +16,7 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
-interface UsePianoMusicalTypingOptions {
+export interface UsePianoMusicalTypingOptions {
   enabled: boolean;
   baseOctave: number;
   setBaseOctave: React.Dispatch<React.SetStateAction<number>>;
@@ -190,7 +139,7 @@ export function usePianoMusicalTyping({
   return { heldPitches };
 }
 
-interface UseDrumMusicalTypingOptions {
+export interface UseDrumMusicalTypingOptions {
   enabled: boolean;
   stepCursor: number;
   setStepCursor: React.Dispatch<React.SetStateAction<number>>;
@@ -271,3 +220,6 @@ export function useDrumMusicalTyping({
 
   return { heldVoices };
 }
+
+export const usePianoTyping = usePianoMusicalTyping;
+export const useDrumTyping = useDrumMusicalTyping;

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { Popover } from '@/components/popover';
+import { Popover } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
 
 interface SelectContextType {

@@ -2,7 +2,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { Tooltip } from '../src/components/daw/Tooltip';
+import { Tooltip } from '@/components/ui/tooltip';
 
 let hoveredNode: Element | null = null;
 const nativeMatches = Element.prototype.matches;
@@ -56,27 +56,94 @@ describe('Tooltip', () => {
     vi.restoreAllMocks();
   });
 
+  it('clones single non-disabled element children without emitting a wrapper while merging ref and handlers', () => {
+    const childRef = React.createRef<HTMLButtonElement>();
+    const onEnter = vi.fn();
+    const onClick = vi.fn();
+
+    const { container } = render(
+      <div data-testid="host">
+        <Tooltip title="Play" shortcut="Space">
+          <button ref={childRef} type="button" onMouseEnter={onEnter} onClick={onClick}>
+            Play
+          </button>
+        </Tooltip>
+      </div>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'Play' });
+    expect(container.querySelector('.daw-tooltip-wrapper')).toBeNull();
+    expect(btn.parentElement).toBe(screen.getByTestId('host'));
+    expect(childRef.current).toBe(btn);
+
+    enterHover(btn);
+    expect(onEnter).toHaveBeenCalledTimes(1);
+    act(() => {
+      vi.advanceTimersByTime(320);
+    });
+    const tip = screen.getByRole('tooltip');
+    expect(tip.textContent).toContain('Play');
+    expect(btn.getAttribute('aria-describedby')).toBe(tip.id);
+
+    fireEvent.click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    expect(btn.getAttribute('aria-describedby')).toBeNull();
+  });
+
+  it('emits <span class="daw-tooltip-wrapper"> for disabled elements and non-element children', () => {
+    const { container } = render(
+      <div>
+        <Tooltip title="Disabled Action">
+          <button type="button" disabled>Locked</button>
+        </Tooltip>
+        <Tooltip title="Plain Label">Raw text</Tooltip>
+      </div>,
+    );
+
+    const wrappers = container.querySelectorAll('span.daw-tooltip-wrapper');
+    expect(wrappers).toHaveLength(2);
+
+    const disabledBtn = screen.getByRole('button', { name: 'Locked' });
+    const disabledWrapper = disabledBtn.parentElement!;
+    expect(disabledWrapper.tagName).toBe('SPAN');
+    expect(disabledWrapper.classList.contains('daw-tooltip-wrapper')).toBe(true);
+
+    enterHover(disabledWrapper);
+    act(() => {
+      vi.advanceTimersByTime(320);
+    });
+    expect(screen.getByRole('tooltip').textContent).toContain('Disabled Action');
+
+    const textWrapper = wrappers[1];
+    enterHover(textWrapper);
+    act(() => {
+      vi.advanceTimersByTime(320);
+    });
+    expect(screen.getByRole('tooltip').textContent).toContain('Plain Label');
+  });
+
   it('waits 320ms for deliberate hover and ignores brief cursor passes', () => {
     render(
       <Tooltip title="Play" shortcut="Space">
         <button type="button">Play</button>
       </Tooltip>,
     );
-    const wrapper = screen.getByRole('button', { name: 'Play' }).parentElement!;
+    const btn = screen.getByRole('button', { name: 'Play' });
 
-    enterHover(wrapper);
+    enterHover(btn);
     act(() => {
       vi.advanceTimersByTime(250);
     });
     expect(screen.queryByRole('tooltip')).toBeNull();
 
-    leaveHover(wrapper);
+    leaveHover(btn);
     act(() => {
       vi.advanceTimersByTime(500);
     });
     expect(screen.queryByRole('tooltip')).toBeNull();
 
-    enterHover(wrapper);
+    enterHover(btn);
     act(() => {
       vi.advanceTimersByTime(320);
     });
@@ -92,10 +159,10 @@ describe('Tooltip', () => {
         <div data-testid="outside">Outside</div>
       </div>,
     );
-    const wrapper = screen.getByRole('button', { name: 'Cut' }).parentElement!;
+    const btn = screen.getByRole('button', { name: 'Cut' });
     const outside = screen.getByTestId('outside');
 
-    enterHover(wrapper);
+    enterHover(btn);
     act(() => {
       vi.advanceTimersByTime(320);
     });
@@ -107,12 +174,12 @@ describe('Tooltip', () => {
     expect(screen.queryByRole('tooltip')).toBeNull();
 
     // Also verify instant 0ms dismissal on mouseLeave without advancing timers
-    enterHover(wrapper);
+    enterHover(btn);
     act(() => {
       vi.advanceTimersByTime(320);
     });
     expect(screen.getByRole('tooltip')).toBeTruthy();
-    leaveHover(wrapper);
+    leaveHover(btn);
     expect(screen.queryByRole('tooltip')).toBeNull();
   });
 
@@ -127,8 +194,8 @@ describe('Tooltip', () => {
         </Tooltip>
       </div>,
     );
-    const first = screen.getByRole('button', { name: 'First' }).parentElement!;
-    const second = screen.getByRole('button', { name: 'Second' }).parentElement!;
+    const first = screen.getByRole('button', { name: 'First' });
+    const second = screen.getByRole('button', { name: 'Second' });
 
     enterHover(first);
     act(() => {
@@ -155,10 +222,9 @@ describe('Tooltip', () => {
       </Tooltip>,
     );
     const btn = screen.getByRole('button', { name: 'Merge' });
-    const wrapper = btn.parentElement!;
 
     const open = () => {
-      enterHover(wrapper);
+      enterHover(btn);
       act(() => {
         vi.advanceTimersByTime(320);
       });
@@ -197,9 +263,9 @@ describe('Tooltip', () => {
         <button type="button">Close</button>
       </Tooltip>,
     );
-    const wrapper = screen.getByRole('button', { name: 'Close' }).parentElement!;
+    const btn = screen.getByRole('button', { name: 'Close' });
 
-    enterHover(wrapper);
+    enterHover(btn);
     act(() => {
       vi.advanceTimersByTime(1000);
     });

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tooltip } from './daw/tooltip';
+import { Tooltip } from './tooltip';
 
 export interface Props {
   value: number;
@@ -28,7 +28,8 @@ export const Slider: React.FC<Props> = ({
   color = 'var(--primary)',
   className = '',
 }) => {
-  const percentage = ((value - min) / (max - min)) * 100;
+  const span = max - min;
+  const percentage = span > 0 ? Math.max(0, Math.min(100, ((value - min) / span) * 100)) : 0;
 
   return (
     <div className={`cyber-slider-wrap ${className}`.trim()}>
@@ -65,4 +66,3 @@ export const Slider: React.FC<Props> = ({
     </div>
   );
 };
-

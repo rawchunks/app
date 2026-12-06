@@ -238,7 +238,9 @@ export function useSnapDeck({
       // Never hijack wheel events inside modals or floating popovers/sheets
       if (
         e.target instanceof Element &&
-        e.target.closest('.modal-overlay, .popover-panel, .popover-floating, .popover-sheet')
+        e.target.closest(
+          '.modal-overlay, .popover-panel, .popover-floating, .popover-sheet, .popover-sheet-backdrop',
+        )
       ) {
         return;
       }

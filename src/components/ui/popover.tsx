@@ -1,9 +1,58 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
-import { computePopoverPosition, type Align, type PopoverPosition, type Side } from '@/hooks/use-popover';
-import { ownEscape } from '@/hooks/dismissal';
+import { computePopoverPosition, type Align, type PopoverPosition, type Side } from '@/lib/dom/popover';
+import { ownEscape } from '@/lib/dom/escape';
+import { useTrap } from '@/hooks/use-trap';
+import { useCoarse, useViewport } from '@/hooks/use-viewport';
 import { cn } from '@/lib/utils';
+
+let activeClickSuppressorCleanup: (() => void) | null = null;
+
+function suppressOutsideClick(): void {
+  if (typeof window === 'undefined') return;
+  activeClickSuppressorCleanup?.();
+
+  let timer = 0;
+  const cleanup = () => {
+    window.removeEventListener('click', blockClick, true);
+    window.removeEventListener('mousedown', blockMouseEdge, true);
+    window.removeEventListener('mouseup', blockMouseEdge, true);
+    window.removeEventListener('pointerup', onPointerUp, true);
+    if (timer) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+    if (activeClickSuppressorCleanup === cleanup) {
+      activeClickSuppressorCleanup = null;
+    }
+  };
+
+  const blockClick = (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    cleanup();
+  };
+
+  const blockMouseEdge = (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  const onPointerUp = (e: PointerEvent) => {
+    e.stopPropagation();
+    if (timer) window.clearTimeout(timer);
+    timer = window.setTimeout(cleanup, 80);
+  };
+
+  window.addEventListener('click', blockClick, true);
+  window.addEventListener('mousedown', blockMouseEdge, true);
+  window.addEventListener('mouseup', blockMouseEdge, true);
+  window.addEventListener('pointerup', onPointerUp, true);
+  timer = window.setTimeout(cleanup, 400);
+  activeClickSuppressorCleanup = cleanup;
+}
 
 export interface PopoverProps {
   open: boolean;
@@ -26,11 +75,6 @@ export interface PopoverProps {
   onKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
 }
 
-function isMobileSheetViewport(): boolean {
-  if (typeof window === 'undefined') return false;
-  return window.innerWidth <= 768 && (window.matchMedia('(pointer: coarse)').matches || window.innerWidth <= 640);
-}
-
 export const Popover: React.FC<PopoverProps> = ({
   open,
   onClose,
@@ -51,20 +95,26 @@ export const Popover: React.FC<PopoverProps> = ({
   guideAnchor,
   onKeyDown,
 }) => {
+  const backdropRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const sheetHadPointerDownRef = useRef(false);
+  const sheetPointerStartedOnBackdropRef = useRef(false);
 
   const [pos, setPos] = useState<PopoverPosition | null>(null);
-  const [useSheet, setUseSheet] = useState(() => mobileSheet && isMobileSheetViewport());
+  const { width: viewportWidth } = useViewport();
+  const isCoarse = useCoarse();
+  const useSheet = mobileSheet && viewportWidth <= 768 && (isCoarse || viewportWidth <= 640);
 
-  useEffect(() => {
-    if (!open) return;
-    const syncSheet = () => setUseSheet(mobileSheet && isMobileSheetViewport());
-    syncSheet();
-    window.addEventListener('resize', syncSheet);
-    return () => window.removeEventListener('resize', syncSheet);
-  }, [open, mobileSheet]);
+  useTrap({
+    active: open && useSheet,
+    containerRef: contentRef,
+    topSelector: '.popover-sheet',
+    preferredRootSelector: '.popover-sheet-body',
+    fallbackToContainer: true,
+    restoreWhenBodyFocused: true,
+  });
 
   useLayoutEffect(() => {
     if (!open || useSheet) {
@@ -102,9 +152,9 @@ export const Popover: React.FC<PopoverProps> = ({
     };
 
     update();
-    const ro = new ResizeObserver(schedule);
-    if (contentRef.current) ro.observe(contentRef.current);
-    if (anchorRef.current) ro.observe(anchorRef.current);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    if (ro && contentRef.current) ro.observe(contentRef.current);
+    if (ro && anchorRef.current) ro.observe(anchorRef.current);
     window.addEventListener('resize', schedule);
     window.addEventListener('scroll', schedule, true);
     window.visualViewport?.addEventListener('resize', schedule);
@@ -112,7 +162,7 @@ export const Popover: React.FC<PopoverProps> = ({
 
     return () => {
       cancelAnimationFrame(raf);
-      ro.disconnect();
+      ro?.disconnect();
       window.removeEventListener('resize', schedule);
       window.removeEventListener('scroll', schedule, true);
       window.visualViewport?.removeEventListener('resize', schedule);
@@ -121,15 +171,23 @@ export const Popover: React.FC<PopoverProps> = ({
   }, [open, useSheet, anchorRef, placement, align, gap, padding, matchAnchorWidth]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      sheetHadPointerDownRef.current = false;
+      sheetPointerStartedOnBackdropRef.current = false;
+      return;
+    }
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null;
       if (!target) return;
       if (target.closest('[data-guide-navigation]')) return;
       if (contentRef.current?.contains(target)) return;
+      if (useSheet && backdropRef.current?.contains(target)) return;
       if (!useSheet && anchorRef.current?.contains(target)) return;
       if (ignoreSelectors?.some((sel) => target.closest(sel))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      suppressOutsideClick();
       closeRef.current();
     };
 
@@ -148,70 +206,37 @@ export const Popover: React.FC<PopoverProps> = ({
     };
   }, [open, useSheet, anchorRef, ignoreSelectors]);
 
-  useEffect(() => {
-    if (!open || !useSheet) return;
-    const opener = document.activeElement as HTMLElement | null;
-    const focusSelector =
-      'button:not(:disabled), a[href], input:not(:disabled):not([type="file"]), textarea:not(:disabled), select:not(:disabled), [role="option"], [role="menuitem"], [tabindex="0"]';
-
-    const frame = requestAnimationFrame(() => {
-      const sheet = contentRef.current;
-      if (!sheet || sheet.contains(document.activeElement)) return;
-      const body = sheet.querySelector<HTMLElement>('.popover-sheet-body');
-      const target =
-        body?.querySelector<HTMLElement>(focusSelector) ??
-        sheet.querySelector<HTMLElement>(focusSelector) ??
-        sheet;
-      target.focus({ preventScroll: true });
-    });
-
-    const handleTabTrap = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab' || event.defaultPrevented) return;
-      const sheet = contentRef.current;
-      if (!sheet) return;
-      const top = [...document.querySelectorAll<HTMLElement>('.popover-sheet')].at(-1);
-      if (sheet !== top) return;
-      const controls = [...sheet.querySelectorAll<HTMLElement>(focusSelector)].filter(
-        (node) => !node.closest('[inert], [aria-hidden="true"]') && node.getClientRects().length > 0,
-      );
-      const first = controls[0];
-      const last = controls.at(-1);
-      if (!first || !last) {
-        event.preventDefault();
-        sheet.focus({ preventScroll: true });
-        return;
-      }
-      if (event.shiftKey && (document.activeElement === first || !sheet.contains(document.activeElement))) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && (document.activeElement === last || !sheet.contains(document.activeElement))) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    window.addEventListener('keydown', handleTabTrap);
-    return () => {
-      cancelAnimationFrame(frame);
-      window.removeEventListener('keydown', handleTabTrap);
-      const active = document.activeElement;
-      if (
-        opener?.isConnected &&
-        (!active || active === document.body || contentRef.current?.contains(active))
-      ) {
-        opener.focus({ preventScroll: true });
-      }
-    };
-  }, [open, useSheet]);
-
   if (!open || typeof document === 'undefined') return null;
 
   if (useSheet) {
     return createPortal(
       <div
+        ref={backdropRef}
         className="popover-sheet-backdrop"
+        onPointerDownCapture={(e) => {
+          sheetHadPointerDownRef.current = true;
+          sheetPointerStartedOnBackdropRef.current = e.target === e.currentTarget;
+        }}
+        onMouseDownCapture={(e) => {
+          if (!sheetHadPointerDownRef.current) {
+            sheetHadPointerDownRef.current = true;
+            sheetPointerStartedOnBackdropRef.current = e.target === e.currentTarget;
+          }
+        }}
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        onTouchEnd={(e) => e.stopPropagation()}
         onClick={(e) => {
-          if (e.target === e.currentTarget) closeRef.current();
+          e.stopPropagation();
+          const startedOnBackdrop =
+            !sheetHadPointerDownRef.current || sheetPointerStartedOnBackdropRef.current;
+          sheetHadPointerDownRef.current = false;
+          sheetPointerStartedOnBackdropRef.current = false;
+          if (e.target === e.currentTarget && startedOnBackdrop) {
+            e.preventDefault();
+            closeRef.current();
+          }
         }}
       >
         <div
@@ -222,7 +247,13 @@ export const Popover: React.FC<PopoverProps> = ({
           aria-label={ariaLabel ?? sheetTitle}
           tabIndex={-1}
           data-guide={guideAnchor}
-          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            sheetHadPointerDownRef.current = false;
+            sheetPointerStartedOnBackdropRef.current = false;
+            e.stopPropagation();
+          }}
           onKeyDown={onKeyDown}
         >
           <div className="popover-sheet-handle" aria-hidden="true" />
@@ -263,6 +294,8 @@ export const Popover: React.FC<PopoverProps> = ({
         minWidth: pos?.minWidth ? `${pos.minWidth}px` : style?.minWidth,
         visibility: pos ? 'visible' : 'hidden',
       }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       onKeyDown={onKeyDown}
     >

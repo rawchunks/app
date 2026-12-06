@@ -2,8 +2,17 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { Button } from './button';
-import { Tooltip } from './daw/tooltip';
-import { ownEscape } from '../hooks/dismissal';
+import { Tooltip } from './tooltip';
+import { useTrap } from '@/hooks/use-trap';
+import { ownEscape } from '@/lib/dom/escape';
+
+const MODAL_INITIAL_FOCUS_SELECTOR =
+  'textarea:not(:disabled), input:not(:disabled):not([type="file"]), select:not(:disabled), button:not(:disabled), a[href], [tabindex="0"]';
+
+const MODAL_TRAP_SELECTOR =
+  'button:not(:disabled), a[href], input:not(:disabled):not([type="file"]), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]';
+
+const MODAL_YIELD_SELECTORS = ['.popover-floating', '.popover-sheet'] as const;
 
 export interface Props {
   isOpen: boolean;
@@ -49,44 +58,32 @@ export const Modal: React.FC<Props> = ({
   const [dirty, setDirty] = useState(false);
   const draftBaseline = useRef<string | undefined>(undefined);
   const draftOpen = useRef(false);
+  const hadPointerDownRef = useRef(false);
+  const pointerStartedOnOverlayRef = useRef(false);
   if (isOpen && !draftOpen.current) draftBaseline.current = guideDraftValue;
   draftOpen.current = isOpen;
   const valueChanged = guideDraftValue !== undefined && draftBaseline.current !== guideDraftValue;
+
+  useTrap({
+    active: isOpen,
+    containerRef: overlayRef,
+    topSelector: '.modal-overlay:not([aria-hidden="true"])',
+    preferredRootSelector: '.modal-body-wrap',
+    initialFocusSelector: MODAL_INITIAL_FOCUS_SELECTOR,
+    focusSelector: MODAL_TRAP_SELECTOR,
+    yieldToSelectors: MODAL_YIELD_SELECTORS,
+  });
+
   useEffect(() => {
-    if (!isOpen) { setDirty(false); return; }
-    const opener = document.activeElement as HTMLElement | null;
-    const release = ownEscape(() => {
+    if (!isOpen) {
+      setDirty(false);
+      hadPointerDownRef.current = false;
+      pointerStartedOnOverlayRef.current = false;
+      return;
+    }
+    return ownEscape(() => {
       if (dismissibleRef.current) closeRef.current();
     }, 20);
-    const focusSelector = 'textarea:not(:disabled), input:not(:disabled):not([type="file"]), select:not(:disabled), button:not(:disabled), a[href], [tabindex="0"]';
-    const frame = requestAnimationFrame(() => {
-      const overlay = overlayRef.current;
-      if (!overlay || overlay.contains(document.activeElement)) return;
-      const pickFocusable = (root: HTMLElement | null) =>
-        [...(root?.querySelectorAll<HTMLElement>(focusSelector) ?? [])]
-          .find(node => !node.closest('[inert], [aria-hidden="true"]'));
-      const body = overlay.querySelector<HTMLElement>('.modal-body-wrap');
-      (pickFocusable(body) ?? pickFocusable(overlay))?.focus({ preventScroll: true });
-    });
-    const trap = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab' || event.defaultPrevented) return;
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl?.closest('.popover-floating, .popover-sheet') || document.querySelector('.popover-sheet')) return;
-      const overlay = overlayRef.current;
-      const top = [...document.querySelectorAll<HTMLElement>('.modal-overlay:not([aria-hidden="true"])')].at(-1);
-      if (!overlay || overlay !== top) return;
-      const controls = [...overlay.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled):not([type="file"]), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]')]
-        .filter(node => !node.closest('[inert], [aria-hidden="true"]') && node.getClientRects().length > 0);
-      const first = controls[0], last = controls.at(-1);
-      if (!first || !last) return;
-      if (event.shiftKey && (document.activeElement === first || !overlay.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && (document.activeElement === last || !overlay.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
-    };
-    window.addEventListener('keydown', trap);
-    return () => {
-      cancelAnimationFrame(frame); release(); window.removeEventListener('keydown', trap);
-      if (opener?.isConnected && overlayRef.current?.contains(document.activeElement)) opener.focus({ preventScroll: true });
-    };
   }, [isOpen]);
 
   if (!isOpen && !keepMounted) return null;
@@ -100,7 +97,30 @@ export const Modal: React.FC<Props> = ({
       data-guide-dirty={guideDraft && (dirty || valueChanged) ? 'true' : undefined}
       aria-hidden={!isOpen || undefined}
       inert={!isOpen}
-      onClick={dismissible ? onClose : undefined}
+      onPointerDownCapture={(e) => {
+        hadPointerDownRef.current = true;
+        pointerStartedOnOverlayRef.current = e.target === e.currentTarget;
+      }}
+      onMouseDownCapture={(e) => {
+        if (!hadPointerDownRef.current) {
+          hadPointerDownRef.current = true;
+          pointerStartedOnOverlayRef.current = e.target === e.currentTarget;
+        }
+      }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
+      onTouchEnd={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        const startedOnOverlay = !hadPointerDownRef.current || pointerStartedOnOverlayRef.current;
+        hadPointerDownRef.current = false;
+        pointerStartedOnOverlayRef.current = false;
+        if (dismissible && e.target === e.currentTarget && startedOnOverlay) {
+          e.preventDefault();
+          onClose();
+        }
+      }}
     >
       <div
         className={`modal-container modal-size-${size} ${className}`.trim()}
@@ -109,8 +129,14 @@ export const Modal: React.FC<Props> = ({
         aria-labelledby={titleId}
         data-guide={guideAnchor}
         onChangeCapture={() => { if (guideDraft) setDirty(true); }}
-        onClickCapture={event => { if (guideDraft && (event.target as HTMLElement).closest('[data-guide-draft-action]')) setDirty(true); }}
-        onClick={(e) => e.stopPropagation()}
+        onClickCapture={(event) => { if (guideDraft && (event.target as HTMLElement).closest('[data-guide-draft-action]')) setDirty(true); }}
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          hadPointerDownRef.current = false;
+          pointerStartedOnOverlayRef.current = false;
+          e.stopPropagation();
+        }}
       >
         <div className="modal-inner-card">
           <div className={`modal-header-row ${headerMeta ? 'has-header-meta' : ''}`.trim()}>
@@ -132,9 +158,17 @@ export const Modal: React.FC<Props> = ({
           <div className="modal-body-wrap">{children}</div>
         </div>
       </div>
-      <div data-guide-overlay-host onClick={event => event.stopPropagation()} />
+      <div
+        data-guide-overlay-host
+        onPointerDown={(event) => event.stopPropagation()}
+        onMouseDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          hadPointerDownRef.current = false;
+          pointerStartedOnOverlayRef.current = false;
+          event.stopPropagation();
+        }}
+      />
     </div>,
-    document.body
+    document.body,
   );
 };
-

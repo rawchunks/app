@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computePopoverPosition, computeRectPosition, type Align, type RectLike, type Side } from '@/hooks/use-popover';
+import { computePopoverPosition, computeRectPosition, type Align, type RectLike, type Side } from '@/lib/dom/popover';
 
 function makeRect(left: number, top: number, width: number, height: number): RectLike {
   return {
