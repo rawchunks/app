@@ -350,12 +350,25 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleEditSong = (song: Song) => {
+  const handleEditSong = (song: Song, initialSelection?: { start: number; end: number }) => {
     setSongId(song.id);
     setEditingSong(song);
     store.setEditingSong(song);
     try {
       sessionStorage.setItem('rawchunks_editing_song', JSON.stringify(song));
+      if (initialSelection && Number.isFinite(initialSelection.start) && Number.isFinite(initialSelection.end)) {
+        sessionStorage.setItem(
+          'rawchunks_editor_selection',
+          JSON.stringify({
+            songId: song.id,
+            family: song.family ?? song.id,
+            start: initialSelection.start,
+            end: initialSelection.end,
+          }),
+        );
+      } else {
+        sessionStorage.removeItem('rawchunks_editor_selection');
+      }
     } catch { }
     navigate('editor', song.id);
   };
@@ -400,7 +413,7 @@ export const App: React.FC = () => {
       <Layout current={route} onNavigate={navigate}>
         {route === 'studio' && <Studio onEditSong={handleEditSong} />}
         {route === 'profile' && <Profile onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
-        {route === 'dashboard' && <Dashboard onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
+        {route === 'dashboard' && <Dashboard onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
         {route === 'market' && <Market />}
         {route === 'song' && viewSong && (
           <SongPage
