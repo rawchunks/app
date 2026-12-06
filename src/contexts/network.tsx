@@ -4,62 +4,20 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import React from "react";
-import { Globe } from "lucide-react";
 import { fetchChains, type FacilitatorChainsResponse, type NetworkId } from "@compose-market/sdk/chains";
 import {
-  evmChainId,
   getModeNetworks,
   getNetworkMode,
+  type NetworkMode,
+} from "@/lib/chain/config";
+import {
+  evmChainId,
   isEvmNetwork,
   setChainRegistry,
-  type NetworkMode,
-} from "@/lib/chains";
-import { COMPOSE_API_URL } from "@/lib/compose";
+} from "@/lib/chain/registry";
+import { COMPOSE_API_URL } from "@/lib/api/compose";
 import { Network, useNetwork, type NetworkValue } from "@/hooks/use-network";
-import { cn } from "@/lib/utils";
 
-export const NETWORK_LOGOS: Record<string, string> = {
-  "eip155:8453": "/networks/base.png",
-  "eip155:84532": "/networks/baseSepolia.png",
-  "eip155:42161": "/networks/arbitrum.png",
-  "eip155:421614": "/networks/arbitrum.png",
-  "eip155:42431": "/networks/tempoModerato.png",
-  "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1": "/networks/solanaDevnet.jpeg",
-  "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp": "/networks/solana.jpeg",
-};
-
-export function networkLogo(network: string | undefined | null): string | undefined {
-  if (!network) return undefined;
-  return NETWORK_LOGOS[network];
-}
-
-export function NetworkGlyph({
-  network,
-  name,
-  className,
-}: {
-  network: string | null | undefined;
-  name?: string;
-  className?: string;
-}): React.ReactElement {
-  const logo = network ? networkLogo(network) : undefined;
-  if (logo) {
-    return React.createElement("img", {
-      src: logo,
-      alt: "",
-      className: cn("glyph", className),
-      loading: "lazy",
-      decoding: "async",
-    });
-  }
-  return React.createElement(Globe, {
-    className: cn("glyph glyph-icon", className),
-    "aria-label": name,
-  });
-}
-
-export { NetworkGlyph as NetworkLogo };
 export { useNetwork as useChain };
 
 type RegistryStorage = Pick<Storage, "getItem" | "setItem">;

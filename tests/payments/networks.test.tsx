@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { FacilitatorChain, FacilitatorChainsResponse, NetworkId } from "@compose-market/sdk/chains";
@@ -12,16 +11,18 @@ import {
   writeRegistry,
   registryCacheKey,
   discoverRegistry,
-} from "@/contexts/Network";
+} from "@/contexts/network";
+import {
+  TESTNET_NETWORKS,
+  MAINNET_NETWORKS,
+} from "@/lib/chain/config";
 import {
   setChainRegistry,
   getChainObject,
   getChains,
-  TESTNET_NETWORKS,
-  MAINNET_NETWORKS,
-} from "@/lib/chains";
+} from "@/lib/chain/registry";
 
-vi.mock("@/lib/compose", () => ({ COMPOSE_API_URL: "https://facilitator.test" }));
+vi.mock("@/lib/api/compose", () => ({ COMPOSE_API_URL: "https://facilitator.test" }));
 
 const allKnownNetworks = [
   ...TESTNET_NETWORKS,

@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { getContract, readContract } from "thirdweb";
-import type { EvmNetworkId, SolanaNetworkId } from "@compose-market/sdk/chains";
-import { evmChainId, getChainObject, getUsdcAddress, thirdwebClient } from "@/lib/chains";
+import type { NetworkId } from "@compose-market/sdk/chains";
+import { readUsdc } from "@/lib/chain/balance";
+import { weiToUsdc } from "@/lib/format";
 import { useChain } from "@/contexts/network";
-import { createSolanaRpcFromNetwork, readSvmTokenBalance } from "@/lib/svm/swig";
 
 export interface BalanceEntry {
   network: string;
@@ -61,22 +60,14 @@ export function useMultiChainBalance(
       if (input.evmAddress && evmChains.length) {
         await Promise.all(
           evmChains.map(async (chain) => {
+            if (!chain.assetAddress) return;
             try {
-              const chainId = evmChainId(chain.network as EvmNetworkId);
-              const chainObject = getChainObject(chainId);
-              const tokenAddress = getUsdcAddress(chainId);
-              if (!chainObject || !tokenAddress) return;
-              const token = getContract({
-                client: thirdwebClient,
-                chain: chainObject,
-                address: tokenAddress,
+              const raw = await readUsdc({
+                network: chain.network as NetworkId,
+                owner: input.evmAddress as string,
+                assetAddress: chain.assetAddress,
               });
-              const raw = await readContract({
-                contract: token,
-                method: "function balanceOf(address account) external view returns (uint256)",
-                params: [input.evmAddress as `0x${string}`],
-              });
-              const units = Number(raw) / 1_000_000;
+              const units = weiToUsdc(Number(raw));
               if (units > 0) {
                 entries.push({ network: chain.network, formatted: units.toFixed(2) });
               }
@@ -92,16 +83,13 @@ export function useMultiChainBalance(
           solanaChains.map(async (solana) => {
             if (!solana?.rpcUrl || !solana.assetAddress) return;
             try {
-              const rpc = createSolanaRpcFromNetwork(
-                solana.network as SolanaNetworkId,
-                solana.rpcUrl,
-              );
-              const raw = await readSvmTokenBalance({
-                owner: input.svmAddress as Parameters<typeof readSvmTokenBalance>[0]["owner"],
-                mint: solana.assetAddress as Parameters<typeof readSvmTokenBalance>[0]["mint"],
-                rpc,
+              const raw = await readUsdc({
+                network: solana.network as NetworkId,
+                owner: input.svmAddress as string,
+                assetAddress: solana.assetAddress,
+                rpcUrl: solana.rpcUrl,
               });
-              const units = Number(raw) / 1_000_000;
+              const units = weiToUsdc(Number(raw));
               if (units > 0) {
                 entries.push({ network: solana.network, formatted: units.toFixed(2) });
               }
