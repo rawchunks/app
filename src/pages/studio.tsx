@@ -133,7 +133,7 @@ const FeedCheckAction: React.FC<{
 };
 
 export interface Props {
-  onEditSong?: (song: Song) => void;
+  onEditSong?: (song: Song, initialSelection?: { start: number; end: number }) => void;
   className?: string;
 }
 
@@ -250,6 +250,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   // Selectable parameters modal state
   const [activeModal, setActiveModal] = useState<'collection' | 'duration' | 'bpm' | 'key' | 'voice' | 'language' | 'lyrics' | 'cover' | 'tags' | null>(null);
   const [publishConfirmSong, setPublishConfirmSong] = useState<Song | null>(null);
+  const [checkReportSong, setCheckReportSong] = useState<Song | null>(null);
   const [audioDurationSeconds, setAudioDurationSeconds] = useState<number | null>(null);
   const [bpm, setBpm] = useState<number | null>(null);
   const [timeSignature, setTimeSignature] = useState<'2' | '3' | '4' | '6' | null>(null);
@@ -2811,6 +2812,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
                                   <Mic2 size={12} />
                                 </Button>
                               </Tooltip>
+                              <FeedCheckAction song={t.song} onOpen={setCheckReportSong} />
                               <Tooltip
                                 title={t.song.public ? 'Make Private' : 'Make Public'}
                                 description={t.song.public ? 'Hide from public Market' : 'Publish to public Market'}
@@ -3864,7 +3866,29 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           const updated = await togglePublic(song);
           return Boolean(updated && updated.public);
         }}
+        onEditSection={
+          onEditSong
+            ? (target, range) => {
+                setPublishConfirmSong(null);
+                onEditSong(target, range);
+              }
+            : undefined
+        }
         pending={Boolean(publicPending)}
+      />
+
+      <Report
+        isOpen={Boolean(checkReportSong)}
+        onClose={() => setCheckReportSong(null)}
+        song={checkReportSong}
+        onEditSection={
+          onEditSong
+            ? (target, range) => {
+                setCheckReportSong(null);
+                onEditSong(target, range);
+              }
+            : undefined
+        }
       />
     </div>
   );
