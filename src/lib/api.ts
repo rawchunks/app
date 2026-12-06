@@ -93,6 +93,46 @@ function isSignedSessionValidFor(token: string, forAddress?: string | null): boo
   return allowed.includes(norm);
 }
 
+export function getSignedSessionToken(forAddress?: string | null): string | null {
+  let candidate = signedSessionMemory;
+  if (!candidate) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        candidate = localStorage.getItem(SIGNED_SESSION_STORAGE_KEY);
+      }
+      if (!candidate && typeof sessionStorage !== "undefined") {
+        candidate = sessionStorage.getItem(SIGNED_SESSION_STORAGE_KEY);
+      }
+    } catch { /* Ignore */ }
+  }
+  if (!candidate) return null;
+  if (!isSignedSessionValidFor(candidate, forAddress)) {
+    if (!isSignedSessionValidFor(candidate)) {
+      setSignedSessionToken(null);
+    }
+    return null;
+  }
+  signedSessionMemory = candidate;
+  return candidate;
+}
+
+export function setSignedSessionToken(token: string | null): void {
+  signedSessionMemory = token && token.trim() ? token.trim() : null;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (signedSessionMemory) setStorageItemWithEviction(localStorage, SIGNED_SESSION_STORAGE_KEY, signedSessionMemory);
+      else localStorage.removeItem(SIGNED_SESSION_STORAGE_KEY);
+    }
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.removeItem(SIGNED_SESSION_STORAGE_KEY);
+    }
+  } catch { /* Ignore */ }
+}
+
+export function registerSessionEnsurer(fn: ((address: string) => Promise<string | null>) | null): void {
+  sessionEnsurer = fn;
+}
+
 const rawchunksTransport = new ComposeSDK({
   baseUrl: RAWCHUNKS_API_URL,
   userAgent: "rawchunks-web",
