@@ -79,3 +79,157 @@ function isCheckRecord(value: unknown): value is Check {
     Array.isArray(candidate.matches)
   );
 }
+
+function notifyPaymentStatus(status: 'settled' | 'aborted'): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('rawchunks:session-payment', { detail: { status } }));
+}
+
+function notifyCheckCompletion(check: Check): void {
+  if (check.status === 'error') {
+    toast.error(check.error || 'Originality check failed');
+    return;
+  }
+  if (check.status !== 'ready') return;
+  if (check.risk === 'clear') {
+    toast.success('Originality check clear');
+  } else if (check.risk === 'caution') {
+    toast.warning(
+      check.score != null
+        ? `Potential overlap detected (${Math.round(check.score)}%)`
+        : 'Melodic cover overlap detected',
+    );
+  } else if (check.risk === 'match') {
+    toast.error(
+      check.score != null
+        ? `High similarity match (${Math.round(check.score)}%)`
+        : 'Commercial match detected',
+    );
+  }
+}
+
+interface CheckState {
+  check: Check | null;
+  previous: Check | null;
+}
+
+function updateStoredCheck(client: QueryClient, songId: string, owner: string, nextCheck: Check): void {
+  client.setQueryData<CheckState>(checkKey(songId, owner), (prev) => {
+    const prevCheck = prev?.check ?? null;
+    const prevReady =
+      prevCheck && prevCheck.status === 'ready' && prevCheck.audio_hash !== nextCheck.audio_hash
+        ? prevCheck
+        : prev?.previous ?? null;
+    return {
+      check: nextCheck,
+      previous: prevReady && prevReady.audio_hash !== nextCheck.audio_hash ? prevReady : null,
+    };
+  });
+}
+
+function followCheck(
+  client: QueryClient,
+  owner: string,
+  songId: string,
+  check: Check,
+  notifyToast: boolean,
+): void {
+  ensureBusCleanup();
+  let map = activeStreams.get(client);
+  if (!map) {
+    map = new Map();
+    activeStreams.set(client, map);
+  }
+  const streamKey = `${owner}:${songId}`;
+  const existing = map.get(streamKey);
+  if (existing && existing.checkId === check.id && !existing.controller.signal.aborted) {
+    return;
+  }
+  if (existing) {
+    existing.controller.abort();
+    allControllers.delete(existing.controller);
+    map.delete(streamKey);
+  }
+
+  const controller = new AbortController();
+  map.set(streamKey, { checkId: check.id, controller });
+  allControllers.add(controller);
+
+  void watch(
+    `/api/checks/events/${encodeURIComponent(check.id)}`,
+    controller.signal,
+    (payload) => {
+      if (controller.signal.aborted) return true;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+      const event = payload as {
+        type?: 'status' | 'complete' | 'error';
+        check?: unknown;
+        error?: string;
+      };
+      const nextCheck = isCheckRecord(event.check) ? event.check : null;
+      if (nextCheck && nextCheck.id === check.id) {
+        updateStoredCheck(client, songId, owner, nextCheck);
+        if (event.type === 'complete' || nextCheck.status === 'ready') {
+          notifyPaymentStatus('settled');
+          if (notifyToast) notifyCheckCompletion(nextCheck);
+          return true;
+        }
+        if (event.type === 'error' || nextCheck.status === 'error') {
+          notifyPaymentStatus('aborted');
+          if (notifyToast) {
+            toast.error(event.error || nextCheck.error || 'Similarity check failed');
+          }
+          return true;
+        }
+        return false;
+      }
+      if (event.type === 'error') {
+        notifyPaymentStatus('aborted');
+        if (notifyToast) {
+          toast.error(event.error || 'Similarity check failed');
+        }
+        return true;
+      }
+      return false;
+    },
+    { userAddress: owner },
+  )
+    .catch(async (err) => {
+      if (controller.signal.aborted) return;
+      try {
+        const res = await api.fetch(`/api/checks/${encodeURIComponent(songId)}`, {
+          userAddress: owner,
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { check?: unknown; previous?: unknown };
+          const latest = isCheckRecord(data?.check) ? data.check : null;
+          const prevReady = isCheckRecord(data?.previous) ? data.previous : null;
+          if (latest) {
+            client.setQueryData<CheckState>(checkKey(songId, owner), { check: latest, previous: prevReady });
+            if (latest.status === 'ready') {
+              notifyPaymentStatus('settled');
+              if (notifyToast) notifyCheckCompletion(latest);
+              return;
+            }
+            if (latest.status === 'error') {
+              notifyPaymentStatus('aborted');
+              if (notifyToast) toast.error(latest.error || 'Similarity check failed');
+              return;
+            }
+          }
+        }
+      } catch {
+        // Fall through to stream disconnect toast below
+      }
+      if (notifyToast) {
+        toast.error(err instanceof Error ? err.message : 'Lost connection to similarity check');
+      }
+    })
+    .finally(() => {
+      allControllers.delete(controller);
+      const currentMap = activeStreams.get(client);
+      if (currentMap?.get(streamKey)?.controller === controller) {
+        currentMap.delete(streamKey);
+      }
+    });
+}
