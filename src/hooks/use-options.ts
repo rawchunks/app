@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import { readTimedCache, writeTimedCache } from '../lib/cache';
-import type { Task } from '../lib/schema';
+import type { Scope, Task } from '../lib/schema';
 
 export interface Choice {
   id: string;
@@ -121,6 +121,20 @@ export interface Options {
     sculptModes?: SculptModeOption[];
     duration: { min: number; max: number };
     parameters: Record<string, Parameter>;
+  };
+  checks?: {
+    enabled: boolean;
+    scopes: Array<{
+      id: Scope;
+      label: string;
+      credits: number;
+      atomics: string;
+      description: string;
+    }>;
+    thresholds: {
+      caution: number;
+      match: number;
+    };
   };
 }
 
