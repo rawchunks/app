@@ -151,6 +151,120 @@ function useIdentityState(isRootProvider: boolean) {
         store.setUserAddress(activeAddress, evmAddress, svmAddress);
     }, [isRootProvider, userAddress, readAddress, evmAddress, svmAddress]);
 
+    // Establish verified signed session (30-day HttpOnly cookie + x-session-token) for both
+    // Thirdweb embedded wallets (via x-wallet-auth-token) and external browser wallets
+    // (MetaMask / Phantom / Solflare / Backpack via one-time challenge signature).
+    const ensureSignedSession = useCallback(async (targetAddr?: string | null, interactive = true): Promise<string | null> => {
+        const sessionAddr = (targetAddr || liveEvmAddress || liveSvmAddress || '').trim();
+        if (!sessionAddr) return null;
+        const normAddr = sessionAddr.startsWith('0x') ? sessionAddr.toLowerCase() : sessionAddr;
+
+        const existing = api.getSignedSessionToken(normAddr);
+        if (existing) return existing;
+
+        const inflight = inFlightSessionHandshakes.get(normAddr);
+        if (inflight) return inflight;
+
+        const run = (async (): Promise<string | null> => {
+            const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
+            const authToken = tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr);
+
+            // 1. Thirdweb embedded wallet: silent automatic session mint
+            if (authToken) {
+                const res = await fetch(`${RAWCHUNKS_API_URL}/api/auth/session`, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {
+                        'content-type': 'application/json',
+                        'x-session-user-address': sessionAddr,
+                        'x-wallet-auth-token': authToken,
+                    },
+                    body: '{}',
+                }).catch(() => null);
+                if (res?.ok) {
+                    const data = await res.json().catch(() => null);
+                    if (typeof data?.token === 'string' && data.token) {
+                        api.setSignedSessionToken(data.token);
+                        markSessionSync('rc_sync_cookie', `${normAddr}:${authToken.slice(-12)}`);
+                        return data.token;
+                    }
+                }
+                return null;
+            }
+
+            // 2. Check whether a 30-day HttpOnly rc_session cookie already exists for this wallet
+            const probe = await fetch(`${RAWCHUNKS_API_URL}/api/auth/session`, {
+                method: 'GET',
+                credentials: 'include',
+            }).catch(() => null);
+            if (probe?.ok) {
+                const data = await probe.json().catch(() => null);
+                if (typeof data?.token === 'string' && data.token) {
+                    api.setSignedSessionToken(data.token);
+                    const matched = api.getSignedSessionToken(normAddr);
+                    if (matched) return matched;
+                    api.setSignedSessionToken(null);
+                }
+            }
+
+            if (!interactive || declinedChallengeAddresses.has(normAddr)) return null;
+
+            // 3. External EVM or Solana browser wallet: one-time 30-day challenge signature
+            const signer = (account && typeof account.signMessage === 'function')
+                ? account
+                : (adminWallet?.getAccount?.() && typeof adminWallet.getAccount()?.signMessage === 'function'
+                    ? adminWallet.getAccount()!
+                    : null);
+            if (!signer) return null;
+            const signingAddr = signer.address.trim();
+
+            const challengeRes = await fetch(`${RAWCHUNKS_API_URL}/api/auth/challenge`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ address: signingAddr }),
+            }).catch(() => null);
+            if (!challengeRes?.ok) return null;
+            const challenge = await challengeRes.json().catch(() => null);
+            if (!challenge?.message || !challenge?.challengeToken) return null;
+
+            let signature: string;
+            try {
+                signature = await signer.signMessage({ message: challenge.message });
+            } catch {
+                declinedChallengeAddresses.add(normAddr);
+                return null;
+            }
+
+            const sessionRes = await fetch(`${RAWCHUNKS_API_URL}/api/auth/session`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                    address: signingAddr,
+                    message: challenge.message,
+                    signature,
+                    challengeToken: challenge.challengeToken,
+                }),
+            }).catch(() => null);
+            if (!sessionRes?.ok) return null;
+            const data = await sessionRes.json().catch(() => null);
+            if (typeof data?.token === 'string' && data.token) {
+                api.setSignedSessionToken(data.token);
+                declinedChallengeAddresses.delete(normAddr);
+                return data.token;
+            }
+            return null;
+        })();
+
+        inFlightSessionHandshakes.set(normAddr, run);
+        try {
+            return await run;
+        } finally {
+            inFlightSessionHandshakes.delete(normAddr);
+        }
+    }, [liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, adminWallet, account, accountId]);
+
     // Sync identity and wallet pair (EVM-only, SVM-only, or dual-wallet) to backend once per session TTL
     useEffect(() => {
         if (!liveEvmAddress && !liveSvmAddress) return;
