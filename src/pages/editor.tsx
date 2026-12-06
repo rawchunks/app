@@ -501,11 +501,11 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     [song.duration, setSelection, setPlayhead],
   );
   useEffect(() => {
-    if (duration > 0) {
-      const maxDur = editing?.duration.max ?? 300;
-      setTargetDuration(prev => (prev <= duration ? Math.min(maxDur, Math.ceil(duration) + 30) : Math.min(maxDur, Math.round(prev))));
+    const action = editing?.tasks.find(action => action.id === task);
+    if (action?.modes.length && (!userSelectedQualityRef.current || !action.modes.includes(selectedQuality))) {
+      setSelectedQuality(action.modes[0]);
     }
-  }, [duration, editing?.duration.max]);
+  }, [editing, task, selectedQuality]);
 
   // Commit Modal
   const [isCommitModalOpen, setIsCommitModalOpen] = useState<boolean>(false);
@@ -559,31 +559,11 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const scopeRef = useRef(0);
   const sessionRef = useRef(false);
   useEffect(() => {
-    scopeRef.current++;
-    userSelectedQualityRef.current = false;
-    setProgress(undefined);
-    setPrompt('');
-    setLyrics('');
-    setParameters({});
-    setVocalLanguage('');
-    setHasExistingLyrics(false);
-    setIsTranscribingLyrics(false);
-    setLyricsAlignment(null);
-    setIsAligningLyrics(false);
-    const leave = () => {
-      scopeRef.current++;
-      for (const timer of pollTimersRef.current.values()) clearTimeout(timer);
-      pollTimersRef.current.clear();
-      for (const ctrl of streamControllersRef.current.values()) ctrl.abort();
-      streamControllersRef.current.clear();
-      if (lyricsPollTimerRef.current) {
-        clearTimeout(lyricsPollTimerRef.current);
-        lyricsPollTimerRef.current = null;
-      }
-    };
-    window.addEventListener('pagehide', leave);
-    return () => { window.removeEventListener('pagehide', leave); leave(); };
-  }, [song.id, readAddress]);
+    if (duration > 0) {
+      const maxDur = editing?.duration.max ?? 300;
+      setTargetDuration(prev => (prev <= duration ? Math.min(maxDur, Math.ceil(duration) + 30) : Math.min(maxDur, Math.round(prev))));
+    }
+  }, [duration, editing?.duration.max]);
 
   // Single unified non-blocking poller against /api/lyrics/:id?scope=editor (serialized via lyricsReqSeqRef so polls never race explicit Sync/Extract)
   const pollSongLyrics = useCallback((targetSongId: string, attempt = 0) => {
@@ -769,52 +749,43 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       }
       if (hydrateWip) await fetchAndHydrateRemoteWip();
       wipHydratedRef.current = true;
+      applyPendingSelection(true);
       const state = useDawStore.getState();
       writeProject({ song: { ...song, url: state.tracks.find(track => track.id === 'master')?.clips[0]?.url ?? song.url, duration: state.duration }, ...history, session: { tracks: state.tracks, originals: state.originals, operations: state.operations, bpm: state.bpm } }, storageAddress);
     } catch (err) {
       if (hydrateWip) await fetchAndHydrateRemoteWip();
       wipHydratedRef.current = true;
+      applyPendingSelection(true);
     }
-  }, [song, readAddress, setTakes, setCommits, syncStems, restoreSession, queryClient, pollSongLyrics]);
+  }, [song, readAddress, setTakes, setCommits, syncStems, restoreSession, queryClient, pollSongLyrics, applyPendingSelection]);
 
   const activeSongIdRef = useRef<string | null>(null);
-
-  // Initialize DAW Engine and Project Store on Mount
   useEffect(() => {
-    const isNewSong = activeSongIdRef.current !== song.id;
-    if (isNewSong) {
-      dawEngine.resetProject();
-      activeSongIdRef.current = song.id;
-      wipHydratedRef.current = false;
-      lastWipRef.current = null;
-      setPrompts({});
-    } else if (sessionRef.current) {
-      return;
-    }
-    const initialDur = typeof song.duration === 'number' && song.duration > 0 ? song.duration : 60;
-    const cached =
-      (readAddress ? readProject(song.id, readAddress) : null) ??
-      (song.creator ? readProject(song.id, song.creator) : null) ??
-      readProject(song.id, 'public');
-    sessionRef.current = Boolean(cached?.session || cached?.commits.some(commit => Array.isArray(commit.timeline_snapshot?.tracks)));
-    initProject(song.id, song.title, initialDur, song.url, cached ?? undefined);
-
-    try {
-      const rawLocalWip = localStorage.getItem(`wip:${song.id}`);
-      if (rawLocalWip) {
-        const parsedLocalWip = JSON.parse(rawLocalWip);
-        if (parsedLocalWip && typeof parsedLocalWip === 'object') {
-          lastWipRef.current = parsedLocalWip;
-          useDawStore.getState().hydrateWipSnapshot(parsedLocalWip);
-        }
+    scopeRef.current++;
+    userSelectedQualityRef.current = false;
+    setProgress(undefined);
+    setPrompt('');
+    setLyrics('');
+    setParameters({});
+    setVocalLanguage('');
+    setHasExistingLyrics(false);
+    setIsTranscribingLyrics(false);
+    setLyricsAlignment(null);
+    setIsAligningLyrics(false);
+    const leave = () => {
+      scopeRef.current++;
+      for (const timer of pollTimersRef.current.values()) clearTimeout(timer);
+      pollTimersRef.current.clear();
+      for (const ctrl of streamControllersRef.current.values()) ctrl.abort();
+      streamControllersRef.current.clear();
+      if (lyricsPollTimerRef.current) {
+        clearTimeout(lyricsPollTimerRef.current);
+        lyricsPollTimerRef.current = null;
       }
-    } catch { }
-
-    const master = useDawStore.getState().tracks.find(track => track.id === 'master')?.clips[0];
-    if (master) {
-      void dawEngine.loadClip('master', master.id, master.url, master.startTime, master.offset, master.duration);
-    }
-  }, [song.id, song.url, readAddress, initProject]);
+    };
+    window.addEventListener('pagehide', leave);
+    return () => { window.removeEventListener('pagehide', leave); leave(); };
+  }, [song.id, readAddress]);
 
   useEffect(() => {
     dawEngine.setTimeCallback((seconds) => {
