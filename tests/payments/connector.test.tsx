@@ -235,8 +235,23 @@ test("OAuth bridge rewrites Thirdweb social login popups to RawChunks backend OA
   };
   window.addEventListener("message", handler);
   try {
+    // Forged/untrusted origin must be ignored
     window.dispatchEvent(
       new MessageEvent("message", {
+        origin: "https://evil.example",
+        data: {
+          source: "rawchunks-oauth",
+          eventType: "oauthSuccessResult",
+          authResult: { storedToken: { cookieString: "forged" } },
+        },
+      })
+    );
+    expect(received).toHaveLength(0);
+
+    // Trusted API origin is accepted
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        origin: "https://api.rawchunks.space",
         data: {
           source: "rawchunks-oauth",
           eventType: "oauthSuccessResult",
