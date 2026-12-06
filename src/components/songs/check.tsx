@@ -439,4 +439,509 @@ export const Report: React.FC<Props> = ({
       if (mountedRef.current) setRunningLocal(false);
     }
   }, [song, isChecking, busy, runningLocal, isEnabled, stopPreview, onRun, run, selectedScope]);
+
+  // Before -> After edit delta (compares current ready scan against prior ready scan of different audio_hash)
+  const delta = useMemo(() => {
+    if (!check || check.status !== 'ready' || !previous || previous.status !== 'ready') return null;
+    if (previous.audio_hash === check.audio_hash) return null;
+    const prevScore = previous.score ?? (previous.matches.length > 0 ? previous.matches[0].score : 0) ?? 0;
+    const currScore = check.score ?? (matches.length > 0 ? matches[0].score : 0) ?? 0;
+    const prevCount = previous.matches.length;
+    const currCount = matches.length;
+    if (prevCount === 0 && currCount === 0) return null;
+    if (currCount === 0 && prevCount > 0) {
+      return {
+        improved: true,
+        text: `Edit verified · Previous ${prevScore > 0 ? `${Math.round(prevScore)}%` : `${prevCount} match`} → Clear (0 matches)`,
+      };
+    }
+    const diff = Math.round(currScore - prevScore);
+    if (diff < 0) {
+      return {
+        improved: true,
+        text: `Previous ${Math.round(prevScore)}% → Now ${Math.round(currScore)}% (${diff}%) · Similarity reduced`,
+      };
+    }
+    return {
+      improved: false,
+      text: `Previous ${Math.round(prevScore)}% → Now ${Math.round(currScore)}% (${diff >= 0 ? `+${diff}%` : `${diff}%`}) · Flagged overlap still present`,
+    };
+  }, [check, previous, matches]);
+
+  if (!song) return null;
+
+  const credits = activeScopeOption?.credits;
+  const hasMatches = !isActive && check?.status === 'ready' && matches.length > 0;
+  const verdict = !isActive && check?.status === 'ready' ? computeVerdict(check, matches, thresholds) : null;
+
+  const activeSourceStart = activeMatch?.sourceStart ?? activeMatch?.segments[0]?.sourceStart;
+  const activeSourceEnd = activeMatch?.sourceEnd ?? activeMatch?.segments[0]?.sourceEnd;
+  const activeSourceHasRange = activeSourceStart !== undefined && activeSourceEnd !== undefined;
+  const activePrimaryUrl = activeMatch ? primaryLink(activeMatch) : null;
+  const activePreviewPlaying = Boolean(activeMatch?.preview && playingPreviewUrl === activeMatch.preview);
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      title="SIMILARITY"
+      headerMeta={
+        <span className="check-header-song" title={song.title}>
+          {song.title}
+        </span>
+      }
+      size={hasMatches ? 'lg' : 'sm'}
+      className="check-modal"
+    >
+      <div className="check-content">
+        {/* 1. Loading existing report */}
+        {isLoading && !check && !isActive ? (
+          <div className="check-state-box">
+            <Loader2 size={13} className="song-spin" />
+            <span>Loading report…</span>
+          </div>
+        ) : isActive ? (
+          /* 2. Single calm scanning progress state (zero duplicate spinners) */
+          <div className="check-state-box is-active">
+            <Loader2 size={14} className="song-spin" />
+            <span className="check-active-text">Checking against commercial catalog…</span>
+            <span className="check-active-timer">{formatDuration(elapsedSec)}</span>
+          </div>
+        ) : check?.status === 'error' ? (
+          /* 3. Error state */
+          <>
+            <div className="alert-error" role="alert">
+              <ShieldAlert size={14} aria-hidden="true" />
+              <span>{check.error || 'Similarity scan failed. No credits were charged.'}</span>
+            </div>
+            <div className="modal-footer-row check-actions-row">
+              <Button variant="ghost" size="sm" onClick={onClose}>
+                CLOSE
+              </Button>
+              <Button variant="primary" size="sm" className="btn-solid" disabled={!isEnabled} onClick={() => void handleRun()}>
+                <ShieldCheck size={12} />
+                <span>{credits != null ? `RETRY · ${credits} CR` : 'RETRY'}</span>
+              </Button>
+            </div>
+          </>
+        ) : !check ? (
+          /* 4. Unchecked state — clean, compact, zero dead waveform */
+          <>
+            <div className="publish-desc">
+              Compare audio and melody against commercial releases, ranked by similarity with timestamped playback.
+            </div>
+            <div className="publish-specs">
+              <div className="publish-spec-row">
+                <span className="publish-label">TRACK</span>
+                <span className="publish-val">{song.title}</span>
+              </div>
+              {credits != null && (
+                <div className="publish-spec-row">
+                  <span className="publish-label">COST</span>
+                  <span className="publish-val highlight-green">{credits} CR</span>
+                </div>
+              )}
+            </div>
+            {scopes.length > 1 && (
+              <div className="check-scope-group" role="group" aria-label="Check scope">
+                {scopes.map((scopeOpt) => (
+                  <button
+                    key={scopeOpt.id}
+                    type="button"
+                    className={`check-scope-btn ${selectedScope === scopeOpt.id ? 'active' : ''}`}
+                    onClick={() => setSelectedScope(scopeOpt.id)}
+                  >
+                    {scopeOpt.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="modal-footer-row check-actions-row">
+              <Button variant="ghost" size="sm" onClick={onClose}>
+                CANCEL
+              </Button>
+              <Button variant="primary" size="sm" className="btn-solid" disabled={!isEnabled} onClick={() => void handleRun()}>
+                <ShieldCheck size={12} />
+                <span>{credits != null ? `CHECK SIMILARITY · ${credits} CR` : 'CHECK SIMILARITY'}</span>
+              </Button>
+            </div>
+          </>
+        ) : !hasMatches && verdict ? (
+          /* 5. Clear state (0 matches) — concise verdict + edit delta + optional dirty mix re-scan */
+          <>
+            <div className="check-verdict is-low">
+              <div className="check-verdict-head">
+                <ShieldCheck size={14} />
+                <span>{verdict.label}</span>
+              </div>
+              <p className="check-verdict-desc">{verdict.summary}</p>
+            </div>
+
+            {delta && (
+              <div className={`check-delta ${delta.improved ? 'is-improved' : 'is-worse'}`}>
+                {delta.improved ? <TrendingDown size={13} /> : <TrendingUp size={13} />}
+                <span>{delta.text}</span>
+              </div>
+            )}
+
+            <div className="modal-footer-row check-actions-row">
+              <Button variant="ghost" size="sm" onClick={onClose}>
+                CLOSE
+              </Button>
+              {dirty && (
+                <Button variant="primary" size="sm" className="btn-solid" disabled={!isEnabled} onClick={() => void handleRun()}>
+                  <ShieldCheck size={12} />
+                  <span>{credits != null ? `CHECK EDITED MIX · ${credits} CR` : 'CHECK EDITED MIX'}</span>
+                </Button>
+              )}
+            </div>
+          </>
+        ) : (
+          /* 6. Matches Found — Claim Risk + Edit Delta + A/B Section Overlap + Ranked Clickable List */
+          <>
+            {verdict && (
+              <div className={`check-verdict is-${verdict.level}`}>
+                <div className="check-verdict-head">
+                  <ShieldAlert size={14} />
+                  <span>{verdict.label}</span>
+                  <span className="check-verdict-count">
+                    {matches.length} {matches.length === 1 ? 'SIMILAR TRACK' : 'SIMILAR TRACKS'}
+                  </span>
+                </div>
+                <p className="check-verdict-desc">{verdict.summary}</p>
+              </div>
+            )}
+
+            {delta && (
+              <div className={`check-delta ${delta.improved ? 'is-improved' : 'is-worse'}`}>
+                {delta.improved ? <TrendingDown size={13} /> : <TrendingUp size={13} />}
+                <span>{delta.text}</span>
+              </div>
+            )}
+
+            {/* Interactive Waveform + Side-by-Side A/B Section Overlap Deck */}
+            <div className="timeline-waveform-stage check-wave-stage">
+              <div className="check-wave-wrap">
+                <Waveform
+                  audioUrl={effectiveAudioUrl}
+                  timelineDuration={effectiveDuration}
+                  interactive={false}
+                  showSelection={false}
+                  height={42}
+                  progress={localRatio}
+                  onSeek={handleWaveformSeek}
+                  className="timeline-base-waveform"
+                />
+                <div className="check-wave-overlays" aria-label="Flagged intervals">
+                  {overlays.map((ov) => {
+                    const leftPct =
+                      effectiveDuration > 0
+                        ? Math.max(0, Math.min(98.5, (ov.segment.start / effectiveDuration) * 100))
+                        : 0;
+                    const rawWidthPct =
+                      effectiveDuration > 0
+                        ? ((ov.segment.end - ov.segment.start) / effectiveDuration) * 100
+                        : 2;
+                    const widthPct = Math.max(1.8, Math.min(100 - leftPct, rawWidthPct));
+                    const isSel = selectedMatchIdx === ov.matchIndex;
+                    return (
+                      <button
+                        key={ov.key}
+                        type="button"
+                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        className={`check-wave-seg ${ov.danger ? 'is-danger' : 'is-warning'} ${isSel ? 'is-selected' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          playYourRange(ov.segment.start, ov.segment.end, ov.matchIndex);
+                        }}
+                        title={`${ov.match.title} · ${formatRange(ov.segment.start, ov.segment.end)}`}
+                        aria-label={`Play flagged section ${formatRange(ov.segment.start, ov.segment.end)}`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="check-wave-axis">
+                <span>0:00</span>
+                {isPlayingYours && localRatio > 0.002 && (
+                  <span className="check-wave-playhead">{formatDuration(localRatio * effectiveDuration)}</span>
+                )}
+                <span>{formatDuration(effectiveDuration)}</span>
+              </div>
+
+              {activeMatch && (
+                <div className="check-ab-bar">
+                  <button
+                    type="button"
+                    className={`check-ab-btn ${isPlayingYours ? 'is-playing' : ''}`}
+                    onClick={() => playYourRange(activeMatch.start, activeMatch.end, selectedMatchIdx)}
+                  >
+                    {isPlayingYours ? <Square size={10} /> : <Play size={10} />}
+                    <span>YOURS · {formatRange(activeMatch.start, activeMatch.end)}</span>
+                  </button>
+
+                  <span className="check-ab-mid">
+                    <ArrowLeftRight size={11} />
+                    <span>
+                      {activeMatch.score != null ? `${Math.round(activeMatch.score)}%` : 'COVER'} · {kindText(activeMatch.kind)}
+                    </span>
+                  </span>
+
+                  {activeMatch.preview ? (
+                    <button
+                      type="button"
+                      className={`check-ab-btn is-ref ${activePreviewPlaying ? 'is-playing' : ''}`}
+                      onClick={() => toggleMatchPreview(activeMatch.preview!)}
+                    >
+                      {activePreviewPlaying ? <Square size={10} /> : <Play size={10} />}
+                      <span>
+                        MATCH{activeSourceHasRange ? ` · ${formatRange(activeSourceStart!, activeSourceEnd!)}` : ' PREVIEW'}
+                      </span>
+                    </button>
+                  ) : activePrimaryUrl ? (
+                    <a
+                      href={activePrimaryUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="check-ab-btn is-ref"
+                    >
+                      <ExternalLink size={10} />
+                      <span>
+                        MATCH{activeSourceHasRange ? ` · ${formatRange(activeSourceStart!, activeSourceEnd!)}` : ''}
+                      </span>
+                    </a>
+                  ) : (
+                    <span className="check-ab-static">
+                      MATCH{activeSourceHasRange ? ` · ${formatRange(activeSourceStart!, activeSourceEnd!)}` : ''}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Similarity-Ranked Match List (Strictly Paginated, Zero Internal Scroll) */}
+            <div className="check-matches">
+              <div className="check-matches-head">
+                <span className="check-matches-title">RANKED BY SIMILARITY</span>
+                {totalPages > 1 && (
+                  <div className="market-page-stepper">
+                    <button
+                      type="button"
+                      className="market-stepper-btn"
+                      disabled={clampedPage <= 0}
+                      onClick={() => setPage((p) => Math.max(0, p - 1))}
+                      aria-label="Previous matches page"
+                    >
+                      <ChevronLeft size={12} />
+                    </button>
+                    <span className="market-stepper-label">
+                      {clampedPage + 1}/{totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      className="market-stepper-btn"
+                      disabled={clampedPage >= totalPages - 1}
+                      onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                      aria-label="Next matches page"
+                    >
+                      <ChevronRight size={12} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="check-matches-list">
+                {visibleMatches.map((match, localIdx) => {
+                  const absIdx = clampedPage * PAGE_SIZE + localIdx;
+                  const danger = isDangerMatch(match);
+                  const isSelected = selectedMatchIdx === absIdx;
+                  const artistsText = match.artists.filter(Boolean).join(', ');
+                  const primaryUrl = primaryLink(match);
+                  const year = releaseYear(match.released);
+                  const rightsLabel = match.owner || match.label || null;
+                  const metaParts = [rightsLabel, year, match.isrc].filter(Boolean);
+                  const srcStart = match.sourceStart ?? match.segments[0]?.sourceStart;
+                  const srcEnd = match.sourceEnd ?? match.segments[0]?.sourceEnd;
+                  const isPreviewPlaying = Boolean(match.preview && playingPreviewUrl === match.preview);
+
+                  return (
+                    <div
+                      key={matchKey(match, absIdx)}
+                      className={`check-match-row ${danger ? 'is-danger' : 'is-warning'} ${isSelected ? 'is-selected' : ''}`}
+                      onClick={() => setSelectedMatchIdx(absIdx)}
+                    >
+                      <div className="check-match-top">
+                        <span className="check-match-rank">#{absIdx + 1}</span>
+                        {match.artwork && (
+                          <img
+                            src={match.artwork}
+                            alt=""
+                            className="check-match-art"
+                            loading="lazy"
+                          />
+                        )}
+                        <div className="check-match-info">
+                          <div className="check-match-title-line">
+                            {primaryUrl ? (
+                              <a
+                                href={primaryUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="check-match-link"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <span className="check-match-title">{match.title}</span>
+                                {artistsText && <span className="check-match-artists"> — {artistsText}</span>}
+                                <ExternalLink size={10} className="check-match-ext" />
+                              </a>
+                            ) : (
+                              <span className="check-match-heading">
+                                <span className="check-match-title">{match.title}</span>
+                                {artistsText && <span className="check-match-artists"> — {artistsText}</span>}
+                              </span>
+                            )}
+                          </div>
+                          <div className="check-match-meta">
+                            <span>
+                              {formatRange(match.start, match.end)}
+                              {srcStart !== undefined && srcEnd !== undefined
+                                ? ` ↔ ${formatRange(srcStart, srcEnd)}`
+                                : ''}
+                            </span>
+                            {metaParts.length > 0 && (
+                              <span className="check-match-rights"> · {metaParts.join(' · ')}</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <Badge variant={danger ? 'danger' : 'warning'} className="check-match-badge">
+                          {match.score != null ? `${Math.round(match.score)}%` : 'COVER'}
+                        </Badge>
+                      </div>
+
+                      <div className="check-match-bottom">
+                        <div className="check-match-links">
+                          {match.preview && (
+                            <button
+                              type="button"
+                              className={`check-chip-btn ${isPreviewPlaying ? 'is-active' : ''}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedMatchIdx(absIdx);
+                                toggleMatchPreview(match.preview!);
+                              }}
+                            >
+                              {isPreviewPlaying ? <Square size={9} /> : <Play size={9} />}
+                              <span>PREVIEW</span>
+                            </button>
+                          )}
+                          {match.links?.spotify && (
+                            <a
+                              href={match.links.spotify}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="check-chip-btn"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span>SPOTIFY</span>
+                              <ExternalLink size={9} />
+                            </a>
+                          )}
+                          {match.links?.apple && (
+                            <a
+                              href={match.links.apple}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="check-chip-btn"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span>APPLE</span>
+                              <ExternalLink size={9} />
+                            </a>
+                          )}
+                          {match.links?.deezer && (
+                            <a
+                              href={match.links.deezer}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="check-chip-btn"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span>DEEZER</span>
+                              <ExternalLink size={9} />
+                            </a>
+                          )}
+                          {match.links?.youtube && (
+                            <a
+                              href={match.links.youtube}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="check-chip-btn"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span>YOUTUBE</span>
+                              <ExternalLink size={9} />
+                            </a>
+                          )}
+                        </div>
+
+                        {onEditSection ? (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            className="check-edit-btn"
+                            onClick={(e: React.MouseEvent) => {
+                              e.stopPropagation();
+                              stopPreview();
+                              onClose();
+                              onEditSection(song, { start: match.start, end: match.end });
+                            }}
+                          >
+                            <Sliders size={11} />
+                            <span>EDIT SECTION</span>
+                          </Button>
+                        ) : onSeek ? (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            className="check-edit-btn"
+                            onClick={(e: React.MouseEvent) => {
+                              e.stopPropagation();
+                              stopPreview();
+                              onSeek(match.start, match.end);
+                              onClose();
+                            }}
+                          >
+                            <Sliders size={11} />
+                            <span>SELECT SECTION</span>
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {dirty && (
+              <div className="modal-footer-row check-actions-row">
+                <Button variant="ghost" size="sm" onClick={onClose}>
+                  CLOSE
+                </Button>
+                <Button variant="primary" size="sm" className="btn-solid" disabled={!isEnabled} onClick={() => void handleRun()}>
+                  <ShieldCheck size={12} />
+                  <span>{credits != null ? `CHECK EDITED MIX · ${credits} CR` : 'CHECK EDITED MIX'}</span>
+                </Button>
+              </div>
+            )}
+          </>
+        )}
+
+        <div className="check-footer">
+          Powered by ACRCloud · Reference check only, not legal advice.
+        </div>
+      </div>
+    </Modal>
+  );
 };
