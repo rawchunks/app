@@ -4,10 +4,8 @@ import { renderToString } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const identity = vi.hoisted(() => ({ evmAddress: `0x${'ab'.repeat(20)}`, userAddress: `0x${'ab'.repeat(20)}` as string | null }));
-vi.mock('../src/hooks/use-address', () => ({ useSelectedUserAddress: () => identity }));
-vi.mock('../src/lib/sdk', () => ({ sdk: { fetch: vi.fn() } }));
-vi.mock('../src/components/disclaimer', () => ({ DISCLAIMER_POLICY_VERSION: '1.0.0', DISCLAIMER_TYPE: 'ai_passthrough' }));
-import { useDisclaimerConsent } from '../src/hooks/use-disclaimer';
+vi.mock('@/hooks/use-address', () => ({ useSelectedUserAddress: () => identity }));
+import { useDisclaimerConsent } from '@/hooks/use-disclaimer';
 
 describe('consent belongs to the connected account pair', () => {
   beforeEach(() => {

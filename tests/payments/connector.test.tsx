@@ -21,7 +21,7 @@ vi.mock("thirdweb/extensions/erc20", async original => ({ ...await original<type
 vi.mock("thirdweb/react", () => ({ ConnectButton: (props: any) => { mock.button(props); return null; }, useActiveAccount: () => mock.account,
   useActiveWallet: () => null, useActiveWalletConnectionStatus: () => "disconnected", useConnectModal: () => ({ connect: mock.button, isConnecting: false }), useAutoConnect: mock.autoConnect }));
 vi.mock("thirdweb/wallets", () => ({ inAppWallet: (options?: any) => mock.inAppWallet(options), createWallet: (id: string) => mock.createWallet(id) }));
-vi.mock("@/contexts/Network", () => ({
+vi.mock("@/contexts/network", () => ({
   useChain: () => ({
     chains: mock.chains,
     evmChains: mock.chains.filter(chain => chain.namespace === "eip155"),
@@ -37,19 +37,19 @@ vi.mock("@/contexts/Network", () => ({
 vi.mock("@/hooks/use-address", () => ({ useSelectedUserAddress: () => ({ userAddress: mock.account?.address ?? null, disconnect: mock.disconnect }) }));
 vi.mock("@/hooks/use-profile", () => ({ useProfile: () => ({}) }));
 vi.mock("@/hooks/use-disclaimer", () => ({ useDisclaimerConsent: () => mock.consent }));
-vi.mock("@/components/disclaimer", () => ({ DISCLAIMER_POLICY_VERSION: "1.0.0", DisclaimerBody: (props: any) => { mock.disclaimerProps = props; return <button type="button" onClick={props.onCancel}>Cancel terms</button>; } }));
-vi.mock("@/components/profile-modal", () => ({ ProfileModal: () => null }));
-vi.mock("@/components/session", () => ({ FundingPanel: () => null }));
-vi.mock("@/components/network", () => ({ NetworkSelector: () => null }));
-vi.mock("@/components/guide/Tour", () => ({ useGuide: () => ({ activePage: "studio", startFlow: vi.fn() }) }));
-vi.mock("@/lib/gate", () => ({ useGate: () => ({ request: null, cancel: vi.fn(), complete: vi.fn() }), unsatisfiedStep: () => null, closeGate: vi.fn() }));
+vi.mock("@/components/auth/terms", () => ({ DisclaimerBody: (props: any) => { mock.disclaimerProps = props; return <button type="button" onClick={props.onCancel}>Cancel terms</button>; } }));
+vi.mock("@/components/creator/modal", () => ({ ProfileModal: () => null, subscribeProfileModal: () => () => {} }));
+vi.mock("@/components/creator/card", () => ({ CreatorCard: () => null }));
+vi.mock("@/components/guide/tour", () => ({ useGuide: () => ({ activePage: "studio", startFlow: vi.fn() }) }));
+vi.mock("@/lib/gate", () => ({ useGate: () => ({ request: null, step: null, cancel: vi.fn(), complete: vi.fn() }), unsatisfiedStep: () => null, closeGate: vi.fn() }));
 vi.mock("@/hooks/use-session", () => ({ useSession: () => ({ credits: { availableAtomics: "0", packs: [] }, creditsEnabled: false,
   creditsLoading: false, creditsError: null, session: { active: false, budgetRemaining: "0" } }) }));
-vi.mock("@/lib/connector", () => ({ thirdwebCustomTheme: {} }));
+vi.mock("@/lib/theme", () => ({ thirdwebTheme: {} }));
 
-import { AccountChip } from "@/components/account";
-import { approveTempoSession, getSmartAccountAdminWallet, prepareTempoTransaction } from "@/components/connector";
-import { getChainObject, setChainRegistry } from "@/lib/chains";
+import { AccountChip } from "@/components/auth/chip";
+import { approveTempoSession, prepareTempoTransaction } from "@/lib/evm/tempo";
+import { getSmartAccountAdminWallet } from "@/lib/evm/wallet";
+import { getChainObject, setChainRegistry } from "@/lib/chain/registry";
 import { getStoredOAuthProfile, rawchunksOAuthBridge, rewriteThirdwebOAuthUrl } from "@/lib/oauth";
 import { createSolanaBrowserWallet, isSolanaBrowserAccount } from "@/lib/svm/wallet";
 
@@ -355,7 +355,7 @@ test.each([
     expect(options.message.raw).toBeInstanceOf(Uint8Array);
     return signer.signMessage(options);
   });
-  const original = prepareContractCall({ contract: getContract({ client: (await import("@/lib/chains")).thirdwebClient,
+  const original = prepareContractCall({ contract: getContract({ client: (await import("@/lib/chain/client")).thirdwebClient,
     chain: input.chain, address: spender }), method, params } as any);
   const prepared = await prepareTempoTransaction(input, original);
   const decoded = decodeFunctionData({ abi: entryPoint06Abi, data: await encode(prepared.transaction) });

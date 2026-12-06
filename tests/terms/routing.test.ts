@@ -6,21 +6,30 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 const transport = vi.hoisted(() => {
   const fetch = vi.fn();
   vi.stubGlobal('fetch', fetch);
-  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => { }, removeItem: () => { } });
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} });
   return fetch;
 });
-vi.mock('../src/hooks/use-address', () => ({ useSelectedUserAddress: () => ({ evmAddress: `0x${'ab'.repeat(20)}`, userAddress: 'So11111111111111111111111111111111111111112' }) }));
-vi.mock('../src/components/disclaimer', () => ({ DISCLAIMER_POLICY_VERSION: '1.0.0', DISCLAIMER_TYPE: 'ai_passthrough' }));
-import { useDisclaimerConsent } from '../src/hooks/use-disclaimer';
+vi.mock('@/hooks/use-address', () => ({ useSelectedUserAddress: () => ({ evmAddress: `0x${'ab'.repeat(20)}`, userAddress: 'So11111111111111111111111111111111111111112' }) }));
+import { useDisclaimerConsent } from '@/hooks/use-disclaimer';
 
-afterAll(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+afterAll(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe('consent registration and lookup use the same database', () => {
-  it.each([200, 503])('reads Rawchunks consent and preserves HTTP %i results', async status => {
+  it.each([200, 503])('reads Rawchunks consent and preserves HTTP %i results', async (status) => {
     const urls: string[] = [];
     transport.mockImplementation(async (url: string) => {
       urls.push(url);
-      return new Response(JSON.stringify(status === 200 ? { consented: true, record: { policyVersion: '1.0.0' } } : { error: 'Consent database unavailable' }), { status, headers: { 'content-type': 'application/json' } });
+      return new Response(
+        JSON.stringify(
+          status === 200
+            ? { consented: true, record: { policyVersion: '1.0.0' } }
+            : { error: 'Consent database unavailable' },
+        ),
+        { status, headers: { 'content-type': 'application/json' } },
+      );
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     function State() {
@@ -30,7 +39,7 @@ describe('consent registration and lookup use the same database', () => {
     const render = () => renderToString(createElement(QueryClientProvider, { client }, createElement(State)));
     render();
     const query = client.getQueryCache().getAll()[0];
-    const pending = client.fetchQuery({ ...query.options, retry: false });
+    const pending = client.fetchQuery({ ...query.options, queryKey: query.queryKey, retry: false });
     if (status === 200) {
       await expect(pending).resolves.toMatchObject({ consented: true });
       expect(render()).toContain('accepted');
@@ -39,7 +48,9 @@ describe('consent registration and lookup use the same database', () => {
       expect(query.state.status).toBe('error');
     }
     expect(urls.length).toBeGreaterThan(0);
-    expect([...new Set(urls)]).toEqual([`https://api.rawchunks.space/api/user/consent/0x${'ab'.repeat(20)}?type=ai_passthrough&version=1.0.0`]);
+    expect([...new Set(urls)]).toEqual([
+      `https://api.rawchunks.space/api/user/consent/0x${'ab'.repeat(20)}?type=ai_passthrough&version=1.0.0`,
+    ]);
     client.clear();
   });
 });

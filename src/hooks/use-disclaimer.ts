@@ -1,18 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
 
-import { api } from "@/lib/api";
+import { api } from "@/lib/api/client";
 import { useSelectedUserAddress } from "@/hooks/use-address";
-import { DISCLAIMER_POLICY_VERSION, DISCLAIMER_TYPE } from "@/components/disclaimer";
+import { POLICY_TYPE, POLICY_VERSION } from "@/lib/terms";
 
 export function useDisclaimerConsent() {
   const { accountId, evmAddress, userAddress } = useSelectedUserAddress();
   const activeAddress = accountId ?? evmAddress?.toLowerCase() ?? userAddress ?? null;
 
   const query = useQuery({
-    queryKey: ["user-consent", activeAddress, DISCLAIMER_POLICY_VERSION],
+    queryKey: ["user-consent", activeAddress, POLICY_VERSION],
     queryFn: async () => {
       if (!activeAddress) return { consented: false, record: null };
-      const params = new URLSearchParams({ type: DISCLAIMER_TYPE, version: DISCLAIMER_POLICY_VERSION });
+      const params = new URLSearchParams({ type: POLICY_TYPE, version: POLICY_VERSION });
       const response = await api.fetch(`/api/user/consent/${encodeURIComponent(activeAddress)}?${params}`);
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Could not check consent (HTTP ${response.status}).`);

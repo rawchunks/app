@@ -1,4 +1,4 @@
-import { RAWCHUNKS_API_URL } from './api';
+import { API_URL } from './api/client';
 
 export type RawchunksOAuthProvider = 'google' | 'github' | 'discord' | 'x' | 'telegram';
 
@@ -79,7 +79,7 @@ export function rewriteThirdwebOAuthUrl(rawUrl?: string | URL): string | URL | u
   try {
     const parsed = new URL(str);
     const clientId = parsed.searchParams.get('clientId') || '';
-    const target = new URL(`${RAWCHUNKS_API_URL}/api/oauth/${provider}/start`);
+    const target = new URL(`${API_URL}/api/oauth/${provider}/start`);
     if (clientId) {
       target.searchParams.set('clientId', clientId);
     }
@@ -108,7 +108,7 @@ export function rawchunksOAuthBridge(): void {
 
   let expectedApiOrigin: string | null = null;
   try {
-    expectedApiOrigin = new URL(RAWCHUNKS_API_URL).origin;
+    expectedApiOrigin = new URL(API_URL).origin;
   } catch {
     expectedApiOrigin = null;
   }
