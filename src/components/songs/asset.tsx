@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   Trash2,
   Film,
+  ShieldCheck,
 } from 'lucide-react';
 import { Tooltip } from '../daw/tooltip';
 import { Popover } from '../popover';
@@ -42,6 +43,7 @@ export interface AssetProps {
   onToggleMenu?: () => void;
   onAddToAlbum?: (song: Song) => void;
   onDirectVideo?: (song: Song) => void;
+  onCheckOriginality?: (song: Song) => void;
   onDownload?: (song: Song) => void;
   onShare?: (song: Song) => void;
   onDelete?: (id: string) => void;
@@ -66,6 +68,7 @@ export const Asset: React.FC<AssetProps> = ({
   onToggleMenu,
   onAddToAlbum,
   onDirectVideo,
+  onCheckOriginality,
   onDownload,
   onShare,
   onDelete,
@@ -335,6 +338,17 @@ export const Asset: React.FC<AssetProps> = ({
                 >
                   <Film size={13} />
                   <span>{song.video ? 'VIDEO DIRECTOR ✓' : 'VIDEO DIRECTOR'}</span>
+                </button>
+              )}
+              {onCheckOriginality && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-menu-item"
+                  onClick={() => onCheckOriginality(song)}
+                >
+                  <ShieldCheck size={13} />
+                  <span>CHECK SIMILARITY</span>
                 </button>
               )}
               {onDownload && (
