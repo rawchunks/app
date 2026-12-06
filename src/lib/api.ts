@@ -138,6 +138,7 @@ const rawchunksTransport = new ComposeSDK({
   userAgent: "rawchunks-web",
   retry,
   storage: apiStorage,
+  fetch: (input, init) => globalThis.fetch(input, { credentials: "include", ...init }),
 });
 
 function withWalletScope<T extends { userAddress?: string | null; network?: string | null }>(event: T): T {
@@ -349,6 +350,7 @@ export type StreamFetchOptions = Omit<NonNullable<Parameters<ComposeSDK['fetch']
 
 export function streamOptions(billing: StreamBilling): StreamFetchOptions {
   const walletToken = billing.walletToken || creditContext?.authToken || null;
+  const signedSession = getSignedSessionToken(billing.account);
   return {
     key: billing.token,
     paymentMode: 'key',
@@ -358,6 +360,7 @@ export function streamOptions(billing: StreamBilling): StreamFetchOptions {
       'x-session-user-address': billing.account,
       'x-network-id': billing.network,
       ...(walletToken ? { 'x-wallet-auth-token': walletToken } : {}),
+      ...(signedSession ? { 'x-session-token': signedSession } : {}),
     },
   };
 }
