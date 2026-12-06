@@ -1,126 +1,14 @@
-import type { Account } from "thirdweb/wallets";
-import type { FacilitatorChain } from "@compose-market/sdk/chains";
-import { getSwigWalletAddress } from "@swig-wallet/kit";
-import { deriveSwigId, deriveSwigConfigAddress, deriveSwigWalletAddress, recoverEvmSecp256k1Pubkey, SWIG_AUTH_SIGN_MESSAGE } from "@/lib/svm/account";
-import { createSolanaRpcFromNetwork, fetchSwigAccount, readSvmTokenBalance, buildSelfFundedCreateSwigTransaction, buildUsdcFundedCreateSwigTransaction, SVM_ACTIVATION_MINIMUM_LAMPORTS } from "@/lib/svm/swig";
-import { compose } from "@/lib/compose";
-
-/**
- * useSolanaSmartAccount — deterministic Solana Swig smart account per
- * Thirdweb smart-account admin signer.
- *
- * One Thirdweb admin signer ↔ one Solana smart account, forever.
- *
- * This hook mirrors the EVM pattern for in-app smart accounts:
- *   EVM:  useActiveAccount() → smart account address (instant, client-side)
- *   SVM:  this hook → wallet PDA address (instant, client-side)
- *
- * External browser wallets (EOAs) connect directly without a separate admin
- * signer and therefore do not derive a Solana Swig smart account.
- */
-
-import { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useActiveAccount, useActiveWallet, useAdminWallet } from "thirdweb/react";
 import { useChain } from "@/contexts/network";
-import { isEvmNetwork, isTestnet } from "@/lib/chains";
-import { clearSwigCreated, getSmartAccountAdminWallet, readCachedAccount, readSwigCreated, writeSwigCreated, type SmartAccountAdminWallet } from "@/lib/cache";
-
-export { getSmartAccountAdminWallet, type SmartAccountAdminWallet };
-
-export interface SolanaActivationResult {
-  signature: string;
-  confirmed: boolean;
-  reimbursementLamports: bigint;
-}
-
-const activationDependencies = {
-  rpc: createSolanaRpcFromNetwork,
-  config: deriveSwigConfigAddress,
-  deriveWallet: deriveSwigWalletAddress,
-  fetch: fetchSwigAccount,
-  wallet: getSwigWalletAddress,
-  balance: readSvmTokenBalance,
-  pubkey: recoverEvmSecp256k1Pubkey,
-  selfFunded: buildSelfFundedCreateSwigTransaction,
-  usdcFunded: buildUsdcFundedCreateSwigTransaction,
-  feePayer: () => compose.svm.feePayer(),
-  relay: (input: Parameters<typeof compose.svm.relay>[0]) => compose.svm.relay(input),
-};
-
-export function createActivationService(deps = activationDependencies) {
-  const pending = new Map<string, Promise<SolanaActivationResult | null>>();
-  return function activate(input: {
-    chain: FacilitatorChain;
-    signer: Account;
-    walletAddress: string;
-    assertCurrent: () => void;
-    onFunding?: (balance: bigint) => void;
-  }): Promise<SolanaActivationResult | null> {
-    const { chain, signer, walletAddress, assertCurrent } = input;
-    assertCurrent();
-    const key = `${signer.address.toLowerCase()}:${chain.network}:${chain.rpcUrl}:${chain.assetAddress}:${walletAddress}`;
-    const existingPromise = pending.get(key);
-    if (existingPromise) return existingPromise.then(result => { assertCurrent(); return result; });
-
-    const operation = (async () => {
-      const rpc = deps.rpc(chain.network, chain.rpcUrl);
-      const config = await deps.config(signer.address);
-      assertCurrent();
-      const derivedWallet = await deps.deriveWallet(signer.address);
-      assertCurrent();
-      if (derivedWallet !== walletAddress) throw new Error("Derived Swig wallet does not match the selected Solana address");
-      const verify = async (swig: NonNullable<Awaited<ReturnType<typeof fetchSwigAccount>>>) => {
-        if (await deps.wallet(swig) !== walletAddress) throw new Error("Swig wallet does not match the selected Solana address");
-        if (!swig.findRolesBySecp256k1SignerAddress(signer.address).length) throw new Error("The admin signer has no role on the Swig account");
-      };
-      const swig = await deps.fetch(rpc, config);
-      assertCurrent();
-      if (swig) { await verify(swig); assertCurrent(); return null; }
-
-      const balance = (await rpc.getBalance(walletAddress as any).send()).value;
-      assertCurrent();
-      input.onFunding?.(balance);
-      const useUsdc = balance < SVM_ACTIVATION_MINIMUM_LAMPORTS && !isTestnet(chain);
-      const availableUsdc = useUsdc ? await deps.balance({ owner: walletAddress as any, mint: chain.assetAddress, rpc }) : 0n;
-      assertCurrent();
-      if (balance < SVM_ACTIVATION_MINIMUM_LAMPORTS && availableUsdc === 0n) {
-        throw new Error(`Fund Solana account ${walletAddress} with at least 0.05 SOL before activation`);
-      }
-      const { feePayer } = await deps.feePayer();
-      assertCurrent();
-      const signature = await signer.signMessage({ message: SWIG_AUTH_SIGN_MESSAGE });
-      assertCurrent();
-      const evmPubkey = await deps.pubkey(signature, SWIG_AUTH_SIGN_MESSAGE);
-      assertCurrent();
-      const signMessage = async (message: Uint8Array) => {
-        assertCurrent();
-        const signed = await signer.signMessage({ message: { raw: message } });
-        assertCurrent();
-        return signed;
-      };
-      const args = { swigId: deriveSwigId(signer.address), evmPubkey, feePayer: feePayer as any, usdcMint: chain.assetAddress, rpc, signMessage };
-      const activation = useUsdc
-        ? await deps.usdcFunded({ ...args, availableUsdc, network: chain.network })
-        : await deps.selfFunded(args);
-      assertCurrent();
-      const relayed = await deps.relay({ unsignedTransaction: activation.unsignedTransaction, network: chain.network });
-      assertCurrent();
-      if (!relayed.confirmed) throw new Error("Solana activation is awaiting confirmation");
-      const created = await deps.fetch(rpc, config);
-      assertCurrent();
-      if (!created) throw new Error("Solana account creation relayed but Swig account was not found");
-      await verify(created);
-      assertCurrent();
-      return { ...relayed, reimbursementLamports: activation.reimbursementLamports };
-    })();
-    pending.set(key, operation);
-    void operation.finally(() => { if (pending.get(key) === operation) pending.delete(key); }).catch(() => undefined);
-    return operation;
-  };
-}
-
-export const activateSolanaAccount = createActivationService();
+import { useScopeGuard } from "@/hooks/use-guard";
+import { isEvmNetwork } from "@/lib/chain/registry";
+import { getSmartAccountAdminWallet } from "@/lib/evm/wallet";
+import { clearSwigCreated, readCachedAccount, readSwigCreated, writeSwigCreated } from "@/lib/storage/account";
+import { deriveSwigConfigAddress, deriveSwigWalletAddress } from "@/lib/svm/account";
+import { activateSolanaAccount, type SolanaActivationResult } from "@/lib/svm/activate";
+import { createSolanaRpcFromNetwork, fetchSwigAccount, SVM_ACTIVATION_MINIMUM_LAMPORTS } from "@/lib/svm/swig";
 
 const ACTIVATION_POLL_MS = 5_000;
 
@@ -148,11 +36,8 @@ export function useSolanaSmartAccount() {
       : null);
   const [creation, setCreation] = useState<{ key: string; generation: number; pending: boolean; error: string | null }>({ key: "", generation: 0, pending: false, error: null });
   const scopeKey = `${adminAddress}:${paymentNetwork}:${selectedChain?.rpcUrl}:${selectedChain?.assetAddress}`;
-  const current = useRef({ key: scopeKey, generation: 0 });
-  if (current.current.key !== scopeKey) current.current = { key: scopeKey, generation: current.current.generation + 1 };
-  const generation = current.current.generation;
-  const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const guard = useScopeGuard(scopeKey);
+  const { generation } = guard;
 
   useEffect(() => {
     if (!adminAddress) { setDerived(null); return; }
@@ -191,9 +76,7 @@ export function useSolanaSmartAccount() {
     if (!swigAddress) throw new Error("Solana account address is still resolving");
     if (!selectedChain || !paymentNetwork || isEvmNetwork(paymentNetwork)) throw new Error("Select a configured Solana network before activation");
     const assertCurrent = () => {
-      if (!mounted.current || current.current.generation !== generation || current.current.key !== scopeKey || adminWallet?.getAccount()?.address !== adminAddress) {
-        throw new Error("The signer or selected network changed; retry the operation");
-      }
+      guard.assertCurrent(() => adminWallet?.getAccount()?.address === adminAddress);
     };
     assertCurrent();
     setCreation({ key: scopeKey, generation, pending: true, error: null });
@@ -205,12 +88,12 @@ export function useSolanaSmartAccount() {
       assertCurrent();
       return result;
     } catch (cause) {
-      if (mounted.current && current.current.generation === generation) setCreation({ key: scopeKey, generation, pending: false, error: cause instanceof Error ? cause.message : String(cause) });
+      if (guard.isCurrent(generation, scopeKey)) setCreation({ key: scopeKey, generation, pending: false, error: cause instanceof Error ? cause.message : String(cause) });
       throw cause;
     } finally {
-      if (mounted.current && current.current.generation === generation) setCreation(value => ({ ...value, pending: false }));
+      if (guard.isCurrent(generation, scopeKey)) setCreation(value => ({ ...value, pending: false }));
     }
-  }, [signer, adminAddress, swigAddress, selectedChain, paymentNetwork, scopeKey, generation, adminWallet, status.refetch]);
+  }, [signer, adminAddress, swigAddress, selectedChain, paymentNetwork, scopeKey, generation, guard, adminWallet, status.refetch]);
 
   const isActivated = status.data?.activated ?? cachedActivated;
 

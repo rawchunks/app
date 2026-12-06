@@ -5,6 +5,7 @@ import {
   getTransactionEncoder,
   type SignatureBytes,
 } from "@solana/kit";
+import { hexToBytes } from "viem";
 import type { Account, Wallet } from "thirdweb/wallets";
 import type { Chain } from "thirdweb/chains";
 
@@ -225,15 +226,6 @@ function bytesToHex(bytes: Uint8Array): `0x${string}` {
   return hex as `0x${string}`;
 }
 
-function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.startsWith("0x") ? hex.slice(2) : hex;
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i += 1) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
-
 function toMessageBytes(message: string | { raw: string | Uint8Array }): Uint8Array {
   if (typeof message === "string") {
     return new TextEncoder().encode(message);
@@ -243,7 +235,7 @@ function toMessageBytes(message: string | { raw: string | Uint8Array }): Uint8Ar
   }
   if (typeof message.raw === "string") {
     return message.raw.startsWith("0x")
-      ? hexToBytes(message.raw)
+      ? hexToBytes(message.raw as `0x${string}`)
       : new TextEncoder().encode(message.raw);
   }
   throw new Error("Unsupported Solana signMessage payload");

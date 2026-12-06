@@ -52,7 +52,7 @@ import {
     type SigningFn,
 } from "@swig-wallet/kit";
 import type { NetworkId } from "@compose-market/sdk/chains";
-import { isSolanaNetwork, isTestnet } from "@/lib/chains";
+import { isSolanaNetwork, isTestnet } from "@/lib/chain/registry";
 import { buildMainnetUsdcToSolRoute } from "@/lib/svm/jupiter";
 
 /**

@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { address } from '../node_modules/@solana/kit/dist/index.node.mjs';
+import { address } from '@solana/kit';
 import { createSolanaRpcFromNetwork, fetchSwigAccount } from '../src/lib/svm/swig';
 
 const config = address('So11111111111111111111111111111111111111112');

@@ -2,17 +2,20 @@ import { useSyncExternalStore } from 'react';
 import * as thirdwebReact from 'thirdweb/react';
 import { useActiveAccount, useAdminWallet } from 'thirdweb/react';
 import type { Account } from 'thirdweb/wallets';
-import { prepareTempoTransaction } from '../components/connector';
 import { prepareContractCall, readContract, sendTransaction, simulateTransaction, waitForReceipt, type PreparedTransaction } from 'thirdweb';
 import { parseEventLogs } from 'viem';
 import { useSelectedUserAddress } from './use-address';
-import { getSmartAccountAdminWallet, setStorageItemWithEviction } from '../lib/cache';
-import { getEvmChainObject, isEvmNetwork, getNetworkRpcUrl, thirdwebClient, usdcToWei } from '../lib/chains';
-import { getFactoryContract, getRemixContract, requireEvmDeployment } from '../lib/contracts';
-import { fetchSolanaFactoryConfig, fetchSolanaSong, relaySolanaMintSong, relaySolanaRemixSong, requireSolanaDeployment } from '../lib/programs';
-import { uploadSongMetadata } from '../lib/pinata';
+import { getSmartAccountAdminWallet } from '../lib/evm/wallet';
+import { prepareEvmTransaction } from '../lib/evm/execute';
+import { write as writeStorage } from '../lib/storage/quota';
+import { thirdwebClient } from '../lib/chain/client';
+import { getEvmChainObject, isEvmNetwork, getNetworkRpcUrl } from '../lib/chain/registry';
+import { usdcToWei } from '../lib/format';
+import { getFactoryContract, getRemixContract, requireEvmDeployment } from '../lib/evm/contracts';
+import { fetchSolanaFactoryConfig, fetchSolanaSong, relaySolanaMintSong, relaySolanaRemixSong, requireSolanaDeployment } from '../lib/svm/programs';
+import { uploadSongMetadata } from '../lib/api/ipfs';
 import { mintSong, type Mint } from '../lib/mint';
-import { api } from '../lib/api';
+import { api } from '../lib/api/client';
 import { store } from '../lib/store';
 import type { Song } from '../lib/schema';
 import type { SolanaNetworkId } from '@compose-market/sdk/chains';
@@ -72,7 +75,7 @@ export function useMint() {
       const next: Mint = mint.submitted && !mint.hash && !mint.id
         ? { ...mint, submittedAt: mint.submittedAt ?? Date.now() }
         : { ...mint, submittedAt: undefined };
-      setStorageItemWithEviction(localStorage, key, JSON.stringify(next));
+      writeStorage(localStorage, key, JSON.stringify(next));
     };
     let solana: ReturnType<typeof captureSolanaOperation> | null = null;
     let originalSongId = 0n;
@@ -194,15 +197,13 @@ export function useMint() {
           transaction = originalSongId
             ? prepareContractCall({ contract: getRemixContract(thirdwebClient, contract.chain), method: 'remixSong', params: [originalSongId, { licenseAmount: 0n, licensePrice: 0n, streamPrice: usdcToWei(song.stream_price) }, `ipfs://${mint.cid}`] })
             : prepareContractCall({ contract, method: 'mintSong', params: [BigInt(song.licenses), usdcToWei(song.license_price), usdcToWei(song.stream_price), true, `ipfs://${mint.cid}`] });
-          if (contract.chain.id === 42431 && adminWallet) {
-            const admin = adminWallet.getAccount();
-            if (!admin) throw new Error('The admin signer is not ready');
-            const prepared = await prepareTempoTransaction({ chain: contract.chain, admin, adminWallet,
-              accountAddress: account.address, assertCurrent }, transaction);
-            transaction = prepared.transaction;
-            sender = prepared.account;
-          }
-          await simulateTransaction({ account: sender!, transaction });
+          const prepared = await prepareEvmTransaction(
+            { chain: contract.chain, account, adminWallet, assertCurrent },
+            transaction,
+          );
+          transaction = prepared.transaction;
+          sender = prepared.account;
+          await simulateTransaction({ account: sender, transaction });
           assertCurrent();
           return;
         }

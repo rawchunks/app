@@ -2,26 +2,24 @@ import { useRef, useState } from 'react';
 import { useQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import * as thirdwebReact from 'thirdweb/react';
 import { useActiveAccount, useAdminWallet } from 'thirdweb/react';
-import { readContract, simulateTransaction, sendAndConfirmTransaction, type PreparedTransaction } from 'thirdweb';
-import { prepareTempoTransaction, type Confirmation, type Order } from '../components/connector';
+import { readContract, type PreparedTransaction } from 'thirdweb';
+import type { Confirmation, Order } from '@/components/checkout/rail';
 import { toast } from 'sonner';
 import type { SolanaNetworkId } from '@compose-market/sdk/chains';
 import { useSelectedUserAddress } from './use-address';
-import {
-  canonicalAddress,
-  getSmartAccountAdminWallet,
-  readTimedCache,
-  writeTimedCache,
-} from '../lib/cache';
-import * as chainUtils from '../lib/chains';
-const { thirdwebClient, isEvmNetwork, getEvmChainObject, getNetworkRpcUrl } = chainUtils;
-import { buyLicense, getFactoryContract, requireEvmDeployment } from '../lib/contracts';
-import { fetchSolanaHasLicense, fetchSolanaSong, relaySolanaBuyLicense, requireSolanaDeployment } from '../lib/programs';
+import { canonical } from '../lib/address';
+import { getSmartAccountAdminWallet } from '../lib/evm/wallet';
+import { executeEvmTransaction } from '../lib/evm/execute';
+import { readTimed, writeTimed } from '../lib/storage/quota';
+import { thirdwebClient } from '../lib/chain/client';
+import { getNetworkMode } from '../lib/chain/config';
+import { getEvmChainObject, getNetworkRpcUrl, isEvmNetwork, isMainnet } from '../lib/chain/registry';
+import { buyLicense, getFactoryContract, requireEvmDeployment } from '../lib/evm/contracts';
+import { fetchSolanaHasLicense, fetchSolanaSong, relaySolanaBuyLicense, requireSolanaDeployment } from '../lib/svm/programs';
 import { creditsApi } from '../lib/credits';
-import { api } from '../lib/api';
-import { store } from '../lib/store';
-import { fetchFromIpfs } from '../lib/pinata';
-import { licenseSales } from '../lib/versions';
+import { api } from '../lib/api/client';
+import { fetchFromIpfs } from '../lib/api/ipfs';
+import { licenseSales } from '../lib/earnings';
 import type { Song } from '../lib/schema';
 
 const LICENSE_STALE_MS = 5 * 60_000;
@@ -47,12 +45,12 @@ const licenseKey = (song: Song, evmAddress: string | null, svmAddress: string | 
   song.network,
   song.chain_song_id,
   song.metadata_cid,
-  evmAddress ? canonicalAddress(evmAddress) : null,
+  evmAddress ? canonical(evmAddress) : null,
   svmAddress,
 ];
 
 function licenseStorageKey(song: Song, evmAddress: string | null, svmAddress: string | null): string {
-  return `lic:${song.id}:${song.network ?? ''}:${song.chain_song_id ?? ''}:${evmAddress ? canonicalAddress(evmAddress) : ''}:${svmAddress ?? ''}`;
+  return `lic:${song.id}:${song.network ?? ''}:${song.chain_song_id ?? ''}:${evmAddress ? canonical(evmAddress) : ''}:${svmAddress ?? ''}`;
 }
 
 function readCachedLicense(
@@ -60,7 +58,7 @@ function readCachedLicense(
   evmAddress: string | null,
   svmAddress: string | null,
 ): { data: LicenseReadResult; updatedAt: number } | null {
-  const entry = readTimedCache<SerializedLicenseRead>(licenseStorageKey(song, evmAddress, svmAddress));
+  const entry = readTimed<SerializedLicenseRead>(licenseStorageKey(song, evmAddress, svmAddress));
   if (!entry) return null;
   try {
     return {
@@ -83,7 +81,7 @@ function writeCachedLicense(
   svmAddress: string | null,
   result: LicenseReadResult,
 ): void {
-  writeTimedCache<SerializedLicenseRead>(licenseStorageKey(song, evmAddress, svmAddress), {
+  writeTimed<SerializedLicenseRead>(licenseStorageKey(song, evmAddress, svmAddress), {
     owned: result.owned,
     price: result.price.toString(),
     remaining: result.remaining.toString(),
@@ -277,11 +275,7 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     catch (error) { salesError = error instanceof Error ? error : new Error('Could not read license sales'); }
   }
 
-  let testnetMode = true;
-  try {
-    const mode = typeof chainUtils.getNetworkMode === 'function' ? chainUtils.getNetworkMode() : 'testnet';
-    testnetMode = mode === 'testnet' && (typeof chainUtils.isMainnet === 'function' ? !chainUtils.isMainnet(song.network) : true);
-  } catch { /* Partial unit test mocks of chains omit mode helpers. */ }
+  const testnetMode = getNetworkMode() === 'testnet' && !isMainnet(song.network);
 
   const executeOnChainPurchase = async (
     price: bigint,
@@ -294,23 +288,8 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
       if (!chain) throw new Error('The song network is unavailable');
       await requireEvmDeployment(chain, ['Factory', 'Remix', 'Royalties']);
       assertCurrent();
-      const execute = async (transaction: PreparedTransaction<any>) => {
-        assertCurrent();
-        let prepared = { account, transaction };
-        if (chain.id === 42431 && adminWallet) {
-          const admin = adminWallet.getAccount();
-          if (!admin) throw new Error('The admin signer is not ready');
-          prepared = await prepareTempoTransaction({
-            chain, admin, adminWallet,
-            accountAddress: account.address, assertCurrent
-          }, transaction);
-        }
-        await simulateTransaction(prepared);
-        assertCurrent();
-        const receipt = await sendAndConfirmTransaction(prepared);
-        assertCurrent();
-        return receipt;
-      };
+      const execute = (transaction: PreparedTransaction<any>) =>
+        executeEvmTransaction({ chain, account, adminWallet, assertCurrent }, transaction);
       await buyLicense({
         client: thirdwebClient,
         chain,
@@ -353,7 +332,14 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
         if (res.ok) {
           const created = await res.json();
           if (created && typeof created.id === 'string') {
-            store.addSong(created);
+            const canon = canonical(userAddress);
+            if (canon) {
+              queryClient.setQueriesData<Song[]>(
+                { queryKey: ['songs', 'creator', canon] },
+                (prev) => (Array.isArray(prev) ? [created, ...prev.filter((s) => s.id !== created.id)] : prev),
+              );
+            }
+            void queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] });
           }
         }
       } catch {
@@ -471,7 +457,14 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
       const response = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}/remix`, { method: 'POST', userAddress });
       const created = await response.json();
       if (!response.ok) throw new Error(created.error || 'Could not open a remix');
-      store.addSong(created);
+      const canon = canonical(userAddress);
+      if (canon) {
+        queryClient.setQueriesData<Song[]>(
+          { queryKey: ['songs', 'creator', canon] },
+          (prev) => (Array.isArray(prev) ? [created, ...prev.filter((s) => s.id !== created.id)] : prev),
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] });
       onEditSong(created);
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Could not open a remix'); }
     finally { setPending(false); }

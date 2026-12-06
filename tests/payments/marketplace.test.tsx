@@ -17,23 +17,24 @@ vi.mock("thirdweb/react", () => ({ useActiveAccount: () => ({ address: mock.smar
 vi.mock("thirdweb", async original => ({ ...await original<typeof import("thirdweb")>(),
   readContract: mock.contractRead, simulateTransaction: mock.simulate, sendAndConfirmTransaction: mock.send,
   sendTransaction: mock.sendTransaction, waitForReceipt: mock.receipt }));
-vi.mock("@/components/connector", () => ({ prepareTempoTransaction: mock.tempo }));
+vi.mock("@/lib/evm/tempo", () => ({ prepareTempoTransaction: mock.tempo }));
 vi.mock("@/hooks/use-address", () => ({ useSelectedUserAddress: () => ({ userAddress: mock.wallet, svmAddress: mock.wallet,
   evmAddress: mock.smart, paymentNetwork: mock.network, captureSolanaOperation: mock.capture, assertCurrent: mock.guard }) }));
-vi.mock("@/lib/chains", () => ({ isEvmNetwork: (network: string) => network.startsWith("eip155:"),
+vi.mock("@/lib/chain/client", () => ({ thirdwebClient: { clientId: "test" } }));
+vi.mock("@/lib/chain/registry", () => ({ isEvmNetwork: (network: string) => network.startsWith("eip155:"),
   isMainnet: (network?: string) => network ? (network === "eip155:8453" || network === "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp") : false,
   isTestnet: (network?: string) => network ? (network !== "eip155:8453" && network !== "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp") : true,
-  getEvmChainObject: () => ({ id: 42431, rpc: "https://rpc.test" }), thirdwebClient: { clientId: "test" },
-  getNetworkRpcUrl: () => "https://rpc.test", usdcToWei: (amount: number) => BigInt(amount * 1_000_000) }));
-vi.mock("@/lib/contracts", async original => ({ ...await original<typeof import("@/lib/contracts")>(), requireEvmDeployment: vi.fn() }));
-vi.mock("@/lib/programs", () => ({ requireSolanaDeployment: mock.deployment,
+  getEvmChainObject: () => ({ id: 42431, rpc: "https://rpc.test" }),
+  getNetworkRpcUrl: () => "https://rpc.test" }));
+vi.mock("@/lib/evm/contracts", async original => ({ ...await original<typeof import("@/lib/evm/contracts")>(), requireEvmDeployment: vi.fn() }));
+vi.mock("@/lib/svm/programs", () => ({ requireSolanaDeployment: mock.deployment,
   relaySolanaMintSong: mock.mint, relaySolanaRemixSong: mock.remix, relaySolanaBuyLicense: mock.buy,
   fetchSolanaFactoryConfig: async () => ({ totalSongs: mock.minted ? 1n : 0n }),
   fetchSolanaSong: async () => { const song = mock.songs.get("song"); return { creator: mock.wallet, metadataUri: "ipfs://cid",
     isRemix: Boolean(song.source || song.is_remix), parentSongId: (song.source || song.is_remix) ? 7n : 0n }; }, fetchSolanaHasLicense: vi.fn() }));
-vi.mock("@/lib/pinata", () => ({ uploadSongMetadata: async () => "cid", fetchFromIpfs: vi.fn() }));
-vi.mock("@/lib/store", () => ({ store: { updateSong: vi.fn(), addSong: vi.fn() } }));
-vi.mock("@/lib/api", () => ({ api: { fetch: async (path: string, input: any) => {
+vi.mock("@/lib/api/ipfs", () => ({ uploadSongMetadata: async () => "cid", fetchFromIpfs: vi.fn() }));
+vi.mock("@/lib/store", () => ({ store: { updateSong: vi.fn() } }));
+vi.mock("@/lib/api/client", () => ({ api: { fetch: async (path: string, input: any) => {
   const id = path.split("/").at(-1)!;
   const song = mock.songs.get(id);
   if (input?.method === "PATCH") { const updated = { ...song, ...JSON.parse(input.body) }; mock.songs.set(id, updated); return new Response(JSON.stringify(updated)); }

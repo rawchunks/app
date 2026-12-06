@@ -1,7 +1,6 @@
 import { expect, test, vi } from "vitest";
-import { createActivationService } from "@/hooks/use-svm";
+import { createActivationService } from "@/lib/svm/activate";
 
-vi.mock("@/lib/sdk", () => ({ sdk: { svm: { feePayer: vi.fn(), relay: vi.fn() } } }));
 const DEVNET = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
 const SOLANA_MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const ADMIN = "0x1111111111111111111111111111111111111111";

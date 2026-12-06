@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { getAddressEncoder } from '../node_modules/@solana/kit/dist/index.node.mjs';
-import { decodeSongAccount, decodeLicenseRecordAccount, decodeRemixConfigAccount, buildSolanaBuyLicenseInstruction, buildSolanaRemixSongInstruction, buildSolanaConsumeLicenseInstruction, buildSolanaDistributeLicensePaymentInstruction } from '../src/lib/programs';
+import { address, getAddressEncoder } from '@solana/kit';
+import { decodeSongAccount, decodeLicenseRecordAccount, decodeRemixConfigAccount, buildSolanaBuyLicenseInstruction, buildSolanaRemixSongInstruction, buildSolanaConsumeLicenseInstruction, buildSolanaDistributeLicensePaymentInstruction } from '../src/lib/svm/programs';
 
-const user = 'So11111111111111111111111111111111111111112';
-const factory = 'EPKxVRtMaZbnoPgtpycYhXX7EGM3PzyCM36upmwJyenD';
-const royalties = 'Gs7HCcMXgqfdQFyGdfggEsNTASiobu1T69kZJUXcRtWv';
-const remix = '5miVCjgcGe85EKRjTNSc8rbcd8pF64GUDHPNtFqzEtHr';
+const user = address('So11111111111111111111111111111111111111112');
+const factory = address('EPKxVRtMaZbnoPgtpycYhXX7EGM3PzyCM36upmwJyenD');
+const royalties = address('Gs7HCcMXgqfdQFyGdfggEsNTASiobu1T69kZJUXcRtWv');
+const remix = address('5miVCjgcGe85EKRjTNSc8rbcd8pF64GUDHPNtFqzEtHr');
 const encoder = getAddressEncoder();
 
 describe('program account layouts', () => {
