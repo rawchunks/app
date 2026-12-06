@@ -6,11 +6,12 @@ import { Glitch } from '../components/glitch';
 import { Button } from '../components/button';
 import { Badge } from '../components/badge';
 import { Modal } from '../components/modal';
-import { Song, Task } from '../lib/schema';
-import { useDawStore, TrackType, type Take, type LyricsAlignment } from '../lib/daw/store';
+import { Scope, Song, Task } from '../lib/schema';
+import { useDawStore, isMasterLocallyModified, TrackType, type Take, type LyricsAlignment } from '../lib/daw/store';
 import { collapseWhitespace, fetchEditorLyrics, syncEditorLyrics } from '../lib/lyrics';
 import { dawEngine } from '../lib/daw/engine';
 import { useOptions } from '../hooks/use-options';
+import { useCheck } from '../hooks/use-check';
 import { useSelectedUserAddress } from '../hooks/use-address';
 import { openGate } from '@/lib/gate';
 import { AccountChip } from '../components/account';
@@ -19,6 +20,7 @@ import { Board } from '../components/daw/board';
 import { Toolbox, ManualToolTab } from '../components/daw/toolbox';
 import { Studio } from '../components/daw/studio';
 import { Tooltip } from '../components/daw/tooltip';
+import { Report } from '../components/songs/check';
 import { ArrowLeft, Play, Pause, Square, SkipBack, Repeat, Keyboard } from 'lucide-react';
 import {
   dispatchDawShortcut,
@@ -366,8 +368,13 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     return 'toolbox';
   });
 
-  // Keyboard Shortcuts Sheet Modal
+  // Keyboard Shortcuts & Originality Check Modals
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isCheckModalOpen, setIsCheckModalOpen] = useState(false);
+  const [isRenderingCheckAudio, setIsRenderingCheckAudio] = useState(false);
+  const checkState = useCheck(song.id, true, song.creator);
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const prevSongUrlRef = useRef<string>(song.url);
 
   // Store-backed Undo / Redo & Segment Clipboard (engine-synchronized)
   const canUndo = useDawStore((s) => s.past.length > 0);
@@ -465,12 +472,34 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const options = useOptions();
   const editing = options.data?.editing;
   const [parameters, setParameters] = useState<Record<string, string | number | string[]>>({});
+
   useEffect(() => {
-    const action = editing?.tasks.find(action => action.id === task);
-    if (action?.modes.length && (!userSelectedQualityRef.current || !action.modes.includes(selectedQuality))) {
-      setSelectedQuality(action.modes[0]);
+    if (prevSongUrlRef.current && prevSongUrlRef.current !== song.url) {
+      void queryClient.invalidateQueries({ queryKey: ['check', song.id] });
     }
-  }, [editing, task, selectedQuality]);
+    prevSongUrlRef.current = song.url;
+  }, [song.id, song.url, queryClient]);
+
+  const applyPendingSelection = useCallback(
+    (clearAfter = false) => {
+      const target = pendingSelectionRef.current;
+      if (!target) return;
+      const st = useDawStore.getState();
+      const totalDur = st.duration > 0 ? st.duration : song.duration || 60;
+      const clampedStart = Math.max(0, Math.min(totalDur, target.start));
+      const clampedEnd = Math.max(clampedStart + 0.1, Math.min(totalDur, target.end));
+      setSelection({
+        start: Number(clampedStart.toFixed(3)),
+        end: Number(clampedEnd.toFixed(3)),
+      });
+      dawEngine.seek(clampedStart);
+      setPlayhead(clampedStart, true);
+      if (clearAfter) {
+        pendingSelectionRef.current = null;
+      }
+    },
+    [song.duration, setSelection, setPlayhead],
+  );
   useEffect(() => {
     if (duration > 0) {
       const maxDur = editing?.duration.max ?? 300;
