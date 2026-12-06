@@ -2,7 +2,7 @@ import React from 'react';
 
 export interface Props {
   children: React.ReactNode;
-  variant?: 'primary' | 'secondary' | 'accent' | 'warning' | 'muted' | 'outline' | 'default';
+  variant?: 'primary' | 'secondary' | 'accent' | 'warning' | 'danger' | 'muted' | 'outline' | 'default';
   clickable?: boolean;
   active?: boolean;
   onClick?: () => void;
