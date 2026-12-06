@@ -369,4 +369,242 @@ describe('candidate placement', () => {
     expect(dawEngine.render).toHaveBeenCalledWith(['master', 'synth-strudel'], 20, true, 0);
     expect(useDawStore.getState().tracks.find(t => t.id === 'synth-strudel')?.solo).toBe(false);
   });
+
+  it('sends explicit audioOffset: 0 when merging a non-zero-start section in mergeTakes and mergeMasterEdits', async () => {
+    const { api: sdk } = await import('../src/lib/api.js');
+    vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncSectionEdits').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'render').mockResolvedValue(new Blob(['wav'], { type: 'audio/wav' }));
+
+    useDawStore.getState().initProject('song', 'Session', 30, 'master.wav');
+    const take: Take = {
+      id: 'edit-mid',
+      song_id: 'song',
+      stem_id: 'stm-master',
+      take_number: 2,
+      task: 'edit',
+      url: 'edit-mid.wav',
+      is_active: false,
+      editing_start: 10,
+      editing_end: 20,
+      provenance: { target: 'master', region: { start: 10, end: 20 }, outputDuration: 30 },
+    } as Take;
+    useDawStore.getState().setTakes([take]);
+    await useDawStore.getState().toggleTake('edit-mid');
+
+    const capturedPayloads: any[] = [];
+    const mergedTake = { ...take, id: 'take-merge-mid', task: 'merge', url: 'merged-mid.wav', is_active: true };
+    vi.spyOn(sdk, 'fetch').mockImplementation((async (url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/editing/source')) {
+        return { ok: true, json: async () => ({ url: 'https://r2.test/versions/slice.wav' }) } as any;
+      }
+      if (url === '/api/editing/activate') {
+        capturedPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+        return { ok: true, json: async () => ({ success: true, activeTakeId: mergedTake.id, take: mergedTake, versionState: 'merged' }) } as any;
+      }
+      if (url.startsWith('/api/editing/history/')) {
+        return { ok: true, json: async () => ({ stems: [], takes: [mergedTake], commits: [{ id: 'commit-mid', timeline_snapshot: { action: 'merge', activeTakeId: mergedTake.id, provenance: mergedTake.provenance } }] }) } as any;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as any);
+
+    await useDawStore.getState().mergeTakes(['edit-mid']);
+    expect(dawEngine.render).toHaveBeenCalledWith(['edit-mid'], 20, true, 10);
+    expect(capturedPayloads[0]?.composition).toMatchObject({
+      region: { start: 10, end: 20 },
+      audioOffset: 0,
+    });
+
+    // Single-section Master edit with non-zero region.start via mergeMasterEdits
+    useDawStore.getState().setSelection({ start: 12, end: 18 });
+    useDawStore.getState().updateSectionMixer({ volume: 0.7 });
+    await useDawStore.getState().mergeMasterEdits();
+    expect(dawEngine.render).toHaveBeenLastCalledWith(['master'], 18, true, 12);
+    expect(capturedPayloads[1]?.composition).toMatchObject({
+      region: { start: 12, end: 18 },
+      audioOffset: 0,
+    });
+  });
+
+  it('updates isolated stem waveforms via stemRefreshTasks after merge and disposes stale muted stem players', async () => {
+    const { api: sdk } = await import('../src/lib/api.js');
+    vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncSectionEdits').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => { });
+    const disposeSpy = vi.spyOn(dawEngine, 'disposeTrack').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'render').mockResolvedValue(new Blob(['wav'], { type: 'audio/wav' }));
+
+    useDawStore.getState().initProject('song', 'Session', 30, 'master-v1.wav');
+    useDawStore.getState().syncStems([
+      { id: 'stem-master-song', name: 'master', url: 'master-v1.wav', is_muted: false, is_solo: false, volume: 1, pan: 0 },
+      { id: 'stem-song-vocals', name: 'vocals', url: 'vocals-v1.wav', is_muted: true, is_solo: false, volume: 1, pan: 0 },
+      { id: 'stem-song-drums', name: 'drums', url: 'drums-v1.wav', is_muted: true, is_solo: false, volume: 1, pan: 0 },
+    ]);
+    expect(useDawStore.getState().tracks.find(t => t.id === 'stem-song-vocals')?.clips[0]?.url).toBe('vocals-v1.wav');
+
+    const take: Take = {
+      id: 'edit-refresh',
+      song_id: 'song',
+      stem_id: 'stem-master-song',
+      take_number: 2,
+      task: 'edit',
+      url: 'edit-refresh.wav',
+      is_active: false,
+      editing_start: 10,
+      editing_end: 20,
+      provenance: { target: 'master', region: { start: 10, end: 20 }, outputDuration: 30 },
+    } as Take;
+    useDawStore.getState().setTakes([take]);
+    await useDawStore.getState().toggleTake('edit-refresh');
+
+    const mergedTake = { ...take, id: 'take-merge-refresh', task: 'merge', url: 'master-v2.wav', is_active: true };
+    const refreshedStems = [
+      { id: 'stem-song-vocals', name: 'vocals', url: 'vocals-v2.wav', is_muted: true, is_solo: false, volume: 1, pan: 0 },
+      { id: 'stem-song-drums', name: 'drums', url: 'drums-v2.wav', is_muted: true, is_solo: false, volume: 1, pan: 0 },
+    ];
+    vi.spyOn(sdk, 'fetch').mockImplementation((async (url: string) => {
+      if (url.startsWith('/api/editing/source')) {
+        return { ok: true, json: async () => ({ url: 'https://r2.test/versions/slice.wav' }) } as any;
+      }
+      if (url === '/api/editing/activate') {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            activeTakeId: mergedTake.id,
+            take: mergedTake,
+            versionState: 'merged',
+            stemRefreshTasks: [
+              { taskId: 'sep-live-1', task: 'extract', stemType: 'all', status: 'processing', userAddress: '0x1234567890' },
+            ],
+          }),
+        } as any;
+      }
+      if (url.startsWith('/api/editing/history/')) {
+        return {
+          ok: true,
+          json: async () => ({
+            stems: [
+              { id: 'stem-master-song', name: 'master', url: 'master-v2.wav', is_muted: false, is_solo: false, volume: 1, pan: 0 },
+              { id: 'stem-song-vocals', name: 'vocals', url: 'vocals-v1.wav', is_muted: true, is_solo: false, volume: 1, pan: 0 },
+              { id: 'stem-song-drums', name: 'drums', url: 'drums-v1.wav', is_muted: true, is_solo: false, volume: 1, pan: 0 },
+            ],
+            takes: [mergedTake],
+            commits: [{ id: 'commit-refresh', timeline_snapshot: { action: 'merge', activeTakeId: mergedTake.id, provenance: mergedTake.provenance } }],
+          }),
+        } as any;
+      }
+      if (url.startsWith('/api/editing/events/sep-live-1')) {
+        const encoder = new TextEncoder();
+        const payload = `${JSON.stringify({ status: 'ready', progress: 100, stems: refreshedStems })}\n`;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(payload));
+            controller.close();
+          },
+        });
+        return { ok: true, body } as any;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as any);
+
+    disposeSpy.mockClear();
+    await useDawStore.getState().mergeTakes(['edit-refresh']);
+    await vi.waitFor(() => {
+      expect(useDawStore.getState().tracks.find(t => t.id === 'stem-song-vocals')?.clips[0]?.url).toBe('vocals-v2.wav');
+      expect(useDawStore.getState().tracks.find(t => t.id === 'stem-song-drums')?.clips[0]?.url).toBe('drums-v2.wav');
+      expect(useDawStore.getState().operations.some(op => op.id === 'sep-live-1')).toBe(false);
+    });
+    expect(disposeSpy).toHaveBeenCalledWith('stem-song-vocals');
+    expect(disposeSpy).toHaveBeenCalledWith('stem-song-drums');
+  });
+
+  it('hydrateWipSnapshot keeps freshly refreshed stem and master URLs instead of regressing to stale WIP clips', () => {
+    useDawStore.getState().initProject('song-wip', 'Song WIP', 60, 'master-v2.wav');
+    useDawStore.setState({
+      takes: [
+        { id: 'take-m1', song_id: 'song-wip', stem_id: 'stm-master-1', take_number: 1, task: 'text2music', model: 'm', url: 'master-v1.wav', is_active: false } as any,
+        { id: 'take-m2', song_id: 'song-wip', stem_id: 'stm-master-1', take_number: 2, task: 'merge', url: 'master-v2.wav', is_active: true } as any,
+        { id: 'take-v1', song_id: 'song-wip', stem_id: 'stem-vocals', take_number: 3, task: 'extract', url: 'vocals-v1.wav', is_active: false } as any,
+        { id: 'take-v2', song_id: 'song-wip', stem_id: 'stem-vocals', take_number: 4, task: 'extract', url: 'vocals-v2.wav', is_active: true } as any,
+      ],
+    });
+    useDawStore.getState().syncStems([
+      { id: 'stm-master-1', name: 'master', url: 'master-v2.wav', volume: 1, pan: 0, is_muted: false, is_solo: false },
+      { id: 'stem-vocals', name: 'vocals', url: 'vocals-v2.wav', volume: 1, pan: 0, is_muted: true, is_solo: false },
+    ]);
+
+    useDawStore.getState().hydrateWipSnapshot({
+      trackEdits: {
+        master: {
+          volume: 0.9,
+          clips: [{ id: 'clip-master', name: 'Master Output', url: 'master-v1.wav', startTime: 0, offset: 0, duration: 55 }],
+        },
+        vocals: {
+          volume: 0.8,
+          muted: false,
+          clips: [
+            { id: 'clip-stem-vocals', name: 'Vocals', url: 'vocals-v1.wav', startTime: 0, offset: 0, duration: 55 },
+            { id: 'clip-stem-vocals-split', name: 'Vocals Split', url: 'vocals-v1.wav', startTime: 10, offset: 10, duration: 20 },
+          ],
+        },
+      },
+    });
+
+    const master = useDawStore.getState().tracks.find((t) => t.id === 'master');
+    const vocals = useDawStore.getState().tracks.find((t) => t.id === 'stem-vocals');
+    expect(master?.volume).toBe(0.9);
+    expect(master?.clips[0]?.url).toBe('master-v2.wav');
+    expect(master?.clips[0]?.duration).toBe(60);
+    expect(vocals?.volume).toBe(0.8);
+    expect(vocals?.clips[0]?.url).toBe('vocals-v2.wav');
+    expect(vocals?.clips[1]?.url).toBe('vocals-v2.wav');
+  });
+
+  it('watchStemRefreshTasks deduplicates concurrent watchers for the same taskId', async () => {
+    const { api: sdk } = await import('../src/lib/api');
+    useDawStore.getState().initProject('song-dedupe', 'Song Dedupe', 40, 'master-v2.wav');
+    useDawStore.getState().syncStems([
+      { id: 'stem-vocals', name: 'vocals', url: 'vocals-v1.wav', volume: 1, pan: 0, is_muted: true, is_solo: false },
+    ]);
+    let streamCalls = 0;
+    let releaseStream!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseStream = resolve; });
+    vi.spyOn(sdk, 'fetch').mockImplementation((async (url: string) => {
+      if (url.startsWith('/api/editing/events/sep-dedupe-1')) {
+        streamCalls += 1;
+        const encoder = new TextEncoder();
+        const body = new ReadableStream({
+          async start(controller) {
+            await gate;
+            controller.enqueue(encoder.encode(`${JSON.stringify({
+              status: 'ready',
+              stems: [{ id: 'stem-vocals', name: 'vocals', url: 'vocals-v2.wav', volume: 1, pan: 0, is_muted: true, is_solo: false }],
+            })}\n`));
+            controller.close();
+          },
+        });
+        return { ok: true, body } as any;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as any);
+
+    const task = [{ taskId: 'sep-dedupe-1', task: 'extract' as const, stemType: 'all', status: 'pending', userAddress: '0xUser' }];
+    useDawStore.getState().watchStemRefreshTasks('song-dedupe', task);
+    useDawStore.getState().watchStemRefreshTasks('song-dedupe', task);
+    releaseStream();
+
+    await vi.waitFor(() => {
+      expect(useDawStore.getState().tracks.find((t) => t.id === 'stem-vocals')?.clips[0]?.url).toBe('vocals-v2.wav');
+      expect(useDawStore.getState().operations).toHaveLength(0);
+    });
+    expect(streamCalls).toBe(1);
+  });
 });
