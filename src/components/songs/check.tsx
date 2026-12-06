@@ -129,3 +129,199 @@ function computeVerdict(
     summary: `Partial melodic similarity (${score != null ? `${Math.round(score)}%` : 'cover'} across ${span}s${ownerNote}). Low risk of automated master takedown; editing ${formatRange(top.start, top.end)} removes the overlap.`,
   };
 }
+
+export const Report: React.FC<Props> = ({
+  isOpen,
+  onClose,
+  song,
+  audioUrl,
+  duration,
+  dirty = false,
+  busy = false,
+  onRun,
+  onSeek,
+  onEditSection,
+}) => {
+  const {
+    check,
+    previous,
+    isLoading,
+    isChecking,
+    isEnabled,
+    scopes,
+    thresholds,
+    defaultScope,
+    run,
+  } = useCheck(song?.id, isOpen, song?.creator);
+
+  const [selectedScope, setSelectedScope] = useState<Scope>('audio');
+  const [page, setPage] = useState(0);
+  const [selectedMatchIdx, setSelectedMatchIdx] = useState(0);
+  const [localRatio, setLocalRatio] = useState(0);
+  const [isPlayingYours, setIsPlayingYours] = useState(false);
+  const [playingPreviewUrl, setPlayingPreviewUrl] = useState<string | null>(null);
+  const [runningLocal, setRunningLocal] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const mountedRef = useRef(true);
+  const seekSeqRef = useRef(0);
+  const sectionBoundRef = useRef<{ start: number; end: number } | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopPreview = useCallback(() => {
+    const audio = previewAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+    }
+    setPlayingPreviewUrl(null);
+  }, []);
+
+  const stopYours = useCallback(() => {
+    sectionBoundRef.current = null;
+    if (!onSeek && song && store.getState().activeSong?.id === song.id && store.getState().isPlaying) {
+      void store.setPlaying(false);
+    }
+    setIsPlayingYours(false);
+  }, [onSeek, song]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seekSeqRef.current += 1;
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current.src = '';
+        previewAudioRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) {
+      stopPreview();
+      sectionBoundRef.current = null;
+      setIsPlayingYours(false);
+    }
+  }, [isOpen, stopPreview]);
+
+  useEffect(() => {
+    if (defaultScope?.id) {
+      setSelectedScope(defaultScope.id);
+    }
+  }, [defaultScope?.id]);
+
+  useEffect(() => {
+    setPage(0);
+    setSelectedMatchIdx(0);
+    stopPreview();
+  }, [song?.id, check?.id, isOpen, stopPreview]);
+
+  const isActive = isChecking || busy || runningLocal;
+
+  useEffect(() => {
+    if (!isOpen || !isActive) {
+      setElapsedSec(0);
+      return;
+    }
+    const createdMs = check?.created_at ? Date.parse(check.created_at) : Date.now();
+    const tick = () => {
+      const base = Number.isFinite(createdMs) ? createdMs : Date.now();
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - base) / 1000)));
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [isOpen, isActive, check?.created_at]);
+
+  const effectiveAudioUrl = check?.audio_url || audioUrl || song?.url || '';
+
+  const effectiveDuration = useMemo(() => {
+    if (typeof duration === 'number' && duration > 0) return duration;
+    if (onSeek) {
+      const dawDur = useDawStore.getState().duration;
+      if (dawDur > 0) return dawDur;
+    } else if (song) {
+      const s = store.getState();
+      if (s.activeSong?.id === song.id && s.duration > 0) return s.duration;
+    }
+    if (song?.duration && song.duration > 0) return song.duration;
+    const maxEnd = (check?.matches ?? []).reduce((acc, m) => Math.max(acc, m.end), 0);
+    return maxEnd > 0 ? Math.ceil(maxEnd) : 60;
+  }, [duration, onSeek, song, check?.matches]);
+
+  // Sync playhead & enforce section stop bound when playing flagged segment
+  useEffect(() => {
+    if (!isOpen || !song) return;
+    if (onSeek) {
+      const syncDaw = () => {
+        const s = useDawStore.getState();
+        const dur = duration && duration > 0 ? duration : s.duration > 0 ? s.duration : song.duration || 60;
+        setLocalRatio(dur > 0 ? Math.max(0, Math.min(1, s.playhead / dur)) : 0);
+        setIsPlayingYours(Boolean(s.isPlaying));
+      };
+      syncDaw();
+      return useDawStore.subscribe(syncDaw);
+    }
+    const syncStore = () => {
+      const s = store.getState();
+      if (s.activeSong?.id === song.id) {
+        const dur = s.duration > 0 ? s.duration : song.duration || 60;
+        setLocalRatio(dur > 0 ? Math.max(0, Math.min(1, s.playhead / dur)) : 0);
+        const bound = sectionBoundRef.current;
+        if (bound && s.isPlaying && s.playhead >= bound.end) {
+          sectionBoundRef.current = null;
+          void store.setPlaying(false);
+          setIsPlayingYours(false);
+          return;
+        }
+        setIsPlayingYours(Boolean(s.isPlaying));
+      } else {
+        setIsPlayingYours(false);
+      }
+    };
+    syncStore();
+    return store.subscribe(syncStore);
+  }, [isOpen, song, onSeek, duration]);
+
+  const isDangerMatch = useCallback(
+    (match: Match): boolean => {
+      if (match.kind === 'audio') return true;
+      if (thresholds && match.score !== null && match.score >= thresholds.match) return true;
+      return false;
+    },
+    [thresholds],
+  );
+
+  const matches = useMemo<Match[]>(
+    () => (check?.status === 'ready' && Array.isArray(check.matches) ? check.matches : []),
+    [check],
+  );
+
+  const activeMatch = matches[selectedMatchIdx] ?? matches[0] ?? null;
+
+  const overlays = useMemo<Overlay[]>(() => {
+    const list: Overlay[] = [];
+    matches.forEach((match, matchIndex) => {
+      const danger = isDangerMatch(match);
+      matchSegments(match).forEach((segment, segIdx) => {
+        list.push({
+          key: `${matchIndex}:${segIdx}:${segment.start}:${segment.end}`,
+          matchIndex,
+          match,
+          segment,
+          danger,
+        });
+      });
+    });
+    return list;
+  }, [matches, isDangerMatch]);
+
+  const totalPages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
+  const clampedPage = Math.min(page, totalPages - 1);
+  const visibleMatches = useMemo(
+    () => matches.slice(clampedPage * PAGE_SIZE, (clampedPage + 1) * PAGE_SIZE),
+    [matches, clampedPage],
+  );
+};
