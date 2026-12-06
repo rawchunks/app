@@ -79,7 +79,7 @@ import { SessionProvider, useSession, emptySession, readSession, writeSession, s
 import { store } from '@/lib/store';
 import { audio } from '@/lib/audio';
 import { closeGate } from '@/lib/gate';
-import { zeroCredits } from "@/lib/credits";
+import { isPromoEligible, zeroCredits } from "@/lib/credits";
 import { deriveSwigConfigAddress } from "@/lib/svm/account";
 const DEVNET = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
 const MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
@@ -412,16 +412,44 @@ test("restores each network's token when switching back without erasing the othe
   expect(readSession(localStorage, { address: mock.svm, network: MAINNET })?.token).toBe("main-token");
 });
 
-test("cached sessions are scoped by address/network and migrate only a matching legacy cache", () => {
+test("cached sessions are strictly scoped by address and network with no legacy key fallback", () => {
   const devnet = { ...emptySession, ...keyResponse(), active: true, userAddress: mock.svm, network: DEVNET } as any;
   localStorage.setItem("session", JSON.stringify(devnet));
+  expect(readSession(localStorage, scope())).toBeNull();
+  writeSession(localStorage, scope(), devnet);
   expect(readSession(localStorage, { address: mock.svm, network: MAINNET })).toBeNull();
   expect(readSession(localStorage, scope())).toMatchObject({ token: "token", network: DEVNET });
-  expect(localStorage.getItem("session")).toBeNull();
   writeSession(localStorage, { address: mock.svm, network: MAINNET }, { ...devnet, network: MAINNET, token: "main" });
   writeSession(localStorage, scope(), emptySession);
+  expect(readSession(localStorage, scope())).toBeNull();
   expect(readSession(localStorage, { address: mock.svm, network: MAINNET })?.token).toBe("main");
   expect(sameScope(devnet, { address: mock.smart, network: DEVNET })).toBe(false);
+});
+
+test("isPromoEligible handles claimed, exhausted, logged-out, and identity_required states consistently", () => {
+  expect(isPromoEligible(undefined, false)).toBe(false);
+  expect(isPromoEligible({ eligible: true, claimed: true, remaining: 50, maxClaims: 100, amountAtomics: "1000000" }, true)).toBe(false);
+  expect(isPromoEligible({ eligible: true, claimed: false, remaining: 0, maxClaims: 100, amountAtomics: "1000000" }, true)).toBe(false);
+  expect(isPromoEligible({ eligible: false, claimed: false, remaining: 10, maxClaims: 100, amountAtomics: "1000000" }, false)).toBe(true);
+  expect(isPromoEligible({ eligible: false, claimed: false, remaining: 10, maxClaims: 100, amountAtomics: "1000000", reason: "identity_required" }, true)).toBe(true);
+  expect(isPromoEligible({ eligible: false, claimed: false, remaining: 10, maxClaims: 100, amountAtomics: "1000000" }, true)).toBe(false);
+  expect(isPromoEligible({ eligible: true, claimed: false, remaining: 10, maxClaims: 100, amountAtomics: "1000000" }, true)).toBe(true);
+});
+
+test("SessionProvider never remounts children across credit updates", async () => {
+  let mounts = 0;
+  function MountTracker() {
+    React.useEffect(() => {
+      mounts += 1;
+    }, []);
+    return <Probe />;
+  }
+  const view = render(<SessionProvider><MountTracker /></SessionProvider>);
+  await waitFor(() => expect(mock.fetch).toHaveBeenCalledWith("/api/session", expect.objectContaining({ network: DEVNET })));
+  await act(async () => { });
+  view.rerender(<SessionProvider><MountTracker /></SessionProvider>);
+  await act(async () => { });
+  expect(mounts).toBe(1);
 });
 
 test("disconnect clears live session and cached addresses cannot sign", async () => {

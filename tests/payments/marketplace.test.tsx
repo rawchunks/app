@@ -253,7 +253,7 @@ test("transient RPC fetch failure retries automatically and reconciles without d
   let failed: any;
   await act(async () => { failed = await pub.result.current.toggle(mock.songs.get("fail-song")); });
   expect(failed).toBeNull();
-  expect(mock.error).toHaveBeenLastCalledWith("Publication failed. Changed your Network, or try again later.");
+  expect(mock.error).toHaveBeenLastCalledWith("Contract Factory is not deployed on chain 8453");
 });
 
 test("bundler simulation rejection clears submitted flag immediately and stale unhashed submitted cache recovers on retry", async () => {

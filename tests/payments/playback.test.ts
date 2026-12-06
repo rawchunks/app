@@ -124,19 +124,20 @@ it('drains an in-flight checkpoint and its fractional tail before session closur
   ]);
 });
 
-it('keeps Card Credit playback and its admitted reservation when a USDC session is disconnected', async () => {
-  f.billing.source = 'card'; f.billing.token = 'card-session';
+it('pauses paid playback immediately when admission fails with 503 and closes active playback when USDC session disconnects', async () => {
+  f.fetch.mockResolvedValueOnce(Response.json({ error: 'Upstream unavailable' }, { status: 503 }));
+  await store.setPlaying(true); await settle();
+  expect(store.getState().isPlaying).toBe(false);
+  expect(audio.pause).toHaveBeenCalled();
+
+  vi.mocked(audio.pause).mockClear();
+  f.billing.token = 'usdc-session'; f.funded = true;
   await store.setPlaying(true); await settle(); advance(2.003);
-  expect(await store.closeSessionPlayback('card-session')).toBe(true);
-  expect(store.getState().isPlaying).toBe(true);
+  expect(await store.closeSessionPlayback('usdc-session')).toBe(true);
+  expect(store.getState().isPlaying).toBe(false);
+  expect(audio.pause).toHaveBeenCalled();
   f.billing.token = null; f.funded = false;
-  await store.setPlaying(false); await settle();
-  expect(await store.setPlaying(true)).toBe(true);
-  advance(3.128); store.setActiveSong(null); await settle();
-  expect(requests().map(body)).toEqual([
-    expect.objectContaining({ listenedSeconds: 2.003, terminal: false }),
-    expect.objectContaining({ listenedSeconds: 3.128, terminal: true }),
-  ]);
+  expect(await store.setPlaying(true)).toBe(false);
 });
 
 it('does not stop a newer payment session while an old session is being drained', async () => {

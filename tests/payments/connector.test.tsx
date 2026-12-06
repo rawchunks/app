@@ -42,7 +42,7 @@ vi.mock("@/components/profile-modal", () => ({ ProfileModal: () => null }));
 vi.mock("@/components/session", () => ({ FundingPanel: () => null }));
 vi.mock("@/components/network", () => ({ NetworkSelector: () => null }));
 vi.mock("@/components/guide/Tour", () => ({ useGuide: () => ({ activePage: "studio", startFlow: vi.fn() }) }));
-vi.mock("@/lib/gate", () => ({ useGate: () => ({ request: null, cancel: vi.fn() }), unsatisfiedStep: () => null, closeGate: vi.fn() }));
+vi.mock("@/lib/gate", () => ({ useGate: () => ({ request: null, cancel: vi.fn(), complete: vi.fn() }), unsatisfiedStep: () => null, closeGate: vi.fn() }));
 vi.mock("@/hooks/use-session", () => ({ useSession: () => ({ credits: { availableAtomics: "0", packs: [] }, creditsEnabled: false,
   creditsLoading: false, creditsError: null, session: { active: false, budgetRemaining: "0" } }) }));
 vi.mock("@/lib/connector", () => ({ thirdwebCustomTheme: {} }));
@@ -201,8 +201,12 @@ test("new user without recorded consent automatically sees compulsory Generation
   expect(mock.disclaimerProps?.compulsory).toBe(true);
   expect(mock.disclaimerProps?.readOnly).toBe(false);
 
-  // Attempting to dismiss the modal without signing keeps it open while unconsented
-  fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+  // Non-dismissible compulsory modal hides Close button and ignores Escape & backdrop clicks
+  expect(screen.queryByRole("button", { name: "Close modal" })).toBeNull();
+  const overlay = document.querySelector(".modal-overlay");
+  expect(overlay).not.toBeNull();
+  fireEvent.click(overlay!);
+  fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.getByRole("dialog")).toBeDefined();
   expect(screen.getByText("GENERATION TERMS")).toBeDefined();
 
