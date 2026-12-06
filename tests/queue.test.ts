@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { store } from '../../src/lib/store';
-import type { Song } from '../../src/lib/schema';
+import { store } from '../src/lib/store';
+import type { Song } from '../src/lib/schema';
 
 const makeSong = (id: string, overrides: Partial<Song> = {}): Song => ({
   id,
@@ -50,7 +50,7 @@ describe('Deterministic Two-Tier Queue & Account Isolation', () => {
     expect(store.getState().queue.map((s) => s.id)).toEqual(['genre-x', 'user-pick', 'genre-y']);
   });
 
-  it('does not auto-pollute queue when setSongs or addSong is called with private drafts', () => {
+  it('does not auto-pollute queue when studio tracks are added with private drafts', () => {
     const accountA = '0xaaaa00000000000000000000000000000000aaaa';
     store.setUserAddress(accountA, accountA, null);
 
@@ -58,11 +58,9 @@ describe('Deterministic Two-Tier Queue & Account Isolation', () => {
     store.setActiveSong(publicTrack, [publicTrack], null, 'market:pulse');
 
     const privateDraft = makeSong('draft-1', { public: false, creator: accountA });
-    store.setSongs([publicTrack, privateDraft]);
-    expect(store.getState().queue.map((s) => s.id)).toEqual(['pub-1']);
-
-    const newVariation = makeSong('draft-2', { public: false, creator: accountA });
-    store.addSong(newVariation);
+    store.addTracks([
+      { id: 't-1', batchId: 'b-1', song: privateDraft, variation: 1, status: 'ready', progress: 100 },
+    ]);
     expect(store.getState().activeSong?.id).toBe('pub-1');
     expect(store.getState().queue.map((s) => s.id)).toEqual(['pub-1']);
     expect(store.getState().userQueue).toHaveLength(0);

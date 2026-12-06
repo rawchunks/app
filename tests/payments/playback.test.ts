@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
-const f = vi.hoisted(() => ({ time: 0, funded: true, update: (_: number) => { }, end: () => { }, fetch: vi.fn(), billing: { source: 'usdc', token: 'key-a' as string | null, account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' } }));
-vi.mock('@/lib/audio', () => ({ audio: { load: vi.fn(() => { f.time = 0; }), play: vi.fn(), pause: vi.fn(), seek: vi.fn((t: number) => { f.time = t; f.update(t); }), reset: vi.fn(), stopImmediate: vi.fn(), preloadNext: vi.fn(), hasSource: () => true, position: () => f.time, setOnTimeUpdate: (cb: any) => { f.update = cb; }, setOnDuration: vi.fn(), setOnEnd: (cb: any) => { f.end = cb; } } }));
-vi.mock('@/lib/api', () => ({ api: { fetch: f.fetch }, hasStreamBudget: () => f.funded, hasPromoCreditsOnly: () => false, captureStreamBilling: () => [{ ...f.billing }], streamOptions: (b: any) => ({ key: b.token, network: b.network, userAddress: b.account, headers: { authorization: `Bearer ${b.token}` } }) }));
-vi.mock('@/lib/compose', () => ({ compose: { fetch: f.fetch, keys: { currentToken: () => f.billing.token }, wallets: { current: () => ({ address: f.billing.account }) } } }));
+const f = vi.hoisted(() => ({ time: 0, funded: true, update: (_: number) => { }, duration: (_: number) => { }, end: () => { }, fetch: vi.fn(), billing: { source: 'usdc', token: 'key-a' as string | null, account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' } }));
+vi.mock('@/lib/audio/deck', () => ({ audio: { load: vi.fn(() => { f.time = 0; }), play: vi.fn(), pause: vi.fn(), seek: vi.fn((t: number) => { f.time = t; f.update(t); }), reset: vi.fn(), stopImmediate: vi.fn(), preloadNext: vi.fn(), hasSource: () => true, position: () => f.time, setOnTimeUpdate: (cb: any) => { f.update = cb; }, setOnDuration: (cb: any) => { f.duration = cb; }, setOnEnd: (cb: any) => { f.end = cb; } } }));
+vi.mock('@/lib/api/client', () => ({ api: { fetch: f.fetch }, hasStreamBudget: () => f.funded, hasPromoCreditsOnly: () => false, captureStreamBilling: () => [{ ...f.billing }], streamOptions: (b: any) => ({ key: b.token, network: b.network, userAddress: b.account, headers: { authorization: `Bearer ${b.token}` } }), registerAddressGetter: vi.fn() }));
+vi.mock('@/lib/api/compose', () => ({ compose: { fetch: f.fetch, keys: { currentToken: () => f.billing.token }, wallets: { current: () => ({ address: f.billing.account }) } } }));
 vi.mock('@/lib/gate', () => ({ openGate: vi.fn(async () => false) }));
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
-import { store } from '@/lib/store'; import { audio } from '@/lib/audio';
+import { store } from '@/lib/store'; import { audio } from '@/lib/audio/deck'; import { openGate } from '@/lib/gate';
 const song = { id: 'song-a', title: 'A', creator: 'creator', url: 'https://cdn.test/a.wav', duration: 180, stream_price: .03, public: true } as any;
 const requests = () => f.fetch.mock.calls.filter(c => String(c[0]).endsWith('/checkpoint'));
 const body = (c: any[]) => JSON.parse(c[1].body);
@@ -161,6 +161,214 @@ it('allows creator playback after a USDC session disconnects', async () => {
   await store.setPlaying(false);
   expect(await store.setPlaying(true)).toBe(true);
   expect(requests()).toHaveLength(0);
+});
+
+const previewSong = {
+  ...song,
+  id: 'song-prev-a',
+  title: 'Preview A',
+  duration: 180,
+  snippet: {
+    url: 'https://cdn.test/snippets/a.mp3',
+    start: 60,
+    end: 78,
+    duration: 18,
+    peaks: [0.4, 0.8],
+    source: 'hash-a',
+  },
+};
+
+const previewSongB = {
+  ...song,
+  id: 'song-prev-b',
+  title: 'Preview B',
+  duration: 210,
+  snippet: {
+    url: 'https://cdn.test/snippets/b.mp3',
+    start: 40,
+    end: 58,
+    duration: 18,
+    peaks: [0.5, 0.7],
+    source: 'hash-b',
+  },
+};
+
+it('plays 18s preview without billing or mutating activeSong.duration for logged-off users', async () => {
+  store.clearUserWorkspace();
+  f.billing.token = null;
+  f.funded = false;
+  store.setActiveSong(previewSong, [previewSong], null, 'song:song-prev-a', false, {
+    domain: 'song',
+    id: 'song:song-prev-a',
+    label: 'creator',
+    isPrivate: false,
+  });
+
+  expect(await store.setPlaying(true)).toBe(true);
+  expect(audio.load).toHaveBeenCalledWith(previewSong.snippet.url, false);
+  expect(store.getState().isPreview).toBe(true);
+  expect(store.getState().previewWindow).toMatchObject({ url: previewSong.snippet.url, start: 60, end: 78, duration: 18 });
+  expect(store.getState().duration).toBe(18);
+
+  f.duration(18.024);
+  expect(store.getState().duration).toBe(18.024);
+  expect(store.getState().activeSong?.duration).toBe(180);
+
+  advance(12);
+  await settle();
+  expect(f.fetch.mock.calls.filter((c) => /\/(stream|checkpoint|play)/.test(String(c[0])))).toHaveLength(0);
+  expect(openGate).not.toHaveBeenCalled();
+});
+
+it('auto-advances across multi-track market previews and opens snippet prompt at single-song end', async () => {
+  store.clearUserWorkspace();
+  store.setRepeatMode('off');
+  f.billing.token = null;
+  f.funded = false;
+
+  // Multi-track Market browsing auto-advances to next track's preview
+  store.setActiveSong(previewSong, [previewSong, previewSongB], null, 'market:feed', false, {
+    domain: 'market',
+    id: 'market:feed',
+    label: 'Market',
+    isPrivate: false,
+  });
+  expect(await store.setPlaying(true)).toBe(true);
+  advance(15);
+  expect(audio.preloadNext).toHaveBeenCalledWith(previewSongB.snippet.url);
+  f.end();
+  await settle();
+  expect(store.getState().activeSong?.id).toBe(previewSongB.id);
+  expect(store.getState().isPreview).toBe(true);
+  expect(store.getState().previewPrompt).toBeNull();
+  expect(audio.load).toHaveBeenCalledWith(previewSongB.snippet.url, false);
+
+  // Single-song stage pauses and opens snippet-like preview prompt at 0:18
+  store.setActiveSong(previewSong, [previewSong, previewSongB], null, 'song:song-prev-a', false, {
+    domain: 'song',
+    id: 'song:song-prev-a',
+    label: 'creator',
+    isPrivate: false,
+  });
+  expect(await store.setPlaying(true)).toBe(true);
+  f.end();
+  await settle();
+  expect(store.getState().isPlaying).toBe(false);
+  expect(store.getState().playhead).toBe(0);
+  expect(store.getState().previewPrompt).toEqual({ song: previewSong, ended: true });
+
+  // Replay restarts preview cleanly
+  expect(await store.replayPreview()).toBe(true);
+  expect(store.getState().isPlaying).toBe(true);
+  expect(store.getState().previewPrompt).toBeNull();
+});
+
+it('upgrades seamlessly from active preview to full playback after gate unlocks', async () => {
+  store.clearUserWorkspace();
+  f.billing.token = null;
+  f.funded = false;
+  store.setActiveSong(previewSong, [previewSong], null, 'song:song-prev-a', false, {
+    domain: 'song',
+    id: 'song:song-prev-a',
+    label: 'creator',
+    isPrivate: false,
+  });
+  expect(await store.setPlaying(true)).toBe(true);
+  advance(7.5);
+  store.openPreviewPrompt(false);
+  expect(store.getState().previewPrompt).toEqual({ song: previewSong, ended: false });
+
+  vi.mocked(openGate).mockImplementationOnce(async () => {
+    f.billing.token = 'key-unlocked';
+    f.funded = true;
+    return true;
+  });
+
+  expect(await store.unlockFullTrack()).toBe(true);
+  await settle();
+  expect(store.getState().isPreview).toBe(false);
+  expect(store.getState().previewWindow).toBeNull();
+  expect(store.getState().previewPrompt).toBeNull();
+  expect(store.getState().duration).toBe(180);
+  expect(store.getState().playhead).toBe(67.5);
+  expect(audio.load).toHaveBeenLastCalledWith(previewSong.url, false);
+});
+
+it('plays free public songs in full and blocks private drafts from preview mode', async () => {
+  store.clearUserWorkspace();
+  f.billing.token = null;
+  f.funded = false;
+
+  const freeSong = { ...previewSong, id: 'song-free', stream_price: 0 };
+  store.setActiveSong(freeSong);
+  expect(await store.setPlaying(true)).toBe(true);
+  expect(store.getState().isPreview).toBe(false);
+  expect(audio.load).toHaveBeenLastCalledWith(freeSong.url, false);
+  expect(requests()).toHaveLength(0);
+
+  const privateDraft = { ...previewSong, id: 'song-draft', public: false };
+  store.setActiveSong(privateDraft);
+  expect(await store.setPlaying(true)).toBe(false);
+  expect(store.getState().isPreview).toBe(false);
+  expect(openGate).toHaveBeenCalled();
+});
+
+it('navigates backwards cleanly across multi-track previews without corrupting history', async () => {
+  store.clearUserWorkspace();
+  store.setRepeatMode('off');
+  f.billing.token = null;
+  f.funded = false;
+
+  const previewSongC = {
+    ...previewSongB,
+    id: 'song-prev-c',
+    title: 'Preview C',
+    url: 'https://cdn.example/c.mp3',
+    snippet: {
+      ...previewSongB.snippet,
+      url: 'https://cdn.example/snippets/song-prev-c.mp3',
+      start: 20,
+      end: 38,
+      source: 'hash-c',
+    },
+  };
+
+  store.setActiveSong(previewSong, [previewSong, previewSongB, previewSongC], null, 'song:song-prev-a', false, {
+    domain: 'song',
+    id: 'song:song-prev-a',
+    label: 'creator',
+    isPrivate: false,
+  });
+
+  expect(await store.setPlaying(true)).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSong.id);
+
+  // Advance A -> B -> C
+  expect(await store.playNextTrack()).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSongB.id);
+  advance(6);
+  expect(await store.playNextTrack()).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSongC.id);
+  advance(6);
+
+  // Back from C after 6s in preview returns straight to B, then back from B after 6s returns straight to A
+  expect(await store.playPreviousTrack()).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSongB.id);
+  advance(6);
+  expect(await store.playPreviousTrack()).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSong.id);
+
+  // Back on A with no earlier track restarts A instead of bouncing forward to B
+  advance(5);
+  expect(await store.playPreviousTrack()).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSong.id);
+  expect(store.getState().playhead).toBe(0);
+
+  // Forward again returns B -> C
+  expect(await store.playNextTrack()).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSongB.id);
+  expect(await store.playNextTrack()).toBe(true);
+  expect(store.getState().activeSong?.id).toBe(previewSongC.id);
 });
 
 it('replays persisted audible usage after reload without charging elapsed offline time', async () => {
