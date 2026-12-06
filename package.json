@@ -19,7 +19,7 @@
     "@strudel/tonal": "1.3.0",
     "@strudel/transpiler": "1.3.0",
     "@swig-wallet/kit": "^3.0.0",
-    "@tanstack/react-query": "^5.108.5",
+    "@tanstack/react-query": "^5.108.6",
     "ag-charts-enterprise": "^14.3.0",
     "ag-charts-react": "^14.3.0",
     "ag-grid-enterprise": "^36.3.0",
