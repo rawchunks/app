@@ -1,0 +1,215 @@
+import { useCallback, useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { canonical } from '@/lib/address';
+import { fetchSong, forkVersion } from '@/lib/api/songs';
+import { editorPath, videoPath } from '@/lib/routes';
+import {
+  clearEditorSelection,
+  clearWorkstationSong,
+  readWorkstationSong,
+  writeEditorSelection,
+  writeWorkstationSong,
+  type WorkstationKind,
+} from '@/lib/storage/account';
+import { readSongs } from '@/lib/storage/catalog';
+import { readProject, writeProject } from '@/lib/storage/project';
+import { store } from '@/lib/store';
+import type { Song } from '@/lib/schema';
+
+export interface SelectionRange {
+  start: number;
+  end: number;
+}
+
+export function readCachedWorkstationSong(
+  id: string | null,
+  readAddress?: string | null,
+): Song | null {
+  if (!id) return null;
+  if (readAddress) {
+    const project = readProject(id, readAddress);
+    if (project?.song) return project.song;
+    const mySongs = readSongs(readAddress);
+    const hit = mySongs?.find((s) => s.id === id);
+    if (hit) return hit;
+  }
+  const fromActive = store.getState().activeSong;
+  if (fromActive?.id === id) return fromActive;
+  const fromTrack = store.getState().tracks.find((t) => t.song.id === id)?.song;
+  if (fromTrack) return fromTrack;
+  const saved = readWorkstationSong('video') ?? readWorkstationSong('editing');
+  if (saved?.id === id) return saved;
+  return null;
+}
+
+export interface UseWorkstationOptions {
+  kind: WorkstationKind;
+  active: boolean;
+  songId: string | null;
+  setSongId: (id: string | null) => void;
+  readAddress?: string | null;
+  isReconnecting?: boolean;
+}
+
+export function useWorkstation({
+  kind,
+  active,
+  songId,
+  setSongId,
+  readAddress,
+  isReconnecting = false,
+}: UseWorkstationOptions) {
+  const queryClient = useQueryClient();
+  const [song, setSong] = useState<Song | null>(() => readCachedWorkstationSong(songId, readAddress));
+  const [error, setError] = useState<string | null>(null);
+
+  const syncFromHistory = useCallback(
+    (nextId: string | null) => {
+      setError(null);
+      setSong((current) =>
+        current?.id === nextId ? current : readCachedWorkstationSong(nextId, readAddress),
+      );
+    },
+    [readAddress],
+  );
+
+  // Sync URL when loaded song ID diverges from route ID
+  useEffect(() => {
+    if (!active || !song || song.id === songId) return;
+    setSongId(song.id);
+    const nextPath = kind === 'editing' ? editorPath(song.id) : videoPath(song.id);
+    window.history.replaceState(null, '', nextPath);
+  }, [active, kind, song, songId, setSongId]);
+
+  // Load workstation song when route is active and song is not hydrated
+  useEffect(() => {
+    if (!active || song) return;
+    if (!songId) {
+      setError(
+        kind === 'editing'
+          ? 'Choose a song from Workspace to open the editor'
+          : 'Choose a song from Workspace to open Video Studio',
+      );
+      return;
+    }
+    if (!readAddress) {
+      if (!isReconnecting) {
+        setError(
+          kind === 'editing'
+            ? 'Connect the creator wallet to open this song'
+            : 'Connect the creator wallet to direct this video',
+        );
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    let mounted = true;
+    setError(null);
+
+    void fetchSong(songId, { userAddress: readAddress, signal: controller.signal })
+      .then(({ song: loaded, raw }) => {
+        if (!mounted || controller.signal.aborted) return;
+        setSong(loaded);
+        writeWorkstationSong(kind, loaded);
+        if (kind === 'editing' && Array.isArray(raw?.stems) && Array.isArray(raw?.takes)) {
+          writeProject({ song: loaded, stems: raw.stems, takes: raw.takes, commits: [] }, readAddress);
+        }
+      })
+      .catch((err) => {
+        if (!mounted || controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : 'Could not open this song');
+      });
+
+    return () => {
+      mounted = false;
+      controller.abort();
+    };
+  }, [active, kind, song, songId, readAddress, isReconnecting]);
+
+  // Auto-fork minted songs before entering the audio editor (preserving similarity range carry-over!)
+  useEffect(() => {
+    if (kind !== 'editing' || !active || !song?.metadata_cid || !readAddress) return;
+    let current = true;
+    setError(null);
+
+    void forkVersion(song.id, readAddress)
+      .then((forked) => {
+        if (!current) return;
+        setSong(forked);
+        const canon = canonical(readAddress);
+        if (canon) {
+          queryClient.setQueriesData<Song[]>(
+            { queryKey: ['songs', 'creator', canon] },
+            (prev) => (Array.isArray(prev) ? [forked, ...prev.filter((item) => item.id !== forked.id)] : prev),
+          );
+        }
+        writeWorkstationSong('editing', forked);
+        setSongId(forked.id);
+        window.history.replaceState(null, '', editorPath(forked.id));
+      })
+      .catch((err) => {
+        if (current) setError(err instanceof Error ? err.message : 'Could not open a song version');
+      });
+
+    return () => {
+      current = false;
+    };
+  }, [kind, active, song, readAddress, queryClient, setSongId]);
+
+  const open = useCallback(
+    (target: Song, initialSelection?: SelectionRange) => {
+      setError(null);
+      setSongId(target.id);
+      setSong(target);
+      writeWorkstationSong(kind, target);
+      if (kind === 'editing') {
+        if (
+          initialSelection &&
+          Number.isFinite(initialSelection.start) &&
+          Number.isFinite(initialSelection.end)
+        ) {
+          writeEditorSelection({
+            songId: target.id,
+            family: target.family ?? target.id,
+            start: initialSelection.start,
+            end: initialSelection.end,
+          });
+        } else {
+          clearEditorSelection();
+        }
+      }
+    },
+    [kind, setSongId],
+  );
+
+  const close = useCallback(() => {
+    setSong(null);
+    setError(null);
+    if (kind === 'video') setSongId(null);
+    clearWorkstationSong(kind);
+  }, [kind, setSongId]);
+
+  const update = useCallback(
+    (updated: Song) => {
+      setSong(updated);
+      writeWorkstationSong(kind, updated);
+    },
+    [kind],
+  );
+
+  const reset = useCallback(() => {
+    setSong(null);
+    setError(null);
+  }, []);
+
+  return {
+    song,
+    error,
+    open,
+    close,
+    update,
+    reset,
+    syncFromHistory,
+  };
+}

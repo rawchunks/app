@@ -1,0 +1,698 @@
+@layer features {
+  /* RAWCHUNKS MANUAL TOOLBOX & AI STUDIO DECK STYLES */
+
+  .deck-extract-banner.is-interactive {
+    cursor: default;
+    justify-content: space-between;
+    gap: 8px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+
+  .deck-extract-banner.is-interactive:hover {
+    border-color: var(--primary);
+    background: rgba(0, 255, 65, 0.07);
+  }
+
+  .deck-extract-chips {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: hidden;
+    scrollbar-width: none;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+
+  .deck-extract-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .deck-extract-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    padding: 0 8px;
+    line-height: 1;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary);
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.14s ease;
+  }
+
+  .deck-extract-chip:hover {
+    border-color: rgba(0, 255, 65, 0.45);
+    color: var(--text);
+  }
+
+  .deck-extract-chip.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #000;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.3);
+  }
+
+  /* Proportional, High-Contrast Select Dropdowns across Keys, AI Studio & Toolbox (Fixes Item #3) */
+
+  /* Edit Lyrics Button in AI Studio Command Row */
+
+  /* Clickable Prompt Box Wrapper & Expand Trigger (Fixes Item #7 & B.1) */
+
+  .deck-extract-banner {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    height: var(--daw-ctrl-h);
+    padding: 0 8px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px dashed rgba(255, 255, 255, 0.18);
+    overflow: hidden;
+    gap: 6px;
+  }
+
+  .deck-extract-hint {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-family: var(--font-mono, monospace);
+    font-weight: 900;
+    flex-shrink: 0;
+  }
+
+  .deck-extract-hint strong {
+    color: var(--primary);
+  }
+
+  /* Expandable Prompt Editor Modal & Lyrics Canvas Overlay Modal */
+
+  /* Standardized AI Studio Parameter Modal (Preselect Grid + Granular Dragging Bar) */
+
+  /* History Panel Inside Toolbox */
+
+  /* ==========================================================================
+     DSP RACK (FX RACK) COMPONENT STYLES
+     ========================================================================== */
+
+  /* ==========================================================================
+     PIANO ROLL / KEYS STYLES (Responsive, Proportional, Dark Studio Aesthetic)
+     ========================================================================== */
+
+  /* ==========================================================================
+     DRUM SEQUENCER STYLES (Roland 808/909 Aesthetic, Responsive, Proportional)
+     ========================================================================== */
+
+  /* ==========================================================================
+     STRUDEL LIVE CODE REPL STYLES (Monospaced Terminal, Synced, Responsive)
+     ========================================================================== */
+
+  /* Dynamic Focus Split Workspace: Code (top) <-> Prompt + Sparkle + Expander (bottom) */
+
+  /* Bottom Prompt Box + Embedded Expander Icon + Sparkle Button */
+
+  /* ==========================================================================
+     SAMPLE IMPORTER & CHOPPER STYLES
+     ========================================================================== */
+
+  /* ==========================================================================
+     SHARED 2-ROW COMPACT INSTRUMENT DECK & EXPANDABLE MODAL (Keys, Drums, Strudel)
+     ========================================================================== */
+
+  /* ==========================================================================
+     LYRICS CANVAS OVERLAY MODE (Inside AI Studio Modal)
+     ========================================================================== */
+
+  /* ==========================================================================
+     STRUDEL LIVE MACRO ROW & WAVE-SCULPT PILLS
+     ========================================================================== */
+
+  /* ==========================================================================
+     ROW 3 RIGHT: BENTO MANUAL TOOLBOX CARD (Toolbox.tsx)
+     ========================================================================== */
+
+  /* Selected Tool Active Workspace (Top ~78% of Manual Toolbox Card) */
+
+  /* Bottom Dock: [MRU - PREVIEW] | [TOOL ICON] | [TOOL ICON] | [TOOL ICON] | [+N] */
+
+  /* [+N] Overflow Trigger & Popover */
+
+  /* ==========================================================================
+     ROW 4: STANDALONE AI STUDIO BENTO DECK (Studio.tsx - Unified In-Place Accordion)
+     ========================================================================== */
+  .deck-bento-row {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    border-radius: 6px;
+    border: 1px solid var(--border-bright);
+    background: linear-gradient(180deg, rgba(11, 15, 22, 0.96) 0%, rgba(6, 9, 14, 0.99) 100%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 4px 18px rgba(0, 0, 0, 0.6);
+    overflow: hidden;
+    box-sizing: border-box;
+    position: relative;
+  }
+
+  .deck-bento-row:hover,
+  .deck-bento-row:focus-within {
+    border-color: rgba(0, 255, 65, 0.42);
+  }
+
+  /* Unified Horizontal Block: 1 Open Operation (56%) + 5 Closed Operations (44% = 8.8% each)
+     All 6 operations stay in their fixed canonical order and smoothly expand/shrink in-place */
+  .deck-unified-block {
+    flex: 1 1 0;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    padding: 5px 6px;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .deck-op-item {
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    border-radius: 5px;
+    box-sizing: border-box;
+    overflow: hidden;
+    transition: flex 0.32s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.18s ease, background 0.18s ease, box-shadow 0.2s ease;
+  }
+
+  .deck-op-item.is-open {
+    flex: 56 1 0%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 10px;
+    background: linear-gradient(180deg, rgba(8, 14, 12, 0.94) 0%, rgba(6, 9, 15, 0.96) 100%);
+    border: 1px solid rgba(0, 255, 65, 0.52);
+    box-shadow: inset 0 0 14px rgba(0, 255, 65, 0.08);
+  }
+
+  .deck-op-item.is-open > .deck-selected-pane {
+    flex: 1 1 0;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+
+  .deck-op-item.is-closed {
+    flex: 8.8 1 0%;
+    display: flex;
+  }
+
+  .deck-op-item.is-closed > .daw-tooltip-wrapper {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .deck-op-item.is-closed > :where(.deck-op-tile) {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .deck-selected-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 24px;
+    flex-shrink: 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    padding-bottom: 4px;
+    overflow: hidden;
+  }
+
+  .deck-context-cluster {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .deck-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .deck-active-op-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: rgba(0, 255, 65, 0.16);
+    border: 1px solid rgba(0, 255, 65, 0.45);
+    color: var(--primary);
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    font-weight: 900;
+    letter-spacing: 0.04em;
+    flex-shrink: 0;
+  }
+
+  .deck-target-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: rgba(0, 240, 255, 0.1);
+    border: 1px solid rgba(0, 240, 255, 0.32);
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--accent);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* Tooltip wrappers inherit the layout role of the wrapped element */
+  .daw-tooltip-wrapper.deck-target-chip-wrap {
+    flex-shrink: 0;
+  }
+
+  .deck-target-range {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--warning);
+    padding-left: 4px;
+    border-left: 1px solid rgba(255, 255, 255, 0.18);
+  }
+
+  .deck-clear-range-btn {
+    appearance: none;
+    background: transparent;
+    border: none;
+    color: var(--warning);
+    padding: 0;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .deck-param-trigger-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 3px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text);
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.14s ease;
+  }
+
+  .deck-param-trigger-btn:hover {
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .deck-param-tag {
+    color: var(--text-dim);
+  }
+
+  .deck-param-val {
+    color: var(--primary);
+  }
+
+  .deck-inline-presets {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .deck-inline-chip {
+    padding: 2px 7px;
+    border-radius: 3px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.14s ease;
+  }
+
+  .deck-inline-chip:hover {
+    border-color: var(--primary);
+    color: var(--text);
+  }
+
+  .deck-inline-chip.active {
+    background: rgba(0, 255, 65, 0.18);
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  /* Harmoniously Filled Operation Brief Inside Open AI Card */
+  .deck-open-brief {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 10px;
+    border-radius: 5px;
+    background: rgba(0, 255, 65, 0.05);
+    border: 1px solid rgba(0, 255, 65, 0.22);
+    flex: 1 1 0;
+    min-height: 32px;
+    overflow: hidden;
+  }
+
+  .deck-open-copy {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .deck-open-desc {
+    margin: 0;
+    font-family: var(--font-family);
+    font-size: 12px;
+    font-weight: 800;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .deck-open-param-desc {
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .deck-open-visual {
+    width: 76px;
+    height: 28px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .deck-live-micro-svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .deck-selected-main {
+    flex: 0 0 auto;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .deck-selected-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .deck-prompt-wrapper {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 36px;
+    display: flex;
+    align-items: center;
+  }
+
+  .deck-quality-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 4px;
+    padding: 2px;
+  }
+
+  .deck-quality-pill {
+    padding: 2px 6px;
+    border-radius: 3px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.14s ease;
+  }
+
+  .deck-quality-pill:hover {
+    color: var(--text);
+  }
+
+  .deck-quality-pill.active {
+    background: rgba(0, 240, 255, 0.2);
+    color: var(--accent);
+  }
+
+  .deck-op-tile {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 4px 7px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: rgba(12, 16, 24, 0.9);
+    color: var(--text-secondary);
+    cursor: pointer;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    box-sizing: border-box;
+    transition: all 0.14s ease;
+  }
+
+  .deck-op-tile:hover {
+    border-color: var(--primary);
+    color: var(--text);
+    background: rgba(0, 255, 65, 0.08);
+  }
+
+  .deck-op-tile-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .deck-op-tile-icon {
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .deck-op-mini-svg {
+    width: 100%;
+    height: 15px;
+    display: block;
+  }
+
+  .deck-op-tile-label {
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    font-weight: 900;
+    letter-spacing: 0.04em;
+    color: inherit;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: left;
+  }
+
+  /* ==========================================================================
+     MOBILE & TABLET SIMULTANEOUS BENTO LAYOUT (<= 960px)
+     Both Manual Toolbox and AI Studio remain open in Desktop proportions
+     ========================================================================== */
+  @media (max-width: 960px) {
+
+    .deck-unified-block {
+      gap: 4px;
+      padding: 4px 5px;
+    }
+
+    .deck-op-item.is-open {
+      flex: 60 1 0%;
+      padding: 4px 6px;
+      gap: 3px;
+    }
+
+    .deck-op-item.is-closed {
+      flex: 8 1 0%;
+    }
+
+    .deck-inline-presets,
+    .deck-open-visual,
+    .deck-open-param-desc,
+    .deck-open-brief {
+      display: none;
+    }
+
+    .deck-selected-main {
+      flex: 1 1 0;
+      min-height: 0;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 4px;
+    }
+
+    .deck-prompt-wrapper {
+      flex: 1 1 0;
+      width: 100%;
+      min-height: 36px;
+      height: auto;
+      align-items: stretch;
+    }
+
+    .deck-prompt-wrapper .toolbox-prompt-input {
+      height: 100%;
+      min-height: 36px;
+    }
+
+    .deck-selected-actions {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex: 0 0 auto;
+    }
+
+    .deck-selected-actions > .daw-tooltip-wrapper:last-child {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+    }
+
+    .deck-selected-actions > :where(.toolbox-execute-btn):last-child {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    .deck-selected-actions .toolbox-execute-btn {
+      width: 100%;
+      flex: 1 1 0;
+      justify-content: center;
+    }
+
+    /* Smart View with Discovery for History on Mobile (Chronological #id square badges wrapped in rows) */
+
+    .deck-op-item.is-closed .deck-op-tile {
+      padding: 4px 2px;
+      align-items: center;
+      justify-content: center;
+    }
+    .deck-op-item.is-closed .deck-op-mini-svg {
+      display: none;
+    }
+
+    .deck-op-item.is-closed .deck-op-tile-top {
+      justify-content: center;
+    }
+
+    .deck-op-item.is-closed .deck-op-tile-label {
+      display: none;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .deck-selected-header .deck-target-chip,
+    .deck-selected-header .deck-param-tag,
+    .deck-selected-header .deck-header-right,
+    .deck-extract-hint {
+      display: none;
+    }
+
+    .deck-selected-header .deck-context-cluster {
+      width: 100%;
+      justify-content: space-between;
+      gap: 4px;
+    }
+
+    .deck-selected-header .deck-context-cluster > :where(.daw-tooltip-wrapper, .deck-param-trigger-btn) {
+      min-width: 0;
+      flex: 0 1 auto;
+      overflow: hidden;
+    }
+
+    .deck-selected-header .deck-param-trigger-btn {
+      padding: 2px 5px;
+      gap: 3px;
+      font-size: 10px;
+      max-width: 100%;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .deck-selected-header .deck-param-trigger-btn svg {
+      display: none;
+    }
+  }
+}

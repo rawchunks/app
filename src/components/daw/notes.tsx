@@ -1,5 +1,5 @@
 import { memo, useId, useMemo } from 'react';
-import type { DAWTrack } from '../../lib/daw/store';
+import type { DAWTrack } from '../../lib/daw/types';
 import { sequence } from '../../lib/daw/notes';
 
 export const Notes = memo(function Notes({ track, bpm, duration, color }: {
