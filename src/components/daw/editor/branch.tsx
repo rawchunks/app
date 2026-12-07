@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -18,8 +18,9 @@ import {
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
+import { Popover } from '@/components/ui/popover';
 import { commit as commitSnapshot } from '@/lib/api/editing';
-import { editingClient, roomsClient } from '@/lib/daw/client';
+import { editingClient, roomsClient, type UserSuggestion } from '@/lib/daw/client';
 import { dawDoc, useDawStore } from '@/lib/daw/store';
 import type { Commit } from '@/lib/daw/types';
 
@@ -32,8 +33,53 @@ export interface BranchItem {
 
 export interface RoomMember {
   address: string;
+  nickname?: string | null;
+  avatar?: string | null;
   role: 'owner' | 'editor' | 'viewer';
 }
+
+function shortAddr(addr: string): string {
+  const clean = addr.trim();
+  if (clean.length < 14) return clean;
+  return clean.startsWith('0x')
+    ? `${clean.slice(0, 6)}…${clean.slice(-4)}`
+    : `${clean.slice(0, 4)}…${clean.slice(-4)}`;
+}
+
+function initialsFor(label: string): string {
+  const clean = label.replace(/^@+/, '').trim();
+  if (!clean) return '?';
+  if (/^0x/i.test(clean)) return clean.slice(2, 4).toUpperCase();
+  const parts = clean.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  return clean.slice(0, 2).toUpperCase();
+}
+
+const UserAvatar: React.FC<{ avatar?: string | null; label: string }> = ({ avatar, label }) => {
+  const [broken, setBroken] = useState(false);
+  useEffect(() => {
+    setBroken(false);
+  }, [avatar]);
+  if (avatar && !broken) {
+    return (
+      <span className="c1-user-avatar" aria-hidden="true">
+        <img
+          src={avatar}
+          alt=""
+          className="c1-user-avatar-img"
+          loading="lazy"
+          decoding="async"
+          onError={() => setBroken(true)}
+        />
+      </span>
+    );
+  }
+  return (
+    <span className="c1-user-avatar c1-user-avatar-monogram" aria-hidden="true">
+      {initialsFor(label)}
+    </span>
+  );
+};
 
 export interface RoomPeer {
   id: string;
@@ -122,8 +168,16 @@ export const Branch: React.FC<Props> = ({
   const [peers, setPeers] = useState<RoomPeer[]>([]);
   const [inviteAddress, setInviteAddress] = useState('');
   const [inviteRole, setInviteRole] = useState<'editor' | 'viewer'>('editor');
+  const [selectedInvite, setSelectedInvite] = useState<UserSuggestion | null>(null);
+  const [suggestions, setSuggestions] = useState<UserSuggestion[]>([]);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [searchingUsers, setSearchingUsers] = useState(false);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(-1);
   const [memberPage, setMemberPage] = useState(0);
-  const lastUpdateIdRef = useRef('0-0');
+  const inviteFormRef = useRef<HTMLDivElement>(null);
+  const inviteInputRef = useRef<HTMLInputElement>(null);
+  const inviteListboxId = useId();
+  const lastUpdateSeqRef = useRef(0);
 
   useEffect(() => {
     if (isOpen) {
@@ -172,41 +226,45 @@ export const Branch: React.FC<Props> = ({
   }, [songId, activeBranch, userAddress, onBranchChange]);
 
   const refreshRoom = useCallback(async () => {
-    if (!songId) return;
+    if (!songId || !userAddress) return;
     try {
       const [memRes, presRes] = await Promise.allSettled([
         roomsClient.listMembers(songId),
         roomsClient.getPresence(songId),
       ]);
       if (memRes.status === 'fulfilled') {
+        const fetchedRole = memRes.value?.role;
+        if (fetchedRole === 'owner' || fetchedRole === 'editor' || fetchedRole === 'viewer') {
+          setRoomRole(fetchedRole);
+        }
         const raw = Array.isArray(memRes.value?.members) ? memRes.value.members : [];
         setMembers(
           raw
             .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
             .map((m) => ({
-              address: String(m.address ?? m.userAddress ?? ''),
+              address: String(m.user_address ?? m.userAddress ?? m.address ?? ''),
+              nickname: typeof m.nickname === 'string' && m.nickname.trim() ? m.nickname.trim() : null,
+              avatar: typeof m.avatar === 'string' && m.avatar.trim() ? m.avatar.trim() : null,
               role: (m.role === 'owner' || m.role === 'viewer' ? m.role : 'editor') as RoomMember['role'],
             }))
             .filter((m) => Boolean(m.address)),
         );
       }
       if (presRes.status === 'fulfilled') {
-        const raw = Array.isArray(presRes.value?.peers) ? presRes.value.peers : [];
-        const list: RoomPeer[] = raw
-          .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
-          .map((p, idx) => ({
-            id: String(p.id ?? p.peerId ?? `peer-${idx}`),
-            address: typeof p.address === 'string' ? p.address : undefined,
-            label: typeof p.label === 'string' ? p.label : typeof p.address === 'string' ? p.address.slice(0, 10) : `Peer ${idx + 1}`,
-            trackId: typeof p.trackId === 'string' ? p.trackId : undefined,
-          }));
+        const raw = Array.isArray(presRes.value?.presence) ? presRes.value.presence : [];
+        const list: RoomPeer[] = raw.map((p, idx) => ({
+          id: String(p.clientId || p.userAddress || `peer-${idx}`),
+          address: p.userAddress,
+          label: p.displayName || (p.userAddress ? p.userAddress.slice(0, 10) : `Peer ${idx + 1}`),
+          trackId: p.trackId ?? undefined,
+        }));
         setPeers(list);
-        onLiveStatusChange(connected, Math.max(connected ? 1 : 0, list.length));
+        onLiveStatusChange(connected, Math.max(connected ? 1 : 0, presRes.value?.connectedPeers ?? list.length));
       }
     } catch {
       // Non-fatal room poll
     }
-  }, [songId, connected, onLiveStatusChange]);
+  }, [songId, userAddress, connected, onLiveStatusChange]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -233,19 +291,30 @@ export const Branch: React.FC<Props> = ({
       });
       await roomsClient
         .pushPresence(songId, {
-          peerId: dawDoc.peer,
-          address: userAddress ?? 'guest',
+          clientId: dawDoc.peer,
+          displayName: userAddress ? userAddress.slice(0, 10) : undefined,
           trackId: st.selectedTrackId,
-          playhead: st.playhead,
+          cursorSec: st.playhead,
           playing: st.isPlaying,
+          bpm: st.bpm,
         })
         .catch(() => {});
 
-      const pulled = await roomsClient.pullUpdates(songId, lastUpdateIdRef.current).catch(() => null);
+      const pulled = await roomsClient.pullUpdates(songId, lastUpdateSeqRef.current).catch(() => null);
       if (pulled && Array.isArray(pulled.updates) && pulled.updates.length > 0) {
-        const latest = pulled.updates[pulled.updates.length - 1];
-        if (typeof latest?.id === 'string') {
-          lastUpdateIdRef.current = latest.id;
+        for (const item of pulled.updates) {
+          if (typeof item.seq === 'number' && item.seq > lastUpdateSeqRef.current) {
+            lastUpdateSeqRef.current = item.seq;
+          }
+          if (item.clientId !== dawDoc.peer && typeof item.updateB64 === 'string' && item.updateB64) {
+            try {
+              const binary = atob(item.updateB64);
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+              const decoded = JSON.parse(new TextDecoder().decode(bytes));
+              if (Array.isArray(decoded)) dawDoc.importUpdates(decoded);
+            } catch {}
+          }
         }
       }
       await refreshRoom();
@@ -253,7 +322,10 @@ export const Branch: React.FC<Props> = ({
 
     const unsubDoc = dawDoc.subscribe((ops) => {
       if (!connected || ops.length === 0) return;
-      void roomsClient.pushUpdates(songId, { peer: dawDoc.peer, ops }).catch(() => {});
+      const bytes = new TextEncoder().encode(JSON.stringify(ops));
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      void roomsClient.pushUpdates(songId, { clientId: dawDoc.peer, updateB64: btoa(binary) }).catch(() => {});
     });
 
     void tick();
@@ -298,7 +370,7 @@ export const Branch: React.FC<Props> = ({
     }
     setBusy(true);
     try {
-      await editingClient.dagCreateBranch(songId, { name: clean, fromBranch: activeBranch });
+      await editingClient.dagCreateBranch(songId, { name: clean, activate: true });
       onBranchChange(clean);
       setNewBranchName('');
       toast.success(`Switched to branch ${clean}`);
@@ -314,7 +386,7 @@ export const Branch: React.FC<Props> = ({
     if (name === activeBranch) return;
     setBusy(true);
     try {
-      await editingClient.dagSwitchBranch(songId, { name });
+      await editingClient.dagSwitchBranch(songId, { branchName: name });
       onBranchChange(name);
       toast.success(`Switched to ${name}`);
       await refreshDag();
@@ -329,7 +401,7 @@ export const Branch: React.FC<Props> = ({
     if (sourceBranch === 'main') return;
     setBusy(true);
     try {
-      await editingClient.dagMergeBranch(songId, { source: sourceBranch, target: 'main' });
+      await editingClient.dagMergeBranch(songId, { sourceBranchName: sourceBranch, targetBranchName: 'main' });
       onBranchChange('main');
       toast.success(`Merged ${sourceBranch} into main`);
       await refreshDag();
@@ -362,7 +434,7 @@ export const Branch: React.FC<Props> = ({
       };
       const res = await commitSnapshot({ songId, userAddress, message: msg, snapshot }, userAddress);
       if (!res.ok) throw new Error('Failed to save snapshot');
-      await editingClient.dagSnapshot(songId, { branch: activeBranch, message: msg, snapshot }).catch(() => {});
+      await editingClient.dagSnapshot(songId, { branchName: activeBranch, message: msg, state: snapshot }).catch(() => {});
       setSnapshotNote('');
       toast.success('Snapshot saved');
       await onSaved();
@@ -378,7 +450,7 @@ export const Branch: React.FC<Props> = ({
     setBusy(true);
     try {
       const undone = revertLastChange();
-      await editingClient.dagRevertLast(songId, { branch: activeBranch }).catch(() => {});
+      await editingClient.dagRevertLast(songId, { branchName: activeBranch }).catch(() => {});
       if (undone) {
         toast.success('Reverted last change');
       } else {
@@ -394,7 +466,7 @@ export const Branch: React.FC<Props> = ({
     setBusy(true);
     try {
       await revertAllChanges();
-      await editingClient.dagRevertAll(songId, { branch: activeBranch }).catch(() => {});
+      await editingClient.dagRevertAll(songId, { branchName: activeBranch }).catch(() => {});
       toast.success('Reverted all changes to original');
       onClose();
     } catch (err) {
@@ -416,7 +488,7 @@ export const Branch: React.FC<Props> = ({
     setBusy(true);
     try {
       const ticket = await roomsClient.ticket(songId);
-      setRoomId(ticket.roomId);
+      setRoomId(ticket.songId);
       setRoomRole(ticket.role);
       setConnected(true);
       onLiveStatusChange(true, Math.max(1, peers.length));
@@ -429,17 +501,111 @@ export const Branch: React.FC<Props> = ({
     }
   };
 
+  useEffect(() => {
+    if (!isOpen || tab !== 'live') {
+      setSuggestionsOpen(false);
+      return;
+    }
+    const q = inviteAddress.trim();
+    if (!q) {
+      setSuggestions([]);
+      setSuggestionsOpen(false);
+      setSearchingUsers(false);
+      setActiveSuggestionIdx(-1);
+      return;
+    }
+    // Skip re-querying immediately after the user picked a suggestion from the list
+    if (selectedInvite) {
+      const pickedLabel = selectedInvite.nickname
+        ? `@${selectedInvite.nickname}`
+        : selectedInvite.evmAddress || selectedInvite.svmAddress;
+      if (q.toLowerCase() === pickedLabel.toLowerCase()) {
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    setSearchingUsers(true);
+    const timer = window.setTimeout(() => {
+      void roomsClient
+        .searchUsers(q, 5, controller.signal)
+        .then((list) => {
+          if (controller.signal.aborted) return;
+          const items = Array.isArray(list) ? list.slice(0, 5) : [];
+          setSuggestions(items);
+          setActiveSuggestionIdx(items.length > 0 ? 0 : -1);
+          setSuggestionsOpen(true);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSuggestions([]);
+            setSuggestionsOpen(false);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearchingUsers(false);
+        });
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isOpen, tab, inviteAddress, selectedInvite]);
+
+  const memberAddressSet = useMemo(
+    () => new Set(members.map((m) => m.address.toLowerCase())),
+    [members],
+  );
+
+  const getSuggestionStatus = useCallback(
+    (item: UserSuggestion): 'owner' | 'member' | null => {
+      const evm = item.evmAddress?.toLowerCase() || '';
+      const svm = item.svmAddress?.toLowerCase() || '';
+      const self = userAddress?.toLowerCase() || '';
+      if (self && (evm === self || svm === self)) return 'owner';
+      if ((evm && memberAddressSet.has(evm)) || (svm && memberAddressSet.has(svm))) return 'member';
+      return null;
+    },
+    [memberAddressSet, userAddress],
+  );
+
+  const handleSelectSuggestion = (item: UserSuggestion) => {
+    if (getSuggestionStatus(item)) return;
+    const primaryAddr = item.evmAddress || item.svmAddress;
+    if (!primaryAddr) return;
+    setSelectedInvite(item);
+    setInviteAddress(item.nickname ? `@${item.nickname}` : primaryAddr);
+    setSuggestionsOpen(false);
+    setActiveSuggestionIdx(-1);
+    inviteInputRef.current?.focus();
+  };
+
   const handleInviteMember = async () => {
-    const addr = inviteAddress.trim();
-    if (!addr) {
-      toast.error('Enter a collaborator address');
+    const target = selectedInvite
+      ? selectedInvite.evmAddress || selectedInvite.svmAddress
+      : inviteAddress.trim();
+    if (!target) {
+      toast.error('Enter a collaborator wallet or username');
       return;
     }
     setBusy(true);
     try {
-      await roomsClient.addMember(songId, addr, inviteRole);
+      const res = await roomsClient.addMember(songId, target, inviteRole);
+      const added =
+        res?.member && typeof res.member === 'object' ? (res.member as Record<string, unknown>) : null;
+      const addedLabel =
+        typeof added?.nickname === 'string' && added.nickname.trim()
+          ? `@${added.nickname.trim()}`
+          : typeof added?.user_address === 'string'
+            ? shortAddr(added.user_address)
+            : shortAddr(target);
       setInviteAddress('');
-      toast.success(`Added ${addr.slice(0, 10)}… as ${inviteRole}`);
+      setSelectedInvite(null);
+      setSuggestions([]);
+      setSuggestionsOpen(false);
+      setActiveSuggestionIdx(-1);
+      toast.success(`Added ${addedLabel} as ${inviteRole}`);
       await refreshRoom();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not add collaborator');
@@ -690,25 +856,129 @@ export const Branch: React.FC<Props> = ({
               </div>
             </div>
 
-            <div className="c1-inline-form">
-              <input
-                type="text"
-                className="c1-modal-input"
-                value={inviteAddress}
-                onChange={(e) => setInviteAddress(e.target.value)}
-                placeholder="Collaborator wallet or handle…"
-              />
-              <button
-                type="button"
-                className={`c1-btn c1-btn-sm ${inviteRole === 'editor' ? 'c1-btn-cyan' : ''}`}
-                onClick={() => setInviteRole((r) => (r === 'editor' ? 'viewer' : 'editor'))}
-              >
-                {inviteRole.toUpperCase()}
-              </button>
-              <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleInviteMember()}>
-                <UserPlus size={12} /> ADD
-              </Button>
-            </div>
+            {(!roomRole || roomRole === 'owner') && (
+              <div className="c1-inline-form c1-invite-form" ref={inviteFormRef}>
+                <input
+                  ref={inviteInputRef}
+                  type="text"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={suggestionsOpen && suggestions.length > 0}
+                  aria-controls={inviteListboxId}
+                  aria-activedescendant={
+                    suggestionsOpen && activeSuggestionIdx >= 0
+                      ? `${inviteListboxId}-opt-${activeSuggestionIdx}`
+                      : undefined
+                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="c1-modal-input"
+                  value={inviteAddress}
+                  onChange={(e) => {
+                    setSelectedInvite(null);
+                    setInviteAddress(e.target.value);
+                  }}
+                  onFocus={() => {
+                    if (suggestions.length > 0 && inviteAddress.trim() && !selectedInvite) {
+                      setSuggestionsOpen(true);
+                    }
+                  }}
+                  placeholder="Collaborator wallet or handle…"
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      if (suggestions.length > 0) {
+                        e.preventDefault();
+                        setSuggestionsOpen(true);
+                        setActiveSuggestionIdx((prev) => (prev + 1) % suggestions.length);
+                      }
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      if (suggestions.length > 0 && suggestionsOpen) {
+                        e.preventDefault();
+                        setActiveSuggestionIdx((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+                      }
+                      return;
+                    }
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (suggestionsOpen && activeSuggestionIdx >= 0 && suggestions[activeSuggestionIdx]) {
+                        const chosen = suggestions[activeSuggestionIdx];
+                        if (!getSuggestionStatus(chosen)) {
+                          handleSelectSuggestion(chosen);
+                          return;
+                        }
+                      }
+                      void handleInviteMember();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className={`c1-btn c1-btn-sm ${inviteRole === 'editor' ? 'c1-btn-cyan' : ''}`}
+                  onClick={() => setInviteRole((r) => (r === 'editor' ? 'viewer' : 'editor'))}
+                >
+                  {inviteRole.toUpperCase()}
+                </button>
+                <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleInviteMember()}>
+                  <UserPlus size={12} /> ADD
+                </Button>
+                <Popover
+                  open={suggestionsOpen && (suggestions.length > 0 || searchingUsers)}
+                  onClose={() => setSuggestionsOpen(false)}
+                  anchorRef={inviteFormRef}
+                  placement="bottom"
+                  align="start"
+                  gap={4}
+                  matchAnchorWidth
+                  mobileSheet={false}
+                  role="listbox"
+                  ariaLabel="Matching collaborators"
+                  className="c1-invite-popover"
+                >
+                  <div id={inviteListboxId} className="c1-invite-results">
+                    {searchingUsers && suggestions.length === 0 ? (
+                      <div className="c1-invite-empty">Searching…</div>
+                    ) : (
+                      suggestions.map((item, idx) => {
+                        const primaryAddr = item.evmAddress || item.svmAddress;
+                        const status = getSuggestionStatus(item);
+                        const label = item.nickname ? `@${item.nickname}` : shortAddr(primaryAddr);
+                        const isActive = idx === activeSuggestionIdx;
+                        return (
+                          <button
+                            key={primaryAddr || `${item.nickname}-${idx}`}
+                            id={`${inviteListboxId}-opt-${idx}`}
+                            type="button"
+                            role="option"
+                            aria-selected={isActive}
+                            aria-disabled={Boolean(status)}
+                            disabled={Boolean(status)}
+                            className={`c1-invite-option ${isActive ? 'is-active' : ''} ${status ? 'is-disabled' : ''}`}
+                            onMouseEnter={() => setActiveSuggestionIdx(idx)}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleSelectSuggestion(item)}
+                          >
+                            <UserAvatar avatar={item.avatar} label={item.nickname || primaryAddr} />
+                            <span className="c1-invite-option-info">
+                              <span className="c1-invite-option-name">{label}</span>
+                              {item.nickname && (
+                                <span className="c1-invite-option-addr">{shortAddr(primaryAddr)}</span>
+                              )}
+                            </span>
+                            {status ? (
+                              <span className="c1-invite-option-tag">{status === 'owner' ? 'YOU' : 'ADDED'}</span>
+                            ) : (
+                              <span className="c1-invite-option-tag is-pick">PICK</span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </Popover>
+              </div>
+            )}
 
             <div className="c1-list-card">
               <div className="c1-list-head">
@@ -747,22 +1017,31 @@ export const Branch: React.FC<Props> = ({
               ) : (
                 <div className="c1-list-rows">
                   {visibleMembers.map((member) => {
-                    const isOnline = peers.some((p) => p.address === member.address);
+                    const isOnline = peers.some(
+                      (p) => p.address?.toLowerCase() === member.address.toLowerCase(),
+                    );
+                    const label = member.nickname ? `@${member.nickname}` : shortAddr(member.address);
+                    const meta = member.nickname
+                      ? `${shortAddr(member.address)} · ${member.role.toUpperCase()}`
+                      : member.role.toUpperCase();
                     return (
                       <div key={member.address} className="c1-list-row">
-                        <div className="c1-list-row-info">
-                          <span className="c1-list-row-title">
-                            {isOnline && <Check size={10} />} {member.address}
-                          </span>
-                          <span className="c1-list-row-meta">{member.role.toUpperCase()}</span>
+                        <div className="c1-list-row-lead" title={member.address}>
+                          <UserAvatar avatar={member.avatar} label={member.nickname || member.address} />
+                          <div className="c1-list-row-info">
+                            <span className="c1-list-row-title">
+                              {isOnline && <Check size={10} />} {label}
+                            </span>
+                            <span className="c1-list-row-meta">{meta}</span>
+                          </div>
                         </div>
-                        {member.role !== 'owner' && (
+                        {member.role !== 'owner' && (!roomRole || roomRole === 'owner') && (
                           <button
                             type="button"
                             className="c1-btn c1-btn-xs c1-btn-danger"
                             disabled={busy}
                             onClick={() => void handleRemoveMember(member.address)}
-                            aria-label={`Remove ${member.address}`}
+                            aria-label={`Remove ${label}`}
                           >
                             <Trash2 size={10} />
                           </button>
