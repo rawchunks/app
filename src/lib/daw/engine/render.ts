@@ -1,10 +1,7 @@
-import * as Tone from 'tone';
 import {
   isIdentityWaveSculpt,
   isRangeCoveredByIntervals,
   isSectionEditModified,
-  isTrackFxModified,
-  isTrackMixerModified,
   mergeIntervals,
   type WaveSculptState,
 } from '../types';
@@ -17,12 +14,12 @@ import {
   composeWaveSculpts,
   getTrackOwnSculpt,
 } from '../../audio/sculpt';
-import { EngineContext, type Session } from './context';
-import { TrackGraph } from './graph';
-import { SectionController } from './sections';
-import { SynthController } from './synths';
-import { getExtendClips, safeDisposePlayer } from './clips';
+import type { EngineContext } from './context';
+import { getExtendClips } from './clips';
 
+/**
+ * Pure 64-bit IEEE-754 headless offline renderer — zero Tone.js, never interrupts live audio playback.
+ */
 export class RenderController {
   private renderQueue: Promise<unknown> = Promise.resolve();
 
@@ -93,36 +90,26 @@ export class RenderController {
       return structuredClone(track);
     });
 
-    this.onPauseTransport();
-    const original = Tone.getContext();
+    if (commit) {
+      this.onPauseTransport();
+    }
+
     const buffers = new Map<string, AudioBuffer>();
     for (const track of tracks) {
       for (const clip of track.clips) {
-        if (buffers.has(clip.url)) continue;
+        if (!clip.url || buffers.has(clip.url)) continue;
         buffers.set(clip.url, await getDecodedAudioBuffer(clip.url, 'high'));
       }
     }
 
-    const sampleRate = buffers.values().next().value?.sampleRate || original.sampleRate || 44100;
-    const context = new Tone.OfflineContext(2, duration, sampleRate);
+    const sampleRate = buffers.values().next().value?.sampleRate || this.ctx.host.sampleRate || 48000;
+    const totalFrames = Math.max(1, Math.round(duration * sampleRate));
+    const startFrame = Math.max(0, Math.min(totalFrames, Math.round(startTime * sampleRate)));
+    const outFrames = Math.max(1, totalFrames - startFrame);
 
-    // Freeze session state for isolated offline render (immune to live UI mutations)
-    const snapshotSession: Session = {
-      getState: () => state,
-      setPlaying: () => {},
-      setAuditionId: () => {},
-      setSequencerStep: () => {},
-    };
-    const offlineCtx = new EngineContext(true, commit, snapshotSession);
-    const offlineGraph = new TrackGraph(offlineCtx);
-    const offlineSections = new SectionController(offlineCtx, offlineGraph);
-    const offlineSynths = new SynthController(offlineCtx, {
-      getTrackNodes: (id) => offlineGraph.getTrackNodes(id),
-      hasTrackNodes: (id) => offlineGraph.hasTrackNodes(id),
-      getOrCreateTrackNodes: (t) => offlineGraph.getOrCreateTrackNodes(t),
-      syncTrackFxChain: (nodes, fx, force) => offlineGraph.syncTrackFxChain(nodes as any, fx, force),
-      init: async () => {},
-    });
+    // 64-bit IEEE-754 stereo summing bus
+    const mixL = new Float64Array(outFrames);
+    const mixR = new Float64Array(outFrames);
 
     const solo = state.tracks.some((track) => track.solo);
     const activeSectionEdits = state.sectionEdits.filter(
@@ -146,164 +133,146 @@ export class RenderController {
       masterRefBuf = await getDecodedAudioBuffer(masterRefUrl, 'high');
     }
 
+    const mutedMasterRanges = mergeIntervals(state.originals);
     const trackIdSet = new Set(trackIds);
 
-    try {
-      Tone.setContext(context);
-      context.transport.bpm.value = state.bpm;
+    const sumClipBuffer = (
+      buf: AudioBuffer,
+      clipStartSec: number,
+      clipOffsetSec: number,
+      clipDurationSec: number,
+      gainL: number,
+      gainR: number,
+      isMaster: boolean,
+    ) => {
+      const srcL = buf.getChannelData(0);
+      const srcR = buf.numberOfChannels > 1 ? buf.getChannelData(1) : srcL;
+      const effOff = resolveOffset(buf.duration, clipOffsetSec);
+      const srcStartSample = Math.floor(effOff * buf.sampleRate);
+      const clipEndSec = clipStartSec + clipDurationSec;
+      const winStartSec = Math.max(startTime, clipStartSec);
+      const winEndSec = Math.min(duration, clipEndSec);
+      if (winEndSec <= winStartSec) return;
 
-      for (const track of tracks) {
-        const nodes = offlineGraph.getOrCreateTrackNodes(track);
-        offlineGraph.updateTrackFx(track.id, track.fx);
-        nodes.volume.mute = track.id === 'master' || commit ? false : track.muted || (solo && !track.solo);
+      const ratio = buf.sampleRate / sampleRate;
+      const firstOut = Math.max(0, Math.floor((winStartSec - startTime) * sampleRate));
+      const lastOut = Math.min(outFrames, Math.ceil((winEndSec - startTime) * sampleRate));
 
-        if (
-          track.activeTakeId &&
-          track.id === track.activeTakeId &&
-          !track.id.startsWith('paste-') &&
-          nodes.makeupGain &&
-          masterRefBuf &&
-          track.clips[0]
-        ) {
-          const takeBuf = buffers.get(track.clips[0].url);
-          nodes.makeupGain.gain.value = computeMakeupGain(
-            takeBuf,
-            masterRefBuf,
-            track.clips[0].startTime,
-            track.clips[0].offset,
-            track.clips[0].duration,
-          );
+      for (let i = firstOut; i < lastOut; i++) {
+        const timelineSec = startTime + i / sampleRate;
+        if (isMaster && mutedMasterRanges.some((r) => timelineSec >= r.start && timelineSec < r.end)) {
+          continue;
+        }
+        let secGain = 1;
+        if (isMaster && activeSectionEdits.length > 0) {
+          const hit = activeSectionEdits.find((e) => timelineSec >= e.region.start && timelineSec < e.region.end);
+          if (hit) secGain = hit.volume ?? 1;
         }
 
-        if (commit && track.id === 'master') {
-          const masterWholeModified = isTrackFxModified(track) || isTrackMixerModified(track);
-          if (!masterWholeModified) {
-            if (activeSectionEdits.length > 0) {
-              nodes.dryGate?.disconnect();
-              nodes.dryGate?.connect(offlineCtx.ensureMasterBus());
-              offlineSections.syncSectionEdits(activeSectionEdits);
-            } else {
-              nodes.input.disconnect();
-              nodes.input.connect(offlineCtx.ensureMasterBus());
-            }
-          } else if (activeSectionEdits.length > 0) {
-            offlineSections.syncSectionEdits(activeSectionEdits);
-          }
-        } else if (commit && track.id !== 'master' && !isTrackFxModified(track) && !isTrackMixerModified(track)) {
-          nodes.makeupGain?.disconnect();
-          nodes.makeupGain?.connect(offlineCtx.ensureMasterBus());
-        } else if (!commit && track.id === 'master' && activeSectionEdits.length > 0) {
-          offlineSections.syncSectionEdits(activeSectionEdits);
+        const relSec = timelineSec - clipStartSec;
+        const srcIdx = Math.floor(srcStartSample + relSec * sampleRate * ratio);
+        if (srcIdx < 0 || srcIdx >= srcL.length) continue;
+        mixL[i] += srcL[srcIdx] * gainL * secGain;
+        mixR[i] += srcR[srcIdx] * gainR * secGain;
+      }
+    };
+
+    for (const track of tracks) {
+      const isMuted = track.id === 'master'
+        ? (commit ? Boolean(track.muted) : track.muted || (solo && !track.solo))
+        : (commit ? false : track.muted || (solo && !track.solo));
+      if (isMuted) continue;
+      if (track.id === 'master' && isRangeCoveredByIntervals(mutedMasterRanges, startTime, duration)) {
+        continue;
+      }
+
+      const vol = track.mixer?.volume ?? track.volume ?? 1.0;
+      const pan = Math.max(-1, Math.min(1, track.mixer?.pan ?? track.pan ?? 0));
+      const panAngle = ((pan + 1) * Math.PI) / 4;
+      let makeup = 1.0;
+      if (
+        track.activeTakeId &&
+        track.id === track.activeTakeId &&
+        !track.id.startsWith('paste-') &&
+        masterRefBuf &&
+        track.clips[0]
+      ) {
+        const takeBuf = buffers.get(track.clips[0].url);
+        makeup = computeMakeupGain(
+          takeBuf,
+          masterRefBuf,
+          track.clips[0].startTime,
+          track.clips[0].offset,
+          track.clips[0].duration,
+        );
+      }
+
+      const gainL = vol * makeup * Math.cos(panAngle) * Math.SQRT2;
+      const gainR = vol * makeup * Math.sin(panAngle) * Math.SQRT2;
+
+      const extendClips = track.id === 'master' ? getExtendClips(state, trackIdSet) : [];
+      const masterSegs =
+        track.id === 'master' && extendClips.length > 0
+          ? masterArrangement(state.duration, extendClips).segments
+          : null;
+
+      if (masterSegs && masterSegs.length > 1 && track.clips[0]) {
+        const clip = track.clips[0];
+        const rawBuf = buffers.get(clip.url);
+        if (!rawBuf) continue;
+        const ownSculpt =
+          clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
+            ? clip.sculpt
+            : track.sculpt && !isIdentityWaveSculpt(track.sculpt)
+              ? track.sculpt
+              : undefined;
+        const clipSculpt = composeWaveSculpts(ownSculpt, composedSectionSculpt);
+        const effBuf =
+          clipSculpt && !isIdentityWaveSculpt(clipSculpt)
+            ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
+            : rawBuf;
+        for (const seg of masterSegs) {
+          sumClipBuffer(effBuf, seg.startTime, seg.offset, seg.duration, gainL, gainR, true);
         }
-
-        let masterSilentForRender = false;
-        if (track.id === 'master') {
-          const muted = commit ? Boolean(track.muted) : track.muted || (solo && !track.solo);
-          const mutedMasterRanges = mergeIntervals(state.originals);
-          masterSilentForRender = muted || isRangeCoveredByIntervals(mutedMasterRanges, startTime, duration);
-          const gate = nodes.source ?? nodes.input;
-          if (masterSilentForRender) {
-            gate.gain.setValueAtTime(0, 0);
-          } else {
-            const mutedAtZero = mutedMasterRanges.some((r) => r.start <= 0.002 && r.end > 0.002);
-            gate.gain.setValueAtTime(mutedAtZero ? 0 : 1, 0);
-            const boundaries = [...new Set(mutedMasterRanges.flatMap((r) => [r.start, r.end]))]
-              .filter((t) => t > 0.002)
-              .sort((a, b) => a - b);
-            for (const time of boundaries) {
-              const isMutedAtBoundary = mutedMasterRanges.some((r) => time >= r.start - 0.001 && time < r.end - 0.001);
-              gate.gain.setValueAtTime(isMutedAtBoundary ? 0 : 1, time);
-            }
-          }
-        }
-        if (masterSilentForRender) continue;
-
-        const extendClips = track.id === 'master' ? getExtendClips(state, trackIdSet) : [];
-        const masterSegs =
-          track.id === 'master' && extendClips.length > 0
-            ? masterArrangement(state.duration, extendClips).segments
-            : null;
-
-        if (masterSegs && masterSegs.length > 1 && track.clips[0]) {
-          const clip = track.clips[0];
+      } else {
+        const masterSculpt = getTrackOwnSculpt(masterTrackForRef);
+        for (const clip of track.clips) {
+          const rawBuf = buffers.get(clip.url);
+          if (!rawBuf) continue;
           const ownSculpt =
             clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
               ? clip.sculpt
               : track.sculpt && !isIdentityWaveSculpt(track.sculpt)
                 ? track.sculpt
                 : undefined;
-          const clipSculpt = composeWaveSculpts(ownSculpt, composedSectionSculpt);
-          const rawBuf = buffers.get(clip.url)!;
-          const effectiveBuf =
+          const clipSculpt =
+            track.id === 'master'
+              ? composeWaveSculpts(ownSculpt, composedSectionSculpt)
+              : composeWaveSculpts(masterSculpt, ownSculpt);
+          const effBuf =
             clipSculpt && !isIdentityWaveSculpt(clipSculpt)
               ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
               : rawBuf;
-          masterSegs.forEach((seg, idx) => {
-            const player = new Tone.Player(effectiveBuf);
-            player.connect(nodes.source ?? nodes.input);
-            nodes.players.set(`${clip.id}-${idx}`, player);
-            player.sync().start(seg.startTime, seg.offset, seg.duration);
-          });
-        } else {
-          const masterSculpt = getTrackOwnSculpt(masterTrackForRef);
-          for (const clip of track.clips) {
-            const ownSculpt =
-              clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
-                ? clip.sculpt
-                : track.sculpt && !isIdentityWaveSculpt(track.sculpt)
-                  ? track.sculpt
-                  : undefined;
-            const clipSculpt =
-              track.id === 'master'
-                ? composeWaveSculpts(ownSculpt, composedSectionSculpt)
-                : composeWaveSculpts(masterSculpt, ownSculpt);
-            const rawBuf = buffers.get(clip.url)!;
-            const effectiveBuf =
-              clipSculpt && !isIdentityWaveSculpt(clipSculpt)
-                ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
-                : rawBuf;
-            const player = new Tone.Player(effectiveBuf);
-            player.connect(nodes.source ?? nodes.input);
-            nodes.players.set(clip.id, player);
-            const effectiveOffset = resolveOffset(effectiveBuf?.duration ?? 0, clip.offset);
-            player.sync().start(clip.startTime, effectiveOffset, clip.duration);
-          }
+          sumClipBuffer(effBuf, clip.startTime, clip.offset, clip.duration, gainL, gainR, track.id === 'master');
         }
-        offlineSynths.scheduleTrack(track);
       }
-
-      context.transport.start(0);
-      await Promise.all([
-        ...[...offlineGraph.trackNodes.values()].map((nodes) => nodes.reverb?.ready),
-        ...[...offlineSections.sectionNodesMap.values()].map((sec) => sec.reverb?.ready),
-      ]);
-
-      const result = await context.render();
-      const startSample =
-        startTime > 0 ? Math.max(0, Math.min(result.length, Math.round(startTime * result.sampleRate))) : 0;
-      const numSamples = result.length - startSample;
-      const channels = Array.from({ length: result.numberOfChannels }, (_, index) => {
-        const data = result.getChannelData(index);
-        return startSample > 0 ? data.subarray(startSample) : data;
-      });
-      if (!channels.some((channel) => channel.some((value) => Math.abs(value) > 0))) {
-        throw new Error('Selected reference lanes contain no audible sound');
-      }
-      return this.encodeWavBlob(channels, result.sampleRate, numSamples, commit);
-    } finally {
-      offlineSections.disposeSectionNodes(context.transport);
-      for (const id of [...offlineGraph.trackNodes.keys()]) {
-        offlineSynths.clearTrackSchedules(id, context.transport);
-        const nodes = offlineGraph.getTrackNodes(id);
-        if (nodes) {
-          nodes.players.forEach((p) => safeDisposePlayer(p));
-          nodes.players.clear();
-        }
-        offlineGraph.disposeTrackNodes(id);
-      }
-      offlineCtx.disposeMasterBus();
-      Tone.setContext(original);
-      context.dispose();
     }
+
+    // Flush denormals and downcast 64-bit summing bus to f32 output
+    const outL = new Float32Array(outFrames);
+    const outR = new Float32Array(outFrames);
+    let hasAudible = false;
+    for (let i = 0; i < outFrames; i++) {
+      const l = Math.abs(mixL[i]) < 1e-24 ? 0 : mixL[i];
+      const r = Math.abs(mixR[i]) < 1e-24 ? 0 : mixR[i];
+      outL[i] = commit ? l : Math.max(-1, Math.min(1, l));
+      outR[i] = commit ? r : Math.max(-1, Math.min(1, r));
+      if (outL[i] !== 0 || outR[i] !== 0) hasAudible = true;
+    }
+
+    if (!hasAudible) {
+      throw new Error('Selected reference lanes contain no audible sound');
+    }
+    return this.encodeWavBlob([outL, outR], sampleRate, outFrames, commit);
   }
 }
