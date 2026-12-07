@@ -31,7 +31,19 @@ function resolveUrl(url: string): string {
   }
 }
 
-class AudioEngine {
+function clampUnit(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function stopDeckSilent(deck: HTMLAudioElement): void {
+  try {
+    deck.pause();
+    deck.currentTime = 0;
+    deck.volume = 0;
+  } catch { /* Ignore media element reset errors */ }
+}
+
+class AudioDeck {
   private deckA: HTMLAudioElement;
   private deckB: HTMLAudioElement;
   private activeDeck: HTMLAudioElement;
@@ -60,6 +72,40 @@ class AudioEngine {
 
     this.attachDeckListeners(this.deckA);
     this.attachDeckListeners(this.deckB);
+  }
+
+  private cancelFadeFrame(): void {
+    if (this.fadeRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(this.fadeRafId);
+      this.fadeRafId = null;
+    }
+  }
+
+  private ramp(
+    durationMs: number,
+    onStep: (progress: number) => boolean,
+    onComplete: () => void,
+  ): void {
+    this.cancelFadeFrame();
+    if (typeof requestAnimationFrame === 'undefined' || typeof performance === 'undefined') {
+      onComplete();
+      return;
+    }
+    const startTime = performance.now();
+    const tick = (now: number) => {
+      const t = clampUnit((now - startTime) / durationMs);
+      if (onStep(t) === false) {
+        this.fadeRafId = null;
+        return;
+      }
+      if (t < 1) {
+        this.fadeRafId = requestAnimationFrame(tick);
+      } else {
+        this.fadeRafId = null;
+        onComplete();
+      }
+    };
+    this.fadeRafId = requestAnimationFrame(tick);
   }
 
   private attachDeckListeners(deck: HTMLAudioElement) {
@@ -116,11 +162,7 @@ class AudioEngine {
 
     deck.addEventListener('ended', () => {
       if (deck === this.fadeOutDeck) {
-        try {
-          deck.pause();
-          deck.currentTime = 0;
-          deck.volume = 0;
-        } catch {}
+        stopDeckSilent(deck);
         this.fadeOutDeck = null;
         return;
       }
@@ -144,16 +186,9 @@ class AudioEngine {
   }
 
   private cancelActiveFade() {
-    if (this.fadeRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
-      cancelAnimationFrame(this.fadeRafId);
-      this.fadeRafId = null;
-    }
+    this.cancelFadeFrame();
     if (this.fadeOutDeck) {
-      try {
-        this.fadeOutDeck.pause();
-        this.fadeOutDeck.currentTime = 0;
-        this.fadeOutDeck.volume = 0;
-      } catch {}
+      stopDeckSilent(this.fadeOutDeck);
       this.fadeOutDeck = null;
     }
   }
@@ -163,10 +198,7 @@ class AudioEngine {
    * when transitioning from an outgoing deck on manual switch or auto-advance.
    */
   private startDeckEnvelope(incoming: HTMLAudioElement) {
-    if (this.fadeRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
-      cancelAnimationFrame(this.fadeRafId);
-      this.fadeRafId = null;
-    }
+    this.cancelFadeFrame();
 
     const outgoing =
       this.fadeOutDeck && this.fadeOutDeck !== incoming && !this.fadeOutDeck.paused
@@ -175,92 +207,57 @@ class AudioEngine {
 
     if (!outgoing) {
       if (this.fadeOutDeck && this.fadeOutDeck !== incoming) {
-        try {
-          this.fadeOutDeck.pause();
-          this.fadeOutDeck.currentTime = 0;
-          this.fadeOutDeck.volume = 0;
-        } catch {}
+        stopDeckSilent(this.fadeOutDeck);
       }
       this.fadeOutDeck = null;
 
-      if (typeof requestAnimationFrame === 'undefined' || typeof performance === 'undefined') {
-        try {
-          incoming.volume = this.masterVolume;
-        } catch {}
-        return;
-      }
-
-      const fadeInMs = 140;
-      const startTime = performance.now();
       const baseGain = this.masterVolume * 0.22;
       try {
-        incoming.volume = Math.max(0, Math.min(1, baseGain));
+        incoming.volume = clampUnit(baseGain);
       } catch {}
 
-      const tickIn = (now: number) => {
-        const t = Math.min(1, Math.max(0, (now - startTime) / fadeInMs));
-        const inGain = baseGain + Math.sin(t * Math.PI * 0.5) * (this.masterVolume - baseGain);
-        try {
-          incoming.volume = Math.max(0, Math.min(1, inGain));
-        } catch {}
-        if (t < 1) {
-          this.fadeRafId = requestAnimationFrame(tickIn);
-        } else {
-          this.fadeRafId = null;
+      this.ramp(
+        140,
+        (t) => {
+          const inGain = baseGain + Math.sin(t * Math.PI * 0.5) * (this.masterVolume - baseGain);
+          try {
+            incoming.volume = clampUnit(inGain);
+          } catch {}
+          return true;
+        },
+        () => {
           try {
             incoming.volume = this.masterVolume;
           } catch {}
-        }
-      };
-
-      this.fadeRafId = requestAnimationFrame(tickIn);
+        },
+      );
       return;
     }
 
     const durationMs = this.isAutoOverlap ? 420 : 320;
-    if (typeof requestAnimationFrame === 'undefined' || typeof performance === 'undefined') {
-      try {
-        incoming.volume = this.masterVolume;
-        outgoing.pause();
-        outgoing.currentTime = 0;
-        outgoing.volume = 0;
-      } catch {}
-      this.fadeOutDeck = null;
-      return;
-    }
-
-    const startTime = performance.now();
     const startOutgoingVol = outgoing.volume > 0 ? outgoing.volume : this.masterVolume;
     try {
       incoming.volume = this.masterVolume * 0.18;
     } catch {}
 
-    const tick = (now: number) => {
-      const t = Math.min(1, Math.max(0, (now - startTime) / durationMs));
-      const angle = t * Math.PI * 0.5;
-      const inGain = Math.sin(angle) * this.masterVolume;
-      const outGain = Math.cos(angle) * startOutgoingVol;
-
-      try {
-        incoming.volume = Math.max(0, Math.min(1, inGain));
-        outgoing.volume = Math.max(0, Math.min(1, outGain));
-      } catch {}
-
-      if (t < 1) {
-        this.fadeRafId = requestAnimationFrame(tick);
-      } else {
-        this.fadeRafId = null;
+    this.ramp(
+      durationMs,
+      (t) => {
+        const angle = t * Math.PI * 0.5;
+        try {
+          incoming.volume = clampUnit(Math.sin(angle) * this.masterVolume);
+          outgoing.volume = clampUnit(Math.cos(angle) * startOutgoingVol);
+        } catch {}
+        return true;
+      },
+      () => {
         try {
           incoming.volume = this.masterVolume;
-          outgoing.pause();
-          outgoing.currentTime = 0;
-          outgoing.volume = 0;
         } catch {}
+        stopDeckSilent(outgoing);
         this.fadeOutDeck = null;
-      }
-    };
-
-    this.fadeRafId = requestAnimationFrame(tick);
+      },
+    );
   }
 
   public setOnTimeUpdate(cb: (time: number) => void) {
@@ -282,9 +279,7 @@ class AudioEngine {
     if (resolveUrl(this.standbyDeck.src) === resolved) return;
     if (this.fadeOutDeck === this.standbyDeck) return;
     try {
-      this.standbyDeck.pause();
-      this.standbyDeck.volume = 0;
-      this.standbyDeck.currentTime = 0;
+      stopDeckSilent(this.standbyDeck);
       this.standbyDeck.src = url;
       this.standbyDeck.load();
     } catch {}
@@ -305,16 +300,9 @@ class AudioEngine {
       typeof requestAnimationFrame !== 'undefined' &&
       typeof performance !== 'undefined'
     ) {
-      if (this.fadeRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
-        cancelAnimationFrame(this.fadeRafId);
-        this.fadeRafId = null;
-      }
+      this.cancelFadeFrame();
       if (this.fadeOutDeck && this.fadeOutDeck !== this.activeDeck) {
-        try {
-          this.fadeOutDeck.pause();
-          this.fadeOutDeck.currentTime = 0;
-          this.fadeOutDeck.volume = 0;
-        } catch {}
+        stopDeckSilent(this.fadeOutDeck);
       }
 
       const outgoing = this.activeDeck;
@@ -332,31 +320,23 @@ class AudioEngine {
       } catch {}
       this.resetting = false;
 
-      const startTime = performance.now();
       const startVol = outgoing.volume > 0 ? outgoing.volume : this.masterVolume;
-      const fadeOutMs = 300;
-      const tickOut = (now: number) => {
-        if (this.fadeOutDeck !== outgoing) return;
-        const t = Math.min(1, Math.max(0, (now - startTime) / fadeOutMs));
-        const outGain = Math.cos(t * Math.PI * 0.5) * startVol;
-        try {
-          outgoing.volume = Math.max(0, Math.min(1, outGain));
-        } catch {}
-        if (t < 1) {
-          this.fadeRafId = requestAnimationFrame(tickOut);
-        } else {
-          this.fadeRafId = null;
+      this.ramp(
+        300,
+        (t) => {
+          if (this.fadeOutDeck !== outgoing) return false;
           try {
-            outgoing.pause();
-            outgoing.currentTime = 0;
-            outgoing.volume = 0;
+            outgoing.volume = clampUnit(Math.cos(t * Math.PI * 0.5) * startVol);
           } catch {}
+          return true;
+        },
+        () => {
+          stopDeckSilent(outgoing);
           if (this.fadeOutDeck === outgoing) {
             this.fadeOutDeck = null;
           }
-        }
-      };
-      this.fadeRafId = requestAnimationFrame(tickOut);
+        },
+      );
       return;
     }
 
@@ -390,11 +370,7 @@ class AudioEngine {
 
     if (!this.activeDeck.paused && Boolean(activeResolved) && activeResolved !== resolved) {
       if (this.fadeOutDeck && this.fadeOutDeck !== this.activeDeck) {
-        try {
-          this.fadeOutDeck.pause();
-          this.fadeOutDeck.currentTime = 0;
-          this.fadeOutDeck.volume = 0;
-        } catch {}
+        stopDeckSilent(this.fadeOutDeck);
       }
       const previousDeck = this.activeDeck;
       this.activeDeck = this.standbyDeck;
@@ -449,7 +425,7 @@ class AudioEngine {
 
   public play(offset = 0, duration = 0) {
     if (!this.activeDeck.src) {
-      console.warn('AudioEngine: No audio source loaded to play.');
+      console.warn('AudioDeck: No audio source loaded to play.');
       return;
     }
 
@@ -481,7 +457,6 @@ class AudioEngine {
         if (currentSwitchId !== this.trackSwitchId || deck !== this.activeDeck || !this.isPlaying) {
           return;
         }
-        // If browser deferred play because media is still loading initial metadata, arm canplay fallback
         if (deck.readyState < 2) {
           this.pendingPlay = true;
           return;
@@ -499,38 +474,30 @@ class AudioEngine {
     this.isPlaying = false;
     this.pendingPlay = false;
     const el = this.activeDeck;
-    if (
-      el.paused ||
-      typeof requestAnimationFrame === 'undefined' ||
-      typeof performance === 'undefined'
-    ) {
+    if (el.paused) {
       try {
         el.pause();
         el.volume = this.masterVolume;
       } catch {}
       return;
     }
-    const startTime = performance.now();
     const startVol = el.volume > 0 ? el.volume : this.masterVolume;
-    const fadeOutMs = 120;
-    const tickPause = (now: number) => {
-      if (this.isPlaying || this.activeDeck !== el) return;
-      const t = Math.min(1, Math.max(0, (now - startTime) / fadeOutMs));
-      const outGain = Math.cos(t * Math.PI * 0.5) * startVol;
-      try {
-        el.volume = Math.max(0, Math.min(1, outGain));
-      } catch {}
-      if (t < 1) {
-        this.fadeRafId = requestAnimationFrame(tickPause);
-      } else {
-        this.fadeRafId = null;
+    this.ramp(
+      120,
+      (t) => {
+        if (this.isPlaying || this.activeDeck !== el) return false;
+        try {
+          el.volume = clampUnit(Math.cos(t * Math.PI * 0.5) * startVol);
+        } catch {}
+        return true;
+      },
+      () => {
         try {
           el.pause();
           el.volume = this.masterVolume;
         } catch {}
-      }
-    };
-    this.fadeRafId = requestAnimationFrame(tickPause);
+      },
+    );
   }
 
   public seek(seconds: number) {
@@ -550,7 +517,7 @@ class AudioEngine {
   }
 
   public setVolume(val: number) {
-    this.masterVolume = Math.max(0, Math.min(1, val));
+    this.masterVolume = clampUnit(val);
     if (this.fadeRafId === null) {
       try {
         this.activeDeck.volume = this.masterVolume;
@@ -575,4 +542,4 @@ class AudioEngine {
   }
 }
 
-export const audio = new AudioEngine();
+export const audio = new AudioDeck();
