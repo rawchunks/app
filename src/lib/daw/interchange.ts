@@ -90,3 +90,150 @@ export function exportWavBlob(
   const bytes = encodeWav(channels, sampleRate, bitDepth, options);
   return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
 }
+
+// ---------- Pure-TS Uncompressed ZIP Writer (IEEE CRC-32) for DAWproject v0.12 ----------
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+export function buildZipArchive(files: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+  const encoder = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBytes = encoder.encode(file.name);
+    const sum = crc32(file.data);
+    const size = file.data.byteLength;
+
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0, true);
+    lv.setUint16(8, 0, true); // stored
+    lv.setUint32(14, sum, true);
+    lv.setUint32(18, size, true);
+    lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    localParts.push(local, file.data);
+
+    const central = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(central.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint32(16, sum, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    central.set(nameBytes, 46);
+    centralParts.push(central);
+
+    offset += local.byteLength + size;
+  }
+
+  const centralSize = centralParts.reduce((s, c) => s + c.byteLength, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+
+  const total = offset + centralSize + eocd.byteLength;
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const part of [...localParts, ...centralParts, eocd]) {
+    out.set(part, p);
+    p += part.byteLength;
+  }
+  return out;
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function exportDawProjectBlob(project: {
+  title: string;
+  bpm: number;
+  timeSignature: [number, number];
+  duration: number;
+  tracks: DAWTrack[];
+}): Blob {
+  const enc = new TextEncoder();
+  const metadataXml = `<?xml version="1.0" encoding="UTF-8"?>\n<MetaData>\n  <Title>${escapeXml(project.title || 'Untitled')}</Title>\n  <Application name="Rawchunks" version="1.0"/>\n</MetaData>\n`;
+
+  const trackXml = project.tracks
+    .map((t) => {
+      const contentType = t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel' ? 'notes' : 'audio';
+      const clipsXml = (t.clips ?? [])
+        .map(
+          (c) =>
+            `      <Clip name="${escapeXml(c.name)}" time="${c.startTime.toFixed(4)}" duration="${c.duration.toFixed(4)}" playStart="${(c.offset || 0).toFixed(4)}"><Audio file="${escapeXml(c.url)}"/></Clip>`,
+        )
+        .join('\n');
+      return [
+        `    <Track id="${escapeXml(t.id)}" name="${escapeXml(t.name)}" contentType="${contentType}" color="${escapeXml(t.color)}">`,
+        `      <Channel audioChannels="2" role="${t.id === 'master' ? 'master' : 'regular'}">`,
+        `        <Volume value="${(t.volume ?? 1).toFixed(4)}" unit="linear"/>`,
+        `        <Pan value="${(t.pan ?? 0).toFixed(4)}" unit="normalized"/>`,
+        `        <Mute value="${Boolean(t.muted)}"/>`,
+        `      </Channel>`,
+        clipsXml,
+        `    </Track>`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    })
+    .join('\n');
+
+  const projectXml = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<Project version="0.12">`,
+    `  <Application name="Rawchunks" version="1.0"/>`,
+    `  <Transport>`,
+    `    <Tempo value="${project.bpm.toFixed(2)}" unit="bpm"/>`,
+    `    <TimeSignature numerator="${project.timeSignature[0]}" denominator="${project.timeSignature[1]}"/>`,
+    `  </Transport>`,
+    `  <Structure>`,
+    trackXml,
+    `  </Structure>`,
+    `</Project>`,
+    '',
+  ].join('\n');
+
+  const zip = buildZipArchive([
+    { name: 'metadata.xml', data: enc.encode(metadataXml) },
+    { name: 'project.xml', data: enc.encode(projectXml) },
+  ]);
+
+  return new Blob([zip.buffer as ArrayBuffer], { type: 'application/vnd.bitwig.dawproject+zip' });
+}
