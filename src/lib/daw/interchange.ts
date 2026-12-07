@@ -11,6 +11,7 @@
 
 import { parseStrudelPattern } from './strudel/parse';
 import type { DAWTrack, SongScore } from './types';
+export { encodeFlacLossless, encodeMp3Real, type FlacEncodeResult } from './encode';
 
 export type WavBitDepth = 16 | 24 | 32;
 
@@ -366,4 +367,81 @@ export function encodeMidi(
 export function exportMidiBlob(tracks: DAWTrack[], bpm = 120, timeSignature: [number, number] = [4, 4]): Blob {
   const bytes = encodeMidi(tracks, bpm, timeSignature);
   return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/midi' });
+}
+
+// ---------- MusicXML 4.0 (.musicxml) Exporter ----------
+
+export function exportMusicXml(
+  tracks: DAWTrack[],
+  bpm = 120,
+  timeSignature: [number, number] = [4, 4],
+  title = 'Rawchunks Score',
+  _score?: SongScore | null,
+): string {
+  const divisions = 4; // 16th-note subdivisions per quarter note
+  const noteTracks = tracks.filter((t) => t.pianoRollNotes && t.pianoRollNotes.length > 0);
+  const parts = noteTracks.length > 0 ? noteTracks : [{ id: 'P1', name: 'Lead', pianoRollNotes: [] } as unknown as DAWTrack];
+
+  const partListXml = parts
+    .map((t, i) => `    <score-part id="P${i + 1}"><part-name>${escapeXml(t.name)}</part-name></score-part>`)
+    .join('\n');
+
+  const partBodies = parts
+    .map((t, i) => {
+      const notes = [...(t.pianoRollNotes ?? [])].sort((a, b) => a.startTime - b.startTime);
+      const notesXml = notes
+        .map((n) => {
+          const m = n.pitch.toUpperCase().match(/^([A-G])(#|B)?(-?\d)$/);
+          const step = m ? m[1] : 'C';
+          const alter = m?.[2] === '#' ? 1 : m?.[2] === 'B' ? -1 : 0;
+          const octave = m ? parseInt(m[3], 10) : 4;
+          const dur = Math.max(1, Math.round(n.duration));
+          return [
+            `      <note>`,
+            `        <pitch><step>${step}</step>${alter !== 0 ? `<alter>${alter}</alter>` : ''}<octave>${octave}</octave></pitch>`,
+            `        <duration>${dur}</duration>`,
+            `        <type>${dur >= 4 ? 'quarter' : dur >= 2 ? 'eighth' : '16th'}</type>`,
+            `      </note>`,
+          ].join('\n');
+        })
+        .join('\n');
+
+      return [
+        `  <part id="P${i + 1}">`,
+        `    <measure number="1">`,
+        `      <attributes>`,
+        `        <divisions>${divisions}</divisions>`,
+        `        <time><beats>${timeSignature[0]}</beats><beat-type>${timeSignature[1]}</beat-type></time>`,
+        `      </attributes>`,
+        `      <direction><sound tempo="${Math.round(bpm)}"/></direction>`,
+        notesXml || `      <note><rest/><duration>${divisions * timeSignature[0]}</duration><type>whole</type></note>`,
+        `    </measure>`,
+        `  </part>`,
+      ].join('\n');
+    })
+    .join('\n');
+
+  return [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<score-partwise version="4.0">`,
+    `  <work><work-title>${escapeXml(title)}</work-title></work>`,
+    `  <part-list>`,
+    partListXml,
+    `  </part-list>`,
+    partBodies,
+    `</score-partwise>`,
+    '',
+  ].join('\n');
+}
+
+export function exportMusicXmlBlob(
+  tracks: DAWTrack[],
+  bpm = 120,
+  timeSignature: [number, number] = [4, 4],
+  title = 'Rawchunks Score',
+  score?: SongScore | null,
+): Blob {
+  return new Blob([exportMusicXml(tracks, bpm, timeSignature, title, score)], {
+    type: 'application/vnd.recordare.musicxml+xml',
+  });
 }
