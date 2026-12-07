@@ -260,3 +260,220 @@ function buildTelemetryPayload() {
     meterSnapshot: { master, tracks: trackTelemetry },
   };
 }
+
+function resolveOpAccent(op: StagedOp, tracks: readonly DAWTrack[]): string {
+  if (op.op === 'add_automation') return 'var(--warning)';
+  if (op.op === 'set_master_eq' || op.op === 'match_lufs' || op.trackId === 'master') {
+    return 'var(--primary)';
+  }
+  const track = op.trackId ? tracks.find((t) => t.id === op.trackId) : undefined;
+  if (track?.color) return track.color;
+  if (track) return getStemColor(track.stemType || track.name);
+  return 'var(--accent)';
+}
+
+function computeNextStateForOps(
+  operations: readonly StagedOp[],
+  state: ReturnType<typeof useDawStore.getState>,
+): {
+  trackDevices: Map<string, Device[]>;
+  trackBuses: Map<string, Bus>;
+  trackMixers: Map<string, { volume: number; pan: number; muted: boolean; solo: boolean }>;
+  trackSpatials: Map<string, Spatial>;
+  automationLanes: AutomationLane[];
+  masterEq: MasterEq | null;
+  matchTargetLufs: number | null;
+} {
+  const trackDevices = new Map<string, Device[]>();
+  const trackBuses = new Map<string, Bus>();
+  const trackMixers = new Map<string, { volume: number; pan: number; muted: boolean; solo: boolean }>();
+  const trackSpatials = new Map<string, Spatial>();
+  const automationLanes: AutomationLane[] = [];
+  let masterEq: MasterEq | null = null;
+  let matchTargetLufs: number | null = null;
+
+  const getTrack = (id?: string) => state.tracks.find((t) => t.id === (id || 'master')) ?? state.tracks[0];
+  const getDevices = (trackId: string): Device[] => {
+    const existing = trackDevices.get(trackId);
+    if (existing) return existing;
+    const t = getTrack(trackId);
+    const cloned = structuredClone(t?.devices ?? []);
+    trackDevices.set(trackId, cloned);
+    return cloned;
+  };
+  const getBus = (trackId: string): Bus => {
+    const existing = trackBuses.get(trackId);
+    if (existing) return existing;
+    const t = getTrack(trackId);
+    const cloned = { ...DEFAULT_BUS, ...(t?.bus ?? {}) };
+    trackBuses.set(trackId, cloned);
+    return cloned;
+  };
+  const getMixer = (trackId: string) => {
+    const existing = trackMixers.get(trackId);
+    if (existing) return existing;
+    const t = getTrack(trackId);
+    const cloned = {
+      volume: t?.mixer?.volume ?? t?.volume ?? 1,
+      pan: t?.mixer?.pan ?? t?.pan ?? 0,
+      muted: Boolean(t?.mixer?.muted ?? t?.muted),
+      solo: Boolean(t?.mixer?.solo ?? t?.solo),
+    };
+    trackMixers.set(trackId, cloned);
+    return cloned;
+  };
+  const getSpatial = (trackId: string): Spatial => {
+    const existing = trackSpatials.get(trackId);
+    if (existing) return existing;
+    const t = getTrack(trackId);
+    const cloned = {
+      ...DEFAULT_SPATIAL,
+      ...(t?.spatial ?? {}),
+      orbitKeyframes: structuredClone(t?.spatial?.orbitKeyframes ?? []),
+    };
+    trackSpatials.set(trackId, cloned);
+    return cloned;
+  };
+
+  for (const op of operations) {
+    const targetId = op.trackId || 'master';
+
+    if (op.op === 'add_device' && op.device) {
+      const list = getDevices(targetId);
+      const created = createDefaultDevice(op.device, op.preset);
+      if (op.params) created.params = { ...created.params, ...op.params };
+      if (typeof op.slot === 'number' && op.slot >= 0 && op.slot <= list.length) {
+        list.splice(op.slot, 0, created);
+      } else {
+        list.push(created);
+      }
+      continue;
+    }
+
+    if (op.op === 'set_device_param' && op.device) {
+      const list = getDevices(targetId);
+      let dev =
+        (op.deviceId ? list.find((d) => d.id === op.deviceId) : undefined) ??
+        list.find((d) => d.kind === op.device);
+      if (!dev) {
+        dev = createDefaultDevice(op.device, op.preset);
+        list.push(dev);
+      }
+      dev.enabled = true;
+      dev.bypassed = false;
+      if (op.params) {
+        dev.params = { ...dev.params, ...op.params };
+      }
+      if (op.bands?.length) {
+        dev.params = { ...dev.params, ...encodeBandParams(op.bands) };
+        const scBand = op.bands.find((b) => b.sidechainTrackId);
+        if (scBand?.sidechainTrackId) {
+          const bus = getBus(targetId);
+          bus.sidechainSource = scBand.sidechainTrackId;
+        }
+      }
+      continue;
+    }
+
+    if (op.op === 'set_mixer') {
+      const mixer = getMixer(targetId);
+      const bus = getBus(targetId);
+      if (typeof op.volumeDb === 'number') mixer.volume = dbToLinear(op.volumeDb);
+      if (typeof op.pan === 'number') mixer.pan = Math.max(-1, Math.min(1, op.pan));
+      if (typeof op.mute === 'boolean') mixer.muted = op.mute;
+      if (typeof op.solo === 'boolean') mixer.solo = op.solo;
+      if (typeof op.trimDb === 'number') bus.trimDb = op.trimDb;
+      if (typeof op.hpfHz === 'number') bus.hpfHz = op.hpfHz;
+      if (typeof op.width === 'number') bus.width = op.width;
+      if (typeof op.polarity === 'boolean') bus.polarity = op.polarity;
+      if (typeof op.mono === 'boolean') bus.mono = op.mono;
+      if (typeof op.sendA === 'number') bus.sendA = op.sendA;
+      if (typeof op.sendB === 'number') bus.sendB = op.sendB;
+      if (op.sidechainSource !== undefined) bus.sidechainSource = op.sidechainSource;
+      continue;
+    }
+
+    if (op.op === 'add_automation' && op.parameter && op.points?.length) {
+      automationLanes.push({
+        id: `auto-${targetId}-${op.parameter}`,
+        trackId: targetId,
+        param: op.parameter,
+        mode: 'read',
+        visible: true,
+        trimOffset: 0,
+        points: op.points.map((p, idx) => ({
+          id: `pt-${targetId}-${op.parameter}-${idx}`,
+          time: p.timeSec,
+          value: p.value,
+        })),
+      });
+      continue;
+    }
+
+    if (op.op === 'set_spatial') {
+      const sp = getSpatial(targetId);
+      sp.enabled = true;
+      if (typeof op.azimuthDeg === 'number') sp.azimuth = op.azimuthDeg;
+      if (typeof op.elevationDeg === 'number') sp.elevation = op.elevationDeg;
+      if (typeof op.distance === 'number') sp.distance = op.distance;
+      if (typeof op.spread === 'number') sp.spread = op.spread;
+      if (typeof op.roomSize === 'number') sp.roomSize = op.roomSize;
+      if (typeof op.binaural === 'boolean') sp.binaural = op.binaural;
+      continue;
+    }
+
+    if (op.op === 'set_master_eq' && op.bands?.length) {
+      const base: MasterEq = masterEq ?? {
+        ...state.masterEq,
+        bands: state.masterEq.bands.map((b) => ({ ...b })),
+      };
+      base.enabled = true;
+      base.bypassed = false;
+      if (typeof op.linearPhase === 'boolean') base.linearPhase = op.linearPhase;
+      for (const band of op.bands) {
+        const idx = typeof band.index === 'number' ? band.index : -1;
+        const matched =
+          (band.id ? base.bands.find((b) => b.id === band.id) : undefined) ??
+          (idx >= 0 && idx < base.bands.length ? base.bands[idx] : undefined) ??
+          base.bands.reduce((best, curr) =>
+            Math.abs(Math.log2(curr.freq / band.freqHz)) < Math.abs(Math.log2(best.freq / band.freqHz))
+              ? curr
+              : best,
+          );
+        if (matched) {
+          matched.freq = band.freqHz;
+          matched.gainDb = band.gainDb;
+          if (typeof band.q === 'number') matched.q = band.q;
+          if (band.type) matched.type = mapEqBandType(band.type);
+          matched.enabled = band.enabled !== false;
+        }
+      }
+      masterEq = base;
+      continue;
+    }
+
+    if (op.op === 'match_lufs' && typeof op.targetLufs === 'number') {
+      matchTargetLufs = op.targetLufs;
+      const base: MasterEq = masterEq ?? {
+        ...state.masterEq,
+        bands: state.masterEq.bands.map((b) => ({ ...b })),
+      };
+      if (typeof op.ceilingDbtp === 'number') base.ceilDb = op.ceilingDbtp;
+      if (typeof op.makeupGainDb === 'number') {
+        const bus = getBus('master');
+        bus.trimDb = Math.max(-18, Math.min(18, bus.trimDb + op.makeupGainDb));
+      }
+      masterEq = base;
+    }
+  }
+
+  return {
+    trackDevices,
+    trackBuses,
+    trackMixers,
+    trackSpatials,
+    automationLanes,
+    masterEq,
+    matchTargetLufs,
+  };
+}
