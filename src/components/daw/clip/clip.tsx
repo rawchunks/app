@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2, Sparkles, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { useGuideOwner } from '@/components/guide/owners';
 import { visibleRect } from '@/components/guide/registry';
 import { useCoarse, useSize } from '@/hooks/use-viewport';
@@ -14,12 +16,26 @@ import {
   type GranularPeakAnchor,
   type WaveSculptState,
 } from '@/lib/audio/sculpt';
+import { editingClient } from '@/lib/daw/client';
 import { dawEngine } from '@/lib/daw/engine';
+import { dspHost } from '@/lib/daw/host';
+import {
+  buildWavePyramid,
+  buildWavePyramidFromPeaks,
+  getWavePyramid,
+  renderWave,
+  type WavePyramid,
+} from '@/lib/daw/render/wave';
+import { snapSeconds } from '@/lib/daw/snap';
 import { useDawStore } from '@/lib/daw/store';
+import { synthesizeTrackLayerPeaks } from '@/lib/daw/strudel/peaks';
 import {
   createDefaultWaveSculpt,
   isIdentityWaveSculpt,
+  type AutomationLane,
   type DAWClip,
+  type DAWTrack,
+  type SpectralMode,
   type WaveSculptMode,
 } from '@/lib/daw/types';
 import { localXToRatio, type RatioRange, type Viewport } from '@/components/wave/geometry';
@@ -606,3 +622,65 @@ export const Clip: React.FC<ClipProps> = ({
     </div>
   );
 };
+
+export interface StageWaveProps {
+  songId: string;
+  track?: DAWTrack;
+  trackId: string;
+  clip?: DAWClip;
+  audioUrl?: string;
+  totalDuration: number;
+  viewStart: number;
+  viewEnd: number;
+  color: string;
+  rmsColor?: string;
+  stereoSplit?: boolean;
+  spectralMode?: SpectralMode;
+  showAutomation?: boolean;
+  automationLane?: AutomationLane | null;
+  interactive?: boolean;
+  guideAnchor?: string;
+  onSelectTrack?: () => void;
+  onSeek?: (sec: number) => void;
+  onClearActiveExtracted?: () => void;
+  onZoomWheel?: (deltaY: number, anchorRatio: number) => void;
+}
+
+interface SpectralBox {
+  startSec: number;
+  endSec: number;
+  lowHz: number;
+  highHz: number;
+}
+
+const SPEC_MIN_HZ = 60;
+const SPEC_MAX_HZ = 16000;
+
+function yRatioToHz(yRatio: number): number {
+  const clamped = Math.max(0, Math.min(1, 1 - yRatio));
+  const hz = SPEC_MIN_HZ * Math.pow(SPEC_MAX_HZ / SPEC_MIN_HZ, clamped);
+  return Math.round(hz);
+}
+
+function hzToYRatio(hz: number): number {
+  const clamped = Math.max(SPEC_MIN_HZ, Math.min(SPEC_MAX_HZ, hz));
+  const norm = Math.log(clamped / SPEC_MIN_HZ) / Math.log(SPEC_MAX_HZ / SPEC_MIN_HZ);
+  return Math.max(0, Math.min(1, 1 - norm));
+}
+
+function formatHzLabel(hz: number): string {
+  return hz >= 1000 ? `${(hz / 1000).toFixed(1)}k` : `${Math.round(hz)}`;
+}
+
+function peaksToPyramid(id: string, peaks: BipolarPeaks, duration: number): WavePyramid {
+  const n = peaks.bins;
+  const mins = new Float32Array(n);
+  const maxs = new Float32Array(n);
+  const rms = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    mins[i] = peaks.mins[i];
+    maxs[i] = peaks.maxs[i];
+    rms[i] = Math.max(Math.abs(peaks.mins[i]), Math.abs(peaks.maxs[i])) * 0.62;
+  }
+  return buildWavePyramidFromPeaks(id, mins, maxs, rms, duration);
+}
