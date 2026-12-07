@@ -43,6 +43,13 @@ describe('per-song slug routing & sharing', () => {
     expect(marketSong('/video/sng-123')).toBeNull();
   });
 
+  it('rejects removed legacy /market/:creator, /market/:creator/:song, and /my-page routes', () => {
+    expect(marketCreator('/market/malysh')).toBeNull();
+    expect(marketCreator('/market/malysh/song')).toBeNull();
+    expect(marketSong('/market/malysh/song')).toBeNull();
+    expect(parseRoute('/my-page')).not.toBe('profile');
+  });
+
   it('builds share URLs and X post copy pointing directly to /:creator/:song-slug', () => {
     const url = buildShareUrl('malysh', 'Chasing the Antelope');
     expect(url.endsWith('/malysh/Chasing-the-Antelope')).toBe(true);

@@ -1,4 +1,4 @@
-import type { Route } from '../components/layout';
+export type Route = 'studio' | 'profile' | 'dashboard' | 'market' | 'editor' | 'video' | 'song';
 
 const RESERVED_ROOT_SEGMENTS = new Set([
   '',
@@ -84,11 +84,6 @@ export function marketCreator(pathname: string): string | null {
   const clean = pathname.replace(/^\/+|\/+$/g, '');
   if (!clean) return null;
 
-  const legacyMatch = /^market\/([^/]+)(?:\/[^/]+)?$/i.exec(clean);
-  if (legacyMatch) {
-    return decodeSegment(legacyMatch[1]);
-  }
-
   const segments = clean.split('/');
   if (segments.length === 1 || segments.length === 2) {
     const firstLower = segments[0].toLowerCase();
@@ -103,11 +98,6 @@ export function marketSong(pathname: string): string | null {
   const clean = pathname.replace(/^\/+|\/+$/g, '');
   if (!clean) return null;
 
-  const legacyMatch = /^market\/[^/]+\/([^/]+)$/i.exec(clean);
-  if (legacyMatch) {
-    return decodeSegment(legacyMatch[1]);
-  }
-
   const segments = clean.split('/');
   if (segments.length === 2) {
     const firstLower = segments[0].toLowerCase();
@@ -120,7 +110,7 @@ export function marketSong(pathname: string): string | null {
 
 export function parseRoute(pathname: string): Route {
   const clean = pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
-  if (clean === 'my-page' || clean === 'profile') return 'profile';
+  if (clean === 'profile') return 'profile';
   if (clean === 'dashboard') return 'dashboard';
   if (clean === 'editor' || /^editor\/[^/]+$/.test(clean)) return 'editor';
   if (clean === 'video' || /^video\/[^/]+$/.test(clean)) return 'video';

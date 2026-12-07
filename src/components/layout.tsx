@@ -1,12 +1,13 @@
-import { useGuideOwner } from './guide/owners';
 import React from 'react';
 import { AudioWaveform, BarChart3, Radio, FileMusic } from 'lucide-react';
-import { Player } from './player';
-import { Tooltip } from './daw/tooltip';
-import { AccountChip } from './account';
-import { Session } from './session';
-
-export type Route = 'studio' | 'profile' | 'dashboard' | 'market' | 'editor' | 'video' | 'song';
+import { AccountChip } from '@/components/auth/chip';
+import { useGuideOwner } from '@/components/guide/owners';
+import { Player } from '@/components/playback/player';
+import { Preview } from '@/components/preview';
+import { Session } from '@/components/session/trigger';
+import { Tooltip } from '@/components/ui/tooltip';
+import { useHotkeys } from '@/hooks/use-hotkeys';
+import type { Route } from '@/lib/routes';
 
 export interface Props {
   current: Route;
@@ -16,6 +17,7 @@ export interface Props {
 
 export const Layout: React.FC<Props> = ({ current, onNavigate, children }) => {
   const isWorkstation = current === 'editor' || current === 'video';
+  useHotkeys(!isWorkstation);
   useGuideOwner({ id: 'navigation', scope: current, handles: step => step.id === 'A6', prepare: () => isWorkstation ? { target: 'editor.back', description: 'Use the workstation back button to leave the project.' } : { focus: '[aria-current="page"]' } });
   const navItems: { id: Route; label: string; Icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'studio', label: 'STUDIO', Icon: AudioWaveform },
@@ -73,8 +75,9 @@ export const Layout: React.FC<Props> = ({ current, onNavigate, children }) => {
         {children}
       </main>
 
-      {/* Persistent Audio Transport Dock (absorbed into unified Stage Console on /song) */}
-      {!isWorkstation && <Player headless={current === 'song'} />}
+      {/* Persistent Audio Transport Dock (unmounted on /song Stage Console and full-page workstations) */}
+      {!isWorkstation && current !== 'song' && <Player />}
+      {!isWorkstation && <Preview />}
 
       {/* Bottom Tab Navigation (visible on mobile, directly under the player strip) */}
       {!isWorkstation && (
