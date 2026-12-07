@@ -160,3 +160,220 @@ export async function fetchSongScore(songId: string, signal?: AbortSignal): Prom
   );
   return normalizeSongScore(raw, songId);
 }
+
+export interface StudioTurnRequest {
+  songId?: string;
+  prompt: string;
+  selection?: { start: number; end: number } | null;
+  tracks?: Array<Record<string, unknown>>;
+  telemetry?: Record<string, unknown>;
+  stream?: boolean;
+}
+
+export interface StudioTurnResult {
+  summary: string;
+  branch?: string;
+  lufsDelta?: number;
+  operations: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export const editingClient = {
+  analysis: fetchSongScore,
+
+  dagBranches: (songId: string, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/branches`,
+      { method: 'GET', ...(signal ? { signal } : {}) },
+      'Failed to list DAG branches',
+    ),
+
+  dagCreateBranch: (songId: string, body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/branches`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Failed to create DAG branch',
+    ),
+
+  dagSwitchBranch: (songId: string, body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/branches/switch`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Failed to switch DAG branch',
+    ),
+
+  dagMergeBranch: (songId: string, body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/branches/merge`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Failed to merge DAG branch',
+    ),
+
+  dagSnapshots: (songId: string, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/snapshots`,
+      { method: 'GET', ...(signal ? { signal } : {}) },
+      'Failed to list DAG snapshots',
+    ),
+
+  dagSnapshot: (songId: string, body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/snapshots`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Failed to commit DAG snapshot',
+    ),
+
+  dagRevertLast: (songId: string, body: Record<string, unknown> = {}, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/revert-last`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Failed to revert last change',
+    ),
+
+  dagRevertAll: (songId: string, body: Record<string, unknown> = {}, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/revert-all`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Failed to revert all changes',
+    ),
+
+  dagGetLanes: (songId: string, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/lanes`,
+      { method: 'GET', ...(signal ? { signal } : {}) },
+      'Failed to load DAG lanes',
+    ),
+
+  dagSaveLanes: (songId: string, body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      `/api/editing/dag/${encodeURIComponent(songId)}/lanes`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Failed to save DAG lanes',
+    ),
+
+  align: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<{ offsetSec: number; correlation: number; [key: string]: unknown }>(
+      '/api/editing/align',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Audio alignment failed',
+    ),
+
+  transcribe: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/transcribe',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Transcription failed',
+    ),
+
+  unmask: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/unmask',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Unmask operation failed',
+    ),
+
+  latent: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/latent',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Latent edit failed',
+    ),
+
+  latentMorph: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/latent/morph',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Latent morph failed',
+    ),
+
+  latentRepaint: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/latent/repaint',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Latent repaint failed',
+    ),
+
+  latentCodes: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/latent/codes',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Latent code extraction failed',
+    ),
+
+  cancel: (taskId: string, signal?: AbortSignal) =>
+    api.json<{ cancelled: boolean; taskId: string }>(
+      `/api/editing/cancel/${encodeURIComponent(taskId)}`,
+      { method: 'POST', ...(signal ? { signal } : {}) },
+      'Task cancellation failed',
+    ),
+};
