@@ -164,9 +164,16 @@ export async function fetchSongScore(songId: string, signal?: AbortSignal): Prom
 export interface StudioTurnRequest {
   songId?: string;
   prompt: string;
-  selection?: { start: number; end: number } | null;
+  bpm?: number;
+  key?: string;
+  keyScale?: string;
+  timeSignature?: string;
+  playhead?: number;
+  selection?: { start: number; end: number; trackId?: string } | null;
   tracks?: Array<Record<string, unknown>>;
-  telemetry?: Record<string, unknown>;
+  activeDevices?: Array<Record<string, unknown>>;
+  meterSnapshot?: Record<string, unknown>;
+  targetLufs?: number;
   stream?: boolean;
 }
 
@@ -176,6 +183,45 @@ export interface StudioTurnResult {
   lufsDelta?: number;
   operations: Array<Record<string, unknown>>;
   [key: string]: unknown;
+}
+
+export interface RoomTicket {
+  ticket: string;
+  songId: string;
+  userAddress: string;
+  role: 'owner' | 'editor' | 'viewer';
+  expiresAt: number;
+  endpoints: {
+    sse: string;
+    ws: string;
+    updates: string;
+    presence: string;
+  };
+}
+
+export interface RoomPresenceItem {
+  userAddress: string;
+  clientId: string;
+  role: 'owner' | 'editor' | 'viewer';
+  displayName?: string;
+  color?: string;
+  cursorSec?: number;
+  trackId?: string | null;
+  selection?: { start: number; end: number } | null;
+  playing?: boolean;
+  bpm?: number;
+  updatedAt: number;
+}
+
+export interface RoomUpdateItem {
+  seq: number;
+  songId: string;
+  userAddress: string;
+  clientId: string;
+  updateB64: string;
+  version?: string;
+  origin?: string;
+  ts: number;
 }
 
 export const editingClient = {
@@ -243,9 +289,9 @@ export const editingClient = {
       'Failed to commit DAG snapshot',
     ),
 
-  dagRevertLast: (songId: string, body: Record<string, unknown> = {}, signal?: AbortSignal) =>
+  dagRevertLast: (songId: string, body: { branchId?: string; branchName?: string } = {}, signal?: AbortSignal) =>
     api.json<Record<string, unknown>>(
-      `/api/editing/dag/${encodeURIComponent(songId)}/revert-last`,
+      `/api/editing/dag/${encodeURIComponent(songId)}/revert/last`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -255,9 +301,9 @@ export const editingClient = {
       'Failed to revert last change',
     ),
 
-  dagRevertAll: (songId: string, body: Record<string, unknown> = {}, signal?: AbortSignal) =>
+  dagRevertAll: (songId: string, body: { branchId?: string; branchName?: string } = {}, signal?: AbortSignal) =>
     api.json<Record<string, unknown>>(
-      `/api/editing/dag/${encodeURIComponent(songId)}/revert-all`,
+      `/api/editing/dag/${encodeURIComponent(songId)}/revert/all`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -286,16 +332,36 @@ export const editingClient = {
       'Failed to save DAG lanes',
     ),
 
-  align: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<{ offsetSec: number; correlation: number; [key: string]: unknown }>(
-      '/api/editing/align',
+  alignLag: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<{
+      lagMs: number;
+      lagSamples: number;
+      sampleRate: number;
+      correlation: number;
+      confidence: number;
+      appliedShiftSec: number;
+      alignedAudioUrl?: string;
+    }>(
+      '/api/editing/align/lag',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         ...(signal ? { signal } : {}),
       },
-      'Audio alignment failed',
+      'Vocal/layer lag alignment failed',
+    ),
+
+  alignGrid: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/align/grid',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Beat-grid alignment failed',
     ),
 
   transcribe: (body: Record<string, unknown>, signal?: AbortSignal) =>
@@ -310,28 +376,52 @@ export const editingClient = {
       'Transcription failed',
     ),
 
-  unmask: (body: Record<string, unknown>, signal?: AbortSignal) =>
+  unmaskDeclip: (body: Record<string, unknown>, signal?: AbortSignal) =>
     api.json<Record<string, unknown>>(
-      '/api/editing/unmask',
+      '/api/editing/unmask/declip',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         ...(signal ? { signal } : {}),
       },
-      'Unmask operation failed',
+      'Declip operation failed',
     ),
 
-  latent: (body: Record<string, unknown>, signal?: AbortSignal) =>
+  unmaskDereverb: (body: Record<string, unknown>, signal?: AbortSignal) =>
     api.json<Record<string, unknown>>(
-      '/api/editing/latent',
+      '/api/editing/unmask/dereverb',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         ...(signal ? { signal } : {}),
       },
-      'Latent edit failed',
+      'Dereverb operation failed',
+    ),
+
+  unmaskBand: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/unmask/band',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Band unmask operation failed',
+    ),
+
+  unmaskBandwidth: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/unmask/bandwidth',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Bandwidth restoration failed',
     ),
 
   latentMorph: (body: Record<string, unknown>, signal?: AbortSignal) =>
@@ -370,9 +460,21 @@ export const editingClient = {
       'Latent code extraction failed',
     ),
 
-  cancel: (taskId: string, signal?: AbortSignal) =>
-    api.json<{ cancelled: boolean; taskId: string }>(
-      `/api/editing/cancel/${encodeURIComponent(taskId)}`,
+  latentAnalysis: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/editing/latent/analysis',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      },
+      'Latent analysis failed',
+    ),
+
+  cancel: (jobId: string, signal?: AbortSignal) =>
+    api.json<{ cancelled: boolean; jobId: string; status: string }>(
+      `/api/editing/cancel/${encodeURIComponent(jobId)}`,
       { method: 'POST', ...(signal ? { signal } : {}) },
       'Task cancellation failed',
     ),
