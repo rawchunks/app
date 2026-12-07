@@ -43,6 +43,8 @@ export interface AddLanePopoverProps {
     tool: 'studio' | 'mixer' | 'keys' | 'drums' | 'strudel' | 'dsp' | 'sample' | 'history',
     studioTask?: Task,
   ) => void;
+  label?: string;
+  className?: string;
 }
 
 export const AddLanePopover: React.FC<AddLanePopoverProps> = ({
@@ -50,6 +52,8 @@ export const AddLanePopover: React.FC<AddLanePopoverProps> = ({
   onOpenChange,
   onAddTrack,
   onOpenTool,
+  label,
+  className = '',
 }) => {
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -63,13 +67,14 @@ export const AddLanePopover: React.FC<AddLanePopoverProps> = ({
           ref={addBtnRef}
           type="button"
           data-guide="board.add-track"
-          className={`board-transport-btn board-add-trigger ${open ? 'active' : ''}`}
+          className={`c1-btn ${label ? 'c1-btn-sm c1-btn-green' : 'c1-btn-xs'} board-add-trigger ${open ? 'active' : ''} ${className}`.trim()}
           onClick={() => onOpenChange(!open)}
           aria-expanded={open}
           aria-haspopup="menu"
           aria-label="Add track or tool"
         >
-          <Plus size={12} />
+          <Plus size={11} />
+          {label && <span>{label}</span>}
         </button>
       </Tooltip>
 

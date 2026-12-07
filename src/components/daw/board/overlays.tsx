@@ -1227,11 +1227,12 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
 
   const safeDur = Math.max(totalDuration, 1);
   const hudPad = laneWidth > 0 && laneWidth <= 640 ? 4 : 8;
+  const fallbackHudWidth = laneWidth > 0 && laneWidth <= 420 ? 208 : 240;
   const hudPos = computeClampedHudPosition(
     selection.start / safeDur,
     selection.end / safeDur,
     laneWidth,
-    segmentHudWidth || 240,
+    segmentHudWidth || fallbackHudWidth,
     hudPad,
     laneViewport,
   );
@@ -1259,10 +1260,18 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
           type="button"
           className="board-segment-hud-btn active"
           aria-label="Audition Section"
-          onClick={() => dawEngine.auditionSection(selection.start, selection.end, false)}
+          onClick={() => {
+            const st = useDawStore.getState();
+            void dawEngine.audition
+              .auditionSelection(selection.start, selection.end, st.selectedTrackId || 'master', false)
+              .catch((error) =>
+                toast.error(error instanceof Error ? error.message : 'Could not play the section'),
+              );
+          }}
         >
           <Play size={11} />
-          <span className="board-segment-hud-label">AUDITION</span>
+          <span className="board-segment-hud-label c1-desktop-only">AUDITION</span>
+          <span className="board-segment-hud-label c1-mobile-only">PLAY</span>
         </button>
       </Tooltip>
       <Tooltip title="Extract Section" description="Extract selected section as a new take">
