@@ -6,7 +6,12 @@ import { dawEngine } from '../engine';
 import { stripClipBuffer } from '../clips';
 import { getStemColor } from '../palette';
 import {
+  DEFAULT_BUS,
   DEFAULT_FX,
+  DEFAULT_SPATIAL,
+  createDefaultBus,
+  createDefaultMasterEq,
+  createDefaultSpatial,
   createDefaultWaveSculpt,
   isDrumStem,
   isTrackSynthModified,
@@ -71,6 +76,9 @@ export function createWipSlice(
         muted: t.mounted === false ? false : Boolean(t.mixer?.muted ?? t.muted),
         solo: Boolean(t.mixer?.solo ?? t.solo),
         fx: t.fx,
+        devices: t.devices ?? [],
+        bus: t.bus,
+        spatial: t.spatial,
         sculpt: t.sculpt,
         clipSculpts,
         clips: t.clips.map(stripClipBuffer),
@@ -82,6 +90,10 @@ export function createWipSlice(
       ...(state.bpmSource === 'user' ? { bpm: state.bpm } : {}),
       sectionEdits: state.sectionEdits,
       originals: state.originals,
+      masterEq: state.masterEq,
+      matchTargetLufs: state.matchTargetLufs,
+      automationLanes: state.automationLanes,
+      modRoutes: state.modRoutes,
       synthTracks,
       trackEdits,
     };
@@ -168,6 +180,9 @@ export function createWipSlice(
         solo,
         mixer: { volume: vol, pan, muted, solo },
         fx,
+        devices: Array.isArray(edit.devices) ? structuredClone(edit.devices) : (t.devices ?? []),
+        bus: edit.bus ? { ...DEFAULT_BUS, ...edit.bus } : t.bus,
+        spatial: edit.spatial ? { ...DEFAULT_SPATIAL, ...edit.spatial } : t.spatial,
         sculpt,
         clips: restoredClips,
       };
@@ -261,11 +276,16 @@ export function createWipSlice(
         tracks: nextTracks,
         selectedTrackId: nextTracks.some((t) => t.id === state.selectedTrackId) ? state.selectedTrackId : 'master',
         sectionEdits: restoredSectionEdits,
+        ...(wip.masterEq ? { masterEq: structuredClone(wip.masterEq) } : {}),
+        ...(typeof wip.matchTargetLufs === 'number' ? { matchTargetLufs: wip.matchTargetLufs } : {}),
+        ...(Array.isArray(wip.automationLanes) ? { automationLanes: structuredClone(wip.automationLanes) } : {}),
+        ...(Array.isArray(wip.modRoutes) ? { modRoutes: structuredClone(wip.modRoutes) } : {}),
         ...(typeof wip.bpm === 'number' && wip.bpm > 0 ? { bpm: wip.bpm, bpmSource: 'user' as const } : {}),
       });
     });
 
     dawEngine.syncSectionEdits(restoredSectionEdits);
+    if (wip.masterEq) dawEngine.setMasterEq(wip.masterEq);
 
     for (const track of nextTracks) {
       if (track.type === 'sequencer' || track.type === 'pianoroll' || track.type === 'strudel') {
@@ -290,6 +310,12 @@ export function createWipSlice(
     const songId = state.songId;
     if (!songId) return;
     clearWip(songId);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(`wip:${songId}`);
+        localStorage.removeItem(`rawchunks:wip:${songId}`);
+      }
+    } catch {}
     try {
       await api.fetch(`/api/editing/wip/${encodeURIComponent(songId)}`, {
         method: 'DELETE',
@@ -323,6 +349,11 @@ export function createWipSlice(
           solo: false,
           mixer: resetMixer,
           fx: resetFx,
+          devices: [],
+          bus: createDefaultBus(),
+          spatial: createDefaultSpatial(),
+          automationLanes: [],
+          modRoutes: [],
           versions: undefined,
           activeVersionId: undefined,
           sequencerVoices: undefined,
@@ -343,11 +374,17 @@ export function createWipSlice(
         };
       });
 
+    const freshMasterEq = createDefaultMasterEq();
     set({
       tracks: cleanTracks,
       selectedTrackId: 'master',
       selection: null,
       sectionEdits: [],
+      masterEq: freshMasterEq,
+      matchTargetLufs: -14,
+      abCompareOriginal: false,
+      automationLanes: [],
+      modRoutes: [],
       past: [],
       future: [],
       clipboard: null,
@@ -355,13 +392,8 @@ export function createWipSlice(
     });
 
     dawEngine.syncSectionEdits([]);
-
-    for (const t of cleanTracks) {
-      dawEngine.syncTrackClips(t);
-      dawEngine.updateTrackFx(t.id, t.fx);
-      dawEngine.updateTrackMixer(t.id, t.mixer as any);
-      dawEngine.applyTrackSculpt(t.id);
-    }
+    dawEngine.setMasterEq(freshMasterEq);
+    dawEngine.syncAllTracks(cleanTracks, get().bpm);
     toast.success('All uncommitted WIP layers, mixer, FX, and wave sculpts discarded');
   },
   });

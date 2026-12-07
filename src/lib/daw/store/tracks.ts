@@ -5,12 +5,20 @@ import { buildPastedLayerClips, carveClips, copyClipsInRange } from '../clips';
 import { getStemColor } from '../palette';
 import { isMasterTargetTake } from '../takes';
 import {
+  DEFAULT_BUS,
   DEFAULT_FX,
+  DEFAULT_SPATIAL,
+  createDefaultBus,
+  createDefaultDevice,
+  createDefaultSpatial,
   createDefaultWaveSculpt,
   isDrumStem,
   isIdentityWaveSculpt,
+  isTrackSynthModified,
+  type AutomationLane,
   type DAWState,
   type DAWTrack,
+  type ModRoute,
   type SequencerVoice,
   type SynthTrackVersion,
   type Take,
@@ -21,6 +29,55 @@ import { DEFAULT_SEQUENCER_VOICES } from './synths';
 
 const PASTE_LAYER_COLORS = ['#ff00a0', '#00ccff', '#ffaa00', '#c084fc', '#00ff41'] as const;
 let pasteLayerSeq = 0;
+
+export type InstrumentTrackKind = 'pianoroll' | 'sequencer' | 'strudel' | 'sample';
+
+/**
+ * Pure read-only lookup for an existing canonical instrument/sampler track.
+ * Use in UI modals (`Keys`, `Drums`, `Sampler`, `Code`) during preview/audition so
+ * opening or previewing NEVER eagerly mutates `useDawStore.tracks`.
+ */
+export function findInstrumentTrack(
+  tracks: readonly DAWTrack[],
+  type: InstrumentTrackKind,
+): DAWTrack | undefined {
+  if (type === 'sequencer') {
+    return tracks.find((t) => t.type === 'sequencer' || isDrumStem(t));
+  }
+  if (type === 'sample') {
+    return tracks.find((t) => t.type === 'sample' && !t.activeTakeId);
+  }
+  return tracks.find((t) => t.type === type);
+}
+
+/**
+ * Returns true iff an instrument/sampler track contains actual committed musical content
+ * (notes, active drum steps, non-empty pattern code, or audio clips).
+ */
+export function hasInstrumentContent(track?: DAWTrack | null): boolean {
+  if (!track) return false;
+  if (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel') {
+    return isTrackSynthModified(track);
+  }
+  if (track.type === 'sample') {
+    return track.clips.length > 0;
+  }
+  return track.clips.length > 0 || isTrackSynthModified(track);
+}
+
+/**
+ * Materializes a canonical instrument/sampler track ONLY when the user commits real content
+ * (first note, drum step, non-empty code pattern, or imported sample slice).
+ */
+export function ensureInstrumentTrackOnCommit(
+  state: Pick<DAWState, 'tracks' | 'addTrack'>,
+  type: InstrumentTrackKind,
+  name?: string,
+): DAWTrack {
+  const existing = findInstrumentTrack(state.tracks, type);
+  if (existing) return existing;
+  return state.addTrack(type, name, { openModal: false });
+}
 
 export function formatLayerDisplayName(layerName: string): string {
   return layerName
@@ -128,6 +185,10 @@ export function consolidateCanonicalTracks(tracks: DAWTrack[], resetSynthMount =
     }
 
     if (t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel') {
+      if (resetSynthMount && !isTrackSynthModified(t)) {
+        dawEngine.disposeTrack(t.id);
+        continue;
+      }
       const baseVersions: SynthTrackVersion[] =
         t.versions && t.versions.length > 0
           ? t.versions
@@ -182,6 +243,11 @@ export function consolidateCanonicalTracks(tracks: DAWTrack[], resetSynthMount =
       continue;
     }
 
+    if (resetSynthMount && t.type === 'sample' && !t.activeTakeId && t.clips.length === 0) {
+      dawEngine.disposeTrack(t.id);
+      continue;
+    }
+
     result.push(t);
   }
 
@@ -209,6 +275,8 @@ export type TracksSlice = Pick<
   | 'selectedTrackId'
   | 'legoContextTrackIds'
   | 'clipboard'
+  | 'modRoutes'
+  | 'automationLanes'
   | 'setSelectedTrackId'
   | 'setTracks'
   | 'addTrack'
@@ -216,6 +284,22 @@ export type TracksSlice = Pick<
   | 'toggleTrackMounted'
   | 'updateTrackMixer'
   | 'updateTrackFx'
+  | 'setTrackDevices'
+  | 'addTrackDevice'
+  | 'updateTrackDevice'
+  | 'removeTrackDevice'
+  | 'reorderTrackDevices'
+  | 'updateTrackBus'
+  | 'updateTrackSpatial'
+  | 'clearAllSolos'
+  | 'setModRoutes'
+  | 'addModRoute'
+  | 'removeModRoute'
+  | 'upsertAutomationLane'
+  | 'setAutomationPoint'
+  | 'removeAutomationPoint'
+  | 'setAutomationLaneMode'
+  | 'setAutomationTrim'
   | 'addClip'
   | 'updateClip'
   | 'removeClip'
@@ -271,6 +355,8 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
     selectedTrackId: 'master',
     legoContextTrackIds: [],
     clipboard: null,
+    modRoutes: [],
+    automationLanes: [],
 
     setSelectedTrackId: (selectedTrackId) => set({ selectedTrackId }),
     setTracks: (tracks) => set({ tracks }),
@@ -463,6 +549,11 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
         solo: false,
         mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
         fx: structuredClone(DEFAULT_FX),
+        devices: [],
+        bus: createDefaultBus(),
+        spatial: createDefaultSpatial(),
+        automationLanes: [],
+        modRoutes: [],
         hasOriginalStem: false,
         mounted: true,
         isWip: isInstrumentModalTrack,
@@ -656,6 +747,218 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
       } else if (typeof fxKeyOrConfig !== 'string') {
         dawEngine.updateTrackFx(trackId, fxKeyOrConfig);
       }
+    },
+
+    setTrackDevices: (trackId, devices) => {
+      const cloned = structuredClone(devices);
+      set((state) => ({
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, devices: cloned } : t)),
+      }));
+      dawEngine.updateTrackDevices(trackId, cloned);
+    },
+
+    addTrackDevice: (trackId, kind, preset) => {
+      const created = createDefaultDevice(kind, preset);
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId ? { ...t, devices: [...(t.devices ?? []), created] } : t,
+        ),
+      }));
+      const target = get().tracks.find((t) => t.id === trackId);
+      dawEngine.updateTrackDevices(trackId, target?.devices ?? [created]);
+      return created;
+    },
+
+    updateTrackDevice: (trackId, deviceId, partial) => {
+      set((state) => ({
+        tracks: state.tracks.map((t) => {
+          if (t.id !== trackId) return t;
+          const nextDevices = (t.devices ?? []).map((dev) =>
+            dev.id === deviceId
+              ? {
+                  ...dev,
+                  ...partial,
+                  params: partial.params ? { ...dev.params, ...partial.params } : dev.params,
+                }
+              : dev,
+          );
+          return { ...t, devices: nextDevices };
+        }),
+      }));
+      const target = get().tracks.find((t) => t.id === trackId);
+      if (target) dawEngine.updateTrackDevices(trackId, target.devices ?? []);
+    },
+
+    removeTrackDevice: (trackId, deviceId) => {
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? { ...t, devices: (t.devices ?? []).filter((d) => d.id !== deviceId) }
+            : t,
+        ),
+      }));
+      const target = get().tracks.find((t) => t.id === trackId);
+      dawEngine.updateTrackDevices(trackId, target?.devices ?? []);
+    },
+
+    reorderTrackDevices: (trackId, fromIndex, toIndex) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const list = [...(track?.devices ?? [])];
+      if (
+        fromIndex < 0 ||
+        fromIndex >= list.length ||
+        toIndex < 0 ||
+        toIndex >= list.length ||
+        fromIndex === toIndex
+      ) {
+        return;
+      }
+      get().pushHistory();
+      const [moved] = list.splice(fromIndex, 1);
+      list.splice(toIndex, 0, moved);
+      set((state) => ({
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, devices: list } : t)),
+      }));
+      dawEngine.updateTrackDevices(trackId, list);
+    },
+
+    updateTrackBus: (trackId, partial) => {
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId ? { ...t, bus: { ...DEFAULT_BUS, ...t.bus, ...partial } } : t,
+        ),
+      }));
+      const target = get().tracks.find((t) => t.id === trackId);
+      if (target?.bus) dawEngine.updateTrackBus(trackId, target.bus);
+    },
+
+    updateTrackSpatial: (trackId, partial) => {
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                spatial: {
+                  ...DEFAULT_SPATIAL,
+                  ...t.spatial,
+                  ...partial,
+                  orbitKeyframes: partial.orbitKeyframes
+                    ? structuredClone(partial.orbitKeyframes)
+                    : (t.spatial?.orbitKeyframes ?? []),
+                },
+              }
+            : t,
+        ),
+      }));
+      const target = get().tracks.find((t) => t.id === trackId);
+      if (target?.spatial) dawEngine.updateTrackSpatial(trackId, target.spatial);
+    },
+
+    clearAllSolos: () => {
+      const hasAnySolo = get().tracks.some((t) => t.solo || t.mixer?.solo);
+      if (!hasAnySolo) return;
+      set((state) => ({
+        tracks: state.tracks.map((t) => ({
+          ...t,
+          solo: false,
+          mixer: {
+            volume: t.mixer?.volume ?? t.volume,
+            pan: t.mixer?.pan ?? t.pan,
+            muted: t.mixer?.muted ?? t.muted,
+            solo: false,
+          },
+        })),
+      }));
+      for (const t of get().tracks) {
+        dawEngine.updateTrackMixer(t.id, t.mixer as any);
+      }
+    },
+
+    setModRoutes: (modRoutes) => set({ modRoutes: structuredClone(modRoutes) }),
+
+    addModRoute: (route) => {
+      const created: ModRoute = {
+        ...route,
+        id: route.id || `mod-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      };
+      set((state) => ({ modRoutes: [...state.modRoutes, created] }));
+      return created;
+    },
+
+    removeModRoute: (routeId) => {
+      set((state) => ({ modRoutes: state.modRoutes.filter((r) => r.id !== routeId) }));
+    },
+
+    upsertAutomationLane: (lane) => {
+      const cloned = structuredClone(lane);
+      set((state) => {
+        const exists = state.automationLanes.some(
+          (l) => l.trackId === cloned.trackId && l.param === cloned.param,
+        );
+        const nextLanes = exists
+          ? state.automationLanes.map((l) =>
+              l.trackId === cloned.trackId && l.param === cloned.param ? cloned : l,
+            )
+          : [...state.automationLanes, cloned];
+        return {
+          automationLanes: nextLanes,
+          tracks: state.tracks.map((t) =>
+            t.id === cloned.trackId
+              ? {
+                  ...t,
+                  automationLanes: nextLanes.filter((l) => l.trackId === t.id),
+                }
+              : t,
+          ),
+        };
+      });
+      dawEngine.setAutomationLane(cloned);
+    },
+
+    setAutomationPoint: (trackId, param, point) => {
+      const id = point.id || `apt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const existing = get().automationLanes.find((l) => l.trackId === trackId && l.param === param);
+      const baseLane: AutomationLane = existing
+        ? structuredClone(existing)
+        : {
+            id: `lane-${trackId}-${param}`,
+            trackId,
+            param,
+            mode: 'read',
+            visible: true,
+            trimOffset: 0,
+            points: [],
+          };
+      const idx = baseLane.points.findIndex((p) => p.id === id);
+      const nextPt = { ...point, id };
+      if (idx >= 0) baseLane.points[idx] = nextPt;
+      else baseLane.points.push(nextPt);
+      baseLane.points.sort((a, b) => a.time - b.time);
+      get().upsertAutomationLane(baseLane);
+    },
+
+    removeAutomationPoint: (trackId, param, pointId) => {
+      const existing = get().automationLanes.find((l) => l.trackId === trackId && l.param === param);
+      if (!existing) return;
+      const nextLane: AutomationLane = {
+        ...structuredClone(existing),
+        points: existing.points.filter((p) => p.id !== pointId),
+      };
+      get().upsertAutomationLane(nextLane);
+    },
+
+    setAutomationLaneMode: (trackId, param, mode) => {
+      const existing = get().automationLanes.find((l) => l.trackId === trackId && l.param === param);
+      if (!existing) return;
+      get().upsertAutomationLane({ ...structuredClone(existing), mode });
+    },
+
+    setAutomationTrim: (trackId, param, trimOffset) => {
+      const existing = get().automationLanes.find((l) => l.trackId === trackId && l.param === param);
+      if (!existing) return;
+      get().upsertAutomationLane({ ...structuredClone(existing), trimOffset });
     },
 
     addClip: (trackId, clip) => {
