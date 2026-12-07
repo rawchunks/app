@@ -1,65 +1,143 @@
-import React, { useRef, useState } from 'react';
-import { Power, RotateCcw } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, Plus, Power, Sparkles, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { useDawStore } from '@/lib/daw/store';
-import {
-  DEFAULT_FX,
-  DEFAULT_WAVE_SCULPT,
-  FILTER_BOUNDS,
-  createDefaultWaveSculpt,
-  isIdentityWaveSculpt,
-  isSectionEditFxModified,
-  isTrackFxModified,
-  type DAWTrack,
-  type DSPFxConfig,
-} from '@/lib/daw/types';
+import { dspHost } from '@/lib/daw/host';
+import { mixClient } from '@/lib/daw/client';
+import { decodeAudioFile } from '@/lib/audio/peaks';
+import type { DAWTrack, Device, DeviceKind } from '@/lib/daw/types';
 import { formatTrackBadgeCode, getStemColor } from '@/lib/daw/palette';
 import { useGuideOwner } from '@/components/guide/owners';
 import { FX_STEPS } from '@/components/guide/steps';
-import { Slider } from '@/components/ui/slider';
 import { Tooltip } from '@/components/ui/tooltip';
+import { DEVICE_CATALOG, DeviceEditor } from './devices';
 import { useTargetTrack } from './target';
 
 export interface RackProps {
   track?: DAWTrack;
   active?: boolean;
+  focusDeviceId?: string | null;
+  onClearFocusDevice?: () => void;
+  onSelectTrack?: (trackId: string) => void;
+  onOpenStage?: () => void;
 }
 
-type RackModuleKey = keyof DSPFxConfig | 'sculpt';
+const GUIDE_KIND_MAP: Record<DeviceKind, keyof typeof FX_STEPS> = {
+  sculpt: 'sculpt',
+  eq: 'eq',
+  filter: 'filter',
+  saturator: 'distortion',
+  modulator: 'chorus',
+  delay: 'delay',
+  reverb: 'reverb',
+  comp: 'compressor',
+  spatial: 'spatial',
+  limiter: 'compressor',
+  pitch: 'eq',
+  synth: 'eq',
+  drums: 'eq',
+  sampler: 'eq',
+  wclap: 'eq',
+  custom: 'eq',
+};
 
-const DSP_MODULES: { key: RackModuleKey; short: string; label: string; desc: string }[] = [
-  { key: 'sculpt', short: 'WAV', label: 'Wave-Design & Peak-Sculpt', desc: 'Regional extremes (Crest, Drive) & monotone wave extension (Texture, Fades)' },
-  { key: 'eq', short: 'EQ', label: '3-Band Equalizer', desc: 'Shape Low, Mid, and High frequency balance (±12 dB)' },
-  { key: 'filter', short: 'FLT', label: 'Resonant Filter', desc: 'Multi-mode Lowpass, Highpass, or Bandpass frequency filter' },
-  { key: 'distortion', short: 'DRV', label: 'Harmonic Drive', desc: 'Warm tube overdrive and harmonic saturation' },
-  { key: 'chorus', short: 'CHR', label: 'Stereo Chorus', desc: 'Modulated stereo widening and detuned ensemble' },
-  { key: 'delay', short: 'DLY', label: 'Feedback Delay', desc: 'Tempo-synced stereo echo with feedback control' },
-  { key: 'reverb', short: 'REV', label: 'Studio Reverb', desc: 'Algorithmic spatial room & hall decay' },
-  { key: 'compressor', short: 'CMP', label: 'Bus Compressor', desc: 'Dynamic range compression (Threshold, Ratio, Attack, Release)' },
-  { key: 'spatial', short: '3D', label: '3D Binaural Spatial Panner', desc: 'HRTF 3D spatial placement (Azimuth, Elevation, Distance)' },
-];
+function computeBufferBandProfile(buffer: AudioBuffer): {
+  lufsI: number;
+  width: number;
+  bands: number[];
+} {
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
+  const len = Math.min(ch0.length, buffer.sampleRate * 30);
+  if (len < 256) {
+    return { lufsI: -14, width: 1, bands: [-18, -16, -15, -15, -16, -17, -19, -22] };
+  }
 
-const formatPercent = (val: number) => `${Math.round(val * 100)}%`;
+  let sumSq = 0;
+  let midSq = 0;
+  let sideSq = 0;
+  const stride = Math.max(1, Math.floor(len / 48000));
+  let count = 0;
+  for (let i = 0; i < len; i += stride) {
+    const l = ch0[i];
+    const r = ch1[i];
+    sumSq += (l * l + r * r) * 0.5;
+    const m = (l + r) * 0.5;
+    const s = (l - r) * 0.5;
+    midSq += m * m;
+    sideSq += s * s;
+    count += 1;
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, count));
+  const lufsI = Math.max(-60, Math.min(-3, 20 * Math.log10(Math.max(1e-5, rms)) - 0.7));
+  const width = Math.max(0.2, Math.min(1.8, Math.sqrt(sideSq / Math.max(1e-9, midSq)) * 2));
 
-export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
+  // Estimate 8 perceptual band energies via 1-pole band-splitting filters on mono subsample
+  const sr = buffer.sampleRate / stride;
+  const cutoffs = [70, 170, 420, 1000, 2400, 5500, 10500];
+  const alphas = cutoffs.map((fc) => 1 - Math.exp((-2 * Math.PI * Math.min(fc, sr * 0.45)) / Math.max(2000, sr)));
+  const lp = new Float64Array(cutoffs.length);
+  const bandSq = new Float64Array(8);
+
+  for (let i = 0; i < len; i += stride) {
+    const x = (ch0[i] + ch1[i]) * 0.5;
+    let prev = 0;
+    for (let b = 0; b < cutoffs.length; b++) {
+      lp[b] += alphas[b] * (x - lp[b]);
+      const seg = lp[b] - prev;
+      bandSq[b] += seg * seg;
+      prev = lp[b];
+    }
+    const hi = x - prev;
+    bandSq[7] += hi * hi;
+  }
+
+  const bands = Array.from(bandSq, (sq) =>
+    Number(Math.max(-90, Math.min(0, 10 * Math.log10(Math.max(1e-9, sq / Math.max(1, count))))).toFixed(2)),
+  );
+  return { lufsI: Number(lufsI.toFixed(1)), width: Number(width.toFixed(2)), bands };
+}
+
+export const Rack: React.FC<RackProps> = ({
+  track,
+  active = true,
+  focusDeviceId = null,
+  onClearFocusDevice,
+  onSelectTrack,
+  onOpenStage,
+}) => {
   const songId = useDawStore((s) => s.songId);
-  const updateTrackFx = useDawStore((s) => s.updateTrackFx);
-  const updateTrackSculpt = useDawStore((s) => s.updateTrackSculpt);
-  const resetTrackSculpt = useDawStore((s) => s.resetTrackSculpt);
-  const updateSectionFx = useDawStore((s) => s.updateSectionFx);
-  const updateSectionSculpt = useDawStore((s) => s.updateSectionSculpt);
+  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
+  const addTrackDevice = useDawStore((s) => s.addTrackDevice);
+  const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
+  const removeTrackDevice = useDawStore((s) => s.removeTrackDevice);
+  const reorderTrackDevices = useDawStore((s) => s.reorderTrackDevices);
+  const updateMasterEq = useDawStore((s) => s.updateMasterEq);
+  const pushHistory = useDawStore((s) => s.pushHistory);
 
-  const {
-    track: currentTrack,
-    isMaster,
-    selection,
-    isSectionMode,
-    activeSectionEdit,
-    cycleTargetTrack,
-  } = useTargetTrack(track);
+  const { track: currentTrack, channels } = useTargetTrack(track);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [showLauncher, setShowLauncher] = useState<boolean>(false);
+  const [matchingRef, setMatchingRef] = useState<boolean>(false);
+  const refInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [activeFxKey, setActiveFxKey] = useState<RackModuleKey>('sculpt');
-  const guideFxRef = useRef(activeFxKey);
-  guideFxRef.current = activeFxKey;
+  const devices: Device[] = currentTrack?.devices ?? [];
+
+  useEffect(() => {
+    if (focusDeviceId && devices.some((d) => d.id === focusDeviceId)) {
+      setSelectedDeviceId(focusDeviceId);
+      setShowLauncher(false);
+      onClearFocusDevice?.();
+    }
+  }, [focusDeviceId, devices, onClearFocusDevice]);
+
+  const activeDevice = useMemo(
+    () => devices.find((d) => d.id === selectedDeviceId) ?? devices[0] ?? null,
+    [devices, selectedDeviceId],
+  );
+
+  const guideKindRef = useRef<keyof typeof FX_STEPS>('sculpt');
+  guideKindRef.current = activeDevice ? GUIDE_KIND_MAP[activeDevice.kind] : 'sculpt';
 
   useGuideOwner({
     id: 'fx',
@@ -72,575 +150,270 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
         return { unavailable: 'The effects target changed. Reopen this guide on the lane you want.' };
       }
       if (step.id === 'X4') {
+        const key = guideKindRef.current;
         return {
-          retry: () => guideFxRef.current !== activeFxKey,
-          ...FX_STEPS[activeFxKey],
-          focus:
-            activeFxKey === 'filter'
-              ? '.dsp-filter-selector .transport-btn-active'
-              : 'input[type="range"]',
+          ...FX_STEPS[key],
+          focus: key === 'filter' ? '.dsp-filter-selector .transport-btn-active' : 'input[type="range"]',
         };
       }
       if (step.id === 'X5') {
-        return { target: activeFxKey === 'sculpt' ? 'fx.wave-reset' : 'mixer.reset-control' };
+        return { target: activeDevice?.kind === 'sculpt' ? 'fx.wave-reset' : 'mixer.reset-control' };
       }
       return { focus: '[aria-selected="true"]' };
     },
   });
 
   if (!currentTrack) {
-    return <div className="dsp-rack-wrap">Select a lane to edit its effects.</div>;
+    return <div className="wb-rack-wrap">Select a lane to edit its effects.</div>;
   }
 
-  const rawFx = (isSectionMode ? activeSectionEdit?.fx : currentTrack.fx) || ({} as Partial<DSPFxConfig>);
-  const fx: DSPFxConfig = {
-    eq: { ...DEFAULT_FX.eq, ...(rawFx.eq || {}) },
-    filter: { ...DEFAULT_FX.filter, ...(rawFx.filter || {}) },
-    distortion: { ...DEFAULT_FX.distortion, ...(rawFx.distortion || {}) },
-    chorus: { ...DEFAULT_FX.chorus, ...(rawFx.chorus || {}) },
-    delay: { ...DEFAULT_FX.delay, ...(rawFx.delay || {}) },
-    reverb: { ...DEFAULT_FX.reverb, ...(rawFx.reverb || {}) },
-    compressor: { ...DEFAULT_FX.compressor, ...(rawFx.compressor || {}) },
-    spatial: { ...DEFAULT_FX.spatial, ...(rawFx.spatial || {}) },
-  };
-  const sculpt = (isSectionMode ? activeSectionEdit?.sculpt : currentTrack.sculpt) || DEFAULT_WAVE_SCULPT;
-  const isSculptActive = !isIdentityWaveSculpt(sculpt);
-  const isAnyFxModified = isSectionMode
-    ? isSectionEditFxModified(activeSectionEdit)
-    : isTrackFxModified(currentTrack);
-  const trackColor = isMaster ? 'var(--accent)' : getStemColor(currentTrack.name);
-  const trackShortCode = isSectionMode ? 'MST•SEC' : formatTrackBadgeCode(currentTrack);
+  const visibleTracks = channels.slice(0, 7);
 
-  const handleFxChange = <K extends keyof DSPFxConfig>(fxKey: K, partial: Partial<DSPFxConfig[K]>) => {
-    const nextPartial = 'enabled' in partial
-      ? partial
-      : ({ ...partial, enabled: true } as Partial<DSPFxConfig[K]>);
-    if (isSectionMode) {
-      updateSectionFx(fxKey, nextPartial);
-      return;
-    }
-    updateTrackFx(currentTrack.id, fxKey, nextPartial);
+  const handleAddDevice = (kind: DeviceKind) => {
+    const created = addTrackDevice(currentTrack.id, kind);
+    setSelectedDeviceId(created.id);
+    setShowLauncher(false);
   };
 
-  const handleSculptChange = (patch: Partial<typeof DEFAULT_WAVE_SCULPT>) => {
-    if (isSectionMode) {
-      updateSectionSculpt(patch);
-      return;
-    }
-    updateTrackSculpt(currentTrack.id, patch);
-  };
+  const handleMatchReferenceFile = async (file: File) => {
+    if (matchingRef) return;
+    setMatchingRef(true);
+    try {
+      const refBuffer = await decodeAudioFile(file);
+      const refProfile = computeBufferBandProfile(refBuffer);
+      const live = dspHost.getTelemetry();
+      const srcSpectrum = Array.from(live.fftBins.slice(0, 128), (v) =>
+        Number.isFinite(v) ? Math.max(-120, Math.min(24, v)) : -90,
+      );
+      const sourceLufs = live.lufsIntegrated > -68 ? live.lufsIntegrated : -16;
 
-  const handleSculptReset = () => {
-    if (isSectionMode) {
-      updateSectionSculpt(createDefaultWaveSculpt());
-      return;
+      const report = (await mixClient.match({
+        songId: songId || undefined,
+        source: {
+          lufsI: sourceLufs,
+          truePeakDbtp: live.truePeakMax > -88 ? live.truePeakMax : -1.5,
+          correlation: live.phase,
+          width: 1.0,
+          spectrum: srcSpectrum,
+        },
+        reference: {
+          name: file.name,
+          lufsI: refProfile.lufsI,
+          width: refProfile.width,
+          bands: refProfile.bands,
+        },
+        strength: 0.75,
+        maxBandDeltaDb: 6,
+        preserveLoudnessMatch: true,
+      })) as {
+        eqBands?: Array<{ index: number; freqHz: number; deltaDb: number; q: number }>;
+        limiter?: { ceilingDbtp?: number; driveDb?: number };
+        stereo?: { targetWidth?: number };
+        summary?: string;
+      };
+
+      pushHistory();
+      const existingEq = (currentTrack.devices ?? []).find((d) => d.kind === 'eq');
+      const eqDevice = existingEq ?? addTrackDevice(currentTrack.id, 'eq', 'REF MATCH');
+      const eqParams: Record<string, number> = {};
+      for (const band of report.eqBands ?? []) {
+        const idx = band.index + 1;
+        if (idx >= 1 && idx <= 8) {
+          eqParams[`b${idx}Freq`] = band.freqHz;
+          eqParams[`b${idx}Gain`] = band.deltaDb;
+          eqParams[`b${idx}Q`] = band.q;
+        }
+      }
+      updateTrackDevice(currentTrack.id, eqDevice.id, {
+        enabled: true,
+        bypassed: false,
+        preset: `REF: ${file.name.slice(0, 14)}`,
+        params: eqParams,
+      });
+
+      if (currentTrack.id === 'master' && (report.limiter || report.stereo)) {
+        updateMasterEq({
+          ...(report.limiter?.ceilingDbtp !== undefined ? { ceilDb: report.limiter.ceilingDbtp } : {}),
+          ...(report.limiter?.driveDb !== undefined ? { driveDb: report.limiter.driveDb } : {}),
+          ...(report.stereo?.targetWidth !== undefined
+            ? { widthPct: Math.round(report.stereo.targetWidth * 100) }
+            : {}),
+        });
+      }
+
+      setSelectedDeviceId(eqDevice.id);
+      setShowLauncher(false);
+      toast.success(report.summary || `Matched tonal balance to ${file.name}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Reference match failed');
+    } finally {
+      setMatchingRef(false);
+      if (refInputRef.current) refInputRef.current.value = '';
     }
-    resetTrackSculpt(currentTrack.id);
   };
 
   return (
-    <div className="dsp-rack-wrap">
-      <div data-guide="fx.modules" className="dsp-chain-bar">
-        <Tooltip
-          title={
-            isSectionMode && selection
-              ? `FX Target: Master Section (${selection.start.toFixed(1)}s–${selection.end.toFixed(1)}s)`
-              : `FX Target: ${currentTrack.name}`
-          }
-          description="Click to cycle FX target channel across Master & Lanes"
-        >
+    <div className="wb-rack-wrap">
+      {/* Row 1: Track Switcher + Single MATCH REF Button */}
+      <div className="wb-rack-top">
+        <div className="wb-track-pills" role="tablist" aria-label="FX target track">
+          {visibleTracks.map((t) => {
+            const isSel = t.id === currentTrack.id;
+            const color = t.id === 'master' ? '#4ef5b8' : t.color || getStemColor(t.name);
+            const count = (t.devices ?? []).filter((d) => d.enabled && !d.bypassed).length;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={isSel}
+                className={`wb-track-pill ${isSel ? 'active' : ''}`}
+                style={{ '--ch-color': color } as React.CSSProperties}
+                onClick={() => {
+                  setSelectedTrackId(t.id);
+                  onSelectTrack?.(t.id);
+                  setShowLauncher(false);
+                }}
+              >
+                <span className="wb-track-pill-dot" />
+                <span>{formatTrackBadgeCode(t)}</span>
+                {count > 0 && <span className="wb-track-pill-count">{count}</span>}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="wb-rack-top-actions">
+          <input
+            ref={refInputRef}
+            type="file"
+            accept="audio/*"
+            className="wb-hidden-input"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void handleMatchReferenceFile(file);
+            }}
+          />
+          <Tooltip title="Match EQ & loudness to a reference audio file">
+            <button
+              type="button"
+              className="wb-btn-xs is-cyan"
+              disabled={matchingRef}
+              onClick={() => refInputRef.current?.click()}
+            >
+              <Sparkles size={10} />
+              <span>{matchingRef ? 'MATCHING...' : 'MATCH REF'}</span>
+            </button>
+          </Tooltip>
           <button
             type="button"
-            onClick={cycleTargetTrack}
-            className={`dsp-track-target-pill ${isAnyFxModified ? 'is-modified' : ''}`}
-            style={{ '--channel-color': trackColor } as React.CSSProperties}
+            className={`wb-btn-xs ${showLauncher ? 'is-green' : ''}`}
+            onClick={() => setShowLauncher((v) => !v)}
           >
-            <span className="dsp-track-target-dot" />
-            <span>{trackShortCode}</span>
-            {isAnyFxModified && <span className="dsp-track-target-dirty" />}
+            <Plus size={10} />
+            <span>{showLauncher ? 'CLOSE' : 'ADD FX'}</span>
           </button>
-        </Tooltip>
-        {DSP_MODULES.map((mod) => {
-          const isEnabled = mod.key === 'sculpt' ? isSculptActive : fx[mod.key].enabled;
-          const isFocused = activeFxKey === mod.key;
-          return (
-            <Tooltip key={mod.key} title={mod.label} description={mod.desc}>
-              <button
-                type="button"
-                aria-selected={isFocused}
-                onClick={() => setActiveFxKey(mod.key)}
-                className={`dsp-chain-pill ${isFocused ? 'focused' : ''} ${isEnabled ? 'enabled' : ''}`}
+        </div>
+      </div>
+
+      {/* Row 2: Horizontal Active Device Chain Strip */}
+      <div data-guide="fx.modules" className="wb-chain-strip">
+        {devices.length === 0 ? (
+          <span className="wb-chain-empty-hint">
+            {formatTrackBadgeCode(currentTrack)} CHAIN EMPTY · PICK ANY DEVICE BELOW
+          </span>
+        ) : (
+          devices.map((dev, idx) => {
+            const isSel = !showLauncher && activeDevice?.id === dev.id;
+            const isOn = dev.enabled && !dev.bypassed;
+            return (
+              <div
+                key={dev.id}
+                className={`wb-chain-slot ${isSel ? 'active' : ''} ${!isOn ? 'is-bypassed' : ''}`}
               >
-                <span className={`dsp-chain-led ${isEnabled ? 'on' : ''}`} />
-                <span>{mod.short}</span>
-              </button>
-            </Tooltip>
-          );
-        })}
-        {isAnyFxModified && (
-          <Tooltip title="Unsaved DSP / wave-sculpt changes">
-            <span className="dsp-modified-badge">MOD</span>
-          </Tooltip>
+                <button
+                  type="button"
+                  className="wb-chain-slot-power"
+                  aria-label={`${isOn ? 'Bypass' : 'Enable'} ${dev.name}`}
+                  onClick={() => updateTrackDevice(currentTrack.id, dev.id, { bypassed: isOn })}
+                >
+                  <Power size={9} />
+                </button>
+                <button
+                  type="button"
+                  aria-selected={isSel}
+                  className="wb-chain-slot-name"
+                  onClick={() => {
+                    setSelectedDeviceId(dev.id);
+                    setShowLauncher(false);
+                  }}
+                >
+                  <span>{dev.name}</span>
+                </button>
+                {idx > 0 && (
+                  <button
+                    type="button"
+                    className="wb-chain-slot-act"
+                    aria-label={`Move ${dev.name} left`}
+                    onClick={() => reorderTrackDevices(currentTrack.id, idx, idx - 1)}
+                  >
+                    <ArrowLeft size={9} />
+                  </button>
+                )}
+                {idx < devices.length - 1 && (
+                  <button
+                    type="button"
+                    className="wb-chain-slot-act"
+                    aria-label={`Move ${dev.name} right`}
+                    onClick={() => reorderTrackDevices(currentTrack.id, idx, idx + 1)}
+                  >
+                    <ArrowRight size={9} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="wb-chain-slot-act is-del"
+                  aria-label={`Remove ${dev.name}`}
+                  onClick={() => removeTrackDevice(currentTrack.id, dev.id)}
+                >
+                  <X size={9} />
+                </button>
+              </div>
+            );
+          })
         )}
       </div>
 
-      <div className="dsp-modules-grid">
-        <div
-          data-guide="fx.module.sculpt"
-          className={`dsp-module-card ${!isSculptActive ? 'disabled' : ''} ${activeFxKey === 'sculpt' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">WAVE SCULPT</span>
-            <Tooltip title="Reset Wave-Design & Peak-Sculpting">
+      {/* Row 3: Active Full-Bleed Device Editor OR 12-Device Interactive Launcher Grid */}
+      <div className="wb-rack-stage">
+        {devices.length === 0 || showLauncher || !activeDevice ? (
+          <div className="wb-launcher-grid">
+            {DEVICE_CATALOG.map((item) => (
               <button
+                key={item.kind}
                 type="button"
-                data-guide="fx.wave-reset"
-                onClick={handleSculptReset}
-                className={`dsp-power-btn ${isSculptActive ? 'active' : ''}`}
-                disabled={!isSculptActive}
+                className={`wb-launcher-tile ${item.accent ? 'is-accent' : ''}`}
+                onClick={() => handleAddDevice(item.kind)}
               >
-                <RotateCcw size={10} /> RESET
+                <div className="wb-launcher-head">
+                  <span className="wb-launcher-short">{item.short}</span>
+                  <Plus size={11} />
+                </div>
+                <span className="wb-launcher-name">{item.name}</span>
+                <span className="wb-launcher-desc">{item.desc}</span>
               </button>
-            </Tooltip>
+            ))}
           </div>
-          <div className="dsp-control-group">
-            <Slider
-              label="CREST"
-              min={-1}
-              max={1}
-              step={0.05}
-              value={sculpt.crest}
-              defaultValue={0}
-              onChange={(val) => handleSculptChange({ crest: val })}
-              formatValue={formatPercent}
-            />
-            <Slider
-              label="TEXTURE"
-              min={-1}
-              max={1}
-              step={0.05}
-              value={sculpt.texture}
-              defaultValue={0}
-              onChange={(val) => handleSculptChange({ texture: val })}
-              formatValue={formatPercent}
-            />
-            <Slider
-              label="DRIVE"
-              min={0}
-              max={1}
-              step={0.05}
-              value={sculpt.drive}
-              defaultValue={0}
-              onChange={(val) => handleSculptChange({ drive: val })}
-              formatValue={formatPercent}
-            />
-            <Slider
-              label="FADE IN"
-              min={0}
-              max={0.45}
-              step={0.01}
-              value={sculpt.fadeIn}
-              defaultValue={0}
-              onChange={(val) => handleSculptChange({ fadeIn: val })}
-              formatValue={formatPercent}
-            />
-            <Slider
-              label="FADE OUT"
-              min={0}
-              max={0.45}
-              step={0.01}
-              value={sculpt.fadeOut}
-              defaultValue={0}
-              onChange={(val) => handleSculptChange({ fadeOut: val })}
-              formatValue={formatPercent}
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.eq"
-          className={`dsp-module-card ${!fx.eq.enabled ? 'disabled' : ''} ${activeFxKey === 'eq' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">EQ</span>
-            <PowerToggle
-              enabled={fx.eq.enabled}
-              onToggle={(enabled) => handleFxChange('eq', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <Slider
-              label="LOW"
-              min={-12}
-              max={12}
-              step={0.5}
-              value={fx.eq.low}
-              defaultValue={0}
-              onChange={(val) => handleFxChange('eq', { low: val })}
-              unit="dB"
-            />
-            <Slider
-              label="MID"
-              min={-12}
-              max={12}
-              step={0.5}
-              value={fx.eq.mid}
-              defaultValue={0}
-              onChange={(val) => handleFxChange('eq', { mid: val })}
-              unit="dB"
-            />
-            <Slider
-              label="HIGH"
-              min={-12}
-              max={12}
-              step={0.5}
-              value={fx.eq.high}
-              defaultValue={0}
-              onChange={(val) => handleFxChange('eq', { high: val })}
-              unit="dB"
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.filter"
-          className={`dsp-module-card ${!fx.filter.enabled ? 'disabled' : ''} ${activeFxKey === 'filter' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">FILTER</span>
-            <PowerToggle
-              enabled={fx.filter.enabled}
-              onToggle={(enabled) => handleFxChange('filter', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <div className="dsp-filter-selector">
-              {(['lowpass', 'highpass', 'bandpass'] as const).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => handleFxChange('filter', { type: mode })}
-                  className={`transport-btn dsp-filter-btn ${fx.filter.type === mode ? 'transport-btn-active' : ''}`}
-                >
-                  {mode.slice(0, 4).toUpperCase()}
-                </button>
-              ))}
-            </div>
-            <Slider
-              label="CUTOFF"
-              min={FILTER_BOUNDS.min}
-              max={FILTER_BOUNDS.max}
-              step={FILTER_BOUNDS.step}
-              value={fx.filter.cutoff}
-              defaultValue={FILTER_BOUNDS.default}
-              onChange={(val) => handleFxChange('filter', { cutoff: val })}
-              unit="Hz"
-            />
-            <Slider
-              label="RESONANCE"
-              min={0.1}
-              max={18}
-              step={0.2}
-              value={fx.filter.resonance}
-              defaultValue={1}
-              onChange={(val) => handleFxChange('filter', { resonance: val })}
-              unit="Q"
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.distortion"
-          className={`dsp-module-card ${!fx.distortion.enabled ? 'disabled' : ''} ${activeFxKey === 'distortion' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">DRIVE</span>
-            <PowerToggle
-              enabled={fx.distortion.enabled}
-              onToggle={(enabled) => handleFxChange('distortion', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <Slider
-              label="AMOUNT"
-              min={0}
-              max={1}
-              step={0.05}
-              value={fx.distortion.drive}
-              defaultValue={0.2}
-              onChange={(val) => handleFxChange('distortion', { drive: val })}
-              formatValue={formatPercent}
-            />
-            <Slider
-              label="MIX"
-              min={0}
-              max={1}
-              step={0.05}
-              value={fx.distortion.wet}
-              defaultValue={0.5}
-              onChange={(val) => handleFxChange('distortion', { wet: val })}
-              formatValue={formatPercent}
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.chorus"
-          className={`dsp-module-card ${!fx.chorus.enabled ? 'disabled' : ''} ${activeFxKey === 'chorus' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">CHORUS</span>
-            <PowerToggle
-              enabled={fx.chorus.enabled}
-              onToggle={(enabled) => handleFxChange('chorus', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <Slider
-              label="RATE"
-              min={0.1}
-              max={10}
-              step={0.1}
-              value={fx.chorus.rate}
-              defaultValue={1.5}
-              onChange={(val) => handleFxChange('chorus', { rate: val })}
-              unit="Hz"
-            />
-            <Slider
-              label="DEPTH"
-              min={0}
-              max={1}
-              step={0.05}
-              value={fx.chorus.depth}
-              defaultValue={0.5}
-              onChange={(val) => handleFxChange('chorus', { depth: val })}
-              formatValue={formatPercent}
-            />
-            <Slider
-              label="MIX"
-              min={0}
-              max={1}
-              step={0.05}
-              value={fx.chorus.wet}
-              defaultValue={0.4}
-              onChange={(val) => handleFxChange('chorus', { wet: val })}
-              formatValue={formatPercent}
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.delay"
-          className={`dsp-module-card ${!fx.delay.enabled ? 'disabled' : ''} ${activeFxKey === 'delay' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">DELAY</span>
-            <PowerToggle
-              enabled={fx.delay.enabled}
-              onToggle={(enabled) => handleFxChange('delay', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <div className="dsp-filter-selector">
-              {[
-                { label: '1/8', val: 0.25 },
-                { label: '1/4', val: 0.5 },
-                { label: '1/2', val: 1.0 },
-              ].map((div) => (
-                <button
-                  key={div.label}
-                  type="button"
-                  onClick={() => handleFxChange('delay', { delayTime: div.val })}
-                  className={`transport-btn dsp-filter-btn ${Math.abs(fx.delay.delayTime - div.val) < 0.05 ? 'transport-btn-active' : ''}`}
-                >
-                  {div.label}
-                </button>
-              ))}
-            </div>
-            <Slider
-              label="TIME"
-              min={0.05}
-              max={1}
-              step={0.05}
-              value={fx.delay.delayTime}
-              defaultValue={0.25}
-              onChange={(val) => handleFxChange('delay', { delayTime: val })}
-              unit="s"
-            />
-            <Slider
-              label="FEEDBACK"
-              min={0.05}
-              max={0.9}
-              step={0.05}
-              value={fx.delay.feedback}
-              defaultValue={0.35}
-              onChange={(val) => handleFxChange('delay', { feedback: val })}
-              formatValue={formatPercent}
-            />
-            <Slider
-              label="MIX"
-              min={0}
-              max={1}
-              step={0.05}
-              value={fx.delay.wet}
-              defaultValue={0.3}
-              onChange={(val) => handleFxChange('delay', { wet: val })}
-              formatValue={formatPercent}
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.reverb"
-          className={`dsp-module-card ${!fx.reverb.enabled ? 'disabled' : ''} ${activeFxKey === 'reverb' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">REVERB</span>
-            <PowerToggle
-              enabled={fx.reverb.enabled}
-              onToggle={(enabled) => handleFxChange('reverb', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <Slider
-              label="DECAY"
-              min={0.5}
-              max={10}
-              step={0.5}
-              value={fx.reverb.decay}
-              defaultValue={2.5}
-              onChange={(val) => handleFxChange('reverb', { decay: val })}
-              unit="s"
-            />
-            <Slider
-              label="MIX"
-              min={0}
-              max={1}
-              step={0.05}
-              value={fx.reverb.wet}
-              defaultValue={0.3}
-              onChange={(val) => handleFxChange('reverb', { wet: val })}
-              formatValue={formatPercent}
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.compressor"
-          className={`dsp-module-card ${!fx.compressor.enabled ? 'disabled' : ''} ${activeFxKey === 'compressor' ? 'active-module' : ''}`}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">COMPRESSOR</span>
-            <PowerToggle
-              enabled={fx.compressor.enabled}
-              onToggle={(enabled) => handleFxChange('compressor', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <Slider
-              label="THRESHOLD"
-              min={-48}
-              max={0}
-              step={1}
-              value={fx.compressor.threshold}
-              defaultValue={-18}
-              onChange={(val) => handleFxChange('compressor', { threshold: val })}
-              unit="dB"
-            />
-            <Slider
-              label="RATIO"
-              min={1}
-              max={20}
-              step={0.5}
-              value={fx.compressor.ratio}
-              defaultValue={4}
-              onChange={(val) => handleFxChange('compressor', { ratio: val })}
-              unit=":1"
-            />
-            <Slider
-              label="ATTACK"
-              min={0.001}
-              max={0.2}
-              step={0.005}
-              value={fx.compressor.attack}
-              defaultValue={0.01}
-              onChange={(val) => handleFxChange('compressor', { attack: val })}
-              unit="s"
-            />
-            <Slider
-              label="RELEASE"
-              min={0.01}
-              max={1}
-              step={0.05}
-              value={fx.compressor.release}
-              defaultValue={0.2}
-              onChange={(val) => handleFxChange('compressor', { release: val })}
-              unit="s"
-            />
-          </div>
-        </div>
-
-        <div
-          data-guide="fx.module.spatial"
-          className={`dsp-module-card ${!fx.spatial.enabled ? 'disabled' : ''} ${activeFxKey === 'spatial' ? 'active-module' : ''}`}
-          onClick={() => setActiveFxKey('spatial')}
-        >
-          <div className="dsp-module-header">
-            <span className="dsp-module-title">3D BINAURAL (HRTF)</span>
-            <PowerToggle
-              enabled={fx.spatial.enabled}
-              onToggle={(enabled) => handleFxChange('spatial', { enabled })}
-            />
-          </div>
-          <div className="dsp-control-group">
-            <Slider
-              label="AZIMUTH"
-              min={-180}
-              max={180}
-              step={1}
-              value={fx.spatial.azimuth}
-              defaultValue={0}
-              onChange={(val) => handleFxChange('spatial', { azimuth: val })}
-              unit="°"
-            />
-            <Slider
-              label="ELEVATION"
-              min={-90}
-              max={90}
-              step={1}
-              value={fx.spatial.elevation}
-              defaultValue={0}
-              onChange={(val) => handleFxChange('spatial', { elevation: val })}
-              unit="°"
-            />
-            <Slider
-              label="DISTANCE"
-              min={0.1}
-              max={10}
-              step={0.1}
-              value={fx.spatial.distance}
-              defaultValue={1}
-              onChange={(val) => handleFxChange('spatial', { distance: val })}
-              unit="m"
-            />
-          </div>
-        </div>
+        ) : (
+          <DeviceEditor
+            track={currentTrack}
+            device={activeDevice}
+            onUpdateParams={(patch) => updateTrackDevice(currentTrack.id, activeDevice.id, { params: patch })}
+            onUpdateDevice={(partial) => updateTrackDevice(currentTrack.id, activeDevice.id, partial)}
+            onOpenStage={onOpenStage}
+          />
+        )}
       </div>
     </div>
   );
 };
-
-const PowerToggle: React.FC<{ enabled: boolean; onToggle: (enabled: boolean) => void }> = ({
-  enabled,
-  onToggle,
-}) => (
-  <Tooltip title={enabled ? 'Bypass Effect' : 'Enable Effect'}>
-    <button
-      type="button"
-      onClick={() => onToggle(!enabled)}
-      className={`dsp-power-btn ${enabled ? 'active' : ''}`}
-    >
-      <Power size={10} /> {enabled ? 'ON' : 'OFF'}
-    </button>
-  </Tooltip>
-);
