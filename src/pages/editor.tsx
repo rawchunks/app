@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { Shortcuts } from '@/components/ui/shortcuts';
 import { Report } from '@/components/songs/check';
 import { Board } from '@/components/daw/board/board';
@@ -6,6 +7,8 @@ import { Toolbox, type ManualToolTab } from '@/components/daw/toolbox/toolbox';
 import { Deck } from '@/components/daw/deck/deck';
 import { Header } from '@/components/daw/editor/header';
 import { Commit } from '@/components/daw/editor/commit';
+import { Branch } from '@/components/daw/editor/branch';
+import { Export } from '@/components/daw/editor/export';
 import {
   useAutosave,
   useCommands,
@@ -15,8 +18,10 @@ import {
   useShortcuts,
 } from '@/components/daw/editor/lifecycle';
 import { useJobs, useLyrics, useOriginalityCheck } from '@/components/daw/editor/jobs';
+import { dawEngine } from '@/lib/daw/engine';
 import { useDawStore, isMasterLocallyModified } from '@/lib/daw/store';
 import { getDawShortcutGroups } from '@/lib/daw/shortcuts';
+import type { WorkbenchTab } from '@/lib/daw/types';
 import type { Song, Task } from '@/lib/schema';
 import { useOptions } from '@/hooks/use-options';
 import { useSelectedUserAddress } from '@/hooks/use-address';
@@ -37,6 +42,15 @@ const VALID_TABS: ReadonlySet<string> = new Set([
   'history',
 ]);
 
+function mapToolToWorkbench(tool: ManualToolTab): WorkbenchTab {
+  if (tool === 'mixer') return 'master';
+  if (tool === 'dsp') return 'fx';
+  if (tool === 'keys' || tool === 'drums' || tool === 'strudel' || tool === 'sample') {
+    return 'instruments';
+  }
+  return 'stage';
+}
+
 export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const tracks = useDawStore((s) => s.tracks);
   const duration = useDawStore((s) => s.duration);
@@ -46,10 +60,15 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const sectionEdits = useDawStore((s) => s.sectionEdits);
   const originals = useDawStore((s) => s.originals);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
+  const activeWorkbenchTab = useDawStore((s) => s.activeWorkbenchTab);
+  const setActiveWorkbenchTab = useDawStore((s) => s.setActiveWorkbenchTab);
+  const setActiveRightTab = useDawStore((s) => s.setActiveRightTab);
+  const automationVisible = useDawStore((s) => s.automationVisible);
   const canUndo = useDawStore((s) => s.past.length > 0);
   const canRedo = useDawStore((s) => s.future.length > 0);
   const setBpm = useDawStore((s) => s.setBpm);
   const setSelection = useDawStore((s) => s.setSelection);
+  const revertAllChanges = useDawStore((s) => s.revertAllChanges);
 
   const { userAddress, readAddress } = useSelectedUserAddress();
   const addressRef = useRef(userAddress);
@@ -70,6 +89,12 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isCommitModalOpen, setIsCommitModalOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState('');
+  const [branchModalTab, setBranchModalTab] = useState<'versions' | 'live' | null>(null);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [activeBranch, setActiveBranch] = useState('main');
+  const [liveConnected, setLiveConnected] = useState(false);
+  const [livePeerCount, setLivePeerCount] = useState(0);
+  const [isReverting, setIsReverting] = useState(false);
 
   const [task, setTask] = useState<Task>('edit');
   const [selectedQuality, setSelectedQuality] = useState('');
@@ -114,7 +139,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
   const lastWipRef = useRef<Record<string, unknown> | null>(null);
   const pollTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
-  const promptInputRef = useRef<HTMLInputElement | null>(null);
+  const promptInputRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
   const lifecycleFnsRef = useRef({
     setProgress: (_value: number | undefined) => {},
     resetLyrics: () => {},
@@ -258,6 +283,43 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     onToggleHelp: () => setIsShortcutsOpen((prev) => !prev),
   });
 
+  // Immediate audio + host + bus teardown before navigating back
+  const handleBack = useCallback(() => {
+    dawEngine.stopTransport();
+    useDawStore.getState().setPlaying(false);
+    dawEngine.resetProject();
+    onBack();
+  }, [onBack]);
+
+  const handleRevertAll = useCallback(async () => {
+    if (isReverting) return;
+    setIsReverting(true);
+    try {
+      await revertAllChanges();
+      toast.success('Reverted all changes');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not revert changes');
+    } finally {
+      setIsReverting(false);
+    }
+  }, [isReverting, revertAllChanges]);
+
+  const handleLiveStatusChange = useCallback((connected: boolean, count: number) => {
+    setLiveConnected(connected);
+    setLivePeerCount(count);
+  }, []);
+
+  const primaryLaneCount = useMemo(
+    () => tracks.filter((t) => t.id !== t.activeTakeId).length,
+    [tracks],
+  );
+  const isMultiTrack = primaryLaneCount >= 2;
+  const stageMode: 'single' | 'multi' | 'pro' = !isMultiTrack
+    ? 'single'
+    : automationVisible || activeWorkbenchTab === 'instruments' || activeWorkbenchTab === 'fx'
+      ? 'pro'
+      : 'multi';
+
   const isArrangementDirty =
     isMasterLocallyModified({ tracks, sectionEdits, duration }) ||
     tracks.some(
@@ -271,118 +333,167 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     originals.length > 0;
 
   return (
-    <div className={`editor-container ${className}`} data-mobile-focus={mobileFocus}>
+    <div
+      className={`editor-container c1-studio-shell ${className}`}
+      data-stage-mode={stageMode}
+      data-mobile-focus={mobileFocus}
+    >
       <Header
         title={song.title}
         fallbackDuration={song.duration}
-        trackCount={tracks.length}
+        trackCount={primaryLaneCount}
         takeCount={takes.length}
         bpm={bpm}
         bpmMin={editing?.parameters?.bpm?.min}
         bpmMax={editing?.parameters?.bpm?.max}
         activeOpCount={activeOpCount}
         progress={progress}
-        onBack={onBack}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        activeBranch={activeBranch}
+        liveConnected={liveConnected}
+        livePeerCount={livePeerCount}
+        isReverting={isReverting}
+        onBack={handleBack}
         onBpmChange={setBpm}
         onTogglePlay={() => void commands.handleTogglePlay()}
         onStop={commands.handleStop}
         onReturnToZero={commands.handleReturnToZero}
         onToggleLoop={commands.handleToggleLoop}
+        onUndo={commands.handleUndo}
+        onRedo={commands.handleRedo}
+        onRevertAll={() => void handleRevertAll()}
+        onOpenBranches={() => setBranchModalTab('versions')}
+        onOpenLive={() => setBranchModalTab('live')}
+        onOpenExport={() => setIsExportModalOpen(true)}
         onOpenShortcuts={() => setIsShortcutsOpen(true)}
       />
 
-      <div className="editor-board-wrapper">
-        <Board
-          song={song}
-          selectedTrackId={selectedTrackId}
-          onSelectTrack={commands.handleSelectTrack}
-          onAddTrack={commands.handleAddTrack}
-          onOpenTool={(tool, studioTask) => {
-            if (tool === 'studio') {
-              if (studioTask) setTask(studioTask);
-              setMobileFocus('studio');
-            } else {
-              setActiveTool(tool as ManualToolTab);
-              setMobileFocus('toolbox');
-            }
-          }}
-          onIsolateStems={() => void handleIsolateStems()}
-          isSeparating={isSeparating}
-          onEditSection={commands.handleEditSection}
-          languages={options.data?.generation?.languages}
-          onExtractLyrics={handleExtractLyrics}
-          onAlignLyrics={handleAlignLyrics}
-          task={task}
-          instrument={instrument}
-          canUndo={canUndo}
-          canRedo={canRedo}
-          onUndo={commands.handleUndo}
-          onRedo={commands.handleRedo}
-          onOpenCheckModal={check.checkState.isEnabled ? () => check.setIsCheckModalOpen(true) : undefined}
-          checkRisk={check.checkState.check?.status === 'ready' ? check.checkState.check.risk : null}
-          isCheckingOriginality={check.checkState.isChecking || check.isRenderingCheckAudio}
-          onOpenCommitModal={() => setIsCommitModalOpen(true)}
-          toolboxSlot={
+      <main className="c1-workspace">
+        <section className={`c1-upper-stage is-${stageMode}`} aria-label="Arrangement Timeline">
+          <Board
+            song={song}
+            selectedTrackId={selectedTrackId}
+            onSelectTrack={commands.handleSelectTrack}
+            onAddTrack={commands.handleAddTrack}
+            onOpenTool={(tool, studioTask) => {
+              if (tool === 'studio') {
+                if (studioTask) setTask(studioTask);
+                setActiveRightTab('create');
+                setMobileFocus('studio');
+              } else {
+                const nextTool = tool as ManualToolTab;
+                setActiveTool(nextTool);
+                setActiveWorkbenchTab(mapToolToWorkbench(nextTool));
+                setMobileFocus('toolbox');
+              }
+            }}
+            onIsolateStems={() => void handleIsolateStems()}
+            isSeparating={isSeparating}
+            onEditSection={commands.handleEditSection}
+            languages={options.data?.generation?.languages}
+            onExtractLyrics={handleExtractLyrics}
+            onAlignLyrics={handleAlignLyrics}
+            task={task}
+            instrument={instrument}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={commands.handleUndo}
+            onRedo={commands.handleRedo}
+            onOpenCheckModal={check.checkState.isEnabled ? () => check.setIsCheckModalOpen(true) : undefined}
+            checkRisk={check.checkState.check?.status === 'ready' ? check.checkState.check.risk : null}
+            isCheckingOriginality={check.checkState.isChecking || check.isRenderingCheckAudio}
+            onOpenCommitModal={() => setIsCommitModalOpen(true)}
+          />
+        </section>
+
+        <section className={`c1-lower-workbench is-${stageMode}`} aria-label="Studio Workbench">
+          <div className="c1-workbench-left">
             <Toolbox
               activeTool={activeTool}
               onSelectTool={(tool) => {
-                if (tool && tool !== 'studio') setActiveTool(tool);
+                if (tool && tool !== 'studio') {
+                  setActiveTool(tool);
+                  setActiveWorkbenchTab(mapToolToWorkbench(tool));
+                }
                 setMobileFocus('toolbox');
               }}
               selectedTrackId={selectedTrackId}
               onSelectTrack={commands.handleSelectTrack}
               onMobileFocus={() => setMobileFocus('toolbox')}
             />
-          }
-        />
-      </div>
+          </div>
 
-      <div className="editor-studio-wrapper">
-        <Deck
-          options={editing}
-          optionsError={options.error?.message}
-          languages={options.data?.generation?.languages}
-          parameters={parameters}
-          onParametersChange={setParameters}
-          task={task}
-          onSelectTask={(nextTask) => {
-            userSelectedQualityRef.current = false;
-            setTask(nextTask);
-            setMobileFocus('studio');
-          }}
-          prompt={prompt}
-          onPromptChange={setPrompt}
-          onExtractLyrics={handleExtractLyrics}
-          onAlignLyrics={handleAlignLyrics}
-          selectedQuality={selectedQuality}
-          onQualityChange={(q) => {
-            userSelectedQualityRef.current = true;
-            setSelectedQuality(q);
-          }}
-          editMode={editMode}
-          onEditModeChange={setEditMode}
-          editStrength={editStrength}
-          onEditStrengthChange={setEditStrength}
-          instrument={instrument}
-          onInstrumentChange={setInstrument}
-          remixStrength={remixStrength}
-          onRemixStrengthChange={setRemixStrength}
-          remixMode={remixMode}
-          onRemixModeChange={setRemixMode}
-          targetDuration={targetDuration}
-          onTargetDurationChange={setTargetDuration}
-          stemType={stemType}
-          onStemTypeChange={setStemType}
-          onExecute={() => void handleApplyEdit()}
-          processing={activeOpCount > 0}
-          progress={progress}
-          selectedTrackId={selectedTrackId}
-          onClearSelection={() => setSelection(null)}
-          isFocusedMobile={mobileFocus === 'studio'}
-          onFocusMobile={() => setMobileFocus('studio')}
-          promptInputRef={promptInputRef}
-        />
-      </div>
+          <div className="c1-workbench-right">
+            <Deck
+              song={song}
+              options={editing}
+              optionsError={options.error?.message}
+              languages={options.data?.generation?.languages}
+              parameters={parameters}
+              onParametersChange={setParameters}
+              task={task}
+              onSelectTask={(nextTask) => {
+                userSelectedQualityRef.current = false;
+                setTask(nextTask);
+                setActiveRightTab('create');
+                setMobileFocus('studio');
+              }}
+              prompt={prompt}
+              onPromptChange={setPrompt}
+              onExtractLyrics={handleExtractLyrics}
+              onAlignLyrics={handleAlignLyrics}
+              selectedQuality={selectedQuality}
+              onQualityChange={(q) => {
+                userSelectedQualityRef.current = true;
+                setSelectedQuality(q);
+              }}
+              editMode={editMode}
+              onEditModeChange={setEditMode}
+              editStrength={editStrength}
+              onEditStrengthChange={setEditStrength}
+              instrument={instrument}
+              onInstrumentChange={setInstrument}
+              remixStrength={remixStrength}
+              onRemixStrengthChange={setRemixStrength}
+              remixMode={remixMode}
+              onRemixModeChange={setRemixMode}
+              targetDuration={targetDuration}
+              onTargetDurationChange={setTargetDuration}
+              stemType={stemType}
+              onStemTypeChange={setStemType}
+              onExecute={() => void handleApplyEdit()}
+              onToggleLoop={commands.handleToggleLoop}
+              onUndo={commands.handleUndo}
+              processing={activeOpCount > 0}
+              progress={progress}
+              selectedTrackId={selectedTrackId}
+              onClearSelection={() => setSelection(null)}
+              isFocusedMobile={mobileFocus === 'studio'}
+              onFocusMobile={() => setMobileFocus('studio')}
+              promptInputRef={promptInputRef}
+            />
+          </div>
+        </section>
+      </main>
+
+      <Branch
+        isOpen={branchModalTab !== null}
+        initialTab={branchModalTab ?? 'versions'}
+        songId={song.id}
+        userAddress={userAddress}
+        activeBranch={activeBranch}
+        onBranchChange={setActiveBranch}
+        onLiveStatusChange={handleLiveStatusChange}
+        onSaved={loadSongData}
+        onClose={() => setBranchModalTab(null)}
+      />
+
+      <Export
+        isOpen={isExportModalOpen}
+        onClose={() => setIsExportModalOpen(false)}
+        songTitle={song.title}
+      />
 
       <Shortcuts
         isOpen={isShortcutsOpen}

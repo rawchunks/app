@@ -543,6 +543,9 @@ export function useJobs({
         })();
 
         let endpoint = '/api/editing/edit';
+        const flowEditNMax = Number(parameters.flowEditNMax);
+        const retakeVariance = Number(parameters.retakeVariance);
+        const batchSize = Number(parameters.batchSize);
         let payload: Record<string, any> = {
           songId: song.id,
           stemId: resolvedStemId,
@@ -553,6 +556,24 @@ export function useJobs({
           timeSignature: activeTimeSignature,
           vocalLanguage: vocalLanguage || undefined,
           globalCaption: task === 'remix' || task === 'extract' ? undefined : globalCaption || undefined,
+          ...(typeof parameters.qualityTier === 'string' && parameters.qualityTier
+            ? { qualityTier: parameters.qualityTier }
+            : {}),
+          ...(typeof parameters.separatorModel === 'string' && parameters.separatorModel
+            ? { separatorModel: parameters.separatorModel }
+            : {}),
+          ...(typeof parameters.separatorMode === 'string' && parameters.separatorMode
+            ? { separatorMode: parameters.separatorMode }
+            : {}),
+          ...(Number.isFinite(batchSize) && batchSize >= 1 && batchSize <= 4
+            ? { batchSize: Math.round(batchSize) }
+            : {}),
+          ...(Number.isFinite(flowEditNMax) && flowEditNMax > 0
+            ? { flowEditMorph: true, flowEditNMax }
+            : {}),
+          ...(Number.isFinite(retakeVariance) && retakeVariance >= 0
+            ? { retakeVariance }
+            : {}),
           ...(baseVoice?.voiceId
             ? {
                 voiceId: baseVoice.voiceId,

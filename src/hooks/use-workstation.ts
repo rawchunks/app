@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { bus } from '@/lib/bus';
+import { dawEngine } from '@/lib/daw/engine';
 import { canonical } from '@/lib/address';
 import { fetchSong, forkVersion } from '@/lib/api/songs';
 import { editorPath, videoPath } from '@/lib/routes';
@@ -183,12 +185,40 @@ export function useWorkstation({
     [kind, setSongId],
   );
 
+  const wasActiveRef = useRef(active);
+
+  const teardownEditingAudio = useCallback(() => {
+    if (kind !== 'editing') return;
+    dawEngine.stopTransport();
+    dawEngine.resetProject();
+    bus.release('daw');
+  }, [kind]);
+
+  // Immediately stop audio & free WASM memory whenever leaving /editor
+  useEffect(() => {
+    if (kind !== 'editing') return;
+    if (wasActiveRef.current && !active) {
+      teardownEditingAudio();
+    }
+    wasActiveRef.current = active;
+  }, [kind, active, teardownEditingAudio]);
+
+  useEffect(() => {
+    if (kind !== 'editing') return;
+    return () => {
+      if (wasActiveRef.current) {
+        teardownEditingAudio();
+      }
+    };
+  }, [kind, teardownEditingAudio]);
+
   const close = useCallback(() => {
+    teardownEditingAudio();
     setSong(null);
     setError(null);
     if (kind === 'video') setSongId(null);
     clearWorkstationSong(kind);
-  }, [kind, setSongId]);
+  }, [kind, setSongId, teardownEditingAudio]);
 
   const update = useCallback(
     (updated: Song) => {
@@ -199,9 +229,10 @@ export function useWorkstation({
   );
 
   const reset = useCallback(() => {
+    teardownEditingAudio();
     setSong(null);
     setError(null);
-  }, []);
+  }, [teardownEditingAudio]);
 
   return {
     song,

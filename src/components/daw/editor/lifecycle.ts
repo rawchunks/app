@@ -15,6 +15,7 @@ import type { ManualToolTab } from '@/components/daw/toolbox/toolbox';
 import type { Options } from '@/hooks/use-options';
 import { api } from '@/lib/api/client';
 import { fetchWip, saveWip } from '@/lib/api/editing';
+import { fetchSongScore } from '@/lib/daw/client';
 import { useDawStore } from '@/lib/daw/store';
 import { dawEngine } from '@/lib/daw/engine';
 import { dispatchDawShortcut } from '@/lib/daw/shortcuts';
@@ -229,6 +230,7 @@ export function useHydrate({
         useDawStore.setState((state) => ({
           operations: state.operations.filter((operation) => !completed.has(operation.id)),
         }));
+        const wasPlayingBeforeRestore = useDawStore.getState().isPlaying;
         if (!sessionRef.current) {
           restoreSession(history.commits);
           sessionRef.current = true;
@@ -241,6 +243,9 @@ export function useHydrate({
           useDawStore.getState().hydrateWipSnapshot(lastWipRef.current);
         }
         if (hydrateWip) await fetchAndHydrateRemoteWip();
+        if (wasPlayingBeforeRestore && !useDawStore.getState().isPlaying) {
+          useDawStore.getState().setPlaying(true);
+        }
         wipHydratedRef.current = true;
         applyPendingSelection(true);
 
@@ -359,10 +364,56 @@ export function useHydrate({
   ]);
 
   useEffect(() => {
+    let lastEmitMs = 0;
+    let lastSec = -1;
     dawEngine.setTimeCallback((seconds) => {
-      setPlayhead(seconds);
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const playing = useDawStore.getState().isPlaying;
+      if (!playing || Math.abs(seconds - lastSec) > 0.3 || now - lastEmitMs >= 120) {
+        lastEmitMs = now;
+        lastSec = seconds;
+        setPlayhead(seconds);
+      }
     });
   }, [setPlayhead]);
+
+  // Fetch structured SongScore (sections, chords, beats, time signature) on mount / song change
+  useEffect(() => {
+    if (!song.id) return;
+    const ctrl = new AbortController();
+    const targetSongId = song.id;
+    const scope = scopeRef.current;
+
+    void fetchSongScore(targetSongId, ctrl.signal)
+      .then((score) => {
+        if (ctrl.signal.aborted || scope !== scopeRef.current) return;
+        const st = useDawStore.getState();
+        if (st.songId !== targetSongId) return;
+        st.setSongScore(score);
+        if (
+          Array.isArray(score.timeSignature) &&
+          score.timeSignature[0] >= 2 &&
+          score.timeSignature[1] >= 2
+        ) {
+          useDawStore.setState({ timeSignature: score.timeSignature });
+          dawEngine.setTimeSignature(score.timeSignature[0], score.timeSignature[1]);
+        }
+        if (score.bpm > 0 && st.bpmSource === 'unknown') {
+          st.setBpm(score.bpm, 'song');
+          dawEngine.setBpm(score.bpm);
+        }
+        if (score.key && !st.keyScale) {
+          useDawStore.setState({ keyScale: score.key });
+        }
+      })
+      .catch(() => {
+        // Non-fatal: song may not have completed musical analysis yet
+      });
+
+    return () => {
+      ctrl.abort();
+    };
+  }, [song.id, scopeRef]);
 
   useEffect(() => {
     return () => {
@@ -469,7 +520,10 @@ export function useAutosave({ song, readAddress, wipHydratedRef, lastWipRef }: A
         state.tracks !== previous.tracks ||
         state.bpm !== previous.bpm ||
         state.originals !== previous.originals ||
-        state.sectionEdits !== previous.sectionEdits
+        state.sectionEdits !== previous.sectionEdits ||
+        state.masterEq !== previous.masterEq ||
+        state.automationLanes !== previous.automationLanes ||
+        state.modRoutes !== previous.modRoutes
       ) {
         useDawStore.getState().recordPassiveHistory(previous);
       }
@@ -480,7 +534,10 @@ export function useAutosave({ song, readAddress, wipHydratedRef, lastWipRef }: A
         state.operations !== previous.operations ||
         state.originals !== previous.originals ||
         state.bpm !== previous.bpm ||
-        state.sectionEdits !== previous.sectionEdits
+        state.sectionEdits !== previous.sectionEdits ||
+        state.masterEq !== previous.masterEq ||
+        state.automationLanes !== previous.automationLanes ||
+        state.modRoutes !== previous.modRoutes
       ) {
         if (saveTimer) clearTimeout(saveTimer);
         saveTimer = setTimeout(() => {
@@ -668,7 +725,7 @@ export interface CommandsOptions {
   setActiveTool: Dispatch<SetStateAction<ManualToolTab>>;
   setMobileFocus: Dispatch<SetStateAction<'toolbox' | 'studio'>>;
   setTask: Dispatch<SetStateAction<Task>>;
-  promptInputRef: RefObject<HTMLInputElement | null>;
+  promptInputRef: RefObject<HTMLTextAreaElement | HTMLInputElement | null>;
 }
 
 export function useCommands({
@@ -678,7 +735,6 @@ export function useCommands({
   setTask,
   promptInputRef,
 }: CommandsOptions) {
-  const isPlaying = useDawStore((s) => s.isPlaying);
   const loop = useDawStore((s) => s.loop);
   const selection = useDawStore((s) => s.selection);
   const duration = useDawStore((s) => s.duration);
@@ -688,7 +744,6 @@ export function useCommands({
   const setSelection = useDawStore((s) => s.setSelection);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const addTrack = useDawStore((s) => s.addTrack);
-  const openSynthModal = useDawStore((s) => s.openSynthModal);
   const storeUndo = useDawStore((s) => s.undo);
   const storeRedo = useDawStore((s) => s.redo);
   const storeCarveSelection = useDawStore((s) => s.carveSelection);
@@ -746,26 +801,73 @@ export function useCommands({
   }, [storeCarveSelection]);
 
   const handleTogglePlay = useCallback(async () => {
-    if (isPlaying) {
+    const state = useDawStore.getState();
+    if (state.isPlaying) {
       dawEngine.pauseTransport();
       setPlaying(false);
       return;
     }
     try {
-      const state = useDawStore.getState();
       const selId = state.selectedTrackId;
+      const sel =
+        state.selection && state.selection.end > state.selection.start + 0.05
+          ? state.selection
+          : null;
       const isLaneSelected = Boolean(
-        selId && selId !== 'master' && state.tracks.some((t) => t.id === selId && !t.activeTakeId),
+        selId &&
+          selId !== 'master' &&
+          state.tracks.some((t) => t.id === selId && !t.activeTakeId),
       );
+
       if (isLaneSelected && selId) {
-        dawEngine.auditionTrack(selId);
-      } else {
-        await dawEngine.startTransport();
+        if (sel) {
+          const cur = dawEngine.getCurrentTime();
+          const insideSelection = cur >= sel.start - 0.05 && cur < sel.end - 0.1;
+          if (!insideSelection) {
+            setPlayhead(sel.start, true);
+          }
+          if (state.loop) {
+            dawEngine.setLoop(true, sel.start, sel.end);
+          }
+          await dawEngine.audition.auditionSelection(
+            sel.start,
+            sel.end,
+            selId,
+            state.loop,
+            true,
+          );
+        } else {
+          dawEngine.auditionTrack(selId);
+        }
+        return;
       }
+
+      if (sel) {
+        const cur = dawEngine.getCurrentTime();
+        const insideSelection = cur >= sel.start - 0.05 && cur < sel.end - 0.1;
+        if (!insideSelection) {
+          setPlayhead(sel.start, true);
+        }
+        if (state.loop) {
+          dawEngine.setLoop(true, sel.start, sel.end);
+        }
+        await dawEngine.audition.auditionSelection(
+          sel.start,
+          sel.end,
+          'master',
+          state.loop,
+          true,
+        );
+        return;
+      }
+
+      dawEngine.clearAuditionFilter();
+      await dawEngine.startTransport(false);
     } catch (error) {
+      setPlaying(false);
       toast.error(error instanceof Error ? error.message : 'Could not play the arrangement');
     }
-  }, [isPlaying, setPlaying]);
+  }, [setPlaying, setPlayhead]);
 
   const handleStop = useCallback(() => {
     dawEngine.stopTransport();
@@ -789,16 +891,19 @@ export function useCommands({
   }, [loop, selection, duration, songDuration, setLoop]);
 
   const handleAuditionSelection = useCallback(() => {
-    if (selection) {
-      void dawEngine
-        .auditionSection(selection.start, selection.end, false)
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    if (sel && sel.end > sel.start + 0.05) {
+      void dawEngine.audition
+        .auditionSelection(sel.start, sel.end, st.selectedTrackId || 'master', false)
         .catch((error) => toast.error(error instanceof Error ? error.message : 'Could not play the section'));
     }
-  }, [selection]);
+  }, []);
 
   const handleEditSection = useCallback(() => {
     if (useDawStore.getState().selection) {
       setTask('edit');
+      useDawStore.getState().setActiveRightTab('create');
       setMobileFocus('studio');
       requestAnimationFrame(() => {
         promptInputRef.current?.focus();
@@ -811,19 +916,26 @@ export function useCommands({
 
   const handleAddTrack = useCallback(
     (type: TrackType) => {
+      const store = useDawStore.getState();
       if (type === 'pianoroll' || type === 'sequencer' || type === 'strudel') {
+        const existing = store.tracks.find((t) => t.type === type);
+        if (existing) setSelectedTrackId(existing.id);
         if (type === 'pianoroll') setActiveTool('keys');
         if (type === 'sequencer') setActiveTool('drums');
         if (type === 'strudel') setActiveTool('strudel');
-        openSynthModal(type);
+        store.setActiveWorkbenchTab('instruments');
       } else if (type === 'sample') {
+        const existing = store.tracks.find((t) => t.type === 'sample' && !t.activeTakeId);
+        if (existing) setSelectedTrackId(existing.id);
         setActiveTool('sample');
+        store.setActiveWorkbenchTab('instruments');
       } else {
-        addTrack(type);
+        const created = addTrack(type);
+        setSelectedTrackId(created.id);
       }
       setMobileFocus('toolbox');
     },
-    [openSynthModal, addTrack, setActiveTool, setMobileFocus],
+    [addTrack, setSelectedTrackId, setActiveTool, setMobileFocus],
   );
 
   const handleSelectTrack = useCallback(
