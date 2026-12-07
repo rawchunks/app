@@ -602,28 +602,48 @@ export const mixClient = {
     ),
 };
 
+export interface UserSuggestion {
+  evmAddress: string;
+  svmAddress: string;
+  nickname: string | null;
+  avatar: string | null;
+}
+
 export const roomsClient = {
+  searchUsers: (query: string, limit = 5, signal?: AbortSignal) =>
+    api.json<UserSuggestion[]>(
+      `/api/users?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`,
+      { method: 'GET', ...(signal ? { signal } : {}) },
+      'Failed to search users',
+    ),
+
   ticket: (songId: string, signal?: AbortSignal) =>
-    api.json<{ token: string; role: 'owner' | 'editor' | 'viewer'; expiresAt: string; roomId: string }>(
+    api.json<RoomTicket>(
       `/api/rooms/${encodeURIComponent(songId)}/ticket`,
       { method: 'POST', ...(signal ? { signal } : {}) },
       'Failed to create room ticket',
     ),
 
   listMembers: (songId: string, signal?: AbortSignal) =>
-    api.json<{ members: Array<Record<string, unknown>> }>(
+    api.json<{
+      songId: string;
+      role?: 'owner' | 'editor' | 'viewer';
+      members: Array<Record<string, unknown>>;
+      activePresence: RoomPresenceItem[];
+      connectedPeers: number;
+    }>(
       `/api/rooms/${encodeURIComponent(songId)}/members`,
       { method: 'GET', ...(signal ? { signal } : {}) },
       'Failed to list room members',
     ),
 
-  addMember: (songId: string, address: string, role: 'editor' | 'viewer') =>
+  addMember: (songId: string, userAddress: string, role: 'editor' | 'viewer') =>
     api.json<Record<string, unknown>>(
       `/api/rooms/${encodeURIComponent(songId)}/members`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ address, role }),
+        body: JSON.stringify({ userAddress, role }),
       },
       'Failed to add room member',
     ),
@@ -635,8 +655,11 @@ export const roomsClient = {
       'Failed to remove room member',
     ),
 
-  pushUpdates: (songId: string, payload: Record<string, unknown>) =>
-    api.json<Record<string, unknown>>(
+  pushUpdates: (
+    songId: string,
+    payload: { updateB64: string; clientId?: string; version?: string; origin?: string },
+  ) =>
+    api.json<{ accepted: boolean; seq: number; ts: number; peers: number }>(
       `/api/rooms/${encodeURIComponent(songId)}/updates`,
       {
         method: 'POST',
@@ -646,15 +669,27 @@ export const roomsClient = {
       'Failed to push room updates',
     ),
 
-  pullUpdates: (songId: string, sinceId = '0-0') =>
-    api.json<{ updates: Array<Record<string, unknown>> }>(
-      `/api/rooms/${encodeURIComponent(songId)}/updates?since=${encodeURIComponent(sinceId)}`,
+  pullUpdates: (songId: string, since = 0) =>
+    api.json<{ songId: string; since: number; updates: RoomUpdateItem[] }>(
+      `/api/rooms/${encodeURIComponent(songId)}/updates?since=${encodeURIComponent(String(since))}`,
       { method: 'GET' },
       'Failed to pull room updates',
     ),
 
-  pushPresence: (songId: string, payload: Record<string, unknown>) =>
-    api.json<Record<string, unknown>>(
+  pushPresence: (
+    songId: string,
+    payload: {
+      clientId?: string;
+      displayName?: string;
+      color?: string;
+      cursorSec?: number;
+      trackId?: string | null;
+      selection?: { start: number; end: number } | null;
+      playing?: boolean;
+      bpm?: number;
+    },
+  ) =>
+    api.json<{ presence: RoomPresenceItem; peers: number }>(
       `/api/rooms/${encodeURIComponent(songId)}/presence`,
       {
         method: 'POST',
@@ -665,7 +700,7 @@ export const roomsClient = {
     ),
 
   getPresence: (songId: string) =>
-    api.json<{ peers: Array<Record<string, unknown>> }>(
+    api.json<{ songId: string; presence: RoomPresenceItem[]; connectedPeers: number }>(
       `/api/rooms/${encodeURIComponent(songId)}/presence`,
       { method: 'GET' },
       'Failed to load room presence',
@@ -674,7 +709,10 @@ export const roomsClient = {
 
 export const storageClient = {
   checkChunks: (hashes: string[]) =>
-    api.json<{ present: string[]; missing: string[] }>(
+    api.json<{
+      existing: Record<string, { exists: boolean; size?: number; etag?: string; url?: string }>;
+      missing: string[];
+    }>(
       '/api/storage/chunks/check',
       {
         method: 'POST',
