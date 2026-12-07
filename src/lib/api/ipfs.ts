@@ -1,50 +1,55 @@
 /**
  * IPFS metadata storage utility for song minting and licensing.
+ * Reads use the dedicated Pinata gateway directly (non-sensitive, zero added latency);
+ * writes pin via the authenticated backend `/api/ipfs/json` route so the Pinata JWT stays server-side.
  */
+import { api } from './client';
 
-const env = ((import.meta as any).env ?? {}) as Record<string, string | undefined>;
-const PINATA_GATEWAY = env.VITE_PINATA_GATEWAY;
-const PINATA_JWT = env.VITE_PINATA_JWT;
+const rawGateway = (
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_PINATA_GATEWAY) || ''
+).trim().replace(/\/+$/, '');
+const PINATA_GATEWAY_BASE = rawGateway
+  ? (/^https?:\/\//i.test(rawGateway) ? rawGateway : `https://${rawGateway}`)
+  : '';
 
-interface PinataUploadResponse {
-  IpfsHash: string;
-  PinSize: number;
-  Timestamp: string;
-}
-
-interface PinataMetadata {
+interface PinMetadata {
   name?: string;
   keyvalues?: Record<string, string>;
 }
 
+interface PinJsonResponse {
+  cid: string;
+}
+
 async function uploadJSON<T extends object>(
   data: T,
-  metadata?: PinataMetadata,
+  metadata?: PinMetadata,
 ): Promise<string> {
-  const response = await fetch('https://api.pinata.cloud/pinning/pinJSONToIPFS', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${PINATA_JWT}`,
+  const result = await api.json<PinJsonResponse>(
+    '/api/ipfs/json',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: data,
+        ...(metadata?.name ? { name: metadata.name } : {}),
+        ...(metadata?.keyvalues ? { keyvalues: metadata.keyvalues } : {}),
+      }),
     },
-    body: JSON.stringify({
-      pinataContent: data,
-      pinataMetadata: metadata,
-      pinataOptions: { cidVersion: 1 },
-    }),
-  });
-
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`IPFS JSON upload failed: ${error}`);
+    'IPFS JSON upload failed',
+  );
+  if (!result?.cid) {
+    throw new Error('IPFS JSON upload failed: missing CID');
   }
-
-  const result: PinataUploadResponse = await response.json();
-  return result.IpfsHash;
+  return result.cid;
 }
 
 export function getIpfsUrl(cid: string): string {
-  return `https://${PINATA_GATEWAY}/ipfs/${cid}`;
+  const cleanCid = cid.trim();
+  if (!PINATA_GATEWAY_BASE) {
+    throw new Error('VITE_PINATA_GATEWAY is required');
+  }
+  return `${PINATA_GATEWAY_BASE}/ipfs/${encodeURIComponent(cleanCid)}`;
 }
 
 export async function fetchFromIpfs<T = unknown>(cid: string): Promise<T> {
