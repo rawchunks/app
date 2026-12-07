@@ -1,12 +1,14 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { canonical } from '@/lib/address';
+import { keys } from '@/lib/api/keys';
 import {
-  canonicalAddress,
   readCachedProfile,
   writeCachedProfile,
-  SocialLinkRecord,
-  SocialPlatform,
-} from '@/lib/cache';
-import { api } from '@/lib/api';
+  type SocialLinkRecord,
+  type SocialPlatform,
+} from '@/lib/storage/catalog';
+import { api } from '@/lib/api/client';
 import { toast } from 'sonner';
 
 export type { SocialLinkRecord, SocialPlatform };
@@ -30,12 +32,35 @@ export interface WalletPairProfile {
 }
 
 const PROFILE_STALE_MS = 5 * 60_000;
-const inFlightUsers = new Map<string, Promise<WalletPairProfile | null>>();
-const inFlightBatches = new Map<string, Promise<WalletPairProfile[]>>();
-const freshPairsByAddr = new Map<string, { pair: WalletPairProfile; updatedAt: number }>();
+const EMPTY_PROFILE: UserProfile = {
+  nickname: null,
+  avatar: null,
+  bio: null,
+  banner: null,
+  socials: [],
+};
 
-function cacheWalletPair(u: WalletPairProfile) {
-  const now = Date.now();
+function toUserProfile(
+  raw: {
+    nickname?: string | null;
+    avatar?: string | null;
+    bio?: string | null;
+    banner?: string | null;
+    socials?: SocialLinkRecord[];
+  } | null | undefined,
+): UserProfile {
+  if (!raw) return EMPTY_PROFILE;
+  return {
+    nickname: raw.nickname ?? null,
+    avatar: raw.avatar ?? null,
+    bio: raw.bio ?? null,
+    banner: raw.banner ?? null,
+    socials: Array.isArray(raw.socials) ? raw.socials : [],
+  };
+}
+
+function persistWalletPair(u: WalletPairProfile, queryClient?: QueryClient): void {
+  const svmClean = u.svmAddress && !u.svmAddress.startsWith('svm_pending_') ? u.svmAddress : null;
   const profile = {
     nickname: u.nickname ?? null,
     avatar: u.avatar ?? null,
@@ -43,52 +68,49 @@ function cacheWalletPair(u: WalletPairProfile) {
     banner: u.banner ?? null,
     socials: Array.isArray(u.socials) ? u.socials : [],
     evmAddress: u.evmAddress || null,
-    svmAddress: u.svmAddress && !u.svmAddress.startsWith('svm_pending_') ? u.svmAddress : null,
+    svmAddress: svmClean,
   };
+  const userProfile = toUserProfile(profile);
   if (u.evmAddress) {
-    const key = canonicalAddress(u.evmAddress).toLowerCase();
-    freshPairsByAddr.set(key, { pair: u, updatedAt: now });
     writeCachedProfile(u.evmAddress, profile);
-    window.dispatchEvent(new CustomEvent('profile', { detail: { address: u.evmAddress, ...profile } }));
+    queryClient?.setQueryData(keys.profile.user(u.evmAddress), userProfile);
   }
-  if (u.svmAddress && !u.svmAddress.startsWith('svm_pending_')) {
-    const key = u.svmAddress.toLowerCase();
-    freshPairsByAddr.set(key, { pair: u, updatedAt: now });
-    writeCachedProfile(u.svmAddress, profile);
-    window.dispatchEvent(new CustomEvent('profile', { detail: { address: u.svmAddress, ...profile } }));
+  if (svmClean) {
+    writeCachedProfile(svmClean, profile);
+    queryClient?.setQueryData(keys.profile.user(svmClean), userProfile);
   }
 }
 
-export function fetchUserProfile(addressOrHandle: string): Promise<WalletPairProfile | null> {
-  const canon = canonicalAddress(addressOrHandle) || addressOrHandle.trim();
-  const normalized = canon.toLowerCase();
-  const existing = inFlightUsers.get(normalized);
-  if (existing) return existing;
-
-  const promise = api.fetch(`/api/user/${encodeURIComponent(canon)}`)
-    .then(async (res) => {
-      if (!res.ok) return null;
-      const data = (await res.json()) as WalletPairProfile | null;
-      if (data) cacheWalletPair(data);
-      return data;
-    })
-    .catch(() => null)
-    .finally(() => {
-      inFlightUsers.delete(normalized);
-    });
-
-  inFlightUsers.set(normalized, promise);
-  return promise;
+export async function fetchUserProfile(
+  addressOrHandle: string,
+  signal?: AbortSignal,
+  queryClient?: QueryClient,
+): Promise<WalletPairProfile | null> {
+  const canon = canonical(addressOrHandle) || addressOrHandle.trim();
+  if (!canon) return null;
+  try {
+    const res = await api.fetch(`/api/user/${encodeURIComponent(canon)}`, { signal });
+    if (!res.ok) return null;
+    const data = (await res.json()) as WalletPairProfile | null;
+    if (data) persistWalletPair(data, queryClient);
+    return data;
+  } catch {
+    return null;
+  }
 }
 
-export async function fetchUserProfilesBatch(addresses: string[]): Promise<WalletPairProfile[]> {
+export async function fetchUserProfilesBatch(
+  addresses: string[],
+  signal?: AbortSignal,
+  queryClient?: QueryClient,
+): Promise<WalletPairProfile[]> {
   const unique = Array.from(
     new Set(
       addresses
         .filter(Boolean)
-        .map((a) => canonicalAddress(a) || a.trim())
-        .filter(Boolean)
-    )
+        .map((a) => canonical(a) || a.trim())
+        .filter(Boolean),
+    ),
   );
   if (!unique.length) return [];
 
@@ -98,16 +120,6 @@ export async function fetchUserProfilesBatch(addresses: string[]): Promise<Walle
   const staleOrMissing: string[] = [];
 
   for (const addr of unique) {
-    const key = addr.toLowerCase();
-    const mem = freshPairsByAddr.get(key);
-    if (mem && now - mem.updatedAt < PROFILE_STALE_MS) {
-      const pairKey = `${mem.pair.evmAddress || ''}:${mem.pair.svmAddress || ''}`;
-      if (!seenPairs.has(pairKey)) {
-        seenPairs.add(pairKey);
-        cachedOut.push(mem.pair);
-      }
-      continue;
-    }
     const stored = readCachedProfile(addr);
     if (
       stored &&
@@ -123,7 +135,6 @@ export async function fetchUserProfilesBatch(addresses: string[]): Promise<Walle
         banner: stored.banner ?? null,
         socials: Array.isArray(stored.socials) ? stored.socials : [],
       };
-      freshPairsByAddr.set(key, { pair, updatedAt: stored.updatedAt });
       const pairKey = `${pair.evmAddress}:${pair.svmAddress}`;
       if (!seenPairs.has(pairKey)) {
         seenPairs.add(pairKey);
@@ -138,134 +149,79 @@ export async function fetchUserProfilesBatch(addresses: string[]): Promise<Walle
     return cachedOut;
   }
 
-  const batchKey = [...staleOrMissing].sort().join(',');
-  let batchPromise = inFlightBatches.get(batchKey);
-  if (!batchPromise) {
-    batchPromise = api
-      .fetch(`/api/users?addresses=${encodeURIComponent(staleOrMissing.join(','))}`)
-      .then(async (res) => {
-        if (!res.ok) return [];
-        const data = await res.json();
-        const users: WalletPairProfile[] = Array.isArray(data)
-          ? data
-          : Array.isArray(data?.users)
-            ? data.users
-            : [];
-        for (const u of users) {
-          cacheWalletPair(u);
-        }
-        return users;
-      })
-      .catch(() => [])
-      .finally(() => {
-        inFlightBatches.delete(batchKey);
-      });
-    inFlightBatches.set(batchKey, batchPromise);
-  }
-
-  const fetched = await batchPromise;
-  for (const u of fetched) {
-    const pairKey = `${u.evmAddress || ''}:${u.svmAddress || ''}`;
-    if (!seenPairs.has(pairKey)) {
-      seenPairs.add(pairKey);
-      cachedOut.push(u);
+  try {
+    const res = await api.fetch(
+      `/api/users?addresses=${encodeURIComponent(staleOrMissing.join(','))}`,
+      { signal },
+    );
+    if (!res.ok) return cachedOut;
+    const data = await res.json();
+    const users: WalletPairProfile[] = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.users)
+        ? data.users
+        : [];
+    for (const u of users) {
+      persistWalletPair(u, queryClient);
+      const pairKey = `${u.evmAddress || ''}:${u.svmAddress || ''}`;
+      if (!seenPairs.has(pairKey)) {
+        seenPairs.add(pairKey);
+        cachedOut.push(u);
+      }
     }
+    return cachedOut;
+  } catch {
+    return cachedOut;
   }
-  return cachedOut;
+}
+
+export function useProfilesBatch(addresses: string[]) {
+  const queryClient = useQueryClient();
+  const sorted = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          addresses
+            .filter(Boolean)
+            .map((a) => canonical(a) || a.trim())
+            .filter(Boolean),
+        ),
+      ).sort(),
+    [addresses],
+  );
+
+  return useQuery({
+    queryKey: keys.profile.batch(sorted),
+    enabled: sorted.length > 0,
+    staleTime: PROFILE_STALE_MS,
+    refetchOnWindowFocus: false,
+    retry: false,
+    queryFn: ({ signal }) => fetchUserProfilesBatch(sorted, signal, queryClient),
+  });
 }
 
 export function useProfile(address?: string | null) {
-  const canon = canonicalAddress(address) || (address?.trim() ?? '');
-  const [profile, setProfile] = useState<UserProfile>(() => {
-    if (!canon) {
-      return { nickname: null, avatar: null, bio: null, banner: null, socials: [] };
-    }
-    const cached = readCachedProfile(canon);
-    if (cached) {
-      return {
-        nickname: cached.nickname ?? null,
-        avatar: cached.avatar ?? null,
-        bio: cached.bio ?? null,
-        banner: cached.banner ?? null,
-        socials: Array.isArray(cached.socials) ? cached.socials : [],
-      };
-    }
-    return { nickname: null, avatar: null, bio: null, banner: null, socials: [] };
+  const queryClient = useQueryClient();
+  const canon = canonical(address) || (address?.trim() ?? '');
+  const cached = useMemo(() => (canon ? readCachedProfile(canon) : null), [canon]);
+
+  const query = useQuery<UserProfile>({
+    queryKey: keys.profile.user(canon),
+    enabled: Boolean(canon),
+    staleTime: PROFILE_STALE_MS,
+    refetchOnWindowFocus: false,
+    retry: false,
+    initialData: () => (cached ? toUserProfile(cached) : undefined),
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
+    queryFn: async ({ signal }): Promise<UserProfile> => {
+      if (!canon) return EMPTY_PROFILE;
+      const data = await fetchUserProfile(canon, signal, queryClient);
+      return data ? toUserProfile(data) : toUserProfile(readCachedProfile(canon));
+    },
   });
 
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!canon) {
-      setProfile({ nickname: null, avatar: null, bio: null, banner: null, socials: [] });
-      setLoading(false);
-      return;
-    }
-
-    // Sync immediately from cache if available for this address
-    const cached = readCachedProfile(canon);
-    setProfile({
-      nickname: cached?.nickname ?? null,
-      avatar: cached?.avatar ?? null,
-      bio: cached?.bio ?? null,
-      banner: cached?.banner ?? null,
-      socials: Array.isArray(cached?.socials) ? cached!.socials : [],
-    });
-
-    const handler = (e: Event) => {
-      const custom = e as CustomEvent<{
-        address: string;
-        nickname?: string | null;
-        avatar?: string | null;
-        bio?: string | null;
-        banner?: string | null;
-        socials?: SocialLinkRecord[];
-      }>;
-      if (custom.detail?.address?.toLowerCase() === canon.toLowerCase()) {
-        setProfile((prev) => ({
-          nickname: custom.detail.nickname !== undefined ? (custom.detail.nickname ?? null) : prev.nickname,
-          avatar: custom.detail.avatar !== undefined ? (custom.detail.avatar ?? null) : prev.avatar,
-          bio: custom.detail.bio !== undefined ? (custom.detail.bio ?? null) : prev.bio,
-          banner: custom.detail.banner !== undefined ? (custom.detail.banner ?? null) : prev.banner,
-          socials: Array.isArray(custom.detail.socials) ? custom.detail.socials : prev.socials,
-        }));
-      }
-    };
-    window.addEventListener('profile', handler);
-
-    // Respect 5-minute TTL on local profile cache so mounting cards/headers never causes a fetch storm.
-    const isFresh = Boolean(cached && Date.now() - cached.updatedAt < PROFILE_STALE_MS);
-    if (isFresh) {
-      setLoading(false);
-      return () => {
-        window.removeEventListener('profile', handler);
-      };
-    }
-
-    let active = true;
-    setLoading(!cached);
-
-    fetchUserProfile(canon)
-      .then((data) => {
-        if (!active || !data) return;
-        const nextProfile: UserProfile = {
-          nickname: data.nickname ?? null,
-          avatar: data.avatar ?? null,
-          bio: data.bio ?? null,
-          banner: data.banner ?? null,
-          socials: Array.isArray(data.socials) ? data.socials : [],
-        };
-        setProfile(nextProfile);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-
-    return () => {
-      active = false;
-      window.removeEventListener('profile', handler);
-    };
-  }, [canon]);
+  const profile = canon ? (query.data ?? (cached ? toUserProfile(cached) : EMPTY_PROFILE)) : EMPTY_PROFILE;
+  const loading = Boolean(canon) && query.isPending && !cached;
 
   const updateProfile = useCallback(
     async (next: {
@@ -277,7 +233,8 @@ export function useProfile(address?: string | null) {
     }) => {
       if (!address) throw new Error('No active address to update profile');
 
-      const prev = { ...profile };
+      const queryKey = keys.profile.user(address);
+      const prev = queryClient.getQueryData<UserProfile>(queryKey) ?? profile;
       const nextNick = next.nickname !== undefined ? next.nickname : prev.nickname;
       const nextAv = next.avatar !== undefined ? next.avatar : prev.avatar;
       const nextBio = next.bio !== undefined ? next.bio : prev.bio;
@@ -292,14 +249,8 @@ export function useProfile(address?: string | null) {
         socials: nextSocials,
       };
 
-      // Optimistic update
-      setProfile(optimistic);
+      queryClient.setQueryData(queryKey, optimistic);
       writeCachedProfile(address, optimistic);
-      window.dispatchEvent(
-        new CustomEvent('profile', {
-          detail: { address, ...optimistic },
-        })
-      );
 
       try {
         const res = await api.fetch('/api/user/profile', {
@@ -331,29 +282,26 @@ export function useProfile(address?: string | null) {
           banner: data.banner !== undefined ? data.banner : nextBanner,
           socials: Array.isArray(data.socials) ? data.socials : nextSocials,
         };
-        setProfile(confirmed);
+        queryClient.setQueryData(queryKey, confirmed);
         writeCachedProfile(address, confirmed);
-        window.dispatchEvent(
-          new CustomEvent('profile', {
-            detail: { address, ...confirmed },
-          })
-        );
+        if (typeof data?.evmAddress === 'string' && data.evmAddress) {
+          queryClient.setQueryData(keys.profile.user(data.evmAddress), confirmed);
+          writeCachedProfile(data.evmAddress, confirmed);
+        }
+        if (typeof data?.svmAddress === 'string' && data.svmAddress && !data.svmAddress.startsWith('svm_pending_')) {
+          queryClient.setQueryData(keys.profile.user(data.svmAddress), confirmed);
+          writeCachedProfile(data.svmAddress, confirmed);
+        }
         toast.success('Profile updated');
         return data;
       } catch (err: any) {
-        // Rollback on failure
-        setProfile(prev);
+        queryClient.setQueryData(queryKey, prev);
         writeCachedProfile(address, prev);
-        window.dispatchEvent(
-          new CustomEvent('profile', {
-            detail: { address, ...prev },
-          })
-        );
         toast.error(err.message || 'Failed to update profile');
         throw err;
       }
     },
-    [address, profile]
+    [address, profile, queryClient],
   );
 
   return {

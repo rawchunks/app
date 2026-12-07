@@ -1,40 +1,28 @@
 import { useCallback, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { api } from '../lib/api';
-import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
+import { api } from '../lib/api/client';
+import { canonical } from '../lib/address';
+import { readTimed, writeTimed } from '../lib/storage/quota';
 import type { Comment, Social, Song } from '../lib/schema';
 
 function readLocalListWithTs(key: string): { data: string[]; updatedAt: number } | null {
-  const timed = readTimedCache<string[]>(key);
+  const timed = readTimed<string[]>(key);
   if (timed && Array.isArray(timed.data)) {
     return {
       data: timed.data.filter((x): x is string => typeof x === 'string'),
       updatedAt: timed.updatedAt,
     };
   }
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return {
-        data: parsed.filter((x): x is string => typeof x === 'string'),
-        updatedAt: 0,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 function writeLocalList(key: string, items: string[]): void {
-  writeTimedCache(key, items);
+  writeTimed(key, items);
 }
 
 export function useLikes(userAddress?: string | null) {
-  const addr = canonicalAddress(userAddress);
+  const addr = canonical(userAddress);
   const cacheKey = addr ? `likes:${addr.toLowerCase()}` : '';
   const queryClient = useQueryClient();
   const cached = cacheKey ? readLocalListWithTs(cacheKey) : null;
@@ -155,7 +143,7 @@ export function useLikes(userAddress?: string | null) {
 }
 
 export function useFollows(userAddress?: string | null) {
-  const addr = canonicalAddress(userAddress);
+  const addr = canonical(userAddress);
   const cacheKey = addr ? `follows:${addr.toLowerCase()}` : '';
   const queryClient = useQueryClient();
   const cached = cacheKey ? readLocalListWithTs(cacheKey) : null;
