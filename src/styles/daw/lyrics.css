@@ -1,0 +1,771 @@
+@layer features {
+  .toolbox-lyrics-lang-pill{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    padding: 0 clamp(6px, 0.9vw, 10px);
+    border-radius: 3px;
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.25vw, 12px));
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid var(--border-bright);
+    color: var(--text);
+  }
+
+  .toolbox-lyrics-lang-pill:hover {
+    border-color: var(--primary);
+    color: var(--primary);
+    background: rgba(0, 255, 65, 0.1);
+  }
+
+  .toolbox-spin-icon {
+    animation: spin 0.9s linear infinite;
+  }
+
+  .toolbox-lyrics-unified-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    height: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    padding: 0;
+    border-radius: 3px;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+  }
+
+  .toolbox-lyrics-unified-icon.is-synced {
+    background: rgba(0, 255, 65, 0.14);
+    border: 1px solid rgba(0, 255, 65, 0.5);
+    color: var(--primary);
+    cursor: default;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.18);
+  }
+
+  .toolbox-lyrics-unified-icon.is-extract {
+    background: rgba(0, 204, 255, 0.12);
+    border: 1px solid rgba(0, 204, 255, 0.45);
+    color: var(--accent);
+    cursor: pointer;
+  }
+
+  .toolbox-lyrics-unified-icon.is-extract:hover:not(:disabled) {
+    background: rgba(0, 204, 255, 0.24);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+
+  .toolbox-lyrics-unified-icon.is-extract:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+
+  .toolbox-lyrics-unified-icon.is-loading {
+    background: rgba(0, 204, 255, 0.12);
+    border: 1px solid rgba(0, 204, 255, 0.4);
+    color: var(--accent);
+    cursor: wait;
+  }
+
+  .toolbox-lyrics-sidepanel {
+    position: relative;
+    container-type: inline-size;
+    flex: 0 0 var(--canvas-dock-w, clamp(190px, 18vw, 250px));
+    width: var(--canvas-dock-w, clamp(190px, 18vw, 250px));
+    min-width: 168px;
+    max-width: 320px;
+    display: flex;
+    flex-direction: column;
+    background: rgba(8, 10, 14, 0.96);
+    border: 1px solid var(--border-bright);
+    border-radius: 4px;
+    overflow: hidden;
+    box-shadow: inset 0 0 18px rgba(0, 255, 65, 0.04);
+  }
+
+  .canvas-dock-resizer {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 5px;
+    cursor: ew-resize;
+    z-index: 20;
+    background: transparent;
+    transition: background 0.15s ease;
+    touch-action: none;
+  }
+
+  /* Tooltip wrappers inherit the layout role of the wrapped element */
+  .daw-tooltip-wrapper.canvas-resizer-wrap {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 5px;
+    z-index: 20;
+  }
+
+  .canvas-resizer-wrap > .canvas-dock-resizer {
+    position: static;
+    width: 100%;
+    height: 100%;
+  }
+
+  .canvas-dock-resizer:hover,
+  .canvas-dock-resizer:active {
+    background: var(--primary);
+    box-shadow: 0 0 8px var(--primary);
+  }
+
+  .toolbox-lyrics-sidepanel-header {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: clamp(5px, 0.8dvh, 8px) clamp(8px, 1.2vw, 12px);
+    background: var(--surface-elevated);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .toolbox-lyrics-sidepanel-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .toolbox-lyrics-sidepanel-title {
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.25vw, 12px));
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: var(--primary);
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .toolbox-lyrics-sidepanel-actions {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .toolbox-lyrics-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    height: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    padding: 0;
+    border-radius: 3px;
+    border: 1px solid var(--border-bright);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.25vw, 12px));
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .toolbox-lyrics-close-btn:hover {
+    color: var(--text);
+    border-color: var(--primary);
+    background: rgba(0, 255, 65, 0.12);
+  }
+
+  .toolbox-lyrics-tags-bar {
+    display: flex;
+    overflow-x: hidden;
+    scrollbar-width: none;
+    gap: 3px;
+    padding: 4px 6px;
+    background: rgba(255, 255, 255, 0.03);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .toolbox-lyrics-tags-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .toolbox-lyrics-tag-btn {
+    min-height: 20px;
+    padding: 1px 5px;
+    font-family: var(--font-family);
+    font-size: 11px;
+    font-weight: 700;
+    border-radius: 3px;
+    border: 1px solid var(--border-bright);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: all 0.12s ease;
+  }
+
+  .toolbox-lyrics-tag-btn:hover {
+    color: #000000;
+    border-color: var(--primary);
+    background: var(--primary);
+  }
+
+  .toolbox-lyrics-canvas {
+    flex: 1 1 0;
+    width: 100%;
+    min-height: 0;
+    background: rgba(0, 0, 0, 0.55);
+    border: none;
+    outline: none;
+    padding: clamp(8px, 1.2vw, 12px);
+    color: var(--text);
+    font-family: var(--font-family);
+    font-size: clamp(12px, 12px + 0.25vw, 13.5px);
+    line-height: 1.55;
+    resize: none;
+    box-sizing: border-box;
+  }
+
+  .toolbox-lyrics-canvas::placeholder {
+    color: var(--text-muted);
+  }
+
+  .toolbox-lyrics-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    padding: 0 7px;
+    border-radius: 3px;
+    border: 1px solid var(--border-bright);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.2vw, 12px));
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .toolbox-lyrics-mode-btn.is-icon-btn {
+    width: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    height: var(--daw-badge-h, clamp(23px, 2.9dvh, 27px));
+    padding: 0;
+  }
+
+  .toolbox-lyrics-mode-btn:hover {
+    color: var(--primary);
+    border-color: var(--primary);
+    background: rgba(0, 255, 65, 0.12);
+  }
+
+  .toolbox-lyrics-mode-btn.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #000000;
+  }
+
+  /* Highlighted Lyrics Canvas inside Side-Panel */
+  .toolbox-lyrics-canvas-wrapper {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: none;
+    overflow: hidden;
+  }
+
+  .toolbox-lyrics-selection-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 10px;
+    background: rgba(0, 204, 255, 0.12);
+    border-bottom: 1px solid rgba(0, 204, 255, 0.4);
+  }
+
+  .toolbox-lyrics-selection-badge {
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.2vw, 12px));
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .toolbox-lyrics-selection-count {
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.2vw, 12px));
+    font-weight: 700;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .toolbox-lyrics-canvas.toolbox-lyrics-canvas-highlighted {
+    flex: 1 1 auto;
+    overflow-y: hidden;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    background: rgba(0, 0, 0, 0.55);
+    resize: none;
+  }
+
+  /* Tooltip wrappers inherit the layout role of the wrapped element */
+  .daw-tooltip-wrapper.canvas-scroll-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .toolbox-lyrics-canvas-line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 7px;
+    border-radius: 3px;
+    border-left: 3px solid transparent;
+    background: transparent;
+    transition: all 0.12s ease;
+  }
+
+  .toolbox-lyrics-canvas-line.is-tag-line {
+    align-items: center;
+    justify-content: flex-start;
+    padding-top: 6px;
+    padding-bottom: 2px;
+  }
+
+  .toolbox-lyrics-canvas-line:hover {
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .toolbox-lyrics-canvas-line.is-past-line {
+    opacity: 0.72;
+  }
+
+  .toolbox-lyrics-canvas-line.is-in-selection {
+    border-left-color: var(--accent);
+    background: rgba(0, 204, 255, 0.14);
+    box-shadow: inset 0 0 0 1px rgba(0, 204, 255, 0.35);
+    opacity: 1;
+  }
+
+  .toolbox-lyrics-canvas-line.is-active-line {
+    border-left-color: var(--primary);
+    background: rgba(0, 255, 65, 0.14);
+    box-shadow: inset 0 0 0 1px rgba(0, 255, 65, 0.4);
+    opacity: 1;
+  }
+
+  .toolbox-lyrics-canvas-line.is-active-line.is-in-selection {
+    border-left-color: var(--primary);
+    background: linear-gradient(90deg, rgba(0, 255, 65, 0.18) 0%, rgba(0, 204, 255, 0.16) 100%);
+    box-shadow: inset 0 0 0 1px rgba(0, 255, 65, 0.55);
+  }
+
+  .toolbox-lyrics-sync-section-tag {
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.2vw, 12px));
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    color: var(--primary);
+    cursor: pointer;
+  }
+
+  .toolbox-lyrics-sync-timestamp {
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.2vw, 12px));
+    font-weight: 700;
+    color: var(--text-muted);
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .toolbox-lyrics-sync-timestamp:hover {
+    color: var(--primary);
+  }
+
+  .toolbox-lyrics-sync-sel-pill {
+    margin-left: auto;
+    font-family: var(--font-family);
+    font-size: clamp(12px, 12px + 0.18vw, 12px);
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    padding: 1px 5px;
+    border-radius: 2px;
+    background: rgba(0, 204, 255, 0.22);
+    border: 1px solid rgba(0, 204, 255, 0.5);
+    color: var(--accent);
+  }
+
+  .toolbox-lyrics-sync-words {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 4px;
+    line-height: 1.5;
+    flex: 1 1 auto;
+  }
+
+  .toolbox-lyrics-sync-word {
+    font-family: var(--font-family);
+    font-size: clamp(12px, 12px + 0.2vw, 13px);
+    color: var(--text-secondary);
+    padding: 1px 3px;
+    border-radius: 2px;
+    cursor: pointer;
+    transition: all 0.1s ease;
+  }
+
+  .toolbox-lyrics-sync-word:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .toolbox-lyrics-sync-word.is-past-word {
+    color: var(--text);
+  }
+
+  .toolbox-lyrics-sync-word.is-in-selection {
+    color: #ffffff;
+    background: rgba(0, 204, 255, 0.22);
+    border-bottom: 1px solid rgba(0, 204, 255, 0.75);
+  }
+
+  .toolbox-lyrics-sync-word.is-active-word {
+    color: #000000;
+    background: var(--primary);
+    font-weight: 800;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.5);
+  }
+
+  /* Compact Footer Bar inside Highlighted Lyrics Canvas */
+  .toolbox-lyrics-sidepanel-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
+    background: rgba(255, 255, 255, 0.02);
+    border-top: 1px solid var(--border);
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.2vw, 12px));
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .toolbox-lyrics-footer-time {
+    font-family: var(--font-family);
+    font-size: var(--daw-badge-font, clamp(12px, 12px + 0.2vw, 12px));
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+  }
+
+  .toolbox-lyrics-footer-time.is-active {
+    color: var(--primary);
+  }
+
+  .toolbox-lyrics-footer-time.is-segment {
+    color: var(--accent);
+  }
+
+  /* Offscreen Measurement Mirror for Caret-to-Line Scroll in Textarea */
+  .toolbox-lyrics-measure-mirror {
+    position: fixed;
+    top: -9999px;
+    left: -9999px;
+    visibility: hidden;
+    pointer-events: none;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: break-word;
+    box-sizing: border-box;
+    width: 280px;
+    padding: 10px;
+    font-family: var(--font-family);
+    font-size: clamp(12px, 12px + 0.25vw, 13.5px);
+    line-height: 1.55;
+  }
+
+  .studio-lang-selected-strip .studio-field-label {
+    margin: 0;
+  }
+
+  @media (max-width: 768px) {
+
+    .toolbox-lyrics-sidepanel {
+      max-width: 100%;
+      width: 100%;
+      min-width: 0;
+    }
+
+    .board-canvas-dock.toolbox-lyrics-sidepanel {
+      border-radius: 0;
+      border-left: none;
+      border-right: none;
+    }
+
+    .board-canvas-dock .canvas-dock-resizer,
+    .board-canvas-dock .canvas-resizer-wrap {
+      display: none;
+    }
+
+    .toolbox-lyrics-sidepanel-header {
+      padding: 6px 10px;
+    }
+
+    .toolbox-lyrics-tags-bar {
+      padding: 6px 10px;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .toolbox-lyrics-tag-btn {
+      min-height: 24px;
+      padding: 2px 8px;
+      font-size: 12px;
+    }
+
+    .toolbox-lyrics-canvas {
+      font-size: clamp(12.5px, 3.5vw, 14px);
+      padding: 10px 12px;
+    }}
+
+  /* ==========================================================================
+     LYRICS OVERLAY MODAL OVERRIDES (WHEN RENDERED IN <Modal> FROM AI STUDIO)
+     ========================================================================== */
+  .toolbox-lyrics-overlay-modal {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: clamp(18rem, 52dvh, 26rem);
+    min-height: clamp(18rem, 48dvh, 28rem);
+    gap: 0.5rem;
+  }
+
+  .toolbox-lyrics-overlay-modal .toolbox-lyrics-sidepanel {
+    flex: 1 1 0;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: 100%;
+    min-height: 0;
+    border-left: 1px solid var(--border-bright);
+  }
+
+  .toolbox-lyrics-overlay-modal .canvas-dock-resizer,
+  .toolbox-lyrics-overlay-modal .canvas-resizer-wrap {
+    display: none;
+  }
+
+  .lyrics-modal-region-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 3px;
+    background: rgba(0, 204, 255, 0.12);
+    border: 1px solid rgba(0, 204, 255, 0.45);
+    color: var(--accent);
+    font-family: var(--font-family);
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+
+  .lyrics-modal-sync-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 3px;
+    font-family: var(--font-family);
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+
+  .lyrics-modal-sync-badge.is-synced {
+    background: rgba(0, 255, 65, 0.14);
+    border: 1px solid rgba(0, 255, 65, 0.5);
+    color: var(--primary);
+  }
+
+  .lyrics-modal-sync-badge.is-loading,
+  .lyrics-modal-sync-badge.is-extract {
+    background: rgba(0, 204, 255, 0.12);
+    border: 1px solid rgba(0, 204, 255, 0.45);
+    color: var(--accent);
+  }
+
+  .toolbox-lyrics-mode-btn.is-overlay-toggle,
+  .toolbox-lyrics-mode-btn.is-overlay-done {
+    gap: 4px;
+    padding: 0 8px;
+  }
+
+  .toolbox-lyrics-mode-btn.is-overlay-done {
+    background: rgba(0, 255, 65, 0.14);
+    border-color: rgba(0, 255, 65, 0.55);
+    color: var(--primary);
+  }
+
+  .toolbox-lyrics-mode-btn.is-overlay-done:hover {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #000000;
+  }
+
+  /* RAWCHUNKS UNIFIED DAW BOARD STYLES */
+
+  /* ==========================================================================
+     BOARD + RIGHT CANVAS DOCK & MOBILE POCKET SWITCHER
+     ========================================================================== */
+
+  .board-canvas-dock.toolbox-lyrics-sidepanel {
+    flex: 0 0 var(--canvas-dock-w, clamp(168px, 15vw, 215px));
+    width: var(--canvas-dock-w, clamp(168px, 15vw, 215px));
+    min-width: 148px;
+    max-width: 280px;
+    height: 100%;
+    border-left: 1px solid var(--border);
+    background: rgba(11, 12, 18, 0.96);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* RAWCHUNKS MANUAL TOOLBOX & AI STUDIO DECK STYLES */
+
+  /* Proportional, High-Contrast Select Dropdowns across Keys, AI Studio & Toolbox (Fixes Item #3) */
+
+  /* Edit Lyrics Button in AI Studio Command Row */
+
+  /* Clickable Prompt Box Wrapper & Expand Trigger (Fixes Item #7 & B.1) */
+
+  /* Expandable Prompt Editor Modal & Lyrics Canvas Overlay Modal */
+
+  /* Standardized AI Studio Parameter Modal (Preselect Grid + Granular Dragging Bar) */
+
+  /* History Panel Inside Toolbox */
+
+  /* ==========================================================================
+     DSP RACK (FX RACK) COMPONENT STYLES
+     ========================================================================== */
+
+  /* ==========================================================================
+     PIANO ROLL / KEYS STYLES (Responsive, Proportional, Dark Studio Aesthetic)
+     ========================================================================== */
+
+  /* ==========================================================================
+     DRUM SEQUENCER STYLES (Roland 808/909 Aesthetic, Responsive, Proportional)
+     ========================================================================== */
+
+  /* ==========================================================================
+     STRUDEL LIVE CODE REPL STYLES (Monospaced Terminal, Synced, Responsive)
+     ========================================================================== */
+
+  /* Dynamic Focus Split Workspace: Code (top) <-> Prompt + Sparkle + Expander (bottom) */
+
+  /* Bottom Prompt Box + Embedded Expander Icon + Sparkle Button */
+
+  /* ==========================================================================
+     SAMPLE IMPORTER & CHOPPER STYLES
+     ========================================================================== */
+
+  /* ==========================================================================
+     SHARED 2-ROW COMPACT INSTRUMENT DECK & EXPANDABLE MODAL (Keys, Drums, Strudel)
+     ========================================================================== */
+
+  /* ==========================================================================
+     LYRICS CANVAS OVERLAY MODE (Inside AI Studio Modal)
+     ========================================================================== */
+  .toolbox-lyrics-sidepanel.is-overlay-mode {
+    width: 100%;
+    max-width: 100%;
+    height: clamp(19rem, 52dvh, 28rem);
+    border-left: none;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: rgba(8, 10, 16, 0.96);
+  }
+
+  /* ==========================================================================
+     STRUDEL LIVE MACRO ROW & WAVE-SCULPT PILLS
+     ========================================================================== */
+
+  /* ==========================================================================
+     ROW 3 RIGHT: BENTO MANUAL TOOLBOX CARD (Toolbox.tsx)
+     ========================================================================== */
+
+  /* Selected Tool Active Workspace (Top ~78% of Manual Toolbox Card) */
+
+  /* Bottom Dock: [MRU - PREVIEW] | [TOOL ICON] | [TOOL ICON] | [TOOL ICON] | [+N] */
+
+  /* [+N] Overflow Trigger & Popover */
+
+  /* ==========================================================================
+     ROW 4: STANDALONE AI STUDIO BENTO DECK (Studio.tsx - Unified In-Place Accordion)
+     ========================================================================== */
+
+  /* Unified Horizontal Block: 1 Open Operation (56%) + 5 Closed Operations (44% = 8.8% each)
+     All 6 operations stay in their fixed canonical order and smoothly expand/shrink in-place */
+
+  /* Tooltip wrappers inherit the layout role of the wrapped element */
+
+  /* Harmoniously Filled Operation Brief Inside Open AI Card */
+
+  /* ==========================================================================
+     MOBILE & TABLET SIMULTANEOUS BENTO LAYOUT (<= 960px)
+     Both Manual Toolbox and AI Studio remain open in Desktop proportions
+     ========================================================================== */
+
+  @media (max-width: 768px) {
+    .board-main-split.with-canvas .board-viewport {
+      display: none;
+    }
+
+    .board-main-split.with-canvas .board-canvas-dock.toolbox-lyrics-sidepanel {
+      --canvas-dock-w: 100%;
+      flex: 1 1 0;
+      width: 100%;
+      min-width: 0;
+      max-width: 100%;
+      height: 100%;
+      border-left: none;
+    }
+  }
+}
