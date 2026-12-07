@@ -2,24 +2,47 @@ import { useCallback, useMemo, useState } from 'react';
 import { type ColDef, type ICellRendererParams } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { ArrowUpDown, Maximize2, Minimize2, Search } from 'lucide-react';
-import { Tooltip } from '../daw/tooltip';
-import { formatUsd } from '../../hooks/use-earnings';
-import type { Song } from '../../lib/schema';
-import { AgHeaderTooltip, BlockDropdown } from './dropdown';
-import { GenreBadges, GenreBreakdown } from './genres';
+import { Badges as GenreBadges } from '@/components/songs/tags';
+import { BlockDropdown } from '@/components/ui/dropdown';
+import { Tooltip } from '@/components/ui/tooltip';
+import { ms as formatMs, usd as formatUsd } from '@/lib/format';
+import type { Song } from '@/lib/schema';
+import { GenreBreakdown } from './genres';
+import { AgHeaderTooltip, DEFAULT_AG_COL_DEF } from './grid';
 import {
-  DEFAULT_AG_COL_DEF,
   GENRE_METRIC_OPTIONS,
   SONGS_SORT_OPTIONS,
   SONGS_VIEW_OPTIONS,
-  formatMs,
   getSongRowId,
   ratioTone,
   type GenreMetric,
   type NormalizedSongRow,
   type SongsSortKey,
   type SongsView,
-} from './utils';
+} from './types';
+
+function createRatioColumn(width: number): ColDef<NormalizedSongRow> {
+  return {
+    headerName: 'RATIO',
+    headerComponent: AgHeaderTooltip,
+    headerComponentParams: {
+      tooltip: 'Average % of track duration streamed per play',
+      align: 'right',
+    },
+    field: 'ratioPct',
+    width,
+    headerClass: 'earn-ag-right',
+    cellClass: 'earn-ag-right',
+    cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) => {
+      const pct = params.data?.ratioPct ?? 0;
+      return (
+        <span className="earn-usage-success" data-tone={ratioTone(pct)}>
+          {pct.toFixed(1)}%
+        </span>
+      );
+    },
+  };
+}
 
 export interface SongsBlockProps {
   songs: NormalizedSongRow[];
@@ -45,11 +68,11 @@ export function SongsBlock({
     const q = songsQuery.trim().toLowerCase();
     const filtered = q
       ? songs.filter(
-        (r) =>
-          r.title.toLowerCase().includes(q) ||
-          r.genreLabel.toLowerCase().includes(q) ||
-          r.networkLabel.toLowerCase().includes(q),
-      )
+          (r) =>
+            r.title.toLowerCase().includes(q) ||
+            r.genreLabel.toLowerCase().includes(q) ||
+            r.networkLabel.toLowerCase().includes(q),
+        )
       : songs;
 
     return [...filtered].sort((a, b) => {
@@ -108,23 +131,21 @@ export function SongsBlock({
               position="top"
               style={{ display: 'flex', minWidth: 0, maxWidth: '100%', width: '100%' }}
             >
-              <div className="cm-usage-song">
+              <div className="earn-usage-song">
                 <img
                   src={coverSrc}
                   alt={row.title}
-                  className={`cm-usage-song__icon${isFallback ? ' cm-usage-song__icon--fallback' : ''}`}
+                  className={`earn-usage-song__icon${isFallback ? ' earn-usage-song__icon--fallback' : ''}`}
                   onError={(e) => {
                     const target = e.currentTarget;
                     if (!target.src.endsWith('/branding/mark.svg')) {
                       target.src = '/branding/mark.svg';
-                      target.classList.add('cm-usage-song__icon--fallback');
+                      target.classList.add('earn-usage-song__icon--fallback');
                     }
                   }}
                 />
-                <div className="cm-usage-song__name">
-                  <span className="cm-usage-song__id">
-                    {row.title}
-                  </span>
+                <div className="earn-usage-song__name">
+                  <span className="earn-usage-song__id">{row.title}</span>
                 </div>
               </div>
             </Tooltip>
@@ -140,11 +161,11 @@ export function SongsBlock({
         },
         field: 'profitUsd',
         width: isMobile ? 76 : 88,
-        headerClass: 'cm-ag-right',
-        cellClass: 'cm-ag-right',
+        headerClass: 'earn-ag-right',
+        cellClass: 'earn-ag-right',
         cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) =>
           params.data ? (
-            <span className="cm-usage-cost">{formatUsd(params.data.profitUsd)}</span>
+            <span className="earn-usage-cost">{formatUsd(params.data.profitUsd)}</span>
           ) : null,
       },
       {
@@ -156,8 +177,8 @@ export function SongsBlock({
         },
         field: 'rawPlays',
         width: isMobile ? 58 : 74,
-        headerClass: 'cm-ag-right',
-        cellClass: 'cm-ag-right',
+        headerClass: 'earn-ag-right',
+        cellClass: 'earn-ag-right',
         valueFormatter: (p) => Number(p.value || 0).toLocaleString(),
       },
     ];
@@ -173,30 +194,11 @@ export function SongsBlock({
           },
           field: 'streamedMs',
           width: 96,
-          headerClass: 'cm-ag-right',
-          cellClass: 'cm-ag-right',
+          headerClass: 'earn-ag-right',
+          cellClass: 'earn-ag-right',
           valueFormatter: (p) => formatMs(Number(p.value || 0)),
         },
-        {
-          headerName: 'RATIO',
-          headerComponent: AgHeaderTooltip,
-          headerComponentParams: {
-            tooltip: 'Average % of track duration streamed per play',
-            align: 'right',
-          },
-          field: 'ratioPct',
-          width: 72,
-          headerClass: 'cm-ag-right',
-          cellClass: 'cm-ag-right',
-          cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) => {
-            const pct = params.data?.ratioPct ?? 0;
-            return (
-              <span className="cm-usage-success" data-tone={ratioTone(pct)}>
-                {pct.toFixed(1)}%
-              </span>
-            );
-          },
-        },
+        createRatioColumn(72),
         {
           headerName: 'GENRE',
           headerComponent: AgHeaderTooltip,
@@ -206,8 +208,8 @@ export function SongsBlock({
           },
           field: 'genreLabel',
           width: 196,
-          headerClass: 'cm-ag-right',
-          cellClass: 'cm-ag-right',
+          headerClass: 'earn-ag-right',
+          cellClass: 'earn-ag-right',
           cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) =>
             params.data ? (
               <GenreBadges
@@ -219,26 +221,7 @@ export function SongsBlock({
         },
       );
     } else if (isMobile) {
-      cols.push({
-        headerName: 'RATIO',
-        headerComponent: AgHeaderTooltip,
-        headerComponentParams: {
-          tooltip: 'Average % of track duration streamed per play',
-          align: 'right',
-        },
-        field: 'ratioPct',
-        width: 64,
-        headerClass: 'cm-ag-right',
-        cellClass: 'cm-ag-right',
-        cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) => {
-          const pct = params.data?.ratioPct ?? 0;
-          return (
-            <span className="cm-usage-success" data-tone={ratioTone(pct)}>
-              {pct.toFixed(1)}%
-            </span>
-          );
-        },
-      });
+      cols.push(createRatioColumn(64));
     }
 
     return cols;
@@ -246,11 +229,11 @@ export function SongsBlock({
 
   return (
     <section
-      className="cm-block"
+      className="earn-block"
       data-block="songs"
       data-focused={focused ? 'true' : 'false'}
     >
-      <header className="cm-block__header">
+      <header className="earn-block__header">
         <BlockDropdown
           value={songsView}
           options={SONGS_VIEW_OPTIONS}
@@ -258,15 +241,15 @@ export function SongsBlock({
           ariaLabel="Songs breakdown view"
         />
 
-        <div className="cm-block__header-side">
+        <div className="earn-block__header-side">
           {songsView === 'songs' ? (
             <>
               {(focused || isMobile) && (
-                <label className="cm-usage-search" aria-label="Filter songs">
-                  <Search className="cm-usage-search__icon" />
+                <label className="earn-usage-search" aria-label="Filter songs">
+                  <Search className="earn-usage-search__icon" />
                   <input
                     type="search"
-                    className="cm-usage-search__input"
+                    className="earn-usage-search__input"
                     placeholder="Filter songs…"
                     value={songsQuery}
                     onChange={(e) => setSongsQuery(e.target.value)}
@@ -296,7 +279,7 @@ export function SongsBlock({
             <Tooltip title={focused ? 'Restore layout' : 'Expand tracks'}>
               <button
                 type="button"
-                className="cm-block-expand-btn"
+                className="earn-block-expand-btn"
                 onClick={onToggleFocus}
                 aria-label={focused ? 'Restore tracks panel size' : 'Expand tracks panel'}
                 aria-pressed={focused}
@@ -308,12 +291,12 @@ export function SongsBlock({
         </div>
       </header>
 
-      <div className="cm-block__body">
+      <div className="earn-block__body">
         {songsView === 'songs' ? (
           sortedSongs.length === 0 ? (
-            <div className="cm-block__empty">No songs match filter</div>
+            <div className="earn-block__empty">No songs match filter</div>
           ) : (
-            <div className="cm-ag-grid-wrap cm-ag-clickable-rows">
+            <div className="earn-ag-grid-wrap earn-ag-clickable-rows">
               <AgGridReact
                 rowData={sortedSongs}
                 columnDefs={songsColumnDefs}

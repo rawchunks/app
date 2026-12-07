@@ -1,20 +1,18 @@
 import { useMemo, useState } from 'react';
-import type { AgChartOptions } from 'ag-charts-community';
+import type { AgBarSeriesOptions, AgChartOptions } from 'ag-charts-community';
 import { AgCharts } from 'ag-charts-react';
 import { Maximize2, Minimize2 } from 'lucide-react';
-import { Tooltip } from '../daw/tooltip';
-import { formatUsd } from '../../hooks/use-earnings';
-import { BlockDropdown } from './dropdown';
+import { BlockDropdown } from '@/components/ui/dropdown';
+import { Tooltip } from '@/components/ui/tooltip';
+import { ms as formatMs, usd as formatUsd } from '@/lib/format';
+import { readChartTheme, renderTooltipHtml, type ChartThemeTokens } from './grid';
 import {
-  BRAND_PALETTE,
   CHART_VIEW_OPTIONS,
-  formatMs,
-  renderTooltipHtml,
   type ChartView,
   type NormalizedSongRow,
   type OverviewStats,
   type TimeSeriesBucket,
-} from './utils';
+} from './types';
 
 export interface TimelineChartProps {
   timeSeriesData: TimeSeriesBucket[];
@@ -27,6 +25,72 @@ export interface TimelineChartProps {
   isMobile: boolean;
   focused: boolean;
   onToggleFocus: () => void;
+}
+
+interface StackedBarDescriptor {
+  topSongs: NormalizedSongRow[];
+  slotKeys: readonly [
+    keyof TimeSeriesBucket,
+    keyof TimeSeriesBucket,
+    keyof TimeSeriesBucket,
+    keyof TimeSeriesBucket,
+  ];
+  totalKey: 'plays' | 'streamedMs';
+  totalLabel: string;
+  formatValue: (value: number) => string;
+}
+
+function buildStackedBarSeries(
+  descriptor: StackedBarDescriptor,
+  totalSongsCount: number,
+  palette: ChartThemeTokens['palette'],
+): AgBarSeriesOptions[] {
+  const { topSongs, slotKeys, totalKey, totalLabel, formatValue } = descriptor;
+  const slotLabels = [
+    topSongs[0]?.title || 'Top #1',
+    topSongs[1]?.title || 'Top #2',
+    topSongs[2]?.title || 'Top #3',
+    'Others',
+  ] as const;
+
+  const makeTooltip = ({ datum }: { datum: TimeSeriesBucket }) => {
+    const rows: Array<{ label: string; value: string; color?: string; strong?: boolean }> = [];
+    for (let i = 0; i < 3; i++) {
+      if (topSongs[i]) {
+        rows.push({
+          label: slotLabels[i],
+          value: formatValue(Number(datum[slotKeys[i]])),
+          color: palette[i],
+        });
+      }
+    }
+    const othersVal = Number(datum[slotKeys[3]]);
+    if (othersVal > 0 || totalSongsCount > 3) {
+      rows.push({
+        label: 'Others',
+        value: formatValue(othersVal),
+        color: palette[3],
+      });
+    }
+    rows.push({
+      label: totalLabel,
+      value: formatValue(datum[totalKey]),
+      strong: true,
+    });
+    return renderTooltipHtml(datum.label, rows);
+  };
+
+  return slotKeys.map((yKey, idx) => ({
+    type: 'bar' as const,
+    xKey: 'label',
+    yKey: yKey as string,
+    yName: slotLabels[idx],
+    stacked: true,
+    fill: palette[idx],
+    strokeWidth: 0,
+    cornerRadius: 2,
+    tooltip: { renderer: makeTooltip },
+  }));
 }
 
 export function TimelineChart({
@@ -44,6 +108,7 @@ export function TimelineChart({
   const [internalChartView, setInternalChartView] = useState<ChartView>('profit');
   const chartView = controlledChartView ?? internalChartView;
   const setChartView = onChartViewChange ?? setInternalChartView;
+  const theme = useMemo(() => readChartTheme(), []);
 
   const chartBadgeLabel = useMemo(() => {
     if (chartView === 'profit') return formatUsd(overviewStats.totalProfitUsd);
@@ -54,45 +119,50 @@ export function TimelineChart({
 
   const agChartOptions = useMemo<AgChartOptions>(() => {
     const axisFontSize = 12;
-    const terminalFont = "'Courier New', Courier, monospace";
-    const chartTheme = {
-      baseTheme: 'ag-default-dark' as const,
-      params: {
-        fontFamily: terminalFont,
-        fontSize: axisFontSize,
-      },
-    };
-    const baseAxes = {
-      x: {
-        type: 'category' as const,
-        line: { enabled: false },
-        tick: { enabled: false },
-        gridLine: { enabled: false },
-        label: {
-          color: '#949494',
-          fontFamily: terminalFont,
+    const baseOptions = {
+      theme: {
+        baseTheme: 'ag-default-dark' as const,
+        params: {
+          fontFamily: theme.fontFamily,
           fontSize: axisFontSize,
-          rotation: 0,
-          avoidCollisions: true,
         },
       },
-      y: {
-        type: 'number' as const,
-        line: { enabled: false },
-        tick: { enabled: false },
-        gridLine: {
-          enabled: true,
-          style: [{ stroke: 'rgba(0, 255, 65, 0.08)', lineDash: [3, 3] }],
+      background: { fill: 'transparent' },
+      padding: { top: 8, right: 18, bottom: 4, left: 6 },
+      data: timeSeriesData,
+      legend: { enabled: false },
+      axes: {
+        x: {
+          type: 'category' as const,
+          line: { enabled: false },
+          tick: { enabled: false },
+          gridLine: { enabled: false },
+          label: {
+            color: theme.muted,
+            fontFamily: theme.fontFamily,
+            fontSize: axisFontSize,
+            rotation: 0,
+            avoidCollisions: true,
+          },
         },
-        label: {
-          color: '#949494',
-          fontFamily: terminalFont,
-          fontSize: axisFontSize,
-          formatter: ({ value }: { value: number }) => {
-            if (chartView === 'profit') return formatUsd(value);
-            if (chartView === 'streamed') return formatMs(value);
-            if (chartView === 'ratio') return `${Math.round(value)}%`;
-            return Math.round(value).toLocaleString();
+        y: {
+          type: 'number' as const,
+          line: { enabled: false },
+          tick: { enabled: false },
+          gridLine: {
+            enabled: true,
+            style: [{ stroke: theme.gridStroke, lineDash: [3, 3] }],
+          },
+          label: {
+            color: theme.muted,
+            fontFamily: theme.fontFamily,
+            fontSize: axisFontSize,
+            formatter: ({ value }: { value: number }) => {
+              if (chartView === 'profit') return formatUsd(value);
+              if (chartView === 'streamed') return formatMs(value);
+              if (chartView === 'ratio') return `${Math.round(value)}%`;
+              return Math.round(value).toLocaleString();
+            },
           },
         },
       },
@@ -100,27 +170,22 @@ export function TimelineChart({
 
     if (chartView === 'profit') {
       return {
-        theme: chartTheme,
-        background: { fill: 'transparent' },
-        padding: { top: 8, right: 18, bottom: 4, left: 6 },
-        data: timeSeriesData,
-        legend: { enabled: false },
-        axes: baseAxes,
+        ...baseOptions,
         series: [
           {
             type: 'area',
             xKey: 'label',
             yKey: 'royaltiesUsd',
             yName: 'Royalties',
-            stroke: '#00ff41',
+            stroke: theme.primary,
             strokeWidth: 2,
-            fill: '#00ff41',
+            fill: theme.primary,
             fillOpacity: 0.11,
             interpolation: { type: 'smooth' },
             marker: {
               enabled: false,
-              fill: '#00ff41',
-              stroke: '#000000',
+              fill: theme.primary,
+              stroke: theme.background,
               strokeWidth: 2,
               size: 6,
             },
@@ -130,12 +195,12 @@ export function TimelineChart({
                   {
                     label: 'Royalties',
                     value: formatUsd(datum.royaltiesUsd),
-                    color: '#00ff41',
+                    color: theme.primary,
                   },
                   {
                     label: 'Platform fee',
                     value: formatUsd(datum.platformFeeUsd),
-                    color: '#00ccff',
+                    color: theme.accent,
                   },
                   {
                     label: 'Total',
@@ -153,201 +218,27 @@ export function TimelineChart({
       };
     }
 
-    if (chartView === 'plays') {
-      const s0 = topPlaysSongs[0]?.title || 'Top #1';
-      const s1 = topPlaysSongs[1]?.title || 'Top #2';
-      const s2 = topPlaysSongs[2]?.title || 'Top #3';
-
-      const makeTooltip = ({ datum }: { datum: TimeSeriesBucket }) => {
-        const rows: Array<{ label: string; value: string; color?: string; strong?: boolean }> = [];
-        if (topPlaysSongs[0]) {
-          rows.push({
-            label: s0,
-            value: datum.playTop0.toLocaleString(),
-            color: BRAND_PALETTE[0],
-          });
-        }
-        if (topPlaysSongs[1]) {
-          rows.push({
-            label: s1,
-            value: datum.playTop1.toLocaleString(),
-            color: BRAND_PALETTE[1],
-          });
-        }
-        if (topPlaysSongs[2]) {
-          rows.push({
-            label: s2,
-            value: datum.playTop2.toLocaleString(),
-            color: BRAND_PALETTE[2],
-          });
-        }
-        if (datum.playOthers > 0 || totalSongsCount > 3) {
-          rows.push({
-            label: 'Others',
-            value: datum.playOthers.toLocaleString(),
-            color: BRAND_PALETTE[3],
-          });
-        }
-        rows.push({
-          label: 'Total Plays',
-          value: datum.plays.toLocaleString(),
-          strong: true,
-        });
-        return renderTooltipHtml(datum.label, rows);
-      };
+    if (chartView === 'plays' || chartView === 'streamed') {
+      const descriptor: StackedBarDescriptor =
+        chartView === 'plays'
+          ? {
+              topSongs: topPlaysSongs,
+              slotKeys: ['playTop0', 'playTop1', 'playTop2', 'playOthers'],
+              totalKey: 'plays',
+              totalLabel: 'Total Plays',
+              formatValue: (v) => v.toLocaleString(),
+            }
+          : {
+              topSongs: topStreamedSongs,
+              slotKeys: ['streamTop0', 'streamTop1', 'streamTop2', 'streamOthers'],
+              totalKey: 'streamedMs',
+              totalLabel: 'Total Streamed',
+              formatValue: formatMs,
+            };
 
       return {
-        theme: chartTheme,
-        background: { fill: 'transparent' },
-        padding: { top: 8, right: 18, bottom: 4, left: 6 },
-        data: timeSeriesData,
-        legend: { enabled: false },
-        axes: baseAxes,
-        series: [
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'playTop0',
-            yName: s0,
-            stacked: true,
-            fill: BRAND_PALETTE[0],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'playTop1',
-            yName: s1,
-            stacked: true,
-            fill: BRAND_PALETTE[1],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'playTop2',
-            yName: s2,
-            stacked: true,
-            fill: BRAND_PALETTE[2],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'playOthers',
-            yName: 'Others',
-            stacked: true,
-            fill: BRAND_PALETTE[3],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-        ],
-      };
-    }
-
-    if (chartView === 'streamed') {
-      const s0 = topStreamedSongs[0]?.title || 'Top #1';
-      const s1 = topStreamedSongs[1]?.title || 'Top #2';
-      const s2 = topStreamedSongs[2]?.title || 'Top #3';
-
-      const makeTooltip = ({ datum }: { datum: TimeSeriesBucket }) => {
-        const rows: Array<{ label: string; value: string; color?: string; strong?: boolean }> = [];
-        if (topStreamedSongs[0]) {
-          rows.push({
-            label: s0,
-            value: formatMs(datum.streamTop0),
-            color: BRAND_PALETTE[0],
-          });
-        }
-        if (topStreamedSongs[1]) {
-          rows.push({
-            label: s1,
-            value: formatMs(datum.streamTop1),
-            color: BRAND_PALETTE[1],
-          });
-        }
-        if (topStreamedSongs[2]) {
-          rows.push({
-            label: s2,
-            value: formatMs(datum.streamTop2),
-            color: BRAND_PALETTE[2],
-          });
-        }
-        if (datum.streamOthers > 0 || totalSongsCount > 3) {
-          rows.push({
-            label: 'Others',
-            value: formatMs(datum.streamOthers),
-            color: BRAND_PALETTE[3],
-          });
-        }
-        rows.push({
-          label: 'Total Streamed',
-          value: formatMs(datum.streamedMs),
-          strong: true,
-        });
-        return renderTooltipHtml(datum.label, rows);
-      };
-
-      return {
-        theme: chartTheme,
-        background: { fill: 'transparent' },
-        padding: { top: 8, right: 18, bottom: 4, left: 6 },
-        data: timeSeriesData,
-        legend: { enabled: false },
-        axes: baseAxes,
-        series: [
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'streamTop0',
-            yName: s0,
-            stacked: true,
-            fill: BRAND_PALETTE[0],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'streamTop1',
-            yName: s1,
-            stacked: true,
-            fill: BRAND_PALETTE[1],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'streamTop2',
-            yName: s2,
-            stacked: true,
-            fill: BRAND_PALETTE[2],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-          {
-            type: 'bar',
-            xKey: 'label',
-            yKey: 'streamOthers',
-            yName: 'Others',
-            stacked: true,
-            fill: BRAND_PALETTE[3],
-            strokeWidth: 0,
-            cornerRadius: 2,
-            tooltip: { renderer: makeTooltip },
-          },
-        ],
+        ...baseOptions,
+        series: buildStackedBarSeries(descriptor, totalSongsCount, theme.palette),
       };
     }
 
@@ -356,36 +247,31 @@ export function TimelineChart({
         {
           label: 'Ratio',
           value: `${datum.ratioPct.toFixed(1)}%`,
-          color: '#00ff41',
+          color: theme.primary,
           strong: true,
         },
         {
           label: 'Average (AVG.)',
           value: `${datum.avgRatioPct.toFixed(1)}%`,
-          color: '#949494',
+          color: theme.muted,
         },
       ]);
 
     return {
-      theme: chartTheme,
-      background: { fill: 'transparent' },
-      padding: { top: 8, right: 18, bottom: 4, left: 6 },
-      data: timeSeriesData,
-      legend: { enabled: false },
-      axes: baseAxes,
+      ...baseOptions,
       series: [
         {
           type: 'line',
           xKey: 'label',
           yKey: 'ratioPct',
           yName: 'Ratio (%)',
-          stroke: '#00ff41',
+          stroke: theme.primary,
           strokeWidth: 2,
           interpolation: { type: 'smooth' },
           marker: {
             enabled: false,
-            fill: '#00ff41',
-            stroke: '#000000',
+            fill: theme.primary,
+            stroke: theme.background,
             strokeWidth: 2,
             size: 5,
           },
@@ -396,7 +282,7 @@ export function TimelineChart({
           xKey: 'label',
           yKey: 'avgRatioPct',
           yName: 'Average (AVG.)',
-          stroke: '#949494',
+          stroke: theme.muted,
           strokeWidth: 1.5,
           lineDash: [4, 3],
           marker: { enabled: false },
@@ -404,28 +290,30 @@ export function TimelineChart({
         },
       ],
     };
-  }, [chartView, timeSeriesData, topPlaysSongs, topStreamedSongs, totalSongsCount]);
+  }, [chartView, timeSeriesData, topPlaysSongs, topStreamedSongs, totalSongsCount, theme]);
+
+  const stackedLegendSongs = chartView === 'plays' ? topPlaysSongs : topStreamedSongs;
 
   return (
     <section
-      className="cm-block"
+      className="earn-block"
       data-block="chart"
       data-focused={focused ? 'true' : 'false'}
     >
-      <header className="cm-block__header">
+      <header className="earn-block__header">
         <BlockDropdown
           value={chartView}
           options={CHART_VIEW_OPTIONS}
           onChange={setChartView}
           ariaLabel="Chart metric"
         />
-        <div className="cm-block__header-side">
-          <span className="cm-block__badge">{chartBadgeLabel}</span>
+        <div className="earn-block__header-side">
+          <span className="earn-block__badge">{chartBadgeLabel}</span>
           {!isMobile && (
             <Tooltip title={focused ? 'Restore layout' : 'Expand timeline'}>
               <button
                 type="button"
-                className="cm-block-expand-btn"
+                className="earn-block-expand-btn"
                 onClick={onToggleFocus}
                 aria-label={focused ? 'Restore timeline size' : 'Expand timeline panel'}
                 aria-pressed={focused}
@@ -437,69 +325,42 @@ export function TimelineChart({
         </div>
       </header>
 
-      <div className="cm-block__body">
-        <div className="cm-chart-frame">
-          <div className="cm-chart-canvas">
+      <div className="earn-block__body">
+        <div className="earn-chart-frame">
+          <div className="earn-chart-canvas">
             <AgCharts options={agChartOptions} />
           </div>
 
           {(focused || isMobile) && chartView !== 'profit' && (
-            <div className="cm-chart-legend">
-              {chartView === 'plays' && (
+            <div className="earn-chart-legend">
+              {(chartView === 'plays' || chartView === 'streamed') && (
                 <>
-                  {topPlaysSongs.map((s, i) => (
+                  {stackedLegendSongs.map((s, i) => (
                     <Tooltip
                       key={s.songId}
                       title={s.title}
-                      description={`${s.rawPlays.toLocaleString()} plays · Genres: ${s.genreLabel}`}
+                      description={
+                        chartView === 'plays'
+                          ? `${s.rawPlays.toLocaleString()} plays · Genres: ${s.genreLabel}`
+                          : `${formatMs(s.streamedMs)} streamed · Genres: ${s.genreLabel}`
+                      }
                       position="top"
                       style={{ display: 'inline-flex' }}
                     >
-                      <span className="cm-chart-legend__item">
+                      <span className="earn-chart-legend__item">
                         <span
-                          className="cm-chart-legend__dot"
-                          style={{ background: BRAND_PALETTE[i] }}
+                          className="earn-chart-legend__dot"
+                          style={{ background: theme.palette[i] }}
                         />
                         {s.title}
                       </span>
                     </Tooltip>
                   ))}
                   {totalSongsCount > 3 && (
-                    <span className="cm-chart-legend__item">
+                    <span className="earn-chart-legend__item">
                       <span
-                        className="cm-chart-legend__dot"
-                        style={{ background: BRAND_PALETTE[3] }}
-                      />
-                      Others
-                    </span>
-                  )}
-                </>
-              )}
-
-              {chartView === 'streamed' && (
-                <>
-                  {topStreamedSongs.map((s, i) => (
-                    <Tooltip
-                      key={s.songId}
-                      title={s.title}
-                      description={`${formatMs(s.streamedMs)} streamed · Genres: ${s.genreLabel}`}
-                      position="top"
-                      style={{ display: 'inline-flex' }}
-                    >
-                      <span className="cm-chart-legend__item">
-                        <span
-                          className="cm-chart-legend__dot"
-                          style={{ background: BRAND_PALETTE[i] }}
-                        />
-                        {s.title}
-                      </span>
-                    </Tooltip>
-                  ))}
-                  {totalSongsCount > 3 && (
-                    <span className="cm-chart-legend__item">
-                      <span
-                        className="cm-chart-legend__dot"
-                        style={{ background: BRAND_PALETTE[3] }}
+                        className="earn-chart-legend__dot"
+                        style={{ background: theme.palette[3] }}
                       />
                       Others
                     </span>
@@ -509,12 +370,12 @@ export function TimelineChart({
 
               {chartView === 'ratio' && (
                 <>
-                  <span className="cm-chart-legend__item">
-                    <span className="cm-chart-legend__dot" style={{ background: '#00ff41' }} />
+                  <span className="earn-chart-legend__item">
+                    <span className="earn-chart-legend__dot" style={{ background: theme.primary }} />
                     Ratio (%)
                   </span>
-                  <span className="cm-chart-legend__item">
-                    <span className="cm-chart-legend__dot" style={{ background: '#949494' }} />
+                  <span className="earn-chart-legend__item">
+                    <span className="earn-chart-legend__dot" style={{ background: theme.muted }} />
                     AVG. ({overviewStats.avgRatioPct.toFixed(1)}%)
                   </span>
                 </>
