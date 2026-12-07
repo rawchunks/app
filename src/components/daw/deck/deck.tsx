@@ -90,13 +90,13 @@ const CANONICAL_OPS: ReadonlyArray<{
   mobileLabel: string;
   icon: typeof Sparkles;
 }> = [
-  { id: 'edit', label: 'EDIT', mobileLabel: 'EDIT', icon: Sparkles },
-  { id: 'lego', label: 'LAYER', mobileLabel: 'LAYER', icon: Layers },
-  { id: 'extend', label: 'EXTEND', mobileLabel: 'EXTEND', icon: ArrowRight },
-  { id: 'complete', label: 'ACCOMP', mobileLabel: 'ACCOMP', icon: Music2 },
-  { id: 'remix', label: 'REMIX', mobileLabel: 'REMIX', icon: Shuffle },
-  { id: 'extract', label: 'EXTRACT', mobileLabel: 'EXTRACT', icon: Split },
-];
+    { id: 'edit', label: 'EDIT', mobileLabel: 'EDIT', icon: Sparkles },
+    { id: 'lego', label: 'LAYER', mobileLabel: 'LAYER', icon: Layers },
+    { id: 'extend', label: 'EXTEND', mobileLabel: 'EXTEND', icon: ArrowRight },
+    { id: 'complete', label: 'ACCOMP', mobileLabel: 'ACCOMP', icon: Music2 },
+    { id: 'remix', label: 'REMIX', mobileLabel: 'REMIX', icon: Shuffle },
+    { id: 'extract', label: 'EXTRACT', mobileLabel: 'EXTRACT', icon: Split },
+  ];
 
 const QUALITY_TIERS: ReadonlyArray<{ id: QualityTier; label: string }> = [
   { id: 'fast', label: 'FAST' },
@@ -109,10 +109,10 @@ const SEPARATOR_MODES: ReadonlyArray<{
   model: 'bs_roformer' | 'hybrid' | 'htdemucs';
   label: string;
 }> = [
-  { id: 'pro-vocals', model: 'bs_roformer', label: 'PRO VOCALS' },
-  { id: 'hybrid', model: 'hybrid', label: 'HYBRID' },
-  { id: 'standard', model: 'htdemucs', label: 'STANDARD' },
-];
+    { id: 'pro-vocals', model: 'bs_roformer', label: 'PRO VOCALS' },
+    { id: 'hybrid', model: 'hybrid', label: 'HYBRID' },
+    { id: 'standard', model: 'htdemucs', label: 'STANDARD' },
+  ];
 
 function formatMobileClock(sec: number): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -345,8 +345,8 @@ export const Deck: React.FC<DeckProps> = ({
   // Unlocked GPU Parameters stored cleanly in `parameters`
   const qualityTier = (
     parameters.qualityTier === 'fast' ||
-    parameters.qualityTier === 'studio' ||
-    parameters.qualityTier === 'master'
+      parameters.qualityTier === 'studio' ||
+      parameters.qualityTier === 'master'
       ? parameters.qualityTier
       : selectedQuality === 'turbo'
         ? 'fast'
@@ -355,8 +355,8 @@ export const Deck: React.FC<DeckProps> = ({
 
   const separatorMode = (
     parameters.separatorMode === 'pro-vocals' ||
-    parameters.separatorMode === 'hybrid' ||
-    parameters.separatorMode === 'standard'
+      parameters.separatorMode === 'hybrid' ||
+      parameters.separatorMode === 'standard'
       ? parameters.separatorMode
       : 'pro-vocals'
   ) as SeparatorMode;
@@ -421,15 +421,15 @@ export const Deck: React.FC<DeckProps> = ({
   const closestRemixPreset =
     remixPresets.length > 0
       ? remixPresets.reduce((prev, curr) =>
-          Math.abs(curr.value - remixStrength) < Math.abs(prev.value - remixStrength) ? curr : prev,
-        )
+        Math.abs(curr.value - remixStrength) < Math.abs(prev.value - remixStrength) ? curr : prev,
+      )
       : {
-          id: String(remixStrength),
-          value: remixStrength,
-          label: `${Math.round(remixStrength * 100)}%`,
-          shortLabel: `${Math.round(remixStrength * 100)}%`,
-          desc: '',
-        };
+        id: String(remixStrength),
+        value: remixStrength,
+        label: `${Math.round(remixStrength * 100)}%`,
+        shortLabel: `${Math.round(remixStrength * 100)}%`,
+        desc: '',
+      };
 
   const activeRemixMode =
     remixModes.find((m) => m.id === remixMode) ??
@@ -589,7 +589,7 @@ export const Deck: React.FC<DeckProps> = ({
             onClick={() => setActiveRightTab('create')}
           >
             <Sparkles size={11} aria-hidden="true" />
-            <span>CREATE</span>
+            <span>AI EDITS</span>
           </button>
           <button
             type="button"
