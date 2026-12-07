@@ -1,0 +1,86 @@
+{
+  "version": "2.0.0",
+  "abi": "clap-1.2-wasm32",
+  "plugins": [
+    {
+      "id": "space.rawchunks.tape",
+      "name": "Tape Forge",
+      "vendor": "RawChunks Studio",
+      "license": "MIT",
+      "format": "wclap",
+      "category": "saturation",
+      "summary": "2x oversampled magnetic hysteresis tape saturator with head-bump pre-emphasis & wow/flutter",
+      "moduleWasmUrl": "/dsp/plugins/tape.wasm",
+      "uiMode": "offscreen-canvas",
+      "uiKind": "tape",
+      "params": [
+        { "id": 0, "key": "0", "name": "Drive", "min": 0, "max": 1, "step": 0.01, "default": 0.35 },
+        { "id": 1, "key": "1", "name": "Bias", "min": -1, "max": 1, "step": 0.01, "default": 0.15 },
+        { "id": 2, "key": "2", "name": "Tone", "min": 1200, "max": 18000, "step": 50, "default": 11500, "unit": "Hz" },
+        { "id": 3, "key": "3", "name": "Flutter", "min": 0, "max": 1, "step": 0.01, "default": 0.12 },
+        { "id": 4, "key": "4", "name": "Mix", "min": 0, "max": 1, "step": 0.01, "default": 1.0 },
+        { "id": 5, "key": "5", "name": "Output", "min": -12, "max": 12, "step": 0.1, "default": 0.0, "unit": "dB" }
+      ]
+    },
+    {
+      "id": "space.rawchunks.hall",
+      "name": "Velvet Hall",
+      "vendor": "RawChunks Studio",
+      "license": "MIT",
+      "format": "wclap",
+      "category": "reverb",
+      "summary": "16-channel orthonormal Hadamard FDN concert hall reverb with per-line HF damping",
+      "moduleWasmUrl": "/dsp/plugins/hall.wasm",
+      "uiMode": "offscreen-canvas",
+      "uiKind": "hall",
+      "params": [
+        { "id": 0, "key": "0", "name": "Decay", "min": 0.3, "max": 10.0, "step": 0.05, "default": 2.8, "unit": "s" },
+        { "id": 1, "key": "1", "name": "Size", "min": 0.4, "max": 1.6, "step": 0.01, "default": 1.0 },
+        { "id": 2, "key": "2", "name": "Damp", "min": 1200, "max": 16000, "step": 50, "default": 6800, "unit": "Hz" },
+        { "id": 3, "key": "3", "name": "Pre-Delay", "min": 0, "max": 120, "step": 1, "default": 18, "unit": "ms" },
+        { "id": 4, "key": "4", "name": "Mod", "min": 0, "max": 1, "step": 0.01, "default": 0.25 },
+        { "id": 5, "key": "5", "name": "Mix", "min": 0, "max": 1, "step": 0.01, "default": 0.35 }
+      ]
+    },
+    {
+      "id": "space.rawchunks.fold",
+      "name": "Vector Fold",
+      "vendor": "RawChunks Studio",
+      "license": "MIT",
+      "format": "wclap",
+      "category": "shaper",
+      "summary": "First-order ADAA antialiased West-Coast sine wavefolder with symmetry, sub-octave & tilt EQ",
+      "moduleWasmUrl": "/dsp/plugins/fold.wasm",
+      "uiMode": "offscreen-canvas",
+      "uiKind": "fold",
+      "params": [
+        { "id": 0, "key": "0", "name": "Folds", "min": 1.0, "max": 6.0, "step": 0.05, "default": 2.2 },
+        { "id": 1, "key": "1", "name": "Symmetry", "min": -1.0, "max": 1.0, "step": 0.01, "default": 0.0 },
+        { "id": 2, "key": "2", "name": "Sub Blend", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0.15 },
+        { "id": 3, "key": "3", "name": "Tilt", "min": -9.0, "max": 9.0, "step": 0.1, "default": 0.0, "unit": "dB" },
+        { "id": 4, "key": "4", "name": "Mix", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0.75 },
+        { "id": 5, "key": "5", "name": "Output", "min": -12.0, "max": 12.0, "step": 0.1, "default": 0.0, "unit": "dB" }
+      ]
+    },
+    {
+      "id": "space.rawchunks.glue",
+      "name": "Bus Glue",
+      "vendor": "RawChunks Studio",
+      "license": "MIT",
+      "format": "wclap",
+      "category": "dynamics",
+      "summary": "1.5 ms lookahead stereo VCA/Opto bus compressor reporting exact CLAP latency to engine PDC",
+      "moduleWasmUrl": "/dsp/plugins/glue.wasm",
+      "uiMode": "offscreen-canvas",
+      "uiKind": "glue",
+      "params": [
+        { "id": 0, "key": "0", "name": "Threshold", "min": -40, "max": 0, "step": 0.5, "default": -14, "unit": "dB" },
+        { "id": 1, "key": "1", "name": "Ratio", "min": 1.5, "max": 10, "step": 0.1, "default": 4.0, "unit": ":1" },
+        { "id": 2, "key": "2", "name": "Attack", "min": 0.5, "max": 50, "step": 0.5, "default": 8, "unit": "ms" },
+        { "id": 3, "key": "3", "name": "Release", "min": 20, "max": 600, "step": 5, "default": 120, "unit": "ms" },
+        { "id": 4, "key": "4", "name": "SC HPF", "min": 20, "max": 300, "step": 5, "default": 80, "unit": "Hz" },
+        { "id": 5, "key": "5", "name": "Mix", "min": 0, "max": 1, "step": 0.01, "default": 1.0 }
+      ]
+    }
+  ]
+}
