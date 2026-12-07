@@ -1,0 +1,161 @@
+@layer reset {
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html {
+    color-scheme: dark;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    min-height: -webkit-fill-available;
+    overflow: hidden;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font-family);
+    font-size: var(--font-sm);
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  #root {
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+    background-color: var(--bg);
+  }
+
+  /* Cyberpunk Background Grid & Vignette */
+  #root::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse at 50% 0%, rgba(0, 255, 65, 0.05) 0%, transparent 65%),
+      linear-gradient(rgba(0, 255, 65, 0.02) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0, 255, 65, 0.02) 1px, transparent 1px);
+    background-size: 100% 100%, 32px 32px, 32px 32px;
+    background-position: 0 0, -1px -1px, -1px -1px;
+    z-index: 1;
+  }
+
+  /* CRT Scanline & Grain Overlay */
+  .scanlines {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: var(--z-scanlines);
+    background:
+      repeating-linear-gradient(
+        0deg,
+        transparent 0 2px,
+        rgba(0, 0, 0, 0.34) 2px 3px
+      ),
+      linear-gradient(
+        90deg,
+        rgba(255, 0, 0, 0.015),
+        rgba(0, 255, 0, 0.006),
+        rgba(0, 0, 255, 0.015)
+      );
+    background-size: 100% 3px, 6px 100%;
+    opacity: 0.36;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .scanlines {
+      opacity: 0.14;
+    }
+  }
+
+  /* Base Panel Primitive */
+  .panel {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    position: relative;
+    box-sizing: border-box;
+  }
+
+  /* Typography Defaults */
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-family);
+    font-weight: 700;
+    letter-spacing: var(--letter-spacing-base);
+    text-transform: uppercase;
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  ::selection {
+    background: var(--primary);
+    color: var(--bg);
+  }
+
+  button, input, textarea, select {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+  }
+
+  input, textarea, [contenteditable="true"] {
+    caret-color: var(--primary);
+  }
+
+  :where(a, button, input, textarea, select, summary, [tabindex], [role="button"], [role="slider"], [role="tab"], [role="option"], [role="menuitem"]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  :where(button, input, textarea, select):focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .sr-only {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+  }
+
+  /* Canonical Spin Utility & Single App-Wide Keyframe */
+  .spin-icon {
+    animation: spin 0.9s linear infinite;
+  }
+
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (forced-colors: active) {
+    :where(a, button, input, textarea, select, [tabindex]):focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+
+    .panel {
+      border: 1px solid CanvasText;
+    }
+  }
+}

@@ -1,17 +1,34 @@
-/* RAWCHUNKS GLOBAL STYLES & ARCHITECTURE ROOT */
-@import './variables.css';
-@import './base.css';
-@import './layout.css';
-@import './components.css';
-@import './account.css';
+/* RAWCHUNKS GLOBAL STYLES & DETERMINISTIC LAYER MANIFEST */
+@layer reset, tokens, vendor, ui, shell, features;
+
+@import './reset.css';
+@import './tokens.css';
+@import './vendor.css';
+
+@import './ui/controls.css';
+@import './ui/overlays.css';
+@import './ui/surfaces.css';
+@import './ui/creator.css';
+@import './ui/wave.css';
+
+@import './shell.css';
+@import './player.css';
+
+@import './guide.css';
+@import './auth.css';
+@import './songs.css';
 @import './market.css';
 @import './profile.css';
+@import './earn.css';
 @import './studio.css';
-@import './editor.css';
-@import './board.css';
-@import './mixer.css';
-@import './toolbox.css';
-@import './canvas.css';
 @import './song.css';
-@import './video.css';
-@import './responsive.css';
+@import './daw/editor.css';
+@import './daw/board.css';
+@import './daw/deck.css';
+@import './daw/toolbox.css';
+@import './daw/lyrics.css';
+@import './video/shell.css';
+@import './video/player.css';
+@import './video/board.css';
+@import './video/rail.css';
+@import './video/modals.css';

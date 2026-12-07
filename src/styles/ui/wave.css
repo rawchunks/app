@@ -1,0 +1,230 @@
+@layer ui {
+  /* ==========================================================================
+     SHARED WAVEFORM, CLIP, ROCKER & SELECTION HANDLES
+     ========================================================================== */
+  .waveform-box {
+    position: relative;
+    width: 100%;
+    height: var(--waveform-h, 100%);
+    min-height: 0;
+    overflow: visible;
+    display: block;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .waveform-canvas {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    display: block;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .stem-clip-waveform-container {
+    width: 100%;
+    height: 100%;
+    position: relative;
+    overflow: hidden;
+    display: block;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .stem-clip-waveform-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .clip-sculpt-toolbar,
+  .waveform-mode-toolbar {
+    position: absolute;
+    top: 4px;
+    right: 6px;
+    z-index: 12;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    pointer-events: auto;
+    user-select: none;
+  }
+
+  .wave-rocker-switch {
+    display: inline-flex;
+    align-items: stretch;
+    height: 18px;
+    padding: 2px;
+    border-radius: 4px;
+    background: linear-gradient(180deg, #06070b 0%, #141722 100%);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow:
+      inset 0 1px 3px rgba(0, 0, 0, 0.9),
+      0 1px 2px rgba(0, 0, 0, 0.65);
+    perspective: 140px;
+    gap: 1px;
+  }
+
+  .wave-rocker-switch .rocker-half {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 100%;
+    padding: 0;
+    border: none;
+    cursor: pointer;
+    transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), background 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
+    transform-style: preserve-3d;
+  }
+
+  .wave-rocker-switch .rocker-left {
+    border-radius: 2.5px 0 0 2.5px;
+    transform-origin: right center;
+  }
+
+  .wave-rocker-switch .rocker-right {
+    border-radius: 0 2.5px 2.5px 0;
+    transform-origin: left center;
+  }
+
+  .wave-rocker-switch .rocker-half.is-raised {
+    background: linear-gradient(180deg, #2e3346 0%, #1d2130 100%);
+    color: rgba(255, 255, 255, 0.55);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.25),
+      0 2px 3px rgba(0, 0, 0, 0.7);
+  }
+
+  .wave-rocker-switch .rocker-left.is-raised {
+    transform: rotateY(14deg) translateZ(1.5px);
+  }
+
+  .wave-rocker-switch .rocker-right.is-raised {
+    transform: rotateY(-14deg) translateZ(1.5px);
+  }
+
+  .wave-rocker-switch .rocker-left.is-pressed {
+    background: linear-gradient(180deg, rgba(0, 240, 255, 0.22) 0%, rgba(0, 240, 255, 0.38) 100%);
+    color: var(--accent);
+    box-shadow:
+      inset 0 1.5px 3px rgba(0, 0, 0, 0.85),
+      inset 0 0 6px rgba(0, 240, 255, 0.35);
+    transform: rotateY(-6deg) translateZ(-1px);
+  }
+
+  .wave-rocker-switch .rocker-right.is-pressed {
+    background: linear-gradient(180deg, rgba(255, 170, 0, 0.22) 0%, rgba(255, 170, 0, 0.4) 100%);
+    color: var(--warning);
+    box-shadow:
+      inset 0 1.5px 3px rgba(0, 0, 0, 0.85),
+      inset 0 0 6px rgba(255, 170, 0, 0.38);
+    transform: rotateY(6deg) translateZ(-1px);
+  }
+
+  .wave-rocker-switch:hover .rocker-half.is-raised {
+    color: rgba(255, 255, 255, 0.88);
+    filter: brightness(1.12);
+  }
+
+  .waveform-selection {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    z-index: 8;
+  }
+
+  .waveform-range {
+    position: absolute;
+    top: 0;
+    left: var(--range-left, 0%);
+    height: 100%;
+    width: clamp(0.5rem, 1.4vw, 0.875rem);
+    padding: 0;
+    border: 0;
+    background: transparent;
+    pointer-events: auto;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: ew-resize;
+    transform: none;
+    z-index: 2;
+    box-sizing: border-box;
+  }
+
+  .waveform-range.start::after,
+  .waveform-range.end::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--line-offset, 50%);
+    width: 2px;
+    transform: translateX(-50%);
+    background: #00f0ff;
+    box-shadow: 0 0 6px rgba(0, 240, 255, 0.85);
+  }
+
+  .waveform-range.end::after {
+    background: #ff0055;
+    box-shadow: 0 0 6px rgba(255, 0, 85, 0.85);
+  }
+
+  .waveform-range.pan {
+    width: var(--range-width, 0%);
+    height: 100%;
+    transform: none;
+    pointer-events: none;
+    z-index: 1;
+    background: rgba(0, 240, 255, 0.14);
+    border-top: 2px solid rgba(0, 240, 255, 0.85);
+    border-bottom: 2px solid rgba(0, 240, 255, 0.85);
+    box-sizing: border-box;
+  }
+
+  .waveform-selection-master .waveform-range.pan {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .waveform-zoom-reset {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    z-index: 18;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 3px;
+    border: 1px solid var(--accent);
+    background: rgba(10, 10, 10, 0.92);
+    color: var(--accent);
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .waveform-zoom-reset:hover {
+    background: var(--accent);
+    color: var(--bg);
+  }
+
+  @media (pointer: coarse) {
+    .waveform-range.start,
+    .waveform-range.end {
+      width: 44px;
+    }
+  }
+}

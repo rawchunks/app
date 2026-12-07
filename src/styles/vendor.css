@@ -1,0 +1,660 @@
+@layer vendor {
+  /* ==========================================================================
+     THIRDWEB CONNECT MODAL & OVERLAY
+     ========================================================================== */
+  div[data-radix-portal] > div[data-state="open"]:not(.tw-modal) {
+    background-color: rgba(0, 0, 0, 0.85) !important;
+    backdrop-filter: blur(8px) !important;
+  }
+
+  .tw-modal,
+  .tw-modal__connect-wallet,
+  [data-thirdweb="modal"],
+  div[data-state][class*="tw-modal"] {
+    font-family: var(--font-family) !important;
+    background-color: #08080c !important;
+    border: 1px solid var(--primary) !important;
+    border-radius: 4px !important;
+    box-shadow: 0 0 35px rgba(0, 255, 65, 0.25), 0 25px 60px rgba(0, 0, 0, 0.95) !important;
+    color: var(--text) !important;
+    width: var(--modal-w) !important;
+    max-width: min(var(--modal-w), calc(100vw - 24px)) !important;
+    overflow: hidden !important;
+  }
+
+  .tw-modal > div,
+  .tw-modal div[style*="transition: height"],
+  .tw-modal div[style*="max-height: 660px"] {
+    height: auto !important;
+    max-height: none !important;
+  }
+
+  .tw-modal div[style*="padding: 24px 24px 8px"],
+  .tw-modal div[style*="padding: 20px 20px 8px"] {
+    padding: clamp(16px, 2.2vh, 24px) var(--modal-pad) clamp(14px, 1.8vh, 20px) !important;
+    border-bottom: 1px solid rgba(0, 255, 65, 0.25) !important;
+    background: linear-gradient(180deg, rgba(0, 255, 65, 0.06) 0%, rgba(0, 0, 0, 0.5) 100%) !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    justify-content: center !important;
+    min-height: clamp(56px, 6vh, 68px) !important;
+    position: relative !important;
+    box-sizing: border-box !important;
+  }
+
+  .tw-modal .tw-header {
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    display: flex !important;
+    align-items: center !important;
+    flex-wrap: wrap !important;
+    gap: clamp(8px, 0.8vw, 12px) !important;
+  }
+
+  .tw-modal .tw-header::after {
+    content: "AUTHENTICATE // CONNECT WALLET" !important;
+    flex-basis: 100% !important;
+    width: 100% !important;
+    font-family: var(--font-family) !important;
+    font-size: var(--font-xs) !important;
+    font-weight: 500 !important;
+    letter-spacing: 1.5px !important;
+    color: var(--text-dim) !important;
+    text-transform: uppercase !important;
+    margin-top: 4px !important;
+    display: block !important;
+  }
+
+  .tw-modal .tw-header h2 {
+    font-family: var(--font-family) !important;
+    font-weight: 800 !important;
+    font-size: clamp(15px, 1vw + 0.4vh, 19px) !important;
+    letter-spacing: var(--letter-spacing-wide) !important;
+    text-transform: uppercase !important;
+    color: var(--primary) !important;
+    text-shadow: 0 0 10px rgba(0, 255, 65, 0.6) !important;
+    margin: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    display: inline-flex !important;
+    align-items: center !important;
+  }
+
+  .tw-modal .tw-header img {
+    width: clamp(22px, 1.4vw + 0.4vh, 28px) !important;
+    height: clamp(22px, 1.4vw + 0.4vh, 28px) !important;
+    border-radius: 2px !important;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.4) !important;
+  }
+
+  .tw-modal div[style*="position: absolute; right: 24px; top: 24px"] {
+    top: clamp(14px, 1.8vh, 20px) !important;
+    right: var(--modal-pad) !important;
+    transform: none !important;
+  }
+
+  .tw-modal button[aria-label="Close"] {
+    width: clamp(26px, 1.8vw + 0.8vh, 34px) !important;
+    height: clamp(26px, 1.8vw + 0.8vh, 34px) !important;
+    border: 1px solid rgba(255, 255, 255, 0.15) !important;
+    background: rgba(255, 255, 255, 0.04) !important;
+    border-radius: 2px !important;
+    color: var(--text-muted) !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    padding: 0 !important;
+    transition: all 0.15s ease !important;
+  }
+
+  .tw-modal button[aria-label="Close"]:hover {
+    border-color: var(--primary) !important;
+    color: var(--primary) !important;
+    background-color: rgba(0, 255, 65, 0.12) !important;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.4) !important;
+  }
+
+  .tw-modal button[aria-label="Close"] svg {
+    width: clamp(12px, 1vw, 16px) !important;
+    height: clamp(12px, 1vw, 16px) !important;
+  }
+
+  .tw-modal ul {
+    padding: clamp(8px, 1vh, 14px) 0 0 0 !important;
+    margin: 0 !important;
+    max-height: none !important;
+  }
+
+  .tw-modal div[style*="padding-left: 8px; padding-right: 8px"],
+  .tw-modal div[style*="padding: 0px 24px 24px"],
+  .tw-modal div[style*="padding: 0px 20px 20px"] {
+    padding-left: var(--modal-pad) !important;
+    padding-right: var(--modal-pad) !important;
+    padding-bottom: var(--modal-pad) !important;
+  }
+
+  .tw-modal div[style*="justify-content: center"] {
+    gap: clamp(4px, 0.6vw, 8px) !important;
+  }
+
+  .tw-modal .tw-social-button {
+    height: var(--modal-btn-h) !important;
+    min-height: var(--modal-btn-h) !important;
+    padding: clamp(4px, 0.6vh, 8px) !important;
+    background-color: rgba(255, 255, 255, 0.03) !important;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border-radius: 2px !important;
+    transition: all 0.15s ease !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+  }
+
+  .tw-modal .tw-social-button:hover {
+    background-color: rgba(0, 255, 65, 0.08) !important;
+    border-color: var(--primary) !important;
+    box-shadow: 0 0 10px rgba(0, 255, 65, 0.3) !important;
+  }
+
+  .tw-modal .tw-social-button img,
+  .tw-modal .tw-social-button svg {
+    width: var(--modal-icon-size) !important;
+    height: var(--modal-icon-size) !important;
+  }
+
+  .tw-modal .tw-input-container,
+  .tw-modal .tw-input-container__email {
+    background-color: #0d0d14 !important;
+    border: 1px solid rgba(255, 255, 255, 0.15) !important;
+    border-radius: 2px !important;
+    height: var(--modal-btn-h) !important;
+    min-height: var(--modal-btn-h) !important;
+    box-sizing: border-box !important;
+    overflow: hidden !important;
+    margin-top: 2px !important;
+  }
+
+  .tw-modal .tw-input-container:focus-within {
+    border-color: var(--primary) !important;
+    box-shadow: 0 0 10px rgba(0, 255, 65, 0.35) !important;
+  }
+
+  .tw-modal .tw-input-container input {
+    font-family: var(--font-family) !important;
+    font-size: var(--modal-font) !important;
+    padding: 6px clamp(8px, 1.2vw, 14px) !important;
+    color: var(--text) !important;
+    background: transparent !important;
+    border: none !important;
+    letter-spacing: 0.5px !important;
+  }
+
+  .tw-modal .tw-input-container button {
+    background-color: rgba(0, 255, 65, 0.08) !important;
+    border: none !important;
+    border-left: 1px solid rgba(0, 255, 65, 0.25) !important;
+    color: var(--primary) !important;
+    padding: 0 clamp(8px, 1.2vw, 16px) !important;
+    height: 100% !important;
+    border-radius: 0 !important;
+    transition: all 0.15s ease !important;
+  }
+
+  .tw-modal .tw-input-container button:hover {
+    background-color: rgba(0, 255, 65, 0.25) !important;
+    color: var(--text) !important;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.4) !important;
+  }
+
+  .tw-modal .tw-input-container button svg {
+    width: clamp(12px, 1vw, 16px) !important;
+    height: clamp(12px, 1vw, 16px) !important;
+  }
+
+  .tw-modal .tw-select-button,
+  .tw-modal .tw-select-button__passkey,
+  .tw-modal .tw-select-button__guest,
+  .tw-modal .tw-select-connect-a-wallet-button {
+    background-color: rgba(0, 255, 65, 0.03) !important;
+    border: 1px solid rgba(0, 255, 65, 0.2) !important;
+    border-radius: 2px !important;
+    padding: clamp(6px, 0.8vh, 12px) clamp(10px, 1.4vw, 18px) !important;
+    min-height: var(--modal-btn-h) !important;
+    height: var(--modal-btn-h) !important;
+    transition: all 0.15s ease !important;
+    box-sizing: border-box !important;
+  }
+
+  .tw-modal .tw-select-button:hover,
+  .tw-modal .tw-select-connect-a-wallet-button:hover {
+    background-color: rgba(0, 255, 65, 0.1) !important;
+    border-color: var(--primary) !important;
+    box-shadow: 0 0 12px rgba(0, 255, 65, 0.25) !important;
+  }
+
+  .tw-modal .tw-select-button span,
+  .tw-modal .tw-select-connect-a-wallet-button span {
+    font-family: var(--font-family) !important;
+    font-size: var(--modal-font) !important;
+    font-weight: 600 !important;
+    letter-spacing: 1px !important;
+    color: var(--text-dim) !important;
+  }
+
+  .tw-modal .tw-select-button:hover span,
+  .tw-modal .tw-select-connect-a-wallet-button:hover span {
+    color: var(--text) !important;
+  }
+
+  .tw-modal .tw-select-button svg,
+  .tw-modal .tw-select-connect-a-wallet-button svg {
+    color: var(--primary) !important;
+    width: var(--modal-icon-size) !important;
+    height: var(--modal-icon-size) !important;
+  }
+
+  .tw-modal .tw-wallet-select-wallet-button,
+  .tw-modal button[class*="tw-wallet-select-wallet-button"] {
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    background: rgba(255, 255, 255, 0.02) !important;
+    border-radius: 2px !important;
+    margin-bottom: 4px !important;
+    min-height: var(--modal-btn-h) !important;
+    padding: clamp(6px, 0.8vh, 12px) clamp(10px, 1.4vw, 18px) !important;
+    font-size: var(--modal-font) !important;
+    transition: all 0.15s ease !important;
+  }
+
+  .tw-modal .tw-wallet-select-wallet-button:hover,
+  .tw-modal button[class*="tw-wallet-select-wallet-button"]:hover {
+    border-color: var(--primary) !important;
+    background: rgba(0, 255, 65, 0.08) !important;
+    box-shadow: 0 0 10px rgba(0, 255, 65, 0.25) !important;
+  }
+
+  .tw-modal .tw-wallet-select-wallet-button img,
+  .tw-modal .tw-wallet-select-wallet-button svg {
+    width: var(--modal-icon-size) !important;
+    height: var(--modal-icon-size) !important;
+  }
+
+  .tw-modal .tw-back-button {
+    color: var(--text-dim) !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    background: rgba(255, 255, 255, 0.03) !important;
+    border-radius: 2px !important;
+    width: clamp(26px, 1.8vw + 0.8vh, 34px) !important;
+    height: clamp(26px, 1.8vw + 0.8vh, 34px) !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+  }
+
+  .tw-modal .tw-back-button:hover {
+    border-color: var(--primary) !important;
+    color: var(--primary) !important;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.4) !important;
+  }
+
+  .tw-modal div[style*="height: 24px"] {
+    height: clamp(14px, 1.8vh, 22px) !important;
+    display: block !important;
+  }
+
+  .tw-modal div[style*="padding-left: 24px; padding-right: 24px"] {
+    padding-left: var(--modal-pad) !important;
+    padding-right: var(--modal-pad) !important;
+    padding-bottom: clamp(10px, 1.2vh, 16px) !important;
+    gap: clamp(6px, 0.8vh, 10px) !important;
+  }
+
+  @media (max-width: 640px) {
+    .tw-modal,
+    .tw-modal__connect-wallet,
+    [data-thirdweb="modal"],
+    div[data-state][class*="tw-modal"] {
+      position: fixed !important;
+      left: 50% !important;
+      top: 50% !important;
+      bottom: auto !important;
+      right: auto !important;
+      transform: translate(-50%, -50%) !important;
+      width: var(--modal-w) !important;
+      max-width: min(var(--modal-w), calc(100vw - 20px)) !important;
+      max-height: none !important;
+      overflow: hidden !important;
+      border-radius: 4px !important;
+      border: 1px solid var(--primary) !important;
+      box-shadow: 0 0 35px rgba(0, 255, 65, 0.25), 0 20px 60px rgba(0, 0, 0, 0.95) !important;
+      padding-bottom: 0 !important;
+      margin: 0 !important;
+      box-sizing: border-box !important;
+    }
+  }
+
+  /* ==========================================================================
+     HOSTED CARD FIELDS (DARK TERMINAL THEME)
+     ========================================================================== */
+  .connector-card-form {
+    --card-field-body-padding: 0;
+    --card-field-bg: var(--surface-alt);
+    --card-field-color: var(--text);
+    --card-field-placeholder-color: var(--text-secondary);
+    --card-field-placeholder-opacity: 1;
+    --card-field-border: 1px solid var(--border-bright);
+    --card-field-border-hover: 1px solid var(--text-muted);
+    --card-field-border-focus: 1px solid var(--primary);
+    --card-field-shadow-focus: 0 0 0 1px var(--primary) inset;
+    --card-field-color-invalid: var(--error);
+    --card-field-border-invalid: 1px solid var(--error);
+    --card-field-shadow-invalid: 0 0 0 1px var(--error) inset;
+    --card-field-shadow-none: none;
+    --card-field-outline-none: none;
+    --card-field-radius: 2px;
+    --card-field-font-family: var(--font-mono);
+    --card-field-font-size: 13px;
+    --card-field-font-weight: 700;
+    --card-field-line-height: 20px;
+    --card-field-letter-spacing: 0.5px;
+    --card-field-padding: 6px 10px;
+    --card-field-icon-padding-left: 60px;
+    --card-field-height: 36px;
+    --card-field-transition: border 0.15s ease, box-shadow 0.15s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    min-inline-size: 0;
+    box-sizing: border-box;
+  }
+
+  .connector-card-field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-inline-size: 0;
+    flex: 1 1 0;
+  }
+
+  .connector-card-field-label {
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    letter-spacing: var(--letter-spacing-base);
+    text-transform: uppercase;
+    color: var(--primary);
+  }
+
+  .connector-card-field-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    width: 100%;
+  }
+
+  .connector-card-field-row-top {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.25fr);
+  }
+
+  @media (max-width: 480px) {
+    .connector-card-field-row-top {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .connector-card-field-slot {
+    height: 36px;
+    min-height: 36px;
+    width: 100%;
+    background: var(--surface-alt);
+    border-radius: 2px;
+    overflow: hidden;
+    position: relative;
+    box-sizing: border-box;
+  }
+
+  .connector-card-form:not([data-ready]) .connector-card-field-slot {
+    border: 1px solid var(--border-bright);
+  }
+
+  .connector-card-form:not([data-ready]) .connector-card-field-slot::before {
+    content: attr(data-placeholder);
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    line-height: 18px;
+    letter-spacing: 0.4px;
+    color: var(--text-secondary);
+    pointer-events: none;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .connector-card-form:not([data-ready]) .connector-card-field-slot > div,
+  .connector-card-form:not([data-ready]) .connector-card-field-slot iframe[name^="__zoid__"] {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+
+  .connector-card-field-slot > div,
+  .connector-card-field-slot > div > div,
+  .connector-card-field-slot iframe[name^="__zoid__"] {
+    width: 100% !important;
+    height: 36px !important;
+    min-height: 36px !important;
+    border: 0 !important;
+    display: block !important;
+    background: transparent !important;
+    transition: none !important;
+  }
+
+  .connector-card-field-slot iframe[name^="__detect_close_"],
+  .connector-card-field-slot iframe.zoid-invisible {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+    pointer-events: none !important;
+  }
+
+  .connector-card-status {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 10px;
+    background: rgba(0, 255, 65, 0.04);
+    border: 1px solid rgba(0, 255, 65, 0.2);
+    border-radius: 2px;
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    letter-spacing: 1px;
+    color: var(--primary);
+    text-transform: uppercase;
+  }
+
+  /* ==========================================================================
+     AG GRID ENTERPRISE DARK TERMINAL THEME (.earn-ag-grid-wrap)
+     ========================================================================== */
+  .earn-ag-grid-wrap,
+  .earn-ag-grid-wrap .ag-root-wrapper,
+  .earn-ag-grid-wrap [class*="ag-theme-"] {
+    --ag-background-color: transparent !important;
+    --ag-foreground-color: var(--text) !important;
+    --ag-header-background-color: #121212 !important;
+    --ag-header-foreground-color: var(--text-muted) !important;
+    --ag-border-color: var(--border) !important;
+    --ag-row-border-color: var(--border) !important;
+    --ag-row-hover-color: rgba(255, 255, 255, 0.03) !important;
+    --ag-selected-row-background-color: rgba(255, 255, 255, 0.05) !important;
+    --ag-font-family: var(--font-family) !important;
+    --ag-font-size: var(--font-xs) !important;
+    --ag-cell-horizontal-padding: 8px !important;
+    font-family: var(--font-family) !important;
+    font-size: var(--font-xs) !important;
+  }
+
+  .earn-ag-grid-wrap {
+    width: 100%;
+    height: 100%;
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+  }
+
+  .earn-ag-grid-wrap * {
+    font-family: var(--font-family) !important;
+  }
+
+  .earn-ag-grid-wrap .ag-root-wrapper {
+    border: none !important;
+    background: transparent !important;
+  }
+
+  .earn-ag-grid-wrap .ag-header {
+    border-bottom: 1px solid var(--border-bright) !important;
+    background: #121212 !important;
+    z-index: 3 !important;
+  }
+
+  .earn-ag-grid-wrap .ag-header-row,
+  .earn-ag-grid-wrap .ag-header-row .ag-grid-scrolling-cells,
+  .earn-ag-grid-wrap .ag-header-row .ag-grid-container-wrapper,
+  .earn-ag-grid-wrap .ag-header-row::after {
+    background-color: #121212 !important;
+  }
+
+  .earn-ag-grid-wrap .ag-header-cell-label,
+  .earn-ag-grid-wrap .ag-header-cell-text,
+  .earn-ag-grid-wrap .earn-ag-header-label {
+    font-family: var(--font-family) !important;
+    font-size: var(--font-xs) !important;
+    font-weight: 800 !important;
+    letter-spacing: 0.06em !important;
+    text-transform: uppercase !important;
+    color: var(--text-dim) !important;
+  }
+
+  .earn-ag-grid-wrap .ag-header-cell.earn-ag-right .ag-header-cell-label {
+    justify-content: flex-end !important;
+  }
+
+  .earn-ag-grid-wrap .ag-header-cell-menu-button,
+  .earn-ag-grid-wrap .ag-header-cell-filter-button,
+  .earn-ag-grid-wrap .ag-header-icon {
+    display: none !important;
+  }
+
+  .earn-ag-grid-wrap .ag-cell,
+  .earn-ag-grid-wrap .ag-cell-wrapper,
+  .earn-ag-grid-wrap .ag-cell-value {
+    line-height: 1.25 !important;
+    font-family: var(--font-family) !important;
+    font-size: var(--font-xs) !important;
+  }
+
+  .earn-ag-grid-wrap .ag-cell {
+    display: flex !important;
+    align-items: center !important;
+    border: none !important;
+    color: var(--text-secondary) !important;
+  }
+
+  .earn-ag-grid-wrap .ag-cell-wrapper {
+    display: flex !important;
+    align-items: center !important;
+    min-width: 0 !important;
+    width: 100% !important;
+  }
+
+  .earn-ag-grid-wrap .ag-cell-wrapper .ag-cell-value {
+    display: flex !important;
+    align-items: center !important;
+    min-width: 0 !important;
+  }
+
+  .earn-ag-grid-wrap .ag-cell.earn-ag-right,
+  .earn-ag-grid-wrap .ag-cell.earn-ag-right .ag-cell-wrapper,
+  .earn-ag-grid-wrap .ag-cell.earn-ag-right .ag-cell-value {
+    justify-content: flex-end !important;
+    text-align: right !important;
+  }
+
+  .earn-ag-clickable-rows .ag-row {
+    cursor: pointer !important;
+  }
+
+  .earn-ag-grid-wrap .ag-paging-panel {
+    height: 30px !important;
+    min-height: 30px !important;
+    padding: 0 8px !important;
+    border-top: 1px solid var(--border) !important;
+    background: rgba(18, 18, 18, 0.92) !important;
+    color: var(--text-dim) !important;
+    font-size: var(--font-xs) !important;
+    justify-content: flex-end !important;
+    gap: 8px !important;
+  }
+
+  .earn-ag-grid-wrap .ag-paging-button {
+    color: var(--text-secondary) !important;
+  }
+
+  .earn-ag-grid-wrap .ag-paging-button:not(.ag-disabled):hover {
+    color: var(--primary) !important;
+  }
+
+  .earn-ag-grid-wrap.earn-ag-feed .ag-header {
+    display: none !important;
+    height: 0 !important;
+    min-height: 0 !important;
+  }
+
+  .earn-ag-grid-wrap.earn-ag-feed .ag-row {
+    border-bottom: none !important;
+    background: transparent !important;
+  }
+
+  .earn-ag-grid-wrap.earn-ag-feed .ag-cell,
+  .earn-ag-grid-wrap.earn-ag-feed .ag-cell-wrapper,
+  .earn-ag-grid-wrap.earn-ag-feed .ag-cell-value {
+    padding: 2px 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    display: flex !important;
+    align-items: center !important;
+  }
+
+  /* ==========================================================================
+     AG CHARTS ENTERPRISE CANVAS & TOOLTIP OVERRIDES
+     ========================================================================== */
+  .earn-chart-canvas > div {
+    width: 100% !important;
+    height: 100% !important;
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+  }
+
+  .ag-charts-tooltip,
+  .ag-charts-tooltip-container {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    font-family: var(--font-family) !important;
+    font-size: var(--font-xs) !important;
+  }
+
+  .earn-chart-tooltip,
+  .earn-chart-tooltip * {
+    font-family: var(--font-family) !important;
+    font-size: var(--font-xs) !important;
+  }
+}

@@ -1,0 +1,117 @@
+@layer ui {
+  /* ==========================================================================
+     GLITCH COMPONENT
+     ========================================================================== */
+  .glitch-text-only {
+    font-family: var(--font-family);
+    display: inline-block;
+    letter-spacing: var(--letter-spacing-base);
+  }
+
+  .glitch-box-container {
+    position: relative;
+    border: 1px solid var(--border-dim);
+    background-color: rgba(8, 8, 8, 0.75);
+    overflow: hidden;
+  }
+
+  .glitch-visual-line {
+    position: absolute;
+    pointer-events: none;
+    z-index: 1;
+    transition: all 0.08s ease;
+    left: var(--line-left, 0px);
+    top: var(--line-top, 0px);
+    width: var(--line-w, 1px);
+    height: var(--line-h, 40px);
+    background-color: var(--line-bg, var(--primary));
+    opacity: var(--line-opacity, 0.2);
+  }
+
+  .glitch-inner-content {
+    position: relative;
+    z-index: 2;
+    height: 100%;
+    width: 100%;
+  }
+
+  /* ==========================================================================
+     UNIFIED VERTICAL SNAP-DECK (.market-snap-deck & .workspace-snap-deck)
+     ========================================================================== */
+  .market-snap-deck,
+  .workspace-snap-deck {
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scroll-snap-type: y mandatory;
+    overscroll-behavior-y: contain;
+    touch-action: pan-y;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    position: relative;
+  }
+
+  .market-snap-deck::-webkit-scrollbar,
+  .workspace-snap-deck::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  .market-snap-stage,
+  .workspace-snap-stage {
+    flex: 0 0 100%;
+    height: 100%;
+    min-height: 100%;
+    max-height: 100%;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 10px 12px 6px;
+    box-sizing: border-box;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .workspace-snap-stage {
+    padding: 0;
+    gap: 4px;
+  }
+
+  .market-stage-peek-cue {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    height: 22px;
+    margin-top: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: linear-gradient(180deg, transparent 0%, rgba(0, 255, 163, 0.06) 100%);
+    border: none;
+    border-top: 1px dashed rgba(255, 255, 255, 0.08);
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: var(--font-2xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color 0.15s ease;
+  }
+
+  .market-stage-peek-cue:hover {
+    color: var(--primary);
+  }
+}

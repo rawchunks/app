@@ -1,0 +1,178 @@
+@layer tokens {
+  :root {
+    /* Brand Palette */
+    --primary: #00ff41;
+    --secondary: #ff00a0;
+    --accent: #00ccff;
+    --warning: #ffaa00;
+    --error: #ff2a6d;
+    --danger: var(--error);
+
+    /* Backgrounds & Surfaces */
+    --bg: #000000;
+    --surface: #0a0a0a;
+    --surface-alt: #111111;
+    --surface-raised: #161616;
+    --surface-elevated: #0f0f0f;
+    --bg-panel: var(--surface);
+
+    /* Text Colors */
+    --text: #ffffff;
+    --text-dim: #d4d4d4;
+    --text-secondary: #b0b0b0;
+    --text-muted: #949494;
+    --text-tertiary: #8c8c8c;
+
+    /* Borders, Radii & Glows */
+    --border: #262626;
+    --border-dim: rgba(0, 255, 65, 0.34);
+    --border-bright: #474747;
+    --radius-sm: 2px;
+    --glow-primary: 0 0 12px rgba(0, 255, 65, 0.35);
+    --glow-accent: 0 0 12px rgba(0, 204, 255, 0.35);
+
+    /* Typography */
+    --font-family: 'Courier New', Courier, monospace;
+    --font-mono: 'Courier New', Courier, monospace;
+    --letter-spacing-tight: clamp(0.5px, 0.08vw, 1px);
+    --letter-spacing-base: clamp(1px, 0.15vw, 2px);
+    --letter-spacing-wide: clamp(1.5px, 0.25vw, 3px);
+
+    /* Fluid Font Sizes (>= 12px Floor) */
+    --font-2xs: var(--font-xs);
+    --font-xs: 12px;
+    --font-sm: clamp(12px, 0.75vw + 0.35vh, 13px);
+    --font-md: clamp(12px, 0.9vw + 0.4vh, 14px);
+    --font-base: var(--font-md);
+    --font-lg: clamp(15px, 1.1vw + 0.5vh, 18px);
+
+    /* Structural Responsive Dimensions */
+    --header-height: clamp(46px, 4.2vh + 1.2vw, 68px);
+    --player-height: clamp(58px, 7.2dvh, 72px);
+    --touch-target: 44px;
+
+    /* Fluid Spacing Scale */
+    --space-2xs: clamp(2px, 0.25vw, 4px);
+    --space-xs: clamp(4px, 0.45vw, 8px);
+    --space-sm: clamp(6px, 0.75vw, 12px);
+    --space-md: clamp(10px, 1.1vw, 16px);
+    --space-lg: clamp(14px, 1.6vw, 24px);
+
+    /* Fluid Card & Grid System */
+    --card-min-w: clamp(136px, 14.5vw, 178px);
+    --card-gap: clamp(6px, 1vw, 12px);
+
+    /* DAW Board Dimensions */
+    --board-master-row-h: clamp(52px, 6.4dvh, 70px);
+    --board-section-h: clamp(17px, 2dvh, 21px);
+    --board-ruler-h: clamp(17px, 2dvh, 21px);
+
+    /* 3-Tier Badge Hierarchy & DAW Controls */
+    --badge-mst-h: clamp(18px, 2.05dvh, 21px);
+    --badge-mst-font: 12px;
+    --badge-track-h: calc(var(--badge-mst-h) * 0.95);
+    --badge-track-font: 12px;
+    --badge-sub-h: calc(var(--badge-mst-h) * 0.90);
+    --badge-sub-font: 12px;
+
+    --daw-badge-font: var(--badge-track-font);
+    --daw-badge-h: var(--badge-track-h);
+    --daw-badge-pad: 0 clamp(4px, 0.4vw, 7px);
+    --daw-ctrl-font: 12px;
+    --daw-ctrl-h: clamp(22px, 2.4dvh, 26px);
+    --workstation-ctrl-h: var(--daw-ctrl-h);
+    --btn-mini-w: 24px;
+    --btn-mini-h: 24px;
+    --btn-mini-font: 12px;
+
+    /* Fluid Button Dimensions */
+    --btn-h-xs: clamp(26px, 2vh + 1vw, 34px);
+    --btn-h-sm: clamp(32px, 2.5vh + 1.3vw, 40px);
+    --btn-h-md: clamp(36px, 3.2vh + 1.6vw, 46px);
+    --btn-h-lg: clamp(42px, 4vh + 2vw, 54px);
+
+    --btn-pad-xs: clamp(3px, 0.45vh, 6px) clamp(6px, 0.9vw, 12px);
+    --btn-pad-sm: clamp(5px, 0.75vh, 9px) clamp(10px, 1.2vw, 16px);
+    --btn-pad-md: clamp(7px, 1vh, 11px) clamp(12px, 1.5vw, 22px);
+    --btn-pad-lg: clamp(10px, 1.4vh, 16px) clamp(18px, 2.2vw, 30px);
+
+    --btn-font-xs: 12px;
+    --btn-font-sm: clamp(12px, 0.75vw + 0.35vh, 13px);
+    --btn-font-md: clamp(12px, 0.85vw + 0.4vh, 14px);
+    --btn-font-lg: clamp(13px, 1.05vw + 0.5vh, 17px);
+
+    /* Fluid Header Actions & Connector Scaling */
+    --header-btn-h: clamp(30px, 2vw + 1.5vh, 40px);
+    --header-btn-pad: clamp(4px, 0.6vh, 8px) clamp(8px, 1.1vw, 18px);
+    --header-btn-font: clamp(12px, 0.7vw + 0.3vh, 13px);
+    --header-btn-min-w: clamp(32px, 6vw, 140px);
+    --header-icon-size: clamp(13px, 1vw + 0.2vh, 17px);
+
+    /* Fluid Modal Scaling System */
+    --modal-w: min(94vw, clamp(300px, 32vw + 12vh, 520px));
+    --modal-pad: clamp(12px, 1.5vw + 0.7vh, 26px);
+    --modal-btn-h: clamp(36px, 2.2vw + 1.6vh, 48px);
+    --modal-font: clamp(12px, 0.8vw + 0.35vh, 14px);
+    --modal-icon-size: clamp(16px, 1.2vw, 22px);
+
+    /* Safe Area Insets */
+    --sat: env(safe-area-inset-top, 0px);
+    --sab: env(safe-area-inset-bottom, 0px);
+
+    /* Unified Layer / Z-Index Scale */
+    --z-header: 50;
+    --z-player: 60;
+    --z-tabbar: 60;
+    --z-scanlines: 999;
+    --z-modal: 1000;
+    --z-popover: 1020;
+    --z-sheet: 1025;
+    --z-guide-ring: 1041;
+    --z-guide-card: 1042;
+    --z-tooltip: 10000;
+
+    /* Active Stem & Chart Accent Tokens */
+    --stem-master: #a855f7;
+    --stem-backing-vocals: #38bdf8;
+    --stem-other: #00e676;
+  }
+
+  /* Touch pointer target defaults (ordered before compact phone overrides) */
+  @media (pointer: coarse) {
+    :root {
+      --header-height: 54px;
+      --header-btn-h: 44px;
+      --player-height: 62px;
+    }
+  }
+
+  @media (max-width: 768px) {
+    :root {
+      --card-min-w: clamp(134px, 42vw, 168px);
+      --board-master-row-h: clamp(72px, 9.5dvh, 88px);
+      --badge-mst-h: clamp(20px, 2.5dvh, 22px);
+      --badge-mst-font: 12px;
+    }
+  }
+
+  @media (max-width: 480px) {
+    :root {
+      --header-btn-h: 28px;
+      --badge-mst-h: clamp(19px, 2.4dvh, 21px);
+      --badge-mst-font: 12px;
+    }
+  }
+
+  @media (max-width: 380px) {
+    :root {
+      --header-btn-h: 26px;
+    }
+  }
+
+  @media (max-width: 768px) and (max-height: 460px) {
+    :root {
+      --header-height: 46px;
+      --player-height: 48px;
+    }
+  }
+}
