@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Pause, Play, Plus } from 'lucide-react';
+import { Play, Plus, Square } from 'lucide-react';
 import { useDawStore } from '@/lib/daw/store';
 import type { DAWTrack } from '@/lib/daw/types';
 import { useGuideOwner } from '@/components/guide/owners';
@@ -19,19 +19,19 @@ export const InstrumentPlayButton: React.FC<InstrumentPlayButtonProps> = ({
   shortcut,
 }) => (
   <Tooltip
-    title={isPlaying ? 'Pause Playback' : 'Play Arrangement'}
+    title={isPlaying ? 'Stop preview' : 'Preview layer'}
     shortcut={shortcut}
     position="bottom"
   >
     <button
       type="button"
-      className={`editor-transport-play-btn daw-modal-play-btn ${isPlaying ? 'playing' : ''}`}
+      className={`editor-transport-play-btn daw-modal-play-btn wb-preview-play-btn ${isPlaying ? 'playing is-playing' : ''}`}
       onClick={onToggle}
       aria-label={isPlaying ? 'Pause' : 'Play'}
       aria-pressed={isPlaying}
     >
-      {isPlaying ? <Pause size={12} /> : <Play size={12} />}
-      <span>{isPlaying ? 'PAUSE' : 'PLAY'}</span>
+      {isPlaying ? <Square size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
+      <span>{isPlaying ? 'STOP' : 'PLAY'}</span>
     </button>
   </Tooltip>
 );
@@ -194,7 +194,7 @@ export const SynthVersionPills: React.FC<SynthVersionPillsProps> = ({
 };
 
 export interface EmptyInstrumentCardProps {
-  classPrefix: 'pianoroll' | 'sequencer' | 'strudel';
+  classPrefix: 'pianoroll' | 'sequencer' | 'strudel' | 'sampler';
   icon: React.ReactNode;
   description: string;
   fullLabel: string;
@@ -203,6 +203,7 @@ export interface EmptyInstrumentCardProps {
   onCreate: () => void;
   title?: string;
   qwertyHint?: string;
+  previewAction?: React.ReactNode;
 }
 
 export const EmptyInstrumentCard: React.FC<EmptyInstrumentCardProps> = ({
@@ -215,6 +216,7 @@ export const EmptyInstrumentCard: React.FC<EmptyInstrumentCardProps> = ({
   onCreate,
   title,
   qwertyHint,
+  previewAction,
 }) => {
   const iconClass = `${classPrefix}-empty-icon`;
   const renderedIcon = React.isValidElement<{ className?: string }>(icon)
@@ -231,14 +233,17 @@ export const EmptyInstrumentCard: React.FC<EmptyInstrumentCardProps> = ({
       : description;
 
   return (
-    <div className={`${classPrefix}-empty-card`}>
-      {renderedIcon}
+    <div className={`${classPrefix}-empty-card wb-inst-row`}>
+      <div className="wb-inst-lead">
+        {renderedIcon}
+        <span className="wb-inst-title">{(title ?? fullLabel).toUpperCase()}</span>
+      </div>
       <Tooltip
         title={title ?? fullLabel}
         description={description}
-        className="daw-empty-desc-wrap"
+        className="daw-empty-desc-wrap wb-inst-desc-wrap"
       >
-        <p className={`${classPrefix}-empty-desc`}>
+        <p className={`${classPrefix}-empty-desc wb-inst-desc`}>
           {qwertyHint ? (
             <>
               {baseDesc}
@@ -249,19 +254,65 @@ export const EmptyInstrumentCard: React.FC<EmptyInstrumentCardProps> = ({
           )}
         </p>
       </Tooltip>
-      <Button
-        data-guide={guideId}
-        size="sm"
-        variant="primary"
-        onClick={onCreate}
-      >
-        <Plus size={13} />
-        <span className="daw-create-label-full">{fullLabel}</span>
-        <span className="daw-create-label-short">{shortLabel}</span>
-      </Button>
+      <div className="wb-inst-actions">
+        {previewAction}
+        <Button
+          data-guide={guideId}
+          size="sm"
+          variant="primary"
+          className="wb-inst-cta"
+          onClick={onCreate}
+        >
+          <Plus size={13} />
+          <span className="daw-create-label-full">{fullLabel}</span>
+          <span className="daw-create-label-short">{shortLabel}</span>
+        </Button>
+      </div>
     </div>
   );
 };
+
+export interface ActiveInstrumentRowProps {
+  classPrefix: 'pianoroll' | 'sequencer' | 'strudel' | 'sampler';
+  icon: React.ReactNode;
+  title: string;
+  summary: string;
+  ctaFull: string;
+  ctaShort?: string;
+  versionPills?: React.ReactNode;
+  previewAction?: React.ReactNode;
+  onOpen: () => void;
+}
+
+export const ActiveInstrumentRow: React.FC<ActiveInstrumentRowProps> = ({
+  classPrefix,
+  icon,
+  title,
+  summary,
+  ctaFull,
+  ctaShort = 'OPEN',
+  versionPills,
+  previewAction,
+  onOpen,
+}) => (
+  <div className={`${classPrefix}-active-card wb-inst-row is-active`}>
+    <div className="wb-inst-lead">
+      <span className={`${classPrefix}-empty-icon`}>{icon}</span>
+      <span className="wb-inst-title">{title.toUpperCase()}</span>
+      {versionPills}
+    </div>
+    <p className="wb-inst-desc" title={summary}>
+      {summary}
+    </p>
+    <div className="wb-inst-actions">
+      {previewAction}
+      <Button size="sm" variant="secondary" className="wb-inst-cta" onClick={onOpen}>
+        <span className="daw-create-label-full">{ctaFull}</span>
+        <span className="daw-create-label-short">{ctaShort}</span>
+      </Button>
+    </div>
+  </div>
+);
 
 export interface UseInstrumentModalOptions {
   tool: 'pianoroll' | 'sequencer' | 'strudel';

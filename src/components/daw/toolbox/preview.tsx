@@ -1,12 +1,204 @@
 import React from 'react';
+import { Play, Square } from 'lucide-react';
 import { useDawStore } from '@/lib/daw/store';
+import { dawEngine } from '@/lib/daw/engine';
+import { dspHost, type DrumHitTrigger, type SynthNoteTrigger } from '@/lib/daw/host';
 import {
   VOLUME_BOUNDS,
   findSectionEditForRegion,
+  type PianoRollNote,
+  type SequencerVoice,
 } from '@/lib/daw/types';
-import { DRUM_STEPS, PIANO_STEPS } from '@/lib/daw/notes';
+import { BEAT_STEPS, DRUM_STEPS, PIANO_STEPS } from '@/lib/daw/notes';
+import { getScaleAndChordReference, validateStrudelPattern } from '@/lib/daw/strudel/parse';
+import { NOTE_TO_SEMITONE, SCALE_INTERVALS } from '@/lib/audio/theory';
+import { Tooltip } from '@/components/ui/tooltip';
 
 export type ManualToolId = 'dsp' | 'mixer' | 'keys' | 'drums' | 'strudel' | 'sample' | 'history';
+
+export const DRAFT_KEYS_PREVIEW_ID = '__preview_keys__';
+export const DRAFT_DRUMS_PREVIEW_ID = '__preview_drums__';
+export const DRAFT_CODE_PREVIEW_ID = '__preview_code__';
+
+export interface LayerPreviewButtonProps {
+  isPlaying: boolean;
+  onToggle: () => void;
+  label?: string;
+  stopLabel?: string;
+  tooltip?: string;
+  ariaLabel?: string;
+  compact?: boolean;
+  disabled?: boolean;
+  className?: string;
+}
+
+export const LayerPreviewButton: React.FC<LayerPreviewButtonProps> = ({
+  isPlaying,
+  onToggle,
+  label = 'PREVIEW',
+  stopLabel = 'STOP',
+  tooltip = 'Preview layer',
+  ariaLabel,
+  compact = false,
+  disabled = false,
+  className = '',
+}) => (
+  <Tooltip title={isPlaying ? 'Stop preview' : tooltip} position="bottom">
+    <button
+      type="button"
+      className={`wb-preview-play-btn ${isPlaying ? 'is-playing' : ''} ${compact ? 'is-compact' : ''} ${className}`.trim()}
+      onClick={onToggle}
+      disabled={disabled}
+      aria-label={ariaLabel ?? (isPlaying ? 'Stop preview' : tooltip)}
+      aria-pressed={isPlaying}
+    >
+      {isPlaying ? <Square size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
+      {!compact && <span>{isPlaying ? stopLabel : label}</span>}
+    </button>
+  </Tooltip>
+);
+
+export function previewKeysLayer(opts: {
+  trackId?: string;
+  notes: readonly PianoRollNote[];
+  wave: string;
+  bpm: number;
+  keyScale?: string;
+  durationSec?: number;
+}): void {
+  const { trackId, notes, wave, bpm, keyScale = 'C minor', durationSec = 60 } = opts;
+  const targetId = trackId ?? DRAFT_KEYS_PREVIEW_ID;
+  const stepSec = 60 / Math.max(20, bpm || 120) / BEAT_STEPS;
+
+  const scheduleNotes = () => {
+    const maxStep = Math.max(32, ...notes.map((n) => Math.ceil(n.startTime + n.duration)));
+    const loopSteps = Math.max(32, Math.ceil(maxStep / 16) * 16);
+    const loopDur = loopSteps * stepSec;
+    const totalDur = Math.max(loopDur, durationSec);
+    const repeats = Math.min(64, Math.max(1, Math.ceil(totalDur / loopDur)));
+
+    const scheduled: SynthNoteTrigger[] = [];
+    for (let rep = 0; rep < repeats; rep++) {
+      const base = rep * loopDur;
+      for (const n of notes) {
+        scheduled.push({
+          midi: Number.isFinite(n.midi) ? n.midi : 60,
+          velocity: Math.max(0.05, Math.min(1, n.velocity ?? 0.8)),
+          startSec: base + n.startTime * stepSec,
+          durationSec: Math.max(0.05, n.duration * stepSec),
+          wave,
+        });
+      }
+    }
+    dspHost.scheduleSynthNotes(targetId, scheduled, true);
+    if (!trackId) {
+      dspHost.setTrackMixer(targetId, { volume: 0.9, mute: false, solo: false });
+    }
+  };
+
+  if (notes.length > 0) {
+    scheduleNotes();
+    void dawEngine.init().then(scheduleNotes).catch(() => {});
+  } else {
+    void dawEngine
+      .init()
+      .then(() => {
+        const hasBackingAudio = useDawStore.getState().tracks.some((t) => t.clips.length > 0);
+        if (!hasBackingAudio) {
+          const ref = getScaleAndChordReference(keyScale);
+          const root = NOTE_TO_SEMITONE[ref.root.toUpperCase()] ?? 0;
+          const intervals = SCALE_INTERVALS[ref.mode] ?? SCALE_INTERVALS.minor;
+          const triad = [0, 2, 4].map((deg) => 60 + root + (intervals[deg] ?? 0));
+          for (const midi of triad) {
+            dspHost.triggerSynthNote(targetId, {
+              midi,
+              velocity: 0.65,
+              durationSec: 0.45,
+              wave,
+            });
+          }
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+export function previewDrumsLayer(opts: {
+  trackId?: string;
+  voices: readonly SequencerVoice[];
+  bpm: number;
+  durationSec?: number;
+}): void {
+  const { trackId, voices, bpm, durationSec = 60 } = opts;
+  const targetId = trackId ?? DRAFT_DRUMS_PREVIEW_ID;
+  const stepSec = 60 / Math.max(20, bpm || 120) / BEAT_STEPS;
+  const loopLen = DRUM_STEPS * stepSec;
+  const totalDur = Math.max(4, durationSec);
+  const repeats = Math.min(256, Math.max(1, Math.ceil(totalDur / loopLen)));
+
+  const hits: DrumHitTrigger[] = [];
+  for (let rep = 0; rep < repeats; rep++) {
+    const barBase = rep * loopLen;
+    for (const voice of voices) {
+      if (voice.muted) continue;
+      const name = voice.name.toLowerCase();
+      for (let step = 0; step < voice.steps.length; step++) {
+        if (!voice.steps[step]) continue;
+        hits.push({
+          voice: name,
+          velocity: Math.max(0.05, Math.min(1, voice.velocity[step] ?? 0.85)),
+          startSec: barBase + step * stepSec,
+        });
+      }
+    }
+  }
+
+  const dispatch = () => {
+    if (hits.length > 0) {
+      dspHost.scheduleDrumHits(targetId, hits, true);
+      if (!trackId) {
+        dspHost.setTrackMixer(targetId, { volume: 0.95, mute: false, solo: false });
+      }
+    }
+  };
+
+  void dawEngine.init().then(dispatch).catch(() => {});
+  dispatch();
+}
+
+export function previewCodeLayer(opts: {
+  trackId?: string;
+  code: string;
+  bpm: number;
+}): { ok: boolean; error?: string } {
+  const trimmed = opts.code.trim();
+  if (!trimmed) {
+    void dawEngine.init().catch(() => {});
+    return { ok: true };
+  }
+  const validation = validateStrudelPattern(trimmed);
+  if (!validation.valid) {
+    return { ok: false, error: validation.errors.join(' ') || 'Invalid pattern syntax' };
+  }
+  const targetId = opts.trackId ?? DRAFT_CODE_PREVIEW_ID;
+  void dawEngine
+    .init()
+    .then(() => {
+      dawEngine.scheduleStrudel(targetId, trimmed, opts.bpm);
+      if (!opts.trackId) {
+        dspHost.setTrackMixer(targetId, { volume: 0.9, mute: false, solo: false });
+      }
+    })
+    .catch(() => {});
+  dawEngine.scheduleStrudel(targetId, trimmed, opts.bpm);
+  return { ok: true };
+}
+
+export function clearDraftPreview(previewTrackId: string): void {
+  if (useDawStore.getState().tracks.some((t) => t.id === previewTrackId)) return;
+  dspHost.scheduleSynthNotes(previewTrackId, [], true);
+  dspHost.scheduleDrumHits(previewTrackId, [], true);
+}
 
 export interface PreviewProps {
   toolId: ManualToolId;
