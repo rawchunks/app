@@ -5,7 +5,14 @@
  * Euclidean (k,n,r) rhythms, step weights (@N), replications (!N), and stack() layers.
  */
 
-import type { BipolarPeaks } from './peaks';
+import {
+  CHORD_INTERVALS,
+  FLAT_NOTES,
+  NOTE_TO_SEMITONE,
+  SCALE_INTERVALS,
+  SHARP_NOTES,
+} from '../../audio/theory';
+import { findModifierCalls } from './modify';
 
 export interface StrudelEvent {
   time: number; // 0.0 to 1.0 (normalized cycle time)
@@ -24,10 +31,9 @@ export interface StrudelEvent {
 
 export interface ParsedStrudelPattern {
   events: StrudelEvent[];
-  cycles?: StrudelEvent[][]; // Events per cycle (0 .. cycleCount - 1) for <...> and .slow() progressions
-  cycleCount?: number; // Number of cycles in the full progression (1..16)
-  effectiveBarRate?: number; // Transport bar clock multiplier (1.0 for multi-layer stack(), rateModifier for single expr)
-  rateModifier: number; // Product of sub-expression rate modifiers (kept for backward compatibility)
+  cycles: StrudelEvent[][]; // Events per cycle (0 .. cycleCount - 1) for <...> and .slow() progressions
+  cycleCount: number; // Number of cycles in the full progression (1..16)
+  effectiveBarRate: number; // Transport bar clock multiplier (1.0 for multi-layer stack(), overall rate for single expr)
   isReversed?: boolean;
   isValid?: boolean;
   errors?: string[];
@@ -40,80 +46,6 @@ export interface StrudelValidationResult {
   warnings: string[];
   pattern: ParsedStrudelPattern;
 }
-
-const NOTE_TO_SEMITONE: Record<string, number> = {
-  C: 0,
-  'C#': 1,
-  DB: 1,
-  D: 2,
-  'D#': 3,
-  EB: 3,
-  E: 4,
-  F: 5,
-  'F#': 6,
-  GB: 6,
-  G: 7,
-  'G#': 8,
-  AB: 8,
-  A: 9,
-  'A#': 10,
-  BB: 10,
-  B: 11,
-};
-
-const FLAT_NOTES = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
-const SHARP_NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-
-const SCALE_INTERVALS: Record<string, number[]> = {
-  major: [0, 2, 4, 5, 7, 9, 11],
-  ionian: [0, 2, 4, 5, 7, 9, 11],
-  minor: [0, 2, 3, 5, 7, 8, 10],
-  aeolian: [0, 2, 3, 5, 7, 8, 10],
-  dorian: [0, 2, 3, 5, 7, 9, 10],
-  phrygian: [0, 1, 3, 5, 7, 8, 10],
-  lydian: [0, 2, 4, 6, 7, 9, 11],
-  mixolydian: [0, 2, 4, 5, 7, 9, 10],
-  locrian: [0, 1, 3, 5, 6, 8, 10],
-  harmonicminor: [0, 2, 3, 5, 7, 8, 11],
-  melodicminor: [0, 2, 3, 5, 7, 9, 11],
-  pentatonic: [0, 2, 4, 7, 9],
-  minorpentatonic: [0, 3, 5, 7, 10],
-  blues: [0, 3, 5, 6, 7, 10],
-};
-
-const CHORD_INTERVALS: Record<string, number[]> = {
-  '': [0, 4, 7],
-  maj: [0, 4, 7],
-  M: [0, 4, 7],
-  m: [0, 3, 7],
-  min: [0, 3, 7],
-  '-': [0, 3, 7],
-  dim: [0, 3, 6],
-  aug: [0, 4, 8],
-  sus4: [0, 5, 7],
-  sus: [0, 5, 7],
-  sus2: [0, 2, 7],
-  '5': [0, 7],
-  '6': [0, 4, 7, 9],
-  m6: [0, 3, 7, 9],
-  '7': [0, 4, 7, 10],
-  dom7: [0, 4, 7, 10],
-  maj7: [0, 4, 7, 11],
-  M7: [0, 4, 7, 11],
-  m7: [0, 3, 7, 10],
-  min7: [0, 3, 7, 10],
-  m7b5: [0, 3, 6, 10],
-  dim7: [0, 3, 6, 9],
-  mMaj7: [0, 3, 7, 11],
-  add9: [0, 4, 7, 14],
-  madd9: [0, 3, 7, 14],
-  '9': [0, 4, 7, 10, 14],
-  maj9: [0, 4, 7, 11, 14],
-  m9: [0, 3, 7, 10, 14],
-  min9: [0, 3, 7, 10, 14],
-  '11': [0, 4, 7, 10, 14, 17],
-  m11: [0, 3, 7, 10, 14, 17],
-};
 
 function prefersFlats(rootName: string, modeName = 'minor'): boolean {
   const upper = rootName.toUpperCase();
@@ -225,7 +157,6 @@ function parseScaleSpec(scaleStr?: string): { rootSemi: number; intervals: numbe
  */
 export function expandChordSymbol(token: string, defaultOctave = 3): string[] | null {
   const trimmed = token.trim();
-  // Standard single-note scientific pitch (c0..b6, or lowercase c7/c8)
   if (/^[a-g][#b]?[0-8]$/.test(trimmed)) return null;
   if (/^[A-G][#b]?[0-6]$/.test(trimmed)) return null;
 
@@ -236,8 +167,6 @@ export function expandChordSymbol(token: string, defaultOctave = 3): string[] | 
   const quality = m[2] ?? '';
   const slashBass = m[3];
 
-  // Avoid treating bare single lowercase letters like 'bd', 'sd', 'hh', 'cp' as chords (already guarded by [A-Ga-g][#b]?, and none of bd/sd/hh/cp match that).
-  // However, bare single letter 'c' or 'f' without octave could be written; require either uppercase root OR explicit quality suffix (m, m7, maj7, 7, dim, sus, etc.)
   if (!quality && rootStr === rootStr.toLowerCase()) {
     return null;
   }
@@ -291,22 +220,7 @@ function stripCommentsAndPrefixes(code: string): string {
     i++;
   }
 
-  // Strip Strudel REPL track labels like `$:` or `d1:` at line starts
   return out.replace(/^\s*(?:\$[a-zA-Z0-9_]*|d\d+)\s*:\s*/gm, '');
-}
-
-function parseModifierNumber(expr: string, name: string): number | undefined {
-  const regex = new RegExp(`\\.${name}\\(\\s*([-\\d.]+)\\s*\\)`);
-  const m = expr.match(regex);
-  if (!m) return undefined;
-  const val = parseFloat(m[1]);
-  return Number.isFinite(val) ? val : undefined;
-}
-
-function parseModifierString(expr: string, name: string): string | undefined {
-  const regex = new RegExp(`\\.${name}\\(\\s*["']([^"']+)["']\\s*\\)`);
-  const m = expr.match(regex);
-  return m ? m[1].trim() : undefined;
 }
 
 function gcd(a: number, b: number): number {
@@ -325,16 +239,13 @@ function lcm(a: number, b: number): number {
   return Math.min(16, Math.round((a * b) / gcd(a, b)));
 }
 
-/**
- * Counts the cycle period induced by angle-bracket `<...>` alternations in a mini-notation string.
- */
 function detectAngleBracketCycles(str: string): number {
   let period = 1;
   let i = 0;
   while (i < str.length) {
     if (str[i] === '<') {
       let depth = 1;
-      let start = i + 1;
+      const start = i + 1;
       i++;
       while (i < str.length && depth > 0) {
         if (str[i] === '<') depth++;
@@ -358,9 +269,6 @@ function detectAngleBracketCycles(str: string): number {
   return period;
 }
 
-/**
- * Resolves angle-bracket `<a b c d>` alternation and `a|b` choice tokens for a given `cycleIndex`.
- */
 function resolveCycleAlternations(str: string, cycleIndex: number): string {
   let result = '';
   let i = 0;
@@ -410,12 +318,9 @@ interface SubExpressionPlan {
 const PARSE_CACHE_LIMIT = 64;
 const parsePatternCache = new Map<string, ParsedStrudelPattern>();
 
-const PEAKS_CACHE_LIMIT = 64;
-const strudelPeaksCache = new Map<string, BipolarPeaks>();
-
 export function parseStrudelPattern(code: string): ParsedStrudelPattern {
   if (!code || typeof code !== 'string') {
-    return { events: [], cycles: [[]], cycleCount: 1, effectiveBarRate: 1.0, rateModifier: 1.0, rawCode: code || '' };
+    return { events: [], cycles: [[]], cycleCount: 1, effectiveBarRate: 1.0, rawCode: code || '' };
   }
 
   const cached = parsePatternCache.get(code);
@@ -428,7 +333,7 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
   const subExprs = splitSubExpressions(cleanedCode);
 
   let overallRateModifier = 1.0;
-  const globalReversed = /\.rev\(\)/.test(cleanedCode);
+  const globalReversed = findModifierCalls(cleanedCode, 'rev').length > 0;
   const plans: SubExpressionPlan[] = [];
   let totalCycles = 1;
 
@@ -436,44 +341,47 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
     const trimmed = sub.trim();
     if (!trimmed) continue;
 
-    // Extract rate modifiers (.fast(N), .slow(N), .speed(N)) with non-positive guard
+    const calls = findModifierCalls(trimmed);
     let subRateModifier = 1.0;
+    let gain: number | undefined;
+    let lpf: number | undefined;
+    let hpf: number | undefined;
+    let pan: number | undefined;
+    let room: number | undefined;
+    let delay: number | undefined;
+    let scaleStr: string | undefined;
+    let subReversed = globalReversed;
 
-    const fastMatches = [...trimmed.matchAll(/\.fast\(\s*([-\d.]+)\s*\)/g)];
-    for (const match of fastMatches) {
-      const raw = parseFloat(match[1]);
-      const val = !isNaN(raw) && raw > 0 ? raw : 1.0;
-      subRateModifier *= val;
-    }
-
-    const slowMatches = [...trimmed.matchAll(/\.slow\(\s*([-\d.]+)\s*\)/g)];
-    for (const match of slowMatches) {
-      const raw = parseFloat(match[1]);
-      const val = !isNaN(raw) && raw > 0 ? raw : 1.0;
-      subRateModifier /= val;
-    }
-
-    const speedMatches = [...trimmed.matchAll(/\.speed\(\s*([-\d.]+)\s*\)/g)];
-    for (const match of speedMatches) {
-      const raw = parseFloat(match[1]);
-      const val = !isNaN(raw) && raw > 0 ? raw : 1.0;
-      subRateModifier *= val;
+    for (const call of calls) {
+      if (call.method === 'fast' || call.method === 'speed') {
+        const val = call.numberValue !== null && call.numberValue > 0 ? call.numberValue : 1.0;
+        subRateModifier *= val;
+      } else if (call.method === 'slow') {
+        const val = call.numberValue !== null && call.numberValue > 0 ? call.numberValue : 1.0;
+        subRateModifier /= val;
+      } else if (call.method === 'gain' && gain === undefined && call.numberValue !== null) {
+        gain = call.numberValue;
+      } else if (call.method === 'lpf' && lpf === undefined && call.numberValue !== null) {
+        lpf = call.numberValue;
+      } else if (call.method === 'hpf' && hpf === undefined && call.numberValue !== null) {
+        hpf = call.numberValue;
+      } else if (call.method === 'pan' && pan === undefined && call.numberValue !== null) {
+        pan = call.numberValue;
+      } else if (call.method === 'room' && room === undefined && call.numberValue !== null) {
+        room = call.numberValue;
+      } else if (call.method === 'delay' && delay === undefined && call.numberValue !== null) {
+        delay = call.numberValue;
+      } else if (call.method === 'scale' && scaleStr === undefined && call.stringValue !== null) {
+        scaleStr = call.stringValue;
+      } else if (call.method === 'rev') {
+        subReversed = true;
+      }
     }
 
     subRateModifier = Math.min(16, Math.max(0.125, subRateModifier));
     overallRateModifier = Math.min(16, Math.max(0.125, overallRateModifier * subRateModifier));
-
-    const gain = parseModifierNumber(trimmed, 'gain');
-    const lpf = parseModifierNumber(trimmed, 'lpf');
-    const hpf = parseModifierNumber(trimmed, 'hpf');
-    const pan = parseModifierNumber(trimmed, 'pan');
-    const room = parseModifierNumber(trimmed, 'room');
-    const delay = parseModifierNumber(trimmed, 'delay');
-    const scaleStr = parseModifierString(trimmed, 'scale');
     const scaleSpec = parseScaleSpec(scaleStr);
-    const subReversed = /\.rev\(\)/.test(trimmed) || globalReversed;
 
-    // Extract content inside note("..."), chord("..."), and/or s("...") / .s("...") / .sound("...")
     let patternType: 'sound' | 'note' = 'sound';
     let patternContent = trimmed;
     let synthSound: string | undefined;
@@ -495,7 +403,6 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
       patternType = 'sound';
       patternContent = (sMatch ?? chainedSMatch)![1];
     } else {
-      // Check for unquoted note([c3, e3]) or s([bd, sd])
       const unquotedNote = trimmed.match(/(?:^|[^.a-zA-Z0-9_])(?:note|n|chord)\(\s*([^)]+)\s*\)/);
       const unquotedS = trimmed.match(/(?:^|[^.a-zA-Z0-9_])(?:s|sound)\(\s*([^)]+)\s*\)/);
       if (unquotedNote) {
@@ -512,7 +419,6 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
       }
     }
 
-    // Expand Euclidean notation sound(k,n) or sound(k,n,r)
     patternContent = expandEuclideanRhythms(patternContent);
 
     const exprCycles = detectAngleBracketCycles(patternContent);
@@ -538,7 +444,6 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
     });
   }
 
-  // Re-check slowSpan if there are multiple sub-expressions
   if (plans.length > 1) {
     for (const p of plans) {
       if (p.subRateModifier < 1.0 && p.subRateModifier >= 0.125) {
@@ -555,9 +460,6 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
     const cycleEvents: StrudelEvent[] = [];
 
     for (const plan of plans) {
-      // Determine how this layer maps onto cycle `c`
-      // For single-expression patterns, preserve exact legacy behavior where rateModifier scales the transport clock.
-      // For multi-layer stack() patterns, bake integer .fast(N) repetitions into the bar so layers stay time-aligned!
       const layerFastReps =
         isMultiLayer && plan.subRateModifier > 1.0 && Number.isFinite(plan.subRateModifier)
           ? Math.min(8, Math.max(1, Math.round(plan.subRateModifier)))
@@ -605,7 +507,6 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
     cycles,
     cycleCount: totalCycles,
     effectiveBarRate: isMultiLayer ? 1.0 : overallRateModifier,
-    rateModifier: overallRateModifier,
     isReversed: globalReversed,
     isValid: true,
     rawCode,
@@ -618,10 +519,6 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
   parsePatternCache.set(code, result);
 
   return { ...result };
-}
-
-export function evaluateStrudelPattern(code: string): ParsedStrudelPattern {
-  return parseStrudelPattern(code);
 }
 
 /**
@@ -637,13 +534,12 @@ export function validateStrudelPattern(code: string): StrudelValidationResult {
       valid: false,
       errors,
       warnings,
-      pattern: { events: [], cycles: [[]], cycleCount: 1, effectiveBarRate: 1.0, rateModifier: 1.0, isValid: false, errors, rawCode: code || '' },
+      pattern: { events: [], cycles: [[]], cycleCount: 1, effectiveBarRate: 1.0, isValid: false, errors, rawCode: code || '' },
     };
   }
 
   const cleaned = stripCommentsAndPrefixes(code);
 
-  // Check balanced delimiters outside quotes
   let inSingle = false;
   let inDouble = false;
   let parenDepth = 0;
@@ -673,7 +569,7 @@ export function validateStrudelPattern(code: string): StrudelValidationResult {
   if (angleDepth !== 0) errors.push(`Unbalanced angle brackets <...> (delta: ${angleDepth}).`);
 
   const pattern = parseStrudelPattern(code);
-  const totalEventsAcrossCycles = (pattern.cycles ?? [pattern.events]).reduce((acc, cyc) => acc + cyc.length, 0);
+  const totalEventsAcrossCycles = pattern.cycles.reduce((acc, cyc) => acc + cyc.length, 0);
   if (totalEventsAcrossCycles === 0) {
     errors.push('Pattern produced 0 playable sound or note events.');
   }
@@ -689,11 +585,6 @@ export function validateStrudelPattern(code: string): StrudelValidationResult {
   };
 }
 
-/**
- * Unwraps outer `stack(...)` calls and splits top-level code into sub-expressions
- * separated by comma `,`, newline `\n`, or semicolon `;` while preserving commas
- * inside brackets/parentheses and string quotes.
- */
 function splitSubExpressions(code: string): string[] {
   const trimmed = code.trim();
   if (/^stack\s*\(/i.test(trimmed) && trimmed.endsWith(')')) {
@@ -774,10 +665,6 @@ function splitByTopLevelComma(str: string): string[] {
   return parts;
 }
 
-/**
- * Expands 2-arg and 3-arg Euclidean rhythm notations like `bd(3,8)` or `cp(3,8,2)`
- * or `[c3,eb3,g3](3,8)` into `[bd ~ ~ bd ~ ~ bd ~]`
- */
 function expandEuclideanRhythms(content: string): string {
   return content.replace(
     /(\[[^\]]+\]|[a-zA-Z0-9_#]+)\(\s*(-?\d+)\s*,\s*(-?\d+)(?:\s*,\s*(-?\d+))?\s*\)/g,
@@ -815,13 +702,11 @@ function parseLane(
   const rawTokens = tokenizeMiniNotation(str);
   if (rawTokens.length === 0) return events;
 
-  // Expand step replications `token!N` and parse step weights `token@W`
   const weightedTokens: { token: string; weight: number }[] = [];
   for (const rawTok of rawTokens) {
     let tok = rawTok;
     let weight = 1;
 
-    // Check for !N replication (outside brackets)
     const repMatch = tok.match(/^(\[.*\]|<.*>|[^[\]]+?)!(\d+)$/);
     if (repMatch) {
       const baseTok = repMatch[1];
@@ -832,7 +717,6 @@ function parseLane(
       continue;
     }
 
-    // Check for @W weight/elongation
     const weightMatch = tok.match(/^(\[.*\]|<.*>|[^[\]]+?)@([\d.]+)$/);
     if (weightMatch) {
       tok = weightMatch[1];
@@ -857,19 +741,16 @@ function parseLane(
     const slotEnd = slotStart + slotDuration;
     currentSlotStart = slotEnd;
 
-    // Check for multipliers e.g. *N and slow divisors /N
     let multiplier = 1;
     let content = tok;
     let probGainMultiplier: number | undefined;
 
-    // Strip probability degrade `?` or `?0.5`
     const probMatch = content.match(/^(.*?)\?([\d.]*)$/);
     if (probMatch && probMatch[1]) {
       content = probMatch[1];
       probGainMultiplier = 0.8;
     }
 
-    // Handle slow divisor `/N` on token
     const slowMatch = content.match(/^(.*?)\/([\d.]+)$/);
     if (slowMatch && slowMatch[1]) {
       content = slowMatch[1];
@@ -887,10 +768,8 @@ function parseLane(
       const repStart = slotStart + rep * subStepDuration;
       const repEnd = repStart + subStepDuration;
 
-      // Group [...] or Chord [a,b,c] or Choice [a|b|c]
       if (content.startsWith('[') && content.endsWith(']')) {
         const inner = content.slice(1, -1).trim();
-        // Check for top-level choice `|` inside brackets
         if (inner.includes('|') && !inner.includes(',')) {
           const choices = inner.split('|').map((s) => s.trim()).filter(Boolean);
           if (choices.length > 0) {
@@ -916,7 +795,6 @@ function parseLane(
       } else if (content === '~' || content === '.' || content === 'rest' || content === '_') {
         // Rest (silence)
       } else {
-        // 1. Check standard scientific pitch (e.g. c3, eb4, f#2)
         const isNotePitch = /^[a-gA-G][#b]?\d$/.test(content);
         if (isNotePitch) {
           events.push({
@@ -929,7 +807,6 @@ function parseLane(
           continue;
         }
 
-        // 2. Check chord symbol when in note mode (or explicit chord symbol like Cm7, Fm7, Abmaj7, G7)
         const chordNotes = defaultType === 'note' ? expandChordSymbol(content, 3) : null;
         if (chordNotes && chordNotes.length > 0) {
           for (const chordPitch of chordNotes) {
@@ -944,7 +821,6 @@ function parseLane(
           continue;
         }
 
-        // 3. Check scale degree integer when .scale(...) is active (or in note mode)
         if (defaultType === 'note' && /^-?\d+$/.test(content)) {
           const deg = parseInt(content, 10);
           const spec = scaleSpec ?? { rootSemi: 0, intervals: SCALE_INTERVALS.minor, useFlats: true };
@@ -962,7 +838,6 @@ function parseLane(
           continue;
         }
 
-        // 4. Default sound / sample token (strip sample bank suffix `:0` if present, e.g. `bd:1` -> `bd`)
         const cleanSound = content.split(':')[0].toLowerCase();
         events.push({
           time: repStart,
@@ -1021,92 +896,4 @@ function tokenizeMiniNotation(str: string): string[] {
   }
 
   return tokens;
-}
-
-/**
- * Synthesizes real bipolar waveform peaks directly from a parsed Strudel pattern
- * so live-coding tracks display an accurate acoustic envelope instead of a mock hash.
- */
-export function synthesizeStrudelBipolarPeaks(code: string, bins = 512, bpm = 120): BipolarPeaks {
-  const count = Math.max(16, Math.floor(bins));
-  const safeBpm = Math.max(30, bpm || 120);
-  const cacheKey = `${count}:${safeBpm}:${code || ''}`;
-  const cached = strudelPeaksCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-
-  const mins = new Float32Array(count);
-  const maxs = new Float32Array(count);
-  const rms = new Float32Array(count);
-  const low = new Float32Array(count);
-  const mid = new Float32Array(count);
-  const high = new Float32Array(count);
-
-  const parsed = parseStrudelPattern(code);
-  const rate = Math.max(0.125, parsed.effectiveBarRate ?? parsed.rateModifier ?? 1.0);
-  const patternCycles = parsed.cycles && parsed.cycles.length > 0 ? parsed.cycles : [parsed.events];
-  const hasAnyEvents = patternCycles.some((cyc) => cyc.length > 0);
-  const duration = ((60 / safeBpm) * 4) / rate;
-  if (!hasAnyEvents) {
-    const emptyResult = { mins, maxs, rms, low, mid, high, bins: count, duration };
-    if (strudelPeaksCache.size >= PEAKS_CACHE_LIMIT) {
-      const oldestKey = strudelPeaksCache.keys().next().value;
-      if (oldestKey !== undefined) strudelPeaksCache.delete(oldestKey);
-    }
-    strudelPeaksCache.set(cacheKey, emptyResult);
-    return emptyResult;
-  }
-
-  const cycles = Math.max(patternCycles.length, Math.min(8, Math.round(rate * 2)));
-  const freqFactor = Math.max(0.5, Math.min(2.5, safeBpm / 120));
-
-  for (let c = 0; c < cycles; c++) {
-    const cycleEvents = patternCycles[c % patternCycles.length];
-    for (const ev of cycleEvents) {
-      const startNorm = (c + ev.time) / cycles;
-      const durNorm = Math.max(1 / count, ev.duration / cycles);
-      if (startNorm >= 1) continue;
-
-      const startBin = Math.max(0, Math.floor(startNorm * count));
-      const endBin = Math.min(count - 1, Math.ceil((startNorm + durNorm) * count));
-      const span = Math.max(1, endBin - startBin + 1);
-      const baseGain = Math.min(1.0, Math.max(0.15, ev.gain ?? 0.85));
-
-      const isKick = ev.value.includes('bd') || ev.value.includes('kick');
-      const isSnare = ev.value.includes('sd') || ev.value.includes('snare') || ev.value.includes('cp');
-      const isHat = ev.value.includes('hh') || ev.value.includes('hat') || ev.value.includes('oh') || ev.value.includes('ride');
-      const decayRate = isKick ? 5.5 : isSnare ? 4.5 : isHat ? 9.0 : 2.8;
-      const bandLow = isKick ? 0.8 : isSnare ? 0.2 : isHat ? 0.05 : 0.3;
-      const bandMid = isKick ? 0.15 : isSnare ? 0.55 : isHat ? 0.2 : 0.5;
-      const bandHigh = isKick ? 0.05 : isSnare ? 0.25 : isHat ? 0.75 : 0.2;
-
-      for (let b = startBin; b <= endBin; b++) {
-        const localT = (b - startBin) / span;
-        const attack = Math.min(1, localT * 14);
-        const decay = Math.exp(-decayRate * localT * freqFactor);
-        const harmonic = 0.78 + 0.22 * Math.sin((b - startBin) * (ev.type === 'note' ? 1.7 : 2.9));
-        const amp = Math.min(1, baseGain * attack * decay * harmonic);
-        const asym = isKick ? 1.08 : isSnare ? 0.96 : 1.0;
-
-        const pos = Math.min(1, amp * asym);
-        const neg = -Math.min(1, amp * (2 - asym));
-        if (pos > maxs[b]) maxs[b] = pos;
-        if (neg < mins[b]) mins[b] = neg;
-        const energy = Math.min(1, amp * 0.72);
-        if (energy > rms[b]) rms[b] = energy;
-        low[b] = Math.max(low[b], bandLow);
-        mid[b] = Math.max(mid[b], bandMid);
-        high[b] = Math.max(high[b], bandHigh);
-      }
-    }
-  }
-
-  const result = { mins, maxs, rms, low, mid, high, bins: count, duration };
-  if (strudelPeaksCache.size >= PEAKS_CACHE_LIMIT) {
-    const oldestKey = strudelPeaksCache.keys().next().value;
-    if (oldestKey !== undefined) strudelPeaksCache.delete(oldestKey);
-  }
-  strudelPeaksCache.set(cacheKey, result);
-  return result;
 }

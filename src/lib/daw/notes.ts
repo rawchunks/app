@@ -1,5 +1,5 @@
-import type { DAWTrack } from './store';
-import { parseStrudelPattern } from './strudel';
+import type { DAWTrack } from './types';
+import { parseStrudelPattern } from './strudel/parse';
 
 export const BEAT_STEPS = 4;
 export const DRUM_STEPS = 16;
@@ -36,9 +36,9 @@ export function sequence(
   }
   if (track.type === 'strudel') {
     const parsed = parseStrudelPattern(track.strudelCode || '');
-    const rate = Math.max(0.125, parsed.effectiveBarRate ?? parsed.rateModifier ?? 1.0);
+    const rate = Math.max(0.125, parsed.effectiveBarRate || 1.0);
     const barDuration = (DRUM_STEPS * step) / rate;
-    const patternCycles = parsed.cycles && parsed.cycles.length > 0 ? parsed.cycles : [parsed.events];
+    const patternCycles = parsed.cycles.length > 0 ? parsed.cycles : [parsed.events];
     const numCycles = Math.max(1, patternCycles.length);
     const allCycleEvents = patternCycles.flatMap((cyc, cIdx) =>
       cyc.map((ev) => ({ ...ev, absStart: (cIdx + ev.time) * barDuration, absDuration: Math.max(step * 0.25, ev.duration * barDuration) }))
@@ -69,4 +69,3 @@ export function sequence(
     }] : [])),
   };
 }
-
