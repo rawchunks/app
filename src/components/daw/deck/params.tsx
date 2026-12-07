@@ -272,13 +272,48 @@ export const ParamsModal: React.FC<ParamsProps> = ({
       .filter(Boolean);
   }, [parameters.trackClasses, activeCompletePreset?.classes]);
 
-  const activeQualityLabel =
-    qualityOptions.find((q) => q.id === selectedQuality)?.label ?? selectedQuality;
+  const qualityTier = (
+    parameters.qualityTier === 'fast' ||
+    parameters.qualityTier === 'studio' ||
+    parameters.qualityTier === 'master'
+      ? parameters.qualityTier
+      : selectedQuality === 'turbo'
+        ? 'fast'
+        : 'studio'
+  ) as 'fast' | 'studio' | 'master';
+  const separatorMode = String(parameters.separatorMode || 'pro-vocals');
+  const batchSize = Math.max(1, Math.min(4, Math.round(Number(parameters.batchSize) || 2)));
+  const morphVal = Number.isFinite(Number(parameters.flowEditNMax))
+    ? Math.max(0, Math.min(1, Number(parameters.flowEditNMax)))
+    : 0.25;
+  const varianceVal = Number.isFinite(Number(parameters.retakeVariance))
+    ? Math.max(0, Math.min(1, Number(parameters.retakeVariance)))
+    : 0.5;
+
+  const handleSelectQualityTier = (tier: 'fast' | 'studio' | 'master') => {
+    onParametersChange({ ...parameters, qualityTier: tier });
+    if (qualityOptions.length > 0) {
+      const hasTurbo = qualityOptions.some((q) => q.id === 'turbo');
+      const hasSft = qualityOptions.some((q) => q.id === 'sft');
+      const hasBase = qualityOptions.some((q) => q.id === 'base');
+      if (tier === 'fast' && hasTurbo) onQualityChange('turbo');
+      else if (tier === 'master' && hasSft) onQualityChange('sft');
+      else if (hasBase) onQualityChange('base');
+      else onQualityChange(qualityOptions[0].id);
+    }
+  };
+
+  const guideAnchor =
+    task === 'lego'
+      ? 'ai.layer-parameters'
+      : task === 'complete'
+        ? 'ai.accompany-parameters'
+        : `ai.${task}-parameters`;
 
   return (
     <Modal
       guideOwner="ai"
-      guideAnchor={`ai.${task}-parameters`}
+      guideAnchor={guideAnchor}
       isOpen={isOpen}
       onClose={onClose}
       title={`AI STUDIO PARAMETERS // ${taskLabel(task).toUpperCase()}`}
@@ -731,26 +766,92 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </div>
         )}
 
-        {qualityOptions.length > 1 && (
-          <div className="toolbox-param-section">
-            <div className="toolbox-param-section-head">
-              <span className="daw-field-label">SYNTHESIS QUALITY</span>
-              <span className="toolbox-param-readout-tag">{activeQualityLabel.toUpperCase()}</span>
-            </div>
-            <div className="toolbox-param-chip-list">
-              {qualityOptions.map((q) => (
-                <button
-                  key={q.id}
-                  type="button"
-                  className={`toolbox-param-chip ${selectedQuality === q.id ? 'active' : ''}`}
-                  onClick={() => onQualityChange(q.id)}
-                >
-                  {q.label}
-                </button>
-              ))}
-            </div>
+        <div className="toolbox-param-section">
+          <div className="toolbox-param-section-head">
+            <span className="daw-field-label">QUALITY &amp; SEPARATOR</span>
+            <span className="toolbox-param-readout-tag">
+              {qualityTier.toUpperCase()} · {batchSize} TAKE{batchSize > 1 ? 'S' : ''}
+            </span>
           </div>
-        )}
+          <div className="toolbox-param-chip-list">
+            {(
+              [
+                { id: 'fast', label: 'FAST' },
+                { id: 'studio', label: 'STUDIO' },
+                { id: 'master', label: 'MASTER' },
+              ] as const
+            ).map((tier) => (
+              <button
+                key={tier.id}
+                type="button"
+                className={`toolbox-param-chip ${qualityTier === tier.id ? 'active' : ''}`}
+                onClick={() => handleSelectQualityTier(tier.id)}
+              >
+                {tier.label}
+              </button>
+            ))}
+          </div>
+          <div className="toolbox-param-chip-list">
+            {(
+              [
+                { id: 'pro-vocals', model: 'bs_roformer', label: 'PRO VOCALS' },
+                { id: 'hybrid', model: 'hybrid', label: 'HYBRID' },
+                { id: 'standard', model: 'htdemucs', label: 'STANDARD' },
+              ] as const
+            ).map((sep) => (
+              <button
+                key={sep.id}
+                type="button"
+                className={`toolbox-param-chip ${separatorMode === sep.id ? 'active' : ''}`}
+                onClick={() =>
+                  onParametersChange({
+                    ...parameters,
+                    separatorMode: sep.id,
+                    separatorModel: sep.model,
+                  })
+                }
+              >
+                {sep.label}
+              </button>
+            ))}
+            {[1, 2, 3, 4].map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={`toolbox-param-chip ${batchSize === n ? 'active' : ''}`}
+                onClick={() => onParametersChange({ ...parameters, batchSize: n })}
+              >
+                {n} TAKE{n > 1 ? 'S' : ''}
+              </button>
+            ))}
+          </div>
+          <div className="toolbox-param-slider-row">
+            <span className="daw-field-label">MORPH {Math.round(morphVal * 100)}%</span>
+            <Slider
+              min={0}
+              max={1}
+              step={0.01}
+              value={morphVal}
+              defaultValue={0.25}
+              onChange={(val) =>
+                onParametersChange({ ...parameters, flowEditNMax: Number(val.toFixed(2)) })
+              }
+            />
+          </div>
+          <div className="toolbox-param-slider-row">
+            <span className="daw-field-label">VARIANCE {Math.round(varianceVal * 100)}%</span>
+            <Slider
+              min={0}
+              max={1}
+              step={0.01}
+              value={varianceVal}
+              defaultValue={0.5}
+              onChange={(val) =>
+                onParametersChange({ ...parameters, retakeVariance: Number(val.toFixed(2)) })
+              }
+            />
+          </div>
+        </div>
 
         <div className="toolbox-param-modal-footer">
           <Button variant="ghost" size="sm" onClick={onClose}>
