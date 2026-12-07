@@ -1,3 +1,6 @@
+import { getMusicalTypingTarget, isMusicalTypingReservedKey } from './keymap';
+import type { TypingTarget } from './types';
+
 export interface ShortcutItem {
   keys: string;
   label: string;
@@ -129,6 +132,7 @@ export function isTextInputTarget(target: EventTarget | null): boolean {
 export function dispatchDawShortcut(
   e: KeyboardEvent,
   handlers: DawShortcutHandlers,
+  typingTarget?: TypingTarget,
 ): boolean {
   if (e.defaultPrevented || e.isComposing) return false;
   const el = e.target as HTMLElement | null;
@@ -138,6 +142,7 @@ export function dispatchDawShortcut(
   const mod = e.metaKey || e.ctrlKey;
   const key = e.key;
   const lower = key.toLowerCase();
+  const activeTyping = typingTarget !== undefined ? typingTarget : getMusicalTypingTarget();
 
   // Shortcuts help toggle works unless another modal is open (handled by Escape inside modal)
   if ((key === '?' && !mod && !e.altKey) || (mod && !e.altKey && (key === '/' || e.code === 'Slash'))) {
@@ -240,6 +245,12 @@ export function dispatchDawShortcut(
 
   if (e.altKey || mod) return false;
 
+  // Musical typing collision guard: NEVER hijack S/L/R/M/←/→ or QWERTY instrument keys
+  // while Keys or Drums musical typing is active!
+  if (activeTyping && isMusicalTypingReservedKey(key, activeTyping)) {
+    return false;
+  }
+
   // Don't hijack navigation inside open menus / listboxes / sliders
   const inMenu = Boolean(el?.closest?.('[role="menu"], [role="listbox"]'));
   if (inMenu) return false;
@@ -274,7 +285,7 @@ export function dispatchDawShortcut(
     return true;
   }
 
-  if (lower === 'l') {
+  if (lower === 'l' && !e.shiftKey) {
     e.preventDefault();
     handlers.onToggleLoop();
     return true;
@@ -286,19 +297,19 @@ export function dispatchDawShortcut(
     return true;
   }
 
-  if (lower === 'm') {
+  if (lower === 'm' && !e.shiftKey) {
     e.preventDefault();
     handlers.onToggleMute();
     return true;
   }
 
-  if (lower === 's') {
+  if (lower === 's' && !e.shiftKey) {
     e.preventDefault();
     handlers.onToggleSolo();
     return true;
   }
 
-  if (lower === 'r') {
+  if (lower === 'r' && !e.shiftKey) {
     if (handlers.hasSelection()) {
       e.preventDefault();
       handlers.onEditSection();

@@ -1,4 +1,46 @@
 import { SHARP_NOTES as CHROMATIC_NOTES } from '../audio/theory';
+import type { TypingTarget } from './types';
+
+let activeMusicalTypingTarget: TypingTarget = null;
+const typingListeners = new Set<(target: TypingTarget) => void>();
+
+export function getMusicalTypingTarget(): TypingTarget {
+  return activeMusicalTypingTarget;
+}
+
+export function setMusicalTypingTargetGlobal(target: TypingTarget): void {
+  if (activeMusicalTypingTarget === target) return;
+  activeMusicalTypingTarget = target;
+  for (const listener of typingListeners) {
+    try {
+      listener(target);
+    } catch {}
+  }
+}
+
+export function onMusicalTypingTargetChange(listener: (target: TypingTarget) => void): () => void {
+  typingListeners.add(listener);
+  return () => {
+    typingListeners.delete(listener);
+  };
+}
+
+/**
+ * Keys owned by musical typing when active so global shortcuts never hijack them.
+ */
+export function isMusicalTypingReservedKey(key: string, target: TypingTarget): boolean {
+  if (!target) return false;
+  if (key === 'ArrowLeft' || key === 'ArrowRight') return true;
+  const lower = key.toLowerCase();
+  if (target === 'keys') {
+    if (lower === 'z' || lower === 'x' || lower === 'c' || lower === 'v') return true;
+    return QWERTY_PIANO_KEYMAP.some((m) => m.key === lower);
+  }
+  if (target === 'drums') {
+    return QWERTY_DRUM_KEYMAP.some((m) => m.keys.includes(lower));
+  }
+  return false;
+}
 
 /**
  * Standard Ableton Live / Logic Pro Chromatic Computer Keyboard Layout (18 semitones)

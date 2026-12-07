@@ -3,6 +3,7 @@ import {
   QWERTY_DRUM_KEYMAP,
   QWERTY_PIANO_KEYMAP,
   semitoneOffsetToPitch,
+  setMusicalTypingTargetGlobal,
 } from '@/lib/daw/keymap';
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -50,6 +51,8 @@ export function usePianoMusicalTyping({
       setHeldPitches((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
+
+    setMusicalTypingTargetGlobal('keys');
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || (e.target as HTMLElement)?.closest('[data-guide-navigation]')) return;
@@ -119,11 +122,12 @@ export function usePianoMusicalTyping({
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    window.addEventListener('keyup', handleKeyUp, { capture: true });
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+      window.removeEventListener('keyup', handleKeyUp, { capture: true });
+      setMusicalTypingTargetGlobal(null);
     };
   }, [
     enabled,
@@ -164,6 +168,8 @@ export function useDrumMusicalTyping({
       setHeldVoices((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
+
+    setMusicalTypingTargetGlobal('drums');
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || (e.target as HTMLElement)?.closest('[data-guide-navigation]')) return;
@@ -210,11 +216,12 @@ export function useDrumMusicalTyping({
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    window.addEventListener('keyup', handleKeyUp, { capture: true });
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+      window.removeEventListener('keyup', handleKeyUp, { capture: true });
+      setMusicalTypingTargetGlobal(null);
     };
   }, [enabled, setStepCursor, maxSteps, recordEnabled]);
 
