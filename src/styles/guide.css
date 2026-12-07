@@ -1,228 +1,213 @@
-/* ==========================================================================
-   Interactive Spotlight Guide (GuideTour) — Native Rawchunks Terminal Theme
-   ========================================================================== */
+@layer features {
+  /* ==========================================================================
+     INTERACTIVE SPOTLIGHT GUIDE (GuideTour)
+     ========================================================================== */
+  .guide-spotlight-ring {
+    position: fixed;
+    z-index: var(--z-guide-ring);
+    pointer-events: none;
+    border: 1.5px solid var(--primary);
+    border-radius: 4px;
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--primary) 18%, transparent),
+      0 0 18px color-mix(in srgb, var(--primary) 34%, transparent);
+  }
 
-.guide-spotlight-ring {
-  position: fixed;
-  z-index: var(--z-guide-ring);
-  pointer-events: none;
-  border: 1.5px solid var(--primary);
-  border-radius: 4px;
-  box-shadow:
-    0 0 0 2px color-mix(in srgb, var(--primary) 18%, transparent),
-    0 0 18px color-mix(in srgb, var(--primary) 34%, transparent);
-}
-
-.guide-card {
-  position: fixed;
-  z-index: var(--z-guide-card);
-  pointer-events: auto;
-  font-family: var(--font-family);
-  background: var(--surface);
-  border: 1px solid var(--primary);
-  border-radius: 4px;
-  padding: 14px 16px 12px;
-  color: var(--text);
-  box-shadow:
-    0 18px 48px rgba(0, 0, 0, 0.92),
-    var(--glow-primary);
-}
-
-.guide-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.guide-flow-label {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.guide-close-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 3px;
-  border: 1px solid var(--border-bright);
-  background: var(--surface-alt);
-  color: var(--text-dim);
-  cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
-  flex-shrink: 0;
-}
-
-.guide-close-btn:hover {
-  color: var(--primary);
-  background: rgba(0, 255, 65, 0.1);
-  border-color: var(--primary);
-}
-
-.guide-card-title {
-  margin: 0 0 6px;
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  color: var(--text);
-  line-height: 1.3;
-}
-
-.guide-card-desc {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-dim);
-}
-
-.guide-card-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-
-.guide-step-counter {
-  font-size: 12px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
-}
-
-.guide-nav-btns {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.guide-skip-btn {
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--text-secondary);
-  font-family: var(--font-family);
-  font-size: 12px;
-  font-weight: 700;
-  padding: 5px 8px;
-  border-radius: 3px;
-  cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
-}
-
-.guide-skip-btn:hover {
-  color: var(--text);
-  background: var(--surface-alt);
-  border-color: var(--border-bright);
-}
-
-.guide-arrow-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 3px;
-  border: 1px solid var(--border-bright);
-  background: var(--surface-alt);
-  color: var(--text);
-  cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
-}
-
-.guide-arrow-btn:hover:not(:disabled) {
-  background: rgba(0, 255, 65, 0.1);
-  border-color: var(--primary);
-  color: var(--primary);
-}
-
-.guide-arrow-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.guide-next-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 3px;
-  border: 1px solid var(--primary);
-  background: var(--primary);
-  color: #000000;
-  font-family: var(--font-family);
-  font-size: 12px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  cursor: pointer;
-  transition: filter 0.15s ease, box-shadow 0.15s ease;
-}
-
-.guide-next-btn:hover {
-  filter: brightness(1.08);
-  box-shadow: var(--glow-primary);
-}
-
-.guide-control-group {
-  display: inline-flex;
-  gap: 4px;
-}
-
-[data-guide-overlay-host] {
-  pointer-events: none;
-}
-
-.account-sheet-guides {
-  flex-wrap: wrap;
-}
-
-@media (max-width: 900px) {
   .guide-card {
-    padding: 12px 14px 10px;
+    position: fixed;
+    z-index: var(--z-guide-card);
+    pointer-events: auto;
+    font-family: var(--font-family);
+    background: var(--surface);
+    border: 1px solid var(--primary);
+    border-radius: 4px;
+    padding: 14px 16px 12px;
+    color: var(--text);
+    box-shadow:
+      0 18px 48px rgba(0, 0, 0, 0.92),
+      var(--glow-primary);
+  }
+
+  .guide-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .guide-flow-label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--accent);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .guide-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 3px;
+    border: 1px solid var(--border-bright);
+    background: var(--surface-alt);
+    color: var(--text-dim);
+    cursor: pointer;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+    flex-shrink: 0;
+  }
+
+  .guide-close-btn:hover {
+    color: var(--primary);
+    background: rgba(0, 255, 65, 0.1);
+    border-color: var(--primary);
   }
 
   .guide-card-title {
-    font-size: 13.5px;
+    margin: 0 0 6px;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--text);
+    line-height: 1.3;
   }
 
   .guide-card-desc {
-    font-size: 12px;
-  }
-}
-
-@media (pointer: coarse) {
-  .guide-close-btn,
-  .guide-arrow-btn {
-    min-width: 44px;
-    min-height: 44px;
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-dim);
   }
 
-  .guide-next-btn,
+  .guide-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  .guide-step-counter {
+    font-size: var(--font-xs);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+  }
+
+  .guide-nav-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .guide-skip-btn {
-    min-height: 44px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-family);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    padding: 5px 8px;
+    border-radius: 3px;
+    cursor: pointer;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
   }
-}
 
-/* Let inline tool controls scroll into view during short-screen walkthroughs. */
-@media (max-width: 960px) and (max-height: 500px) {
-  body:has(.guide-card:is([data-guide-step^="X"], [data-guide-step^="Q"], [data-guide-step^="T"], [data-guide-step="H3"], [data-guide-step="E5"])) .editor-board-wrapper {
-    overflow-y: auto;
+  .guide-skip-btn:hover {
+    color: var(--text);
+    background: var(--surface-alt);
+    border-color: var(--border-bright);
   }
 
-  body:has(.guide-card:is([data-guide-step^="X"], [data-guide-step^="Q"], [data-guide-step^="T"], [data-guide-step="H3"], [data-guide-step="E5"])) .editor-board-wrapper > .board-container {
-    flex: 0 0 auto;
-    min-height: 480px;
+  .guide-arrow-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 3px;
+    border: 1px solid var(--border-bright);
+    background: var(--surface-alt);
+    color: var(--text);
+    cursor: pointer;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .guide-arrow-btn:hover:not(:disabled) {
+    background: rgba(0, 255, 65, 0.1);
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .guide-arrow-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .guide-next-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 3px;
+    border: 1px solid var(--primary);
+    background: var(--primary);
+    color: var(--bg);
+    font-family: var(--font-family);
+    font-size: var(--font-xs);
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: filter 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .guide-next-btn:hover {
+    filter: brightness(1.08);
+    box-shadow: var(--glow-primary);
+  }
+
+  .guide-control-group {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  [data-guide-overlay-host] {
+    pointer-events: none;
+  }
+
+  @media (max-width: 900px) {
+    .guide-card {
+      padding: 12px 14px 10px;
+    }
+
+    .guide-card-title {
+      font-size: 13.5px;
+    }
+
+    .guide-card-desc {
+      font-size: var(--font-xs);
+    }
+  }
+
+  @media (pointer: coarse) {
+    .guide-close-btn,
+    .guide-arrow-btn {
+      min-width: 44px;
+      min-height: 44px;
+    }
+
+    .guide-next-btn,
+    .guide-skip-btn {
+      min-height: 44px;
+    }
   }
 }

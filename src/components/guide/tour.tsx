@@ -2,16 +2,16 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
-import { api } from '@/lib/api';
-import { readCachedGuides, readCachedGuidesWithTimestamp, writeCachedGuides } from '@/lib/cache';
+import { api } from '@/lib/api/client';
+import { readCachedGuides, readCachedGuidesWithTimestamp, writeCachedGuides } from '@/lib/storage/catalog';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useDisclaimerConsent } from '@/hooks/use-disclaimer';
-import { ownEscape } from '@/hooks/dismissal';
-import { GUIDE_FLOWS, type GuideFlowId, type GuidePageId, type GuideStep } from './steps';
-import { GuideRegistry, anchor, visibleRect, focusAnchor, type Preparation } from './registry';
+import { ownEscape } from '@/lib/dom/escape';
+import { GUIDE_FLOWS } from './steps';
+import { GuideRegistry, anchor, visibleRect, focusAnchor } from './registry';
+import type { GuideFlowId, GuidePageId, GuideStep, Preparation } from './types';
 import { RegistryContext } from './owners';
 import { guideSeen, normalizeGuides, setGuideStatus } from './status';
-import '../../styles/guide.css';
 
 interface StartOptions { entity?: string; initialStep?: number; guestOnly?: boolean }
 interface GuideContextValue {
