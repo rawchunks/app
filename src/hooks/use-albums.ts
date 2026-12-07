@@ -1,6 +1,8 @@
 import { useQuery, type QueryClient } from '@tanstack/react-query';
-import { api } from '../lib/api';
-import { canonicalAddress, readTimedCache, writeTimedCache } from '../lib/cache';
+import { albumsApi } from '../lib/api/collections';
+import { keys } from '../lib/api/keys';
+import { canonical } from '../lib/address';
+import { readTimed, writeTimed } from '../lib/storage/quota';
 import type { Album, AlbumReleaseConfig, Song } from '../lib/schema';
 
 export function getSongAlbumIds(song: Song, albums?: Album[]): string[] {
@@ -90,54 +92,41 @@ export function resolveSongAlbumSummary(
 
 export function invalidateAlbumRelatedCaches(queryClient: QueryClient): Promise<void[]> {
   return Promise.all([
-    queryClient.invalidateQueries({ queryKey: ['albums'] }),
-    queryClient.invalidateQueries({ queryKey: ['songs', 'public'] }),
-    queryClient.invalidateQueries({ queryKey: ['market', 'folds'] }),
+    queryClient.invalidateQueries({ queryKey: keys.albums.all }),
+    queryClient.invalidateQueries({ queryKey: keys.songs.public }),
+    queryClient.invalidateQueries({ queryKey: keys.market.all }),
     queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] }),
   ]);
 }
 
 export function usePublicAlbums() {
-  const cached = readTimedCache<Album[]>('albums:public');
+  const cached = readTimed<Album[]>('albums:public');
   return useQuery({
-    queryKey: ['albums', 'public'],
+    queryKey: keys.albums.public,
     initialData: () => cached?.data,
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Album[]> => {
-      try {
-        const response = await api.fetch('/api/albums?public=true', { signal });
-        if (!response.ok) return [];
-        const albums = await response.json();
-        const list = Array.isArray(albums) ? albums : [];
-        writeTimedCache('albums:public', list);
-        return list;
-      } catch {
-        return [];
-      }
+      const list = await albumsApi.listPublic('public=true', signal);
+      if (list.length > 0) writeTimed('albums:public', list);
+      return list;
     },
     staleTime: 60_000,
   });
 }
 
 export function useCreatorAlbums(creatorAddress?: string | null) {
-  const addr = canonicalAddress(creatorAddress);
+  const addr = canonical(creatorAddress);
   const cacheKey = addr ? `albums:creator:${addr}` : '';
-  const cached = cacheKey ? readTimedCache<Album[]>(cacheKey) : null;
+  const cached = cacheKey ? readTimed<Album[]>(cacheKey) : null;
   return useQuery({
-    queryKey: ['albums', 'creator', addr],
+    queryKey: keys.albums.creator(addr),
     enabled: Boolean(addr),
     initialData: () => cached?.data,
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Album[]> => {
       if (!addr) return [];
-      const response = await api.fetch(`/api/albums?creator=${encodeURIComponent(addr)}`, {
-        signal,
-        headers: { 'x-user-address': addr },
-      });
-      if (!response.ok) return [];
-      const albums = await response.json();
-      const list = Array.isArray(albums) ? albums : [];
-      if (cacheKey) writeTimedCache(cacheKey, list);
+      const list = await albumsApi.listCreator(addr, signal);
+      if (cacheKey) writeTimed(cacheKey, list);
       return list;
     },
     staleTime: 60_000,
@@ -145,24 +134,19 @@ export function useCreatorAlbums(creatorAddress?: string | null) {
 }
 
 export function useAlbumDetail(albumId?: string | null, userAddress?: string | null) {
-  const addr = canonicalAddress(userAddress);
+  const addr = canonical(userAddress);
   return useQuery({
-    queryKey: ['albums', 'detail', albumId, addr || 'public'],
+    queryKey: keys.albums.detail(albumId, addr),
     enabled: Boolean(albumId),
     queryFn: async ({ signal }): Promise<Album | null> => {
       if (!albumId) return null;
-      const response = await api.fetch(`/api/albums/${encodeURIComponent(albumId)}`, {
-        signal,
-        ...(addr ? { userAddress: addr, headers: { 'x-user-address': addr } } : {}),
-      });
-      if (!response.ok) return null;
-      return (await response.json()) as Album;
+      return albumsApi.get(albumId, addr || undefined, signal);
     },
     staleTime: 60_000,
   });
 }
 
-export async function createAlbumApi(
+export function createAlbumApi(
   data: {
     title: string;
     creator: string;
@@ -176,23 +160,10 @@ export async function createAlbumApi(
   },
   userAddress?: string,
 ): Promise<Album> {
-  const effectiveUser = userAddress || data.creator;
-  const res = await api.fetch('/api/albums', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(effectiveUser ? { 'x-user-address': effectiveUser } : {}),
-    },
-    body: JSON.stringify(data),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to create album');
-  }
-  return await res.json();
+  return albumsApi.create(data, userAddress || data.creator);
 }
 
-export async function updateAlbumApi(
+export function updateAlbumApi(
   id: string,
   updates: {
     title?: string;
@@ -206,32 +177,11 @@ export async function updateAlbumApi(
   },
   userAddress?: string,
 ): Promise<Album> {
-  const res = await api.fetch(`/api/albums/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(userAddress ? { 'x-user-address': userAddress } : {}),
-    },
-    body: JSON.stringify(updates),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to update album');
-  }
-  return await res.json();
+  return albumsApi.update(id, updates, userAddress);
 }
 
-export async function deleteAlbumApi(id: string, userAddress?: string): Promise<void> {
-  const res = await api.fetch(`/api/albums/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-    headers: {
-      ...(userAddress ? { 'x-user-address': userAddress } : {}),
-    },
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to delete album');
-  }
+export function deleteAlbumApi(id: string, userAddress?: string): Promise<void> {
+  return albumsApi.remove(id, userAddress);
 }
 
 export async function addSongToAlbumApi(
@@ -240,18 +190,12 @@ export async function addSongToAlbumApi(
   userAddress?: string,
   position?: number,
 ): Promise<void> {
-  const res = await api.fetch(`/api/albums/${encodeURIComponent(albumId)}/songs`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(userAddress ? { 'x-user-address': userAddress } : {}),
-    },
-    body: JSON.stringify(position !== undefined ? { songId, position } : { songId }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to add song to album');
-  }
+  await albumsApi.addSong<void>(
+    albumId,
+    songId,
+    userAddress,
+    position !== undefined ? { position } : undefined,
+  );
 }
 
 export async function removeSongFromAlbumApi(
@@ -259,40 +203,13 @@ export async function removeSongFromAlbumApi(
   songId: string,
   userAddress?: string,
 ): Promise<void> {
-  const res = await api.fetch(
-    `/api/albums/${encodeURIComponent(albumId)}/songs/${encodeURIComponent(songId)}`,
-    {
-      method: 'DELETE',
-      headers: {
-        ...(userAddress ? { 'x-user-address': userAddress } : {}),
-      },
-    },
-  );
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to remove song from album');
-  }
+  await albumsApi.removeSong<void>(albumId, songId, userAddress);
 }
 
-export async function reorderAlbumSongsApi(
+export function reorderAlbumSongsApi(
   albumId: string,
   songIds: string[],
   userAddress?: string,
 ): Promise<{ success: boolean; albumId: string; song_ids: string[] }> {
-  const res = await api.fetch(`/api/albums/${encodeURIComponent(albumId)}/songs/order`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(userAddress ? { 'x-user-address': userAddress } : {}),
-    },
-    body: JSON.stringify({
-      ...(userAddress ? { userAddress } : {}),
-      songIds,
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to reorder album tracks');
-  }
-  return await res.json();
+  return albumsApi.reorderSongs(albumId, songIds, userAddress);
 }

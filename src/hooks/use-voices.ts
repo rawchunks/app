@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { isVoice, readVoicesWithTimestamp, writeVoices } from '@/lib/cache';
+import { emitPayment } from '@/lib/bus';
+import { isVoice, readVoicesWithTimestamp, writeVoices } from '@/lib/storage/catalog';
 import type { Voice } from '@/lib/schema';
-import { api, watch } from '@/lib/api';
+import { api } from '@/lib/api/client';
+import { watch } from '@/lib/api/stream';
 
 function identity(address: string): string {
   return /^0x[0-9a-f]{40}$/i.test(address) ? address.toLowerCase() : address;
@@ -103,10 +105,8 @@ function observe(client: QueryClient, address: string, listener: (message: strin
             writeVoices(next, address);
             return next;
           });
-          if (finishedExtraction && typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('rawchunks:session-payment', {
-              detail: { status: updated.status === 'error' ? 'aborted' : 'settled' },
-            }));
+          if (finishedExtraction) {
+            emitPayment({ status: updated.status === 'error' ? 'aborted' : 'settled' });
           }
           notifyListeners();
           return !pending(updated);
