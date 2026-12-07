@@ -377,3 +377,125 @@ export const editingClient = {
       'Task cancellation failed',
     ),
 };
+
+export const studioClient = {
+  prompts: (roles: string[] = [], lufs?: number, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    if (roles.length > 0) query.set('roles', roles.join(','));
+    if (lufs !== undefined && Number.isFinite(lufs)) query.set('lufs', String(lufs));
+    const qs = query.toString();
+    return api.json<{ prompts: string[] }>(
+      `/api/studio/prompts${qs ? `?${qs}` : ''}`,
+      { method: 'GET', ...(signal ? { signal } : {}) },
+      'Failed to load producer prompts',
+    );
+  },
+
+  turn: async (
+    payload: StudioTurnRequest,
+    options?: { signal?: AbortSignal; onEvent?: (event: Record<string, unknown>) => void },
+  ): Promise<StudioTurnResult> => {
+    if (!options?.onEvent) {
+      return api.json<StudioTurnResult>(
+        '/api/studio/turn',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...payload, stream: false }),
+          ...(options?.signal ? { signal: options.signal } : {}),
+        },
+        'Studio assistant request failed',
+      );
+    }
+
+    const res = await api.fetch('/api/studio/turn', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/x-ndjson',
+      },
+      body: JSON.stringify({ ...payload, stream: true }),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error((err as { error?: string }).error || 'Studio assistant stream failed');
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      return (await res.json()) as StudioTurnResult;
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResult: StudioTurnResult = { summary: '', operations: [] };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          options.onEvent(parsed);
+          if (parsed.type === 'done' || parsed.type === 'result') {
+            finalResult = (parsed.result ?? parsed) as StudioTurnResult;
+          }
+        } catch {}
+      }
+    }
+
+    return finalResult;
+  },
+};
+
+export const mixClient = {
+  targets: (signal?: AbortSignal) =>
+    api.json<{ targets: Array<Record<string, unknown>>; bands: Array<Record<string, unknown>> }>(
+      '/api/mix/targets',
+      { method: 'GET', ...(signal ? { signal } : {}) },
+      'Failed to load mix targets',
+    ),
+
+  analyze: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/mix/analyze',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
+      },
+      'Mix analysis failed',
+    ),
+
+  match: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/mix/match',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
+      },
+      'Reference match failed',
+    ),
+
+  master: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    api.json<Record<string, unknown>>(
+      '/api/mix/master',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
+      },
+      'Mastering calculation failed',
+    ),
+};
