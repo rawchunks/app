@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isVoice, readVoices, writeVoices } from '../src/lib/cache';
+import { isVoice, readVoices, writeVoices } from '../src/lib/storage/catalog';
 import type { Voice } from '../src/lib/schema';
 import { voiceAvailability, voiceReady, voiceStatus, voiceUpdate } from '../src/hooks/use-voices';
-
-vi.mock('../../../app/src/lib/sdk', () => ({ sdk: { fetch: vi.fn() }, watch: vi.fn() }));
 
 const evm = `0x${'a'.repeat(40)}`;
 const other = `0x${'b'.repeat(40)}`;
