@@ -1,7 +1,20 @@
-import * as Tone from 'tone';
-import type { DAWTrack, DSPFxConfig, SectionEditRegion, WaveSculptState } from '../types';
+import type {
+  AutomationLane,
+  Bus,
+  DAWTrack,
+  Device,
+  DSPFxConfig,
+  MasterEq,
+  SectionEditRegion,
+  Spatial,
+  Telemetry,
+  WaveSculptState,
+} from '../types';
 import { computeMakeupGain, resolveOffset } from '../../audio/measure';
+import { clearPeakMemoryCaches } from '../../audio/peaks';
+import { clearWavePyramids } from '../render/wave';
 import { bus } from '../../bus';
+import type { DspHost } from '../host';
 import {
   EMPTY_SESSION,
   EngineContext,
@@ -12,12 +25,12 @@ import {
 } from './context';
 import { TrackGraph, type TrackAudioNodes } from './graph';
 import { SectionController } from './sections';
-import { SynthController } from './synths';
+import { SynthController, type SamplerAuditionOptions } from './synths';
 import { ClipController } from './clips';
 import { AuditionController } from './audition';
 import { RenderController } from './render';
 
-export type { Session, SessionState, AuditionBounds, TrackAudioNodes };
+export type { Session, SessionState, AuditionBounds, TrackAudioNodes, SamplerAuditionOptions };
 
 export function resolveClipOffset(bufferDuration: number, offset = 0): number {
   return resolveOffset(bufferDuration, offset);
@@ -35,6 +48,7 @@ export function computeTakeMakeupGain(
 
 export class Engine {
   public readonly context: EngineContext;
+  public readonly host: DspHost;
   public readonly graph: TrackGraph;
   public readonly sections: SectionController;
   public readonly synths: SynthController;
@@ -42,16 +56,17 @@ export class Engine {
   public readonly audition: AuditionController;
   public readonly renderer: RenderController;
   private readonly transportHooks: TransportHooks;
+  private initInFlight: Promise<void> | null = null;
 
-  constructor(offline = false, commitMode = false, session: Session = EMPTY_SESSION) {
-    this.context = new EngineContext(offline, commitMode, session);
+  constructor(offline = false, commitMode = false, session: Session = EMPTY_SESSION, host?: DspHost) {
+    this.context = new EngineContext(offline, commitMode, session, host);
+    this.host = this.context.host;
     this.graph = new TrackGraph(this.context);
     this.sections = new SectionController(this.context, this.graph);
     this.synths = new SynthController(this.context, {
       getTrackNodes: (id) => this.graph.getTrackNodes(id),
       hasTrackNodes: (id) => this.graph.hasTrackNodes(id),
       getOrCreateTrackNodes: (t) => this.graph.getOrCreateTrackNodes(t),
-      syncTrackFxChain: (nodes, fx, force) => this.graph.syncTrackFxChain(nodes as any, fx, force),
       init: () => this.init(),
     });
     this.clips = new ClipController(this.context, this.graph, {
@@ -93,6 +108,8 @@ export class Engine {
       onSeekOutsideAudition: (target, loopEnabled) => this.audition.onSeekOutsideAudition(target, loopEnabled),
       onAuditionEndReached: (isTakeRunning) => this.audition.onAuditionEndReached(isTakeRunning),
       getAudibleLoadingPromises: () => this.clips.getAudibleLoadingPromises(),
+      reuploadAudibleClips: () => this.clips.reuploadAllClipsToHost(),
+      stopAuditionPattern: () => this.synths.stopAuditionPattern(),
       scheduleAllTracks: () => {
         for (const track of this.context.session.getState().tracks) {
           this.scheduleTrack(track);
@@ -103,11 +120,13 @@ export class Engine {
       syncSectionEdits: () => this.syncSectionEdits(this.context.session.getState().sectionEdits),
       applySectionGateAtTime: (sec) =>
         this.sections.applySectionGateAtTime(sec, this.context.session.getState().sectionEdits),
+      onTransportTick: (sec) => this.synths.onTransportTick(sec),
     };
 
     if (!offline) {
       bus.registerDaw(() => {
         this.pauseTransport();
+        void this.host.suspendAudio();
       });
     }
   }
@@ -120,35 +139,83 @@ export class Engine {
     return this.context.resumeAudioContext();
   }
 
+  public async suspendAudioContext(): Promise<void> {
+    return this.context.suspendAudioContext();
+  }
+
   public async init(): Promise<void> {
     if (this.context.isInitialized) {
       await this.context.resumeAudioContext();
+      this.clips.reuploadAllClipsToHost();
       return;
     }
-    await this.context.resumeAudioContext();
-    this.context.ensureMasterBus();
-    this.context.isInitialized = true;
-
-    const transport = Tone.getTransport();
-    if (this.context.pendingBpm > 0 && transport.bpm) {
-      transport.bpm.value = this.context.pendingBpm;
-    }
-    transport.loop = this.context.loopEnabled;
-    transport.loopStart = this.context.loopStart;
-    transport.loopEnd = this.context.loopEnd;
-    if (this.context.pendingSeekSeconds > 0) {
-      transport.seconds = this.context.pendingSeekSeconds;
+    if (this.initInFlight) {
+      return this.initInFlight;
     }
 
-    const state = this.context.session.getState();
-    for (const t of state.tracks) {
-      if (t.fx) {
-        this.updateTrackFx(t.id, t.fx);
+    this.initInFlight = (async () => {
+      await this.host.init();
+      await this.context.resumeAudioContext();
+      this.context.isInitialized = true;
+
+      this.host.setBpm(this.context.pendingBpm);
+      this.host.setLoop(this.context.loopEnabled, this.context.loopStart, this.context.loopEnd);
+      if (this.context.pendingSeekSeconds > 0) {
+        this.host.setTransport('seek', this.context.pendingSeekSeconds);
       }
-    }
-    this.updateTrackMixer('master');
-    this.syncSectionEdits(state.sectionEdits);
-    this.clips.attachAllDecodedPlayers();
+
+      const state = this.context.session.getState();
+      for (const t of state.tracks) {
+        this.graph.getOrCreateTrackNodes(t);
+        if (t.fx) this.updateTrackFx(t.id, t.fx);
+        this.updateTrackDevices(t.id, t.devices ?? []);
+        if (t.bus) this.updateTrackBus(t.id, t.bus);
+        if (t.spatial) this.updateTrackSpatial(t.id, t.spatial);
+        this.updateTrackMixer(
+          t.id,
+          t.mixer ?? { volume: t.volume, pan: t.pan, muted: t.muted, solo: t.solo },
+        );
+        if (
+          t.type === 'pianoroll' ||
+          t.type === 'sequencer' ||
+          t.type === 'strudel' ||
+          (Boolean(t.activeVersionId) && t.sequencerVoices !== undefined)
+        ) {
+          this.scheduleTrack(t);
+        }
+      }
+      if (state.masterEq) {
+        this.host.setMasterEq(state.masterEq);
+      }
+      if (Array.isArray(state.automationLanes)) {
+        for (const lane of state.automationLanes) {
+          this.host.setAutomationLane(lane);
+        }
+      }
+      this.updateTrackMixer('master');
+      this.syncSectionEdits(state.sectionEdits);
+      this.clips.reuploadAllClipsToHost();
+    })().finally(() => {
+      this.initInFlight = null;
+    });
+
+    return this.initInFlight;
+  }
+
+  public subscribeTelemetry(listener: (frame: Telemetry) => void): () => void {
+    return this.host.subscribeTelemetry(listener);
+  }
+
+  public getTelemetry(): Telemetry {
+    return this.host.getTelemetry();
+  }
+
+  public subscribeTime(listener: (seconds: number) => void): () => void {
+    return this.host.subscribeTime(listener);
+  }
+
+  public matchLufs(targetLufs: number): Promise<{ targetLufs: number; gainDb: number }> {
+    return this.host.matchLufs(targetLufs);
   }
 
   public setStepCallback(cb: (step: number) => void): void {
@@ -177,6 +244,10 @@ export class Engine {
 
   public setBpm(bpm: number): void {
     this.context.setBpm(bpm);
+  }
+
+  public setTimeSignature(num: number, den: number): void {
+    this.host.setTimeSignature(num, den);
   }
 
   public setLoop(loop: boolean, start = 0, end = 30): void {
@@ -232,6 +303,30 @@ export class Engine {
     this.graph.updateTrackFx(trackId, fxOrKey, partial);
   }
 
+  public updateTrackDevices(trackId: string, devices: Device[]): void {
+    this.graph.updateTrackDevices(trackId, devices);
+  }
+
+  public updateTrackBus(trackId: string, partial: Partial<Bus>): void {
+    this.graph.updateTrackBus(trackId, partial);
+  }
+
+  public updateTrackSpatial(trackId: string, partial: Partial<Spatial>): void {
+    this.graph.updateTrackSpatial(trackId, partial);
+  }
+
+  public setMasterEq(eq: MasterEq): void {
+    this.host.setMasterEq(eq);
+  }
+
+  public setAutomationLane(lane: AutomationLane): void {
+    this.host.setAutomationLane(lane);
+  }
+
+  public clearAutomation(trackId: string, target?: string): void {
+    this.host.clearAutomation(trackId, target);
+  }
+
   public syncSectionEdits(sectionEdits: SectionEditRegion[] = []): void {
     this.sections.syncSectionEdits(sectionEdits);
   }
@@ -274,20 +369,62 @@ export class Engine {
     this.clips.applyTrackSculpt(trackId, clipId, dirtyRange);
   }
 
-  public playNote(pitch: string, duration = '8n', velocity = 0.8, trackId?: string): Promise<void> {
-    return this.synths.playNote(pitch, duration, velocity, trackId);
+  public applyTrackTimeStretch(trackId: string, timeRatio: number): Promise<void> {
+    return this.clips.applyTrackTimeStretch(trackId, timeRatio);
   }
 
-  public triggerNote(trackId: string, pitch: string, duration = '8n', velocity = 0.8): Promise<void> {
-    return this.synths.triggerNote(trackId, pitch, duration, velocity);
+  public playNote(
+    pitch: string,
+    duration: string | number = '8n',
+    velocity = 0.8,
+    trackId?: string,
+    wave?: string,
+  ): Promise<void> {
+    return this.synths.playNote(pitch, duration, velocity, trackId, wave);
+  }
+
+  public playPianoNote(
+    pitch: string,
+    duration: string | number = '8n',
+    velocity = 0.8,
+    trackId?: string,
+    wave?: string,
+  ): Promise<void> {
+    return this.synths.playPianoNote(pitch, duration, velocity, trackId, wave);
+  }
+
+  public triggerNote(
+    trackId: string,
+    pitch: string,
+    duration: string | number = '8n',
+    velocity = 0.8,
+    wave?: string,
+  ): Promise<void> {
+    return this.synths.triggerNote(trackId, pitch, duration, velocity, wave);
   }
 
   public triggerDrumStep(instrument: string, time?: number, velocity = 0.8, trackId?: string): Promise<void> {
     return this.synths.triggerDrumStep(instrument, time, velocity, trackId);
   }
 
-  public triggerDrum(trackIdOrVoice: string, voiceOrVelocity?: string | number, maybeVelocity?: number): void {
-    this.synths.triggerDrum(trackIdOrVoice, voiceOrVelocity, maybeVelocity);
+  public triggerDrum(
+    trackIdOrVoice: string,
+    voiceOrVelocity?: string | number,
+    maybeVelocity?: number,
+  ): Promise<void> {
+    return this.synths.triggerDrum(trackIdOrVoice, voiceOrVelocity, maybeVelocity);
+  }
+
+  public triggerSampler(source: AudioBuffer | string, opts?: SamplerAuditionOptions): Promise<void> {
+    return this.synths.triggerSampler(source, opts);
+  }
+
+  public auditionPattern(patternCode: string, bpm?: number, trackId?: string): Promise<void> {
+    return this.synths.auditionPattern(patternCode, bpm, trackId);
+  }
+
+  public stopAuditionPattern(): void {
+    this.synths.stopAuditionPattern();
   }
 
   public scheduleSequencer(track: DAWTrack): void {
@@ -303,15 +440,7 @@ export class Engine {
   }
 
   public scheduleTrack(track: DAWTrack): void {
-    if (track.type === 'sequencer' || (Boolean(track.activeVersionId) && track.sequencerVoices !== undefined)) {
-      this.scheduleSequencer(track);
-    }
-    if (track.type === 'pianoroll' || (Boolean(track.activeVersionId) && track.pianoRollNotes !== undefined)) {
-      this.schedulePiano(track);
-    }
-    if (track.type === 'strudel' || Boolean(track.strudelCode?.trim())) {
-      this.scheduleStrudel(track.id, track.strudelCode ?? '');
-    }
+    this.synths.scheduleTrack(track);
   }
 
   public auditionTake(
@@ -373,45 +502,41 @@ export class Engine {
     return this.renderer.encodeWavBlob(channels, sampleRate, numSamples, floating);
   }
 
-  public clearTrackSources(trackId: string, transport?: ReturnType<typeof Tone.getTransport>): void {
+  public clearTrackSources(trackId: string): void {
     this.clips.clearTrackClips(trackId);
-    this.synths.clearTrackSchedules(trackId, transport);
+    this.synths.clearTrackSchedules(trackId);
   }
 
-  public disposeTrack(trackId: string, transport?: ReturnType<typeof Tone.getTransport>): void {
-    this.clearTrackSources(trackId, transport);
+  public disposeTrack(trackId: string): void {
+    this.clearTrackSources(trackId);
     this.clips.clearTrackSigs(trackId);
-    this.graph.disposeTrackNodes(trackId, () => this.sections.disposeSectionNodes(transport));
+    this.graph.disposeTrackNodes(trackId, () => this.sections.disposeSectionNodes());
   }
 
   /**
-   * Resets DAW Engine state for a clean project switch or editor re-entry.
-   * Disposes all track graphs (including master) so the next project starts from clean unity defaults.
+   * Zero-leak teardown: stops playback, clears audio/peak/pyramid caches, resets WASM linear memory,
+   * suspends AudioContext, and releases the unified audio bus.
    */
   public resetProject(): void {
     this.context.project++;
     this.pauseTransport();
     this.stopAuditionTake();
     this.sections.disposeSectionNodes();
-    this.graph.clearAllReverbTimers();
     this.clips.reset();
+    this.synths.reset();
+    clearPeakMemoryCaches();
+    clearWavePyramids();
 
     for (const id of [...this.graph.trackNodes.keys()]) {
       this.disposeTrack(id);
     }
 
     this.context.pendingSeekSeconds = 0;
-    if (this.context.isToneReady) {
-      const transport = Tone.getTransport?.();
-      transport?.stop?.();
-      if (transport) transport.seconds = 0;
-      if (Tone.getDestination?.()) {
-        Tone.getDestination().mute = false;
-      }
-    }
-
     this.audition.reset();
     this.setLoop(false);
+    this.host.reset();
+    void this.host.suspendAudio();
+    bus.release('daw');
   }
 }
 

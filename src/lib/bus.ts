@@ -194,7 +194,7 @@ class AudioBus {
       this.videoStopHandler?.();
       this.cueStopHandler?.();
     } else if (domain === 'player') {
-      if (this.activeDomain === 'daw') this.dawStopHandler?.();
+      this.dawStopHandler?.();
       this.videoStopHandler?.();
       this.cueStopHandler?.();
     } else if (domain === 'video') {

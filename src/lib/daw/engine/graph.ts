@@ -1,40 +1,43 @@
-import * as Tone from 'tone';
-import { DEFAULT_FX, isIdentityWaveSculpt, type DAWTrack, type DSPFxConfig } from '../types';
+import {
+  DEFAULT_BUS,
+  DEFAULT_FX,
+  DEFAULT_SPATIAL,
+  isIdentityWaveSculpt,
+  type Bus,
+  type DAWTrack,
+  type Device,
+  type DSPFxConfig,
+  type Spatial,
+} from '../types';
 import type { EngineContext, SessionState } from './context';
-import { createLazyDrumSynths, createPolySynth, type DrumSynths } from './synths';
 
-export interface FxChainContainer {
-  eq: Tone.EQ3;
-  filter: Tone.Filter;
-  sectionGain?: Tone.Gain;
-  distortion?: Tone.Distortion;
-  chorus?: Tone.Chorus;
-  delay?: Tone.FeedbackDelay;
-  reverb?: Tone.Reverb;
-  compressor?: Tone.Compressor;
-  panner3d?: Tone.Panner3D;
-  fxChainSignature?: string;
-  spatialState?: DSPFxConfig['spatial'];
-  panner: Tone.Panner;
+export interface ClipHandle {
+  clipId: string;
+  url: string;
+  loaded: boolean;
+  startTime: number;
+  offset: number;
+  duration?: number;
+  disposed: boolean;
 }
 
-export interface TrackAudioNodes extends FxChainContainer {
-  input: Tone.Gain;
-  source?: Tone.Gain;
-  dryGate?: Tone.Gain;
-  makeupGain?: Tone.Gain;
-  lastSynthSound?: string;
-  lastPan?: number;
-  lastFilterType?: string;
-  lastFilterCutoff?: number;
-  lastRoomWet?: number;
-  lastDelayWet?: number;
-  pendingReverbInit?: boolean;
-  volume: Tone.Volume;
-  meter: Tone.Meter;
-  players: Map<string, Tone.Player>;
-  polySynth?: Tone.PolySynth;
-  drumSynths?: DrumSynths;
+export interface TrackAudioNodes {
+  id: string;
+  numericId: number;
+  volumeLinear: number;
+  volumeDb: number;
+  pan: number;
+  muted: boolean;
+  solo: boolean;
+  sourceGain: number;
+  dryGateGain: number;
+  makeupGain: number;
+  fx: DSPFxConfig;
+  devices: Device[];
+  bus: Bus;
+  spatial: Spatial;
+  players: Map<string, ClipHandle>;
+  disposed: boolean;
 }
 
 export interface AuditionFilter {
@@ -61,6 +64,10 @@ export interface MixerSyncCallbacks {
   syncOriginals: () => void;
 }
 
+export function gainToDb(gain: number): number {
+  return 20 * Math.log10(Math.max(0.0001, gain));
+}
+
 export function hasClipEdits(track: DAWTrack | undefined, totalDuration: number): boolean {
   if (!track || !Array.isArray(track.clips)) return false;
   if (track.clips.length === 0) return Boolean(track.originalUrl);
@@ -74,7 +81,7 @@ export function hasClipEdits(track: DAWTrack | undefined, totalDuration: number)
 
 /**
  * Single source of truth for track audibility & mute/solo evaluation across
- * mixer updates, audible clip preloading, and master originals gating.
+ * mixer updates, lazy stem clip loading, and master originals gating.
  */
 export function resolveAudibleTracks(
   state: Pick<SessionState, 'tracks' | 'duration'>,
@@ -146,6 +153,7 @@ export function resolveAudibleTracks(
       !isIdentityWaveSculpt(trackObj?.sculpt) ||
       Boolean(trackObj?.clips?.some((c) => !isIdentityWaveSculpt(c.sculpt)));
     const isClipEdited = hasClipEdits(trackObj, state.duration);
+    const hasActiveDevices = Boolean(trackObj?.devices?.some((d) => d.enabled));
     const isUnmodifiedOrgStem =
       id !== 'master' &&
       trackObj?.type === 'stem' &&
@@ -153,7 +161,8 @@ export function resolveAudibleTracks(
       !trackObj?.activeVersionId &&
       (!trackObj?.activeVersionTakeId || trackObj?.activeVersionTakeId === 'ORG') &&
       !isSculpted &&
-      !isClipEdited;
+      !isClipEdited &&
+      !hasActiveDevices;
 
     const shouldBeMuted = audition.auditionLayerIds
       ? isMuted || !audition.auditionLayerIds.includes(id)
@@ -181,9 +190,97 @@ export function resolveAudibleTracks(
   return { audibleIds, mutedByTrack, masterMutedForOriginals };
 }
 
+function fxConfigToDevices(trackId: string, fx: DSPFxConfig, explicitDevices?: Device[]): Device[] {
+  const mapped: Device[] = [];
+  if (fx.eq.enabled && (Math.abs(fx.eq.low) > 0.01 || Math.abs(fx.eq.mid) > 0.01 || Math.abs(fx.eq.high) > 0.01)) {
+    mapped.push({
+      id: `__fx_eq_${trackId}`,
+      kind: 'eq',
+      name: 'Channel EQ',
+      enabled: true,
+      params: { low: fx.eq.low, mid: fx.eq.mid, high: fx.eq.high },
+    });
+  }
+  if (fx.filter.enabled) {
+    mapped.push({
+      id: `__fx_filter_${trackId}`,
+      kind: 'filter',
+      name: 'Filter',
+      enabled: true,
+      params: { cutoff: fx.filter.cutoff, resonance: fx.filter.resonance, mode: fx.filter.type },
+    });
+  }
+  if (fx.distortion.enabled) {
+    mapped.push({
+      id: `__fx_sat_${trackId}`,
+      kind: 'saturator',
+      name: 'Saturator',
+      enabled: true,
+      params: { drive: fx.distortion.drive, wet: fx.distortion.wet },
+    });
+  }
+  if (fx.chorus.enabled) {
+    mapped.push({
+      id: `__fx_mod_${trackId}`,
+      kind: 'modulator',
+      name: 'Chorus',
+      enabled: true,
+      params: { rateHz: fx.chorus.rate, depth: fx.chorus.depth, wet: fx.chorus.wet },
+    });
+  }
+  if (fx.delay.enabled) {
+    mapped.push({
+      id: `__fx_dly_${trackId}`,
+      kind: 'delay',
+      name: 'Delay',
+      enabled: true,
+      params: { timeMs: fx.delay.delayTime * 1000, feedback: fx.delay.feedback, wet: fx.delay.wet },
+    });
+  }
+  if (fx.reverb.enabled) {
+    mapped.push({
+      id: `__fx_rev_${trackId}`,
+      kind: 'reverb',
+      name: 'Reverb',
+      enabled: true,
+      params: { decay: fx.reverb.decay, wet: fx.reverb.wet },
+    });
+  }
+  if (fx.compressor.enabled) {
+    mapped.push({
+      id: `__fx_comp_${trackId}`,
+      kind: 'comp',
+      name: 'Compressor',
+      enabled: true,
+      params: {
+        threshold: fx.compressor.threshold,
+        ratio: fx.compressor.ratio,
+        attackMs: fx.compressor.attack * 1000,
+        releaseMs: fx.compressor.release * 1000,
+      },
+    });
+  }
+  if (fx.spatial?.enabled) {
+    mapped.push({
+      id: `__fx_spatial_${trackId}`,
+      kind: 'spatial',
+      name: '3D Spatial',
+      enabled: true,
+      params: {
+        azimuth: fx.spatial.azimuth,
+        elevation: fx.spatial.elevation,
+        distance: fx.spatial.distance,
+      },
+    });
+  }
+  if (Array.isArray(explicitDevices) && explicitDevices.length > 0) {
+    mapped.push(...explicitDevices);
+  }
+  return mapped;
+}
+
 export class TrackGraph {
   public trackNodes = new Map<string, TrackAudioNodes>();
-  public reverbTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(private readonly ctx: EngineContext) {}
 
@@ -197,318 +294,116 @@ export class TrackGraph {
 
   public getOrCreateTrackNodes(trackOrId: string | DAWTrack): TrackAudioNodes {
     const trackId = typeof trackOrId === 'string' ? trackOrId : trackOrId.id;
-    let nodes = this.trackNodes.get(trackId);
-
-    if (typeof window === 'undefined' || typeof globalThis.AudioContext === 'undefined') {
-      throw new Error('Audio playback is unavailable in this browser');
-    }
+    const existing = this.trackNodes.get(trackId);
+    if (existing && !existing.disposed) return existing;
 
     const track =
       typeof trackOrId === 'string'
         ? this.ctx.session.getState().tracks.find((t) => t.id === trackId)
         : trackOrId;
 
-    if (nodes) {
-      const storeTrack = track || this.ctx.session.getState().tracks.find((t) => t.id === trackId);
-      const currentType = storeTrack?.type;
-      const hasPianoNotes = Boolean(storeTrack?.pianoRollNotes?.length);
-      const hasDrumVoices = Boolean(storeTrack?.sequencerVoices?.length);
-      if ((currentType === 'pianoroll' || currentType === 'strudel' || hasPianoNotes) && !nodes.polySynth) {
-        nodes.polySynth = createPolySynth(nodes.input);
-      }
-      if ((currentType === 'sequencer' || currentType === 'strudel' || hasDrumVoices) && !nodes.drumSynths) {
-        nodes.drumSynths = createLazyDrumSynths(nodes.input);
-      }
-      return nodes;
-    }
+    const numericId = this.ctx.host.getNumericTrackId(trackId);
+    const volumeLinear = track?.mixer?.volume ?? track?.volume ?? 1.0;
+    const pan = track?.mixer?.pan ?? track?.pan ?? 0;
+    const muted = Boolean(track?.mixer?.muted ?? track?.muted ?? false);
+    const solo = Boolean(track?.mixer?.solo ?? track?.solo ?? false);
+    const fx = track?.fx ? structuredClone(track.fx) : structuredClone(DEFAULT_FX);
+    const devices = Array.isArray(track?.devices) ? structuredClone(track.devices) : [];
+    const bus: Bus = track?.bus ? { ...DEFAULT_BUS, ...track.bus } : { ...DEFAULT_BUS };
+    const spatial: Spatial = track?.spatial
+      ? { ...DEFAULT_SPATIAL, ...track.spatial }
+      : { ...DEFAULT_SPATIAL, ...fx.spatial };
 
-    const trackType = track?.type || 'stem';
-    const hasPianoNotes = Boolean(track?.pianoRollNotes?.length);
-    const hasDrumVoices = Boolean(track?.sequencerVoices?.length);
-    const volumeVal = track?.volume ?? 1.0;
-    const panVal = track?.pan ?? 0;
-    const mutedVal = track?.muted ?? false;
-    const fxConfig = track?.fx || DEFAULT_FX;
-
-    const input = new Tone.Gain(1.0);
-    const dryGate = trackId === 'master' ? new Tone.Gain(1.0) : undefined;
-    const source = trackId === 'master' ? new Tone.Gain(1.0) : undefined;
-    if (source && dryGate) {
-      source.connect(dryGate);
-      dryGate.connect(input);
-    }
-    const makeupGain = new Tone.Gain(1.0);
-    const eq = new Tone.EQ3({
-      low: fxConfig.eq.enabled ? fxConfig.eq.low : 0,
-      mid: fxConfig.eq.enabled ? fxConfig.eq.mid : 0,
-      high: fxConfig.eq.enabled ? fxConfig.eq.high : 0,
-    });
-    const filter = new Tone.Filter({
-      frequency: fxConfig.filter.enabled ? fxConfig.filter.cutoff : 20000,
-      type: fxConfig.filter.type,
-      Q: fxConfig.filter.resonance,
-    });
-    const panner = new Tone.Panner(panVal);
-    const volume = new Tone.Volume(Tone.gainToDb(Math.max(0.0001, volumeVal)));
-    volume.mute = mutedVal;
-
-    const sectionGain = new Tone.Gain(1.0);
-    const meter = new Tone.Meter({ smoothing: 0.8 });
-    volume.connect(meter);
-
-    const busDest = this.ctx.ensureMasterBus();
-    input.chain(makeupGain, eq, filter, sectionGain);
-    panner.chain(volume, busDest);
-
-    const players = new Map<string, Tone.Player>();
-    let polySynth: Tone.PolySynth | undefined;
-    let drumSynths: DrumSynths | undefined;
-
-    if (trackType === 'pianoroll' || trackType === 'strudel' || hasPianoNotes) {
-      polySynth = createPolySynth(input);
-    }
-
-    if (trackType === 'sequencer' || trackType === 'strudel' || hasDrumVoices) {
-      drumSynths = createLazyDrumSynths(input);
-    }
-
-    const spatialState = fxConfig.spatial
-      ? { ...fxConfig.spatial }
-      : { ...DEFAULT_FX.spatial };
-
-    nodes = {
-      input,
-      source,
-      dryGate,
-      makeupGain,
-      eq,
-      filter,
-      sectionGain,
-      spatialState,
-      panner,
-      volume,
-      meter,
-      players,
-      polySynth,
-      drumSynths,
+    const nodes: TrackAudioNodes = {
+      id: trackId,
+      numericId,
+      volumeLinear,
+      volumeDb: gainToDb(volumeLinear),
+      pan,
+      muted,
+      solo,
+      sourceGain: 1,
+      dryGateGain: 1,
+      makeupGain: 1,
+      fx,
+      devices,
+      bus,
+      spatial,
+      players: new Map(),
+      disposed: false,
     };
 
-    this.syncTrackFxChain(nodes, fxConfig);
-
-    if (spatialState.enabled) {
-      this.applySpatialParams(nodes, spatialState);
-    }
-
     this.trackNodes.set(trackId, nodes);
+    this.pushTrackConfigToHost(nodes);
     return nodes;
   }
 
-  public syncTrackFxChain(
-    nodes: FxChainContainer,
-    fxConfig: DSPFxConfig,
-    forceEffects?: { reverb?: boolean; delay?: boolean },
-  ): void {
-    if (fxConfig.distortion.enabled && !nodes.distortion) {
-      nodes.distortion = new Tone.Distortion({
-        distortion: fxConfig.distortion.drive,
-        wet: fxConfig.distortion.wet,
-      });
-    }
-    if (fxConfig.chorus.enabled && !nodes.chorus) {
-      nodes.chorus = new Tone.Chorus({
-        frequency: fxConfig.chorus.rate,
-        depth: fxConfig.chorus.depth,
-        wet: fxConfig.chorus.wet,
-      });
-      try {
-        nodes.chorus.start();
-      } catch {}
-    }
-    if ((fxConfig.delay.enabled || forceEffects?.delay) && !nodes.delay) {
-      nodes.delay = new Tone.FeedbackDelay({
-        delayTime: fxConfig.delay.delayTime,
-        feedback: fxConfig.delay.feedback,
-        wet: fxConfig.delay.enabled ? fxConfig.delay.wet : 0,
-      });
-    }
-    if ((fxConfig.reverb.enabled || forceEffects?.reverb) && !nodes.reverb) {
-      nodes.reverb = new Tone.Reverb({
-        decay: Math.max(0.01, fxConfig.reverb.decay),
-        wet: fxConfig.reverb.enabled ? fxConfig.reverb.wet : 0,
-      });
-    }
-    if (fxConfig.compressor.enabled && !nodes.compressor) {
-      nodes.compressor = new Tone.Compressor({
-        threshold: fxConfig.compressor.threshold,
-        ratio: fxConfig.compressor.ratio,
-        attack: fxConfig.compressor.attack,
-        release: fxConfig.compressor.release,
-      });
-    }
-    if (fxConfig.spatial?.enabled && !nodes.panner3d) {
-      try {
-        const rawCtx = Tone.getContext().rawContext as AudioContext | undefined;
-        const probe = rawCtx?.createPanner?.();
-        if (probe && 'positionX' in probe) {
-          nodes.panner3d = new Tone.Panner3D({
-            panningModel: 'HRTF',
-            distanceModel: 'inverse',
-            refDistance: 1,
-            rolloffFactor: 1,
-          });
-        }
-      } catch {}
-    }
-
-    const sig = [
-      Boolean(nodes.distortion),
-      Boolean(nodes.chorus),
-      Boolean(nodes.delay),
-      Boolean(nodes.reverb),
-      Boolean(nodes.compressor),
-      Boolean(nodes.panner3d),
-    ].join(':');
-
-    if (nodes.fxChainSignature !== sig && nodes.sectionGain) {
-      nodes.fxChainSignature = sig;
-      for (const node of [
-        nodes.sectionGain,
-        nodes.distortion,
-        nodes.chorus,
-        nodes.delay,
-        nodes.reverb,
-        nodes.compressor,
-        nodes.panner3d,
-      ]) {
-        try {
-          node?.disconnect();
-        } catch {}
-      }
-      const activeFxNodes = [
-        nodes.distortion,
-        nodes.chorus,
-        nodes.delay,
-        nodes.reverb,
-        nodes.compressor,
-        nodes.panner3d,
-      ].filter(Boolean) as any[];
-      nodes.sectionGain.chain(...activeFxNodes, nodes.panner);
+  private pushTrackConfigToHost(nodes: TrackAudioNodes): void {
+    const isMaster = nodes.id === 'master';
+    this.ctx.host.setTrackMixer(nodes.id, {
+      // Master bus (trackId 0) is the summing output stage: NEVER gate master bus fader by sourceGain
+      // (master clip gating is applied via master clip placements in syncOriginals() so soloed/auditioned child tracks stay audible!)
+      volume: nodes.volumeLinear * nodes.makeupGain,
+      pan: nodes.pan,
+      mute: isMaster ? false : nodes.muted,
+      solo: isMaster ? false : (!nodes.muted && nodes.solo),
+      trimDb: nodes.bus.trimDb,
+      hpfHz: nodes.bus.hpfHz,
+      width: nodes.bus.width,
+      polarity: nodes.bus.polarity,
+      mono: nodes.bus.mono,
+      sendA: nodes.bus.sendA,
+      sendB: nodes.bus.sendB,
+      outBus: nodes.bus.outBus,
+      sidechainSource: nodes.bus.sidechainSource,
+      dim: nodes.bus.dim,
+    });
+    const combinedDevices = fxConfigToDevices(nodes.id, nodes.fx, nodes.devices);
+    this.ctx.host.syncTrackDevices(nodes.id, combinedDevices);
+    if (nodes.spatial.enabled) {
+      this.ctx.host.setTrackSpatial(nodes.id, nodes.spatial);
     }
   }
 
-  public applySpatialParams(nodes: FxChainContainer, spatial: DSPFxConfig['spatial']): void {
-    nodes.spatialState = { ...spatial };
-    if (!spatial.enabled) {
-      if (nodes.panner3d) {
-        nodes.panner3d.positionX.rampTo(0, 0.05);
-        nodes.panner3d.positionY.rampTo(0, 0.05);
-        nodes.panner3d.positionZ.rampTo(0, 0.05);
-      }
-      return;
-    }
-    const azRad = (spatial.azimuth * Math.PI) / 180;
-    const elRad = (spatial.elevation * Math.PI) / 180;
-    const dist = Math.max(0.1, Math.min(10, spatial.distance));
-    const x = dist * Math.cos(elRad) * Math.sin(azRad);
-    const y = dist * Math.sin(elRad);
-    const z = -dist * Math.cos(elRad) * Math.cos(azRad);
-    if (nodes.panner3d) {
-      nodes.panner3d.positionX.rampTo(x, 0.05);
-      nodes.panner3d.positionY.rampTo(y, 0.05);
-      nodes.panner3d.positionZ.rampTo(z, 0.05);
-    } else {
-      nodes.panner.pan.rampTo(Math.max(-1, Math.min(1, Math.sin(azRad))), 0.05);
-    }
+  public updateTrackDevices(trackId: string, devices: Device[]): void {
+    const nodes = this.getOrCreateTrackNodes(trackId);
+    nodes.devices = structuredClone(devices);
+    const combined = fxConfigToDevices(nodes.id, nodes.fx, nodes.devices);
+    this.ctx.host.syncTrackDevices(nodes.id, combined);
   }
 
-  public applyFxParamsToNodes(nodes: FxChainContainer, fx: DSPFxConfig, timerKey: string): void {
-    this.syncTrackFxChain(nodes, fx);
+  public updateTrackBus(trackId: string, partial: Partial<Bus>): void {
+    const nodes = this.getOrCreateTrackNodes(trackId);
+    nodes.bus = { ...nodes.bus, ...partial };
+    this.ctx.host.setTrackBus(trackId, nodes.bus);
+  }
 
-    nodes.eq.low.rampTo(fx.eq.enabled ? fx.eq.low : 0, 0.05);
-    nodes.eq.mid.rampTo(fx.eq.enabled ? fx.eq.mid : 0, 0.05);
-    nodes.eq.high.rampTo(fx.eq.enabled ? fx.eq.high : 0, 0.05);
-
-    nodes.filter.frequency.rampTo(fx.filter.enabled ? fx.filter.cutoff : 20000, 0.05);
-    nodes.filter.Q.rampTo(fx.filter.resonance, 0.05);
-    nodes.filter.type = fx.filter.type;
-
-    if (nodes.distortion) {
-      nodes.distortion.distortion = fx.distortion.drive;
-      nodes.distortion.wet.rampTo(fx.distortion.enabled ? fx.distortion.wet : 0, 0.05);
-    }
-
-    if (nodes.chorus) {
-      if (fx.chorus.enabled) {
-        try { nodes.chorus.start(); } catch {}
-      }
-      nodes.chorus.frequency.rampTo(fx.chorus.rate, 0.05);
-      nodes.chorus.depth = fx.chorus.depth;
-      nodes.chorus.wet.rampTo(fx.chorus.enabled ? fx.chorus.wet : 0, 0.05);
-    }
-
-    if (nodes.delay) {
-      nodes.delay.delayTime.rampTo(fx.delay.delayTime, 0.05);
-      nodes.delay.feedback.rampTo(fx.delay.feedback, 0.05);
-      nodes.delay.wet.rampTo(fx.delay.enabled ? fx.delay.wet : 0, 0.05);
-    }
-
-    if (nodes.reverb) {
-      if (fx.reverb.enabled) {
-        const targetDecay = Math.max(0.01, fx.reverb.decay);
-        if (Math.abs(Number(nodes.reverb.decay) - targetDecay) > 0.01) {
-          if (this.ctx.offline) {
-            nodes.reverb.decay = targetDecay;
-          } else {
-            const existingTimer = this.reverbTimers.get(timerKey);
-            if (existingTimer) clearTimeout(existingTimer);
-            this.reverbTimers.set(
-              timerKey,
-              setTimeout(() => {
-                this.reverbTimers.delete(timerKey);
-                if (nodes.reverb && Math.abs(Number(nodes.reverb.decay) - targetDecay) > 0.01) {
-                  nodes.reverb.decay = targetDecay;
-                }
-              }, 120),
-            );
-          }
-        }
-      }
-      nodes.reverb.wet.rampTo(fx.reverb.enabled ? fx.reverb.wet : 0, 0.05);
-    }
-
-    if (nodes.compressor) {
-      nodes.compressor.threshold.rampTo(fx.compressor.threshold, 0.05);
-      nodes.compressor.ratio.rampTo(fx.compressor.enabled ? fx.compressor.ratio : 1, 0.05);
-      nodes.compressor.attack.rampTo(fx.compressor.attack, 0.05);
-      nodes.compressor.release.rampTo(fx.compressor.release, 0.05);
-    }
-
-    if (fx.spatial) {
-      this.applySpatialParams(nodes, fx.spatial);
-    }
+  public updateTrackSpatial(trackId: string, partial: Partial<Spatial>): void {
+    const nodes = this.getOrCreateTrackNodes(trackId);
+    nodes.spatial = { ...nodes.spatial, ...partial };
+    this.ctx.host.setTrackSpatial(trackId, nodes.spatial);
   }
 
   public updateTrackFx(trackId: string, fxOrKey: any, partial?: any): void {
-    if (!this.ctx.isToneReady) return;
     const nodes = this.getOrCreateTrackNodes(trackId);
     const storeTrack = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
-    const currentFx = storeTrack?.fx || DEFAULT_FX;
+    const baseFx = storeTrack?.fx || nodes.fx || DEFAULT_FX;
 
-    let fx: DSPFxConfig;
     if (typeof fxOrKey === 'string') {
       const fxKey = fxOrKey as keyof DSPFxConfig;
-      fx = {
-        ...currentFx,
+      nodes.fx = {
+        ...baseFx,
         [fxKey]: {
-          ...currentFx[fxKey],
+          ...baseFx[fxKey],
           ...(partial || {}),
         },
       };
     } else {
-      fx = fxOrKey || currentFx;
+      nodes.fx = structuredClone(fxOrKey || baseFx);
     }
 
-    this.applyFxParamsToNodes(nodes, fx, trackId);
+    const combined = fxConfigToDevices(nodes.id, nodes.fx, storeTrack?.devices ?? nodes.devices);
+    this.ctx.host.syncTrackDevices(nodes.id, combined);
   }
 
   public updateTrackMixer(
@@ -520,7 +415,6 @@ export class TrackGraph {
     mutedArg?: boolean,
     soloArg?: boolean,
   ): void {
-    if (!this.ctx.isToneReady) return;
     this.getOrCreateTrackNodes(trackId);
 
     let volumeVal: number | undefined;
@@ -549,6 +443,7 @@ export class TrackGraph {
       solo: soloVal,
     });
 
+    const isAuditioning = Boolean(audition.auditionTrackId || audition.auditionLayerIds);
     for (const [id, shouldBeMuted] of mutedByTrack.entries()) {
       const trackObj = state.tracks.find((t) => t.id === id);
       let nodes = this.trackNodes.get(id);
@@ -561,80 +456,45 @@ export class TrackGraph {
       const vol =
         id === trackId && volumeVal !== undefined
           ? volumeVal
-          : (trackObj?.mixer?.volume ?? trackObj?.volume ?? 1.0);
-
+          : (trackObj?.mixer?.volume ?? trackObj?.volume ?? nodes.volumeLinear);
       const pan =
         id === trackId && panVal !== undefined
           ? panVal
-          : (trackObj?.mixer?.pan ?? trackObj?.pan ?? 0);
+          : (trackObj?.mixer?.pan ?? trackObj?.pan ?? nodes.pan);
+      const solo =
+        id === trackId && soloVal !== undefined
+          ? soloVal
+          : Boolean(trackObj?.mixer?.solo ?? trackObj?.solo ?? false);
 
-      // CRITICAL Tone.js invariant: rampTo BEFORE setting mute (Tone.Volume.volume.rampTo clears mute!)
-      const targetDb = Tone.gainToDb(Math.max(0.0001, vol));
-      nodes.volume.volume.rampTo(targetDb, 0.05);
-      nodes.panner.pan.rampTo(pan, 0.05);
+      nodes.volumeLinear = vol;
+      nodes.volumeDb = gainToDb(vol);
+      nodes.pan = pan;
+      nodes.solo = solo;
+      nodes.muted = id === 'master' ? false : shouldBeMuted;
 
-      if (id === 'master' && nodes.source) {
-        nodes.volume.mute = false;
-        continue;
-      }
-
-      nodes.volume.mute = shouldBeMuted;
+      this.ctx.host.setTrackMixer(id, {
+        volume: vol * nodes.makeupGain,
+        pan,
+        mute: nodes.muted,
+        solo: id === 'master' || isAuditioning ? false : (!nodes.muted && solo),
+      });
     }
+
     callbacks.syncOriginals();
   }
 
-  public clearReverbTimer(key: string): void {
-    const revTimer = this.reverbTimers.get(key);
-    if (revTimer) {
-      clearTimeout(revTimer);
-      this.reverbTimers.delete(key);
-    }
-  }
-
-  public clearAllReverbTimers(): void {
-    for (const timer of this.reverbTimers.values()) clearTimeout(timer);
-    this.reverbTimers.clear();
-  }
-
   public disposeTrackNodes(trackId: string, onDisposeMaster?: () => void): void {
-    this.clearReverbTimer(trackId);
     const nodes = this.trackNodes.get(trackId);
     if (!nodes) return;
-
-    nodes.polySynth?.dispose();
-    if (nodes.drumSynths) {
-      if (nodes.drumSynths.disposeAll) {
-        nodes.drumSynths.disposeAll();
-      } else {
-        nodes.drumSynths.kick.dispose();
-        nodes.drumSynths.snare.dispose();
-        nodes.drumSynths.hihat.dispose();
-        nodes.drumSynths.clap.dispose();
-        nodes.drumSynths.tom.dispose();
-        nodes.drumSynths.perc.dispose();
-        nodes.drumSynths.crash.dispose();
-      }
-    }
     if (trackId === 'master') {
       onDisposeMaster?.();
     }
-    nodes.source?.dispose();
-    nodes.dryGate?.dispose();
-    nodes.makeupGain?.dispose();
-    nodes.input.dispose();
-    nodes.sectionGain?.dispose();
-    nodes.eq.dispose();
-    nodes.filter.dispose();
-    nodes.distortion?.dispose();
-    nodes.chorus?.dispose();
-    nodes.delay?.dispose();
-    nodes.reverb?.dispose();
-    nodes.compressor?.dispose();
-    nodes.panner3d?.dispose();
-    nodes.panner.dispose();
-    nodes.volume.dispose();
-    nodes.meter.dispose();
-
+    for (const handle of nodes.players.values()) {
+      handle.disposed = true;
+    }
+    nodes.players.clear();
+    nodes.disposed = true;
     this.trackNodes.delete(trackId);
+    this.ctx.host.removeTrack(trackId);
   }
 }
