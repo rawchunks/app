@@ -1046,10 +1046,9 @@ export const StageWave: React.FC<StageWaveProps> = ({
     if (!spectralBox || unmasking) return;
     setUnmasking(true);
     try {
-      const res = await editingClient.unmask({
+      const res = await editingClient.unmaskBand({
         songId,
         audioUrl: resolvedUrl || undefined,
-        mode: 'unmask',
         startSec: Number(spectralBox.startSec.toFixed(2)),
         endSec: Number(spectralBox.endSec.toFixed(2)),
         lowHz: spectralBox.lowHz,

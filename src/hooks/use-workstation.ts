@@ -98,7 +98,7 @@ export function useWorkstation({
       if (!isReconnecting) {
         setError(
           kind === 'editing'
-            ? 'Connect the creator wallet to open this song'
+            ? 'Connect your wallet to open this song'
             : 'Connect the creator wallet to direct this video',
         );
       }

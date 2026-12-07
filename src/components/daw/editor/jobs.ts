@@ -681,10 +681,9 @@ export function useJobs({
         } else if (task === 'complete') {
           if (!prompt.trim()) throw new Error('Describe the accompaniment');
           const defaultCompleteClasses = editing.completePresets?.[0]?.trackClasses;
-          endpoint = '/api/editing/apply';
+          endpoint = '/api/editing/accompany';
           payload = {
             ...payload,
-            task: 'complete',
             prompt: prompt.trim(),
             lyrics: lyrics.trim() ? lyrics : undefined,
             trackClasses:
