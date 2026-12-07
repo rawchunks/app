@@ -1415,9 +1415,22 @@
     }
   }
 
+  @media (max-width: 768px) and (max-height: 620px) {
+    .app-player {
+      height: 46px;
+      min-height: 46px;
+    }
+  }
+
+  @media (max-width: 768px) and (max-height: 480px) {
+    .app-viewport:has(.studio-container) .app-player {
+      display: none;
+    }
+  }
+
   @media (max-width: 768px) and (max-height: 460px) {
     .app-player {
-      min-height: 48px;
+      min-height: 46px;
     }
   }
 

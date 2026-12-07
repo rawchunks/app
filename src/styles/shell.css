@@ -337,6 +337,28 @@
     }
   }
 
+  @media (max-width: 768px) and (max-height: 620px) {
+    .app-header {
+      height: 42px;
+    }
+
+    .tabbar-btn {
+      min-height: 44px;
+      padding: 3px 2px;
+      gap: 2px;
+    }
+  }
+
+  @media (max-width: 768px) and (max-height: 480px) {
+    .app-viewport:has(.studio-container) .app-header {
+      height: 40px;
+    }
+
+    .app-viewport:has(.studio-container) .tabbar {
+      display: none;
+    }
+  }
+
   @media (max-width: 768px) and (max-height: 460px) {
     .tabbar-btn {
       min-height: 40px;

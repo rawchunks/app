@@ -852,7 +852,7 @@
     justify-content: space-between;
     width: 100%;
     height: 100%;
-    padding: 4px 5px;
+    padding: 4px 3px;
     box-sizing: border-box;
   }
 
@@ -3186,6 +3186,17 @@
     }
   }
 
+  @media (max-width: 360px) {
+    .studio-pricing-grid {
+      gap: 4px;
+    }
+
+    .studio-pricing-input-wrap .studio-field-label {
+      letter-spacing: 0;
+      font-size: 11px;
+    }
+  }
+
   @media (max-width: 768px) and (max-height: 680px) {
     .studio-container {
       padding: 4px 8px;
@@ -3240,31 +3251,151 @@
     }
   }
 
-  @media (max-width: 768px) and (max-height: 520px) {
+  @media (max-width: 768px) and (max-height: 620px) {
+    .studio-mobile-switch-btn {
+      min-height: 30px;
+      height: 30px;
+    }
+
+    .studio-panel-config,
+    .studio-panel-feed {
+      padding: 5px 8px;
+      gap: 4px;
+    }
+
+    .studio-card-header {
+      height: 26px;
+      min-height: 26px;
+    }
+
+    .studio-card-body {
+      padding: 4px 8px;
+      gap: 3px;
+    }
+
+    .studio-field-group {
+      gap: 2px;
+    }
+
+    .studio-identity-grid {
+      grid-template-columns: 46px minmax(0, 1fr);
+      gap: 8px;
+    }
+
+    .studio-avatar-box {
+      width: 46px;
+      height: 46px;
+    }
+
+    .studio-avatar-upload-trigger {
+      padding: 3px 2px;
+    }
+
+    .studio-avatar-upload-icon svg {
+      width: 15px;
+      height: 15px;
+    }
+
+    .studio-avatar-sparkle-btn {
+      width: 16px;
+      height: 16px;
+      top: 3px;
+      right: 3px;
+    }
+
+    .daw-tooltip-wrapper.studio-avatar-sparkle-wrap {
+      top: 3px;
+      right: 3px;
+    }
+
+    .studio-avatar-label {
+      font-size: 10.5px;
+      letter-spacing: 0;
+    }
+
+    .studio-panel-config textarea.cyber-input-field:not(.studio-lyrics-box-textarea):not(.studio-vibe-textarea) {
+      min-height: 28px;
+      max-height: 34px;
+      padding: 3px 8px;
+    }
+
+    .studio-lyrics-row {
+      gap: 2px;
+    }
+
+    .studio-generate-btn {
+      min-height: 30px;
+      padding: 3px 10px;
+    }
+
+    .studio-accordion:has(.studio-card-section.financials.active) .studio-card-section:not(.financials) {
+      flex: 0 0 auto;
+    }
+
+    .studio-accordion:has(.studio-card-section.financials.active) .studio-card-section:not(.financials) .studio-card-body {
+      display: none;
+    }
+
+    .studio-accordion:has(.studio-card-section.financials.active) .studio-card-section:not(.financials) .studio-card-chevron {
+      transform: rotate(180deg);
+    }
+  }
+
+  @media (max-width: 768px) and (max-height: 480px) {
     .studio-container {
       padding: 4px 8px;
       gap: 4px;
     }
 
-    .studio-mobile-switch-btn {
-      min-height: 32px;
-      height: 32px;
+    .studio-mobile-switcher {
+      display: none;
     }
 
     .studio-panel-config,
     .studio-panel-feed {
-      padding: 6px 10px;
-      gap: 4px;
-    }
-
-    .studio-card-body {
       padding: 5px 8px;
       gap: 4px;
     }
 
-    .studio-field-group-vibe-prompt > .studio-field-label,
-    .studio-vibe-image-group > .studio-field-label {
+    .studio-accordion:has(.studio-card-section.active) .studio-card-section:not(.active) {
       display: none;
+    }
+
+    .studio-card-header {
+      height: 24px;
+      min-height: 24px;
+    }
+
+    .studio-card-body {
+      padding: 4px 8px;
+      gap: 3px;
+    }
+
+    .studio-field-group-vibe-prompt > .studio-field-label,
+    .studio-vibe-image-group > .studio-field-label,
+    .studio-lyrics-row > .studio-field-label {
+      display: none;
+    }
+
+    .studio-card-body:has(.studio-field-group-lyrics:focus-within) .studio-identity-grid,
+    .studio-card-body:has(.studio-field-group-lyrics:focus-within) .studio-field-group-prompt,
+    .studio-card-body:has(.studio-field-group-prompt:focus-within) .studio-field-group-lyrics,
+    .studio-card-body:has(.studio-identity-grid:focus-within) .studio-field-group-lyrics {
+      display: none;
+    }
+
+    .studio-card-body:has(.studio-field-group-prompt:focus-within) .studio-field-group-prompt {
+      flex: 1 1 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .studio-card-body:has(.studio-field-group-prompt:focus-within) .studio-field-group-prompt textarea.cyber-input-field {
+      flex: 1 1 0;
+      min-height: 0;
+      max-height: none;
+      height: 100%;
     }
 
     .studio-vibe-dropzone,
@@ -3278,8 +3409,8 @@
     }
 
     .studio-generate-btn {
-      min-height: 32px;
-      padding: 4px 12px;
+      min-height: 28px;
+      padding: 3px 10px;
     }
   }
 }
