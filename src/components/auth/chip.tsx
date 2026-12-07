@@ -84,7 +84,6 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
   const { connect: openConnectModal, isConnecting: isModalConnecting } = useConnectModal();
   const {
     paymentNetwork,
-    getChainByNetworkId,
     chains,
     evmChains,
     solanaChains,
@@ -95,11 +94,7 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
     userAddress,
     readAddress,
     isReconnecting: reconnecting,
-    isEvm,
     isResolving: userAddressResolving,
-    isActivated: solanaActivated,
-    requiredFundingLamports,
-    currentFundingLamports,
     disconnect,
   } = useSelectedUserAddress();
   const { hasConsented, isLoading: isConsentLoading } = useDisclaimerConsent();
@@ -201,7 +196,6 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
   const [autoConnecting, setAutoConnecting] = useState(false);
   const isReconnecting = Boolean(reconnecting || (autoConnecting && readAddress));
 
-  const chainInfo = paymentNetwork ? getChainByNetworkId(paymentNetwork) : undefined;
   const hasPaymentToken = useMemo(
     () => Boolean(thirdwebChainIdValue != null && getUsdcAddress(thirdwebChainIdValue)),
     [thirdwebChainIdValue, chains],
@@ -354,7 +348,7 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
     wallet?.disconnect();
   };
 
-  const chipDescription = [chainInfo?.name || 'Connected', shortAddress].filter(Boolean).join(' • ');
+  const chipDescription = shortAddress;
   const sheetTitle = showTerms ? 'GENERATION TERMS' : 'ACCOUNT';
 
   return (
@@ -370,7 +364,7 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
           onClick={() => setUserOpen(true)}
         >
           {avatar ? (
-            <img src={avatar} alt="" className="connect-avatar" />
+            <img src={avatar} alt="" className="connect-avatar" crossOrigin="anonymous" />
           ) : (
             <Wallet className="icon" aria-hidden="true" />
           )}
@@ -428,11 +422,6 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
             bio={bio}
             banner={banner}
             socials={socials}
-            isEvm={isEvm}
-            solanaActivated={solanaActivated}
-            paymentNetwork={paymentNetwork}
-            requiredFundingLamports={requiredFundingLamports}
-            currentFundingLamports={currentFundingLamports}
             selectedExplorerUrl={selectedExplorerUrl}
             copied={copied}
             hasConsented={hasConsented}

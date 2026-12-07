@@ -50,40 +50,70 @@ export const DisclaimerBody: React.FC<DisclaimerBodyProps> = ({
   const [termsAgreed, setTermsAgreed] = useState(false);
   const [isSigning, setIsSigning] = useState(false);
 
-  const activeAddress = userAddress ?? readAddress;
+  const signingAddress = account?.address?.trim() || null;
+  const activeAddress = signingAddress ?? userAddress ?? readAddress;
   const shortAddr = formatAddress(activeAddress);
 
   const signAndAccept = useCallback(async () => {
-    if (!activeAddress) return;
+    if (!account || !signingAddress) {
+      toast.error('Connect your account before signing');
+      return;
+    }
     setIsSigning(true);
     try {
       const timestamp = new Date().toISOString();
-      const message = buildTermsMessage(activeAddress, timestamp);
-      if (!account) throw new Error('Connect your account before signing');
+      const message = buildTermsMessage(signingAddress, timestamp);
       const signature = await account.signMessage({ message });
+
+      const signingIsEvm = signingAddress.startsWith('0x');
+      const pairEvm = signingIsEvm ? signingAddress : (evmAddress?.trim() || null);
+      const pairSvm = !signingIsEvm ? signingAddress : (svmAddress?.trim() || null);
+      const sessionPayload = api.getSignedSessionPayload(signingAddress);
+      const sessionProvesPair = Boolean(
+        pairEvm &&
+          pairSvm &&
+          sessionPayload?.evm?.toLowerCase() === pairEvm.toLowerCase() &&
+          sessionPayload?.svm === pairSvm,
+      );
+
+      const metadata: Record<string, unknown> = {
+        signedAt: timestamp,
+        ...(signingIsEvm ? { evmAddress: signingAddress } : { svmAddress: signingAddress }),
+        ...(sessionProvesPair && signingIsEvm && pairSvm ? { svmAddress: pairSvm } : {}),
+        ...(sessionProvesPair && !signingIsEvm && pairEvm ? { evmAddress: pairEvm } : {}),
+      };
 
       const res = await api.fetch('/api/user/consent', {
         method: 'POST',
-        userAddress: activeAddress,
+        userAddress: signingAddress,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          address: activeAddress,
-          svmAddress: svmAddress || undefined,
+          address: signingAddress,
+          ...(sessionProvesPair && signingIsEvm && pairSvm ? { svmAddress: pairSvm } : {}),
+          ...(sessionProvesPair && !signingIsEvm && pairEvm ? { evmAddress: pairEvm } : {}),
           signature,
           message,
           disclaimerType: POLICY_TYPE,
           policyVersion: POLICY_VERSION,
-          metadata: { evmAddress, signedAt: timestamp },
+          metadata,
         }),
       });
 
       if (!res.ok) {
-        const result = await res.json().catch(() => null);
-        throw new Error(result?.error || `Could not record consent (HTTP ${res.status}).`);
+        let errorMessage = `Could not record consent (HTTP ${res.status}).`;
+        try {
+          const result = await res.json();
+          if (typeof result?.error === 'string' && result.error) {
+            errorMessage = result.error;
+          }
+        } catch (parseErr) {
+          console.warn('[terms] Failed to parse consent error payload:', parseErr);
+        }
+        throw new Error(errorMessage);
       }
 
       await queryClient.invalidateQueries({ queryKey: ['user-consent'] });
-      const canon = canonical(activeAddress);
+      const canon = canonical(signingAddress);
       if (canon) {
         void queryClient.invalidateQueries({ queryKey: ['songs', 'creator', canon] });
       }
@@ -102,9 +132,9 @@ export const DisclaimerBody: React.FC<DisclaimerBodyProps> = ({
     } finally {
       setIsSigning(false);
     }
-  }, [account, activeAddress, evmAddress, svmAddress, onSigned, queryClient, shortAddr]);
+  }, [account, signingAddress, evmAddress, svmAddress, onSigned, queryClient, shortAddr]);
 
-  const canSign = relayAgreed && termsAgreed && !isSigning && Boolean(activeAddress);
+  const canSign = relayAgreed && termsAgreed && !isSigning && Boolean(signingAddress);
 
   return (
     <div className="dialog-body">

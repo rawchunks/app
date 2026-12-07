@@ -9,14 +9,12 @@ import {
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
-import type { NetworkId } from '@compose-market/sdk/chains';
 import { CreatorCard } from '@/components/creator/card';
 import { GUIDE_FLOWS } from '@/components/guide/steps';
 import { useGuide } from '@/components/guide/tour';
 import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
 import type { SocialLinkRecord } from '@/hooks/use-profile';
-import { isTestnet } from '@/lib/chain/registry';
 import { cn } from '@/lib/utils';
 
 export interface AccountPanelProps {
@@ -27,11 +25,6 @@ export interface AccountPanelProps {
   bio?: string | null;
   banner?: string | null;
   socials?: SocialLinkRecord[] | null;
-  isEvm: boolean;
-  solanaActivated: boolean;
-  paymentNetwork: NetworkId | null | undefined;
-  requiredFundingLamports: bigint | null | undefined;
-  currentFundingLamports: bigint | null | undefined;
   selectedExplorerUrl: string | null;
   copied: boolean;
   hasConsented: boolean;
@@ -42,11 +35,6 @@ export interface AccountPanelProps {
   onDisconnect: () => void;
 }
 
-function formatSol(lamports: bigint | null | undefined): string | null {
-  if (lamports == null) return null;
-  return (Number(lamports) / 1_000_000_000).toFixed(9).replace(/0+$/, '').replace(/\.$/, '');
-}
-
 export const AccountPanel: React.FC<AccountPanelProps> = ({
   displayAddress,
   shortAddress,
@@ -55,11 +43,6 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
   bio,
   banner,
   socials,
-  isEvm,
-  solanaActivated,
-  paymentNetwork,
-  requiredFundingLamports,
-  currentFundingLamports,
   selectedExplorerUrl,
   copied,
   hasConsented,
@@ -70,13 +53,6 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
   onDisconnect,
 }) => {
   const { activePage, startFlow } = useGuide();
-
-  const requiredActivationSol = formatSol(requiredFundingLamports);
-  const currentActivationSol = formatSol(currentFundingLamports);
-  const isActivationFunded =
-    requiredFundingLamports != null &&
-    currentFundingLamports != null &&
-    currentFundingLamports >= requiredFundingLamports;
 
   return (
     <div
@@ -96,19 +72,6 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
         socials={socials}
         onEdit={onEditProfile}
       />
-
-      {!isEvm && !solanaActivated && requiredActivationSol ? (
-        <p className="menu-note">
-          {isActivationFunded
-            ? 'Ready to activate when you start a session.'
-            : paymentNetwork && !isTestnet(paymentNetwork)
-              ? `Fund this address with ${requiredActivationSol} SOL or USDC to activate it.`
-              : `Fund this address with ${requiredActivationSol} SOL to activate it.`}
-        </p>
-      ) : null}
-      {!isEvm && !solanaActivated && requiredActivationSol && currentActivationSol ? (
-        <p className="menu-note">Detected: {currentActivationSol} SOL</p>
-      ) : null}
 
       <div className="account-sheet-row">
         <span className="label account-row-label">
