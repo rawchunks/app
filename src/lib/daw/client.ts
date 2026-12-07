@@ -499,3 +499,130 @@ export const mixClient = {
       'Mastering calculation failed',
     ),
 };
+
+export const roomsClient = {
+  ticket: (songId: string, signal?: AbortSignal) =>
+    api.json<{ token: string; role: 'owner' | 'editor' | 'viewer'; expiresAt: string; roomId: string }>(
+      `/api/rooms/${encodeURIComponent(songId)}/ticket`,
+      { method: 'POST', ...(signal ? { signal } : {}) },
+      'Failed to create room ticket',
+    ),
+
+  listMembers: (songId: string, signal?: AbortSignal) =>
+    api.json<{ members: Array<Record<string, unknown>> }>(
+      `/api/rooms/${encodeURIComponent(songId)}/members`,
+      { method: 'GET', ...(signal ? { signal } : {}) },
+      'Failed to list room members',
+    ),
+
+  addMember: (songId: string, address: string, role: 'editor' | 'viewer') =>
+    api.json<Record<string, unknown>>(
+      `/api/rooms/${encodeURIComponent(songId)}/members`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address, role }),
+      },
+      'Failed to add room member',
+    ),
+
+  removeMember: (songId: string, address: string) =>
+    api.json<Record<string, unknown>>(
+      `/api/rooms/${encodeURIComponent(songId)}/members/${encodeURIComponent(address)}`,
+      { method: 'DELETE' },
+      'Failed to remove room member',
+    ),
+
+  pushUpdates: (songId: string, payload: Record<string, unknown>) =>
+    api.json<Record<string, unknown>>(
+      `/api/rooms/${encodeURIComponent(songId)}/updates`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'Failed to push room updates',
+    ),
+
+  pullUpdates: (songId: string, sinceId = '0-0') =>
+    api.json<{ updates: Array<Record<string, unknown>> }>(
+      `/api/rooms/${encodeURIComponent(songId)}/updates?since=${encodeURIComponent(sinceId)}`,
+      { method: 'GET' },
+      'Failed to pull room updates',
+    ),
+
+  pushPresence: (songId: string, payload: Record<string, unknown>) =>
+    api.json<Record<string, unknown>>(
+      `/api/rooms/${encodeURIComponent(songId)}/presence`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'Failed to update presence',
+    ),
+
+  getPresence: (songId: string) =>
+    api.json<{ peers: Array<Record<string, unknown>> }>(
+      `/api/rooms/${encodeURIComponent(songId)}/presence`,
+      { method: 'GET' },
+      'Failed to load room presence',
+    ),
+};
+
+export const storageClient = {
+  checkChunks: (hashes: string[]) =>
+    api.json<{ present: string[]; missing: string[] }>(
+      '/api/storage/chunks/check',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hashes }),
+      },
+      'Failed to check storage chunks',
+    ),
+
+  putChunk: (hash: string, bytes: Uint8Array, contentType = 'application/octet-stream') =>
+    api.json<Record<string, unknown>>(
+      `/api/storage/chunks/${encodeURIComponent(hash)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': contentType },
+        body: bytes as unknown as BodyInit,
+      },
+      'Failed to upload audio chunk',
+    ),
+
+  chunkUrl: (hash: string) => `${api.baseUrl}/api/storage/chunks/${encodeURIComponent(hash)}`,
+};
+
+export const ipfsClient = {
+  pinJson: (content: Record<string, unknown>, name?: string) =>
+    api.json<{ cid: string; url?: string }>(
+      '/api/ipfs/json',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, ...(name ? { name } : {}) }),
+      },
+      'Failed to pin JSON metadata',
+    ),
+
+  pinFile: (dataBase64: string, filename: string, contentType?: string) =>
+    api.json<{ cid: string; url?: string }>(
+      '/api/ipfs/file',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataBase64, filename, ...(contentType ? { contentType } : {}) }),
+      },
+      'Failed to pin file',
+    ),
+
+  getCid: (cid: string) =>
+    api.json<Record<string, unknown>>(
+      `/api/ipfs/${encodeURIComponent(cid)}`,
+      { method: 'GET' },
+      'Failed to resolve IPFS CID',
+    ),
+};
