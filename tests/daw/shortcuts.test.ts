@@ -290,6 +290,36 @@ describe('DAW keyboard shortcut dispatcher (lib/daw/shortcuts.ts)', () => {
     expect(h.onRedo).toHaveBeenCalledTimes(2);
     expect(h.onDelete).not.toHaveBeenCalled();
   });
+
+  it('NEVER hijacks S, L, R, ArrowLeft, or ArrowRight while Keys or Drums musical typing is active', () => {
+    const h = createShortcutHandlers();
+
+    // Piano musical typing active: S (D note), L (D+1), ArrowLeft/Right step cursor MUST NOT trigger DAW shortcuts
+    expect(dispatchDawShortcut(keyEvent('s'), h, 'keys')).toBe(false);
+    expect(dispatchDawShortcut(keyEvent('l'), h, 'keys')).toBe(false);
+    expect(dispatchDawShortcut(keyEvent('ArrowLeft'), h, 'keys')).toBe(false);
+    expect(dispatchDawShortcut(keyEvent('ArrowRight'), h, 'keys')).toBe(false);
+    expect(h.onToggleSolo).not.toHaveBeenCalled();
+    expect(h.onToggleLoop).not.toHaveBeenCalled();
+    expect(h.onNudgePlayhead).not.toHaveBeenCalled();
+
+    // Drum musical typing active: R (Hi-hat), ArrowLeft/Right MUST NOT trigger AI Edit or Playhead Nudge
+    expect(dispatchDawShortcut(keyEvent('r'), h, 'drums')).toBe(false);
+    expect(dispatchDawShortcut(keyEvent('ArrowLeft'), h, 'drums')).toBe(false);
+    expect(dispatchDawShortcut(keyEvent('ArrowRight'), h, 'drums')).toBe(false);
+    expect(h.onEditSection).not.toHaveBeenCalled();
+    expect(h.onNudgePlayhead).not.toHaveBeenCalled();
+
+    // When musical typing is inactive (null), all bare shortcuts work normally
+    expect(dispatchDawShortcut(keyEvent('s'), h, null)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('l'), h, null)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('r'), h, null)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('ArrowRight'), h, null)).toBe(true);
+    expect(h.onToggleSolo).toHaveBeenCalledTimes(1);
+    expect(h.onToggleLoop).toHaveBeenCalledTimes(1);
+    expect(h.onEditSection).toHaveBeenCalledTimes(1);
+    expect(h.onNudgePlayhead).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', () => {

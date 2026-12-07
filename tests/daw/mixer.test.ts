@@ -1,44 +1,33 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('tone', async () => (await import('./tone')).toneMock);
-
-import { resetToneMock, toneEvents, toneMock } from './tone';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { dawEngine } from '@/lib/daw/engine';
+import { gainToDb } from '@/lib/daw/engine/graph';
 import { useDawStore } from '@/lib/daw/store';
 
-describe('DAW mixer rampTo-before-mute invariant', () => {
+describe('DAW mixer mute/solo and target-gain retention', () => {
   beforeEach(async () => {
-    resetToneMock();
     for (const track of useDawStore.getState().tracks) dawEngine.disposeTrack(track.id);
     dawEngine.resetProject();
     useDawStore.getState().initProject('mixer-test', 'Mixer Test', 30, '');
     await dawEngine.init();
   });
 
-  it('calls volume.rampTo before assigning volume.mute so muted tracks stay muted and retain target gain on unmute', () => {
+  it('retains target gain across mute/unmute transitions', () => {
     const track = useDawStore.getState().addTrack('pianoroll', 'Lead');
     dawEngine.getOrCreateTrackNodes(track.id);
-    toneEvents.length = 0;
 
     useDawStore.getState().updateTrackMixer(track.id, { volume: 0.5, muted: true });
     const nodes = dawEngine.getOrCreateTrackNodes(track.id);
 
-    const lastRamp = toneEvents.lastIndexOf('rampTo');
-    const lastMuteTrue = toneEvents.lastIndexOf('mute:true');
-    expect(lastRamp).toBeGreaterThanOrEqual(0);
-    expect(lastMuteTrue).toBeGreaterThan(lastRamp);
-    expect(nodes.volume.mute).toBe(true);
-
-    const expectedDb = toneMock.gainToDb(0.5);
-    expect(nodes.volume.volume.value).toBeCloseTo(expectedDb, 5);
+    expect(nodes.muted).toBe(true);
+    expect(nodes.volumeDb).toBeCloseTo(gainToDb(0.5), 5);
 
     useDawStore.getState().updateTrackMixer(track.id, { muted: false });
-    expect(nodes.volume.mute).toBe(false);
-    expect(nodes.volume.volume.value).toBeCloseTo(expectedDb, 5);
+    expect(nodes.muted).toBe(false);
+    expect(nodes.volumeDb).toBeCloseTo(gainToDb(0.5), 5);
   });
 
-  it('keeps non-soloed tracks muted after volume ramp and restores explicit mute state when solo clears', () => {
+  it('keeps non-soloed tracks muted and restores explicit mute state when solo clears', () => {
     const t1 = useDawStore.getState().addTrack('pianoroll', 'Keys');
     const t2 = useDawStore.getState().addTrack('sequencer', 'Drums');
     const t3 = useDawStore.getState().addTrack('strudel', 'Code');
@@ -47,16 +36,16 @@ describe('DAW mixer rampTo-before-mute invariant', () => {
     const n3 = dawEngine.getOrCreateTrackNodes(t3.id);
 
     useDawStore.getState().updateTrackMixer(t3.id, { muted: true });
-    expect(n3.volume.mute).toBe(true);
+    expect(n3.muted).toBe(true);
 
     useDawStore.getState().updateTrackMixer(t1.id, { solo: true });
-    expect(n1.volume.mute).toBe(false);
-    expect(n2.volume.mute).toBe(true);
-    expect(n3.volume.mute).toBe(true);
+    expect(n1.muted).toBe(false);
+    expect(n2.muted).toBe(true);
+    expect(n3.muted).toBe(true);
 
-    useDawStore.getState().updateTrackMixer(t1.id, { solo: false });
-    expect(n1.volume.mute).toBe(false);
-    expect(n2.volume.mute).toBe(false);
-    expect(n3.volume.mute).toBe(true);
+    useDawStore.getState().clearAllSolos();
+    expect(n1.muted).toBe(false);
+    expect(n2.muted).toBe(false);
+    expect(n3.muted).toBe(true);
   });
 });

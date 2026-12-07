@@ -1,9 +1,5 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('tone', async () => (await import('./tone')).toneMock);
-
-import { resetToneMock } from './tone';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { dawEngine } from '../../src/lib/daw/engine';
 import { useDawStore } from '../../src/lib/daw/store';
 import { createDefaultWaveSculpt } from '../../src/lib/daw/types';
@@ -17,7 +13,6 @@ import {
 
 describe('2D Wave-Sculpting & Two-Way Composition', () => {
   beforeEach(async () => {
-    resetToneMock();
     dawEngine.resetProject();
     await dawEngine.init();
     useDawStore.setState({

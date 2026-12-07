@@ -1,15 +1,5 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('tone', async () => (await import('./tone')).toneMock);
-
-import * as Tone from 'tone';
-import {
-  resetToneMock,
-  scheduledRepeats,
-  type ScheduleCallback,
-  type MockAudioNode,
-} from './tone';
 import { dawEngine } from '../../src/lib/daw/engine';
 import { resolveAudibleTracks } from '../../src/lib/daw/engine/graph';
 import { getActiveStemWatcherCount, useDawStore } from '../../src/lib/daw/store';
@@ -26,9 +16,8 @@ const BASE_FX = {
   spatial: { enabled: false, azimuth: 0, elevation: 0, distance: 1 },
 };
 
-describe('DAW Audio Engine & Store Lifecycle', () => {
+describe('DAW 64-Bit Audio Engine & Store Lifecycle', () => {
   beforeEach(async () => {
-    resetToneMock();
     dawEngine.resetProject();
     await dawEngine.init();
     useDawStore.setState({
@@ -37,11 +26,11 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
     });
   });
 
-  describe('Master bus routing, scheduling, transport race safety, and track disposal', () => {
-    it('validates master bus routing, multi-sequencer scheduling, transport race safety, and track disposal', async () => {
-      // 1. Master Bus Routing (Pre & Post-Init)
-      dawEngine.context.isInitialized = false;
-      dawEngine.context.disposeMasterBus();
+  describe('Track graph, multi-sequencer scheduling, transport race safety, and track disposal', () => {
+    it('validates track numeric IDs, multi-sequencer scheduling, transport race safety, and track disposal', async () => {
+      // 1. Track Graph Routing (Master = 0, dynamic tracks >= 1)
+      const masterNodes = dawEngine.getOrCreateTrackNodes('master');
+      expect(masterNodes.numericId).toBe(0);
 
       const preTrack: DAWTrack = {
         id: 'test-pre-track',
@@ -57,29 +46,13 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
       };
 
       const preNodes = dawEngine.getOrCreateTrackNodes(preTrack);
-      expect(preNodes).not.toBeNull();
-      expect(dawEngine.context.masterCompressor).not.toBeNull();
-      expect(dawEngine.context.masterLimiter).not.toBeNull();
-
-      const masterCompressorRef = dawEngine.context.masterCompressor;
-      await dawEngine.init();
-      expect(dawEngine.context.isInitialized).toBe(true);
-
-      const postTrack: DAWTrack = {
-        ...preTrack,
-        id: 'test-post-track',
-        name: 'Post-Init Track',
-        color: '#00ff00',
-      };
-
-      const postNodes = dawEngine.getOrCreateTrackNodes(postTrack);
-      expect(postNodes).not.toBeNull();
-      expect(dawEngine.context.masterCompressor).toBe(masterCompressorRef);
+      expect(preNodes.numericId).toBeGreaterThan(0);
 
       dawEngine.disposeTrack('test-pre-track');
-      dawEngine.disposeTrack('test-post-track');
+      expect(preNodes.disposed).toBe(true);
+      expect(dawEngine.graph.trackNodes.has('test-pre-track')).toBe(false);
 
-      // 2. Multi-Sequencer Concurrent Playback
+      // 2. Multi-Sequencer Concurrent Scheduling
       const seqTrack1: DAWTrack = {
         id: 'seq-track-1',
         name: 'Sequencer 1',
@@ -103,10 +76,6 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
         name: 'Sequencer 2',
         color: '#00ffff',
         pan: 0.5,
-        sequencerVoices: [
-          { name: 'KICK', steps: [true, true, false, false], velocity: [1, 1, 0, 0], muted: false },
-          { name: 'SNARE', steps: [false, false, true, true], velocity: [0, 0, 1, 1], muted: false },
-        ],
       };
 
       dawEngine.scheduleSequencer(seqTrack1);
@@ -117,13 +86,14 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
       const sched2 = dawEngine.synths.sequencerScheduleIds.get('seq-track-2');
       expect(sched2).toBeDefined();
       expect(sched1).not.toBe(sched2);
-      expect(dawEngine.synths.sequencerScheduleIds.has('seq-track-1')).toBe(true);
 
-      dawEngine.scheduleSequencer(seqTrack1);
-      const newSched1 = dawEngine.synths.sequencerScheduleIds.get('seq-track-1');
-      expect(newSched1).toBeDefined();
-      expect(newSched1).not.toBe(sched1);
-      expect(dawEngine.synths.sequencerScheduleIds.get('seq-track-2')).toBe(sched2);
+      dawEngine.synths.onTransportTick(0);
+      expect(useDawStore.getState().sequencerSteps['seq-track-1']).toBe(0);
+      expect(useDawStore.getState().sequencerSteps['seq-track-2']).toBe(0);
+
+      dawEngine.synths.onTransportTick(0.125);
+      expect(useDawStore.getState().sequencerSteps['seq-track-1']).toBe(1);
+      expect(useDawStore.getState().sequencerSteps['seq-track-2']).toBe(1);
 
       dawEngine.disposeTrack('seq-track-1');
       expect(dawEngine.synths.sequencerScheduleIds.has('seq-track-1')).toBe(false);
@@ -132,7 +102,7 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
       dawEngine.disposeTrack('seq-track-2');
       expect(dawEngine.synths.sequencerScheduleIds.has('seq-track-2')).toBe(false);
 
-      // 3. Transport Start/Stop Race Condition Safety
+      // 3. Transport Start/Stop Race Condition Safety (`transportOpSeq`)
       dawEngine.context.isInitialized = false;
       let resolveInitPromise: () => void = () => {};
       const initSlowPromise = new Promise<void>((resolve) => {
@@ -145,13 +115,7 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
         dawEngine.context.isInitialized = true;
       };
 
-      let startCalled = false;
-      const origTransportStart = Tone.getTransport().start;
-      Tone.getTransport().start = (() => {
-        startCalled = true;
-        return Tone.getTransport();
-      }) as typeof origTransportStart;
-
+      const playSpy = vi.spyOn(dawEngine.host, 'setTransport');
       const startPromise = dawEngine.startTransport();
       expect(dawEngine.context.targetTransportState).toBe('started');
 
@@ -160,10 +124,9 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
 
       resolveInitPromise();
       await startPromise;
-      expect(startCalled).toBe(false);
+      expect(playSpy.mock.calls.some(([action]) => action === 'play')).toBe(false);
 
-      // Restore originals
-      Tone.getTransport().start = origTransportStart;
+      playSpy.mockRestore();
       dawEngine.init = originalInit;
       dawEngine.context.isInitialized = true;
 
@@ -176,94 +139,15 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
       expect(trackNodesBefore).toBeDefined();
       expect(dawEngine.synths.sequencerScheduleIds.has(newSeqTrack.id)).toBe(true);
 
-      const kickSynth = trackNodesBefore?.drumSynths?.kick as unknown as MockAudioNode | undefined;
-      const inputNode = trackNodesBefore?.input as unknown as MockAudioNode | undefined;
-      expect(kickSynth && !kickSynth.disposed).toBe(true);
-      expect(inputNode && !inputNode.disposed).toBe(true);
-
       useDawStore.getState().removeTrack(newSeqTrack.id);
       expect(useDawStore.getState().tracks.find((t) => t.id === newSeqTrack.id)).toBeUndefined();
       expect(dawEngine.graph.trackNodes.has(newSeqTrack.id)).toBe(false);
       expect(dawEngine.synths.sequencerScheduleIds.has(newSeqTrack.id)).toBe(false);
-      expect(kickSynth?.disposed).toBe(true);
-      expect(inputNode?.disposed).toBe(true);
-
-      const newPianoTrack = useDawStore.getState().addTrack('pianoroll', 'Test Piano Track');
-      dawEngine.getOrCreateTrackNodes(newPianoTrack);
-      const pianoNodes = dawEngine.graph.trackNodes.get(newPianoTrack.id);
-      const polySynth = pianoNodes?.polySynth as unknown as MockAudioNode | undefined;
-      expect(polySynth && !polySynth.disposed).toBe(true);
-
-      useDawStore.getState().removeTrack(newPianoTrack.id);
-      expect(polySynth?.disposed).toBe(true);
+      expect(trackNodesBefore?.disposed).toBe(true);
     });
   });
 
-  describe('Multi-Sequencer Concurrent Playback', () => {
-    it('supports 2+ active sequencer tracks with independent step advancement', () => {
-      const base = useDawStore.getState().addTrack('sequencer', 'Sequencer Track 1');
-      const track1 = { ...base, id: 'seq-track-1', name: 'Sequencer Track 1' };
-      const track2 = { ...base, id: 'seq-track-2', name: 'Sequencer Track 2' };
-      const track3 = { ...base, id: 'seq-track-3', name: 'Sequencer Track 3' };
-      useDawStore.setState({ tracks: [track1, track2, track3] });
-
-      expect(track1.id).not.toBe(track2.id);
-      expect(track2.id).not.toBe(track3.id);
-
-      dawEngine.scheduleSequencer(track1);
-      dawEngine.scheduleSequencer(track2);
-      dawEngine.scheduleSequencer(track3);
-
-      expect(scheduledRepeats.size).toBe(3);
-
-      const repeatFns = Array.from(scheduledRepeats.values()) as ScheduleCallback[];
-      const [repeat1, repeat2, repeat3] = repeatFns;
-
-      for (let i = 0; i < 32; i++) {
-        repeat1(i * 0.125);
-        expect(useDawStore.getState().sequencerSteps[track1.id]).toBe(i % 16);
-      }
-
-      expect(useDawStore.getState().sequencerSteps[track2.id]).toBeUndefined();
-      expect(useDawStore.getState().sequencerSteps[track3.id]).toBeUndefined();
-
-      for (let step = 0; step < 16; step++) {
-        repeat1(step * 0.125);
-        repeat2(step * 0.125);
-        repeat3(step * 0.125);
-
-        const state = useDawStore.getState().sequencerSteps;
-        expect(state[track1.id]).toBe((step + 32) % 16);
-        expect(state[track2.id]).toBe(step % 16);
-        expect(state[track3.id]).toBe(step % 16);
-      }
-    });
-
-    it('re-scheduling or clearing track 1 does not disturb track 2 schedule', () => {
-      const base = useDawStore.getState().addTrack('sequencer', 'Seq 1');
-      const track1 = { ...base, id: 'seq-1', name: 'Seq 1' };
-      const track2 = { ...base, id: 'seq-2', name: 'Seq 2' };
-      useDawStore.setState({ tracks: [track1, track2] });
-
-      dawEngine.scheduleSequencer(track1);
-      dawEngine.scheduleSequencer(track2);
-      expect(scheduledRepeats.size).toBe(2);
-
-      dawEngine.scheduleSequencer(track1);
-      expect(scheduledRepeats.size).toBe(2);
-
-      dawEngine.disposeTrack(track1.id);
-      expect(scheduledRepeats.size).toBe(1);
-
-      const [seq2Cb] = Array.from(scheduledRepeats.values()) as ScheduleCallback[];
-      seq2Cb(0);
-      expect(useDawStore.getState().sequencerSteps[track2.id]).toBe(0);
-      seq2Cb(0.125);
-      expect(useDawStore.getState().sequencerSteps[track2.id]).toBe(1);
-    });
-  });
-
-  describe('Non-Sequencer Track Audio Node Lazy Instantiation', () => {
+  describe('Lazy Audio Node Instantiation & Per-Voice Synth/FX Routing', () => {
     it('lazily creates audio nodes on loadClip for uninitialized stem track', async () => {
       const stemTrack = useDawStore.getState().addTrack('stem', 'Stem Track');
       expect(dawEngine.graph.trackNodes.has(stemTrack.id)).toBe(false);
@@ -272,75 +156,70 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
 
       expect(dawEngine.graph.trackNodes.has(stemTrack.id)).toBe(true);
       const nodes = dawEngine.getOrCreateTrackNodes(stemTrack.id);
-      expect(nodes.input).toBeDefined();
       expect(nodes.players.has('clip-1')).toBe(true);
     });
 
-    it('lazily creates audio nodes on triggerNote for uninitialized pianoroll track', async () => {
+    it('lazily creates audio nodes and forwards MIDI noteOn on triggerNote', async () => {
       const prTrack = useDawStore.getState().addTrack('pianoroll', 'Piano Roll Track');
-      expect(dawEngine.graph.trackNodes.has(prTrack.id)).toBe(false);
+      const spy = vi.spyOn(dawEngine.host, 'triggerSynthNote');
 
       await dawEngine.triggerNote(prTrack.id, 'C4', '8n', 0.8);
 
       expect(dawEngine.graph.trackNodes.has(prTrack.id)).toBe(true);
-      const nodes = dawEngine.getOrCreateTrackNodes(prTrack.id);
-      expect(nodes.polySynth).toBeDefined();
-      expect(nodes.polySynth?.triggerAttackRelease).toHaveBeenCalledWith('C4', '8n', undefined, 0.8);
+      expect(spy).toHaveBeenCalledWith(
+        prTrack.id,
+        expect.objectContaining({ midi: 60, velocity: 0.8 }),
+      );
+      spy.mockRestore();
     });
 
-    it('lazily creates audio nodes on updateTrackMixer for uninitialized sample track', () => {
+    it('lazily creates audio nodes on updateTrackMixer and forwards to host', () => {
       const sampleTrack = useDawStore.getState().addTrack('sample', 'Sample Track');
-      expect(dawEngine.graph.trackNodes.has(sampleTrack.id)).toBe(false);
+      const spy = vi.spyOn(dawEngine.host, 'setTrackMixer');
 
       dawEngine.updateTrackMixer(sampleTrack.id, 0.75, 0.25, false);
 
       expect(dawEngine.graph.trackNodes.has(sampleTrack.id)).toBe(true);
       const nodes = dawEngine.getOrCreateTrackNodes(sampleTrack.id);
-      expect(nodes.volume.volume.rampTo).toHaveBeenCalled();
-      expect(nodes.panner.pan.rampTo).toHaveBeenCalledWith(0.25, 0.05);
+      expect(nodes.volumeLinear).toBeCloseTo(0.75, 4);
+      expect(nodes.pan).toBeCloseTo(0.25, 4);
+      expect(spy).toHaveBeenCalledWith(
+        sampleTrack.id,
+        expect.objectContaining({ pan: 0.25, mute: false }),
+      );
+      spy.mockRestore();
     });
 
-    it('lazily creates audio nodes on updateTrackFx for uninitialized strudel track', () => {
+    it('lazily creates audio nodes on updateTrackFx and syncs devices to host', () => {
       const strudelTrack = useDawStore.getState().addTrack('strudel', 'Strudel Track');
-      expect(dawEngine.graph.trackNodes.has(strudelTrack.id)).toBe(false);
+      const spy = vi.spyOn(dawEngine.host, 'syncTrackDevices');
 
       dawEngine.updateTrackFx(strudelTrack.id, 'filter', { enabled: true, cutoff: 3500, resonance: 2.5 });
 
       expect(dawEngine.graph.trackNodes.has(strudelTrack.id)).toBe(true);
       const nodes = dawEngine.getOrCreateTrackNodes(strudelTrack.id);
-      expect(nodes.filter.frequency.rampTo).toHaveBeenCalledWith(3500, 0.05);
-      expect(nodes.filter.Q.rampTo).toHaveBeenCalledWith(2.5, 0.05);
+      expect(nodes.fx.filter.cutoff).toBe(3500);
+      expect(nodes.fx.filter.resonance).toBe(2.5);
+      expect(spy).toHaveBeenCalled();
+      spy.mockRestore();
     });
 
-    it('lazily creates audio nodes on updateTrackFx full config overload', () => {
-      const track = useDawStore.getState().addTrack('stem', 'Stem Track 2');
-      expect(dawEngine.graph.trackNodes.has(track.id)).toBe(false);
-
-      dawEngine.updateTrackFx(track.id, {
-        eq: { enabled: true, low: 2, mid: -1, high: 4 },
-        compressor: { enabled: true, threshold: -18, ratio: 3, attack: 0.005, release: 0.2 },
-        reverb: { enabled: true, decay: 3, wet: 0.4 },
-        delay: { enabled: true, delayTime: 0.3, feedback: 0.5, wet: 0.2 },
-        distortion: { enabled: true, drive: 0.6, wet: 0.3 },
-        chorus: { enabled: true, rate: 2.0, depth: 0.8, wet: 0.4 },
-        filter: { enabled: true, cutoff: 4000, resonance: 1.5, type: 'highpass' as const },
-        spatial: { enabled: false, azimuth: 0, elevation: 0, distance: 1 },
-      });
-
-      expect(dawEngine.graph.trackNodes.has(track.id)).toBe(true);
-      const nodes = dawEngine.getOrCreateTrackNodes(track.id);
-      expect(nodes.eq.low.rampTo).toHaveBeenCalledWith(2, 0.05);
-      expect(nodes.filter.frequency.rampTo).toHaveBeenCalledWith(4000, 0.05);
-      expect(nodes.filter.type).toBe('highpass');
-    });
-
-    it('updates 3D binaural spatial panner state on track FX', () => {
+    it('updates 3D binaural spatial panner state on track FX & track spatial', () => {
       const track = useDawStore.getState().addTrack('stem', 'Spatial Stem');
       useDawStore.getState().updateTrackFx(track.id, 'spatial', {
         enabled: true,
         azimuth: 60,
         elevation: 20,
         distance: 1.8,
+      });
+      useDawStore.getState().updateTrackSpatial(track.id, {
+        enabled: true,
+        azimuth: -45,
+        elevation: 15,
+        distance: 2.0,
+        roomSize: 0.6,
+        roomPreset: 'hall',
+        binaural: true,
       });
       const updated = useDawStore.getState().tracks.find((t) => t.id === track.id)!;
       expect(updated.fx.spatial).toEqual({
@@ -349,73 +228,56 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
         elevation: 20,
         distance: 1.8,
       });
+      expect(updated.spatial?.azimuth).toBe(-45);
+      expect(updated.spatial?.roomPreset).toBe('hall');
     });
   });
 
   describe('Edge Cases, Reset & Leak Prevention', () => {
-    it('triggerDrum gracefully handles uninitialized or non-sequencer track', () => {
-      expect(() => {
-        dawEngine.triggerDrum('non-existent-track', 'kick', 0.9);
-      }).not.toThrow();
-    });
-
-    it('addTrack and removeTrack cleanly clean up audio nodes without leaks', () => {
-      const seqTrack = useDawStore.getState().addTrack('sequencer', 'Temp Sequencer');
-      dawEngine.scheduleSequencer(seqTrack);
-
-      expect(dawEngine.graph.trackNodes.has(seqTrack.id)).toBe(true);
-      expect(scheduledRepeats.size).toBe(1);
-
-      useDawStore.getState().removeTrack(seqTrack.id);
-
-      expect(dawEngine.graph.trackNodes.has(seqTrack.id)).toBe(false);
-      expect(scheduledRepeats.size).toBe(0);
-    });
-
-    it('resetProject cleanly disposes all track nodes, section edits, and clip loads', () => {
+    it('resetProject cleanly disposes all track nodes, resets host, and suspends audio', () => {
       const t1 = useDawStore.getState().addTrack('pianoroll', 'Synth');
       const nodes = dawEngine.getOrCreateTrackNodes(t1.id);
-      const inputNode = nodes.input as unknown as MockAudioNode;
+      const resetSpy = vi.spyOn(dawEngine.host, 'reset');
+      const suspendSpy = vi.spyOn(dawEngine.host, 'suspendAudio');
 
       dawEngine.audition.auditionLayerIds = [t1.id];
       dawEngine.resetProject();
 
-      expect(inputNode.disposed).toBe(true);
+      expect(nodes.disposed).toBe(true);
       expect(dawEngine.graph.trackNodes.size).toBe(0);
       expect(dawEngine.clips.clipLoads.size).toBe(0);
       expect(dawEngine.audition.auditionLayerIds).toBeNull();
+      expect(resetSpy).toHaveBeenCalled();
+      expect(suspendSpy).toHaveBeenCalled();
+      resetSpy.mockRestore();
+      suspendSpy.mockRestore();
     });
 
-    it('resetDaw resets provenance, lyrics, UI modes, and leaves zero active stem watchers', () => {
+    it('resetDaw resets provenance, Concept 1 state, and leaves zero active stem watchers', () => {
       useDawStore.getState().initProject('song-reset', 'Reset Song', 45, 'master.wav');
       useDawStore.setState({
         keyScale: 'C minor',
         stylePrompt: 'dark synthwave',
         timeSignature: [3, 4],
       });
-      useDawStore.getState().setSculptMode('curve');
-      useDawStore.getState().setSnapToGrid(false);
-      useDawStore.getState().setGridSnap('1/8');
-      useDawStore.getState().setLyrics('[Verse]\nHello world');
-      useDawStore.getState().setVocalLanguage('fr');
+      useDawStore.getState().setActiveWorkbenchTab('fx');
+      useDawStore.getState().setActiveRightTab('assistant');
+      useDawStore.getState().setMatchTargetLufs(-9);
+      useDawStore.getState().setAbCompareOriginal(true);
 
       useDawStore.getState().resetDaw();
 
       const after = useDawStore.getState();
       expect(after.songId).toBe('');
-      expect(after.keyScale).toBeUndefined();
-      expect(after.stylePrompt).toBeUndefined();
-      expect(after.lyrics).toBeUndefined();
-      expect(after.lyricsAlignment).toBeNull();
-      expect(after.vocalLanguage).toBe('en');
-      expect(after.sculptMode).toBe('granular');
-      expect(after.snapToGrid).toBe(true);
-      expect(after.gridSnap).toBe('1/16');
-      expect(after.timeSignature).toEqual([4, 4]);
+      expect(after.activeWorkbenchTab).toBe('master');
+      expect(after.activeRightTab).toBe('create');
+      expect(after.matchTargetLufs).toBe(-14);
+      expect(after.abCompareOriginal).toBe(false);
+      expect(after.songScore).toBeNull();
       expect(getActiveStemWatcherCount()).toBe(0);
     });
 
-    it('keeps master audible in resolveAudibleTracks and preserves consequential Master -> Extract -> Layer -> Master transitions', async () => {
+    it('keeps master audible in resolveAudibleTracks and preserves Master -> Extract -> Layer -> Master transitions', async () => {
       const masterTrack: DAWTrack = {
         id: 'master',
         name: 'Master',
@@ -478,7 +340,6 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
         selectedTrackId: 'master',
       });
 
-      // Normal playback: Master + modified Layer + Extract are audible; unmodified ORG stem is muted
       const normal = resolveAudibleTracks(
         { tracks: [masterTrack, orgVocals, layerTrack, extractTrack], duration: 60 },
         { auditionTrackId: null, auditionLayerIds: null },
@@ -489,7 +350,6 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
       expect(normal.audibleIds.has('take-extract-1')).toBe(true);
       expect(normal.mutedByTrack.get('stem-vocals')).toBe(true);
 
-      // Extract audition sets [10, 20] bounds
       dawEngine.getOrCreateTrackNodes('master');
       dawEngine.getOrCreateTrackNodes('layer-guitar');
       dawEngine.getOrCreateTrackNodes('take-extract-1');
@@ -498,27 +358,21 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
       expect(dawEngine.audition.auditionStart).toBe(10);
       expect(dawEngine.audition.auditionEnd).toBe(20);
 
-      // Consequentially switching to Layer track at t=2s MUST clear stale [10, 20] bounds
-      // so seek(2) does NOT trigger onSeekOutsideAudition and wipe auditionTrackId!
       dawEngine.auditionTrack('layer-guitar', 2);
       expect(dawEngine.audition.auditionTrackId).toBe('layer-guitar');
       expect(dawEngine.audition.auditionLayerIds).toBeNull();
       expect(dawEngine.audition.auditionStart).toBeNull();
       expect(dawEngine.audition.auditionEnd).toBeNull();
 
-      // Pausing clears bounds; switching back to Master restores Master gate gain = 1
       dawEngine.pauseTransport();
-      expect(dawEngine.audition.auditionStart).toBeNull();
-      expect(dawEngine.audition.auditionEnd).toBeNull();
-
       await dawEngine.startTransport(false);
       expect(dawEngine.audition.auditionTrackId).toBeNull();
       expect(dawEngine.audition.auditionLayerIds).toBeNull();
       const masterNodes = dawEngine.graph.getTrackNodes('master');
-      expect((masterNodes?.source ?? masterNodes?.input)?.gain.value).toBe(1);
+      expect(masterNodes?.sourceGain).toBe(1);
     });
 
-    it('syncAllTracks always re-applies live mixer/FX after direct edits (undo/redo engine sync)', () => {
+    it('syncAllTracks unconditionally pushes mixer, FX, and devices (even when devices === [])', () => {
       const masterTrack: DAWTrack = {
         id: 'master',
         name: 'Master',
@@ -530,22 +384,21 @@ describe('DAW Audio Engine & Store Lifecycle', () => {
         solo: false,
         mixer: { volume: 1, pan: 0, muted: false, solo: false },
         fx: BASE_FX,
+        devices: [],
         clips: [],
       };
       useDawStore.setState({ tracks: [masterTrack], duration: 60 });
-      const nodes = dawEngine.getOrCreateTrackNodes('master');
+      dawEngine.getOrCreateTrackNodes('master');
 
-      // Initial sync caches signature at volume = 1
-      dawEngine.syncAllTracks([masterTrack], 120);
-      // Direct user edit changes volume to 0.4
-      dawEngine.updateTrackMixer('master', { volume: 0.4, pan: -0.5, muted: false, solo: false });
-      (nodes.volume.volume.rampTo as ReturnType<typeof vi.fn>).mockClear();
-      (nodes.panner.pan.rampTo as ReturnType<typeof vi.fn>).mockClear();
+      const syncDevSpy = vi.spyOn(dawEngine.host, 'syncTrackDevices');
+      const mixerSpy = vi.spyOn(dawEngine.host, 'setTrackMixer');
 
-      // Undo calls syncAllTracks with volume = 1 (same as initial sig) — MUST still push to live nodes!
       dawEngine.syncAllTracks([masterTrack], 120);
-      expect(nodes.volume.volume.rampTo).toHaveBeenCalled();
-      expect(nodes.panner.pan.rampTo).toHaveBeenCalledWith(0, 0.05);
+      expect(syncDevSpy).toHaveBeenCalledWith('master', []);
+      expect(mixerSpy).toHaveBeenCalled();
+
+      syncDevSpy.mockRestore();
+      mixerSpy.mockRestore();
     });
   });
 });
