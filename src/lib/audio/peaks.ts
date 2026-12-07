@@ -24,8 +24,37 @@ export interface BipolarPeaks {
   duration: number;
 }
 
-const MAX_PEAK_CACHE_ENTRIES = 512;
+const MAX_PEAK_CACHE_ENTRIES = 128;
 const MAX_LOCALSTORAGE_WAVEFORMS = 24;
+
+export const MAX_DECODED_PEAK_BUFFERS = 6;
+const decodedPeakBuffers = new Map<string, AudioBuffer>();
+
+export function cacheDecodedPeakBuffer(url: string, buffer: AudioBuffer): void {
+  if (!url || !buffer) return;
+  decodedPeakBuffers.delete(url);
+  while (decodedPeakBuffers.size >= MAX_DECODED_PEAK_BUFFERS) {
+    const oldest = decodedPeakBuffers.keys().next().value;
+    if (oldest !== undefined) decodedPeakBuffers.delete(oldest);
+    else break;
+  }
+  decodedPeakBuffers.set(url, buffer);
+}
+
+export function getCachedDecodedPeakBuffer(url: string): AudioBuffer | null {
+  if (!url) return null;
+  const hit = decodedPeakBuffers.get(url);
+  if (!hit) return null;
+  decodedPeakBuffers.delete(url);
+  decodedPeakBuffers.set(url, hit);
+  return hit;
+}
+
+export function clearPeakMemoryCaches(): void {
+  decodedPeakBuffers.clear();
+  canonicalPeakCache.clear();
+  resolvedCanonicalPeaks.clear();
+}
 
 const canonicalPeakCache = new Map<string, Promise<BipolarPeaks>>();
 const resolvedCanonicalPeaks = new Map<string, BipolarPeaks>();
@@ -314,6 +343,7 @@ onAudioFetched((url, raw) => {
 });
 
 onAudioDecoded((url, decoded) => {
+  cacheDecodedPeakBuffer(url, decoded);
   const key = canonicalCacheKey(url, 0, undefined);
   if (resolvedCanonicalPeaks.has(key)) return;
   const bufPeaks = extractBipolarPeaksFromBuffer(decoded, 512, 0, undefined);

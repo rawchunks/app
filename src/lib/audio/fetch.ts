@@ -4,7 +4,7 @@ import { readCachedAudio, writeCachedAudio } from '../storage/media';
 export type AudioLoadPriority = 'high' | 'normal';
 
 const MAX_BACKGROUND_CONCURRENCY = 3;
-const MAX_DECODED_BUFFER_CACHE_ENTRIES = 24;
+export const MAX_DECODED_BUFFER_CACHE_ENTRIES = 6;
 
 let activeBackgroundFetches = 0;
 
