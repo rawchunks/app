@@ -1,39 +1,35 @@
 import React, { useRef } from 'react';
 import {
-  Play,
-  Pause,
-  ExternalLink,
   Disc3,
   Download,
-  Headphones,
-  Share2,
-  MoreHorizontal,
-  Trash2,
+  ExternalLink,
   Film,
+  Headphones,
+  MoreHorizontal,
+  Pause,
+  Play,
+  Share2,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
-import { Tooltip } from '../daw/tooltip';
-import { Popover } from '../popover';
-import { useLicense } from '../../hooks/use-license';
-import {
-  classifySongNetwork,
-  formatUsd,
-  getNetworkLogo,
-  type NetworkFilter,
-} from '../../hooks/use-earnings';
-import {
-  resolveNetworkName,
-  resolveTxUrl,
-} from './card';
-import { GenreBadges } from '../dashboard/genres';
-import { navigateToSong } from '../../lib/routes';
-import type { Song, SongEarningsItem } from '../../lib/schema';
+import { Tooltip } from '@/components/ui/tooltip';
+import { Popover } from '@/components/ui/popover';
+import { Cover } from './cover';
+import { resolveNetworkName, resolveTxUrl } from './creator';
+import { Badges as GenreBadges } from './tags';
+import { useLicense, type LiveSongLicenseMetrics } from '@/hooks/use-license';
+import { classifyNetwork as classifySongNetwork, getNetworkLogo } from '@/lib/chain/registry';
+import type { NetworkFilter } from '@/lib/earnings';
+import { usd as formatUsd } from '@/lib/format';
+import { navigateToSong } from '@/lib/routes';
+import type { Song, SongEarningsItem } from '@/lib/schema';
 
 export interface AssetProps {
   song: Song;
   creatorHandle?: string | null;
   versionNumber?: number | null;
   earning?: SongEarningsItem;
+  liveLicense?: LiveSongLicenseMetrics | null;
   networkFilter?: NetworkFilter;
   albumTitle: string | null;
   albumCover: string | null;
@@ -49,16 +45,12 @@ export interface AssetProps {
   onDelete?: (id: string) => void;
 }
 
-/**
- * Published & Monetized Catalog Asset Row (/dashboard).
- * Displays per-song profit (licenses + streams), license inventory (sold vs remaining),
- * recorded public plays, multi-album assignment, and settlement receipt link.
- */
 export const Asset: React.FC<AssetProps> = ({
   song,
   creatorHandle,
   versionNumber = null,
   earning,
+  liveLicense: providedLicense,
   networkFilter = 'all',
   albumTitle,
   albumCover,
@@ -74,7 +66,22 @@ export const Asset: React.FC<AssetProps> = ({
   onDelete,
 }) => {
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const { data: liveLicense, sold: liveSold } = useLicense(song);
+  const useSelfLicense = providedLicense === undefined;
+  const { data: fetchedLicense, sold: fetchedSold } = useLicense(
+    song,
+    undefined,
+    useSelfLicense,
+    useSelfLicense,
+  );
+
+  const liveSold = providedLicense !== undefined ? providedLicense?.sold : fetchedSold;
+  const liveRemaining =
+    providedLicense !== undefined
+      ? providedLicense?.remaining
+      : fetchedLicense?.remaining !== undefined
+        ? Number(fetchedLicense.remaining)
+        : undefined;
+  const liveMinted = providedLicense !== undefined ? providedLicense?.minted : undefined;
 
   const effectiveNetwork = song.network || earning?.network || null;
   const { family: songNetFamily } = classifySongNetwork(effectiveNetwork);
@@ -88,18 +95,20 @@ export const Asset: React.FC<AssetProps> = ({
     ? Math.max(earning?.licensesSold ?? 0, liveSold ?? 0)
     : (earning?.licensesSold ?? 0);
   const licensesRemaining =
-    liveLicense?.remaining !== undefined
-      ? Number(liveLicense.remaining)
+    liveRemaining !== undefined
+      ? liveRemaining
       : earning?.licensesRemaining !== undefined
         ? earning.licensesRemaining
         : song.licenses;
   const licensesMinted = Math.max(
     earning?.licensesMinted ?? 0,
+    liveMinted ?? 0,
     song.licenses,
     licensesSold + licensesRemaining,
   );
 
-  const licensePrice = earning?.licensePriceUsd ?? song.license_price ?? 0;
+  const licensePrice =
+    earning?.licensePriceUsd ?? providedLicense?.priceUsd ?? song.license_price ?? 0;
   const streamPrice = earning?.streamPriceUsd ?? song.stream_price ?? 0;
   const computedLicProfit = matchesSelectedNetwork
     ? Number((licensesSold * licensePrice * 0.8).toFixed(6))
@@ -117,13 +126,6 @@ export const Asset: React.FC<AssetProps> = ({
     earning?.explorerUrl ||
     resolveTxUrl(effectiveNetwork || undefined, song.tx_hash || earning?.txHash || undefined, song.tx_url);
 
-  const coverSrc =
-    song.image && song.image.trim() !== ''
-      ? song.image
-      : albumCover && albumCover.trim() !== ''
-        ? albumCover
-        : '/branding/mark.svg';
-  const isFallbackCover = coverSrc === '/branding/mark.svg';
   const soldRatio =
     licensesMinted > 0 ? Math.min(100, Math.round((licensesSold / licensesMinted) * 100)) : 0;
   const songGenres = [
@@ -137,7 +139,6 @@ export const Asset: React.FC<AssetProps> = ({
       className={`earn-list-row ${isPlayingThis ? 'playing' : ''}`}
       role="row"
     >
-      {/* Track Identity (Single Play/Pause Trigger on Cover Thumbnail) */}
       <div className="earn-list-cell earn-cell-track" role="cell">
         <button
           type="button"
@@ -145,11 +146,11 @@ export const Asset: React.FC<AssetProps> = ({
           onClick={onPlayToggle}
           aria-label={isPlayingThis ? `Pause ${song.title}` : `Play ${song.title}`}
         >
-          <img
-            src={coverSrc}
+          <Cover
+            image={song.image}
+            albumCover={albumCover}
             alt={song.title}
-            className={`finder-list-thumb ${isFallbackCover ? 'fallback' : ''}`}
-            loading="lazy"
+            className="finder-list-thumb"
           />
           <span className="finder-list-thumb-overlay" aria-hidden="true">
             {isPlayingThis ? <Pause size={12} /> : <Play size={12} />}
@@ -203,7 +204,6 @@ export const Asset: React.FC<AssetProps> = ({
         </div>
       </div>
 
-      {/* Network */}
       <div className="earn-list-cell earn-cell-network" role="cell">
         <div className="earn-network-pill">
           {netLogo && <img src={netLogo} alt={netName} className="earn-network-logo" />}
@@ -224,7 +224,6 @@ export const Asset: React.FC<AssetProps> = ({
         </div>
       </div>
 
-      {/* Profit (Licenses + Streams) */}
       <div className="earn-list-cell earn-cell-profit" role="cell">
         <Tooltip
           title="Creator Profit (80%)"
@@ -241,7 +240,6 @@ export const Asset: React.FC<AssetProps> = ({
         </Tooltip>
       </div>
 
-      {/* Licenses Sold / Remaining */}
       <div className="earn-list-cell earn-cell-licenses" role="cell">
         <div className="earn-license-meter-wrap">
           <div className="earn-license-counts">
@@ -254,7 +252,6 @@ export const Asset: React.FC<AssetProps> = ({
         </div>
       </div>
 
-      {/* Recorded Plays & Unit Rates */}
       <div className="earn-list-cell earn-cell-metrics" role="cell">
         <div className="earn-metrics-stack">
           <span className="earn-plays-pill" title={`${plays} public plays`}>
@@ -267,7 +264,6 @@ export const Asset: React.FC<AssetProps> = ({
         </div>
       </div>
 
-      {/* Release Options Dropdown */}
       <div
         className="earn-list-cell earn-cell-actions"
         role="cell"

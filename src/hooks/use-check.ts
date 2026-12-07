@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { api, watch } from '../lib/api';
-import { bus } from '../lib/bus';
+import { api } from '../lib/api/client';
+import { keys } from '../lib/api/keys';
+import { watch } from '../lib/api/stream';
+import { bus, emitPayment } from '../lib/bus';
 import { openGate } from '../lib/gate';
 import { store } from '../lib/store';
-import type { Check, Scope } from '../lib/schema';
+import { readWorkstationSong } from '../lib/storage/account';
+import type { Check, Scope, Song } from '../lib/schema';
 import { useOptions } from './use-options';
 import { useSelectedUserAddress } from './use-address';
 
@@ -36,7 +39,7 @@ function identity(address: string): string {
 }
 
 export function checkKey(songId: string, address: string) {
-  return ['check', songId, identity(address)] as const;
+  return keys.check.song(songId, address);
 }
 
 export function isCheckActive(check: Check | null | undefined): boolean {
@@ -81,8 +84,7 @@ function isCheckRecord(value: unknown): value is Check {
 }
 
 function notifyPaymentStatus(status: 'settled' | 'aborted'): void {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent('rawchunks:session-payment', { detail: { status } }));
+  emitPayment({ status });
 }
 
 function notifyCheckCompletion(check: Check): void {
@@ -234,15 +236,24 @@ function followCheck(
     });
 }
 
-function resolveKnownCreator(songId: string | null | undefined, explicitCreator?: string | null): string | null {
+function resolveKnownCreator(
+  queryClient: QueryClient,
+  songId: string | null | undefined,
+  explicitCreator?: string | null,
+): string | null {
   if (explicitCreator && explicitCreator.trim()) return explicitCreator.trim();
   if (!songId) return null;
+  const cachedQueries = queryClient.getQueriesData<Song[]>({ queryKey: ['songs'] });
+  for (const [, list] of cachedQueries) {
+    if (!Array.isArray(list)) continue;
+    const hit = list.find((item) => item?.id === songId);
+    if (hit?.creator) return hit.creator;
+  }
   const s = store.getState();
-  const fromSongs = s.songs.find((item) => item.id === songId);
-  if (fromSongs?.creator) return fromSongs.creator;
   const fromTracks = s.tracks.find((item) => item.song.id === songId);
   if (fromTracks?.song.creator) return fromTracks.song.creator;
-  if (s.editingSong?.id === songId && s.editingSong.creator) return s.editingSong.creator;
+  const editing = readWorkstationSong('editing');
+  if (editing?.id === songId && editing.creator) return editing.creator;
   if (s.activeSong?.id === songId && s.activeSong.creator) return s.activeSong.creator;
   return null;
 }
@@ -271,7 +282,7 @@ export function useCheck(
 
   const activeAddress = userAddress || readAddress || null;
   const canonAddress = activeAddress ? identity(activeAddress) : null;
-  const knownCreator = resolveKnownCreator(songId, creator);
+  const knownCreator = resolveKnownCreator(queryClient, songId, creator);
   const isOwner = Boolean(canonAddress && (!knownCreator || matchesIdentity(knownCreator)));
   const canQuery = Boolean(isEnabled && songId && canonAddress && enabled && isOwner);
 

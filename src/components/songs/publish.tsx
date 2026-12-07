@@ -1,14 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { Modal } from '../modal';
-import { Button } from '../button';
-import { Badge } from '../badge';
-import { Checkbox } from '../ui/checkbox';
-import { Song, Album } from '@/lib/schema';
-import { Tooltip } from '../daw/tooltip';
-import { NetworkSelector } from '../network';
-import { checkBadgeVariant, checkStatusLabel, useCheck } from '@/hooks/use-check';
+import { Modal } from '@/components/ui/modal';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Tooltip } from '@/components/ui/tooltip';
+import { NetworkSelector } from '@/components/auth/network';
 import { Report } from './check';
+import { checkBadgeVariant, checkStatusLabel, useCheck } from '@/hooks/use-check';
+import { address as formatAddress } from '@/lib/format';
+import type { Album, Song } from '@/lib/schema';
 
 export interface PublishModalProps {
   isOpen: boolean;
@@ -33,13 +34,11 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   onEditSection,
   pending = false,
 }) => {
-  const {
-    check,
-    isChecking,
-    isEnabled,
-    defaultCredits,
-    run,
-  } = useCheck(song?.id, isOpen && Boolean(song), song?.creator);
+  const { check, isChecking, isEnabled, defaultCredits, run } = useCheck(
+    song?.id,
+    isOpen && Boolean(song),
+    song?.creator,
+  );
   const [reportOpen, setReportOpen] = useState(false);
   const [matchAcknowledged, setMatchAcknowledged] = useState(false);
   const [confirmUnchecked, setConfirmUnchecked] = useState(false);
@@ -60,7 +59,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   if (!song) return null;
 
   const songAlbums = albums.filter(
-    (a) => (song.album_ids?.includes(a.id) ?? false) || (a.song_ids?.includes(song.id) ?? false)
+    (a) => (song.album_ids?.includes(a.id) ?? false) || (a.song_ids?.includes(song.id) ?? false),
   );
   const albumLabel =
     songAlbums.length > 0
@@ -69,8 +68,11 @@ export const PublishModal: React.FC<PublishModalProps> = ({
 
   const isRemix = Boolean(song.is_remix || song.source);
   const isUnchecked = Boolean(isEnabled && !isChecking && (!check || check.status === 'error'));
-  const requiresMatchAck = Boolean(isEnabled && check?.status === 'ready' && check.risk === 'match');
+  const requiresMatchAck = Boolean(
+    isEnabled && check?.status === 'ready' && check.risk === 'match',
+  );
   const confirmDisabled = pending || isChecking || (requiresMatchAck && !matchAcknowledged);
+  const displayAddress = formattedAddress || formatAddress(activeAddress, '—');
 
   const executePublish = async () => {
     const ok = await onConfirm(song);
@@ -79,7 +81,16 @@ export const PublishModal: React.FC<PublishModalProps> = ({
 
   return (
     <>
-      <Modal guideOwner="publish" guideAnchor="publish.review" guideEntity={song.id} isOpen={isOpen} onClose={onClose} title="CONFIRM PUBLICATION" size="sm" className="publish-modal">
+      <Modal
+        guideOwner="publish"
+        guideAnchor="publish.review"
+        guideEntity={song.id}
+        isOpen={isOpen}
+        onClose={onClose}
+        title="CONFIRM PUBLICATION"
+        size="sm"
+        className="publish-modal"
+      >
         <div className="publish-content">
           <div className="publish-desc">
             {isRemix
@@ -91,9 +102,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
             <div className="publish-spec-row">
               <span className="publish-label">ACCOUNT</span>
               <Tooltip title={activeAddress || ''} className="publish-val-wrap">
-                <span className="publish-val">
-                  {formattedAddress || activeAddress || '—'}
-                </span>
+                <span className="publish-val">{displayAddress}</span>
               </Tooltip>
             </div>
 
@@ -109,9 +118,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
 
             <div className="publish-spec-row">
               <span className="publish-label">ALBUM</span>
-              <span className="publish-val">
-                {albumLabel}
-              </span>
+              <span className="publish-val">{albumLabel}</span>
             </div>
 
             <div className="publish-spec-row">
@@ -130,9 +137,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
               <>
                 <div className="publish-spec-row">
                   <span className="publish-label">TOTAL LICENSES</span>
-                  <span className="publish-val highlight-cyan">
-                    {song.licenses}
-                  </span>
+                  <span className="publish-val highlight-cyan">{song.licenses}</span>
                 </div>
 
                 <div className="publish-spec-row">
@@ -148,11 +153,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
               <div className="publish-spec-row">
                 <span className="publish-label">SIMILARITY</span>
                 {isChecking ? (
-                  <Badge
-                    variant="accent"
-                    clickable
-                    onClick={() => setReportOpen(true)}
-                  >
+                  <Badge variant="accent" clickable onClick={() => setReportOpen(true)}>
                     <Loader2 size={10} className="song-spin" />
                     <span>CHECKING…</span>
                   </Badge>
@@ -204,7 +205,9 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           {confirmUnchecked && isUnchecked && (
             <div className="alert-warning publish-unchecked-warn" role="alert">
               <ShieldAlert size={14} aria-hidden="true" />
-              <span>You haven&apos;t checked similarity. Are you sure you want to publish your song?</span>
+              <span>
+                You haven&apos;t checked similarity. Are you sure you want to publish your song?
+              </span>
             </div>
           )}
 
@@ -216,7 +219,9 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                 disabled={pending}
               />
               <span>
-                High similarity match detected{check?.score != null ? ` (${Math.round(check.score)}%)` : ''}. I confirm I hold rights to publish.
+                High similarity match detected
+                {check?.score != null ? ` (${Math.round(check.score)}%)` : ''}. I confirm I hold
+                rights to publish.
               </span>
             </label>
           )}

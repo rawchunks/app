@@ -13,17 +13,21 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { Modal } from '../modal';
-import { Badge } from '../badge';
-import { Button } from '../button';
-import { Waveform } from '../waveform';
-import { formatDuration } from './card';
+import { Modal } from '@/components/ui/modal';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Preview } from '@/components/wave/preview';
+import { duration as formatDuration } from '../../lib/format';
 import { store } from '../../lib/store';
-import { useDawStore } from '../../lib/daw/store';
 import type { Check, Match, Scope, Segment, Song } from '../../lib/schema';
 import { useCheck } from '../../hooks/use-check';
 
 const PAGE_SIZE = 2;
+
+export interface Transport {
+  getState: () => { duration: number; playhead: number; isPlaying: boolean };
+  subscribe: (listener: () => void) => () => void;
+}
 
 export interface Props {
   isOpen: boolean;
@@ -33,6 +37,7 @@ export interface Props {
   duration?: number;
   dirty?: boolean;
   busy?: boolean;
+  transport?: Transport;
   onRun?: (scope: Scope) => Promise<Check | null>;
   onSeek?: (start: number, end: number) => void;
   onEditSection?: (song: Song, range: { start: number; end: number }) => void;
@@ -138,6 +143,7 @@ export const Report: React.FC<Props> = ({
   duration,
   dirty = false,
   busy = false,
+  transport,
   onRun,
   onSeek,
   onEditSection,
@@ -239,8 +245,8 @@ export const Report: React.FC<Props> = ({
 
   const effectiveDuration = useMemo(() => {
     if (typeof duration === 'number' && duration > 0) return duration;
-    if (onSeek) {
-      const dawDur = useDawStore.getState().duration;
+    if (onSeek && transport) {
+      const dawDur = transport.getState().duration;
       if (dawDur > 0) return dawDur;
     } else if (song) {
       const s = store.getState();
@@ -249,20 +255,20 @@ export const Report: React.FC<Props> = ({
     if (song?.duration && song.duration > 0) return song.duration;
     const maxEnd = (check?.matches ?? []).reduce((acc, m) => Math.max(acc, m.end), 0);
     return maxEnd > 0 ? Math.ceil(maxEnd) : 60;
-  }, [duration, onSeek, song, check?.matches]);
+  }, [duration, onSeek, transport, song, check?.matches]);
 
   // Sync playhead & enforce section stop bound when playing flagged segment
   useEffect(() => {
     if (!isOpen || !song) return;
-    if (onSeek) {
+    if (onSeek && transport) {
       const syncDaw = () => {
-        const s = useDawStore.getState();
+        const s = transport.getState();
         const dur = duration && duration > 0 ? duration : s.duration > 0 ? s.duration : song.duration || 60;
         setLocalRatio(dur > 0 ? Math.max(0, Math.min(1, s.playhead / dur)) : 0);
         setIsPlayingYours(Boolean(s.isPlaying));
       };
       syncDaw();
-      return useDawStore.subscribe(syncDaw);
+      return transport.subscribe(syncDaw);
     }
     const syncStore = () => {
       const s = store.getState();
@@ -283,7 +289,7 @@ export const Report: React.FC<Props> = ({
     };
     syncStore();
     return store.subscribe(syncStore);
-  }, [isOpen, song, onSeek, duration]);
+  }, [isOpen, song, onSeek, transport, duration]);
 
   const isDangerMatch = useCallback(
     (match: Match): boolean => {
@@ -622,11 +628,9 @@ export const Report: React.FC<Props> = ({
             {/* Interactive Waveform + Side-by-Side A/B Section Overlap Deck */}
             <div className="timeline-waveform-stage check-wave-stage">
               <div className="check-wave-wrap">
-                <Waveform
+                <Preview
                   audioUrl={effectiveAudioUrl}
                   timelineDuration={effectiveDuration}
-                  interactive={false}
-                  showSelection={false}
                   height={42}
                   progress={localRatio}
                   onSeek={handleWaveformSeek}

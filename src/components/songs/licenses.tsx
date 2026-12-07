@@ -1,16 +1,17 @@
-import { useGuideOwner, prepareViews } from '../guide/owners';
 import React, { useRef, useState } from 'react';
-import { Tag, GitBranch, GitFork, CreditCard, ShieldCheck } from 'lucide-react';
-import { Button } from '../button';
-import { Badge } from '../badge';
-import { Tooltip } from '../daw/tooltip';
-import { evmChainId, getChainByNetwork, isEvmNetwork, weiToUsdc } from '../../lib/chains';
-import { useChain } from '../../contexts/network';
-import { Modal } from '../modal';
-import { CardRail, type Order } from '../connector';
-import { useLicense } from '../../hooks/use-license';
-import { useSelectedUserAddress } from '../../hooks/use-address';
-import type { Song } from '../../lib/schema';
+import { CreditCard, GitBranch, GitFork, ShieldCheck, Tag } from 'lucide-react';
+import { prepareViews, useGuideOwner } from '@/components/guide/owners';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Tooltip } from '@/components/ui/tooltip';
+import { Modal } from '@/components/ui/modal';
+import { CardRail, type Order } from '@/components/checkout/rail';
+import { evmChainId, getChainByNetwork, isEvmNetwork } from '@/lib/chain/registry';
+import { weiToUsdc } from '@/lib/format';
+import { useChain } from '@/contexts/network';
+import { useLicense } from '@/hooks/use-license';
+import { useSelectedUserAddress } from '@/hooks/use-address';
+import type { Song } from '@/lib/schema';
 
 export const RemixBadge: React.FC<{ className?: string }> = ({ className = '' }) => (
   <Tooltip title="Remix">
@@ -23,6 +24,12 @@ export const RemixBadge: React.FC<{ className?: string }> = ({ className = '' })
     </span>
   </Tooltip>
 );
+
+function nextRequestKey(): string {
+  return typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}`;
+}
 
 export function Licenses({
   song,
@@ -51,20 +58,30 @@ export function Licenses({
   } = useLicense(song, onEditSong, placement === 'profile', placement === 'profile');
   const { evmAddress } = useSelectedUserAddress();
   const { evmChains } = useChain();
-  const licenseChain = (song.network && isEvmNetwork(song.network) ? getChainByNetwork(song.network) : undefined) ?? evmChains[0];
-  const licenseChainId = licenseChain && isEvmNetwork(licenseChain.network) ? evmChainId(licenseChain.network) : undefined;
+  const licenseChain =
+    (song.network && isEvmNetwork(song.network) ? getChainByNetwork(song.network) : undefined) ??
+    evmChains[0];
+  const licenseChainId =
+    licenseChain && isEvmNetwork(licenseChain.network)
+      ? evmChainId(licenseChain.network)
+      : undefined;
   const licenseTokenAddress = licenseChain?.assetAddress as `0x${string}` | undefined;
+
   const [confirm, setConfirm] = useState(false);
   const [cardMode, setCardMode] = useState(false);
   const [cardError, setCardError] = useState<string | null>(null);
   const operationRef = useRef<{ operationId: string; orderId: string; price?: bigint } | null>(null);
   const requestKeyRef = useRef<string>('');
 
+  const resetOrder = () => {
+    operationRef.current = null;
+    requestKeyRef.current = nextRequestKey();
+  };
+
   const openModal = () => {
     setCardMode(false);
     setCardError(null);
-    operationRef.current = null;
-    requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+    resetOrder();
     setConfirm(true);
   };
 
@@ -75,16 +92,38 @@ export function Licenses({
   };
 
   const guideView = { confirm, cardMode };
-  const guideViewRef = useRef(guideView); guideViewRef.current = guideView;
+  const guideViewRef = useRef(guideView);
+  guideViewRef.current = guideView;
   useGuideOwner({
-    id: 'license', scope: `${placement}:${song.id}`, handles: step => step.id === 'M5', prepare: ({ bind }) => {
+    id: 'license',
+    scope: `${placement}:${song.id}`,
+    handles: (step) => step.id === 'M5',
+    prepare: ({ bind }) => {
       if (placement !== 'market') return;
       const id = bind('song', song.id);
       if (id !== song.id) return;
-      if (song.source || song.is_remix || data?.owned || pending || song.licenses <= 0 || !song.chain_song_id) return { target: 'card.license-status', entity: song.id, description: 'A license purchase is not available for this track.' };
-      if (cardMode) return { unavailable: 'Finish or cancel the current card checkout before continuing.' };
-      return { ...prepareViews(guideView, () => guideViewRef.current, { confirm: setConfirm, cardMode: setCardMode }, { confirm: true }), target: 'license.review', entity: song.id, focus: '.session-balance-strip' };
-    }
+      if (song.source || song.is_remix || data?.owned || pending || song.licenses <= 0 || !song.chain_song_id) {
+        return {
+          target: 'card.license-status',
+          entity: song.id,
+          description: 'A license purchase is not available for this track.',
+        };
+      }
+      if (cardMode) {
+        return { unavailable: 'Finish or cancel the current card checkout before continuing.' };
+      }
+      return {
+        ...prepareViews(
+          guideView,
+          () => guideViewRef.current,
+          { confirm: setConfirm, cardMode: setCardMode },
+          { confirm: true },
+        ),
+        target: 'license.review',
+        entity: song.id,
+        focus: '.session-balance-strip',
+      };
+    },
   });
 
   if (placement === 'market' && Boolean(song.source || song.is_remix)) {
@@ -98,7 +137,13 @@ export function Licenses({
       {placement === 'profile' && !compact && (
         <Tooltip title="Licenses Sold" description={(salesError ?? error)?.message}>
           <Badge variant={sold ? 'secondary' : 'muted'}>
-            {sold !== undefined ? `${sold} SOLD` : !song.chain_song_id ? '0 SOLD' : salesError || error ? 'SALES UNAVAILABLE' : 'LOADING SALES'}
+            {sold !== undefined
+              ? `${sold} SOLD`
+              : !song.chain_song_id
+                ? '0 SOLD'
+                : salesError || error
+                  ? 'SALES UNAVAILABLE'
+                  : 'LOADING SALES'}
           </Badge>
         </Tooltip>
       )}
@@ -106,11 +151,7 @@ export function Licenses({
       {placement === 'market' && !data?.owned && (
         <Tooltip
           title={pending ? 'Confirming…' : 'Remix this track'}
-          description={
-            pending
-              ? 'Confirming purchase…'
-              : (error?.message || `$${priceDisplay}`)
-          }
+          description={pending ? 'Confirming purchase…' : error?.message || `$${priceDisplay}`}
         >
           <Button
             variant="accent"
@@ -157,7 +198,15 @@ export function Licenses({
         </Tooltip>
       )}
 
-      <Modal guideOwner="license" guideAnchor="license.review" guideEntity={song.id} isOpen={confirm} onClose={closeModal} title="BUY LICENSE" size="md">
+      <Modal
+        guideOwner="license"
+        guideAnchor="license.review"
+        guideEntity={song.id}
+        isOpen={confirm}
+        onClose={closeModal}
+        title="BUY LICENSE"
+        size="md"
+      >
         <div className="session-modal-content">
           <div className="session-info-strip">
             <Tag className="session-info-icon" size={18} />
@@ -170,9 +219,7 @@ export function Licenses({
           </div>
           <div className="session-balance-strip">
             <span className="session-balance-chain">LICENSE PRICE</span>
-            <span className="session-balance-val">
-              ${priceDisplay}
-            </span>
+            <span className="session-balance-val">${priceDisplay}</span>
           </div>
           {cardMode ? (
             <CardRail
@@ -184,27 +231,37 @@ export function Licenses({
                 setCardError(null);
                 try {
                   const created = await createFiatOrder(requestKeyRef.current);
-                  if (!created.chainId || !created.tokenAddress || !created.receiverAddress || !created.amountAtomics || !created.network) {
+                  if (
+                    !created.chainId ||
+                    !created.tokenAddress ||
+                    !created.receiverAddress ||
+                    !created.amountAtomics ||
+                    !created.network
+                  ) {
                     throw new Error('License checkout parameters unavailable');
                   }
-                  operationRef.current = { operationId: created.operationId, orderId: created.operationId, price: created.price };
+                  operationRef.current = {
+                    operationId: created.operationId,
+                    orderId: created.operationId,
+                    price: created.price,
+                  };
                   return created as Order;
                 } catch (err) {
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  resetOrder();
                   throw err;
                 }
               }}
-              onCompleteMainnet={async confirmation => {
+              onCompleteMainnet={async (confirmation) => {
                 const currentOp = operationRef.current;
                 try {
-                  await completeThirdwebOrder({ ...confirmation, price: currentOp?.price ?? data?.price });
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  await completeThirdwebOrder({
+                    ...confirmation,
+                    price: currentOp?.price ?? data?.price,
+                  });
+                  resetOrder();
                   closeModal();
                 } catch (err) {
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  resetOrder();
                   throw err;
                 }
               }}
@@ -212,36 +269,35 @@ export function Licenses({
                 setCardError(null);
                 try {
                   const created = await createFiatOrder(requestKeyRef.current);
-                  operationRef.current = { operationId: created.operationId, orderId: created.orderId, price: created.price };
+                  operationRef.current = {
+                    operationId: created.operationId,
+                    orderId: created.orderId,
+                    price: created.price,
+                  };
                   return created.orderId;
                 } catch (err) {
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  resetOrder();
                   throw err;
                 }
               }}
-              onApproveTestnet={async approved => {
+              onApproveTestnet={async (approved) => {
                 if (!operationRef.current || approved.orderID !== operationRef.current.orderId) {
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  resetOrder();
                   throw new Error('Checkout order mismatch');
                 }
                 const currentOp = operationRef.current;
                 try {
                   await completeFiatOrder(currentOp);
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  resetOrder();
                   closeModal();
                 } catch (err) {
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  resetOrder();
                   throw err;
                 }
               }}
-              onError={msg => {
+              onError={(msg) => {
                 if (msg && operationRef.current) {
-                  operationRef.current = null;
-                  requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                  resetOrder();
                 }
                 setCardError(msg);
               }}
@@ -274,8 +330,7 @@ export function Licenses({
                   disabled={pending}
                   onClick={() => {
                     setCardError(null);
-                    operationRef.current = null;
-                    requestKeyRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
+                    resetOrder();
                     setCardMode(true);
                   }}
                 >
@@ -302,5 +357,3 @@ export function Licenses({
     </>
   );
 }
-
-

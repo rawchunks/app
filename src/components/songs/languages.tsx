@@ -1,7 +1,10 @@
-import React, { useState } from 'react';
-import { Modal } from './modal';
-import { Button } from './button';
-import { useOptions } from '../hooks/use-options';
+import React, { useMemo, useState } from 'react';
+import { Check, Search, X } from 'lucide-react';
+import { Modal } from '@/components/ui/modal';
+import { Button } from '@/components/ui/button';
+import { Pager } from '@/components/ui/pager';
+import { usePager } from '@/hooks/use-pager';
+import { useOptions } from '@/hooks/use-options';
 
 export interface LanguageOption {
   id: string;
@@ -15,7 +18,11 @@ export interface LanguagesProps {
   onChange: (lang: string | null) => void;
   languages?: LanguageOption[];
   allowAuto?: boolean;
+  guideOwner?: string;
+  guideAnchor?: string;
 }
+
+const LANGUAGES_PER_PAGE = 12;
 
 export const Languages: React.FC<LanguagesProps> = ({
   isOpen,
@@ -24,17 +31,22 @@ export const Languages: React.FC<LanguagesProps> = ({
   onChange,
   languages,
   allowAuto = true,
+  guideOwner = 'studio',
+  guideAnchor = 'studio.language-list',
 }) => {
   const [search, setSearch] = useState('');
   const options = useOptions();
   const list = languages && languages.length > 0 ? languages : (options.data?.generation?.languages ?? []);
-  const popular = list.slice(0, 12);
 
-  const filtered = list.filter(
-    (l) =>
-      l.id.toLowerCase().includes(search.toLowerCase()) ||
-      l.label.toLowerCase().includes(search.toLowerCase()),
-  );
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (l) => l.id.toLowerCase().includes(q) || l.label.toLowerCase().includes(q),
+    );
+  }, [list, search]);
+
+  const pager = usePager(filtered, LANGUAGES_PER_PAGE, search);
 
   const activeId = allowAuto ? value : (value || 'en');
   const activeLabel = activeId
@@ -42,10 +54,19 @@ export const Languages: React.FC<LanguagesProps> = ({
     : 'AUTO';
 
   return (
-    <Modal guideOwner="studio" guideAnchor="studio.language-list" isOpen={isOpen} onClose={onClose} title="LANGUAGE" size="md">
+    <Modal
+      guideOwner={guideOwner}
+      guideAnchor={guideAnchor}
+      isOpen={isOpen}
+      onClose={onClose}
+      title="LANGUAGE"
+      size="md"
+    >
       <div className="studio-param-modal-content studio-param-modal-compact">
         <div className="studio-lang-search-wrap">
-          <span className="studio-lang-search-icon">🔍</span>
+          <span className="studio-lang-search-icon" aria-hidden="true">
+            <Search size={13} />
+          </span>
           <input
             type="text"
             placeholder={`SEARCH ${list.length} LANGUAGES...`}
@@ -61,42 +82,24 @@ export const Languages: React.FC<LanguagesProps> = ({
               onClick={() => setSearch('')}
               aria-label="Clear language search"
             >
-              ✕
+              <X size={12} />
             </button>
           )}
         </div>
 
         <div className="studio-lang-scroll-body">
-          {!search && popular.length > 0 && (
-            <>
-              <div className="studio-lang-section-title">POPULAR</div>
-              <div className="studio-lang-chips-row">
-                {popular.map((lang) => {
-                  const isSelected = activeId === lang.id;
-                  return (
-                    <button
-                      key={lang.id}
-                      type="button"
-                      className={`studio-lang-chip ${isSelected ? 'active' : ''}`}
-                      onClick={() => onChange(lang.id)}
-                    >
-                      <span className="studio-lang-chip-code">{lang.id.toUpperCase()}</span>
-                      <span className="studio-lang-chip-label">{lang.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
           <div className="studio-lang-section-title">
-            {search
-              ? `RESULTS (${filtered.length})`
-              : `ALL (${list.length})`}
+            <span>{search ? `RESULTS (${filtered.length})` : `ALL (${list.length})`}</span>
+            <Pager
+              page={pager.page}
+              totalPages={pager.totalPages}
+              onPageChange={pager.setPage}
+              label="languages"
+            />
           </div>
 
           <div className="studio-lang-grid">
-            {filtered.map((lang) => {
+            {pager.items.map((lang) => {
               const isSelected = activeId === lang.id;
               return (
                 <button
@@ -107,7 +110,11 @@ export const Languages: React.FC<LanguagesProps> = ({
                 >
                   <span className="studio-lang-badge">{lang.id.toUpperCase()}</span>
                   <span className="studio-lang-name">{lang.label}</span>
-                  {isSelected && <span className="studio-lang-check">✓</span>}
+                  {isSelected && (
+                    <span className="studio-lang-check" aria-hidden="true">
+                      <Check size={12} />
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -115,7 +122,7 @@ export const Languages: React.FC<LanguagesProps> = ({
 
           {filtered.length === 0 && (
             <div className="studio-lang-empty">
-              NO LANGUAGES FOUND MATCHING "{search.toUpperCase()}"
+              NO LANGUAGES FOUND MATCHING &quot;{search.toUpperCase()}&quot;
             </div>
           )}
         </div>

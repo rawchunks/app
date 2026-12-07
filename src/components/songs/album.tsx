@@ -1,34 +1,28 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { Modal } from '../modal';
-import { GenresModal, resolveCanonicalGenres } from '../options';
-import { Button } from '../button';
-import { Badge } from '../badge';
-import { Tooltip } from '../daw/tooltip';
-import { api } from '@/lib/api';
-import { store } from '@/lib/store';
-import { openGate } from '@/lib/gate';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowDown, ArrowUp, Disc3, Music, Plus, X } from 'lucide-react';
+import { toast } from 'sonner';
+import { Modal } from '@/components/ui/modal';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Pager } from '@/components/ui/pager';
+import { GenresModal } from './genres';
+import { Tags } from './tags';
+import { Artwork } from './artwork';
+import { useCover } from '@/hooks/use-cover';
 import { useOptions } from '@/hooks/use-options';
+import { usePager } from '@/hooks/use-pager';
 import {
-  createAlbumApi,
-  updateAlbumApi,
   addSongToAlbumApi,
+  createAlbumApi,
+  getSongAlbumIds,
   removeSongFromAlbumApi,
   reorderAlbumSongsApi,
-  getSongAlbumIds,
   resolveAlbumSongs,
+  updateAlbumApi,
 } from '@/hooks/use-albums';
-import type { Album, Song, AlbumReleaseConfig } from '@/lib/schema';
-import { toast } from 'sonner';
-import {
-  Upload,
-  Sparkles,
-  Disc3,
-  Music,
-  ArrowUp,
-  ArrowDown,
-  X,
-  Plus,
-} from 'lucide-react';
+import { resolveCanonicalGenres } from '@/lib/songs/meta';
+import { store } from '@/lib/store';
+import type { Album, AlbumReleaseConfig, Song } from '@/lib/schema';
 
 export interface AlbumModalProps {
   isOpen: boolean;
@@ -38,6 +32,8 @@ export interface AlbumModalProps {
   songs: Song[];
   onSaved: () => void;
 }
+
+const AVAILABLE_PER_PAGE = 5;
 
 export const AlbumModal: React.FC<AlbumModalProps> = ({
   isOpen,
@@ -54,23 +50,18 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   const [genresModalOpen, setGenresModalOpen] = useState(false);
   const [description, setDescription] = useState('');
   const [concept, setConcept] = useState('');
-  const [cover, setCover] = useState<string | null>(null);
+  const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [selectedSongIds, setSelectedSongIds] = useState<string[]>([]);
-
   const [albumTab, setAlbumTab] = useState<'details' | 'tracks'>('details');
-  const [uploadingCover, setUploadingCover] = useState(false);
-  const [generatingCover, setGeneratingCover] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const coverInputRef = useRef<HTMLInputElement>(null);
-  const coverAbortRef = useRef<AbortController | null>(null);
-  const coverReqIdRef = useRef(0);
+  const cover = useCover({
+    userAddress: activeAddress,
+    onResolved: (url) => setCoverUrl(url),
+  });
 
   useEffect(() => {
-    coverAbortRef.current?.abort();
-    coverAbortRef.current = null;
-    coverReqIdRef.current += 1;
-    setGeneratingCover(false);
+    cover.abort();
 
     if (!isOpen) {
       setGenresModalOpen(false);
@@ -80,24 +71,22 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
     if (album) {
       setTitle(album.title || '');
       setGenres(
-        album.genre ? resolveCanonicalGenres([album.genre], genreCategories).slice(0, 3) : []
+        album.genre ? resolveCanonicalGenres([album.genre], genreCategories).slice(0, 3) : [],
       );
       setDescription(album.description || '');
       setConcept(album.concept || '');
-      setCover(album.cover && album.cover.trim() !== '' ? album.cover : null);
-      const ordered = resolveAlbumSongs(album, songs).map((s) => s.id);
-      setSelectedSongIds(ordered);
+      setCoverUrl(album.cover && album.cover.trim() !== '' ? album.cover : null);
+      setSelectedSongIds(resolveAlbumSongs(album, songs).map((s) => s.id));
     } else {
       setTitle('');
       setGenres([]);
       setDescription('');
       setConcept('');
-      setCover(null);
+      setCoverUrl(null);
       setSelectedSongIds([]);
     }
     return () => {
-      coverAbortRef.current?.abort();
-      coverAbortRef.current = null;
+      cover.abort();
     };
   }, [isOpen, album?.id]);
 
@@ -107,83 +96,19 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
     }
   }, [isOpen, genreCategories]);
 
-  const handleUploadImage = async (
-    file: File,
-    onResult: (url: string) => void,
-    setBusy: (v: boolean) => void
-  ) => {
-    setBusy(true);
-    try {
-      const data = new FormData();
-      data.append('file', file);
-      const res = await api.fetch('/api/generation/cover', {
-        method: 'POST',
-        body: data,
-      });
-      const result = await res.json();
-      if (!res.ok || !result.imageUrl) {
-        throw new Error(result.error || 'Could not upload artwork');
-      }
-      onResult(result.imageUrl);
-      toast.success('Artwork uploaded');
-    } catch (err: any) {
-      toast.error(err.message || 'Artwork upload failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleGenerateCover = async (retry = false) => {
+  const handleGenerateCover = async () => {
     const cleanTitle = title.trim();
     const cleanPrompt = [concept.trim(), description.trim()].filter(Boolean).join(' — ');
     if (!cleanTitle && !cleanPrompt && genres.length === 0) {
       toast.error('Enter a title, concept, description, or genre first');
       return;
     }
-    if (!(await openGate({ steps: ['login', 'funding'] }))) return;
-    coverAbortRef.current?.abort();
-    const controller = new AbortController();
-    coverAbortRef.current = controller;
-    const reqId = ++coverReqIdRef.current;
-
-    setGeneratingCover(true);
-    try {
-      const res = await api.fetch('/api/generation/cover', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          kind: 'album',
-          title: cleanTitle || undefined,
-          prompt: cleanPrompt || undefined,
-          genres,
-        }),
-      });
-      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
-      if (res.status === 402) {
-        void openGate({ steps: ['login', 'funding'], reason: 'Session budget exhausted' }).then(
-          (ready) => {
-            if (ready && !retry && reqId === coverReqIdRef.current) void handleGenerateCover(true);
-          }
-        );
-        return;
-      }
-      const result = await res.json();
-      if (reqId !== coverReqIdRef.current || controller.signal.aborted) return;
-      if (!res.ok || !result.imageUrl) {
-        throw new Error(result.error || 'Could not generate album cover');
-      }
-      setCover(result.imageUrl);
-      toast.success('Album cover generated');
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || reqId !== coverReqIdRef.current) return;
-      toast.error(err.message || 'Album cover generation failed');
-    } finally {
-      if (reqId === coverReqIdRef.current) {
-        setGeneratingCover(false);
-        if (coverAbortRef.current === controller) coverAbortRef.current = null;
-      }
-    }
+    await cover.generate({
+      kind: 'album',
+      title: cleanTitle || undefined,
+      prompt: cleanPrompt || undefined,
+      genres,
+    });
   };
 
   const addTrack = (songId: string) => {
@@ -217,46 +142,42 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       const existingConfig = album?.release_config ?? undefined;
       const releaseConfig: AlbumReleaseConfig = {
         ...(existingConfig ?? {}),
-        ready: Boolean(title.trim() && cover && selectedSongIds.length > 0),
+        ready: Boolean(title.trim() && coverUrl && selectedSongIds.length > 0),
       };
       const existingGallery = Array.isArray(album?.gallery) ? album.gallery : [];
       const existingPublic = Boolean(album?.public);
-
       const genreString = genres.join(', ');
-      let targetAlbum: Album;
-      if (album) {
-        targetAlbum = await updateAlbumApi(
-          album.id,
-          {
-            title: title.trim(),
-            genre: genreString,
-            description: description.trim(),
-            concept: concept.trim(),
-            cover: cover || '',
-            gallery: existingGallery,
-            release_config: releaseConfig,
-            public: existingPublic,
-          },
-          activeAddress
-        );
-      } else {
-        targetAlbum = await createAlbumApi(
-          {
-            title: title.trim(),
-            creator: activeAddress,
-            genre: genreString,
-            description: description.trim(),
-            concept: concept.trim(),
-            cover: cover || '',
-            gallery: [],
-            release_config: releaseConfig,
-            public: false,
-          },
-          activeAddress
-        );
-      }
 
-      // Sync many-to-many track memberships without evicting tracks from other albums
+      const targetAlbum = album
+        ? await updateAlbumApi(
+            album.id,
+            {
+              title: title.trim(),
+              genre: genreString,
+              description: description.trim(),
+              concept: concept.trim(),
+              cover: coverUrl || '',
+              gallery: existingGallery,
+              release_config: releaseConfig,
+              public: existingPublic,
+            },
+            activeAddress,
+          )
+        : await createAlbumApi(
+            {
+              title: title.trim(),
+              creator: activeAddress,
+              genre: genreString,
+              description: description.trim(),
+              concept: concept.trim(),
+              cover: coverUrl || '',
+              gallery: [],
+              release_config: releaseConfig,
+              public: false,
+            },
+            activeAddress,
+          );
+
       const initialIds = album ? resolveAlbumSongs(album, songs).map((s) => s.id) : [];
       const initialSet = new Set(initialIds);
       const selectedSet = new Set(selectedSongIds);
@@ -309,7 +230,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
 
   const creatorTracks = useMemo(
     () => songs.filter((s) => !s.is_remix && !s.source),
-    [songs]
+    [songs],
   );
 
   const songsById = useMemo(() => {
@@ -323,14 +244,15 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       selectedSongIds
         .map((id) => songsById.get(id))
         .filter((s): s is Song => Boolean(s)),
-    [selectedSongIds, songsById]
+    [selectedSongIds, songsById],
   );
 
   const selectedSet = useMemo(() => new Set(selectedSongIds), [selectedSongIds]);
   const availableTracks = useMemo(
     () => creatorTracks.filter((s) => !selectedSet.has(s.id)),
-    [creatorTracks, selectedSet]
+    [creatorTracks, selectedSet],
   );
+  const availablePager = usePager(availableTracks, AVAILABLE_PER_PAGE, album?.id);
 
   return (
     <Modal
@@ -340,21 +262,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       size="md"
     >
       <div className="studio-param-modal-content">
-        <input
-          type="file"
-          ref={coverInputRef}
-          accept="image/*"
-          className="hidden-file-input"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) {
-              void handleUploadImage(file, setCover, setUploadingCover);
-            }
-            if (coverInputRef.current) coverInputRef.current.value = '';
-          }}
-        />
-
-        {/* Mode Switcher Tabs */}
         <div className="studio-voice-mode-switch">
           <button
             type="button"
@@ -375,7 +282,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
           </button>
         </div>
 
-        {/* Tab 1: Album Details */}
         {albumTab === 'details' && (
           <div className="edit-song-content">
             <div className="cyber-input-wrap">
@@ -392,28 +298,11 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
 
             <div className="cyber-input-wrap">
               <label className="cyber-input-label">GENRE</label>
-              <div className="studio-tags-selected-badges">
-                {genres.map((tagId) => (
-                  <Tooltip key={tagId} title="Click to remove">
-                    <button
-                      type="button"
-                      className="studio-tags-active-pill"
-                      onClick={() => setGenres((prev) => prev.filter((t) => t !== tagId))}
-                    >
-                      <span>{tagId.toUpperCase()}</span>
-                      <span className="studio-tags-active-pill-x">✕</span>
-                    </button>
-                  </Tooltip>
-                ))}
-                <button
-                  type="button"
-                  className="studio-tags-add-pill"
-                  onClick={() => setGenresModalOpen(true)}
-                  aria-label="Open genres modal"
-                >
-                  <span>{genres.length > 0 ? '+ ADD' : '+ ADD'}</span>
-                </button>
-              </div>
+              <Tags
+                tags={genres}
+                onRemove={(tagId) => setGenres((prev) => prev.filter((t) => t !== tagId))}
+                onAdd={() => setGenresModalOpen(true)}
+              />
             </div>
 
             <GenresModal
@@ -427,61 +316,22 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
 
             <div className="cyber-input-wrap">
               <label className="cyber-input-label">COVER ARTWORK</label>
-              <div className="edit-song-cover-row">
-                <div className={`studio-avatar-box ${cover ? 'has-image' : ''}`}>
-                  {cover ? (
-                    <>
-                      <img
-                        src={cover}
-                        alt="Album cover"
-                        className="studio-avatar-preview"
-                        onClick={() => coverInputRef.current?.click()}
-                      />
-                      <Tooltip title="Remove cover" className="studio-avatar-remove-wrap">
-                        <button
-                          type="button"
-                          className="studio-avatar-remove"
-                          aria-label="Remove cover"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setCover(null);
-                          }}
-                        >
-                          ✕
-                        </button>
-                      </Tooltip>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="studio-avatar-upload-trigger"
-                      onClick={() => coverInputRef.current?.click()}
-                    >
-                      <span className="studio-avatar-upload-icon">
-                        <Upload size={22} strokeWidth={2} />
-                      </span>
-                      <span className="studio-avatar-label">
-                        {uploadingCover ? 'UPLOADING…' : 'PICK IMAGE'}
-                      </span>
-                    </button>
-                  )}
-                </div>
-
-                <div className="edit-song-cover-actions">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void handleGenerateCover()}
-                    disabled={generatingCover || uploadingCover}
-                  >
-                    <Sparkles size={12} />
-                    {generatingCover ? 'GENERATING…' : 'GENERATE AI COVER'}
-                  </Button>
-                  <div className="edit-song-cover-hint">
-                    Upload custom artwork or generate sleeve cover from title &amp; concept.
-                  </div>
-                </div>
-              </div>
+              <Artwork
+                variant="modal"
+                image={coverUrl}
+                busy={cover.busy}
+                uploading={cover.busy}
+                generating={cover.busy}
+                alt="Album cover"
+                hint="Upload custom artwork or generate sleeve cover from title & concept."
+                onUploadFile={(file) => {
+                  void cover.upload(file);
+                }}
+                onRemove={() => setCoverUrl(null)}
+                onGenerate={() => {
+                  void handleGenerateCover();
+                }}
+              />
             </div>
 
             <div className="cyber-input-wrap">
@@ -501,7 +351,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
           </div>
         )}
 
-        {/* Tab 2: Ordered Tracklist & Multi-Album Picker */}
         {albumTab === 'tracks' && (
           <div className="album-tracks-tab-body">
             {creatorTracks.length === 0 ? (
@@ -520,11 +369,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                       <span className="cyber-input-label">
                         TRACKLIST ORDER ({selectedSongs.length})
                       </span>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => setSelectedSongIds([])}
-                      >
+                      <Button variant="ghost" size="xs" onClick={() => setSelectedSongIds([])}>
                         CLEAR
                       </Button>
                     </div>
@@ -572,11 +417,19 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
 
                 {availableTracks.length > 0 && (
                   <div className="album-track-section">
-                    <span className="cyber-input-label">
-                      ADD TRACKS ({availableTracks.length})
-                    </span>
+                    <div className="album-track-section-head">
+                      <span className="cyber-input-label">
+                        ADD TRACKS ({availableTracks.length})
+                      </span>
+                      <Pager
+                        page={availablePager.page}
+                        totalPages={availablePager.totalPages}
+                        onPageChange={availablePager.setPage}
+                        label="available tracks"
+                      />
+                    </div>
                     <div className="studio-voice-list">
-                      {availableTracks.map((s) => (
+                      {availablePager.items.map((s) => (
                         <button
                           type="button"
                           key={s.id}
@@ -606,7 +459,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
           <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
             CANCEL
           </Button>
-          <Button variant="primary" size="sm" onClick={handleSave} disabled={saving}>
+          <Button variant="primary" size="sm" onClick={() => void handleSave()} disabled={saving}>
             {saving ? 'SAVING…' : album ? 'SAVE ALBUM' : 'CREATE ALBUM'}
           </Button>
         </div>

@@ -1,27 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Play,
-  Pause,
-  MessageSquare,
-  Send,
-  Headphones,
-  Clock,
-  Trash2,
-  User,
-} from 'lucide-react';
-import { Waveform } from '../waveform';
-import { Tooltip } from '../daw/tooltip';
+import { Headphones, MessageSquare, Pause, Play, Trash2, User } from 'lucide-react';
+import { Preview } from '@/components/wave/preview';
+import { Tooltip } from '@/components/ui/tooltip';
+import { Badge } from '@/components/ui/badge';
+import { Cover } from './cover';
 import { Versions } from './versions';
 import { Licenses } from './licenses';
-import { LikeButton, PlaylistAdder } from './row';
-import { formatDuration, normalizeTags } from './card';
-import { Badge } from '../badge';
-import { store } from '../../lib/store';
-import { useSelectedUserAddress } from '../../hooks/use-address';
-import { useProfile } from '../../hooks/use-profile';
-import { useSongComments } from '../../hooks/use-social';
-import { navigateToCreator, navigateToSong } from '../../lib/routes';
-import type { Comment, Song } from '../../lib/schema';
+import { LikeButton } from './like';
+import { PlaylistAdder } from './playlist';
+import {
+  CommentComposer,
+  CommentPins,
+  LiveCommentBanner,
+  useLiveTimedComment,
+} from './comments';
+import { address as formatAddress, duration as formatDuration } from '@/lib/format';
+import { normalizeTags } from '@/lib/songs/meta';
+import { store, useStore } from '@/lib/store';
+import { extractPreview } from '@/lib/store/player';
+import { useSelectedUserAddress } from '@/hooks/use-address';
+import { useProfile } from '@/hooks/use-profile';
+import { useSession } from '@/hooks/use-session';
+import { useSongComments } from '@/hooks/use-social';
+import { navigateToCreator, navigateToSong } from '@/lib/routes';
+import type { Comment, Song } from '@/lib/schema';
 
 export interface TimelineProps {
   song: Song;
@@ -34,13 +36,6 @@ export interface TimelineProps {
   onShare?: (song: Song) => void;
 }
 
-const formatShortAddr = (addr?: string | null): string => {
-  if (!addr) return 'ANON';
-  return addr.startsWith('0x')
-    ? `${addr.slice(0, 6)}…${addr.slice(-4)}`
-    : `${addr.slice(0, 4)}…${addr.slice(-4)}`;
-};
-
 export const Timeline: React.FC<TimelineProps> = ({
   song,
   creatorSlug,
@@ -51,21 +46,59 @@ export const Timeline: React.FC<TimelineProps> = ({
   onSelectGenre,
   onShare,
 }) => {
-  const { readAddress } = useSelectedUserAddress();
+  const { readAddress, evmAddress, svmAddress } = useSelectedUserAddress();
+  const { hasStreamBudget } = useSession();
   const { nickname: creatorNickname } = useProfile(song.creator);
-  const { comments, addComment, isPosting, deleteComment } = useSongComments(
-    song.id,
-    readAddress
-  );
+  const activeSongId = useStore((s) => s.activeSong?.id ?? null);
+  const storeIsPreview = useStore((s) => s.isPreview);
+  const storePreviewWindow = useStore((s) => s.previewWindow);
+  const storeDuration = useStore((s) => s.duration);
+  const { comments, addComment, isPosting, deleteComment } = useSongComments(song.id, readAddress);
 
-  const [imgError, setImgError] = useState(false);
   const [localRatio, setLocalRatio] = useState(0);
+  const [previewElapsed, setPreviewElapsed] = useState(0);
   const [lockedTimestampSec, setLockedTimestampSec] = useState<number | null>(null);
   const [commentBody, setCommentBody] = useState('');
   const [activeComment, setActiveComment] = useState<Comment | null>(null);
   const [threadOpen, setThreadOpen] = useState(false);
   const mountedRef = useRef(true);
   const seekSeqRef = useRef(0);
+
+  const isActiveTrack = activeSongId === song.id;
+  const isPreviewActive = isActiveTrack && storeIsPreview && Boolean(storePreviewWindow);
+  const isSelfCreator = useMemo(() => {
+    const owner = (song.creator || '').trim().toLowerCase();
+    if (!owner) return false;
+    return [readAddress, evmAddress, svmAddress]
+      .filter((a): a is string => Boolean(a))
+      .some((a) => a.trim().toLowerCase() === owner);
+  }, [song.creator, readAddress, evmAddress, svmAddress]);
+
+  const canPlayFullThis =
+    isSelfCreator ||
+    (song.public && typeof song.stream_price === 'number' && song.stream_price <= 0) ||
+    hasStreamBudget;
+
+  const activePreview = useMemo(
+    () => (isPreviewActive ? storePreviewWindow : !canPlayFullThis ? extractPreview(song) : null),
+    [isPreviewActive, storePreviewWindow, canPlayFullThis, song],
+  );
+  const isPreviewMode = Boolean(activePreview);
+
+  const effectiveDuration = useMemo(() => {
+    if (isPreviewMode) {
+      return song.duration && song.duration > 0 ? song.duration : Math.max(120, activePreview?.end ?? 180);
+    }
+    if (isActiveTrack && storeDuration > 0) return storeDuration;
+    return song.duration && song.duration > 0 ? song.duration : 120;
+  }, [isPreviewMode, isActiveTrack, storeDuration, song.duration, activePreview?.end]);
+
+  const previewRange = useMemo(() => {
+    if (!activePreview || effectiveDuration <= 0) return null;
+    const start = Math.max(0, Math.min(1, activePreview.start / effectiveDuration));
+    const end = Math.max(start, Math.min(1, activePreview.end / effectiveDuration));
+    return end > start ? { start, end } : null;
+  }, [activePreview, effectiveDuration]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -77,78 +110,104 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   useEffect(() => {
     seekSeqRef.current += 1;
-    setImgError(false);
   }, [song.id, song.image]);
 
-  // Subscribe to global store playhead when this song is the active song
   useEffect(() => {
     const sync = () => {
       const s = store.getState();
       if (s.activeSong?.id === song.id) {
-        const dur = s.duration > 0 ? s.duration : song.duration || 60;
-        const ratio = dur > 0 ? Math.max(0, Math.min(1, s.playhead / dur)) : 0;
-        setLocalRatio(ratio);
+        if (s.isPreview && s.previewWindow) {
+          const trackSec = Math.min(effectiveDuration, s.previewWindow.start + s.playhead);
+          setPreviewElapsed(Math.max(0, Math.min(s.previewWindow.duration, s.playhead)));
+          setLocalRatio(effectiveDuration > 0 ? Math.max(0, Math.min(1, trackSec / effectiveDuration)) : 0);
+        } else if (activePreview && !canPlayFullThis && !s.isPlaying) {
+          setPreviewElapsed(0);
+          setLocalRatio(effectiveDuration > 0 ? Math.max(0, Math.min(1, activePreview.start / effectiveDuration)) : 0);
+        } else {
+          const dur = s.duration > 0 ? s.duration : song.duration || 60;
+          const ratio = dur > 0 ? Math.max(0, Math.min(1, s.playhead / dur)) : 0;
+          setPreviewElapsed(0);
+          setLocalRatio(ratio);
+        }
+      } else if (activePreview) {
+        setPreviewElapsed(0);
+        setLocalRatio(effectiveDuration > 0 ? Math.max(0, Math.min(1, activePreview.start / effectiveDuration)) : 0);
+      } else {
+        setPreviewElapsed(0);
+        setLocalRatio(0);
       }
     };
     sync();
     return store.subscribe(sync);
-  }, [song.id, song.duration]);
-
-  const effectiveDuration = useMemo(() => {
-    const s = store.getState();
-    if (s.activeSong?.id === song.id && s.duration > 0) return s.duration;
-    return song.duration && song.duration > 0 ? song.duration : 120;
-  }, [song.id, song.duration, localRatio]);
+  }, [song.id, song.duration, effectiveDuration, activePreview, canPlayFullThis]);
 
   const currentSec = useMemo(
     () => Math.max(0, Math.min(effectiveDuration, localRatio * effectiveDuration)),
-    [localRatio, effectiveDuration]
+    [localRatio, effectiveDuration],
   );
 
-  // Auto-surface timed comment near current playhead during playback
-  const liveTimedComment = useMemo(() => {
-    if (activeComment) return activeComment;
-    if (!isPlayingThis || comments.length === 0) return null;
-    let best: Comment | null = null;
-    let bestDist = 1.8;
-    for (const c of comments) {
-      const dist = Math.abs(c.timestamp_sec - currentSec);
-      if (dist <= bestDist) {
-        best = c;
-        bestDist = dist;
-      }
-    }
-    return best;
-  }, [activeComment, isPlayingThis, comments, currentSec]);
-
+  const liveTimedComment = useLiveTimedComment(comments, activeComment, isPlayingThis, currentSec);
   const targetCommentSec =
     lockedTimestampSec !== null ? lockedTimestampSec : Number(currentSec.toFixed(1));
 
-  const handleWaveformSeek = (ratio: number) => {
-    const clamped = Math.max(0, Math.min(1, ratio));
-    setLocalRatio(clamped);
-    const targetSec = Number((clamped * effectiveDuration).toFixed(1));
-    setLockedTimestampSec(targetSec);
-    const seq = ++seekSeqRef.current;
+  const openPreviewDialog = (targetSec?: number) => {
+    if (store.getState().activeSong?.id !== song.id) {
+      store.setActiveSong(song, [song], null, `song:${song.id}`, false, {
+        domain: 'song',
+        id: `song:${song.id}`,
+        label: creatorNickname?.trim() || formatAddress(song.creator, 'ANON'),
+        isPrivate: !song.public,
+      });
+    }
+    store.openPreviewPrompt(false, targetSec);
+  };
 
+  const seekAndPlay = (playheadSec: number) => {
+    const seq = ++seekSeqRef.current;
     const s = store.getState();
     if (s.activeSong?.id !== song.id) {
       void Promise.resolve(onPlayToggle()).then((ok) => {
         if (!mountedRef.current || seekSeqRef.current !== seq) return;
         if (ok !== false && store.getState().activeSong?.id === song.id) {
-          store.setPlayhead(targetSec);
+          store.setPlayhead(playheadSec);
         }
       });
     } else if (!s.isPlaying) {
       void store.setPlaying(true).then((ok) => {
         if (!mountedRef.current || seekSeqRef.current !== seq) return;
         if (ok && store.getState().activeSong?.id === song.id) {
-          store.setPlayhead(targetSec);
+          store.setPlayhead(playheadSec);
         }
       });
     } else {
-      store.setPlayhead(targetSec);
+      store.setPlayhead(playheadSec);
     }
+  };
+
+  const handleWaveformSeek = (ratio: number) => {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const targetSec = Number((clamped * effectiveDuration).toFixed(1));
+
+    if (isPreviewMode && activePreview) {
+      const insidePreview =
+        targetSec >= activePreview.start - 0.15 && targetSec <= activePreview.end + 0.15;
+      if (!insidePreview) {
+        openPreviewDialog(targetSec);
+        return;
+      }
+      const offsetSec = Number(
+        Math.max(0, Math.min(activePreview.duration, targetSec - activePreview.start)).toFixed(2),
+      );
+      setLocalRatio(clamped);
+      setPreviewElapsed(offsetSec);
+      setLockedTimestampSec(targetSec);
+      seekAndPlay(offsetSec);
+      return;
+    }
+
+    setLocalRatio(clamped);
+    setLockedTimestampSec(targetSec);
+    seekAndPlay(targetSec);
   };
 
   const handleJumpToTimestamp = (sec: number) => {
@@ -181,7 +240,6 @@ export const Timeline: React.FC<TimelineProps> = ({
       className={`creator-timeline-card ${isPlayingThis ? 'is-playing' : ''}`}
       data-guide-entity={song.id}
     >
-      {/* Top Track Identity + Actions Bar */}
       <div className="timeline-header">
         <button
           type="button"
@@ -190,19 +248,16 @@ export const Timeline: React.FC<TimelineProps> = ({
           onClick={onPlayToggle}
           aria-label={isPlayingThis ? `Pause ${song.title}` : `Play ${song.title}`}
         >
-          {!imgError && song.image && song.image.trim() !== '' ? (
-            <img
-              src={song.image}
-              alt={song.title}
-              className="timeline-cover-img"
-              loading="lazy"
-              onError={() => setImgError(true)}
-            />
-          ) : (
-            <div className="timeline-cover-fallback">
-              <img src="/branding/mark.svg" alt="" className="timeline-fallback-mark" />
-            </div>
-          )}
+          <Cover
+            image={song.image}
+            alt={song.title}
+            className="timeline-cover-img"
+            renderFallback={() => (
+              <div className="timeline-cover-fallback">
+                <img src="/branding/mark.svg" alt="" className="timeline-fallback-mark" />
+              </div>
+            )}
+          />
           <span className="timeline-play-circle">
             {isPlayingThis ? <Pause size={15} /> : <Play size={15} className="market-play-icon-offset" />}
           </span>
@@ -214,7 +269,13 @@ export const Timeline: React.FC<TimelineProps> = ({
               <button
                 type="button"
                 className="timeline-song-title song-title-link"
-                onClick={() => navigateToSong(creatorSlug?.trim() || creatorNickname?.trim() || song.creator, song.title, song.id)}
+                onClick={() =>
+                  navigateToSong(
+                    creatorSlug?.trim() || creatorNickname?.trim() || song.creator,
+                    song.title,
+                    song.id,
+                  )
+                }
               >
                 {song.title}
               </button>
@@ -227,8 +288,23 @@ export const Timeline: React.FC<TimelineProps> = ({
           </div>
           <div className="timeline-meta-row">
             <span className="timeline-time-readout">
-              {formatDuration(currentSec)} / {formatDuration(effectiveDuration)}
+              {isPreviewMode && activePreview
+                ? `${formatDuration(isPreviewActive ? previewElapsed : 0)} / ${formatDuration(activePreview.duration)}`
+                : `${formatDuration(currentSec)} / ${formatDuration(effectiveDuration)}`}
             </span>
+            {isPreviewMode && (
+              <Tooltip title="Preview" description="Listen to the full song">
+                <button
+                  type="button"
+                  className="preview-pill"
+                  onClick={() => openPreviewDialog()}
+                  aria-label="Preview — listen to the full song"
+                >
+                  <span className="preview-pill-dot" aria-hidden="true" />
+                  <span>PREVIEW</span>
+                </button>
+              </Tooltip>
+            )}
             {typeof song.plays === 'number' && song.plays > 0 && (
               <Tooltip title={`${song.plays} streams`}>
                 <span className="timeline-stat-pill">
@@ -269,121 +345,51 @@ export const Timeline: React.FC<TimelineProps> = ({
         </div>
       </div>
 
-      {/* Base Published Song Waveform + Timed Comment Marker Rail */}
       <div className="timeline-waveform-stage">
         <span className="timeline-waveform-plays" aria-label={`${song.plays ?? 0} streams`}>
           <Headphones size={10} />
           <span>{song.plays ?? 0}</span>
         </span>
-        <Waveform
+        <Preview
           audioUrl={song.url}
           timelineDuration={effectiveDuration}
-          interactive={false}
-          showSelection={false}
+          previewRange={previewRange}
           height={54}
           progress={localRatio}
           onSeek={handleWaveformSeek}
           className="timeline-base-waveform"
         />
 
-        {/* SoundCloud-style Timed Comment Pins along bottom edge of waveform */}
-        <div className="timeline-pins-rail">
-          {comments.map((c) => {
-            const pct =
-              effectiveDuration > 0
-                ? Math.max(1, Math.min(99, (c.timestamp_sec / effectiveDuration) * 100))
-                : 0;
-            const isHighlighted = liveTimedComment?.id === c.id;
-            const authorLabel = c.author_nickname?.trim() || formatShortAddr(c.author);
-            return (
-              <button
-                key={c.id}
-                type="button"
-                className={`timeline-comment-pin ${isHighlighted ? 'active' : ''}`}
-                style={{ left: `${pct}%` }}
-                onMouseEnter={() => setActiveComment(c)}
-                onMouseLeave={() => setActiveComment((prev) => (prev?.id === c.id ? null : prev))}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setActiveComment(c);
-                  handleJumpToTimestamp(c.timestamp_sec);
-                }}
-                aria-label={`Comment at ${formatDuration(c.timestamp_sec)} by ${authorLabel}`}
-              >
-                {c.author_avatar ? (
-                  <img src={c.author_avatar} alt="" className="timeline-pin-avatar" />
-                ) : (
-                  <span className="timeline-pin-dot" />
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Live / Hovered Timed Comment Callout Banner */}
-        {liveTimedComment && (
-          <div className="timeline-live-comment-banner">
-            <button
-              type="button"
-              className="timeline-comment-time-badge"
-              onClick={() => handleJumpToTimestamp(liveTimedComment.timestamp_sec)}
-            >
-              @{formatDuration(liveTimedComment.timestamp_sec)}
-            </button>
-            <button
-              type="button"
-              className="timeline-comment-author"
-              onClick={() => navigateToCreator(liveTimedComment.author)}
-            >
-              {liveTimedComment.author_nickname?.trim() || formatShortAddr(liveTimedComment.author)}
-            </button>
-            <span className="timeline-comment-body">{liveTimedComment.body}</span>
-          </div>
-        )}
-      </div>
-
-      {/* Auto-Timestamped Comment Composer Bar */}
-      <form className="timeline-composer" onSubmit={handleSubmitComment}>
-        <Tooltip title="Lock or unlock comment timestamp">
-          <button
-            type="button"
-            className={`timeline-timestamp-lock ${lockedTimestampSec !== null ? 'locked' : ''}`}
-            onClick={() =>
-              setLockedTimestampSec((prev) =>
-                prev !== null ? null : Number(currentSec.toFixed(1))
-              )
-            }
-          >
-            <Clock size={11} />
-            <span>@{formatDuration(targetCommentSec)}</span>
-          </button>
-        </Tooltip>
-
-        <input
-          type="text"
-          className="timeline-composer-input"
-          placeholder={`Comment at @${formatDuration(targetCommentSec)}…`}
-          value={commentBody}
-          onFocus={() => {
-            if (lockedTimestampSec === null) {
-              setLockedTimestampSec(Number(currentSec.toFixed(1)));
-            }
+        <CommentPins
+          comments={comments}
+          duration={effectiveDuration}
+          highlightedId={liveTimedComment?.id}
+          onHover={(c, leavingId) => {
+            if (c) setActiveComment(c);
+            else setActiveComment((prev) => (prev?.id === leavingId ? null : prev));
           }}
-          onChange={(e) => setCommentBody(e.target.value)}
-          maxLength={280}
+          onSelect={(c) => {
+            setActiveComment(c);
+            handleJumpToTimestamp(c.timestamp_sec);
+          }}
         />
 
-        <button
-          type="submit"
-          className="timeline-composer-send"
-          disabled={isPosting || !commentBody.trim()}
-          aria-label="Post timed comment"
-        >
-          <Send size={12} />
-        </button>
-      </form>
+        <LiveCommentBanner comment={liveTimedComment} onJump={handleJumpToTimestamp} />
+      </div>
 
-      {/* Expandable Chronological Comment Thread */}
+      <CommentComposer
+        value={commentBody}
+        onChange={setCommentBody}
+        onSubmit={handleSubmitComment}
+        targetSec={targetCommentSec}
+        locked={lockedTimestampSec !== null}
+        onToggleLock={() =>
+          setLockedTimestampSec((prev) => (prev !== null ? null : Number(currentSec.toFixed(1))))
+        }
+        onAutoLock={() => setLockedTimestampSec(Number(currentSec.toFixed(1)))}
+        disabled={isPosting}
+      />
+
       {threadOpen && (
         <div className="timeline-thread-drawer">
           {comments.length === 0 ? (
@@ -392,7 +398,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             </div>
           ) : (
             comments.map((c) => {
-              const authorLabel = c.author_nickname?.trim() || formatShortAddr(c.author);
+              const authorLabel = c.author_nickname?.trim() || formatAddress(c.author, 'ANON');
               const isMine =
                 Boolean(readAddress) &&
                 c.author.trim().toLowerCase() === readAddress!.trim().toLowerCase();
