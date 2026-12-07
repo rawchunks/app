@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { api } from '../lib/api';
-import { GENRE_COVER_IMAGES, normalizeGenreSlug } from '../components/songs/card';
+import { api } from '../lib/api/client';
+import { GENRE_COVERS, normalizeGenreSlug } from '../lib/songs/meta';
 
 export interface GenreCoverEntry {
   slug: string;
@@ -22,7 +22,7 @@ export function useGenreCovers(genres: string[]) {
       if (!slug || slug === 'uncategorized' || slug === 'all' || seen.has(slug)) continue;
       seen.add(slug);
 
-      const staticUrl = GENRE_COVER_IMAGES[slug];
+      const staticUrl = GENRE_COVERS[slug];
       if (staticUrl) {
         sMap[slug] = {
           slug,
