@@ -1,204 +1,53 @@
-import * as Tone from 'tone';
-import { DEFAULT_FX, type DAWTrack, type DSPFxConfig } from '../types';
+import { type DAWTrack } from '../types';
 import { BEAT_STEPS, DRUM_STEPS } from '../notes';
 import { parseStrudelPattern } from '../strudel/parse';
+import { getDecodedAudioBuffer } from '../../audio/fetch';
+import type { DrumHitTrigger, SynthNoteTrigger } from '../host';
 import type { EngineContext } from './context';
 
-export interface DrumSynths {
-  kick: Tone.MembraneSynth;
-  snare: Tone.NoiseSynth;
-  hihat: Tone.MetalSynth;
-  clap: Tone.NoiseSynth;
-  tom: Tone.MembraneSynth;
-  perc: Tone.MembraneSynth;
-  crash: Tone.MetalSynth;
-  disposeAll?: () => void;
-}
-
-export interface SynthTrackHost {
-  input: Tone.Gain;
-  panner: Tone.Panner;
-  filter: Tone.Filter;
-  reverb?: Tone.Reverb;
-  delay?: Tone.FeedbackDelay;
-  polySynth?: Tone.PolySynth;
-  drumSynths?: DrumSynths;
-  lastSynthSound?: string;
-  lastPan?: number;
-  lastFilterType?: string;
-  lastFilterCutoff?: number;
-  lastRoomWet?: number;
-  lastDelayWet?: number;
-  pendingReverbInit?: boolean;
+export interface SamplerAuditionOptions {
+  midi?: number;
+  velocity?: number;
+  startSec?: number;
+  endSec?: number;
+  pan?: number;
+  trackId?: string;
+  clipKey?: string;
+  url?: string;
 }
 
 export interface SynthGraphHooks {
-  getTrackNodes: (trackId: string) => SynthTrackHost | undefined;
+  getTrackNodes: (trackId: string) => { id: string } | undefined;
   hasTrackNodes: (trackId: string) => boolean;
-  getOrCreateTrackNodes: (trackOrId: string | DAWTrack) => SynthTrackHost;
-  syncTrackFxChain: (
-    nodes: SynthTrackHost,
-    fxConfig: DSPFxConfig,
-    forceEffects?: { reverb?: boolean; delay?: boolean },
-  ) => void;
+  getOrCreateTrackNodes: (trackOrId: string | DAWTrack) => { id: string };
   init: () => Promise<void>;
 }
 
-/**
- * Single factory for DAW polyphonic synth voices (used across track creation, lazy upgrades, and live previews).
- */
-export function createPolySynth(input: Tone.Gain): Tone.PolySynth {
-  const synth = new Tone.PolySynth({
-    maxPolyphony: 12,
-    voice: Tone.Synth,
-    options: {
-      oscillator: { type: 'triangle' },
-      envelope: { attack: 0.02, decay: 0.1, sustain: 0.3, release: 0.8 },
-    },
-  });
-  synth.connect(input);
-  return synth;
+const NOTE_BASE: Record<string, number> = {
+  C: 0, 'C#': 1, DB: 1, D: 2, 'D#': 3, EB: 3, E: 4, F: 5,
+  'F#': 6, GB: 6, G: 7, 'G#': 8, AB: 8, A: 9, 'A#': 10, BB: 10, B: 11,
+};
+
+export function pitchToMidi(pitch: string): number {
+  const m = pitch.trim().toUpperCase().match(/^([A-G][#B]?)(-?\d)$/);
+  if (!m) return 60;
+  const semi = NOTE_BASE[m[1]] ?? 0;
+  const oct = parseInt(m[2], 10);
+  return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
 }
 
-/**
- * Lazy 7-voice drum synth proxy that instantiates each voice only when triggered.
- */
-export function createLazyDrumSynths(input: Tone.Gain): DrumSynths {
-  let _kick: Tone.MembraneSynth | undefined;
-  let _snare: Tone.NoiseSynth | undefined;
-  let _hihat: Tone.MetalSynth | undefined;
-  let _clap: Tone.NoiseSynth | undefined;
-  let _tom: Tone.MembraneSynth | undefined;
-  let _perc: Tone.MembraneSynth | undefined;
-  let _crash: Tone.MetalSynth | undefined;
-
-  return {
-    get kick() {
-      if (!_kick) {
-        _kick = new Tone.MembraneSynth({
-          pitchDecay: 0.05,
-          octaves: 8,
-          oscillator: { type: 'sine' },
-          envelope: { attack: 0.001, decay: 0.4, sustain: 0.01, release: 0.4 },
-        });
-        _kick.connect(input);
-      }
-      return _kick;
-    },
-    get snare() {
-      if (!_snare) {
-        _snare = new Tone.NoiseSynth({
-          noise: { type: 'white' },
-          envelope: { attack: 0.001, decay: 0.2, sustain: 0 },
-        });
-        _snare.connect(input);
-      }
-      return _snare;
-    },
-    get hihat() {
-      if (!_hihat) {
-        _hihat = new Tone.MetalSynth({
-          envelope: { attack: 0.001, decay: 0.05, release: 0.05 },
-          harmonicity: 5.1,
-          modulationIndex: 32,
-          resonance: 4000,
-          octaves: 1.5,
-        });
-        _hihat.connect(input);
-      }
-      return _hihat;
-    },
-    get clap() {
-      if (!_clap) {
-        _clap = new Tone.NoiseSynth({
-          noise: { type: 'pink' },
-          envelope: { attack: 0.005, decay: 0.15, sustain: 0 },
-        });
-        _clap.connect(input);
-      }
-      return _clap;
-    },
-    get tom() {
-      if (!_tom) {
-        _tom = new Tone.MembraneSynth({
-          pitchDecay: 0.03,
-          octaves: 4,
-          oscillator: { type: 'sine' },
-          envelope: { attack: 0.001, decay: 0.3, sustain: 0.01, release: 0.3 },
-        });
-        _tom.connect(input);
-      }
-      return _tom;
-    },
-    get perc() {
-      if (!_perc) {
-        _perc = new Tone.MembraneSynth({
-          pitchDecay: 0.02,
-          octaves: 4,
-          oscillator: { type: 'triangle' },
-          envelope: { attack: 0.001, decay: 0.15, sustain: 0.01, release: 0.2 },
-        });
-        _perc.connect(input);
-      }
-      return _perc;
-    },
-    get crash() {
-      if (!_crash) {
-        _crash = new Tone.MetalSynth({
-          envelope: { attack: 0.001, decay: 0.8, release: 0.8 },
-          harmonicity: 3.2,
-          modulationIndex: 64,
-          resonance: 2000,
-          octaves: 2.0,
-        });
-        _crash.connect(input);
-      }
-      return _crash;
-    },
-    disposeAll() {
-      _kick?.dispose();
-      _snare?.dispose();
-      _hihat?.dispose();
-      _clap?.dispose();
-      _tom?.dispose();
-      _perc?.dispose();
-      _crash?.dispose();
-    },
-  };
-}
-
-export function playDrum(
-  trackNode: Pick<SynthTrackHost, 'drumSynths'>,
-  instrument: string,
-  triggerTime: number,
-  velocity: number,
-): void {
-  if (!trackNode.drumSynths) throw new Error('Drum instrument is unavailable');
-  const inst = instrument.toLowerCase().split(':')[0];
-
-  if (inst === 'kick' || inst === 'bd') {
-    trackNode.drumSynths.kick.triggerAttackRelease('C1', '8n', triggerTime, velocity);
-  } else if (inst === 'snare' || inst === 'sd') {
-    trackNode.drumSynths.snare.triggerAttackRelease('8n', triggerTime, velocity);
-  } else if (inst === 'hihat' || inst === 'hi-hat' || inst === 'hh' || inst === 'ch') {
-    trackNode.drumSynths.hihat.triggerAttackRelease('16n', triggerTime, velocity);
-  } else if (inst === 'oh' || inst === 'openhat') {
-    trackNode.drumSynths.hihat.triggerAttackRelease('8n', triggerTime, Math.min(1, velocity * 0.95));
-  } else if (inst === 'clap' || inst === 'cp') {
-    trackNode.drumSynths.clap.triggerAttackRelease('16n', triggerTime, velocity);
-  } else if (inst === 'tom' || inst === 'mt') {
-    trackNode.drumSynths.tom.triggerAttackRelease('D2', '8n', triggerTime, velocity);
-  } else if (inst === 'ht') {
-    trackNode.drumSynths.tom.triggerAttackRelease('G2', '8n', triggerTime, velocity);
-  } else if (inst === 'lt') {
-    trackNode.drumSynths.tom.triggerAttackRelease('G1', '8n', triggerTime, velocity);
-  } else if (inst === 'perc' || inst === 'rim' || inst === 'cb' || inst === 'shaker') {
-    trackNode.drumSynths.perc.triggerAttackRelease('G2', '16n', triggerTime, velocity);
-  } else if (inst === 'crash' || inst === 'cymbal' || inst === 'cr') {
-    trackNode.drumSynths.crash.triggerAttackRelease('8n', triggerTime, velocity);
-  } else if (inst === 'ride') {
-    trackNode.drumSynths.crash.triggerAttackRelease('16n', triggerTime, Math.min(1, velocity * 0.7));
-  }
+function durationTokenToSeconds(duration: string | number, bpm: number): number {
+  if (typeof duration === 'number' && Number.isFinite(duration)) return Math.max(0.02, duration);
+  const spb = 60 / Math.max(20, bpm || 120);
+  const token = String(duration || '8n').trim().toLowerCase();
+  if (token === '1m' || token === '1n') return spb * 4;
+  if (token === '2n') return spb * 2;
+  if (token === '4n') return spb;
+  if (token === '8n') return spb * 0.5;
+  if (token === '16n') return spb * 0.25;
+  if (token === '32n') return spb * 0.125;
+  const numeric = Number(token);
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : spb * 0.5;
 }
 
 export class SynthController {
@@ -206,301 +55,392 @@ export class SynthController {
   public strudelScheduleIds = new Map<string, number>();
   public strudelScheduledKeys = new Map<string, string>();
   public pianoScheduleIds = new Map<string, number[]>();
+  private scheduleSeq = 1;
+  private activeSequencerTracks = new Map<string, DAWTrack>();
+  private lastReportedStep = new Map<string, number>();
+  private auditionTimers: Array<ReturnType<typeof setTimeout>> = [];
+  private auditionPatternSeq = 0;
 
   constructor(
     private readonly ctx: EngineContext,
     private readonly graph: SynthGraphHooks,
   ) {}
 
-  public async playNote(pitch: string, duration = '8n', velocity = 0.8, trackId?: string): Promise<void> {
-    await this.ctx.resumeAudioContext();
-    await this.graph.init();
-    const targetTrackId = trackId || this.ctx.session.getState().selectedTrackId || 'master';
-    const trackNode = this.graph.getOrCreateTrackNodes(targetTrackId);
-    if (!trackNode.polySynth) {
-      trackNode.polySynth = createPolySynth(trackNode.input);
+  /**
+   * Resolves an always-audible target track for live audition/preview WITHOUT mutating store tracks.
+   * Uses the requested track if it exists and is currently audible (preserving its FX chain),
+   * otherwise routes cleanly to the always-open `'master'` bus so previews never play silently.
+   */
+  private resolveLiveAuditionTrackId(requestedTrackId?: string): string {
+    const state = this.ctx.session.getState();
+    const candidate = requestedTrackId || state.selectedTrackId || 'master';
+    if (candidate === 'master') return 'master';
+    const track = state.tracks.find((t) => t.id === candidate);
+    if (!track) return 'master';
+    const isMuted = Boolean(track.mixer?.muted ?? track.muted) || track.mounted === false;
+    const isSolo = Boolean(track.mixer?.solo ?? track.solo);
+    const hasSolo = state.tracks.some((t) => Boolean(t.mixer?.solo ?? t.solo));
+    if ((isMuted && !isSolo) || (hasSolo && !isSolo)) {
+      return 'master';
     }
-    trackNode.polySynth.triggerAttackRelease(pitch, duration, undefined, velocity);
+    return candidate;
   }
 
-  public triggerNote(trackId: string, pitch: string, duration = '8n', velocity = 0.8): Promise<void> {
-    return this.playNote(pitch, duration, velocity, trackId);
-  }
-
-  public async triggerDrumStep(instrument: string, time?: number, velocity = 0.8, trackId?: string): Promise<void> {
-    if (typeof window === 'undefined' || typeof globalThis.AudioContext === 'undefined') return;
-    await this.ctx.resumeAudioContext();
+  public async playNote(
+    pitch: string,
+    duration: string | number = '8n',
+    velocity = 0.8,
+    trackId?: string,
+    wave?: string,
+  ): Promise<void> {
     await this.graph.init();
-    const targetTrackId = trackId || this.ctx.session.getState().selectedTrackId || 'master';
-    const trackNode = this.graph.getOrCreateTrackNodes(targetTrackId);
-    if (!trackNode.drumSynths) {
-      trackNode.drumSynths = createLazyDrumSynths(trackNode.input);
+    await this.ctx.resumeAudioContext();
+    const targetTrackId = this.resolveLiveAuditionTrackId(trackId);
+    if (targetTrackId !== 'master') {
+      this.graph.getOrCreateTrackNodes(targetTrackId);
     }
-    playDrum(trackNode, instrument, time ?? Tone.now(), velocity);
+    const bpm = this.ctx.pendingBpm || this.ctx.session.getState().bpm || 120;
+    const safeVel = Number.isFinite(velocity) ? Math.max(0.01, Math.min(1, velocity)) : 0.8;
+    this.ctx.host.triggerSynthNote(targetTrackId, {
+      midi: pitchToMidi(pitch),
+      velocity: safeVel,
+      durationSec: durationTokenToSeconds(duration, bpm),
+      ...(wave ? { wave } : {}),
+    });
   }
 
-  public triggerDrum(trackIdOrVoice: string, voiceOrVelocity?: string | number, maybeVelocity?: number): void {
+  public playPianoNote(
+    pitch: string,
+    duration: string | number = '8n',
+    velocity = 0.8,
+    trackId?: string,
+    wave?: string,
+  ): Promise<void> {
+    return this.playNote(pitch, duration, velocity, trackId, wave);
+  }
+
+  public triggerNote(
+    trackId: string,
+    pitch: string,
+    duration: string | number = '8n',
+    velocity = 0.8,
+    wave?: string,
+  ): Promise<void> {
+    return this.playNote(pitch, duration, velocity, trackId, wave);
+  }
+
+  public async triggerDrumStep(
+    instrument: string,
+    _time?: number,
+    velocity = 0.8,
+    trackId?: string,
+  ): Promise<void> {
+    await this.graph.init();
+    await this.ctx.resumeAudioContext();
+    const targetTrackId = this.resolveLiveAuditionTrackId(trackId);
+    if (targetTrackId !== 'master') {
+      this.graph.getOrCreateTrackNodes(targetTrackId);
+    }
+    const voice = String(instrument || 'kick').toLowerCase().split(':')[0];
+    this.ctx.host.triggerDrum(targetTrackId, {
+      voice,
+      velocity: Math.max(0.01, Math.min(1, Number.isFinite(velocity) ? velocity : 0.8)),
+    });
+  }
+
+  public triggerDrum(
+    trackIdOrVoice: string,
+    voiceOrVelocity?: string | number,
+    maybeVelocity?: number,
+  ): Promise<void> {
     if (typeof voiceOrVelocity === 'number' || voiceOrVelocity === undefined) {
-      void this.triggerDrumStep(trackIdOrVoice, undefined, (voiceOrVelocity as number) || 0.8);
+      return this.triggerDrumStep(trackIdOrVoice, undefined, (voiceOrVelocity as number) || 0.8);
+    }
+    return this.triggerDrumStep(voiceOrVelocity, undefined, maybeVelocity || 0.8, trackIdOrVoice);
+  }
+
+  public async triggerSampler(
+    source: AudioBuffer | string,
+    opts?: SamplerAuditionOptions,
+  ): Promise<void> {
+    await this.graph.init();
+    await this.ctx.resumeAudioContext();
+
+    let clipId: number | undefined;
+    if (typeof source === 'string') {
+      const existingMeta = this.ctx.host.uploadedClipMeta.get(opts?.clipKey ?? source);
+      if (existingMeta) {
+        clipId = existingMeta.clipId;
+      } else {
+        const buffer = await getDecodedAudioBuffer(source, 'high');
+        const clipKey = opts?.clipKey ?? `preview:sampler:${source}`;
+        clipId = this.ctx.host.uploadClip(clipKey, source, buffer).clipId;
+      }
     } else {
-      void this.triggerDrumStep(voiceOrVelocity, undefined, maybeVelocity || 0.8, trackIdOrVoice);
+      const url = opts?.url ?? 'preview://sampler';
+      const clipKey = opts?.clipKey ?? `preview:sampler:${source.length}:${source.sampleRate}`;
+      clipId = this.ctx.host.uploadClip(clipKey, url, source).clipId;
+    }
+
+    const targetTrackId = this.resolveLiveAuditionTrackId(opts?.trackId);
+    if (targetTrackId !== 'master') {
+      this.graph.getOrCreateTrackNodes(targetTrackId);
+    }
+    this.ctx.host.setSamplerZones(targetTrackId, [
+      {
+        clipId,
+        lowNote: 0,
+        highNote: 127,
+        rootNote: 60,
+        lowVel: 0,
+        highVel: 1,
+        startSec: Math.max(0, opts?.startSec ?? 0),
+        endSec: Math.max(0, opts?.endSec ?? 0),
+        loopMode: false,
+        gainDb: 0,
+        pan: opts?.pan ?? 0,
+      },
+    ]);
+    this.ctx.host.triggerSamplerNote(
+      targetTrackId,
+      opts?.midi ?? 60,
+      opts?.velocity ?? 0.9,
+      opts?.pan ?? 0,
+    );
+  }
+
+  public stopAuditionPattern(): void {
+    this.auditionPatternSeq += 1;
+    for (const timer of this.auditionTimers) {
+      clearTimeout(timer);
+    }
+    this.auditionTimers = [];
+  }
+
+  public async auditionPattern(
+    patternCode: string,
+    bpm?: number,
+    trackId?: string,
+  ): Promise<void> {
+    await this.graph.init();
+    await this.ctx.resumeAudioContext();
+    this.stopAuditionPattern();
+
+    const trimmed = patternCode ? patternCode.trim() : '';
+    if (!trimmed) return;
+
+    const parsed = parseStrudelPattern(trimmed);
+    const cycleEvents = parsed.cycles.length > 0 ? parsed.cycles[0] : parsed.events;
+    if (!cycleEvents.length) return;
+
+    const effectiveBpm = Math.max(20, Math.min(360, bpm && bpm > 0 ? bpm : this.ctx.pendingBpm || 120));
+    const baseCycleSeconds = (60 / effectiveBpm) * 4;
+    const effectiveRate = Math.max(0.1, parsed.effectiveBarRate || 1.0);
+    const cycleDurationSeconds = baseCycleSeconds / effectiveRate;
+    const targetTrackId = this.resolveLiveAuditionTrackId(trackId);
+    if (targetTrackId !== 'master') {
+      this.graph.getOrCreateTrackNodes(targetTrackId);
+    }
+
+    const seq = this.auditionPatternSeq;
+    const fireEvent = (ev: (typeof cycleEvents)[number]) => {
+      if (seq !== this.auditionPatternSeq) return;
+      const velocity = Math.max(0.05, Math.min(1, ev.gain ?? 0.8));
+      if (ev.type === 'sound') {
+        this.ctx.host.triggerDrum(targetTrackId, {
+          voice: ev.value,
+          velocity,
+          ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
+        });
+      } else {
+        this.ctx.host.triggerSynthNote(targetTrackId, {
+          midi: pitchToMidi(ev.value),
+          velocity,
+          durationSec: Math.max(0.05, ev.duration * cycleDurationSeconds),
+          wave: ev.synthSound || 'triangle',
+          ...(ev.lpf !== undefined ? { lpfHz: Math.max(40, Math.min(20000, ev.lpf)) } : {}),
+          ...(ev.hpf !== undefined ? { hpfHz: Math.max(20, Math.min(18000, ev.hpf)) } : {}),
+          ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
+          gain: velocity,
+        });
+      }
+    };
+
+    for (const ev of cycleEvents) {
+      const delayMs = Math.max(0, Math.round(ev.time * cycleDurationSeconds * 1000));
+      if (delayMs === 0) {
+        fireEvent(ev);
+      } else {
+        const timer = setTimeout(() => fireEvent(ev), delayMs);
+        this.auditionTimers.push(timer);
+      }
+    }
+  }
+
+  public onTransportTick(seconds: number): void {
+    if (this.activeSequencerTracks.size === 0) return;
+    const bpm = this.ctx.pendingBpm || this.ctx.session.getState().bpm || 120;
+    const stepDur = 60 / Math.max(20, bpm) / BEAT_STEPS;
+    const step = Math.floor(Math.max(0, seconds) / stepDur) % DRUM_STEPS;
+    for (const trackId of this.activeSequencerTracks.keys()) {
+      if (this.lastReportedStep.get(trackId) !== step) {
+        this.lastReportedStep.set(trackId, step);
+        this.ctx.onStepCallback?.(step);
+        this.ctx.session.setSequencerStep(trackId, step);
+      }
     }
   }
 
   public scheduleSequencer(track: DAWTrack): void {
-    if (!this.ctx.isToneReady) return;
-    const transport = Tone.getTransport();
-    const existingScheduleId = this.sequencerScheduleIds.get(track.id);
-    if (existingScheduleId !== undefined) {
-      transport.clear(existingScheduleId);
-      this.sequencerScheduleIds.delete(track.id);
-    }
+    this.sequencerScheduleIds.delete(track.id);
+    this.activeSequencerTracks.delete(track.id);
 
     const isSequencerActive = track.type === 'sequencer' || Boolean(track.activeVersionId);
-    if (!isSequencerActive || !track.sequencerVoices?.length) return;
+    if (!isSequencerActive || !track.sequencerVoices?.length) {
+      this.ctx.host.scheduleDrumHits(track.id, [], true);
+      return;
+    }
 
-    const voices = track.sequencerVoices;
-    const trackNode = this.graph.getOrCreateTrackNodes(track);
+    this.graph.getOrCreateTrackNodes(track);
+    const bpm = this.ctx.pendingBpm || this.ctx.session.getState().bpm || 120;
+    const stepDur = 60 / Math.max(20, bpm) / BEAT_STEPS;
+    const totalDur = Math.max(4, this.ctx.session.getState().duration || 60);
+    const loopLen = DRUM_STEPS * stepDur;
+    const repeats = Math.min(256, Math.max(1, Math.ceil(totalDur / loopLen)));
 
-    const scheduleId = transport.scheduleRepeat((time) => {
-      const ticks = transport.getTicksAtTime(time);
-      const step = Math.floor(ticks / (transport.PPQ / BEAT_STEPS)) % DRUM_STEPS;
-      if (!this.ctx.offline) {
-        Tone.getDraw().schedule(() => {
-          if (this.ctx.onStepCallback) {
-            this.ctx.onStepCallback(step);
-          }
-          this.ctx.session.setSequencerStep(track.id, step);
-        }, time);
+    const hits: DrumHitTrigger[] = [];
+    for (let rep = 0; rep < repeats; rep++) {
+      const barBase = rep * loopLen;
+      for (const voice of track.sequencerVoices) {
+        if (voice.muted) continue;
+        const name = voice.name.toLowerCase();
+        for (let step = 0; step < voice.steps.length; step++) {
+          if (!voice.steps[step]) continue;
+          hits.push({
+            voice: name,
+            velocity: Math.max(0.05, Math.min(1, voice.velocity[step] ?? 0.8)),
+            startSec: barBase + step * stepDur,
+          });
+        }
       }
+    }
 
-      if (trackNode.drumSynths) {
-        voices.forEach((voice) => {
-          if (voice.steps[step] && !voice.muted) {
-            playDrum(trackNode, voice.name, time, voice.velocity[step] ?? 0.8);
-          }
-        });
-      }
-    }, '16n');
-
-    this.sequencerScheduleIds.set(track.id, scheduleId);
+    this.ctx.host.scheduleDrumHits(track.id, hits, true);
+    this.sequencerScheduleIds.set(track.id, this.scheduleSeq++);
+    this.activeSequencerTracks.set(track.id, track);
   }
 
+  /**
+   * Schedules clean-room MIT pattern events with FULL per-voice filter/panner isolation in `stack()`
+   * directly into the 64-bit WASM synth/drum engine.
+   */
   public scheduleStrudel(trackId: string, patternCode: string, bpm?: number): void {
     if (bpm && bpm > 0) {
       this.ctx.setBpm(bpm);
     }
-    if (!this.ctx.isToneReady) return;
     const trimmedCode = patternCode ? patternCode.trim() : '';
-    const effectiveBpm = Math.round((Number(Tone.getTransport()?.bpm?.value) || this.ctx.pendingBpm || 120) * 100) / 100;
+    const effectiveBpm = Math.round((bpm && bpm > 0 ? bpm : this.ctx.pendingBpm || 120) * 100) / 100;
     const scheduleKey = `${trimmedCode}@${effectiveBpm}`;
-    const existingNodes = this.graph.getTrackNodes(trackId);
-    if (
-      trimmedCode &&
-      this.strudelScheduleIds.has(trackId) &&
-      this.strudelScheduledKeys.get(trackId) === scheduleKey &&
-      existingNodes?.polySynth &&
-      existingNodes?.drumSynths
-    ) {
+
+    if (trimmedCode && this.strudelScheduledKeys.get(trackId) === scheduleKey && this.strudelScheduleIds.has(trackId)) {
       return;
     }
 
-    const existingScheduleId = this.strudelScheduleIds.get(trackId);
-    if (existingScheduleId !== undefined) {
-      Tone.getTransport().clear(existingScheduleId);
-      this.strudelScheduleIds.delete(trackId);
-    }
+    this.strudelScheduleIds.delete(trackId);
     this.strudelScheduledKeys.delete(trackId);
 
-    if (!trimmedCode) return;
+    if (!trimmedCode) {
+      this.ctx.host.scheduleSynthNotes(trackId, [], true);
+      this.ctx.host.scheduleDrumHits(trackId, [], true);
+      return;
+    }
 
     const parsed = parseStrudelPattern(patternCode);
     const patternCycles = parsed.cycles.length > 0 ? parsed.cycles : [parsed.events];
     const allEvents = patternCycles.flat();
     if (!allEvents.length) return;
+
     const track = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
-    const nodes = this.graph.getOrCreateTrackNodes(track ?? trackId);
-    const fxConfig = track?.fx || DEFAULT_FX;
-    const needsRoom = allEvents.some((event) => event.room !== undefined);
-    const needsDelay = allEvents.some((event) => event.delay !== undefined);
+    this.graph.getOrCreateTrackNodes(track ?? trackId);
 
-    if (needsDelay) {
-      this.graph.syncTrackFxChain(nodes, fxConfig, { reverb: Boolean(nodes.reverb), delay: true });
-    }
-    if (needsRoom) {
-      if (nodes.reverb || this.ctx.offline || fxConfig.reverb.enabled) {
-        this.graph.syncTrackFxChain(nodes, fxConfig, { reverb: true, delay: needsDelay });
-      } else if (!nodes.pendingReverbInit) {
-        nodes.pendingReverbInit = true;
-        setTimeout(() => {
-          if (!this.graph.hasTrackNodes(trackId)) return;
-          try {
-            const rev = new Tone.Reverb({
-              decay: Math.max(0.1, fxConfig.reverb.enabled ? fxConfig.reverb.decay : 1.1),
-              wet: nodes.lastRoomWet ?? 0,
-            });
-            void rev.ready.then(() => {
-              nodes.pendingReverbInit = false;
-              if (!this.graph.hasTrackNodes(trackId)) {
-                rev.dispose();
-                return;
-              }
-              nodes.reverb = rev;
-              if (nodes.lastRoomWet !== undefined) {
-                nodes.reverb.wet.value = nodes.lastRoomWet;
-              }
-              const latestTrack = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
-              this.graph.syncTrackFxChain(nodes, latestTrack?.fx || DEFAULT_FX, {
-                reverb: true,
-                delay: Boolean(nodes.delay),
-              });
-            });
-          } catch {
-            nodes.pendingReverbInit = false;
-          }
-        }, 45);
-      }
-    }
-    if (!needsRoom && nodes.reverb && !fxConfig.reverb?.enabled && nodes.lastRoomWet !== 0) {
-      nodes.lastRoomWet = 0;
-      nodes.reverb.wet.rampTo(0, 0.03);
-    }
-    if (!needsDelay && nodes.delay && !fxConfig.delay?.enabled && nodes.lastDelayWet !== 0) {
-      nodes.lastDelayWet = 0;
-      nodes.delay.wet.rampTo(0, 0.03);
-    }
-
-    const currentBpm = bpm && bpm > 0 ? bpm : (Tone.getTransport()?.bpm?.value || 120);
-    const baseCycleSeconds = (60 / currentBpm) * 4;
+    const baseCycleSeconds = (60 / effectiveBpm) * 4;
     const effectiveRate = Math.max(0.1, parsed.effectiveBarRate || 1.0);
     const cycleDurationSeconds = baseCycleSeconds / effectiveRate;
-    const SLICES_PER_CYCLE = 16;
-    const sliceDurationSeconds = cycleDurationSeconds / SLICES_PER_CYCLE;
+    const totalDur = Math.max(cycleDurationSeconds * patternCycles.length, this.ctx.session.getState().duration || 60);
+    const totalCyclesToEmit = Math.min(128, Math.max(patternCycles.length, Math.ceil(totalDur / cycleDurationSeconds)));
 
-    const bucketedCycles = patternCycles.map((cycleEvents) => {
-      const buckets: (typeof cycleEvents)[] = Array.from({ length: SLICES_PER_CYCLE }, () => []);
+    const synthNotes: SynthNoteTrigger[] = [];
+    const drumHits: DrumHitTrigger[] = [];
+
+    for (let cyc = 0; cyc < totalCyclesToEmit; cyc++) {
+      const cycleEvents = patternCycles[cyc % patternCycles.length];
+      const cycStart = cyc * cycleDurationSeconds;
       for (const ev of cycleEvents) {
-        const idx = Math.min(SLICES_PER_CYCLE - 1, Math.max(0, Math.floor(ev.time * SLICES_PER_CYCLE)));
-        buckets[idx].push(ev);
-      }
-      return buckets;
-    });
+        const startSec = cycStart + ev.time * cycleDurationSeconds;
+        const durSec = Math.max(0.05, ev.duration * cycleDurationSeconds);
+        const velocity = Math.max(0.05, Math.min(1, ev.gain ?? 0.8));
 
-    if (Tone.getTransport()?.scheduleRepeat) {
-      let tickCounter = 0;
-      let filterModifiedInCycle = false;
-      const scheduleId = Tone.getTransport().scheduleRepeat((time) => {
-        const cycleIdx = Math.floor(tickCounter / SLICES_PER_CYCLE) % bucketedCycles.length;
-        const sliceIdx = tickCounter % SLICES_PER_CYCLE;
-        tickCounter++;
-        const sliceEvents = bucketedCycles[cycleIdx]?.[sliceIdx];
-        if (!sliceEvents || sliceEvents.length === 0) return;
-
-        const sliceStartFraction = sliceIdx / SLICES_PER_CYCLE;
-
-        for (const event of sliceEvents) {
-          const offsetSeconds = Math.max(0, (event.time - sliceStartFraction) * cycleDurationSeconds);
-          const eventTime = time + offsetSeconds;
-          const eventDuration = Math.max(0.05, event.duration * cycleDurationSeconds);
-          const vel = Math.max(0.05, Math.min(1, event.gain ?? 0.8));
-
-          if (event.pan !== undefined) {
-            const targetPan = Math.max(-1, Math.min(1, event.pan));
-            if (nodes.lastPan !== targetPan) {
-              nodes.lastPan = targetPan;
-              nodes.panner.pan.rampTo(targetPan, 0.02);
-            }
-          }
-          if (event.lpf !== undefined) {
-            const targetCutoff = Math.max(40, Math.min(20000, event.lpf));
-            if (nodes.lastFilterType !== 'lowpass') {
-              nodes.lastFilterType = 'lowpass';
-              nodes.filter.type = 'lowpass';
-            }
-            if (nodes.lastFilterCutoff !== targetCutoff) {
-              nodes.lastFilterCutoff = targetCutoff;
-              nodes.filter.frequency.rampTo(targetCutoff, 0.02);
-            }
-            filterModifiedInCycle = true;
-          } else if (event.hpf !== undefined) {
-            const targetCutoff = Math.max(20, Math.min(18000, event.hpf));
-            if (nodes.lastFilterType !== 'highpass') {
-              nodes.lastFilterType = 'highpass';
-              nodes.filter.type = 'highpass';
-            }
-            if (nodes.lastFilterCutoff !== targetCutoff) {
-              nodes.lastFilterCutoff = targetCutoff;
-              nodes.filter.frequency.rampTo(targetCutoff, 0.02);
-            }
-            filterModifiedInCycle = true;
-          } else if (filterModifiedInCycle) {
-            const defaultFilter = track?.fx?.filter;
-            const targetType = defaultFilter?.enabled ? defaultFilter.type : 'lowpass';
-            const targetCutoff = defaultFilter?.enabled ? defaultFilter.cutoff : 20000;
-            if (nodes.lastFilterType !== targetType) {
-              nodes.lastFilterType = targetType;
-              nodes.filter.type = targetType;
-            }
-            if (nodes.lastFilterCutoff !== targetCutoff) {
-              nodes.lastFilterCutoff = targetCutoff;
-              nodes.filter.frequency.rampTo(targetCutoff, 0.02);
-            }
-            filterModifiedInCycle = false;
-          }
-          if (event.room !== undefined) {
-            const targetRoom = Math.max(0, Math.min(1, event.room));
-            if (nodes.lastRoomWet !== targetRoom) {
-              nodes.lastRoomWet = targetRoom;
-              nodes.reverb?.wet.rampTo(targetRoom, 0.03);
-            }
-          }
-          if (event.delay !== undefined) {
-            const targetDelay = Math.max(0, Math.min(1, event.delay));
-            if (nodes.lastDelayWet !== targetDelay) {
-              nodes.lastDelayWet = targetDelay;
-              nodes.delay?.wet.rampTo(targetDelay, 0.03);
-            }
-          }
-
-          if (event.type === 'sound') {
-            playDrum(nodes, event.value, eventTime, vel);
-          } else if (event.type === 'note') {
-            const targetSynthSound = event.synthSound || 'triangle';
-            if (nodes.lastSynthSound !== targetSynthSound && (nodes.polySynth as any)?.set) {
-              nodes.lastSynthSound = targetSynthSound;
-              try {
-                (nodes.polySynth as any).set({ oscillator: { type: targetSynthSound } });
-              } catch {}
-            }
-            nodes.polySynth?.triggerAttackRelease(event.value, eventDuration, eventTime, vel);
-          }
+        if (ev.type === 'sound') {
+          drumHits.push({
+            voice: ev.value,
+            velocity,
+            startSec,
+            ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
+          });
+        } else {
+          // Strict per-voice isolation: wave, lpfHz, hpfHz, pan, gain travel per note event!
+          synthNotes.push({
+            midi: pitchToMidi(ev.value),
+            velocity,
+            startSec,
+            durationSec: durSec,
+            wave: ev.synthSound || 'triangle',
+            ...(ev.lpf !== undefined ? { lpfHz: Math.max(40, Math.min(20000, ev.lpf)) } : {}),
+            ...(ev.hpf !== undefined ? { hpfHz: Math.max(20, Math.min(18000, ev.hpf)) } : {}),
+            ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
+            gain: velocity,
+          });
         }
-      }, sliceDurationSeconds);
-
-      this.strudelScheduleIds.set(trackId, scheduleId);
-      this.strudelScheduledKeys.set(trackId, scheduleKey);
+      }
     }
+
+    this.ctx.host.scheduleSynthNotes(trackId, synthNotes, true);
+    this.ctx.host.scheduleDrumHits(trackId, drumHits, true);
+    this.strudelScheduleIds.set(trackId, this.scheduleSeq++);
+    this.strudelScheduledKeys.set(trackId, scheduleKey);
   }
 
   public schedulePiano(track: DAWTrack): void {
-    if (!this.ctx.isToneReady) return;
-    const transport = Tone.getTransport();
-    for (const id of this.pianoScheduleIds.get(track.id) ?? []) transport.clear(id);
     this.pianoScheduleIds.delete(track.id);
-    if (!track.pianoRollNotes?.length) return;
-    const nodes = this.graph.getOrCreateTrackNodes(track);
-    const ppq = transport.PPQ;
-    const schedules = track.pianoRollNotes.map((note) =>
-      transport.scheduleRepeat(
-        (time) => {
-          const durSec = ((note.duration * ppq) / BEAT_STEPS / ppq) * (60 / (Number(transport.bpm?.value) || 120));
-          nodes.polySynth?.triggerAttackRelease(note.pitch, Math.max(0.05, durSec), time, note.velocity);
-        },
-        '2m',
-        `${(note.startTime * ppq) / BEAT_STEPS}i`,
-      ),
-    );
-    this.pianoScheduleIds.set(track.id, schedules);
+    if (!track.pianoRollNotes?.length) {
+      this.ctx.host.scheduleSynthNotes(track.id, [], true);
+      return;
+    }
+
+    this.graph.getOrCreateTrackNodes(track);
+    const bpm = this.ctx.pendingBpm || this.ctx.session.getState().bpm || 120;
+    const stepSec = 60 / Math.max(20, bpm) / BEAT_STEPS;
+    const maxStep = Math.max(32, ...track.pianoRollNotes.map((n) => Math.ceil(n.startTime + n.duration)));
+    const loopSteps = Math.max(32, Math.ceil(maxStep / 16) * 16);
+    const loopDur = loopSteps * stepSec;
+    const totalDur = Math.max(loopDur, this.ctx.session.getState().duration || 60);
+    const repeats = Math.min(64, Math.max(1, Math.ceil(totalDur / loopDur)));
+
+    const notes: SynthNoteTrigger[] = [];
+    for (let rep = 0; rep < repeats; rep++) {
+      const base = rep * loopDur;
+      for (const n of track.pianoRollNotes) {
+        notes.push({
+          midi: Number.isFinite(n.midi) ? n.midi : pitchToMidi(n.pitch),
+          velocity: Math.max(0.05, Math.min(1, n.velocity ?? 0.8)),
+          startSec: base + n.startTime * stepSec,
+          durationSec: Math.max(0.05, n.duration * stepSec),
+        });
+      }
+    }
+
+    this.ctx.host.scheduleSynthNotes(track.id, notes, true);
+    this.pianoScheduleIds.set(track.id, [this.scheduleSeq++]);
   }
 
   public scheduleTrack(track: DAWTrack): void {
@@ -515,20 +455,24 @@ export class SynthController {
     }
   }
 
-  public clearTrackSchedules(trackId: string, transport?: ReturnType<typeof Tone.getTransport>): void {
-    const activeTransport = transport ?? (this.ctx.isToneReady ? Tone.getTransport() : undefined);
-    const seqId = this.sequencerScheduleIds.get(trackId);
-    if (seqId !== undefined) {
-      activeTransport?.clear(seqId);
-      this.sequencerScheduleIds.delete(trackId);
-    }
-    const strudelId = this.strudelScheduleIds.get(trackId);
-    if (strudelId !== undefined) {
-      activeTransport?.clear(strudelId);
-      this.strudelScheduleIds.delete(trackId);
-    }
+  public clearTrackSchedules(trackId: string): void {
+    this.sequencerScheduleIds.delete(trackId);
+    this.activeSequencerTracks.delete(trackId);
+    this.lastReportedStep.delete(trackId);
+    this.strudelScheduleIds.delete(trackId);
     this.strudelScheduledKeys.delete(trackId);
-    for (const id of this.pianoScheduleIds.get(trackId) ?? []) activeTransport?.clear(id);
     this.pianoScheduleIds.delete(trackId);
+    this.ctx.host.scheduleSynthNotes(trackId, [], true);
+    this.ctx.host.scheduleDrumHits(trackId, [], true);
+  }
+
+  public reset(): void {
+    this.stopAuditionPattern();
+    this.sequencerScheduleIds.clear();
+    this.activeSequencerTracks.clear();
+    this.lastReportedStep.clear();
+    this.strudelScheduleIds.clear();
+    this.strudelScheduledKeys.clear();
+    this.pianoScheduleIds.clear();
   }
 }
