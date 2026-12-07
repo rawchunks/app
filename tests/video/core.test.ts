@@ -1,27 +1,34 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { purgeUserCaches } from '../src/lib/cache';
+import { purge } from '../../src/lib/storage/quota';
 import {
-  applySketchEventToWip,
   clearAllVideoBundles,
   clearCachedBundle,
-  createClientIdleWip,
+  readCachedVideoBundle,
+  writeCachedVideoBundle,
+} from '../../src/lib/video/cache';
+import {
   estimateDurationCr,
   estimateShotsCr,
   estimateSketchChoice,
   formatCr,
-  MAX_ASSETS,
-  mergeMonotonicWip,
-  readCachedVideoBundle,
-  resolveFramePrompt,
-  restoreLocalStage,
-  selectSketchTargetIds,
   VIDEO_COSTS,
-  writeCachedVideoBundle,
+} from '../../src/lib/video/pricing';
+import {
+  MAX_ASSETS,
   type Plan,
   type Score,
   type Shot,
   type Take,
-} from '../src/lib/video';
+} from '../../src/lib/video/types';
+import {
+  applySketchEventToWip,
+  createClientIdleWip,
+  mergeMonotonicWip,
+  patchShot,
+  resolveFramePrompt,
+  restoreLocalStage,
+  selectSketchTargetIds,
+} from '../../src/lib/video/wip';
 
 function shot(id: string, index: number, startSec: number, endSec: number, hasStartFrame = false): Shot {
   return {
@@ -86,7 +93,7 @@ describe('Director Client Credit Estimators', () => {
       bible: { concept: '', look: '', palette: '', lens: '', lighting: '', motif: '', assets: [] },
       sections: [{ id: 'sec-1', label: 'Verse', tags: [], startSec: 0, endSec: 60, energy: 0.6, notes: '', shots }],
     };
-    // 4 unsketched shots (shot-01 already framed by concept!)
+    // 4 unsketched shots (shot-01 already framed by concept)
     expect(estimateSketchChoice(plan)).toEqual({
       unsketchedCount: 4,
       halfCount: 2,
@@ -138,6 +145,47 @@ describe('Director Client Credit Estimators', () => {
     expect(applySketchEventToWip(null, 'shot-01', 'https://api.rawchunks.space/api/video/media/s1.jpg')).toBeNull();
   });
 
+  it('patches a single shot immutably with structural sharing across untouched sections and shots', () => {
+    const wip = createClientIdleWip('song-patch', '720p');
+    wip.rev = 4;
+    wip.plan = {
+      bible: { concept: 'c', look: 'l', palette: 'p', lens: '35mm', lighting: 'neon', motif: 'rain', assets: [] },
+      sections: [
+        {
+          id: 'sec-1',
+          label: 'Verse',
+          tags: [],
+          startSec: 0,
+          endSec: 8,
+          energy: 0.6,
+          notes: '',
+          shots: [shot('s1', 0, 0, 4), shot('s2', 1, 4, 8)],
+        },
+        {
+          id: 'sec-2',
+          label: 'Chorus',
+          tags: [],
+          startSec: 8,
+          endSec: 12,
+          energy: 0.9,
+          notes: '',
+          shots: [shot('s3', 2, 8, 12)],
+        },
+      ],
+    };
+
+    const next = patchShot(wip, 's2', { prompt: 'Updated motion', camera: '50mm' });
+    expect(next).not.toBe(wip);
+    expect(next?.plan?.sections[0].shots[1].prompt).toBe('Updated motion');
+    expect(next?.plan?.sections[0].shots[1].camera).toBe('50mm');
+    // Structural sharing for untouched sibling shot and untouched section
+    expect(next?.plan?.sections[0].shots[0]).toBe(wip.plan.sections[0].shots[0]);
+    expect(next?.plan?.sections[1]).toBe(wip.plan.sections[1]);
+    // No-op when shot id does not exist or wip is null
+    expect(patchShot(wip, 'missing', { prompt: 'x' })).toBe(wip);
+    expect(patchShot(null, 's1', { prompt: 'x' })).toBeNull();
+  });
+
   it('resolves start and end frame prompts without appending hardcoded suffixes', () => {
     const base = {
       ...shot('shot-01', 0, 0, 5, false),
@@ -171,9 +219,9 @@ describe('Director Client Credit Estimators', () => {
           notes: '',
           shots: [
             { ...shot('s1-1', 0, 0, 4, false), sectionId: 'sec-1', continuity: 'cut' },
-            { ...shot('s1-2', 1, 4, 8, false), sectionId: 'sec-1', continuity: 'chain' },
-            { ...shot('s1-3', 2, 8, 12, false), sectionId: 'sec-1', continuity: 'chain' },
-            { ...shot('s1-4', 3, 12, 16, false), sectionId: 'sec-1', continuity: 'chain' },
+            { ...shot('s1-2', 1, 4, 8, false), sectionId: 'sec-1', continuity: 'continue' },
+            { ...shot('s1-3', 2, 8, 12, false), sectionId: 'sec-1', continuity: 'continue' },
+            { ...shot('s1-4', 3, 12, 16, false), sectionId: 'sec-1', continuity: 'continue' },
           ],
         },
         {
@@ -186,9 +234,9 @@ describe('Director Client Credit Estimators', () => {
           notes: '',
           shots: [
             { ...shot('s2-1', 4, 16, 20, false), sectionId: 'sec-2', continuity: 'cut' },
-            { ...shot('s2-2', 5, 20, 24, false), sectionId: 'sec-2', continuity: 'chain' },
+            { ...shot('s2-2', 5, 20, 24, false), sectionId: 'sec-2', continuity: 'continue' },
             { ...shot('s2-3', 6, 24, 28, false), sectionId: 'sec-2', continuity: 'cut' },
-            { ...shot('s2-4', 7, 28, 32, false), sectionId: 'sec-2', continuity: 'chain' },
+            { ...shot('s2-4', 7, 28, 32, false), sectionId: 'sec-2', continuity: 'continue' },
           ],
         },
       ],
@@ -215,13 +263,28 @@ describe('Director Client Credit Estimators', () => {
 describe('Video Bundle Cache Invalidation', () => {
   const sampleScore: Score = {
     songId: 'song-a',
+    title: 'Song A',
+    prompt: '',
+    genres: [],
+    mood: [],
+    production: [],
+    vocal: [],
     durationSec: 60,
     bpm: 120,
-    beats: [0, 0.5, 1],
-    downbeats: [0],
-    peaks: [0.5],
+    pulseBpm: 120,
+    meter: 4,
+    keyScale: 'C minor',
+    vocalLanguage: 'en',
+    beats: [
+      { index: 0, bar: 0, beatInBar: 0, t: 0, strength: 1 },
+      { index: 1, bar: 0, beatInBar: 1, t: 0.5, strength: 0.6 },
+      { index: 2, bar: 0, beatInBar: 2, t: 1, strength: 0.8 },
+    ],
+    bars: [],
+    hits: [],
+    segments: [],
     sections: [],
-    lyrics: [],
+    tags: [],
   };
 
   beforeEach(() => {
@@ -252,11 +315,11 @@ describe('Video Bundle Cache Invalidation', () => {
     expect(localStorage.getItem('video-bundle:song-b')).not.toBeNull();
   });
 
-  it('purges all video bundles from memory and localStorage on purgeUserCaches()', () => {
+  it('purges all video bundles from memory and localStorage on purge()', () => {
     writeCachedVideoBundle('song-a', sampleScore, { ...createClientIdleWip('song-a'), rev: 7 });
     writeCachedVideoBundle('song-b', { ...sampleScore, songId: 'song-b' }, { ...createClientIdleWip('song-b'), rev: 3 });
 
-    purgeUserCaches();
+    purge();
 
     expect(readCachedVideoBundle('song-a')).toBeNull();
     expect(readCachedVideoBundle('song-b')).toBeNull();
@@ -270,7 +333,7 @@ describe('Video Bundle Cache Invalidation', () => {
 
     // Slower background fetch returning stale rev=5 wip + fresh stems must keep rev=9 wip while updating score
     const scoreWithStems: Score = { ...sampleScore, stems: { vocals: 'https://r2.test/v.mp3' } };
-    writeCachedVideoBundle('song-a', scoreWithStems, { ...createClientIdleWip('song-a'), rev: 5, stage: 'storyboard' });
+    writeCachedVideoBundle('song-a', scoreWithStems, { ...createClientIdleWip('song-a'), rev: 5, stage: 'planning' });
     expect(readCachedVideoBundle('song-a')?.wip.rev).toBe(9);
     expect(readCachedVideoBundle('song-a')?.score.stems?.vocals).toBe('https://r2.test/v.mp3');
 
@@ -304,7 +367,7 @@ describe('Monotonic Wip Merging & Stage Recovery', () => {
   it('rejects rev=0 or stale rev<prev.rev unless forceReset is explicitly set', () => {
     const active = { ...createClientIdleWip('song-1'), rev: 8, stage: 'review' as const };
     const idleZero = createClientIdleWip('song-1');
-    const stale = { ...createClientIdleWip('song-1'), rev: 6, stage: 'storyboard' as const };
+    const stale = { ...createClientIdleWip('song-1'), rev: 6, stage: 'planning' as const };
 
     expect(mergeMonotonicWip(active, idleZero)).toBe(active);
     expect(mergeMonotonicWip(active, stale)).toBe(active);
@@ -401,12 +464,11 @@ describe('Monotonic Wip Merging & Stage Recovery', () => {
       stage: 'review' as const,
       plan: makePlan([
         {
-          ...shot('shot-1', 0, 0, 6, true), // persisted key: 'f'
+          ...shot('shot-1', 0, 0, 6, true),
           startFrame: { url: 'https://r2.test/old.jpg', key: 'frames/old.jpg', prompt: 'old', source: 'generated' },
         },
         {
           ...shot('shot-2', 1, 6, 12, false),
-          // optimistic streamed frame from applySketchEventToWip has key: ''
           startFrame: { url: 'https://r2.test/live-sketch.jpg', key: '', prompt: 'live', source: 'generated' },
         },
       ]),
@@ -423,9 +485,7 @@ describe('Monotonic Wip Merging & Stage Recovery', () => {
     };
 
     const merged = mergeMonotonicWip(prevPersisted, serverInvalidated);
-    // Persisted startFrame invalidated by server (rev 11 > 10, startFrame: null) must NOT be resurrected
     expect(merged.plan!.sections[0].shots[0].startFrame).toBeNull();
-    // Optimistic streamed sketch (key: '') arriving concurrently is preserved until replaced
     expect(merged.plan!.sections[0].shots[1].startFrame?.url).toBe('https://r2.test/live-sketch.jpg');
   });
 
