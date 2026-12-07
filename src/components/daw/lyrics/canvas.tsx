@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Pencil, X } from 'lucide-react';
+import { Check, Pencil, Sparkles, X } from 'lucide-react';
 import { Languages } from '@/components/songs/languages';
 import { Tooltip } from '@/components/ui/tooltip';
 import {
@@ -7,24 +7,30 @@ import {
   mapSourceTimeToPlayheadTime,
 } from '@/lib/audio/sculpt';
 import { useDawStore } from '@/lib/daw/store';
-import { STRUCTURED_TAGS, getTagDescription } from '@/lib/lyrics/tags';
+import { clock } from '@/lib/format';
+import { getTagDescription } from '@/lib/lyrics/tags';
 import {
   buildDisplayAlignment,
   isLyricsAlignmentDirty,
   resolveEffectiveLyricsSculpt,
 } from './align';
-import { Highlight } from './highlight';
+import { Highlight, type LyricsPagerMeta } from './highlight';
 import { LyricsSync } from './sync';
 
-const STRUCTURE_TAGS = STRUCTURED_TAGS.filter((tag) => tag.category === 'structure');
+const PRIMARY_STRUCTURE_TAGS = ['[Verse]', '[Chorus]', '[Bridge]', '[Outro]'] as const;
 
 export interface CanvasProps {
   languages?: Array<{ id: string; label: string }>;
   onExtractLyrics?: () => void;
   onAlignLyrics?: (customLyrics?: string) => void;
   onClose?: () => void;
-  mode?: 'dock' | 'overlay';
+  mode?: 'panel' | 'dock' | 'overlay';
   autoEdit?: boolean;
+  onToggleLoop?: () => void;
+  onOpenCreate?: () => void;
+  onPagerMeta?: (meta: LyricsPagerMeta | null) => void;
+  languageModalOpen?: boolean;
+  onLanguageModalOpenChange?: (open: boolean) => void;
 }
 
 export const Canvas: React.FC<CanvasProps> = ({
@@ -32,8 +38,13 @@ export const Canvas: React.FC<CanvasProps> = ({
   onExtractLyrics,
   onAlignLyrics,
   onClose,
-  mode = 'dock',
+  mode = 'panel',
   autoEdit = false,
+  onToggleLoop,
+  onOpenCreate,
+  onPagerMeta,
+  languageModalOpen,
+  onLanguageModalOpenChange,
 }) => {
   const lyrics = useDawStore((s) => s.lyrics ?? '');
   const vocalLanguage = useDawStore((s) => s.vocalLanguage);
@@ -45,14 +56,18 @@ export const Canvas: React.FC<CanvasProps> = ({
   const setVocalLanguage = useDawStore((s) => s.setVocalLanguage);
   const selection = useDawStore((s) => s.selection);
   const isPlaying = useDawStore((s) => s.isPlaying);
+  const duration = useDawStore((s) => s.duration);
 
   const [isEditingLyricsCanvas, setIsEditingLyricsCanvas] = useState<boolean>(
     autoEdit || mode === 'overlay',
   );
+  const [followPlayhead, setFollowPlayhead] = useState<boolean>(true);
   const [hasLocalLyricsEdit, setHasLocalLyricsEdit] = useState<boolean>(false);
-  const [isLanguageModalOpen, setIsLanguageModalOpen] = useState<boolean>(false);
+  const [localLanguageModalOpen, setLocalLanguageModalOpen] = useState<boolean>(false);
   const lyricsCanvasRef = useRef<HTMLTextAreaElement | null>(null);
-  const dockRef = useRef<HTMLElement | null>(null);
+
+  const isLanguageModalOpen = languageModalOpen ?? localLanguageModalOpen;
+  const setIsLanguageModalOpen = onLanguageModalOpenChange ?? setLocalLanguageModalOpen;
 
   useEffect(() => {
     setHasLocalLyricsEdit(false);
@@ -77,71 +92,29 @@ export const Canvas: React.FC<CanvasProps> = ({
     textToEdit: string;
   } | null>(null);
 
-  const applyEditFocusAndScroll = (
+  const applyEditFocus = (
     el: HTMLTextAreaElement,
     target: { charStart: number; charEnd: number; textToEdit: string },
   ) => {
     const fullVal = el.value || target.textToEdit;
     const safeStart = Math.max(0, Math.min(fullVal.length, target.charStart));
     const safeEnd = Math.max(safeStart, Math.min(fullVal.length, target.charEnd));
-
-    let caretPixelTop = 0;
-    if (safeStart > 0 && typeof document !== 'undefined') {
-      const mirror = document.createElement('div');
-      mirror.className = 'toolbox-lyrics-measure-mirror';
-      const style = window.getComputedStyle(el);
-      mirror.style.width = `${el.clientWidth || 280}px`;
-      mirror.style.font = style.font;
-      mirror.style.fontFamily = style.fontFamily;
-      mirror.style.fontSize = style.fontSize;
-      mirror.style.fontWeight = style.fontWeight;
-      mirror.style.lineHeight = style.lineHeight;
-      mirror.style.letterSpacing = style.letterSpacing;
-      mirror.style.padding = style.padding;
-
-      const beforeNode = document.createTextNode(fullVal.slice(0, safeStart));
-      const markerSpan = document.createElement('span');
-      markerSpan.textContent =
-        fullVal.slice(safeStart, Math.max(safeStart + 1, safeEnd)) || '\u200b';
-      mirror.appendChild(beforeNode);
-      mirror.appendChild(markerSpan);
-      document.body.appendChild(mirror);
-      caretPixelTop = markerSpan.offsetTop;
-      document.body.removeChild(mirror);
-    }
-
     el.focus({ preventScroll: true });
     el.setSelectionRange(safeStart, safeEnd);
-    el.scrollTop =
-      safeStart > 0
-        ? Math.max(0, caretPixelTop - Math.round((el.clientHeight || 180) * 0.22))
-        : 0;
   };
 
   useLayoutEffect(() => {
     if (!isEditingLyricsCanvas || !pendingEditTargetRef.current) return;
     const target = pendingEditTargetRef.current;
     const el = lyricsCanvasRef.current;
-    if (el) {
-      applyEditFocusAndScroll(el, target);
-    }
+    if (el) applyEditFocus(el, target);
     const rafId = requestAnimationFrame(() => {
       if (lyricsCanvasRef.current && pendingEditTargetRef.current) {
-        applyEditFocusAndScroll(lyricsCanvasRef.current, pendingEditTargetRef.current);
+        applyEditFocus(lyricsCanvasRef.current, pendingEditTargetRef.current);
+        pendingEditTargetRef.current = null;
       }
     });
-    const timerId = setTimeout(() => {
-      if (lyricsCanvasRef.current && pendingEditTargetRef.current) {
-        applyEditFocusAndScroll(lyricsCanvasRef.current, pendingEditTargetRef.current);
-        if (lyricsCanvasRef.current.value === pendingEditTargetRef.current.textToEdit) {
-          pendingEditTargetRef.current = null;
-        }
-      }
-    }, 45);
-    return () => {
-      cancelAnimationFrame(rafId);
-      clearTimeout(timerId);
-    };
+    return () => cancelAnimationFrame(rafId);
   }, [isEditingLyricsCanvas, lyrics]);
 
   const startEditingLyrics = (preferredLineIdx?: number) => {
@@ -218,41 +191,6 @@ export const Canvas: React.FC<CanvasProps> = ({
       if (overlapping.length > 0) {
         targetStartIdx = overlapping[0];
         targetEndIdx = overlapping[overlapping.length - 1];
-      } else {
-        let bestIdx = 0;
-        let bestDist = Infinity;
-        alignLines.forEach((l, idx) => {
-          if (l.start !== null) {
-            const dist = Math.abs(l.start - selStart);
-            if (dist < bestDist) {
-              bestDist = dist;
-              bestIdx = idx;
-            }
-          }
-        });
-        targetStartIdx = bestIdx;
-        targetEndIdx = bestIdx;
-      }
-    } else if (alignLines.length > 0) {
-      const ph = mapPlayheadTimeToSourceTime(
-        storeState.playhead,
-        clipStart,
-        clipDuration,
-        activeSculpt,
-      );
-      if (ph > 0) {
-        const activeIdx = alignLines.findIndex(
-          (l) =>
-            !l.isTag &&
-            l.start !== null &&
-            l.end !== null &&
-            ph >= l.start &&
-            ph <= l.end + 0.2,
-        );
-        if (activeIdx >= 0) {
-          targetStartIdx = activeIdx;
-          targetEndIdx = activeIdx;
-        }
       }
     }
 
@@ -296,6 +234,12 @@ export const Canvas: React.FC<CanvasProps> = ({
   const isShowingLyricsEditor = isEditingLyricsCanvas || !displayAlignment;
 
   useEffect(() => {
+    if (isShowingLyricsEditor) {
+      onPagerMeta?.(null);
+    }
+  }, [isShowingLyricsEditor, onPagerMeta]);
+
+  useEffect(() => {
     if (mode !== 'overlay' && lyricsAlignment?.lines?.length) {
       setIsEditingLyricsCanvas(false);
     }
@@ -307,19 +251,9 @@ export const Canvas: React.FC<CanvasProps> = ({
     prevIsPlayingRef.current = isPlaying;
     if (startedPlaying && displayAlignment && mode !== 'overlay') {
       setIsEditingLyricsCanvas(false);
+      setFollowPlayhead(true);
     }
   }, [isPlaying, displayAlignment, mode]);
-
-  const prevSelectionRef = useRef<{ start: number; end: number } | null>(selection);
-  useEffect(() => {
-    const prev = prevSelectionRef.current;
-    const selectionChanged =
-      prev?.start !== selection?.start || prev?.end !== selection?.end;
-    prevSelectionRef.current = selection;
-    if (selectionChanged && selection && displayAlignment && mode !== 'overlay') {
-      setIsEditingLyricsCanvas(false);
-    }
-  }, [selection, displayAlignment, mode]);
 
   const insertSectionTag = (tag: string) => {
     const el = lyricsCanvasRef.current;
@@ -401,129 +335,29 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
   };
 
-  const handleDockResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-    e.preventDefault();
-    const target = e.currentTarget;
-    try {
-      target.setPointerCapture(e.pointerId);
-    } catch { /* ignore capture error */ }
-    const startX = e.clientX;
-    const startW = dockRef.current?.offsetWidth || 190;
-
-    const onMove = (moveEv: PointerEvent) => {
-      if (!dockRef.current) return;
-      const deltaX = startX - moveEv.clientX;
-      const nextW = Math.max(148, Math.min(280, startW + deltaX));
-      dockRef.current.style.setProperty('--canvas-dock-w', `${nextW}px`);
-    };
-
-    const onUp = (upEv: PointerEvent) => {
-      try {
-        if (target.hasPointerCapture(upEv.pointerId)) {
-          target.releasePointerCapture(upEv.pointerId);
-        }
-      } catch { /* ignore release error */ }
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-  };
-
   return (
     <aside
-      ref={dockRef}
       data-guide="board.lyrics-document"
       tabIndex={-1}
-      className={`toolbox-lyrics-sidepanel ${mode === 'overlay' ? 'is-overlay-mode' : 'board-canvas-dock'}`}
+      className={`toolbox-lyrics-sidepanel ${
+        mode === 'overlay'
+          ? 'is-overlay-mode'
+          : mode === 'panel'
+            ? 'is-panel-mode'
+            : 'board-canvas-dock'
+      }`}
       aria-label="Lyrics Canvas"
     >
-      {mode === 'dock' && (
-        <Tooltip
-          title="Drag horizontally to resize Lyrics Canvas width"
-          className="canvas-resizer-wrap"
-        >
-          <div className="canvas-dock-resizer" onPointerDown={handleDockResizeDown} />
-        </Tooltip>
-      )}
-      <div className="toolbox-lyrics-sidepanel-header">
-        <div className="toolbox-lyrics-sidepanel-title-wrap">
-          <span className="toolbox-lyrics-sidepanel-title">
-            {mode === 'overlay' ? 'LYRICS & STRUCTURE' : 'LYRICS'}
-          </span>
-        </div>
-        <div className="toolbox-lyrics-sidepanel-actions">
-          {mode === 'overlay' ? (
-            <>
-              <Tooltip
-                title={
-                  isShowingLyricsEditor ? 'Switch to synced timeline view' : 'Edit lyrics text'
-                }
-              >
-                <button
-                  type="button"
-                  className={`toolbox-lyrics-mode-btn is-overlay-toggle ${isShowingLyricsEditor ? 'active' : ''}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isShowingLyricsEditor && displayAlignment) {
-                      finishEditingLyrics();
-                    } else {
-                      startEditingLyrics();
-                    }
-                  }}
-                  aria-label="Edit lyrics"
-                >
-                  <Pencil size={12} />
-                  <span>EDIT</span>
-                </button>
-              </Tooltip>
-              <Tooltip title="Save & finish editing">
-                <button
-                  type="button"
-                  className="toolbox-lyrics-mode-btn is-overlay-done"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    finishEditingLyrics();
-                    if (onClose) onClose();
-                  }}
-                  aria-label="Done editing"
-                >
-                  <Check size={12} />
-                  <span>DONE</span>
-                </button>
-              </Tooltip>
-            </>
-          ) : (
-            <>
-              <Tooltip title="Select vocal language">
-                <button
-                  type="button"
-                  className="toolbox-lyrics-lang-pill"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsLanguageModalOpen(true);
-                  }}
-                  aria-label="Select vocal language"
-                >
-                  {(vocalLanguage || 'en').toUpperCase()}
-                </button>
-              </Tooltip>
-              <LyricsSync
-                isTranscribing={isTranscribingLyrics}
-                isAligning={isAligningLyrics}
-                hasAlignedLines={hasAlignedLines}
-                hasLyricsText={hasLyricsText}
-                isDirty={isLyricsDirty}
-                onExtract={onExtractLyrics}
-                onAlign={onAlignLyrics}
-                lyrics={lyrics}
-                compact
-              />
-              {displayAlignment && (
+      {mode !== 'panel' && (
+        <div className="toolbox-lyrics-sidepanel-header">
+          <div className="toolbox-lyrics-sidepanel-title-wrap">
+            <span className="toolbox-lyrics-sidepanel-title">
+              {mode === 'overlay' ? 'LYRICS & STRUCTURE' : 'LYRICS'}
+            </span>
+          </div>
+          <div className="toolbox-lyrics-sidepanel-actions">
+            {mode === 'overlay' ? (
+              <>
                 <Tooltip
                   title={
                     isShowingLyricsEditor ? 'Switch to synced timeline view' : 'Edit lyrics text'
@@ -531,78 +365,176 @@ export const Canvas: React.FC<CanvasProps> = ({
                 >
                   <button
                     type="button"
-                    className={`toolbox-lyrics-mode-btn is-icon-btn ${isShowingLyricsEditor ? 'active' : ''}`}
+                    className={`toolbox-lyrics-mode-btn is-overlay-toggle ${isShowingLyricsEditor ? 'active' : ''}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (isShowingLyricsEditor) {
+                      if (isShowingLyricsEditor && displayAlignment) {
                         finishEditingLyrics();
                       } else {
                         startEditingLyrics();
                       }
                     }}
-                    aria-label={isShowingLyricsEditor ? 'Done editing' : 'Edit lyrics'}
+                    aria-label="Edit lyrics"
                   >
-                    {isShowingLyricsEditor ? <Check size={13} /> : <Pencil size={12} />}
+                    <Pencil size={12} />
+                    <span>EDIT</span>
                   </button>
                 </Tooltip>
-              )}
-              {onClose && (
-                <Tooltip title="Close Canvas">
+                <Tooltip title="Save & finish editing">
                   <button
                     type="button"
-                    className="toolbox-lyrics-close-btn"
-                    onClick={onClose}
-                    aria-label="Close Canvas"
+                    className="toolbox-lyrics-mode-btn is-overlay-done"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      finishEditingLyrics();
+                      onClose?.();
+                    }}
+                    aria-label="Done editing"
                   >
-                    <X size={12} />
+                    <Check size={12} />
+                    <span>DONE</span>
                   </button>
                 </Tooltip>
-              )}
-            </>
-          )}
+              </>
+            ) : (
+              <>
+                <Tooltip title="Select vocal language">
+                  <button
+                    type="button"
+                    className="toolbox-lyrics-lang-pill"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsLanguageModalOpen(true);
+                    }}
+                    aria-label="Select vocal language"
+                  >
+                    {(vocalLanguage || 'en').toUpperCase()}
+                  </button>
+                </Tooltip>
+                <LyricsSync
+                  isTranscribing={isTranscribingLyrics}
+                  isAligning={isAligningLyrics}
+                  hasAlignedLines={hasAlignedLines}
+                  hasLyricsText={hasLyricsText}
+                  isDirty={isLyricsDirty}
+                  onExtract={onExtractLyrics}
+                  onAlign={onAlignLyrics}
+                  lyrics={lyrics}
+                  pill
+                />
+                {onClose && (
+                  <Tooltip title="Close Canvas">
+                    <button
+                      type="button"
+                      className="toolbox-lyrics-close-btn"
+                      onClick={onClose}
+                      aria-label="Close Canvas"
+                    >
+                      <X size={12} />
+                    </button>
+                  </Tooltip>
+                )}
+              </>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
-      <div className="toolbox-lyrics-tags-bar">
-        {STRUCTURE_TAGS.map((tag) => (
-          <Tooltip key={tag.token} title={tag.token} description={getTagDescription(tag.token)}>
-            <button
-              type="button"
-              className="toolbox-lyrics-tag-btn"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => insertSectionTag(tag.token)}
-            >
-              +{tag.token}
-            </button>
-          </Tooltip>
-        ))}
+      <div className="lyrics-toolbar">
+        <div className="lyrics-toolbar-tags">
+          {PRIMARY_STRUCTURE_TAGS.map((token) => (
+            <Tooltip key={token} title={token} description={getTagDescription(token)}>
+              <button
+                type="button"
+                className="toolbox-lyrics-tag-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => insertSectionTag(token)}
+              >
+                +{token}
+              </button>
+            </Tooltip>
+          ))}
+        </div>
+        <button
+          type="button"
+          className={`lyrics-follow-btn ${followPlayhead ? 'is-on' : ''}`}
+          onClick={() => setFollowPlayhead((prev) => !prev)}
+          aria-pressed={followPlayhead}
+        >
+          FOLLOW PLAYHEAD
+        </button>
       </div>
 
       {!isShowingLyricsEditor && displayAlignment ? (
         <Highlight
           alignment={displayAlignment}
           selection={selection}
+          followPlayhead={followPlayhead}
+          onFollowChange={setFollowPlayhead}
           onStartEdit={(lineIdx) => startEditingLyrics(lineIdx)}
+          onToggleLoop={onToggleLoop}
+          onOpenCreate={onOpenCreate}
+          onPagerMeta={onPagerMeta}
         />
       ) : (
-        <textarea
-          ref={lyricsCanvasRef}
-          className="toolbox-lyrics-canvas"
-          placeholder={
-            isTranscribingLyrics
-              ? 'Extracting lyrics from the vocals — you can keep writing while it works...'
-              : hasExistingLyrics
-                ? 'Edit lyrics...'
-                : 'Write lyrics or add section tags above...'
-          }
-          value={lyrics}
-          onFocus={() => setIsEditingLyricsCanvas(true)}
-          onChange={(e) => {
-            setIsEditingLyricsCanvas(true);
-            setHasLocalLyricsEdit(true);
-            setLyrics(e.target.value);
-          }}
-        />
+        <div className="toolbox-lyrics-editor-wrap">
+          <textarea
+            ref={lyricsCanvasRef}
+            className="toolbox-lyrics-canvas"
+            rows={4}
+            placeholder={
+              isTranscribingLyrics
+                ? 'Extracting lyrics from vocals...'
+                : hasExistingLyrics
+                  ? 'Edit lyrics...'
+                  : 'Write lyrics or tap +[Verse] / +[Chorus] above...'
+            }
+            value={lyrics}
+            onFocus={() => setIsEditingLyricsCanvas(true)}
+            onChange={(e) => {
+              setIsEditingLyricsCanvas(true);
+              setHasLocalLyricsEdit(true);
+              setLyrics(e.target.value);
+            }}
+          />
+          <div className="toolbox-lyrics-sidepanel-footer">
+            {displayAlignment ? (
+              <button
+                type="button"
+                className="toolbox-lyrics-mode-btn is-edit-pill active"
+                onClick={finishEditingLyrics}
+              >
+                <Check size={11} />
+                <span>DONE</span>
+              </button>
+            ) : onExtractLyrics && !hasLyricsText ? (
+              <button
+                type="button"
+                className="toolbox-lyrics-mode-btn is-edit-pill"
+                disabled={isTranscribingLyrics}
+                onClick={onExtractLyrics}
+              >
+                <Sparkles size={11} />
+                <span>{isTranscribingLyrics ? 'EXTRACTING...' : 'EXTRACT VOCALS'}</span>
+              </button>
+            ) : onAlignLyrics && hasLyricsText ? (
+              <button
+                type="button"
+                className="toolbox-lyrics-mode-btn is-edit-pill"
+                disabled={isAligningLyrics}
+                onClick={() => onAlignLyrics(lyrics)}
+              >
+                <Check size={11} />
+                <span>{isAligningLyrics ? 'SYNCING...' : 'SYNC TIMELINE'}</span>
+              </button>
+            ) : (
+              <span className="lyrics-editor-hint">PLAIN TEXT</span>
+            )}
+            <span className="toolbox-lyrics-footer-time">
+              {duration > 0 ? clock(duration) : '0:00.0'}
+            </span>
+          </div>
+        </div>
       )}
 
       <Languages

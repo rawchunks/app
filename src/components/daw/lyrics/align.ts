@@ -228,3 +228,25 @@ export function buildDisplayAlignment(
     words: mergedLines.flatMap((l) => l.words),
   };
 }
+
+export function computeTagRanges(
+  lines: readonly AlignedLine[],
+): Map<number, { start: number; end: number }> {
+  const ranges = new Map<number, { start: number; end: number }>();
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i]?.isTag) continue;
+    let firstStart: number | null = null;
+    let lastEnd: number | null = null;
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j];
+      if (next.isTag) break;
+      if (typeof next.start === 'number' && firstStart === null) firstStart = next.start;
+      if (typeof next.end === 'number') lastEnd = next.end;
+      else if (typeof next.start === 'number') lastEnd = next.start;
+    }
+    if (firstStart !== null && lastEnd !== null && lastEnd >= firstStart) {
+      ranges.set(i, { start: firstStart, end: lastEnd });
+    }
+  }
+  return ranges;
+}
