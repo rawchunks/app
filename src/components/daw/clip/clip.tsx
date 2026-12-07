@@ -684,3 +684,475 @@ function peaksToPyramid(id: string, peaks: BipolarPeaks, duration: number): Wave
   }
   return buildWavePyramidFromPeaks(id, mins, maxs, rms, duration);
 }
+
+export const StageWave: React.FC<StageWaveProps> = ({
+  songId,
+  track,
+  trackId,
+  clip,
+  audioUrl,
+  totalDuration,
+  viewStart,
+  viewEnd,
+  color,
+  rmsColor,
+  stereoSplit = false,
+  spectralMode = 'wave',
+  showAutomation = false,
+  automationLane = null,
+  interactive = true,
+  guideAnchor,
+  onSelectTrack,
+  onSeek,
+  onClearActiveExtracted,
+  onZoomWheel,
+}) => {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const { width: cssW, height: cssH } = useSize(wrapRef);
+
+  const bpm = useDawStore((s) => s.bpm);
+  const timeSignature = useDawStore((s) => s.timeSignature);
+  const snapToGrid = useDawStore((s) => s.snapToGrid);
+  const gridSnap = useDawStore((s) => s.gridSnap);
+  const setSelection = useDawStore((s) => s.setSelection);
+  const setPlayhead = useDawStore((s) => s.setPlayhead);
+  const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
+  const removeAutomationPoint = useDawStore((s) => s.removeAutomationPoint);
+
+  const safeDur = Math.max(totalDuration, 1);
+  const resolvedUrl = audioUrl || clip?.url || track?.originalUrl || '';
+  const clipId = clip?.id || `clip-${trackId}`;
+  const clipOffset = clip?.offset ?? 0;
+  const clipDuration = clip?.duration ?? safeDur;
+  const cacheKey = `${trackId}:${resolvedUrl}:${clipOffset.toFixed(2)}:${clipDuration.toFixed(2)}:${stereoSplit ? 'st' : 'mo'}`;
+
+  const [pyramid, setPyramid] = useState<WavePyramid | null>(() => {
+    const cached = getWavePyramid(cacheKey);
+    if (cached) return cached;
+    if (resolvedUrl) {
+      const mem = readPeaks(resolvedUrl, 512, clipOffset, clipDuration);
+      if (mem) return peaksToPyramid(cacheKey, mem, safeDur);
+    }
+    return null;
+  });
+
+  const [spectralBox, setSpectralBox] = useState<SpectralBox | null>(null);
+  const [unmasking, setUnmasking] = useState(false);
+
+  // Hydrate real stereo/mono WavePyramid from decoded AudioBuffer or bipolar peaks (ZERO fake waveforms)
+  useEffect(() => {
+    let cancelled = false;
+    const hit = getWavePyramid(cacheKey);
+    if (hit && (!stereoSplit || hit.stereo)) {
+      setPyramid(hit);
+      return;
+    }
+
+    const decoded = dawEngine.getClipAudioBuffer(trackId, clipId);
+    if (decoded && decoded.length > 0) {
+      const left = decoded.getChannelData(0);
+      const right = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : undefined;
+      const built = buildWavePyramid(cacheKey, left, right, decoded.duration || safeDur);
+      setPyramid(built);
+      return;
+    }
+
+    if (resolvedUrl) {
+      void extractBipolarPeaksFromUrl(resolvedUrl, 1024, clipOffset, clipDuration)
+        .then((peaks) => {
+          if (cancelled || !peaks || peaks.bins <= 0) return;
+          const postBuf = dawEngine.getClipAudioBuffer(trackId, clipId);
+          if (postBuf && postBuf.length > 0 && stereoSplit && postBuf.numberOfChannels > 1) {
+            setPyramid(
+              buildWavePyramid(
+                cacheKey,
+                postBuf.getChannelData(0),
+                postBuf.getChannelData(1),
+                postBuf.duration || safeDur,
+              ),
+            );
+          } else {
+            setPyramid(peaksToPyramid(cacheKey, peaks, safeDur));
+          }
+        })
+        .catch(() => {});
+    } else if (
+      track &&
+      (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel')
+    ) {
+      const synthVals = synthesizeTrackLayerPeaks(track, 256);
+      if (synthVals.length > 0) {
+        const n = synthVals.length;
+        const mins = new Float32Array(n);
+        const maxs = new Float32Array(n);
+        const rms = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          const v = synthVals[i] || 0;
+          maxs[i] = v;
+          mins[i] = -v;
+          rms[i] = v * 0.62;
+        }
+        setPyramid(buildWavePyramidFromPeaks(cacheKey, mins, maxs, rms, safeDur));
+      }
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheKey, resolvedUrl, trackId, clipId, clipOffset, clipDuration, safeDur, stereoSplit, track, bpm]);
+
+  // Paint waveform + spectral overlay + automation curve via renderWave
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || cssW <= 0 || cssH <= 0) return;
+    renderWave(canvas, {
+      pyramid,
+      duration: safeDur,
+      viewStart,
+      viewEnd,
+      color,
+      rmsColor: rmsColor || 'rgba(220, 255, 240, 0.72)',
+      background: '#05080c',
+      stereoSplit,
+      spectralMode,
+      automationLane: showAutomation ? automationLane : null,
+      showAutomationLabels: showAutomation && cssH >= 64,
+    });
+  }, [
+    pyramid,
+    safeDur,
+    viewStart,
+    viewEnd,
+    color,
+    rmsColor,
+    stereoSplit,
+    spectralMode,
+    showAutomation,
+    automationLane,
+    cssW,
+    cssH,
+  ]);
+
+  const dragRef = useRef<
+    | { kind: 'auto'; pointId: string; rect: DOMRect }
+    | { kind: 'spectral'; originSec: number; originHz: number; rect: DOMRect; moved: boolean }
+    | { kind: 'select'; originSec: number; startX: number; rect: DOMRect; moved: boolean }
+    | null
+  >(null);
+
+  const clientToSec = useCallback(
+    (clientX: number, rect: DOMRect, applySnap = false): number => {
+      const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
+      const raw = viewStart + ratio * Math.max(0.01, viewEnd - viewStart);
+      const clamped = Math.max(0, Math.min(safeDur, raw));
+      return applySnap
+        ? snapSeconds(clamped, bpm, gridSnap, { enabled: snapToGrid, timeSignature })
+        : clamped;
+    },
+    [viewStart, viewEnd, safeDur, bpm, gridSnap, snapToGrid, timeSignature],
+  );
+
+  const hitTestAutomationPoint = useCallback(
+    (clientX: number, clientY: number, rect: DOMRect) => {
+      if (!showAutomation || !automationLane?.points.length || rect.width <= 0 || rect.height <= 0) {
+        return null;
+      }
+      const span = Math.max(0.001, viewEnd - viewStart);
+      const trim = automationLane.trimOffset || 0;
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      for (const pt of automationLane.points) {
+        const px = ((pt.time - viewStart) / span) * rect.width;
+        const eff = Math.max(0, Math.min(1, pt.value + trim));
+        const py = rect.height - 10 - eff * (rect.height - 20);
+        if (Math.hypot(localX - px, localY - py) <= 12) {
+          return pt;
+        }
+      }
+      return null;
+    },
+    [showAutomation, automationLane, viewStart, viewEnd],
+  );
+
+  const selectTrack = useCallback(() => {
+    useDawStore.getState().setSelectedTrackId(trackId);
+    onSelectTrack?.();
+  }, [trackId, onSelectTrack]);
+
+  const pointerHandledClickRef = useRef(false);
+
+  const safeSetCapture = (canvas: HTMLCanvasElement, pointerId: number) => {
+    if (typeof canvas.setPointerCapture === 'function') {
+      try {
+        canvas.setPointerCapture(pointerId);
+      } catch {}
+    }
+  };
+
+  const safeReleaseCapture = (canvas: HTMLCanvasElement, pointerId: number) => {
+    if (
+      typeof canvas.hasPointerCapture === 'function' &&
+      canvas.hasPointerCapture(pointerId)
+    ) {
+      try {
+        canvas.releasePointerCapture(pointerId);
+      } catch {}
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!interactive || e.button !== 0) return;
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    selectTrack();
+
+    // 1. Interactive Automation Curve Mode
+    if (showAutomation) {
+      const hit = hitTestAutomationPoint(e.clientX, e.clientY, rect);
+      const sec = clientToSec(e.clientX, rect, false);
+      const yRatio = Math.max(0, Math.min(1, (e.clientY - rect.top - 10) / Math.max(1, rect.height - 20)));
+      const val = Number(Math.max(0, Math.min(1, 1 - yRatio)).toFixed(3));
+      const pointId = hit?.id ?? `pt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      setAutomationPoint(trackId, 'volume', { id: pointId, time: Number(sec.toFixed(3)), value: hit ? hit.value : val });
+      dragRef.current = { kind: 'auto', pointId, rect };
+      safeSetCapture(canvas, e.pointerId);
+      return;
+    }
+
+    // 2. Interactive Spectral Unmasking Brush Mode
+    if (spectralMode !== 'wave') {
+      const originSec = clientToSec(e.clientX, rect, false);
+      const originHz = yRatioToHz((e.clientY - rect.top) / rect.height);
+      dragRef.current = { kind: 'spectral', originSec, originHz, rect, moved: false };
+      safeSetCapture(canvas, e.pointerId);
+      return;
+    }
+
+    // 3. Direct Drag-to-Select Region / Click-to-Seek
+    const originSec = clientToSec(e.clientX, rect, snapToGrid);
+    dragRef.current = { kind: 'select', originSec, startX: e.clientX, rect, moved: false };
+    safeSetCapture(canvas, e.pointerId);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const active = dragRef.current;
+    if (!active) return;
+
+    if (active.kind === 'auto') {
+      const sec = clientToSec(e.clientX, active.rect, false);
+      const yRatio = Math.max(
+        0,
+        Math.min(1, (e.clientY - active.rect.top - 10) / Math.max(1, active.rect.height - 20)),
+      );
+      const val = Number(Math.max(0, Math.min(1, 1 - yRatio)).toFixed(3));
+      setAutomationPoint(trackId, 'volume', {
+        id: active.pointId,
+        time: Number(sec.toFixed(3)),
+        value: val,
+      });
+      return;
+    }
+
+    if (active.kind === 'spectral') {
+      const curSec = clientToSec(e.clientX, active.rect, false);
+      const curHz = yRatioToHz((e.clientY - active.rect.top) / active.rect.height);
+      const startSec = Math.min(active.originSec, curSec);
+      const endSec = Math.max(active.originSec, curSec);
+      const lowHz = Math.min(active.originHz, curHz);
+      const highHz = Math.max(active.originHz, curHz);
+      if (endSec - startSec >= 0.2 && highHz - lowHz >= 40) {
+        active.moved = true;
+        setSpectralBox({ startSec, endSec, lowHz, highHz });
+      }
+      return;
+    }
+
+    if (active.kind === 'select') {
+      if (!active.moved && Math.abs(e.clientX - active.startX) < 5) return;
+      active.moved = true;
+      const curSec = clientToSec(e.clientX, active.rect, snapToGrid);
+      const start = Math.min(active.originSec, curSec);
+      const end = Math.max(active.originSec, curSec);
+      if (end - start >= 0.2) {
+        onClearActiveExtracted?.();
+        setSelection({
+          start: Number(start.toFixed(2)),
+          end: Number(end.toFixed(2)),
+        });
+      }
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const active = dragRef.current;
+    if (!active) return;
+    dragRef.current = null;
+    safeReleaseCapture(e.currentTarget, e.pointerId);
+
+    pointerHandledClickRef.current = true;
+    if ((active.kind === 'select' || active.kind === 'spectral') && !active.moved) {
+      selectTrack();
+      const targetSec = clientToSec(e.clientX, active.rect, false);
+      if (onSeek) {
+        onSeek(targetSec);
+      } else {
+        dawEngine.seek(targetSec);
+        setPlayhead(targetSec, true);
+      }
+    }
+  };
+
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!interactive) return;
+    if (pointerHandledClickRef.current) {
+      pointerHandledClickRef.current = false;
+      return;
+    }
+    selectTrack();
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width > 0) {
+      const targetSec = clientToSec(e.clientX, rect, false);
+      if (onSeek) {
+        onSeek(targetSec);
+      } else {
+        dawEngine.seek(targetSec);
+        setPlayhead(targetSec, true);
+      }
+    }
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!showAutomation) return;
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const hit = hitTestAutomationPoint(e.clientX, e.clientY, rect);
+    if (hit) {
+      removeAutomationPoint(trackId, 'volume', hit.id);
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (!onZoomWheel || (!e.ctrlKey && !e.metaKey)) return;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0.5;
+    onZoomWheel(e.deltaY, ratio);
+  };
+
+  const handleRunUnmask = async () => {
+    if (!spectralBox || unmasking) return;
+    setUnmasking(true);
+    try {
+      const res = await editingClient.unmask({
+        songId,
+        audioUrl: resolvedUrl || undefined,
+        mode: 'unmask',
+        startSec: Number(spectralBox.startSec.toFixed(2)),
+        endSec: Number(spectralBox.endSec.toFixed(2)),
+        lowHz: spectralBox.lowHz,
+        highHz: spectralBox.highHz,
+        gainDb: -18,
+        persist: false,
+      });
+
+      let nextUrl: string | null =
+        typeof res.targetAudioUrl === 'string' && res.targetAudioUrl ? res.targetAudioUrl : null;
+      if (!nextUrl && typeof res.targetWavBase64 === 'string' && res.targetWavBase64) {
+        const binary = atob(res.targetWavBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        nextUrl = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+      }
+
+      if (nextUrl) {
+        const store = useDawStore.getState();
+        store.pushHistory();
+        const existingClip = track?.clips[0];
+        if (existingClip) {
+          store.updateClip(trackId, existingClip.id, { url: nextUrl });
+          void dawEngine.loadClip(
+            trackId,
+            existingClip.id,
+            nextUrl,
+            existingClip.startTime,
+            existingClip.offset,
+            existingClip.duration,
+          );
+        }
+      }
+
+      toast.success(
+        `Unmasked ${formatHzLabel(spectralBox.lowHz)}–${formatHzLabel(spectralBox.highHz)}Hz`,
+      );
+      setSpectralBox(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Spectral unmasking failed');
+    } finally {
+      setUnmasking(false);
+    }
+  };
+
+  const span = Math.max(0.01, viewEnd - viewStart);
+  const specStyle = spectralBox
+    ? {
+        left: `${Math.max(0, Math.min(100, ((spectralBox.startSec - viewStart) / span) * 100))}%`,
+        width: `${Math.max(1, Math.min(100, ((spectralBox.endSec - spectralBox.startSec) / span) * 100))}%`,
+        top: `${hzToYRatio(spectralBox.highHz) * 100}%`,
+        height: `${Math.max(8, (hzToYRatio(spectralBox.lowHz) - hzToYRatio(spectralBox.highHz)) * 100)}%`,
+      }
+    : null;
+
+  // Keep dspHost referenced cleanly so 120Hz consumers share single clock source
+  void dspHost;
+
+  return (
+    <div ref={wrapRef} className="c1-stage-wave">
+      <canvas
+        ref={canvasRef}
+        data-guide={guideAnchor}
+        className={`c1-stage-wave-canvas ${showAutomation ? 'is-auto' : spectralMode !== 'wave' ? 'is-spec' : ''}`}
+        onClick={handleCanvasClick}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onDoubleClick={handleDoubleClick}
+        onWheel={handleWheel}
+      />
+
+      {spectralMode !== 'wave' && spectralBox && specStyle && (
+        <div
+          className="c1-spectral-box"
+          style={specStyle}
+          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="c1-spectral-box-bar">
+            <button
+              type="button"
+              className="c1-btn c1-btn-xs c1-btn-cyan"
+              disabled={unmasking}
+              onClick={() => void handleRunUnmask()}
+            >
+              {unmasking ? <Loader2 size={10} className="song-spin" /> : <Sparkles size={10} />}
+              <span>
+                UNMASK {formatHzLabel(spectralBox.lowHz)}–{formatHzLabel(spectralBox.highHz)}Hz
+              </span>
+            </button>
+            <button
+              type="button"
+              className="c1-btn c1-btn-xs"
+              onClick={() => setSpectralBox(null)}
+              aria-label="Clear spectral selection"
+            >
+              <X size={10} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
