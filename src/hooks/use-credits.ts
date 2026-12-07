@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useActiveWallet, useAdminWallet } from 'thirdweb/react';
 import { useSelectedUserAddress } from './use-address';
 import { canonical } from '@/lib/address';
+import { api } from '@/lib/api/client';
 import { keys } from '@/lib/api/keys';
 import { onCreditCharge } from '@/lib/bus';
 import {
@@ -51,7 +52,7 @@ export function useCreditAccount() {
     active && active.id !== 'inApp' && active.id !== 'embedded' && active.id !== 'smart' && !active.getAdminAccount?.()
   );
   const wallet = active?.getAuthToken ? active : (admin ?? active);
-  const { userAddress, readAddress, accountId } = useSelectedUserAddress();
+  const { userAddress, readAddress, accountId, isReconnecting } = useSelectedUserAddress();
   const effectiveAddress = userAddress ?? readAddress ?? null;
   const rawOwner = accountId ?? effectiveAddress ?? null;
   const owner = rawOwner ? canonical(rawOwner) : null;
@@ -69,13 +70,15 @@ export function useCreditAccount() {
   latest.current = { identity, owner, effectiveAddress, authToken };
 
   const enabled = Boolean(owner && effectiveAddress);
+  const canFetchBalance =
+    enabled && (!isReconnecting || Boolean(authToken) || Boolean(api.getSignedSessionToken(effectiveAddress)));
   const cachedSnap = useMemo(() => (owner ? readCachedCredits(owner) : null), [owner]);
 
   const balanceQuery = useQuery<CreditBalance, Error>({
     queryKey: keys.credits.account(owner),
-    enabled,
+    enabled: canFetchBalance,
     staleTime: CREDITS_STALE_MS,
-    refetchInterval: enabled ? CREDITS_POLL_MS : false,
+    refetchInterval: canFetchBalance ? CREDITS_POLL_MS : false,
     refetchOnWindowFocus: false,
     retry: false,
     initialData: () => (cachedSnap?.balance ? normalizeBalance(cachedSnap.balance, owner) : undefined),

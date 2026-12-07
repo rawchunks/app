@@ -1,9 +1,9 @@
 import { useContext } from "react";
 import { SessionContext, type SessionContextValue } from "@/contexts/session";
 import type { FundingSource } from "@/lib/api/client";
-import type { SessionState } from "@/lib/session";
+import type { Credit, SessionState } from "@/lib/session";
 
-export type { FundingSource, SessionContextValue, SessionState };
+export type { Credit, FundingSource, SessionContextValue, SessionState };
 
 export function useSession(): SessionContextValue {
   const value = useContext(SessionContext);

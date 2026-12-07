@@ -15,10 +15,28 @@ import { bus } from '@/lib/bus';
 import { store } from '@/lib/store';
 
 const SYNC_TTL_MS = 30 * 60_000;
+const AUTH_FAILURE_COOLDOWN_MS = 60_000;
+const SESSION_PROBE_COOLDOWN_MS = 15_000;
+const PAIR_SYNC_DEBOUNCE_MS = 350;
+const MOUNT_RECONNECT_GRACE_MS = 1500;
 const syncedWalletPairs = new Set<string>();
+const inFlightWalletPairSyncs = new Set<string>();
 const syncedSessionCookies = new Set<string>();
 const inFlightSessionHandshakes = new Map<string, Promise<string | null>>();
 const declinedChallengeAddresses = new Set<string>();
+const attemptedInteractiveAddresses = new Set<string>();
+const failedAuthUntil = new Map<string, number>();
+const probedSessionUntil = new Map<string, number>();
+
+interface SessionUserSnapshot {
+  evmAddress?: string | null;
+  svmAddress?: string | null;
+  nickname?: string | null;
+  avatar?: string | null;
+  bio?: string | null;
+  isAdmin?: boolean;
+  isWriter?: boolean;
+}
 
 function isFreshSessionSync(prefix: string, key: string): boolean {
   try {
@@ -26,7 +44,8 @@ function isFreshSessionSync(prefix: string, key: string): boolean {
     if (!raw) return false;
     const ts = Number(raw);
     return Number.isFinite(ts) && Date.now() - ts < SYNC_TTL_MS;
-  } catch {
+  } catch (err) {
+    console.warn('[identity] Failed to read session sync timestamp:', err);
     return false;
   }
 }
@@ -34,14 +53,20 @@ function isFreshSessionSync(prefix: string, key: string): boolean {
 function markSessionSync(prefix: string, key: string): void {
   try {
     sessionStorage.setItem(`${prefix}:${key}`, String(Date.now()));
-  } catch { }
+  } catch (err) {
+    console.warn('[identity] Failed to write session sync timestamp:', err);
+  }
 }
 
 function clearSessionSyncs(): void {
   syncedWalletPairs.clear();
+  inFlightWalletPairSyncs.clear();
   syncedSessionCookies.clear();
   inFlightSessionHandshakes.clear();
   declinedChallengeAddresses.clear();
+  attemptedInteractiveAddresses.clear();
+  failedAuthUntil.clear();
+  probedSessionUntil.clear();
   try {
     const toRemove: string[] = [];
     for (let i = 0; i < sessionStorage.length; i++) {
@@ -51,7 +76,18 @@ function clearSessionSyncs(): void {
       }
     }
     for (const k of toRemove) sessionStorage.removeItem(k);
-  } catch { }
+  } catch (err) {
+    console.warn('[identity] Failed to clear session sync markers:', err);
+  }
+}
+
+async function readJsonSafe<T>(res: Response): Promise<T | null> {
+  try {
+    return (await res.json()) as T;
+  } catch (err) {
+    console.warn('[identity] Failed to parse auth JSON response:', err);
+    return null;
+  }
 }
 
 function useOptionalQueryClient() {
@@ -127,7 +163,30 @@ function useIdentityState() {
   }, [liveEvmAddress, liveSvmAddress, evmSignerAddress, paymentNetwork, solanaChains, evmChains, setSelectedNetwork]);
 
   const isEvm = isEvmNetwork(paymentNetwork);
-  const isReconnecting = Boolean(cached) && !liveEvmAddress && !liveSvmAddress && (connectionStatus === 'unknown' || connectionStatus === 'connecting');
+  const hasLiveWallet = Boolean(liveEvmAddress || liveSvmAddress);
+  const hadLiveConnectionRef = useRef(false);
+  if (hasLiveWallet) {
+    hadLiveConnectionRef.current = true;
+  }
+  const [mountReconnectGrace, setMountReconnectGrace] = useState(() => Boolean(readCachedAccount()));
+  useEffect(() => {
+    if (hasLiveWallet || !cached) {
+      setMountReconnectGrace(false);
+      return;
+    }
+    if (connectionStatus === 'unknown' || connectionStatus === 'connecting') {
+      return;
+    }
+    const timer = setTimeout(() => setMountReconnectGrace(false), MOUNT_RECONNECT_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [hasLiveWallet, cached, connectionStatus]);
+
+  const isReconnecting =
+    Boolean(cached) &&
+    !hasLiveWallet &&
+    (connectionStatus === 'unknown' ||
+      connectionStatus === 'connecting' ||
+      (mountReconnectGrace && !hadLiveConnectionRef.current));
   const evmAddress =
     liveEvmAddress ||
     (liveSvmAddress ? pairedAddresses.evmAddress : null) ||
@@ -147,34 +206,39 @@ function useIdentityState() {
   const accountId = evmAddress ? evmAddress.toLowerCase() : (svmAddress ?? userAddress ?? readAddress ?? null);
   const isResolving = isReconnecting || (Boolean(evmSignerAddress) && !isEvm && (!svmAddress || !isActivated || isCreating));
 
-  // Root identity lifecycle purge runs BEFORE wallet pair sync so account switches
-  // wipe previous-account scoped storage before writing the new account snapshot.
-  const canonicalIdentity = (liveEvmAddress || liveSvmAddress || (isReconnecting ? (cached?.address || cached?.svmAddress) : null))?.toLowerCase() ?? null;
-  const prevIdentityRef = useRef<string | null>(canonicalIdentity);
+  // Root identity lifecycle purge runs ONLY on an actual live account switch.
+  // Transient `isReconnecting` / brief `disconnected` states during page refresh NEVER wipe
+  // `rc_session_token`, cached account, or React Query cache; explicit user Logout (`disconnect`)
+  // and cross-tab remote logout handle full session teardown.
+  const liveCanonicalIdentity = (liveEvmAddress || liveSvmAddress)?.toLowerCase() ?? null;
+  const prevKnownIdentityRef = useRef<string | null>(
+    (liveEvmAddress || liveSvmAddress || cached?.address || cached?.svmAddress)?.toLowerCase() ?? null,
+  );
 
   useEffect(() => {
-    const prev = prevIdentityRef.current;
-    if (prev && ((!canonicalIdentity && !isReconnecting) || (canonicalIdentity && prev !== canonicalIdentity))) {
-      const isSwitch = Boolean(canonicalIdentity && prev !== canonicalIdentity);
+    if (!liveCanonicalIdentity) return;
+    const prev = prevKnownIdentityRef.current;
+    const matchesCachedPair = Boolean(
+      prev &&
+        (prev === liveCanonicalIdentity ||
+          (cached?.address && cached.address.toLowerCase() === prev && liveEvmAddress?.toLowerCase() === prev) ||
+          (cached?.svmAddress && cached.svmAddress.toLowerCase() === prev && liveSvmAddress?.toLowerCase() === prev) ||
+          (pairedAddresses.evmAddress && pairedAddresses.evmAddress.toLowerCase() === prev) ||
+          (pairedAddresses.svmAddress && pairedAddresses.svmAddress.toLowerCase() === prev)),
+    );
+    if (prev && !matchesCachedPair) {
       api.setSignedSessionToken(null);
       purge();
-      if (!isSwitch) {
-        clearCachedAccount();
-        setCached(null);
-      } else {
-        setPairedAddresses({ evmAddress: null, svmAddress: null });
-      }
+      setPairedAddresses({ evmAddress: null, svmAddress: null });
       clearSessionSyncs();
       bus.resetSession();
-      store.clearUserWorkspace(!isSwitch);
+      store.clearUserWorkspace(false);
       queryClient?.clear();
       clearWorkstationSong();
-      if (isSwitch && canonicalIdentity) {
-        bus.broadcastAccountSwitch(canonicalIdentity);
-      }
+      bus.broadcastAccountSwitch(liveCanonicalIdentity);
     }
-    prevIdentityRef.current = canonicalIdentity;
-  }, [canonicalIdentity, isReconnecting, queryClient]);
+    prevKnownIdentityRef.current = liveCanonicalIdentity;
+  }, [liveCanonicalIdentity, liveEvmAddress, liveSvmAddress, cached?.address, cached?.svmAddress, pairedAddresses.evmAddress, pairedAddresses.svmAddress, queryClient]);
 
   // Centralize store.setUserAddress in the root provider
   useEffect(() => {
@@ -182,16 +246,74 @@ function useIdentityState() {
     store.setUserAddress(activeAddress, evmAddress, svmAddress);
   }, [userAddress, readAddress, evmAddress, svmAddress]);
 
+  const applySyncedUser = useCallback(
+    (data: SessionUserSnapshot | null | undefined, fallbackEvm: string | null, fallbackSvm: string | null) => {
+      if (!data) return;
+      const rawSvm =
+        typeof data.svmAddress === 'string' && data.svmAddress && !data.svmAddress.startsWith('svm_pending_')
+          ? data.svmAddress
+          : null;
+      const resolvedEvm = typeof data.evmAddress === 'string' && data.evmAddress ? data.evmAddress : fallbackEvm;
+      const resolvedSvm = rawSvm ?? fallbackSvm;
+      if (resolvedEvm || resolvedSvm) {
+        setPairedAddresses((prev) =>
+          prev.evmAddress === (resolvedEvm ?? null) && prev.svmAddress === (resolvedSvm ?? null)
+            ? prev
+            : { evmAddress: resolvedEvm ?? null, svmAddress: resolvedSvm ?? null },
+        );
+        const syncedKey = `${(resolvedEvm ?? '').toLowerCase()}:${resolvedSvm ?? ''}`;
+        syncedWalletPairs.add(syncedKey);
+        markSessionSync('rc_sync_pair', syncedKey);
+      }
+      const profile = {
+        nickname: data.nickname ?? null,
+        avatar: data.avatar ?? null,
+        bio: data.bio ?? null,
+      };
+      if (resolvedEvm) writeCachedProfile(resolvedEvm, profile);
+      if (resolvedSvm) writeCachedProfile(resolvedSvm, profile);
+      writeCachedAccount(
+        resolvedEvm ?? '',
+        paymentNetwork ?? '',
+        resolvedSvm,
+        profile.nickname,
+        profile.avatar,
+        profile.bio,
+        evmSignerAddress,
+        { isAdmin: Boolean(data.isAdmin), isWriter: Boolean(data.isWriter) },
+      );
+      const nextSnap = readCachedAccount();
+      setCached((prev) => {
+        if (
+          prev?.address === nextSnap?.address &&
+          prev?.svmAddress === nextSnap?.svmAddress &&
+          prev?.nickname === nextSnap?.nickname &&
+          prev?.avatar === nextSnap?.avatar &&
+          prev?.bio === nextSnap?.bio &&
+          prev?.isAdmin === nextSnap?.isAdmin &&
+          prev?.isWriter === nextSnap?.isWriter
+        ) {
+          return prev;
+        }
+        return nextSnap;
+      });
+    },
+    [paymentNetwork, evmSignerAddress],
+  );
+
   // Establish verified signed session (30-day HttpOnly cookie + x-session-token) for both
   // Thirdweb embedded wallets (via x-wallet-auth-token) and external browser wallets
   // (MetaMask / Phantom / Solflare / Backpack via one-time challenge signature).
-  const ensureSignedSession = useCallback(async (targetAddr?: string | null, interactive = true): Promise<string | null> => {
+  const ensureSignedSession = useCallback(async (targetAddr?: string | null, interactive = false): Promise<string | null> => {
     const sessionAddr = (targetAddr || liveEvmAddress || liveSvmAddress || '').trim();
     if (!sessionAddr) return null;
     const normAddr = sessionAddr.startsWith('0x') ? sessionAddr.toLowerCase() : sessionAddr;
 
     const existing = api.getSignedSessionToken(normAddr);
     if (existing) return existing;
+
+    const failureUntil = failedAuthUntil.get(normAddr);
+    if (failureUntil && Date.now() < failureUntil) return null;
 
     const inflight = inFlightSessionHandshakes.get(normAddr);
     if (inflight) return inflight;
@@ -202,44 +324,81 @@ function useIdentityState() {
 
       // 1. Thirdweb embedded wallet: silent automatic session mint
       if (authToken) {
-        const res = await fetch(`${API_URL}/api/auth/session`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'content-type': 'application/json',
-            'x-session-user-address': sessionAddr,
-            'x-wallet-auth-token': authToken,
-          },
-          body: '{}',
-        }).catch(() => null);
-        if (res?.ok) {
-          const data = await res.json().catch(() => null);
+        let res: Response;
+        try {
+          res = await fetch(`${API_URL}/api/auth/session`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'content-type': 'application/json',
+              'x-session-user-address': sessionAddr,
+              'x-wallet-auth-token': authToken,
+            },
+            body: '{}',
+          });
+        } catch (err) {
+          console.warn('[identity] Embedded session request failed:', err);
+          failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
+          return null;
+        }
+        if (res.ok) {
+          const data = await readJsonSafe<{ token?: string; user?: SessionUserSnapshot }>(res);
           if (typeof data?.token === 'string' && data.token) {
             api.setSignedSessionToken(data.token);
+            failedAuthUntil.delete(normAddr);
             markSessionSync('rc_sync_cookie', `${normAddr}:${authToken.slice(-12)}`);
+            applySyncedUser(data.user, liveEvmAddress, liveSvmAddress);
             return data.token;
           }
         }
+        failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
         return null;
       }
 
       // 2. Check whether a 30-day HttpOnly rc_session cookie already exists for this wallet
-      const probe = await fetch(`${API_URL}/api/auth/session`, {
-        method: 'GET',
-        credentials: 'include',
-        headers: { 'x-session-user-address': sessionAddr },
-      }).catch(() => null);
-      if (probe?.ok) {
-        const data = await probe.json().catch(() => null);
-        if (typeof data?.token === 'string' && data.token) {
-          api.setSignedSessionToken(data.token);
-          const matched = api.getSignedSessionToken(normAddr);
-          if (matched) return matched;
-          api.setSignedSessionToken(null);
+      const probeUntil = probedSessionUntil.get(normAddr);
+      if (!probeUntil || Date.now() >= probeUntil) {
+        let probe: Response | null = null;
+        try {
+          probe = await fetch(`${API_URL}/api/auth/session`, {
+            method: 'GET',
+            credentials: 'include',
+            headers: { 'x-session-user-address': sessionAddr },
+          });
+        } catch (err) {
+          console.warn('[identity] Session cookie probe failed:', err);
+          probedSessionUntil.set(normAddr, Date.now() + SESSION_PROBE_COOLDOWN_MS);
+        }
+        if (probe?.ok) {
+          const data = await readJsonSafe<{ token?: string; user?: SessionUserSnapshot }>(probe);
+          if (typeof data?.token === 'string' && data.token) {
+            const currentToken = api.getSignedSessionToken();
+            api.setSignedSessionToken(data.token);
+            const matched = api.getSignedSessionToken(normAddr);
+            if (matched) {
+              probedSessionUntil.delete(normAddr);
+              applySyncedUser(data.user, liveEvmAddress, liveSvmAddress);
+              return matched;
+            }
+            // Cookie belongs to a paired primary wallet without this derived address yet:
+            // preserve the valid token instead of wiping it!
+            if (currentToken && !api.getSignedSessionToken()) {
+              api.setSignedSessionToken(currentToken);
+            }
+            probedSessionUntil.set(normAddr, Date.now() + SESSION_PROBE_COOLDOWN_MS);
+          }
+        } else if (probe) {
+          probedSessionUntil.set(normAddr, Date.now() + SESSION_PROBE_COOLDOWN_MS);
         }
       }
 
-      if (!interactive || declinedChallengeAddresses.has(normAddr)) return null;
+      if (
+        !interactive ||
+        declinedChallengeAddresses.has(normAddr) ||
+        attemptedInteractiveAddresses.has(normAddr)
+      ) {
+        return null;
+      }
 
       // 3. External EVM or Solana browser wallet: one-time 30-day challenge signature
       const signer = (account && typeof account.signMessage === 'function')
@@ -249,43 +408,77 @@ function useIdentityState() {
           : null);
       if (!signer) return null;
       const signingAddr = signer.address.trim();
+      const normSigningAddr = signingAddr.startsWith('0x') ? signingAddr.toLowerCase() : signingAddr;
+      if (normSigningAddr !== normAddr) {
+        return null;
+      }
 
-      const challengeRes = await fetch(`${API_URL}/api/auth/challenge`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ address: signingAddr }),
-      }).catch(() => null);
-      if (!challengeRes?.ok) return null;
-      const challenge = await challengeRes.json().catch(() => null);
-      if (!challenge?.message || !challenge?.challengeToken) return null;
+      attemptedInteractiveAddresses.add(normAddr);
+
+      let challengeRes: Response;
+      try {
+        challengeRes = await fetch(`${API_URL}/api/auth/challenge`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ address: signingAddr }),
+        });
+      } catch (err) {
+        console.warn('[identity] Auth challenge request failed:', err);
+        failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
+        return null;
+      }
+      if (!challengeRes.ok) {
+        failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
+        return null;
+      }
+      const challenge = await readJsonSafe<{ message?: string; challengeToken?: string }>(challengeRes);
+      if (!challenge?.message || !challenge?.challengeToken) {
+        failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
+        return null;
+      }
 
       let signature: string;
       try {
         signature = await signer.signMessage({ message: challenge.message });
-      } catch {
+      } catch (signErr) {
+        console.warn('[identity] Wallet sign-in challenge declined or failed:', signErr);
         declinedChallengeAddresses.add(normAddr);
+        failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
         return null;
       }
 
-      const sessionRes = await fetch(`${API_URL}/api/auth/session`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          address: signingAddr,
-          message: challenge.message,
-          signature,
-          challengeToken: challenge.challengeToken,
-        }),
-      }).catch(() => null);
-      if (!sessionRes?.ok) return null;
-      const data = await sessionRes.json().catch(() => null);
+      let sessionRes: Response;
+      try {
+        sessionRes = await fetch(`${API_URL}/api/auth/session`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            address: signingAddr,
+            message: challenge.message,
+            signature,
+            challengeToken: challenge.challengeToken,
+          }),
+        });
+      } catch (err) {
+        console.warn('[identity] Auth session exchange failed:', err);
+        failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
+        return null;
+      }
+      if (!sessionRes.ok) {
+        failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
+        return null;
+      }
+      const data = await readJsonSafe<{ token?: string; user?: SessionUserSnapshot }>(sessionRes);
       if (typeof data?.token === 'string' && data.token) {
         api.setSignedSessionToken(data.token);
         declinedChallengeAddresses.delete(normAddr);
+        failedAuthUntil.delete(normAddr);
+        applySyncedUser(data.user, liveEvmAddress, liveSvmAddress);
         return data.token;
       }
+      failedAuthUntil.set(normAddr, Date.now() + AUTH_FAILURE_COOLDOWN_MS);
       return null;
     })();
 
@@ -295,93 +488,125 @@ function useIdentityState() {
     } finally {
       inFlightSessionHandshakes.delete(normAddr);
     }
-  }, [liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, adminWallet, account, accountId]);
+  }, [liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, adminWallet, account, accountId, applySyncedUser]);
 
+  // Background API calls must NEVER pop interactive wallet signMessage prompts.
   useEffect(() => {
-    api.registerSessionEnsurer((addr) => ensureSignedSession(addr, true));
+    api.registerSessionEnsurer((addr) => ensureSignedSession(addr, false));
     return () => api.registerSessionEnsurer(null);
   }, [ensureSignedSession]);
 
   useEffect(() => {
-    const sessionAddr = liveEvmAddress || liveSvmAddress;
-    if (!sessionAddr) return;
+    const sessionAddr = rawAccountAddress;
+    if (!sessionAddr || isReconnecting) return;
     const normAddr = sessionAddr.startsWith('0x') ? sessionAddr.toLowerCase() : sessionAddr;
     if (api.getSignedSessionToken(normAddr)) return;
     const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
     const hasAuthToken = Boolean(tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr));
-    // Embedded wallets mint silently; external wallets silently reuse cookie or sign once on connect
-    void ensureSignedSession(sessionAddr, hasAuthToken || Boolean(account?.signMessage));
-  }, [liveEvmAddress, liveSvmAddress, activeWallet, rawAdminWallet, account, accountId, ensureSignedSession]);
+    // Embedded wallets mint silently; external wallets silently reuse cookie or sign at most once on connect
+    void ensureSignedSession(sessionAddr, !hasAuthToken && Boolean(account?.signMessage));
+  }, [rawAccountAddress, isReconnecting, activeWallet, rawAdminWallet, account, accountId, ensureSignedSession]);
 
-  // Sync identity and wallet pair (EVM-only, SVM-only, or dual-wallet) to backend once per session TTL
+  // Coalesce wallet pair sync to backend once wallet addresses settle (at most 1 PUT /api/user).
   useEffect(() => {
     if (!liveEvmAddress && !liveSvmAddress) return;
-    const key = `${(liveEvmAddress ?? '').toLowerCase()}:${liveSvmAddress ?? ''}`;
-    if (syncedWalletPairs.has(key) || isFreshSessionSync('rc_sync_pair', key)) {
-      syncedWalletPairs.add(key);
-      return;
-    }
-    syncedWalletPairs.add(key);
-    writeCachedAccount(liveEvmAddress ?? '', paymentNetwork ?? '', liveSvmAddress, undefined, undefined, undefined, evmSignerAddress);
-    const sessionAddr = liveEvmAddress || liveSvmAddress || '';
-    void ensureSignedSession(sessionAddr, false)
-      .then((tok) => {
-        const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
-        const hasAuthToken = Boolean(tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr));
-        if (!tok && !hasAuthToken) {
-          syncedWalletPairs.delete(key);
-          return null;
-        }
-        return api.fetch('/api/user', {
-          method: 'PUT',
-          headers: {
-            'content-type': 'application/json',
-            'x-session-user-address': sessionAddr,
-          },
-          body: JSON.stringify({
-            ...(liveEvmAddress ? { evmAddress: liveEvmAddress } : {}),
-            ...(liveSvmAddress ? { svmAddress: liveSvmAddress } : {}),
-          }),
+    if (liveEvmAddress && evmSignerAddress && !liveSvmAddress && isCreating) return;
+
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      const sessionAddr = rawAccountAddress || liveEvmAddress || liveSvmAddress || '';
+      if (!sessionAddr) return;
+
+      writeCachedAccount(liveEvmAddress ?? '', paymentNetwork ?? '', liveSvmAddress, undefined, undefined, undefined, evmSignerAddress);
+
+      void ensureSignedSession(sessionAddr, false)
+        .then(async (tok) => {
+          if (cancelled) return;
+          const tokenSource = activeWallet?.getAuthToken ? activeWallet : (rawAdminWallet ?? activeWallet);
+          const hasAuthToken = Boolean(tokenSource?.getAuthToken?.() || readCachedWalletAuthToken(accountId ?? sessionAddr));
+          if (!tok && !hasAuthToken) return;
+
+          const payload = api.getSignedSessionPayload(sessionAddr);
+          const sessionProvesBoth = Boolean(
+            liveEvmAddress &&
+              liveSvmAddress &&
+              payload?.evm?.toLowerCase() === liveEvmAddress.toLowerCase() &&
+              payload?.svm === liveSvmAddress,
+          );
+          const alreadyPairedBoth = Boolean(
+            liveEvmAddress &&
+              liveSvmAddress &&
+              pairedAddresses.evmAddress?.toLowerCase() === liveEvmAddress.toLowerCase() &&
+              pairedAddresses.svmAddress === liveSvmAddress,
+          );
+
+          const syncEvm = liveEvmAddress || null;
+          const syncSvm = liveSvmAddress && (!liveEvmAddress || sessionProvesBoth || alreadyPairedBoth)
+            ? liveSvmAddress
+            : null;
+          const syncKey = `${(syncEvm ?? '').toLowerCase()}:${syncSvm ?? ''}`;
+          if (!syncEvm && !syncSvm) return;
+          if (
+            syncedWalletPairs.has(syncKey) ||
+            inFlightWalletPairSyncs.has(syncKey) ||
+            isFreshSessionSync('rc_sync_pair', syncKey)
+          ) {
+            syncedWalletPairs.add(syncKey);
+            return;
+          }
+
+          inFlightWalletPairSyncs.add(syncKey);
+          syncedWalletPairs.add(syncKey);
+          try {
+            const res = await api.fetch('/api/user', {
+              method: 'PUT',
+              headers: {
+                'content-type': 'application/json',
+                'x-session-user-address': sessionAddr,
+              },
+              body: JSON.stringify({
+                ...(syncEvm ? { evmAddress: syncEvm } : {}),
+                ...(syncSvm ? { svmAddress: syncSvm } : {}),
+              }),
+            });
+            if (!res.ok) {
+              if (res.status >= 500) syncedWalletPairs.delete(syncKey);
+              return;
+            }
+            const data = await readJsonSafe<SessionUserSnapshot>(res);
+            markSessionSync('rc_sync_pair', syncKey);
+            if (!cancelled) {
+              applySyncedUser(data, syncEvm, syncSvm);
+            }
+          } catch (err) {
+            console.warn('[identity] Wallet pair sync failed:', err);
+            syncedWalletPairs.delete(syncKey);
+          } finally {
+            inFlightWalletPairSyncs.delete(syncKey);
+          }
         });
-      })
-      .then(async (res) => {
-        if (!res || !res.ok) {
-          if (!res || res.status >= 500) syncedWalletPairs.delete(key);
-          return;
-        }
-        markSessionSync('rc_sync_pair', key);
-        const data = await res.json();
-        const resolvedEvm = typeof data?.evmAddress === 'string' && data.evmAddress ? data.evmAddress : liveEvmAddress;
-        const resolvedSvm = typeof data?.svmAddress === 'string' && data.svmAddress ? data.svmAddress : liveSvmAddress;
-        if (resolvedEvm || resolvedSvm) {
-          setPairedAddresses({
-            evmAddress: resolvedEvm ?? null,
-            svmAddress: resolvedSvm ?? null,
-          });
-        }
-        const profile = {
-          nickname: data?.nickname ?? null,
-          avatar: data?.avatar ?? null,
-          bio: data?.bio ?? null,
-        };
-        if (resolvedEvm) writeCachedProfile(resolvedEvm, profile);
-        if (resolvedSvm) writeCachedProfile(resolvedSvm, profile);
-        writeCachedAccount(
-          resolvedEvm ?? '',
-          paymentNetwork ?? '',
-          resolvedSvm,
-          profile.nickname,
-          profile.avatar,
-          profile.bio,
-          evmSignerAddress,
-          { isAdmin: Boolean(data?.isAdmin), isWriter: Boolean(data?.isWriter) },
-        );
-        setCached(readCachedAccount());
-      })
-      .catch(() => {
-        syncedWalletPairs.delete(key);
-      });
-  }, [liveEvmAddress, liveSvmAddress, paymentNetwork, evmSignerAddress, activeWallet, rawAdminWallet, accountId, ensureSignedSession]);
+    }, PAIR_SYNC_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    liveEvmAddress,
+    liveSvmAddress,
+    rawAccountAddress,
+    paymentNetwork,
+    evmSignerAddress,
+    isCreating,
+    pairedAddresses.evmAddress,
+    pairedAddresses.svmAddress,
+    activeWallet,
+    rawAdminWallet,
+    accountId,
+    ensureSignedSession,
+    applySyncedUser,
+  ]);
 
   useEffect(() => {
     const wipeRemoteSession = () => {
