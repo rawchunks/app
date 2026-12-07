@@ -7,9 +7,10 @@ import {
   pasteClipsAt,
 } from '@/lib/daw/clips';
 import { dawEngine, resolveClipOffset } from '@/lib/daw/engine';
-import { extractBipolarPeaksFromBuffer, readPeaks, seedResolvedPeaks } from '@/lib/daw/peaks';
+import { extractBipolarPeaksFromBuffer, readPeaks, seedResolvedPeaks } from '@/lib/audio/peaks';
 import { dispatchDawShortcut, type DawShortcutHandlers } from '@/lib/daw/shortcuts';
-import { useDawStore, type DAWClip, type DAWTrack } from '@/lib/daw/store';
+import { useDawStore } from '@/lib/daw/store';
+import type { DAWClip, DAWTrack } from '@/lib/daw/types';
 
 function makeClip(overrides: Partial<DAWClip> = {}): DAWClip {
   return {
@@ -261,6 +262,34 @@ describe('DAW keyboard shortcut dispatcher (lib/daw/shortcuts.ts)', () => {
     expect(h.onUndo).not.toHaveBeenCalled();
     expect(h.onDelete).not.toHaveBeenCalled();
   });
+
+  it('matches Cmd+Z/Cmd+Shift+Z via physical KeyZ code and allows Space + Undo/Redo inside Keys/Drums modals', () => {
+    const h = createShortcutHandlers();
+
+    // Non-ASCII key with physical KeyZ code (e.g., international keyboard layout)
+    expect(dispatchDawShortcut(keyEvent('Ω', { metaKey: true, code: 'KeyZ' }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('Ω', { metaKey: true, shiftKey: true, code: 'KeyZ' }), h)).toBe(true);
+    expect(h.onUndo).toHaveBeenCalledTimes(1);
+    expect(h.onRedo).toHaveBeenCalledTimes(1);
+
+    // Keys modal open: Space + Cmd+Z + Cmd+Shift+Z still work, while unrelated shortcuts stay blocked
+    const keysOverlay = document.createElement('div');
+    keysOverlay.className = 'modal-overlay';
+    const keysDialog = document.createElement('div');
+    keysDialog.setAttribute('role', 'dialog');
+    keysDialog.setAttribute('data-guide', 'keys.roll');
+    keysOverlay.appendChild(keysDialog);
+    document.body.appendChild(keysOverlay);
+
+    expect(dispatchDawShortcut(keyEvent(' ', { code: 'Space', target: keysDialog }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('z', { metaKey: true, target: keysDialog }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('z', { metaKey: true, shiftKey: true, target: keysDialog }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('d', { metaKey: true, target: keysDialog }), h)).toBe(false);
+    expect(h.onTogglePlay).toHaveBeenCalledTimes(1);
+    expect(h.onUndo).toHaveBeenCalledTimes(2);
+    expect(h.onRedo).toHaveBeenCalledTimes(2);
+    expect(h.onDelete).not.toHaveBeenCalled();
+  });
 });
 
 describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', () => {
@@ -271,8 +300,6 @@ describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', ()
     vi.spyOn(dawEngine, 'updateClipTransport').mockImplementation(() => {});
     vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => {});
     vi.spyOn(dawEngine, 'seek').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setSectionGain').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setSectionTone').mockImplementation(() => {});
 
     useDawStore.setState({
       tracks: [makeTrack([makeClip({ buffer: { duration: 60 } as unknown as AudioBuffer })])],
@@ -418,5 +445,40 @@ describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', ()
     useDawStore.getState().setPlayhead(29.1);
     expect(useDawStore.getState().pasteClipboard()).toBe(true);
     expect(latestPastedStart()).toBe(27.5);
+  });
+
+  it('does not pollute undo/redo stacks during background syncStems or hydrateWipSnapshot', () => {
+    const store = useDawStore.getState();
+    store.setSelection({ start: 10, end: 20 });
+    expect(useDawStore.getState().cutSelection()).toBe(true);
+    expect(useDawStore.getState().undo()).toBe(true);
+    expect(useDawStore.getState().future).toHaveLength(1);
+
+    // Simulate passive history subscriber (same check as Editor's useAutosave)
+    const unsub = useDawStore.subscribe((state, previous) => {
+      if (
+        state.tracks !== previous.tracks ||
+        state.bpm !== previous.bpm ||
+        state.originals !== previous.originals ||
+        state.sectionEdits !== previous.sectionEdits
+      ) {
+        useDawStore.getState().recordPassiveHistory(previous);
+      }
+    });
+
+    try {
+      useDawStore.getState().syncStems([
+        { id: 'stem-vocals', name: 'vocals', url: 'https://example.test/vocals.wav' },
+      ]);
+      useDawStore.getState().hydrateWipSnapshot({
+        bpm: 124,
+        trackEdits: {},
+      });
+      // Background sync MUST NOT wipe future or inject bogus past entries
+      expect(useDawStore.getState().future).toHaveLength(1);
+      expect(useDawStore.getState().past).toHaveLength(0);
+    } finally {
+      unsub();
+    }
   });
 });

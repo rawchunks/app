@@ -1,22 +1,25 @@
-import { useGuideOwner } from '../guide/owners';
-import { FX_STEPS } from '../guide/steps';
-import React, { useState, useRef } from 'react';
-import {
-  useDawStore,
-  DAWTrack,
-  DSPFxConfig,
-  DEFAULT_FX,
-  isTrackFxModified,
-  isSectionEditFxModified,
-  findSectionEditForRegion,
-} from '../../lib/daw/store';
-import { DEFAULT_WAVE_SCULPT, createDefaultWaveSculpt, isIdentityWaveSculpt } from '../../lib/daw/peaks';
-import { getStemColor, formatTrackBadgeCode } from '../../lib/daw/palette';
+import React, { useRef, useState } from 'react';
 import { Power, RotateCcw } from 'lucide-react';
-import { Tooltip } from './tooltip';
-import { Slider } from '../slider';
+import { useDawStore } from '@/lib/daw/store';
+import {
+  DEFAULT_FX,
+  DEFAULT_WAVE_SCULPT,
+  FILTER_BOUNDS,
+  createDefaultWaveSculpt,
+  isIdentityWaveSculpt,
+  isSectionEditFxModified,
+  isTrackFxModified,
+  type DAWTrack,
+  type DSPFxConfig,
+} from '@/lib/daw/types';
+import { formatTrackBadgeCode, getStemColor } from '@/lib/daw/palette';
+import { useGuideOwner } from '@/components/guide/owners';
+import { FX_STEPS } from '@/components/guide/steps';
+import { Slider } from '@/components/ui/slider';
+import { Tooltip } from '@/components/ui/tooltip';
+import { useTargetTrack } from './target';
 
-interface RackProps {
+export interface RackProps {
   track?: DAWTrack;
   active?: boolean;
 }
@@ -35,34 +38,60 @@ const DSP_MODULES: { key: RackModuleKey; short: string; label: string; desc: str
   { key: 'spatial', short: '3D', label: '3D Binaural Spatial Panner', desc: 'HRTF 3D spatial placement (Azimuth, Elevation, Distance)' },
 ];
 
+const formatPercent = (val: number) => `${Math.round(val * 100)}%`;
+
 export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
-  const tracks = useDawStore((s) => s.tracks);
-  const selectedTrackId = useDawStore((s) => s.selectedTrackId);
-  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
-  const selection = useDawStore((s) => s.selection);
-  const sectionEdits = useDawStore((s) => s.sectionEdits);
+  const songId = useDawStore((s) => s.songId);
   const updateTrackFx = useDawStore((s) => s.updateTrackFx);
   const updateTrackSculpt = useDawStore((s) => s.updateTrackSculpt);
   const resetTrackSculpt = useDawStore((s) => s.resetTrackSculpt);
   const updateSectionFx = useDawStore((s) => s.updateSectionFx);
   const updateSectionSculpt = useDawStore((s) => s.updateSectionSculpt);
+
+  const {
+    track: currentTrack,
+    isMaster,
+    selection,
+    isSectionMode,
+    activeSectionEdit,
+    cycleTargetTrack,
+  } = useTargetTrack(track);
+
   const [activeFxKey, setActiveFxKey] = useState<RackModuleKey>('sculpt');
-  const currentTrack = track ?? tracks.find((t) => t.id === selectedTrackId) ?? tracks[0];
-  const guideFxRef = useRef(activeFxKey); guideFxRef.current = activeFxKey;
+  const guideFxRef = useRef(activeFxKey);
+  guideFxRef.current = activeFxKey;
+
   useGuideOwner({
-    id: 'fx', scope: useDawStore.getState().songId ?? 'loading', handles: step => active && ['X3', 'X4', 'X5'].includes(step.id), prepare: ({ step, bind }) => {
+    id: 'fx',
+    scope: songId ?? 'loading',
+    handles: (step) => active && ['X3', 'X4', 'X5'].includes(step.id),
+    prepare: ({ step, bind }) => {
       if (!currentTrack) return { unavailable: 'Select a lane to edit its effects.' };
       const laneId = bind('fx-lane', currentTrack.id);
-      if (laneId !== currentTrack.id) return { unavailable: 'The effects target changed. Reopen this guide on the lane you want.' };
-      if (step.id === 'X4') return { retry: () => guideFxRef.current !== activeFxKey, ...FX_STEPS[activeFxKey], focus: activeFxKey === 'filter' ? '.dsp-filter-selector .transport-btn-active' : 'input[type="range"]' };
-      if (step.id === 'X5') return { target: activeFxKey === 'sculpt' ? 'fx.wave-reset' : 'mixer.reset-control' };
+      if (laneId !== currentTrack.id) {
+        return { unavailable: 'The effects target changed. Reopen this guide on the lane you want.' };
+      }
+      if (step.id === 'X4') {
+        return {
+          retry: () => guideFxRef.current !== activeFxKey,
+          ...FX_STEPS[activeFxKey],
+          focus:
+            activeFxKey === 'filter'
+              ? '.dsp-filter-selector .transport-btn-active'
+              : 'input[type="range"]',
+        };
+      }
+      if (step.id === 'X5') {
+        return { target: activeFxKey === 'sculpt' ? 'fx.wave-reset' : 'mixer.reset-control' };
+      }
       return { focus: '[aria-selected="true"]' };
-    }
+    },
   });
-  if (!currentTrack) return <div className="dsp-rack-wrap">Select a lane to edit its effects.</div>;
 
-  const isSectionMode = Boolean(currentTrack.id === 'master' && selection);
-  const activeSectionEdit = isSectionMode ? findSectionEditForRegion(sectionEdits, selection) : null;
+  if (!currentTrack) {
+    return <div className="dsp-rack-wrap">Select a lane to edit its effects.</div>;
+  }
+
   const rawFx = (isSectionMode ? activeSectionEdit?.fx : currentTrack.fx) || ({} as Partial<DSPFxConfig>);
   const fx: DSPFxConfig = {
     eq: { ...DEFAULT_FX.eq, ...(rawFx.eq || {}) },
@@ -79,18 +108,13 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
   const isAnyFxModified = isSectionMode
     ? isSectionEditFxModified(activeSectionEdit)
     : isTrackFxModified(currentTrack);
-  const trackColor = currentTrack.id === 'master' ? 'var(--accent)' : getStemColor(currentTrack.name);
+  const trackColor = isMaster ? 'var(--accent)' : getStemColor(currentTrack.name);
   const trackShortCode = isSectionMode ? 'MST•SEC' : formatTrackBadgeCode(currentTrack);
 
-  const cycleTargetTrack = () => {
-    if (tracks.length <= 1) return;
-    const idx = tracks.findIndex((t) => t.id === currentTrack.id);
-    const nextTrack = tracks[(idx + 1) % tracks.length];
-    if (nextTrack) setSelectedTrackId(nextTrack.id);
-  };
-
   const handleFxChange = <K extends keyof DSPFxConfig>(fxKey: K, partial: Partial<DSPFxConfig[K]>) => {
-    const nextPartial = 'enabled' in partial ? partial : ({ ...partial, enabled: true } as Partial<DSPFxConfig[K]>);
+    const nextPartial = 'enabled' in partial
+      ? partial
+      : ({ ...partial, enabled: true } as Partial<DSPFxConfig[K]>);
     if (isSectionMode) {
       updateSectionFx(fxKey, nextPartial);
       return;
@@ -116,7 +140,6 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
 
   return (
     <div className="dsp-rack-wrap">
-      {/* Single-Row FX Chain Bar (allows instant 1-row module switching on mobile & quick bypass overview) */}
       <div data-guide="fx.modules" className="dsp-chain-bar">
         <Tooltip
           title={
@@ -144,7 +167,8 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             <Tooltip key={mod.key} title={mod.label} description={mod.desc}>
               <button
                 type="button"
-                aria-selected={isFocused} onClick={() => setActiveFxKey(mod.key)}
+                aria-selected={isFocused}
+                onClick={() => setActiveFxKey(mod.key)}
                 className={`dsp-chain-pill ${isFocused ? 'focused' : ''} ${isEnabled ? 'enabled' : ''}`}
               >
                 <span className={`dsp-chain-led ${isEnabled ? 'on' : ''}`} />
@@ -155,23 +179,23 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
         })}
         {isAnyFxModified && (
           <Tooltip title="Unsaved DSP / wave-sculpt changes">
-            <span className="dsp-modified-badge">
-              MOD
-            </span>
+            <span className="dsp-modified-badge">MOD</span>
           </Tooltip>
         )}
       </div>
 
-      {/* Grid of DSP Modules */}
       <div className="dsp-modules-grid">
-        {/* 0. Wave-Design & Peak-Sculpting Module */}
-        <div data-guide="fx.module.sculpt" className={`dsp-module-card ${!isSculptActive ? 'disabled' : ''} ${activeFxKey === 'sculpt' ? 'active-module' : ''}`}>
+        <div
+          data-guide="fx.module.sculpt"
+          className={`dsp-module-card ${!isSculptActive ? 'disabled' : ''} ${activeFxKey === 'sculpt' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">WAVE SCULPT</span>
             <Tooltip title="Reset Wave-Design & Peak-Sculpting">
               <button
                 type="button"
-                data-guide="fx.wave-reset" onClick={handleSculptReset}
+                data-guide="fx.wave-reset"
+                onClick={handleSculptReset}
                 className={`dsp-power-btn ${isSculptActive ? 'active' : ''}`}
                 disabled={!isSculptActive}
               >
@@ -180,7 +204,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             </Tooltip>
           </div>
           <div className="dsp-control-group">
-            <RangeSlider
+            <Slider
               label="CREST"
               min={-1}
               max={1}
@@ -188,10 +212,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={sculpt.crest}
               defaultValue={0}
               onChange={(val) => handleSculptChange({ crest: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
-            <RangeSlider
+            <Slider
               label="TEXTURE"
               min={-1}
               max={1}
@@ -199,10 +222,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={sculpt.texture}
               defaultValue={0}
               onChange={(val) => handleSculptChange({ texture: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
-            <RangeSlider
+            <Slider
               label="DRIVE"
               min={0}
               max={1}
@@ -210,10 +232,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={sculpt.drive}
               defaultValue={0}
               onChange={(val) => handleSculptChange({ drive: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
-            <RangeSlider
+            <Slider
               label="FADE IN"
               min={0}
               max={0.45}
@@ -221,10 +242,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={sculpt.fadeIn}
               defaultValue={0}
               onChange={(val) => handleSculptChange({ fadeIn: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
-            <RangeSlider
+            <Slider
               label="FADE OUT"
               min={0}
               max={0.45}
@@ -232,13 +252,15 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={sculpt.fadeOut}
               defaultValue={0}
               onChange={(val) => handleSculptChange({ fadeOut: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
           </div>
         </div>
-        {/* 1. EQ3 Module */}
-        <div data-guide="fx.module.eq" className={`dsp-module-card ${!fx.eq.enabled ? 'disabled' : ''} ${activeFxKey === 'eq' ? 'active-module' : ''}`}>
+
+        <div
+          data-guide="fx.module.eq"
+          className={`dsp-module-card ${!fx.eq.enabled ? 'disabled' : ''} ${activeFxKey === 'eq' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">EQ</span>
             <PowerToggle
@@ -247,7 +269,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             />
           </div>
           <div className="dsp-control-group">
-            <RangeSlider
+            <Slider
               label="LOW"
               min={-12}
               max={12}
@@ -257,7 +279,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('eq', { low: val })}
               unit="dB"
             />
-            <RangeSlider
+            <Slider
               label="MID"
               min={-12}
               max={12}
@@ -267,7 +289,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('eq', { mid: val })}
               unit="dB"
             />
-            <RangeSlider
+            <Slider
               label="HIGH"
               min={-12}
               max={12}
@@ -280,8 +302,10 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
           </div>
         </div>
 
-        {/* 2. Filter Module */}
-        <div data-guide="fx.module.filter" className={`dsp-module-card ${!fx.filter.enabled ? 'disabled' : ''} ${activeFxKey === 'filter' ? 'active-module' : ''}`}>
+        <div
+          data-guide="fx.module.filter"
+          className={`dsp-module-card ${!fx.filter.enabled ? 'disabled' : ''} ${activeFxKey === 'filter' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">FILTER</span>
             <PowerToggle
@@ -302,17 +326,17 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
                 </button>
               ))}
             </div>
-            <RangeSlider
+            <Slider
               label="CUTOFF"
-              min={60}
-              max={18000}
-              step={50}
+              min={FILTER_BOUNDS.min}
+              max={FILTER_BOUNDS.max}
+              step={FILTER_BOUNDS.step}
               value={fx.filter.cutoff}
-              defaultValue={18000}
+              defaultValue={FILTER_BOUNDS.default}
               onChange={(val) => handleFxChange('filter', { cutoff: val })}
               unit="Hz"
             />
-            <RangeSlider
+            <Slider
               label="RESONANCE"
               min={0.1}
               max={18}
@@ -325,8 +349,10 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
           </div>
         </div>
 
-        {/* 3. Distortion Module */}
-        <div data-guide="fx.module.distortion" className={`dsp-module-card ${!fx.distortion.enabled ? 'disabled' : ''} ${activeFxKey === 'distortion' ? 'active-module' : ''}`}>
+        <div
+          data-guide="fx.module.distortion"
+          className={`dsp-module-card ${!fx.distortion.enabled ? 'disabled' : ''} ${activeFxKey === 'distortion' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">DRIVE</span>
             <PowerToggle
@@ -335,7 +361,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             />
           </div>
           <div className="dsp-control-group">
-            <RangeSlider
+            <Slider
               label="AMOUNT"
               min={0}
               max={1}
@@ -343,10 +369,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={fx.distortion.drive}
               defaultValue={0.2}
               onChange={(val) => handleFxChange('distortion', { drive: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
-            <RangeSlider
+            <Slider
               label="MIX"
               min={0}
               max={1}
@@ -354,14 +379,15 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={fx.distortion.wet}
               defaultValue={0.5}
               onChange={(val) => handleFxChange('distortion', { wet: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
           </div>
         </div>
 
-        {/* 4. Chorus Module */}
-        <div data-guide="fx.module.chorus" className={`dsp-module-card ${!fx.chorus.enabled ? 'disabled' : ''} ${activeFxKey === 'chorus' ? 'active-module' : ''}`}>
+        <div
+          data-guide="fx.module.chorus"
+          className={`dsp-module-card ${!fx.chorus.enabled ? 'disabled' : ''} ${activeFxKey === 'chorus' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">CHORUS</span>
             <PowerToggle
@@ -370,7 +396,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             />
           </div>
           <div className="dsp-control-group">
-            <RangeSlider
+            <Slider
               label="RATE"
               min={0.1}
               max={10}
@@ -380,7 +406,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('chorus', { rate: val })}
               unit="Hz"
             />
-            <RangeSlider
+            <Slider
               label="DEPTH"
               min={0}
               max={1}
@@ -388,10 +414,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={fx.chorus.depth}
               defaultValue={0.5}
               onChange={(val) => handleFxChange('chorus', { depth: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
-            <RangeSlider
+            <Slider
               label="MIX"
               min={0}
               max={1}
@@ -399,14 +424,15 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={fx.chorus.wet}
               defaultValue={0.4}
               onChange={(val) => handleFxChange('chorus', { wet: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
           </div>
         </div>
 
-        {/* 5. Feedback Delay Module */}
-        <div data-guide="fx.module.delay" className={`dsp-module-card ${!fx.delay.enabled ? 'disabled' : ''} ${activeFxKey === 'delay' ? 'active-module' : ''}`}>
+        <div
+          data-guide="fx.module.delay"
+          className={`dsp-module-card ${!fx.delay.enabled ? 'disabled' : ''} ${activeFxKey === 'delay' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">DELAY</span>
             <PowerToggle
@@ -431,7 +457,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
                 </button>
               ))}
             </div>
-            <RangeSlider
+            <Slider
               label="TIME"
               min={0.05}
               max={1}
@@ -441,7 +467,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('delay', { delayTime: val })}
               unit="s"
             />
-            <RangeSlider
+            <Slider
               label="FEEDBACK"
               min={0.05}
               max={0.9}
@@ -449,10 +475,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={fx.delay.feedback}
               defaultValue={0.35}
               onChange={(val) => handleFxChange('delay', { feedback: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
-            <RangeSlider
+            <Slider
               label="MIX"
               min={0}
               max={1}
@@ -460,14 +485,15 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={fx.delay.wet}
               defaultValue={0.3}
               onChange={(val) => handleFxChange('delay', { wet: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
           </div>
         </div>
 
-        {/* 6. Algorithmic Reverb Module */}
-        <div data-guide="fx.module.reverb" className={`dsp-module-card ${!fx.reverb.enabled ? 'disabled' : ''} ${activeFxKey === 'reverb' ? 'active-module' : ''}`}>
+        <div
+          data-guide="fx.module.reverb"
+          className={`dsp-module-card ${!fx.reverb.enabled ? 'disabled' : ''} ${activeFxKey === 'reverb' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">REVERB</span>
             <PowerToggle
@@ -476,7 +502,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             />
           </div>
           <div className="dsp-control-group">
-            <RangeSlider
+            <Slider
               label="DECAY"
               min={0.5}
               max={10}
@@ -486,7 +512,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('reverb', { decay: val })}
               unit="s"
             />
-            <RangeSlider
+            <Slider
               label="MIX"
               min={0}
               max={1}
@@ -494,14 +520,15 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               value={fx.reverb.wet}
               defaultValue={0.3}
               onChange={(val) => handleFxChange('reverb', { wet: val })}
-              unit=""
-              isPercent
+              formatValue={formatPercent}
             />
           </div>
         </div>
 
-        {/* 7. Master Bus Compressor Module */}
-        <div data-guide="fx.module.compressor" className={`dsp-module-card ${!fx.compressor.enabled ? 'disabled' : ''} ${activeFxKey === 'compressor' ? 'active-module' : ''}`}>
+        <div
+          data-guide="fx.module.compressor"
+          className={`dsp-module-card ${!fx.compressor.enabled ? 'disabled' : ''} ${activeFxKey === 'compressor' ? 'active-module' : ''}`}
+        >
           <div className="dsp-module-header">
             <span className="dsp-module-title">COMPRESSOR</span>
             <PowerToggle
@@ -510,7 +537,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             />
           </div>
           <div className="dsp-control-group">
-            <RangeSlider
+            <Slider
               label="THRESHOLD"
               min={-48}
               max={0}
@@ -520,7 +547,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('compressor', { threshold: val })}
               unit="dB"
             />
-            <RangeSlider
+            <Slider
               label="RATIO"
               min={1}
               max={20}
@@ -530,7 +557,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('compressor', { ratio: val })}
               unit=":1"
             />
-            <RangeSlider
+            <Slider
               label="ATTACK"
               min={0.001}
               max={0.2}
@@ -540,7 +567,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('compressor', { attack: val })}
               unit="s"
             />
-            <RangeSlider
+            <Slider
               label="RELEASE"
               min={0.01}
               max={1}
@@ -553,9 +580,9 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
           </div>
         </div>
 
-        {/* 8. 3D BINAURAL SPATIAL PANNER (HRTF) */}
         <div
-          data-guide="fx.module.spatial" className={`dsp-module-card ${!fx.spatial.enabled ? 'disabled' : ''} ${activeFxKey === 'spatial' ? 'active-module' : ''}`}
+          data-guide="fx.module.spatial"
+          className={`dsp-module-card ${!fx.spatial.enabled ? 'disabled' : ''} ${activeFxKey === 'spatial' ? 'active-module' : ''}`}
           onClick={() => setActiveFxKey('spatial')}
         >
           <div className="dsp-module-header">
@@ -566,7 +593,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
             />
           </div>
           <div className="dsp-control-group">
-            <RangeSlider
+            <Slider
               label="AZIMUTH"
               min={-180}
               max={180}
@@ -576,7 +603,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('spatial', { azimuth: val })}
               unit="°"
             />
-            <RangeSlider
+            <Slider
               label="ELEVATION"
               min={-90}
               max={90}
@@ -586,7 +613,7 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
               onChange={(val) => handleFxChange('spatial', { elevation: val })}
               unit="°"
             />
-            <RangeSlider
+            <Slider
               label="DISTANCE"
               min={0.1}
               max={10}
@@ -603,7 +630,10 @@ export const Rack: React.FC<RackProps> = ({ track, active = true }) => {
   );
 };
 
-const PowerToggle: React.FC<{ enabled: boolean; onToggle: (enabled: boolean) => void }> = ({ enabled, onToggle }) => (
+const PowerToggle: React.FC<{ enabled: boolean; onToggle: (enabled: boolean) => void }> = ({
+  enabled,
+  onToggle,
+}) => (
   <Tooltip title={enabled ? 'Bypass Effect' : 'Enable Effect'}>
     <button
       type="button"
@@ -613,28 +643,4 @@ const PowerToggle: React.FC<{ enabled: boolean; onToggle: (enabled: boolean) => 
       <Power size={10} /> {enabled ? 'ON' : 'OFF'}
     </button>
   </Tooltip>
-);
-
-const RangeSlider: React.FC<{
-  label: string;
-  min: number;
-  max: number;
-  step: number;
-  value: number;
-  defaultValue: number;
-  onChange: (val: number) => void;
-  unit: string;
-  isPercent?: boolean;
-}> = ({ label, min, max, step, value, defaultValue, onChange, unit, isPercent }) => (
-  <Slider
-    label={label}
-    min={min}
-    max={max}
-    step={step}
-    value={value}
-    defaultValue={defaultValue}
-    onChange={onChange}
-    unit={unit}
-    formatValue={isPercent ? (val) => `${Math.round(val * 100)}%` : undefined}
-  />
 );

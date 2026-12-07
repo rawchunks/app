@@ -1,35 +1,55 @@
-import { useGuideOwner } from '../guide/owners';
-import React, { useState, useEffect } from 'react';
-import {
-  useDawStore,
-  DAWTrack,
-  findSectionEditForRegion,
-} from '../../lib/daw/store';
-import { dawEngine } from '../../lib/daw/engine';
-import { Tooltip } from './tooltip';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Volume2 } from 'lucide-react';
-import { getStemColor, formatTrackBadgeFull } from '../../lib/daw/palette';
+import { useDawStore } from '@/lib/daw/store';
+import {
+  FILTER_BOUNDS,
+  VOLUME_BOUNDS,
+  type DAWTrack,
+  type SectionEditRegion,
+} from '@/lib/daw/types';
+import { dawEngine } from '@/lib/daw/engine';
+import { formatTrackBadgeFull, getStemColor } from '@/lib/daw/palette';
+import { readTheme } from '@/lib/theme';
+import { useGuideOwner } from '@/components/guide/owners';
+import { Tooltip } from '@/components/ui/tooltip';
+import { useTargetTrack } from './target';
 
-interface HorizontalChannelDeckProps {
+interface ChannelDeckProps {
   track: DAWTrack;
-  isMaster?: boolean;
-  onCycleChannel?: () => void;
+  isMaster: boolean;
+  selection: { start: number; end: number } | null;
+  isSectionMode: boolean;
+  activeSectionEdit: SectionEditRegion | null;
+  onCycleChannel: () => void;
 }
 
-const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
+const formatDb = (val: number) => `${val > 0 ? `+${val}` : val} dB`;
+const formatCutoff = (val: number) =>
+  val >= 1000 ? `${(val / 1000).toFixed(1)}kHz` : `${Math.round(val)}Hz`;
+const formatPan = (val: number) =>
+  val === 0
+    ? 'C'
+    : val < 0
+      ? `L${Math.round(Math.abs(val) * 100)}`
+      : `R${Math.round(val * 100)}`;
+
+const ChannelDeck: React.FC<ChannelDeckProps> = ({
   track,
-  isMaster = false,
+  isMaster,
+  selection,
+  isSectionMode,
+  activeSectionEdit,
   onCycleChannel,
 }) => {
+  const songId = useDawStore((s) => s.songId);
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
   const updateTrackFx = useDawStore((s) => s.updateTrackFx);
-  const selection = useDawStore((s) => s.selection);
-  const sectionEdits = useDawStore((s) => s.sectionEdits);
   const updateSectionMixer = useDawStore((s) => s.updateSectionMixer);
   const updateSectionFx = useDawStore((s) => s.updateSectionFx);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const auditionId = useDawStore((s) => s.auditionId);
 
+  const theme = useMemo(() => readTheme(), []);
   const [level, setLevel] = useState(-Infinity);
   const [peak, setPeak] = useState(-Infinity);
 
@@ -39,7 +59,7 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
       setLevel(-Infinity);
       return;
     }
-    let frame: number;
+    let frame = 0;
     const update = () => {
       const value = dawEngine.level(track.id);
       setLevel(value);
@@ -50,18 +70,21 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
     return () => cancelAnimationFrame(frame);
   }, [track.id, isPlaying, auditionId]);
 
-  const isSectionMode = Boolean(isMaster && selection);
-  const activeSectionEdit = isSectionMode ? findSectionEditForRegion(sectionEdits, selection) : null;
-  const vol = isSectionMode ? (activeSectionEdit?.volume ?? 1.0) : (track.mixer?.volume ?? track.volume ?? 1.0);
-  const pan = isSectionMode ? (activeSectionEdit?.pan ?? 0.0) : (track.mixer?.pan ?? track.pan ?? 0.0);
+  const vol = isSectionMode
+    ? (activeSectionEdit?.volume ?? VOLUME_BOUNDS.default)
+    : (track.mixer?.volume ?? track.volume ?? VOLUME_BOUNDS.default);
+  const pan = isSectionMode
+    ? (activeSectionEdit?.pan ?? 0.0)
+    : (track.mixer?.pan ?? track.pan ?? 0.0);
   const activeLow = isSectionMode ? (activeSectionEdit?.fx?.eq?.low ?? 0) : (track.fx?.eq?.low ?? 0);
   const activeMid = isSectionMode ? (activeSectionEdit?.fx?.eq?.mid ?? 0) : (track.fx?.eq?.mid ?? 0);
   const activeHigh = isSectionMode ? (activeSectionEdit?.fx?.eq?.high ?? 0) : (track.fx?.eq?.high ?? 0);
   const activeCutoff = isSectionMode
-    ? (activeSectionEdit?.fx?.filter?.enabled ? activeSectionEdit.fx.filter.cutoff : 20000)
-    : (track.fx?.filter?.enabled ? track.fx.filter.cutoff : 20000);
+    ? (activeSectionEdit?.fx?.filter?.enabled ? activeSectionEdit.fx.filter.cutoff : FILTER_BOUNDS.default)
+    : (track.fx?.filter?.enabled ? track.fx.filter.cutoff : FILTER_BOUNDS.default);
 
-  const accentColor = isMaster ? '#00ffff' : getStemColor(track.name);
+  const accentColor = isMaster ? theme.accent : getStemColor(track.name);
+  const channelLabel = isSectionMode ? `${track.name} section` : track.name;
 
   const handleEqChange = (band: 'low' | 'mid' | 'high', val: number) => {
     const low = band === 'low' ? val : activeLow;
@@ -83,7 +106,7 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
   const handleCutoffChange = (val: number) => {
     const baseFilter = isSectionMode ? activeSectionEdit?.fx?.filter : track.fx?.filter;
     const filterConfig = {
-      enabled: val < 19900,
+      enabled: val < FILTER_BOUNDS.activeThreshold,
       cutoff: val,
       resonance: baseFilter?.resonance ?? 1.0,
       type: baseFilter?.type ?? ('lowpass' as const),
@@ -112,11 +135,16 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
   };
 
   useGuideOwner({
-    id: 'mixer', scope: `${useDawStore.getState().songId}:${track.id}`, handles: step => ['X1', 'X2', 'X5'].includes(step.id), prepare: ({ bind }) => {
+    id: 'mixer',
+    scope: `${songId ?? 'loading'}:${track.id}`,
+    handles: (step) => ['X1', 'X2', 'X5'].includes(step.id),
+    prepare: ({ bind }) => {
       const laneId = bind('mixer-lane', track.id);
-      if (laneId !== track.id) return { unavailable: 'The Mixer target changed. Reopen this guide on the lane you want.' };
+      if (laneId !== track.id) {
+        return { unavailable: 'The Mixer target changed. Reopen this guide on the lane you want.' };
+      }
       return { focus: 'input[type="range"]' };
-    }
+    },
   });
 
   const volDb = vol > 0.0001 ? (20 * Math.log10(vol)).toFixed(1) : '-inf';
@@ -127,11 +155,14 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
       className={`mixer-horizontal-deck ${isMaster ? 'mixer-deck-master' : ''}`}
       style={{ '--accent-color': accentColor } as React.CSSProperties}
     >
-      {/* Row 1: Channel Identity + Horizontal Fader & Live Meter */}
       <div data-guide="mixer.level-pan" className="mixer-horiz-fader-row">
         <div className="mixer-horiz-identity">
           <Tooltip
-            title={`Mixer Target: ${isSectionMode && selection ? `Master Section (${selection.start.toFixed(1)}s–${selection.end.toFixed(1)}s)` : track.name}`}
+            title={`Mixer Target: ${
+              isSectionMode && selection
+                ? `Master Section (${selection.start.toFixed(1)}s–${selection.end.toFixed(1)}s)`
+                : track.name
+            }`}
             description="Click to cycle channel or pick any stem on the left"
           >
             <button
@@ -151,7 +182,10 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
           )}
         </div>
 
-        <Tooltip title={isSectionMode ? 'Section Volume Fader' : 'Volume Fader'} description="Double-click to reset to 0.0 dB">
+        <Tooltip
+          title={isSectionMode ? 'Section Volume Fader' : 'Volume Fader'}
+          description="Double-click to reset to 0.0 dB"
+        >
           <div className="mixer-horiz-fader-well">
             <Volume2 size={13} className="mixer-fader-icon" />
             <div className="mixer-horiz-fader-track-wrap">
@@ -164,20 +198,24 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
               </div>
               <input
                 type="range"
-                data-guide="mixer.reset-control" className="mixer-horiz-fader"
-                min="0.0"
-                max={isSectionMode ? '2.0' : '1.3'}
-                step="0.01"
+                data-guide="mixer.reset-control"
+                className="mixer-horiz-fader"
+                min={VOLUME_BOUNDS.min}
+                max={isSectionMode ? VOLUME_BOUNDS.sectionMax : VOLUME_BOUNDS.max}
+                step={VOLUME_BOUNDS.step}
                 value={vol}
                 onChange={(e) => handleVolChange(parseFloat(e.target.value))}
-                onDoubleClick={() => handleVolChange(1.0)}
+                onDoubleClick={() => handleVolChange(VOLUME_BOUNDS.default)}
                 aria-label={isSectionMode ? 'Master Section Volume' : `${track.name} Volume`}
               />
             </div>
-            <Tooltip title={`Peak: ${Number.isFinite(peak) ? peak.toFixed(1) : '-∞'} dB`} description="Double-click to reset">
+            <Tooltip
+              title={`Peak: ${Number.isFinite(peak) ? peak.toFixed(1) : '-∞'} dB`}
+              description="Double-click to reset"
+            >
               <span
                 className="mixer-fader-readout"
-                onDoubleClick={() => handleVolChange(1.0)}
+                onDoubleClick={() => handleVolChange(VOLUME_BOUNDS.default)}
               >
                 {volDb} dB
               </span>
@@ -186,21 +224,20 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
         </Tooltip>
       </div>
 
-      {/* Row 2: Proportional Horizontal Parameter Matrix (EQ / Filter / Pan) */}
       <div className="mixer-horiz-matrix">
         <Tooltip title="Low Shelf 120Hz" description="Double-click to reset">
           <div className="mixer-param-cell">
             <div className="mixer-param-header">
               <span className="mixer-knob-name">BASS</span>
-              <span className="mixer-knob-readout">{activeLow > 0 ? `+${activeLow}` : activeLow} dB</span>
+              <span className="mixer-knob-readout">{formatDb(activeLow)}</span>
             </div>
             <input
               type="range"
-              aria-label={`${isSectionMode ? `${track.name} section` : track.name} Bass`}
+              aria-label={`${channelLabel} Bass`}
               className="mixer-rotary-slider"
-              min="-12"
-              max="12"
-              step="0.5"
+              min={-12}
+              max={12}
+              step={0.5}
               value={activeLow}
               onChange={(e) => handleEqChange('low', parseFloat(e.target.value))}
               onDoubleClick={() => handleEqChange('low', 0)}
@@ -212,15 +249,15 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
           <div className="mixer-param-cell">
             <div className="mixer-param-header">
               <span className="mixer-knob-name">MID</span>
-              <span className="mixer-knob-readout">{activeMid > 0 ? `+${activeMid}` : activeMid} dB</span>
+              <span className="mixer-knob-readout">{formatDb(activeMid)}</span>
             </div>
             <input
               type="range"
-              aria-label={`${isSectionMode ? `${track.name} section` : track.name} Mid`}
+              aria-label={`${channelLabel} Mid`}
               className="mixer-rotary-slider"
-              min="-12"
-              max="12"
-              step="0.5"
+              min={-12}
+              max={12}
+              step={0.5}
               value={activeMid}
               onChange={(e) => handleEqChange('mid', parseFloat(e.target.value))}
               onDoubleClick={() => handleEqChange('mid', 0)}
@@ -232,15 +269,15 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
           <div className="mixer-param-cell">
             <div className="mixer-param-header">
               <span className="mixer-knob-name">HIGH</span>
-              <span className="mixer-knob-readout">{activeHigh > 0 ? `+${activeHigh}` : activeHigh} dB</span>
+              <span className="mixer-knob-readout">{formatDb(activeHigh)}</span>
             </div>
             <input
               type="range"
-              aria-label={`${isSectionMode ? `${track.name} section` : track.name} High`}
+              aria-label={`${channelLabel} High`}
               className="mixer-rotary-slider"
-              min="-12"
-              max="12"
-              step="0.5"
+              min={-12}
+              max={12}
+              step={0.5}
               value={activeHigh}
               onChange={(e) => handleEqChange('high', parseFloat(e.target.value))}
               onDoubleClick={() => handleEqChange('high', 0)}
@@ -252,19 +289,19 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
           <div className="mixer-param-cell">
             <div className="mixer-param-header">
               <span className="mixer-knob-name">FILTER</span>
-              <span className="mixer-filter-readout">
-                {activeCutoff >= 1000 ? `${(activeCutoff / 1000).toFixed(1)}kHz` : `${Math.round(activeCutoff)}Hz`}
-              </span>
+              <span className="mixer-filter-readout">{formatCutoff(activeCutoff)}</span>
             </div>
             <input
               type="range"
-              data-guide="mixer.tone" aria-label={`${isSectionMode ? `${track.name} section` : track.name} Filter cutoff`} className="mixer-filter-slider"
-              min="200"
-              max="20000"
-              step="100"
+              data-guide="mixer.tone"
+              aria-label={`${channelLabel} Filter cutoff`}
+              className="mixer-filter-slider"
+              min={FILTER_BOUNDS.min}
+              max={FILTER_BOUNDS.max}
+              step={FILTER_BOUNDS.step}
               value={activeCutoff}
               onChange={(e) => handleCutoffChange(parseFloat(e.target.value))}
-              onDoubleClick={() => handleCutoffChange(20000)}
+              onDoubleClick={() => handleCutoffChange(FILTER_BOUNDS.default)}
             />
           </div>
         </Tooltip>
@@ -273,17 +310,15 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
           <div className="mixer-param-cell">
             <div className="mixer-param-header">
               <span className="mixer-knob-name">PAN</span>
-              <span className="mixer-pan-readout">
-                {pan === 0 ? 'C' : pan < 0 ? `L${Math.round(Math.abs(pan) * 100)}` : `R${Math.round(pan * 100)}`}
-              </span>
+              <span className="mixer-pan-readout">{formatPan(pan)}</span>
             </div>
             <input
               type="range"
-              aria-label={`${isSectionMode ? `${track.name} section` : track.name} Pan`}
+              aria-label={`${channelLabel} Pan`}
               className="mixer-pan-slider"
-              min="-1.0"
-              max="1.0"
-              step="0.05"
+              min={-1}
+              max={1}
+              step={0.05}
               value={pan}
               onChange={(e) => handlePanChange(parseFloat(e.target.value))}
               onDoubleClick={() => handlePanChange(0)}
@@ -296,33 +331,26 @@ const HorizontalChannelDeck: React.FC<HorizontalChannelDeckProps> = ({
 };
 
 export const Mixer: React.FC = () => {
-  const tracks = useDawStore((s) => s.tracks);
-  const selectedTrackId = useDawStore((s) => s.selectedTrackId);
-  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
+  const {
+    track,
+    isMaster,
+    selection,
+    isSectionMode,
+    activeSectionEdit,
+    cycleTargetTrack,
+  } = useTargetTrack();
 
-  const masterTrack = tracks.find((t) => t.id === 'master') ?? tracks[0];
-  if (!masterTrack) return null;
-
-  const stemTracks = tracks.filter((t) => t.id !== 'master');
-  const allChannels: DAWTrack[] = [masterTrack, ...stemTracks];
-
-  const activeTrack =
-    allChannels.find((t) => t.id === selectedTrackId) || masterTrack;
-  const isActiveMaster = activeTrack.id === 'master';
-
-  const cycleChannel = () => {
-    if (allChannels.length <= 1) return;
-    const idx = allChannels.findIndex((t) => t.id === activeTrack.id);
-    const next = allChannels[(idx + 1) % allChannels.length];
-    if (next) setSelectedTrackId(next.id);
-  };
+  if (!track) return null;
 
   return (
     <div className="mixer-console-container">
-      <HorizontalChannelDeck
-        track={activeTrack}
-        isMaster={isActiveMaster}
-        onCycleChannel={cycleChannel}
+      <ChannelDeck
+        track={track}
+        isMaster={isMaster}
+        selection={selection}
+        isSectionMode={isSectionMode}
+        activeSectionEdit={activeSectionEdit}
+        onCycleChannel={cycleTargetTrack}
       />
     </div>
   );

@@ -5,14 +5,14 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import {
   useDawStore,
   DEFAULT_SEQUENCER_VOICES,
-  isTrackSynthModified,
-  type DAWTrack,
 } from '../../src/lib/daw/store';
+import { isTrackSynthModified, type DAWTrack } from '../../src/lib/daw/types';
 import { dawEngine } from '../../src/lib/daw/engine';
-import { usePianoMusicalTyping, useDrumMusicalTyping } from '../../src/lib/daw/typing';
-import { Keys } from '../../src/components/daw/Keys';
-import { Drums } from '../../src/components/daw/Drums';
-import { Strudel } from '../../src/components/daw/Strudel';
+import { usePianoMusicalTyping, useDrumMusicalTyping } from '../../src/hooks/use-typing';
+import { Keys } from '../../src/components/daw/toolbox/keys';
+import { Drums } from '../../src/components/daw/toolbox/drums';
+import { Strudel } from '../../src/components/daw/toolbox/code';
+import { Sampler } from '../../src/components/daw/toolbox/sampler';
 
 vi.mock('../../src/components/guide/owners', () => ({
   useGuideOwner: vi.fn(),
@@ -41,7 +41,7 @@ function seedProjectWithUnmodifiedDrumsStem(): void {
   const master: DAWTrack = {
     id: 'master',
     name: 'Master',
-    type: 'master',
+    type: 'stem',
     color: '#00ff41',
     volume: 1,
     pan: 0,
@@ -67,7 +67,7 @@ function seedProjectWithUnmodifiedDrumsStem(): void {
       steps: [...v.steps],
       velocity: [...v.velocity],
     })),
-    versions: [{ id: 'ver-empty', number: 1, createdAt: 1, sequencerVoices: DEFAULT_SEQUENCER_VOICES }],
+    versions: [{ id: 'ver-empty', versionNumber: 1, number: 1, createdAt: '2026-10-09T00:00:00Z', sequencerVoices: DEFAULT_SEQUENCER_VOICES }],
   };
   useDawStore.setState({
     songId: 'song-test',
@@ -140,7 +140,7 @@ describe('Musical typing hooks stability (no infinite update loops)', () => {
 
 describe('Standardized empty views & draft-first synth modals (no eager stemming)', () => {
   beforeEach(() => {
-    vi.spyOn(dawEngine, 'playNote').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'playNote').mockImplementation(async () => {});
     vi.spyOn(dawEngine, 'triggerDrum').mockImplementation(() => {});
     vi.spyOn(dawEngine, 'scheduleStrudel').mockImplementation(() => {});
     vi.spyOn(dawEngine, 'startTransport').mockImplementation(async () => {});
@@ -251,6 +251,42 @@ describe('Standardized empty views & draft-first synth modals (no eager stemming
     expect(codeTrack?.strudelCode).toBe("s('bd*4')");
     expect(errorSpy).not.toHaveBeenCalled();
   });
+
+  it('renders a working Play/Pause button in the open/preview modals of Drums, Keys, and Code', () => {
+    const startSpy = vi.spyOn(dawEngine, 'startTransport').mockImplementation(async () => {
+      useDawStore.setState({ isPlaying: true });
+    });
+    const pauseSpy = vi.spyOn(dawEngine, 'pauseTransport').mockImplementation(() => {
+      useDawStore.setState({ isPlaying: false });
+    });
+
+    // 1. Drums modal
+    const drumsRender = render(<Drums />);
+    fireEvent.click(drumsRender.container.querySelector('[data-guide="drums.create"]')!);
+    fireEvent.click(screen.getByLabelText('Play'));
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByLabelText('Pause'));
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    drumsRender.unmount();
+
+    // 2. Keys modal
+    const keysRender = render(<Keys />);
+    fireEvent.click(keysRender.container.querySelector('[data-guide="keys.create"]')!);
+    fireEvent.click(screen.getByLabelText('Play'));
+    expect(startSpy).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByLabelText('Pause'));
+    expect(pauseSpy).toHaveBeenCalledTimes(2);
+    keysRender.unmount();
+
+    // 3. Code modal
+    const codeRender = render(<Strudel active />);
+    fireEvent.click(codeRender.container.querySelector('[data-guide="code.create"]')!);
+    fireEvent.click(screen.getByLabelText('Play'));
+    expect(startSpy).toHaveBeenCalledTimes(3);
+    fireEvent.click(screen.getByLabelText('Pause'));
+    expect(pauseSpy).toHaveBeenCalledTimes(3);
+    codeRender.unmount();
+  });
 });
 
 describe('WIP snapshot synth hygiene', () => {
@@ -277,7 +313,7 @@ describe('WIP snapshot synth hygiene', () => {
       fx: DEFAULT_FX,
       clips: [],
       pianoRollNotes: [],
-      versions: [{ id: 'v1', number: 1, createdAt: 1, pianoRollNotes: [] }],
+      versions: [{ id: 'v1', versionNumber: 1, number: 1, createdAt: '2026-10-09T00:00:00Z', pianoRollNotes: [] }],
     };
     const emptyCode: DAWTrack = {
       id: 'synth-code-empty',
@@ -291,7 +327,7 @@ describe('WIP snapshot synth hygiene', () => {
       fx: DEFAULT_FX,
       clips: [],
       strudelCode: '   ',
-      versions: [{ id: 'v1', number: 1, createdAt: 1, strudelCode: '' }],
+      versions: [{ id: 'v1', versionNumber: 1, number: 1, createdAt: '2026-10-09T00:00:00Z', strudelCode: '' }],
     };
 
     expect(isTrackSynthModified(emptyKeys)).toBe(false);
@@ -378,5 +414,51 @@ describe('WIP snapshot synth hygiene', () => {
     const restored = useDawStore.getState().tracks.find((t) => t.id === 'synth-keys-1');
     expect(restored?.pianoRollNotes).toHaveLength(1);
     expect(restored?.pianoRollNotes?.[0]?.pitch).toBe('C4');
+  });
+});
+
+describe('Sampler atomic store selectors', () => {
+  beforeEach(() => {
+    seedProjectWithUnmodifiedDrumsStem();
+  });
+
+  afterEach(() => {
+    cleanup();
+    useDawStore.getState().resetDaw();
+    vi.restoreAllMocks();
+  });
+
+  it('does not re-render Sampler when playhead advances at 60Hz', async () => {
+    const { useGuideOwner } = await import('../../src/components/guide/owners');
+    const guideOwnerMock = vi.mocked(useGuideOwner);
+    guideOwnerMock.mockClear();
+
+    const phases: string[] = [];
+    const onRender: React.ProfilerOnRenderCallback = (_id, phase) => {
+      phases.push(phase);
+    };
+
+    render(
+      <React.Profiler id="sampler" onRender={onRender}>
+        <Sampler active />
+      </React.Profiler>,
+    );
+
+    expect(phases).toEqual(['mount']);
+    expect(guideOwnerMock).toHaveBeenCalledTimes(1);
+
+    for (let i = 1; i <= 10; i++) {
+      act(() => {
+        useDawStore.setState({ playhead: i * 0.016 });
+      });
+    }
+    expect(phases).toEqual(['mount']);
+    expect(guideOwnerMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useDawStore.setState({ isPlaying: true });
+    });
+    expect(phases).toEqual(['mount', 'update']);
+    expect(guideOwnerMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,30 +1,50 @@
-import { useGuideOwner } from '../guide/owners';
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
-  useDawStore,
-  DAWTrack,
-  DEFAULT_SEQUENCER_VOICES,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Disc,
+  Drum,
+  Maximize2,
+  Shuffle,
+  Trash2,
+  Volume2,
+} from 'lucide-react';
+import { DEFAULT_SEQUENCER_VOICES, useDawStore } from '@/lib/daw/store';
+import {
   isTrackSynthModified,
+  type DAWTrack,
   type SequencerVoice,
-} from '../../lib/daw/store';
-import { dawEngine } from '../../lib/daw/engine';
-import { DRUM_STEPS } from '../../lib/daw/notes';
+} from '@/lib/daw/types';
+import { dawEngine } from '@/lib/daw/engine';
+import { DRUM_STEPS } from '@/lib/daw/notes';
+import { getDrumKeycap } from '@/lib/daw/keymap';
+import { useDrumMusicalTyping } from '@/hooks/use-typing';
+import { useMobile } from '@/hooks/use-viewport';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Modal } from '@/components/ui/modal';
+import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select';
+import { Tooltip } from '@/components/ui/tooltip';
 import {
-  useDrumMusicalTyping,
-  getDrumKeycap,
-} from '../../lib/daw/typing';
-import { Button } from '../button';
-import { Badge } from '../badge';
-import { Modal } from '../modal';
-import { Tooltip } from './tooltip';
-import { Select, SelectContent, SelectItem, SelectTrigger } from '../ui/select';
-import { Drum, Plus, Volume2, Trash2, Shuffle, Maximize2, Disc, ChevronDown } from 'lucide-react';
+  EmptyInstrumentCard,
+  InstrumentPlayButton,
+  SynthVersionPills,
+  useInstrumentModal,
+} from './shared';
 
 const EMPTY_VOICES: SequencerVoice[] = DEFAULT_SEQUENCER_VOICES;
 
-interface DrumsProps {
+export interface DrumsProps {
   track?: DAWTrack;
 }
+
+const isExplicitDrumTrack = (t: DAWTrack) =>
+  t.type === 'sequencer' || Boolean(t.sequencerVoices && t.sequencerVoices.length > 0);
+
+const isPopulatedStoreDrumTrack = (t: DAWTrack) =>
+  t.type === 'sequencer' ||
+  (Boolean(t.sequencerVoices && t.sequencerVoices.length > 0) && isTrackSynthModified(t));
 
 export const Drums: React.FC<DrumsProps> = ({ track }) => {
   const tracks = useDawStore((s) => s.tracks);
@@ -33,42 +53,44 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
   const toggleSequencerStep = useDawStore((s) => s.toggleSequencerStep);
   const clearSequencerSteps = useDawStore((s) => s.clearSequencerSteps);
   const randomizeSequencerSteps = useDawStore((s) => s.randomizeSequencerSteps);
-  const addSynthVersion = useDawStore((s) => s.addSynthVersion);
-  const selectSynthVersion = useDawStore((s) => s.selectSynthVersion);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const sequencerSteps = useDawStore((s) => s.sequencerSteps);
-  const pendingModalTrackId = useDawStore((s) => s.pendingModalTrackId);
-  const clearPendingModalTrackId = useDawStore((s) => s.clearPendingModalTrackId);
-  const pendingModalTool = useDawStore((s) => s.pendingModalTool);
-  const clearPendingModalTool = useDawStore((s) => s.clearPendingModalTool);
 
-  const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
+  const isMobile = useMobile();
+
   const [previewVoiceIdx, setPreviewVoiceIdx] = useState<number>(0);
   const [isKeyRecEnabled, setIsKeyRecEnabled] = useState<boolean>(true);
   const [stepCursor, setStepCursor] = useState<number>(0);
-
-  const isExplicitDrumTrack = (t: DAWTrack) =>
-    t.type === 'sequencer' || Boolean(t.sequencerVoices && t.sequencerVoices.length > 0);
-  const isPopulatedStoreDrumTrack = (t: DAWTrack) =>
-    t.type === 'sequencer' ||
-    (Boolean(t.sequencerVoices && t.sequencerVoices.length > 0) && isTrackSynthModified(t));
+  const [stepPage, setStepPage] = useState<number>(0);
 
   const sequencerTrack =
     (track && isExplicitDrumTrack(track) ? track : null) ||
     tracks.find((t) => t.id === selectedTrackId && isPopulatedStoreDrumTrack(t)) ||
     tracks.find((t) => isPopulatedStoreDrumTrack(t));
 
-  useEffect(() => {
-    if (pendingModalTool === 'sequencer') {
-      setIsModalOpen(true);
-      clearPendingModalTool();
-    } else if (sequencerTrack && pendingModalTrackId === sequencerTrack.id) {
-      setIsModalOpen(true);
-      clearPendingModalTrackId();
-    }
-  }, [sequencerTrack?.id, pendingModalTrackId, clearPendingModalTrackId, pendingModalTool, clearPendingModalTool]);
+  const { isModalOpen, setIsModalOpen } = useInstrumentModal({
+    tool: 'sequencer',
+    ownerId: 'drums',
+    trackId: sequencerTrack?.id,
+    createGuideTarget: 'drums.create',
+    createDescription: 'Use CREATE DRUMS TRACK to add a drum lane.',
+    focusForStep: (step) => (step.id === 'D1' ? '[data-guide="drums.steps"] button' : undefined),
+  });
 
   const voices = sequencerTrack?.sequencerVoices ?? EMPTY_VOICES;
+  const totalSteps = Math.max(DRUM_STEPS, ...voices.map((v) => v.steps.length));
+  const stepsPerPage = isMobile ? 8 : 16;
+  const stepPageCount = Math.max(1, Math.ceil(totalSteps / stepsPerPage));
+  const safePage = Math.max(0, Math.min(stepPage, stepPageCount - 1));
+  const pageStart = safePage * stepsPerPage;
+  const pageEnd = Math.min(totalSteps, pageStart + stepsPerPage);
+  const visibleStepCount = Math.max(1, pageEnd - pageStart);
+
+  useEffect(() => {
+    const cursorPage = Math.min(stepPageCount - 1, Math.floor(stepCursor / stepsPerPage));
+    setStepPage((prev) => (prev === cursorPage ? prev : cursorPage));
+  }, [stepCursor, stepsPerPage, stepPageCount]);
+
   const activeStep =
     sequencerTrack && sequencerSteps && typeof sequencerSteps[sequencerTrack.id] === 'number'
       ? (sequencerSteps[sequencerTrack.id] as number)
@@ -79,35 +101,16 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
 
   const ensureDrumTrack = useCallback(
     () => sequencerTrack ?? addTrack('sequencer', 'Drums', { openModal: false }),
-    [sequencerTrack, addTrack]
+    [sequencerTrack, addTrack],
   );
-
-  const guideTrackRef = useRef(sequencerTrack?.id); guideTrackRef.current = sequencerTrack?.id;
-  const guideOpenRef = useRef(isModalOpen); guideOpenRef.current = isModalOpen;
-  useGuideOwner({
-    id: 'drums', scope: useDawStore.getState().songId ?? 'loading', handles: step => step.owner === 'drums', prepare: ({ step, bind }) => {
-      if (!sequencerTrack) return { retry: () => !!guideTrackRef.current, target: 'drums.create', description: 'Use CREATE DRUMS TRACK to add a drum lane.' };
-      const lane = bind('drums-lane', sequencerTrack.id);
-      if (lane !== sequencerTrack.id) return { unavailable: 'The selected lane changed. Reopen this guide from the lane you want.' };
-      const wasOpen = bind('drums-was-open', isModalOpen ? 'yes' : 'no');
-      const wantsOpen = step.owner === 'drums';
-      setIsModalOpen(wantsOpen);
-      return {
-        leave: next => { if (next?.owner === 'drums') return; if (wasOpen === 'no' && guideOpenRef.current === wantsOpen) setIsModalOpen(false); },
-        focus: step.id === 'D1' ? '[data-guide="drums.steps"] button' : undefined
-      };
-    }
-  });
-
 
   const handleVoiceAudition = useCallback(
     (voiceIdx: number) => {
       const voice = voices[voiceIdx];
       if (!voice) return;
-      const voiceKey = voice.name.toLowerCase().replace(/[^a-z]/g, '') as any;
-      dawEngine.triggerDrum(sequencerTrack?.id ?? 'synth-sequencer', voiceKey, 0.9);
+      dawEngine.triggerDrum(sequencerTrack?.id ?? 'synth-sequencer', voice.name.toLowerCase(), 0.9);
     },
-    [sequencerTrack?.id, voices]
+    [sequencerTrack?.id, voices],
   );
 
   const handleStepClick = useCallback(
@@ -121,11 +124,10 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
 
       const willBeActive = !voice.steps[stepIdx];
       if (willBeActive) {
-        const voiceKey = voice.name.toLowerCase().replace(/[^a-z]/g, '') as any;
-        dawEngine.triggerDrum(target.id, voiceKey, voice.velocity[stepIdx] || 0.85);
+        dawEngine.triggerDrum(target.id, voice.name.toLowerCase(), voice.velocity[stepIdx] || 0.85);
       }
     },
-    [ensureDrumTrack, voices, toggleSequencerStep]
+    [ensureDrumTrack, voices, toggleSequencerStep],
   );
 
   const handleDrumTypingTrigger = useCallback(
@@ -138,74 +140,66 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
         const targetStep = isPlaying ? activeStep : stepCursor;
         toggleSequencerStep(target.id, voiceIdx, targetStep);
         if (!isPlaying) {
-          setStepCursor((prev) => (prev + 1) % DRUM_STEPS);
+          setStepCursor((prev) => (prev + 1) % totalSteps);
         }
       }
     },
-    [ensureDrumTrack, voices.length, handleVoiceAudition, isPlaying, activeStep, stepCursor, toggleSequencerStep]
+    [ensureDrumTrack, voices.length, handleVoiceAudition, isPlaying, activeStep, stepCursor, toggleSequencerStep, totalSteps],
   );
 
   const { heldVoices } = useDrumMusicalTyping({
     enabled: isModalOpen,
     stepCursor,
     setStepCursor,
-    maxSteps: DRUM_STEPS,
+    maxSteps: totalSteps,
     recordEnabled: isKeyRecEnabled,
     onTriggerVoice: handleDrumTypingTrigger,
   });
 
-  const versions = sequencerTrack?.versions && sequencerTrack.versions.length > 0
-    ? sequencerTrack.versions
-    : [{ id: '1', number: 1, createdAt: 0 }];
-  const hasOriginal = Boolean(sequencerTrack && sequencerTrack.type === 'stem' && sequencerTrack.hasOriginalStem !== false);
-  const activeVerId = sequencerTrack?.type === 'stem'
-    ? sequencerTrack.activeVersionId || null
-    : sequencerTrack?.activeVersionId || versions[versions.length - 1].id;
   const hasActiveSteps = voices.some((v) => v.steps.some(Boolean));
 
   const renderToolbar = (showVoiceSelect: boolean) => (
     <div className="sequencer-toolbar daw-ui-toolbar">
       <div className="sequencer-meta">
-        <div data-guide="drums.versions" className="synth-version-pills">
-          {hasOriginal && sequencerTrack && (
-            <Tooltip title="Original Drum Stem">
+        <SynthVersionPills
+          track={sequencerTrack}
+          variant="instrument"
+          guideId="drums.versions"
+          label="Drums"
+          showOriginal
+        />
+        <Badge variant="muted">{totalSteps} STEPS</Badge>
+        {stepPageCount > 1 && (
+          <div className="pianoroll-octave-picker">
+            <Tooltip title="Previous Steps">
               <button
                 type="button"
-                className={`synth-ver-pill ${!activeVerId ? 'active' : ''}`}
-                onClick={() => selectSynthVersion(sequencerTrack.id, 'ORG')}
+                className="pianoroll-mini-btn"
+                disabled={safePage <= 0}
+                onClick={() => setStepPage((p) => Math.max(0, p - 1))}
+                aria-label="Previous steps"
               >
-                ORG
+                <ChevronLeft size={12} />
               </button>
             </Tooltip>
-          )}
-          {versions.map((ver) => (
-            <Tooltip key={ver.id} title={`Drums Version #${ver.number}`}>
+            <span className="pianoroll-octave-val">
+              {pageStart + 1}–{pageEnd}
+            </span>
+            <Tooltip title="Next Steps">
               <button
                 type="button"
-                className={`synth-ver-pill ${activeVerId === ver.id ? 'active' : ''}`}
-                disabled={!sequencerTrack}
-                onClick={() => sequencerTrack && selectSynthVersion(sequencerTrack.id, ver.id)}
+                className="pianoroll-mini-btn"
+                disabled={safePage >= stepPageCount - 1}
+                onClick={() => setStepPage((p) => Math.min(stepPageCount - 1, p + 1))}
+                aria-label="Next steps"
               >
-                #{ver.number}
+                <ChevronRight size={12} />
               </button>
             </Tooltip>
-          ))}
-          {sequencerTrack && (
-            <Tooltip title="New Drums Version" description="Create a fresh version (#N+1) on this Drums lane">
-              <button
-                type="button"
-                className="synth-ver-pill add"
-                onClick={() => addSynthVersion(sequencerTrack.id)}
-                aria-label="Create new Drums version"
-              >
-                <Plus size={11} />
-              </button>
-            </Tooltip>
-          )}
-        </div>
-        <Badge variant="outline">{DRUM_STEPS} STEPS</Badge>
+          </div>
+        )}
         {showVoiceSelect && voices.length > 0 && (
-          <Tooltip title="Quick Lane Selector" description="Select drum voice lane for inline 16-step editing">
+          <Tooltip title="Quick Lane Selector" description="Select drum voice lane for inline step editing">
             <Select
               value={String(safeVoiceIdx)}
               onValueChange={(v) => {
@@ -243,7 +237,8 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
           >
             <button
               type="button"
-              data-guide="drums.pad-record" className={`daw-ui-btn daw-keyrec-btn ${isKeyRecEnabled ? 'active' : ''}`}
+              data-guide="drums.pad-record"
+              className={`daw-ui-btn daw-keyrec-btn ${isKeyRecEnabled ? 'active' : ''}`}
               onClick={() => setIsKeyRecEnabled((v) => !v)}
             >
               <Disc size={11} />
@@ -252,11 +247,10 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
           </Tooltip>
         )}
 
-        {/* Randomize generator */}
         <Tooltip title="Randomize Drum Pattern">
           <Button
             size="sm"
-            variant="outline"
+            variant="ghost"
             className="sequencer-action-btn daw-ui-btn"
             onClick={() => {
               const target = ensureDrumTrack();
@@ -268,11 +262,10 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
           </Button>
         </Tooltip>
 
-        {/* Clear all */}
         <Tooltip title="Clear All Steps">
           <Button
             size="sm"
-            variant="outline"
+            variant="ghost"
             className="sequencer-action-btn daw-ui-btn danger"
             disabled={!sequencerTrack || !hasActiveSteps}
             onClick={() => sequencerTrack && clearSequencerSteps(sequencerTrack.id)}
@@ -285,24 +278,46 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
     </div>
   );
 
+  const handleTogglePlay = useCallback(() => {
+    if (isPlaying) {
+      dawEngine.pauseTransport();
+      return;
+    }
+    if (sequencerTrack) {
+      dawEngine.scheduleTrack(sequencerTrack);
+    }
+    void dawEngine.startTransport(false);
+  }, [isPlaying, sequencerTrack]);
+
   const renderModal = () => (
     <Modal
-      guideOwner="drums" guideAnchor="drums.matrix" isOpen={isModalOpen}
+      guideOwner="drums"
+      guideAnchor="drums.matrix"
+      isOpen={isModalOpen}
       onClose={() => setIsModalOpen(false)}
       title={`16-STEP DRUM MATRIX • ${(sequencerTrack?.name || 'DRUMS').toUpperCase()}`}
+      headerMeta={
+        <InstrumentPlayButton
+          isPlaying={isPlaying}
+          onToggle={handleTogglePlay}
+          shortcut="Space"
+        />
+      }
       size="lg"
     >
       <div className="daw-instrument-modal-body">
         {renderToolbar(false)}
 
         <div data-guide="drums.steps" className="sequencer-grid">
-          {/* Step Numbers Scale Header */}
           <div className="sequencer-scale-row">
             <div className="sequencer-scale-spacer">VOICE / PAD</div>
             <div className="sequencer-steps-scale">
-              {Array.from({ length: DRUM_STEPS }).map((_, stepIdx) => {
+              {Array.from({ length: visibleStepCount }).map((_, offset) => {
+                const stepIdx = pageStart + offset;
                 const isBarBeat = stepIdx % 4 === 0;
-                const isCurrent = (isPlaying && activeStep === stepIdx) || (!isPlaying && isKeyRecEnabled && stepCursor === stepIdx);
+                const isCurrent =
+                  (isPlaying && activeStep === stepIdx) ||
+                  (!isPlaying && isKeyRecEnabled && stepCursor === stepIdx);
                 return (
                   <Tooltip
                     key={stepIdx}
@@ -321,7 +336,6 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
             </div>
           </div>
 
-          {/* Drum Voice Rows */}
           <div className="sequencer-lanes-list">
             {voices.map((voice, voiceIdx) => {
               const keycap = getDrumKeycap(voiceIdx);
@@ -345,7 +359,9 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
                   </Tooltip>
 
                   <div className="sequencer-steps-row">
-                    {voice.steps.map((isActive, stepIdx) => {
+                    {Array.from({ length: visibleStepCount }).map((_, offset) => {
+                      const stepIdx = pageStart + offset;
+                      const isActive = Boolean(voice.steps[stepIdx]);
                       const isMeasureStart = stepIdx % 4 === 0;
                       const isCurrent = isPlaying && activeStep === stepIdx;
                       const isCursor = !isPlaying && isKeyRecEnabled && stepCursor === stepIdx;
@@ -382,7 +398,7 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
             <strong>QWERTY PADS:</strong> Keys <kbd>1</kbd>–<kbd>5</kbd> or <kbd>Q</kbd> <kbd>W</kbd> <kbd>E</kbd> <kbd>R</kbd> <kbd>T</kbd> Trigger &amp; Record Voices
           </span>
           <span className="sequencer-hint">
-            <kbd>←</kbd>/<kbd>→</kbd> Move Step Cursor ({stepCursor + 1}/{DRUM_STEPS})
+            <kbd>←</kbd>/<kbd>→</kbd> Move Step Cursor ({stepCursor + 1}/{totalSteps})
           </span>
         </div>
       </div>
@@ -392,28 +408,17 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
   if (!sequencerTrack) {
     return (
       <div className="sequencer-wrap">
-        <div className="sequencer-empty-card">
-          <Drum size={22} className="sequencer-empty-icon" />
-          <Tooltip
-            title="Drum Machine"
-            description="Create a 16-step drum track to program kicks, snares & percussion."
-            className="daw-empty-desc-wrap"
-          >
-            <p className="sequencer-empty-desc">
-              Create a 16-step drum track to program kicks, snares &amp; percussion<span className="daw-qwerty-hint"> with pads or keyboard</span>.
-            </p>
-          </Tooltip>
-          <Button
-            data-guide="drums.create"
-            size="sm"
-            variant="default"
-            onClick={() => setIsModalOpen(true)}
-          >
-            <Plus size={13} />
-            <span className="daw-create-label-full">CREATE DRUMS TRACK</span>
-            <span className="daw-create-label-short">CREATE</span>
-          </Button>
-        </div>
+        <EmptyInstrumentCard
+          classPrefix="sequencer"
+          icon={<Drum size={22} />}
+          title="Drum Machine"
+          description="Create a 16-step drum track to program kicks, snares & percussion."
+          qwertyHint="with pads or keyboard"
+          fullLabel="CREATE DRUMS TRACK"
+          shortLabel="CREATE"
+          guideId="drums.create"
+          onCreate={() => setIsModalOpen(true)}
+        />
         {renderModal()}
       </div>
     );
@@ -421,10 +426,8 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
 
   return (
     <div className="sequencer-wrap daw-compact-instrument-deck">
-      {/* Row 1: Single-Row Command Bar */}
       {renderToolbar(true)}
 
-      {/* Row 2: Inline 16-Step Lane Preview + Expand Full Matrix Modal */}
       <div className="daw-instrument-preview-row">
         <Tooltip
           title="Click steps to toggle active voice or click Open Drum Matrix for all voices"
@@ -445,27 +448,29 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
 
             <div className="daw-instrument-preview-steps">
               {activePreviewVoice
-                ? activePreviewVoice.steps.map((isActive, stepIdx) => {
-                  const isCurrent = isPlaying && activeStep === stepIdx;
-                  const isMeasureStart = stepIdx % 4 === 0;
-                  return (
-                    <Tooltip
-                      key={stepIdx}
-                      title={`${activePreviewVoice.name} • Step ${stepIdx + 1}`}
-                      className="sequencer-pad-wrap"
-                    >
-                      <button
-                        type="button"
-                        className={`sequencer-step-pad ${isActive ? 'active' : ''} ${isMeasureStart ? 'measure-start' : ''} ${isCurrent ? 'playhead-active' : ''}`}
-                        onClick={() => handleStepClick(safeVoiceIdx, stepIdx)}
-                        aria-pressed={isActive}
-                        aria-label={`${activePreviewVoice.name} step ${stepIdx + 1}`}
+                ? Array.from({ length: visibleStepCount }).map((_, offset) => {
+                    const stepIdx = pageStart + offset;
+                    const isActive = Boolean(activePreviewVoice.steps[stepIdx]);
+                    const isCurrent = isPlaying && activeStep === stepIdx;
+                    const isMeasureStart = stepIdx % 4 === 0;
+                    return (
+                      <Tooltip
+                        key={stepIdx}
+                        title={`${activePreviewVoice.name} • Step ${stepIdx + 1}`}
+                        className="sequencer-pad-wrap"
                       >
-                        <div className="sequencer-pad-led" />
-                      </button>
-                    </Tooltip>
-                  );
-                })
+                        <button
+                          type="button"
+                          className={`sequencer-step-pad ${isActive ? 'active' : ''} ${isMeasureStart ? 'measure-start' : ''} ${isCurrent ? 'playhead-active' : ''}`}
+                          onClick={() => handleStepClick(safeVoiceIdx, stepIdx)}
+                          aria-pressed={isActive}
+                          aria-label={`${activePreviewVoice.name} step ${stepIdx + 1}`}
+                        >
+                          <div className="sequencer-pad-led" />
+                        </button>
+                      </Tooltip>
+                    );
+                  })
                 : null}
             </div>
           </div>
@@ -481,7 +486,6 @@ export const Drums: React.FC<DrumsProps> = ({ track }) => {
         </button>
       </div>
 
-      {/* Expanded Full Multi-Voice 16-Step Drum Matrix Modal */}
       {renderModal()}
     </div>
   );

@@ -91,11 +91,21 @@ export function getDawShortcutGroups(): ShortcutGroup[] {
   ];
 }
 
-function hasOpenModal(): boolean {
-  if (typeof document === 'undefined') return false;
-  return Boolean(
-    document.querySelector(
+function getOpenModals(): Element[] {
+  if (typeof document === 'undefined') return [];
+  return Array.from(
+    document.querySelectorAll(
       '.modal-overlay:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]):not(.board-vault-popover), [role="alertdialog"]:not([aria-hidden="true"])',
+    ),
+  );
+}
+
+function isInstrumentPlayModalOnly(modals: Element[]): boolean {
+  if (modals.length === 0) return false;
+  return modals.every((m) =>
+    Boolean(
+      m.matches('[data-guide="keys.roll"], [data-guide="drums.matrix"]') ||
+        m.querySelector('[data-guide="keys.roll"], [data-guide="drums.matrix"]'),
     ),
   );
 }
@@ -136,17 +146,48 @@ export function dispatchDawShortcut(
     return true;
   }
 
-  if (hasOpenModal()) return false;
+  const openModals = getOpenModals();
+  const isUndoKey = mod && !e.altKey && (lower === 'z' || e.code === 'KeyZ');
+  const isRedoKey = mod && !e.altKey && (lower === 'y' || e.code === 'KeyY') && !e.shiftKey;
 
-  // Modifier shortcuts (Cmd/Ctrl + ...) always take priority even when buttons/sliders have focus
-  if (mod && !e.altKey) {
-    if (lower === 'z') {
+  if (openModals.length > 0) {
+    if (!isInstrumentPlayModalOnly(openModals)) return false;
+    if (isUndoKey) {
       e.preventDefault();
       if (e.shiftKey) handlers.onRedo();
       else handlers.onUndo();
       return true;
     }
-    if (lower === 'y' && !e.shiftKey) {
+    if (isRedoKey) {
+      e.preventDefault();
+      handlers.onRedo();
+      return true;
+    }
+    if (e.code === 'Space' && !mod && !e.altKey) {
+      const inMenu = Boolean(el?.closest?.('[role="menu"], [role="listbox"]'));
+      const isControl =
+        el?.tagName === 'BUTTON' ||
+        el?.tagName === 'A' ||
+        el?.getAttribute?.('role') === 'tab' ||
+        el?.getAttribute?.('role') === 'slider' ||
+        (el?.tagName === 'INPUT' && (el as HTMLInputElement).type === 'range');
+      if (inMenu || isControl) return false;
+      e.preventDefault();
+      handlers.onTogglePlay();
+      return true;
+    }
+    return false;
+  }
+
+  // Modifier shortcuts (Cmd/Ctrl + ...) always take priority even when buttons/sliders have focus
+  if (mod && !e.altKey) {
+    if (isUndoKey) {
+      e.preventDefault();
+      if (e.shiftKey) handlers.onRedo();
+      else handlers.onUndo();
+      return true;
+    }
+    if (isRedoKey) {
       e.preventDefault();
       handlers.onRedo();
       return true;
