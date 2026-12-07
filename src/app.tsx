@@ -8,7 +8,6 @@ import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useSongs } from '@/hooks/use-songs';
 import { useWorkstation } from '@/hooks/use-workstation';
 import { bus } from '@/lib/bus';
-import { dawEngine } from '@/lib/daw/engine';
 import {
   editorId,
   editorPath,
@@ -34,6 +33,26 @@ import './styles/styles.css';
 
 const Editor = lazy(() => import('./pages/editor').then((m) => ({ default: m.Editor })));
 const Video = lazy(() => import('./pages/video').then((m) => ({ default: m.Video })));
+
+function teardownDawEngine(): void {
+  bus.release('daw');
+  void import('@/lib/daw/engine')
+    .then(({ dawEngine }) => {
+      dawEngine.stopTransport();
+      dawEngine.resetProject();
+    })
+    .catch((err) => {
+      console.warn('[app] Failed to tear down audio editor engine:', err);
+    });
+}
+
+function readHistoryDepth(): number {
+  if (typeof window === 'undefined') return 0;
+  const state = window.history.state as { appDepth?: unknown } | null;
+  return typeof state?.appDepth === 'number' && Number.isFinite(state.appDepth)
+    ? Math.max(0, state.appDepth)
+    : 0;
+}
 
 function readSongTarget(pathname: string): { creator: string; slug: string; songId?: string } | null {
   const creator = marketCreator(pathname);
@@ -95,6 +114,7 @@ export const App: React.FC = () => {
   const lastNonWorkstationRouteRef = useRef<Route>(
     route === 'editor' || route === 'video' || route === 'song' ? 'profile' : route,
   );
+  const appHistoryDepthRef = useRef<number>(readHistoryDepth());
 
   const editor = useWorkstation({
     kind: 'editing',
@@ -158,9 +178,7 @@ export const App: React.FC = () => {
   const prevRouteRef = useRef<Route>(route);
   useEffect(() => {
     if (prevRouteRef.current === 'editor' && route !== 'editor') {
-      dawEngine.stopTransport();
-      dawEngine.resetProject();
-      bus.release('daw');
+      teardownDawEngine();
     }
     prevRouteRef.current = route;
     if (route !== 'song') {
@@ -176,6 +194,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const handlePopState = () => {
+      const state = window.history.state as { appDepth?: unknown } | null;
+      appHistoryDepthRef.current =
+        typeof state?.appDepth === 'number' && Number.isFinite(state.appDepth)
+          ? Math.max(0, state.appDepth)
+          : Math.max(0, appHistoryDepthRef.current - 1);
       const next = parseRoute(window.location.pathname);
       setRoute(next);
       const edId = editorId(window.location.pathname);
@@ -232,6 +255,15 @@ export const App: React.FC = () => {
         const nextCreator = cachedProfile?.nickname?.trim() || nextActive.creator?.trim() || 'rawchunks';
         const nextSlug = nextActive.title?.trim() || nextActive.id;
 
+        if (
+          currentView &&
+          (currentView.songId === nextActive.id ||
+            (normalizeSlugKey(currentView.creator) === normalizeSlugKey(nextCreator) &&
+              normalizeSlugKey(currentView.slug) === normalizeSlugKey(nextSlug)))
+        ) {
+          return;
+        }
+
         const applySwitch = () => {
           setViewSong({ creator: nextCreator, slug: nextSlug, songId: nextActive.id });
           replaceSongUrl(nextCreator, nextSlug, nextActive.id);
@@ -259,16 +291,19 @@ export const App: React.FC = () => {
   }, []);
 
   const navigate = (nextRoute: Route, id?: string) => {
+    const previousRoute = routeRef.current;
     setRoute(nextRoute);
-    const path = nextRoute === 'profile' ? 'profile' : nextRoute;
+    const path = nextRoute === 'profile' ? 'workspace' : nextRoute;
     const url =
       nextRoute === 'editor' && id
         ? editorPath(id)
         : nextRoute === 'video' && id
           ? videoPath(id)
           : `/${path}`;
-    window.history.pushState(null, '', url);
-    if (nextRoute === 'market') {
+    const nextDepth = appHistoryDepthRef.current + 1;
+    appHistoryDepthRef.current = nextDepth;
+    window.history.pushState({ fromApp: true, appDepth: nextDepth }, '', url);
+    if (nextRoute === 'market' && previousRoute === 'market') {
       window.dispatchEvent(new PopStateEvent('popstate'));
     }
   };
@@ -291,16 +326,18 @@ export const App: React.FC = () => {
     return 'profile';
   };
 
+  const canNavigateBackInApp = (): boolean => appHistoryDepthRef.current > 0;
+
   const handleBackFromEditor = () => {
-    dawEngine.stopTransport();
-    dawEngine.resetProject();
-    bus.release('daw');
+    teardownDawEngine();
     editor.close();
+    setSongId(null);
     navigate(resolveWorkstationReturnRoute());
   };
 
   const handleBackFromVideo = () => {
     video.close();
+    setVideoSongId(null);
     navigate(resolveWorkstationReturnRoute());
   };
 
@@ -317,6 +354,10 @@ export const App: React.FC = () => {
             songSlug={viewSong.slug}
             songId={viewSong.songId}
             onBack={() => {
+              if (canNavigateBackInApp()) {
+                window.history.back();
+                return;
+              }
               const fallback = lastNonSongRouteRef.current;
               if (fallback && fallback !== 'song' && fallback !== 'editor' && fallback !== 'video') {
                 navigate(fallback);
@@ -326,7 +367,7 @@ export const App: React.FC = () => {
             }}
           />
         )}
-        {route === 'editor' && editor.song && !editor.song.metadata_cid && (
+        {route === 'editor' && editor.song && (!editor.song.metadata_cid || !readAddress) && (
           <Suspense
             fallback={
               <WorkstationStatus title="AUDIO EDITOR" label="Opening song…" onBack={handleBackFromEditor} />
@@ -335,7 +376,7 @@ export const App: React.FC = () => {
             <Editor song={editor.song} onBack={handleBackFromEditor} />
           </Suspense>
         )}
-        {route === 'editor' && (!editor.song || editor.song.metadata_cid) && (
+        {route === 'editor' && (!editor.song || (editor.song.metadata_cid && readAddress)) && (
           <WorkstationStatus
             title="AUDIO EDITOR"
             label="Opening song…"

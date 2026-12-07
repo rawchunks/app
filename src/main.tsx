@@ -38,10 +38,11 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
                 <App />
               </GateProvider>
               <Toaster
-                position="top-right"
+                position="bottom-center"
                 theme="dark"
-                offset={{ top: 'calc(var(--header-height) + 10px)', right: 12 }}
-                mobileOffset={{ top: 'calc(var(--header-height) + 8px)', right: 8, left: 8 }}
+                closeButton
+                offset={{ bottom: 64 }}
+                mobileOffset={{ bottom: 64, right: 8, left: 8 }}
                 toastOptions={{
                   style: {
                     background: 'var(--surface)',
