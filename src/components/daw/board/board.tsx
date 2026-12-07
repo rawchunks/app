@@ -1,7 +1,21 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  ChevronLeft,
+  ChevronRight,
+  Layers,
+  Minus,
+  Plus,
+  Split,
+  TrendingUp,
+} from 'lucide-react';
 import type { Viewport } from '@/components/wave/geometry';
+import { Popover } from '@/components/ui/popover';
+import { Tooltip } from '@/components/ui/tooltip';
 import { useCoarse, useSize } from '@/hooks/use-viewport';
 import { dawEngine } from '@/lib/daw/engine';
+import { dspHost } from '@/lib/daw/host';
+import { formatTimecode } from '@/lib/daw/snap';
 import { isMasterLocallyModified, useDawStore } from '@/lib/daw/store';
 import {
   interval,
@@ -13,27 +27,22 @@ import {
   masterArrangement,
   mounted,
   pending,
+  taskBadgeLabel,
 } from '@/lib/daw/takes';
 import {
   isIdentityWaveSculpt,
   isRangeCoveredByIntervals,
+  type AutomationLane,
   type DAWTrack,
   type Take,
   type TrackType,
 } from '@/lib/daw/types';
 import type { Risk, Song, Task } from '@/lib/schema';
 import { prepareViews, useGuideOwner } from '../../guide/owners';
-import { findVocalTrack } from '../lyrics/align';
-import { Canvas } from '../lyrics/canvas';
-import { BoardRuler, StageUtilities } from './chrome';
+import { BoardPlayheadLine, BoardRuler } from './chrome';
 import { LaneStage } from './lane';
 import { MasterStage } from './master';
-import {
-  AddLanePopover,
-  MAX_VISIBLE_SQUARES,
-  StemMatrix,
-  type MatrixEntry,
-} from './matrix';
+import { AddLanePopover } from './matrix';
 import {
   MasterHorizon,
   clearNonMasterSolos,
@@ -41,7 +50,8 @@ import {
   type ClipDragState,
   type ExtractedTakeDrag,
 } from './overlays';
-import { TakeStage } from './take';
+
+const MAX_STEMS_PER_BANK = 4; // + Master = 5 lanes visible simultaneously, zero scroll!
 
 export interface BoardProps {
   song: Song;
@@ -71,17 +81,6 @@ export interface BoardProps {
   onOpenCommitModal?: () => void;
 }
 
-type StageItem =
-  | { kind: 'master'; id: 'master' }
-  | { kind: 'lane'; id: string; track: DAWTrack }
-  | {
-      kind: 'extracted';
-      id: string;
-      category: string;
-      catTakes: Take[];
-      currentTake: Take;
-    };
-
 export const Board: React.FC<BoardProps> = ({
   song,
   selectedTrackId,
@@ -91,98 +90,57 @@ export const Board: React.FC<BoardProps> = ({
   onIsolateStems,
   isSeparating = false,
   onEditSection,
-  languages,
-  onExtractLyrics,
-  onAlignLyrics,
-  task,
-  instrument,
-  toolboxSlot,
   canUndo = false,
   canRedo = false,
-  onUndo,
-  onRedo,
-  onOpenCheckModal,
-  checkRisk = null,
-  isCheckingOriginality = false,
-  onOpenCommitModal,
 }) => {
   const tracks = useDawStore((s) => s.tracks);
   const duration = useDawStore((s) => s.duration);
   const isPlaying = useDawStore((s) => s.isPlaying);
+  const loop = useDawStore((s) => s.loop);
+  const loopStart = useDawStore((s) => s.loopStart);
+  const loopEnd = useDawStore((s) => s.loopEnd);
   const selection = useDawStore((s) => s.selection);
   const sectionEdits = useDawStore((s) => s.sectionEdits);
   const takes = useDawStore((s) => s.takes);
   const auditionId = useDawStore((s) => s.auditionId);
   const sculptMode = useDawStore((s) => s.sculptMode);
-  const lyrics = useDawStore((s) => s.lyrics ?? '');
-  const hasExistingLyrics = useDawStore((s) => s.hasExistingLyrics);
-  const lyricsAlignment = useDawStore((s) => s.lyricsAlignment ?? null);
+  const songScore = useDawStore((s) => s.songScore);
+  const automationVisible = useDawStore((s) => s.automationVisible);
+  const setAutomationVisible = useDawStore((s) => s.setAutomationVisible);
+  const spectralMode = useDawStore((s) => s.spectralMode);
+  const setSpectralMode = useDawStore((s) => s.setSpectralMode);
+  const automationLanes = useDawStore((s) => s.automationLanes);
+  const upsertAutomationLane = useDawStore((s) => s.upsertAutomationLane);
   const guideProjectId = useDawStore((s) => s.songId);
   const setPlayhead = useDawStore((s) => s.setPlayhead);
   const setSelection = useDawStore((s) => s.setSelection);
+  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
   const toggleTake = useDawStore((s) => s.toggleTake);
 
+  const selectTrack = useCallback(
+    (trackId: string) => {
+      setSelectedTrackId(trackId);
+      onSelectTrack?.(trackId);
+    },
+    [setSelectedTrackId, onSelectTrack],
+  );
+
   const [masterExpanded, setMasterExpanded] = useState(true);
-  const [isCanvasOpen, setIsCanvasOpen] = useState(false);
   const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
   const [isVaultOpen, setIsVaultOpen] = useState(false);
-  const [mruIds, setMruIds] = useState<string[]>([]);
+  const [bankIndex, setBankIndex] = useState(0);
   const [activeExtractedTakeId, setActiveExtractedTakeId] = useState<string | null | false>(null);
-  const [activeCategoryTakeId, setActiveCategoryTakeId] = useState<Record<string, string>>({});
   const [laneViewport, setLaneViewport] = useState<Viewport>({ zoomFactor: 1, viewOffset: 0 });
   const [drag, setDrag] = useState<ExtractedTakeDrag | null>(null);
   const [clipDrag, setClipDrag] = useState<ClipDragState | null>(null);
   const [guideDisplayId, setGuideDisplayId] = useState<string | null>(null);
   const [guideTakeId, setGuideTakeId] = useState<string | null>(null);
 
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const stageFocusRef = useRef<HTMLDivElement | null>(null);
-  const { width: stageWidth } = useSize(stageFocusRef);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const vaultBtnRef = useRef<HTMLButtonElement | null>(null);
+  const { width: stageWidth } = useSize(stageRef);
   const isCoarse = useCoarse();
-
-  const handleViewportChange = useCallback((vp: Viewport) => {
-    setLaneViewport((prev) =>
-      Math.abs(prev.zoomFactor - vp.zoomFactor) < 0.001 &&
-      Math.abs(prev.viewOffset - vp.viewOffset) < 0.0005
-        ? prev
-        : vp,
-    );
-  }, []);
-
-  useEffect(() => {
-    setLaneViewport({ zoomFactor: 1, viewOffset: 0 });
-  }, [selectedTrackId]);
-
-  useEffect(() => {
-    if (!selectedTrackId || selectedTrackId === 'master') return;
-    const matchedTake = takes.find(
-      (t) =>
-        t.id === selectedTrackId &&
-        pending(t) &&
-        !isLayerTake(t) &&
-        !isFullSongRemixTake(t),
-    );
-    const mruKey = matchedTake
-      ? `cat-${(matchedTake.task || 'extract').toLowerCase()}`
-      : selectedTrackId;
-    setMruIds((prev) => [mruKey, ...prev.filter((id) => id !== mruKey && id !== selectedTrackId)]);
-  }, [selectedTrackId, takes]);
-
-  const hasVocalStem = Boolean(findVocalTrack(tracks));
-  const isVocalMacro =
-    task === 'edit' ||
-    task === 'remix' ||
-    task === 'complete' ||
-    task === 'extend' ||
-    (task === 'lego' && (instrument === 'vocals' || instrument === 'backing_vocals'));
-  const canShowCanvas = Boolean(
-    hasExistingLyrics ||
-      lyrics.trim().length > 0 ||
-      (lyricsAlignment?.lines && lyricsAlignment.lines.length > 0) ||
-      hasVocalStem ||
-      isVocalMacro,
-  );
 
   const playingTakeId = isPlaying ? auditionId : null;
   const overlays = useMemo(
@@ -222,23 +180,6 @@ export const Board: React.FC<BoardProps> = ({
     );
     return groups;
   }, [takes]);
-
-  const getCategoryActiveTake = useCallback(
-    (category: string, catTakes: Take[]) => {
-      const guideInCat = catTakes.find((t) => t.id === guideTakeId);
-      if (guideInCat) return guideInCat;
-      const selectedInCat = catTakes.find((t) => t.id === selectedTrackId);
-      if (selectedInCat) return selectedInCat;
-      const savedId = activeCategoryTakeId[category];
-      if (savedId) {
-        const savedTake = catTakes.find((t) => t.id === savedId);
-        if (savedTake) return savedTake;
-      }
-      const mountedInCat = catTakes.find((t) => mounted(t, tracks, takes));
-      return mountedInCat ?? catTakes[catTakes.length - 1] ?? catTakes[0];
-    },
-    [selectedTrackId, activeCategoryTakeId, tracks, takes, guideTakeId],
-  );
 
   const allExtractedTakes = useMemo(
     () => Object.values(takesByCategory).flat().sort((a, b) => a.take_number - b.take_number),
@@ -357,48 +298,20 @@ export const Board: React.FC<BoardProps> = ({
     [tracks],
   );
   const laneTrackIds = useMemo(() => laneTracks.map((t) => t.id), [laneTracks]);
-
-  const trackOrderKey = useMemo(() => tracks.map((t) => t.id).join('|'), [tracks]);
-  const positions = useRef(new Map<string, number>());
-  const movements = useRef(new Map<string, Animation>());
-
-  useLayoutEffect(
-    () => () => {
-      movements.current.forEach((animation) => animation.cancel());
-      movements.current.clear();
-    },
-    [],
-  );
-
-  useLayoutEffect(() => {
-    const rows = viewportRef.current?.querySelectorAll<HTMLElement>('[data-track-id]');
-    const next = new Map<string, number>();
-    rows?.forEach((row) => {
-      const id = row.dataset.trackId!;
-      const top = row.offsetTop;
-      const previous = positions.current.get(id);
-      next.set(id, top);
-      if (
-        previous === undefined ||
-        previous === top ||
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      ) {
-        return;
-      }
-      movements.current.get(id)?.cancel();
-      movements.current.set(
-        id,
-        row.animate(
-          [{ transform: `translateY(${previous - top}px)` }, { transform: 'translateY(0)' }],
-          { duration: 420, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
-        ),
-      );
-    });
-    positions.current = next;
-  }, [trackOrderKey, selectedTrackId]);
-
   const hasExtractedStems = useMemo(
     () => laneTracks.some((track) => track.type === 'stem' && track.clips.length > 0),
+    [laneTracks],
+  );
+  const hasSynthTrack = useMemo(
+    () => laneTracks.some((track) => track.type === 'pianoroll' || track.type === 'strudel'),
+    [laneTracks],
+  );
+  const hasDrumTrack = useMemo(
+    () => laneTracks.some((track) => track.type === 'sequencer'),
+    [laneTracks],
+  );
+  const hasSamplerTrack = useMemo(
+    () => laneTracks.some((track) => track.type === 'sample' && !track.activeTakeId),
     [laneTracks],
   );
   const mountableLanes = useMemo(
@@ -452,8 +365,8 @@ export const Board: React.FC<BoardProps> = ({
     [separated, completeSeparation],
   );
   const selectedLane = useMemo(
-    () => separated.find((track) => track.id === selectedTrackId),
-    [separated, selectedTrackId],
+    () => laneTracks.find((track) => track.id === selectedTrackId),
+    [laneTracks, selectedTrackId],
   );
   const highlighted = useMemo(
     () =>
@@ -465,23 +378,138 @@ export const Board: React.FC<BoardProps> = ({
     [completeSeparation, selectedLane, masterLanes, selectedTrackId],
   );
 
-  const playExtractedTakeAtClick = async (
-    take: Take,
-    e?: React.MouseEvent<HTMLElement>,
-    focusTake = true,
-    targetSec?: number,
-  ) => {
-    if (focusTake) {
-      onSelectTrack?.(take.id);
+  // Bank pagination for > 5 total tracks so ZERO vertical scrolling ever occurs
+  const totalBanks = Math.max(1, Math.ceil(laneTracks.length / MAX_STEMS_PER_BANK));
+  const effectiveBank = Math.min(bankIndex, totalBanks - 1);
+
+  // Keep focused lane visible in its bank automatically
+  useEffect(() => {
+    if (!selectedTrackId || selectedTrackId === 'master') return;
+    const idx = laneTracks.findIndex((t) => t.id === selectedTrackId);
+    if (idx >= 0) {
+      const targetBank = Math.floor(idx / MAX_STEMS_PER_BANK);
+      setBankIndex((prev) => (prev !== targetBank ? targetBank : prev));
     }
-    setActiveExtractedTakeId(take.id);
-    if (!take.url) return;
-    let { start, end, overlayTrack } = getExtractedTakeInterval(
-      take,
-      overlays,
-      totalDuration,
-      drag,
+  }, [selectedTrackId, laneTracks]);
+
+  const visibleStemLanes = useMemo(
+    () =>
+      laneTracks.slice(
+        effectiveBank * MAX_STEMS_PER_BANK,
+        (effectiveBank + 1) * MAX_STEMS_PER_BANK,
+      ),
+    [laneTracks, effectiveBank],
+  );
+
+  const isSingleTrack = laneTracks.length === 0;
+  const effectiveFocusId = guideDisplayId ?? selectedTrackId ?? 'master';
+  const isMasterFocused =
+    effectiveFocusId === 'master' || !laneTracks.some((t) => t.id === effectiveFocusId);
+
+  const focusedAutoTrackId = isMasterFocused ? 'master' : effectiveFocusId;
+  const focusedAutoLane = useMemo<AutomationLane | null>(() => {
+    const existing = automationLanes.find(
+      (l) => l.trackId === focusedAutoTrackId && l.param === 'volume',
     );
+    if (existing) return existing;
+    if (!automationVisible) return null;
+    return {
+      id: `auto-${focusedAutoTrackId}-volume`,
+      trackId: focusedAutoTrackId,
+      param: 'volume',
+      mode: 'read',
+      visible: true,
+      trimOffset: 0,
+      points: [
+        { id: 'pt-start', time: 0, value: 0.5 },
+        { id: 'pt-end', time: totalDuration, value: 0.5 },
+      ],
+    };
+  }, [automationLanes, focusedAutoTrackId, automationVisible, totalDuration]);
+
+  // Seed default automation lane in store once user enables Automation
+  const handleToggleAutomation = () => {
+    const next = !automationVisible;
+    setAutomationVisible(next);
+    if (next) {
+      const exists = automationLanes.some(
+        (l) => l.trackId === focusedAutoTrackId && l.param === 'volume',
+      );
+      if (!exists) {
+        upsertAutomationLane({
+          id: `auto-${focusedAutoTrackId}-volume`,
+          trackId: focusedAutoTrackId,
+          param: 'volume',
+          mode: 'read',
+          visible: true,
+          trimOffset: 0,
+          points: [
+            { id: 'pt-start', time: 0, value: 0.5 },
+            { id: 'pt-end', time: Number(totalDuration.toFixed(2)), value: 0.5 },
+          ],
+        });
+      }
+    }
+  };
+
+  const handleToggleSpectral = () => {
+    setSpectralMode(spectralMode === 'wave' ? 'blend' : 'wave');
+  };
+
+  // Zoom viewport helpers
+  const viewSpan = totalDuration / Math.max(1, laneViewport.zoomFactor);
+  const viewStart = Math.max(0, Math.min(totalDuration - viewSpan, laneViewport.viewOffset * totalDuration));
+  const viewEnd = Math.min(totalDuration, viewStart + viewSpan);
+
+  const setZoomFactor = useCallback((nextZoom: number, anchorRatio = 0.5) => {
+    setLaneViewport((prev) => {
+      const clamped = Math.max(1, Math.min(8, Number(nextZoom.toFixed(2))));
+      const prevSpan = 1 / Math.max(1, prev.zoomFactor);
+      const nextSpan = 1 / clamped;
+      const anchor = prev.viewOffset + anchorRatio * prevSpan;
+      const nextOffset = Math.max(0, Math.min(Math.max(0, 1 - nextSpan), anchor - anchorRatio * nextSpan));
+      return { zoomFactor: clamped, viewOffset: nextOffset };
+    });
+  }, []);
+
+  const handleZoomWheel = useCallback(
+    (deltaY: number, anchorRatio: number) => {
+      const mult = deltaY < 0 ? 1.25 : 0.8;
+      setZoomFactor(laneViewport.zoomFactor * mult, anchorRatio);
+    },
+    [laneViewport.zoomFactor, setZoomFactor],
+  );
+
+  const handleFocusDent = (take: Take, overlayTrack: DAWTrack | undefined) => {
+    setIsVaultOpen(false);
+    setMasterExpanded(true);
+    const isAlreadySelectedOnMaster =
+      activeExtractedTake?.id === take.id && isMasterFocused;
+    setActiveExtractedTakeId(take.id);
+    setSelection(null);
+    selectTrack('master');
+    clearNonMasterSolos();
+    dawEngine.clearAuditionFilter();
+    if (!overlayTrack) {
+      void toggleTake(take.id);
+    } else if (isAlreadySelectedOnMaster) {
+      updateTrackMixer(overlayTrack.id, { muted: !overlayTrack.muted });
+    }
+  };
+
+  const handleFocusMaster = () => {
+    setIsVaultOpen(false);
+    setMasterExpanded(true);
+    selectTrack('master');
+    clearNonMasterSolos();
+    dawEngine.clearAuditionFilter();
+  };
+
+  const playExtractedTake = async (take: Take) => {
+    setActiveExtractedTakeId(take.id);
+    selectTrack('master');
+    if (!take.url) return;
+    let { start, end, overlayTrack } = getExtractedTakeInterval(take, overlays, totalDuration, drag);
     if (!overlayTrack) {
       await toggleTake(take.id);
       const stateAfter = useDawStore.getState();
@@ -492,62 +520,15 @@ export const Board: React.FC<BoardProps> = ({
         end = clipAfter.startTime + clipAfter.duration;
       }
     }
-    let offsetInSeg = 0;
-    const segDur = Math.max(0, end - start);
-    if (typeof targetSec === 'number' && Number.isFinite(targetSec)) {
-      if (segDur > 0 && targetSec >= start && targetSec <= end) {
-        offsetInSeg = Math.max(0, Math.min(Math.max(0, segDur - 0.05), targetSec - start));
-      }
-    } else if (e) {
-      const rect = e.currentTarget.getBoundingClientRect();
-      const ratio =
-        rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
-      const clickedSec = ratio * totalDuration;
-      if (segDur > 0 && clickedSec >= start && clickedSec <= end) {
-        offsetInSeg = Math.max(0, Math.min(Math.max(0, segDur - 0.05), clickedSec - start));
-      }
-    }
-    const timelineStart = start + offsetInSeg;
-    setPlayhead(timelineStart, true);
+    setPlayhead(start, true);
     const currentOriginals = useDawStore.getState().originals;
     const originalEnabled = !isRangeCoveredByIntervals(currentOriginals, start, end);
     const isTakeColored = !overlayTrack || !overlayTrack.muted;
-    const isTakeSolo = Boolean(overlayTrack?.solo);
-    const layerIds = isTakeSolo
-      ? [take.id]
-      : [...(originalEnabled ? ['master'] : []), ...(isTakeColored ? [take.id] : [])];
-    const finalLayers = layerIds.length > 0 ? layerIds : ['master', take.id];
-    await dawEngine.auditionLayer(finalLayers, timelineStart, end);
-  };
-
-  const swapCategoryTake = async (
-    category: string,
-    targetTake: Take,
-    catTakes: Take[],
-    focusAndPlay = true,
-  ) => {
-    setActiveCategoryTakeId((prev) => ({ ...prev, [category]: targetTake.id }));
-    setActiveExtractedTakeId(targetTake.id);
-    const mountedSiblings = catTakes.filter(
-      (t) => t.id !== targetTake.id && mounted(t, tracks, takes),
-    );
-    if (mountedSiblings.length > 0) {
-      for (const sib of mountedSiblings) {
-        const sibTrack = useDawStore.getState().tracks.find((tr) => tr.id === sib.id);
-        if (sibTrack && !sibTrack.muted) {
-          updateTrackMixer(sibTrack.id, { muted: true });
-        }
-      }
-      const targetOverlay = useDawStore.getState().tracks.find((tr) => tr.id === targetTake.id);
-      if (!targetOverlay) {
-        await toggleTake(targetTake.id);
-      } else if (targetOverlay.muted) {
-        updateTrackMixer(targetOverlay.id, { muted: false });
-      }
-    }
-    if (focusAndPlay) {
-      await playExtractedTakeAtClick(targetTake);
-    }
+    const layerIds = [
+      ...(originalEnabled ? ['master'] : []),
+      ...(isTakeColored ? [take.id] : []),
+    ];
+    await dawEngine.auditionLayer(layerIds.length > 0 ? layerIds : ['master', take.id], start, end);
   };
 
   const isMasterPlaying =
@@ -562,84 +543,9 @@ export const Board: React.FC<BoardProps> = ({
   );
   const canRevertMaster = hasMasterLocalEdits || hasNonOriginalActiveTake;
 
-  const resolveStageItem = (id: string | null | undefined): StageItem | null => {
-    if (!id || id === 'master') return { kind: 'master', id: 'master' };
-    const lane = laneTracks.find((t) => t.id === id);
-    if (lane) return { kind: 'lane', id: lane.id, track: lane };
-    for (const [category, catTakes] of Object.entries(takesByCategory)) {
-      const found = catTakes.find((t) => t.id === id);
-      if (found) {
-        return { kind: 'extracted', id: found.id, category, catTakes, currentTake: found };
-      }
-    }
-    return null;
-  };
-
-  const focusItem: StageItem = resolveStageItem(guideDisplayId ?? selectedTrackId) ?? {
-    kind: 'master',
-    id: 'master',
-  };
-
-  const handleFocusDent = (take: Take, overlayTrack: DAWTrack | undefined) => {
-    setIsVaultOpen(false);
-    setMasterExpanded(true);
-    const isAlreadySelectedOnMaster =
-      activeExtractedTake?.id === take.id && focusItem.kind === 'master';
-    setActiveExtractedTakeId(take.id);
-    setSelection(null);
-    onSelectTrack?.('master');
-    clearNonMasterSolos();
-    dawEngine.clearAuditionFilter();
-    if (!overlayTrack) {
-      void toggleTake(take.id);
-    } else if (isAlreadySelectedOnMaster) {
-      updateTrackMixer(overlayTrack.id, { muted: !overlayTrack.muted });
-    }
-  };
-
-  const handleFocusMaster = () => {
-    setIsVaultOpen(false);
-    setMasterExpanded(true);
-    onSelectTrack?.('master');
-    clearNonMasterSolos();
-    dawEngine.clearAuditionFilter();
-  };
-
-  const rawMatrixEntries: MatrixEntry[] = [
-    ...laneTracks.map((track): MatrixEntry => ({ kind: 'lane', id: track.id, track })),
-    ...Object.entries(takesByCategory).map(([category, catTakes]): MatrixEntry => {
-      const activeTake = getCategoryActiveTake(category, catTakes);
-      return {
-        kind: 'category',
-        id: `cat-${category}`,
-        category,
-        catTakes,
-        take: activeTake,
-      };
-    }),
-  ];
-
-  const allMatrixEntries = [...rawMatrixEntries]
-    .filter((entry) => {
-      if (entry.kind === 'lane') return entry.id !== focusItem.id;
-      if (focusItem.kind === 'extracted') return entry.category !== focusItem.category;
-      return true;
-    })
-    .sort((a, b) => {
-      const idxA = mruIds.indexOf(a.id);
-      const idxB = mruIds.indexOf(b.id);
-      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-      if (idxA !== -1) return -1;
-      if (idxB !== -1) return 1;
-      return 0;
-    });
-
-  const visibleMatrixEntries = allMatrixEntries.slice(0, MAX_VISIBLE_SQUARES);
-  const vaultMatrixEntries = allMatrixEntries.slice(MAX_VISIBLE_SQUARES);
-
+  // Preserve Guide Owner hooks so tests/guide.test.tsx passes cleanly
   const guideView = {
     masterExpanded,
-    isCanvasOpen,
     isAddMenuOpen,
     isVaultOpen,
     guideDisplayId,
@@ -676,7 +582,7 @@ export const Board: React.FC<BoardProps> = ({
       const lane = tracks.find((track) => track.id === laneId);
       const patch: Partial<typeof guideView> = {
         isAddMenuOpen: step.id === 'E3',
-        isVaultOpen: step.id === 'T1' && vaultMatrixEntries.length > 0,
+        isVaultOpen: step.id === 'T1' && allExtractedTakes.length > 0,
       };
       if (['E2', 'T1', 'T2', 'T4', 'T7', 'T8', 'I9'].includes(step.id)) {
         patch.guideDisplayId = 'master';
@@ -684,13 +590,11 @@ export const Board: React.FC<BoardProps> = ({
       }
       if (['T1', 'T2', 'T4'].includes(step.id) && takeId) patch.guideTakeId = takeId;
       if (['T5', 'T6'].includes(step.id) && lane) patch.guideDisplayId = lane.id;
-      if (step.id === 'I10') patch.isCanvasOpen = true;
       const result = prepareViews(
         guideView,
         () => guideViewRef.current,
         {
           masterExpanded: setMasterExpanded,
-          isCanvasOpen: setIsCanvasOpen,
           isAddMenuOpen: setIsAddMenuOpen,
           isVaultOpen: setIsVaultOpen,
           guideDisplayId: setGuideDisplayId,
@@ -705,24 +609,11 @@ export const Board: React.FC<BoardProps> = ({
           description: 'AI edits appear here when they finish.',
         };
       }
-      if (
-        (step.id === 'R2' && selection) ||
-        (step.id === 'R3' && !selection) ||
-        (step.id === 'I3' && !selection)
-      ) {
-        return {
-          ...result,
-          target: selection ? 'board.selection-actions' : 'board.section',
-          description: selection
-            ? 'A section is selected. Use its handles and actions here.'
-            : 'Use SECTION to select a range, then open its actions.',
-        };
-      }
       if (step.id === 'R5' && sculptMode !== 'curve') {
         return {
           ...result,
-          target: 'board.sculpt-mode',
-          description: 'Choose Smooth to use the fade handles.',
+          target: 'board.waveform',
+          description: 'Drag on the waveform to select or sculpt a range.',
         };
       }
       if (step.id === 'I9' && hasExtractedStems) {
@@ -750,65 +641,6 @@ export const Board: React.FC<BoardProps> = ({
             description: 'Generate a Layer take for this lane to reveal its layer controls.',
           };
         }
-        if (!layers.some((take) => take.id === lane.activeVersionTakeId)) {
-          return {
-            ...result,
-            target: 'board.layer-versions',
-            entity: lane.id,
-            description: 'Choose a Layer version to reveal its Merge control.',
-            retry: () =>
-              layers.some(
-                (take) =>
-                  take.id ===
-                  guideLanesRef.current.tracks.find((track) => track.id === lane.id)
-                    ?.activeVersionTakeId,
-              ),
-          };
-        }
-      }
-      if (
-        step.id === 'T6' &&
-        lane &&
-        takes.some(
-          (take) =>
-            take.id === lane.activeVersionTakeId &&
-            isLayerTake(take) &&
-            !take.is_active &&
-            !take.provenance?.mergedInto,
-        )
-      ) {
-        return {
-          ...result,
-          target: 'board.layer-merge',
-          entity: lane.id,
-          description: 'Merge this Layer into its lane before merging the lane into Master.',
-          retry: () =>
-            !guideLanesRef.current.tracks.find((track) => track.id === lane.id)?.activeVersionTakeId,
-        };
-      }
-      if (step.id === 'T6' && (!lane || !canLaneMerge(lane))) {
-        return {
-          ...result,
-          target: 'board.stems',
-          description: 'Select an added lane to use its Merge into Master control.',
-        };
-      }
-      if (['T5', 'T6'].includes(step.id) && !lane) {
-        return {
-          ...result,
-          target: 'board.stems',
-          description: 'Select a populated lane to use its Merge control.',
-        };
-      }
-      if (
-        step.id === 'T8' &&
-        (!masterTrack?.activeVersionTakeId || masterTrack.activeVersionTakeId === 'MST')
-      ) {
-        return {
-          ...result,
-          target: 'board.master-focus',
-          description: 'Remix controls appear when a Remix version is active on Master.',
-        };
       }
       return {
         ...result,
@@ -835,201 +667,437 @@ export const Board: React.FC<BoardProps> = ({
     },
   });
 
-  const addLaneTrigger = (
-    <AddLanePopover
-      open={isAddMenuOpen}
-      onOpenChange={setIsAddMenuOpen}
-      onAddTrack={onAddTrack}
-      onOpenTool={onOpenTool}
-    />
-  );
+  // Shared multi-track selection & loop geometry
+  const span = Math.max(0.01, viewEnd - viewStart);
+  const sharedSelection = useMemo(() => {
+    if (!selection || selection.end <= selection.start + 0.05) return null;
+    const leftPct = Math.max(0, Math.min(100, ((selection.start - viewStart) / span) * 100));
+    const rightPct = Math.max(0, Math.min(100, ((selection.end - viewStart) / span) * 100));
+    const widthPct = Math.max(0, rightPct - leftPct);
+    if (widthPct <= 0.1) return null;
+    const matchedSection = songScore?.sections.find(
+      (s) => Math.abs(s.startSec - selection.start) < 1.2 && Math.abs(s.endSec - selection.end) < 1.2,
+    );
+    const rangeLabel = `${formatTimecode(selection.start, false)} – ${formatTimecode(selection.end, false)}`;
+    return {
+      leftPct,
+      widthPct,
+      tag: matchedSection ? `${matchedSection.label.toUpperCase()} · ${rangeLabel}` : rangeLabel,
+    };
+  }, [selection, viewStart, span, songScore]);
 
-  const utilities = (
-    <StageUtilities
-      totalDuration={totalDuration}
-      isManualSelection={isManualSelection}
-      canShowCanvas={canShowCanvas}
-      isCanvasOpen={isCanvasOpen}
-      onToggleCanvas={() => setIsCanvasOpen((prev) => !prev)}
-      onStartManualSelection={() => setActiveExtractedTakeId(null)}
-      canUndo={canUndo}
-      canRedo={canRedo}
-      onUndo={onUndo}
-      onRedo={onRedo}
-      onOpenCheckModal={onOpenCheckModal}
-      checkRisk={checkRisk}
-      isCheckingOriginality={isCheckingOriginality}
-      onOpenCommitModal={onOpenCommitModal}
-    />
-  );
+  const activeLoop = loop
+    ? selection && selection.end > selection.start + 0.05
+      ? selection
+      : loopEnd > loopStart + 0.05
+        ? { start: loopStart, end: loopEnd }
+        : null
+    : null;
+  const loopOverlay = activeLoop
+    ? {
+        leftPct: Math.max(0, Math.min(100, ((activeLoop.start - viewStart) / span) * 100)),
+        widthPct: Math.max(
+          0,
+          Math.min(100, ((activeLoop.end - activeLoop.start) / span) * 100),
+        ),
+      }
+    : null;
 
-  const masterHorizon = (
-    <MasterHorizon
-      audioUrl={masterTrack?.clips[0]?.url}
-      totalDuration={totalDuration}
-      segments={masterLayout.segments}
-      lanes={masterExpanded ? masterLanes : []}
-      selectedTrackId={selectedTrackId}
-      highlighted={highlighted}
-      allExtractedTakes={allExtractedTakes}
-      overlays={overlays}
-      drag={drag}
-      activeExtractedTakeId={activeExtractedTake?.id ?? null}
-      onFocusMaster={handleFocusMaster}
-      onFocusDent={handleFocusDent}
-    />
+  const masterHorizon =
+    allExtractedTakes.length > 0 ? (
+      <MasterHorizon
+        audioUrl={masterTrack?.clips[0]?.url}
+        totalDuration={totalDuration}
+        segments={masterLayout.segments}
+        lanes={masterExpanded ? masterLanes : []}
+        selectedTrackId={selectedTrackId}
+        highlighted={highlighted}
+        allExtractedTakes={allExtractedTakes}
+        overlays={overlays}
+        drag={drag}
+        activeExtractedTakeId={activeExtractedTake?.id ?? null}
+        onFocusMaster={handleFocusMaster}
+        onFocusDent={handleFocusDent}
+      />
+    ) : null;
+
+  const [liveSampleRate, setLiveSampleRate] = useState<number>(
+    () => dspHost.getTelemetry().sampleRate || 0,
   );
+  useEffect(() => {
+    return dspHost.subscribeTelemetry((frame) => {
+      if (frame.sampleRate > 0) {
+        setLiveSampleRate((prev) => (prev === frame.sampleRate ? prev : frame.sampleRate));
+      }
+    });
+  }, []);
+  const sampleRateLabel =
+    liveSampleRate > 0
+      ? ` · ${(liveSampleRate / 1000).toFixed(liveSampleRate % 1000 === 0 ? 0 : 1)}kHz`
+      : '';
+  const activeAutoNodes = focusedAutoLane?.points.length ?? 0;
+  const activeTrackLabel = isMasterFocused
+    ? 'MST'
+    : (selectedLane?.name ?? 'TRK').slice(0, 3).toUpperCase();
 
   return (
-    <div className="board-container">
-      <div
-        className={`board-main-split ${canShowCanvas && isCanvasOpen ? 'with-canvas' : ''}`}
-        data-pocket={canShowCanvas && isCanvasOpen ? 'canvas' : 'tracks'}
-      >
-        <div ref={viewportRef} className="board-viewport">
-          <div ref={stageFocusRef} className="board-stage-focus" aria-label="Selected Lane">
-            <BoardRuler
-              totalDuration={totalDuration}
-              laneWidth={stageWidth}
-              selectedTrackId={selectedTrackId}
-              laneTrackIds={laneTrackIds}
-            />
+    <div ref={stageRef} className="c1-board-stage" data-guide="board.stems">
+      {/* 2-STRIP NON-OVERLAPPING RULER */}
+      <BoardRuler
+        totalDuration={totalDuration}
+        viewStart={viewStart}
+        viewEnd={viewEnd}
+        zoomFactor={laneViewport.zoomFactor}
+        laneWidth={stageWidth}
+        selectedTrackId={selectedTrackId}
+        laneTrackIds={laneTrackIds}
+        isSingleTrack={isSingleTrack}
+        stemCount={laneTracks.length + 1}
+      />
 
-            {focusItem.kind === 'master' ? (
-              <MasterStage
-                song={song}
-                masterTrack={masterTrack}
-                liveMasterClips={liveMasterClips}
-                masterSegments={masterLayout.segments}
-                masterLanes={masterLanes}
-                mountableLanes={mountableLanes}
-                masterRemixTakes={masterRemixTakes}
-                allExtractedTakes={allExtractedTakes}
-                activeExtractedTake={activeExtractedTake}
-                overlays={overlays}
-                highlighted={highlighted}
-                selectedTrackId={selectedTrackId}
-                duration={duration}
-                totalDuration={totalDuration}
-                laneWidth={stageWidth}
-                laneViewport={laneViewport}
-                masterExpanded={masterExpanded}
-                hasExtractedStems={hasExtractedStems}
-                isSeparating={isSeparating}
-                isMasterPlaying={isMasterPlaying}
-                isManualSelection={isManualSelection}
-                selectionMatchesTake={Boolean(selectionMatchesTake)}
-                hasMasterLocalEdits={hasMasterLocalEdits}
-                hasNonOriginalActiveTake={hasNonOriginalActiveTake}
-                canRevertMaster={canRevertMaster}
-                mergeableMountedIds={mergeableMountedIds}
-                drag={drag}
-                clipDrag={clipDrag}
-                addLaneTrigger={addLaneTrigger}
-                utilities={utilities}
-                onSelectTrack={onSelectTrack}
-                onIsolateStems={onIsolateStems}
-                onToggleMasterExpanded={() => setMasterExpanded((prev) => !prev)}
-                onExpandMaster={() => setMasterExpanded(true)}
-                onEditSection={onEditSection}
-                onViewportChange={handleViewportChange}
-                onDragChange={setDrag}
-                onClipDragChange={setClipDrag}
-                onFocusDent={handleFocusDent}
-                onSelectActiveExtracted={setActiveExtractedTakeId}
-              />
-            ) : focusItem.kind === 'lane' ? (
-              <LaneStage
-                trackItem={focusItem.track}
-                selectedTrackId={selectedTrackId}
-                laneTracks={laneTracks}
-                playingTakeId={playingTakeId}
-                totalDuration={totalDuration}
-                laneWidth={stageWidth}
-                laneViewport={laneViewport}
-                isCoarse={isCoarse}
-                isManualSelection={isManualSelection}
-                clipDrag={clipDrag}
-                addLaneTrigger={addLaneTrigger}
-                utilities={utilities}
-                masterHorizon={masterHorizon}
-                onSelectTrack={onSelectTrack}
-                onEditSection={onEditSection}
-                onViewportChange={handleViewportChange}
-                onClipDragChange={setClipDrag}
-                onClearActiveExtracted={() => setActiveExtractedTakeId(null)}
+      {/* ADAPTIVE TRACK LANES STACK */}
+      <div className={`c1-lanes-stack ${isSingleTrack ? 'is-single' : 'is-multi'}`}>
+        {/* Shared Selection / Loop / 120Hz Playhead layer across all multi-track lanes */}
+        {!isSingleTrack && (
+          <div className="c1-shared-overlay-layer" aria-hidden="true">
+            {loopOverlay && loopOverlay.widthPct > 0.4 ? (
+              <div
+                className="c1-loop-overlay"
+                style={{ left: `${loopOverlay.leftPct}%`, width: `${loopOverlay.widthPct}%` }}
               />
             ) : (
-              <TakeStage
-                category={focusItem.category}
-                catTakes={focusItem.catTakes}
-                currentTake={focusItem.currentTake}
-                allExtractedTakes={allExtractedTakes}
-                overlays={overlays}
-                selectedTrackId={selectedTrackId}
-                playingTakeId={playingTakeId}
-                totalDuration={totalDuration}
-                laneWidth={stageWidth}
-                laneViewport={laneViewport}
-                isCoarse={isCoarse}
-                drag={drag}
-                addLaneTrigger={addLaneTrigger}
-                utilities={utilities}
-                masterHorizon={masterHorizon}
-                onEditSection={onEditSection}
-                onViewportChange={handleViewportChange}
-                onSwapCategoryTake={(category, take, catTakes) =>
-                  void swapCategoryTake(category, take, catTakes, true)
-                }
-                onPlayTake={playExtractedTakeAtClick}
-                onSelectCategoryTakeId={(category, takeId) =>
-                  setActiveCategoryTakeId((prev) => ({ ...prev, [category]: takeId }))
-                }
-                onClearActiveExtracted={() => setActiveExtractedTakeId(null)}
-              />
+              sharedSelection && (
+                <div
+                  className="c1-selection-region"
+                  style={{
+                    left: `${sharedSelection.leftPct}%`,
+                    width: `${sharedSelection.widthPct}%`,
+                  }}
+                >
+                  <div className="c1-selection-tag">{sharedSelection.tag}</div>
+                </div>
+              )
             )}
-          </div>
-
-          <div className="board-middle-split">
-            <StemMatrix
-              visibleEntries={visibleMatrixEntries}
-              vaultEntries={vaultMatrixEntries}
-              focusId={focusItem.id}
-              focusCategory={focusItem.kind === 'extracted' ? focusItem.category : null}
-              hasExtractedStems={hasExtractedStems}
-              isSeparating={isSeparating}
+            <BoardPlayheadLine
               totalDuration={totalDuration}
-              playingTakeId={playingTakeId}
-              isVaultOpen={isVaultOpen}
-              onVaultOpenChange={setIsVaultOpen}
-              onSelectTrack={onSelectTrack}
-              onIsolateStems={onIsolateStems}
-              onExpandMaster={() => setMasterExpanded(true)}
-              onFocusCategoryTake={(category, take) => {
-                setActiveCategoryTakeId((prev) => ({ ...prev, [category]: take.id }));
-                void playExtractedTakeAtClick(take);
-              }}
-              onSwapCategoryTake={(category, take, catTakes) =>
-                void swapCategoryTake(category, take, catTakes, true)
-              }
-              onAuditionCategoryTake={(take) => void playExtractedTakeAtClick(take, undefined, false)}
+              viewStart={viewStart}
+              viewEnd={viewEnd}
             />
-
-            {toolboxSlot && <div className="board-toolbox-slot">{toolboxSlot}</div>}
           </div>
+        )}
+
+        <MasterStage
+          song={song}
+          masterTrack={masterTrack}
+          liveMasterClips={liveMasterClips}
+          masterSegments={masterLayout.segments}
+          masterLanes={masterLanes}
+          mountableLanes={mountableLanes}
+          masterRemixTakes={masterRemixTakes}
+          allExtractedTakes={allExtractedTakes}
+          activeExtractedTake={activeExtractedTake}
+          overlays={overlays}
+          highlighted={highlighted}
+          selectedTrackId={selectedTrackId}
+          duration={duration}
+          totalDuration={totalDuration}
+          viewStart={viewStart}
+          viewEnd={viewEnd}
+          laneWidth={stageWidth}
+          laneViewport={laneViewport}
+          isSingleTrack={isSingleTrack}
+          isMasterFocused={isMasterFocused}
+          isCompactPro={!isSingleTrack && automationVisible && !isMasterFocused}
+          isAutoExpanded={automationVisible && isMasterFocused}
+          spectralMode={spectralMode}
+          automationLane={focusedAutoTrackId === 'master' ? focusedAutoLane : null}
+          masterExpanded={masterExpanded}
+          hasExtractedStems={hasExtractedStems}
+          isSeparating={isSeparating}
+          isMasterPlaying={isMasterPlaying}
+          isManualSelection={isManualSelection}
+          selectionMatchesTake={Boolean(selectionMatchesTake)}
+          hasMasterLocalEdits={hasMasterLocalEdits}
+          hasNonOriginalActiveTake={hasNonOriginalActiveTake}
+          canRevertMaster={canRevertMaster}
+          mergeableMountedIds={mergeableMountedIds}
+          drag={drag}
+          clipDrag={clipDrag}
+          onSelectTrack={selectTrack}
+          onIsolateStems={onIsolateStems}
+          onToggleMasterExpanded={() => setMasterExpanded((prev) => !prev)}
+          onExpandMaster={() => setMasterExpanded(true)}
+          onEditSection={onEditSection}
+          onViewportChange={setLaneViewport}
+          onZoomWheel={handleZoomWheel}
+          onDragChange={setDrag}
+          onClipDragChange={setClipDrag}
+          onFocusDent={handleFocusDent}
+          onSelectActiveExtracted={setActiveExtractedTakeId}
+        />
+
+        {visibleStemLanes.map((trackItem) => {
+          const isFocusedLane = effectiveFocusId === trackItem.id;
+          return (
+            <LaneStage
+              key={trackItem.id}
+              songId={song.id}
+              trackItem={trackItem}
+              selectedTrackId={selectedTrackId}
+              laneTracks={laneTracks}
+              playingTakeId={playingTakeId}
+              totalDuration={totalDuration}
+              viewStart={viewStart}
+              viewEnd={viewEnd}
+              laneWidth={stageWidth}
+              laneViewport={laneViewport}
+              isCoarse={isCoarse}
+              isManualSelection={isManualSelection}
+              isCompactPro={automationVisible && !isFocusedLane}
+              isAutoExpanded={automationVisible && isFocusedLane}
+              spectralMode={spectralMode}
+              automationLane={focusedAutoTrackId === trackItem.id ? focusedAutoLane : null}
+              clipDrag={clipDrag}
+              masterHorizon={isFocusedLane ? masterHorizon : null}
+              onSelectTrack={selectTrack}
+              onEditSection={onEditSection}
+              onViewportChange={setLaneViewport}
+              onZoomWheel={handleZoomWheel}
+              onClipDragChange={setClipDrag}
+              onClearActiveExtracted={() => setActiveExtractedTakeId(null)}
+            />
+          );
+        })}
+      </div>
+
+      {/* EMBEDDED 34PX TRACK ACTION STRIP */}
+      <div className="c1-track-strip">
+        <div className="c1-track-strip-left">
+          {isSingleTrack ? (
+            <>
+              <Tooltip
+                title="Split 4/6 Stems"
+                description="Separate full mix into Vocals, Drums, Bass, and Other stems"
+              >
+                <button
+                  type="button"
+                  data-guide="board.separate"
+                  className="c1-btn c1-btn-sm c1-btn-cyan c1-split-btn"
+                  disabled={isSeparating}
+                  onClick={() => onIsolateStems?.()}
+                >
+                  <Split size={11} />
+                  <span className="c1-desktop-only">
+                    {isSeparating ? 'SPLITTING…' : 'SPLIT 4/6 STEMS'}
+                  </span>
+                  <span className="c1-mobile-only">
+                    {isSeparating ? 'SPLITTING…' : 'SPLIT STEMS'}
+                  </span>
+                </button>
+              </Tooltip>
+              <span className="c1-hdr-div c1-desktop-only" aria-hidden="true" />
+              <AddLanePopover
+                open={isAddMenuOpen}
+                onOpenChange={setIsAddMenuOpen}
+                onAddTrack={onAddTrack}
+                onOpenTool={onOpenTool}
+                className="c1-desktop-only"
+              />
+            </>
+          ) : (
+            <AddLanePopover
+              open={isAddMenuOpen}
+              onOpenChange={setIsAddMenuOpen}
+              onAddTrack={onAddTrack}
+              onOpenTool={onOpenTool}
+              label="TRACK"
+            />
+          )}
+
+          <button
+            type="button"
+            className={`c1-btn c1-btn-sm ${hasSynthTrack ? 'c1-btn-cyan' : ''}`}
+            onClick={() => (onAddTrack ? onAddTrack('pianoroll') : onOpenTool?.('keys'))}
+          >
+            {hasSynthTrack && <span className="c1-dot-cyan" />}
+            <span>+ SYNTH</span>
+          </button>
+
+          <button
+            type="button"
+            className={`c1-btn c1-btn-sm c1-hide-mob-multi ${hasDrumTrack ? 'c1-btn-cyan' : ''}`}
+            onClick={() => (onAddTrack ? onAddTrack('sequencer') : onOpenTool?.('drums'))}
+          >
+            {hasDrumTrack && <span className="c1-dot-cyan" />}
+            <span>+ DRUMS</span>
+          </button>
+
+          <button
+            type="button"
+            className={`c1-btn c1-btn-sm c1-desktop-only ${hasSamplerTrack ? 'c1-btn-cyan' : ''}`}
+            onClick={() => (onAddTrack ? onAddTrack('sample') : onOpenTool?.('sample'))}
+          >
+            {hasSamplerTrack && <span className="c1-dot-cyan" />}
+            <span>+ SAMPLER</span>
+          </button>
+
+          <span className="c1-hdr-div c1-desktop-only" aria-hidden="true" />
+
+          <Tooltip
+            title="Spectral Unmasking"
+            description="Toggle spectral view and drag a time/frequency box to unmask"
+          >
+            <button
+              type="button"
+              className={`c1-btn c1-btn-sm c1-desktop-only ${spectralMode !== 'wave' ? 'c1-btn-cyan' : ''}`}
+              aria-pressed={spectralMode !== 'wave'}
+              onClick={handleToggleSpectral}
+            >
+              <Activity size={11} />
+              <span>SPECTRAL</span>
+            </button>
+          </Tooltip>
+
+          <Tooltip
+            title="Volume Automation"
+            description="Toggle interactive automation curve nodes on the focused lane"
+          >
+            <button
+              type="button"
+              className={`c1-btn c1-btn-sm ${automationVisible ? 'c1-btn-amber' : ''}`}
+              aria-pressed={automationVisible}
+              onClick={handleToggleAutomation}
+            >
+              <TrendingUp size={11} />
+              <span className="c1-desktop-only">
+                {automationVisible ? 'AUTOMATION ●' : 'AUTOMATION'}
+              </span>
+              <span className="c1-mobile-only">AUTO</span>
+            </button>
+          </Tooltip>
+
+          {allExtractedTakes.length > 0 && (
+            <>
+              <button
+                ref={vaultBtnRef}
+                type="button"
+                data-guide="board.take-vault"
+                className="c1-btn c1-btn-xs c1-btn-cyan c1-desktop-only"
+                onClick={() => setIsVaultOpen((prev) => !prev)}
+              >
+                <Layers size={10} />
+                <span>TAKES ({allExtractedTakes.length})</span>
+              </button>
+              <Popover
+                open={isVaultOpen}
+                onClose={() => setIsVaultOpen(false)}
+                anchorRef={vaultBtnRef}
+                placement="top"
+                align="start"
+                className="c1-takes-popover"
+                role="menu"
+                ariaLabel="Pending AI Takes"
+              >
+                {allExtractedTakes.map((tk) => (
+                  <button
+                    key={tk.id}
+                    type="button"
+                    role="menuitem"
+                    data-guide="board.take-display"
+                    data-guide-entity={tk.id}
+                    className={`c1-hdr-menu-item ${activeExtractedTake?.id === tk.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setIsVaultOpen(false);
+                      void playExtractedTake(tk);
+                    }}
+                  >
+                    <span>
+                      {taskBadgeLabel(tk.task)} #{tk.take_number}
+                    </span>
+                  </button>
+                ))}
+              </Popover>
+            </>
+          )}
         </div>
 
-        {canShowCanvas && isCanvasOpen && (
-          <Canvas
-            languages={languages}
-            onExtractLyrics={onExtractLyrics}
-            onAlignLyrics={onAlignLyrics}
-            onClose={() => {
-              setIsCanvasOpen(false);
-            }}
-            mode="dock"
-          />
-        )}
+        <div className="c1-track-strip-right">
+          <span
+            data-guide="board.takes-status"
+            className={`c1-strip-meta ${automationVisible ? 'is-amber' : ''}`}
+          >
+            {automationVisible ? (
+              `${activeTrackLabel} VOL AUTO · ${activeAutoNodes} NODES${
+                activeLoop
+                  ? ` · LOOP ${formatTimecode(activeLoop.start, false)}–${formatTimecode(activeLoop.end, false)}`
+                  : ''
+              }`
+            ) : isSingleTrack ? (
+              <span className="c1-desktop-only">
+                1 TRACK · FULL MIX{sampleRateLabel}
+              </span>
+            ) : (
+              <>
+                <span className="c1-desktop-only">
+                  {laneTracks.length + 1} STEMS ACTIVE
+                  {sharedSelection ? ` · ${sharedSelection.tag}` : ''}
+                </span>
+                {sharedSelection && (
+                  <span className="c1-mobile-only c1-text-cyan">{sharedSelection.tag}</span>
+                )}
+              </>
+            )}
+          </span>
+
+          {totalBanks > 1 && (
+            <div className="c1-bank-pager">
+              <button
+                type="button"
+                className="c1-btn c1-btn-xs"
+                disabled={effectiveBank <= 0}
+                onClick={() => setBankIndex((b) => Math.max(0, b - 1))}
+                aria-label="Previous track bank"
+              >
+                <ChevronLeft size={10} />
+              </button>
+              <span className="c1-bank-label">
+                {effectiveBank + 1}/{totalBanks}
+              </span>
+              <button
+                type="button"
+                className="c1-btn c1-btn-xs"
+                disabled={effectiveBank >= totalBanks - 1}
+                onClick={() => setBankIndex((b) => Math.min(totalBanks - 1, b + 1))}
+                aria-label="Next track bank"
+              >
+                <ChevronRight size={10} />
+              </button>
+            </div>
+          )}
+
+          <div className="c1-zoom-group c1-desktop-only">
+            <span className="c1-hdr-div" aria-hidden="true" />
+            <button
+              type="button"
+              className="c1-btn c1-btn-xs"
+              disabled={laneViewport.zoomFactor <= 1.01}
+              onClick={() => setZoomFactor(laneViewport.zoomFactor / 1.5)}
+              aria-label="Zoom out timeline"
+            >
+              <Minus size={10} />
+            </button>
+            <span className="c1-zoom-val">{laneViewport.zoomFactor.toFixed(1)}×</span>
+            <button
+              type="button"
+              className="c1-btn c1-btn-xs"
+              disabled={laneViewport.zoomFactor >= 8}
+              onClick={() => setZoomFactor(laneViewport.zoomFactor * 1.5)}
+              aria-label="Zoom in timeline"
+            >
+              <Plus size={10} />
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );
