@@ -4,9 +4,10 @@ import { useActiveAccount } from 'thirdweb/react';
 import { toast } from 'sonner';
 import { useSelectedUserAddress } from './use-address';
 import { useMint } from './use-mint';
-import { api } from '../lib/api';
-import { store } from '../lib/store';
-import type { Song } from '../lib/schema';
+import { api } from '@/lib/api/client';
+import { keys } from '@/lib/api/keys';
+import { store } from '@/lib/store';
+import type { Song } from '@/lib/schema';
 
 export function usePublic() {
   const queryClient = useQueryClient();
@@ -36,9 +37,13 @@ export function usePublic() {
         ...(result?.published_at ? { published_at: result.published_at } : {}),
       };
       store.updateSong(song.id, updatedSong);
-      await queryClient.invalidateQueries({ queryKey: ['songs', 'public'] });
-      await queryClient.invalidateQueries({ queryKey: ['market', 'folds'] });
-      await queryClient.invalidateQueries({ queryKey: ['songs', 'paginated'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: keys.songs.public }),
+        queryClient.invalidateQueries({ queryKey: keys.songs.creatorAll }),
+        queryClient.invalidateQueries({ queryKey: keys.market.all }),
+        queryClient.invalidateQueries({ queryKey: keys.songs.paginatedAll }),
+        queryClient.invalidateQueries({ queryKey: keys.earnings.all }),
+      ]);
       toast.success(updates.public ? 'Song is public' : 'Song is private');
       return updatedSong;
     } catch (error) {

@@ -1,28 +1,31 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Play,
-  Pause,
-  GripVertical,
-  Trash2,
-  X,
-  ListPlus,
-  Radio,
-  Lock,
   ChevronLeft,
   ChevronRight,
+  GripVertical,
+  ListPlus,
+  Lock,
+  Pause,
+  Play,
+  Radio,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { store, type State } from '../lib/store';
-import { createPlaylistApi } from '../hooks/use-playlists';
-import { useSelectedUserAddress } from '../hooks/use-address';
-import { openGate } from '../lib/gate';
-import { Tooltip } from './daw/tooltip';
-import { formatDuration } from './songs/card';
-import type { Song } from '../lib/schema';
+import { Tooltip } from '@/components/ui/tooltip';
+import { createPlaylistApi } from '@/hooks/use-playlists';
+import { useSelectedUserAddress } from '@/hooks/use-address';
+import { duration as formatDuration } from '@/lib/format';
+import { openGate } from '@/lib/gate';
+import type { Song } from '@/lib/schema';
+import { store, type State } from '@/lib/store';
 
 export interface QueueProps {
-  state: State;
+  state: Pick<
+    State,
+    'activeSong' | 'isPlaying' | 'queue' | 'userQueue' | 'contextQueue' | 'autoplay' | 'playbackContext'
+  >;
   variant?: 'popover' | 'panel';
   pageSize?: number;
   onClose?: () => void;
@@ -56,7 +59,6 @@ export const Queue: React.FC<QueueProps> = ({
   );
   const originLabel = state.playbackContext?.label || (isPrivateContext ? 'Private' : 'Market');
   const upcomingCount = state.userQueue.length + state.contextQueue.length;
-
   const headerReserve = (state.userQueue.length > 0 ? 22 : 0) + (state.contextQueue.length > 0 ? 22 : 0);
 
   useEffect(() => {
@@ -64,7 +66,7 @@ export const Queue: React.FC<QueueProps> = ({
     if (!bodyEl || typeof window === 'undefined') return;
 
     const recalc = () => {
-      const rowHeight = 42;
+      const rowHeight = variant === 'panel' ? 42 : 47;
       if (variant === 'panel') {
         const h = bodyEl.clientHeight;
         if (h <= 0) return;
@@ -77,27 +79,29 @@ export const Queue: React.FC<QueueProps> = ({
       const isSheet = Boolean(drawer?.classList.contains('popover-sheet'));
       const vh = window.visualViewport?.height ?? window.innerHeight;
       const computedMax = drawer ? parseFloat(window.getComputedStyle(drawer).maxHeight) : NaN;
-      const budgetH = Number.isFinite(computedMax) && computedMax > 0
-        ? computedMax
-        : isSheet
-          ? Math.min(Math.round(vh * 0.82), 620)
-          : Math.min(460, Math.round(vh * 0.68));
+      const budgetH =
+        Number.isFinite(computedMax) && computedMax > 0
+          ? computedMax
+          : isSheet
+            ? Math.min(Math.round(vh * 0.82), 620)
+            : Math.min(460, Math.round(vh * 0.68));
       const fixedChrome =
-        (isSheet ? 72 : 12) +
-        36 +
-        36 +
-        (state.activeSong ? 64 : 0) +
-        (savingPlaylist ? 42 : 0) +
-        34;
-      const avail = Math.max(rowHeight * 3, budgetH - fixedChrome - headerReserve);
-      const next = Math.max(3, Math.min(12, Math.floor(avail / rowHeight)));
+        (isSheet ? 96 : 12) +
+        38 +
+        38 +
+        (state.activeSong ? 66 : 0) +
+        (savingPlaylist ? 44 : 0) +
+        38;
+      const avail = Math.max(rowHeight * 2, budgetH - fixedChrome - headerReserve);
+      const next = Math.max(2, Math.min(12, Math.floor(avail / rowHeight)));
       setComputedPageSize((prev) => (prev === next ? prev : next));
     };
 
     recalc();
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(recalc) : null;
     if (ro) {
-      const target = variant === 'panel' ? bodyEl : (bodyEl.closest<HTMLElement>('.player-queue-drawer') ?? bodyEl);
+      const target =
+        variant === 'panel' ? bodyEl : (bodyEl.closest<HTMLElement>('.player-queue-drawer') ?? bodyEl);
       ro.observe(target);
     }
     window.addEventListener('resize', recalc);
@@ -109,7 +113,6 @@ export const Queue: React.FC<QueueProps> = ({
 
   const activePageSize = Math.max(1, computedPageSize || pageSize);
 
-  // Build flat upcoming list with metadata so drag-reorder maps directly to store queue indices
   const hasActiveAtTop = Boolean(state.activeSong && state.queue[0]?.id === state.activeSong.id);
   const indexOffset = hasActiveAtTop ? 1 : 0;
 
@@ -146,7 +149,10 @@ export const Queue: React.FC<QueueProps> = ({
     return upcomingItems.slice(start, start + activePageSize);
   }, [upcomingItems, page, activePageSize]);
 
-  const handleGripPointerDown = (e: React.PointerEvent, startQueueIdx: number, visibleSlot: number) => {
+  const visibleUpcomingRef = useRef(visibleUpcoming);
+  visibleUpcomingRef.current = visibleUpcoming;
+
+  const handleGripPointerDown = (e: React.PointerEvent, startQueueIdx: number) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     e.preventDefault();
     e.stopPropagation();
@@ -154,13 +160,13 @@ export const Queue: React.FC<QueueProps> = ({
     dragIndexRef.current = startQueueIdx;
     setDragIndex(startQueueIdx);
 
-    const slotStartOffset = page * activePageSize;
     const handleMove = (moveEvent: PointerEvent) => {
       const currentQueueIdx = dragIndexRef.current;
       if (currentQueueIdx === null) return;
       const y = moveEvent.clientY;
-      for (let i = 0; i < visibleUpcoming.length; i++) {
-        const targetQueueIdx = visibleUpcoming[i].queueIdx;
+      const items = visibleUpcomingRef.current;
+      for (let i = 0; i < items.length; i++) {
+        const targetQueueIdx = items[i].queueIdx;
         if (targetQueueIdx === currentQueueIdx) continue;
         const rowEl = rowRefs.current[i];
         if (!rowEl) continue;
@@ -176,8 +182,6 @@ export const Queue: React.FC<QueueProps> = ({
           break;
         }
       }
-      void slotStartOffset;
-      void visibleSlot;
     };
 
     const handleUp = () => {
@@ -197,9 +201,13 @@ export const Queue: React.FC<QueueProps> = ({
 
   const handleSaveAsPlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!readAddress) {
-      openGate();
-      return;
+    let ownerAddress = readAddress;
+    if (!ownerAddress) {
+      const ready = await openGate({ steps: ['login'] });
+      if (!ready) return;
+      const live = store.getState();
+      ownerAddress = live.userAddress || live.evmAddress || live.svmAddress || '';
+      if (!ownerAddress) return;
     }
     const cleanTitle = playlistTitle.trim();
     if (!cleanTitle || state.queue.length === 0) return;
@@ -211,12 +219,12 @@ export const Queue: React.FC<QueueProps> = ({
       await createPlaylistApi(
         {
           title: cleanTitle,
-          creator: readAddress,
+          creator: ownerAddress,
           song_ids: songIds,
           cover,
           public: !isPrivateContext,
         },
-        readAddress,
+        ownerAddress,
       );
       await queryClient.invalidateQueries({ queryKey: ['playlists'] });
       toast.success(`Saved playlist "${cleanTitle}" (${songIds.length} tracks)`);
@@ -249,9 +257,7 @@ export const Queue: React.FC<QueueProps> = ({
             </Tooltip>
           )}
           <Tooltip title={originLabel}>
-            <span className="queue-origin-label">
-              {originLabel}
-            </span>
+            <span className="queue-origin-label">{originLabel}</span>
           </Tooltip>
           <span className="queue-count-pill">{upcomingCount}</span>
         </div>
@@ -312,7 +318,7 @@ export const Queue: React.FC<QueueProps> = ({
           {onClose && (
             <button
               type="button"
-              className="queue-icon-btn"
+              className="queue-icon-btn queue-head-close"
               onClick={onClose}
               aria-label="Close queue"
             >
@@ -323,7 +329,7 @@ export const Queue: React.FC<QueueProps> = ({
       </div>
 
       {savingPlaylist && (
-        <form className="player-save-playlist-form" onSubmit={handleSaveAsPlaylist}>
+        <form className="player-save-playlist-form" onSubmit={(e) => void handleSaveAsPlaylist(e)}>
           <input
             type="text"
             className="player-save-playlist-input"
@@ -347,9 +353,7 @@ export const Queue: React.FC<QueueProps> = ({
         <div className="queue-now-strip">
           <div className="queue-section-row">
             <span className="queue-section-label">NOW PLAYING</span>
-            {!state.activeSong.public && (
-              <span className="queue-tag-private">PRIVATE</span>
-            )}
+            {!state.activeSong.public && <span className="queue-tag-private">PRIVATE</span>}
           </div>
           <div className="player-queue-item current">
             <button
@@ -424,7 +428,7 @@ export const Queue: React.FC<QueueProps> = ({
                   <Tooltip title="Reorder" description="Drag or press ↑ / ↓">
                     <span
                       className="player-queue-grip"
-                      onPointerDown={(e) => handleGripPointerDown(e, item.queueIdx, slotIdx)}
+                      onPointerDown={(e) => handleGripPointerDown(e, item.queueIdx)}
                       onKeyDown={(e) => {
                         const minIdx = indexOffset;
                         const maxIdx = indexOffset + upcomingItems.length - 1;
