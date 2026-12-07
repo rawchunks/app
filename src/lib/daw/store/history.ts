@@ -1,8 +1,15 @@
 import type { StateCreator } from 'zustand';
+import { api } from '../../api/client';
+import { clearWip } from '../../storage/project';
 import { dawEngine } from '../engine';
 import { stripClipBuffer } from '../clips';
 import { isMasterTargetTake } from '../takes';
 import {
+  DEFAULT_FX,
+  createDefaultBus,
+  createDefaultMasterEq,
+  createDefaultSpatial,
+  createDefaultWaveSculpt,
   mergeIntervals,
   type DAWState,
   type DAWTrack,
@@ -35,6 +42,11 @@ export function captureHistorySnapshot(state: DAWState): HistorySnapshot {
     duration: state.duration,
     sectionEdits: structuredClone(state.sectionEdits),
     serverMasterTakeId: getActiveMasterTakeId(state),
+    masterEq: state.masterEq ? structuredClone(state.masterEq) : createDefaultMasterEq(),
+    matchTargetLufs: state.matchTargetLufs ?? -14,
+    abCompareOriginal: Boolean(state.abCompareOriginal),
+    modRoutes: structuredClone(state.modRoutes ?? []),
+    automationLanes: structuredClone(state.automationLanes ?? []),
   };
 }
 
@@ -150,9 +162,28 @@ function syncLocalSnapshotAfterServerSwitch(
   });
 }
 
+function clearBothWipKeys(songId: string): void {
+  if (!songId) return;
+  clearWip(songId);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(`wip:${songId}`);
+      localStorage.removeItem(`rawchunks:wip:${songId}`);
+    }
+  } catch {}
+}
+
 export type HistorySlice = Pick<
   DAWState,
-  'past' | 'future' | 'pushHistory' | 'recordPassiveHistory' | 'clearHistory' | 'undo' | 'redo'
+  | 'past'
+  | 'future'
+  | 'pushHistory'
+  | 'recordPassiveHistory'
+  | 'clearHistory'
+  | 'undo'
+  | 'redo'
+  | 'revertLastChange'
+  | 'revertAllChanges'
 >;
 
 export function createHistorySlice(
@@ -205,6 +236,12 @@ export function createHistorySlice(
         );
         const restoredSectionEdits = structuredClone(targetSnap.sectionEdits ?? []);
         const restoredOriginals = mergeIntervals(targetSnap.originals);
+        const restoredMasterEq = targetSnap.masterEq
+          ? structuredClone(targetSnap.masterEq)
+          : createDefaultMasterEq();
+        const restoredModRoutes = structuredClone(targetSnap.modRoutes ?? []);
+        const restoredAutomationLanes = structuredClone(targetSnap.automationLanes ?? []);
+
         set({
           tracks: restoredTracks,
           takes: restoredTakes,
@@ -213,13 +250,27 @@ export function createHistorySlice(
           selection: targetSnap.selection ? { ...targetSnap.selection } : null,
           duration: targetSnap.duration,
           sectionEdits: restoredSectionEdits,
+          masterEq: restoredMasterEq,
+          matchTargetLufs: targetSnap.matchTargetLufs ?? -14,
+          abCompareOriginal: Boolean(targetSnap.abCompareOriginal),
+          modRoutes: restoredModRoutes,
+          automationLanes: restoredAutomationLanes,
           past: nextPast,
           future: nextFuture,
           anchor: null,
         });
+
+        // Unconditionally sync all tracks (including devices === [], bus, spatial) + master EQ + automation
         dawEngine.syncAllTracks(restoredTracks, targetSnap.bpm);
+        dawEngine.setMasterEq(restoredMasterEq);
         dawEngine.syncOriginals();
         dawEngine.syncSectionEdits(restoredSectionEdits);
+        for (const t of restoredTracks) {
+          dawEngine.clearAutomation(t.id);
+        }
+        for (const lane of restoredAutomationLanes) {
+          dawEngine.setAutomationLane(lane);
+        }
         dawEngine.applyTrackSculpt('master');
       });
       return true;
@@ -262,6 +313,102 @@ export function createHistorySlice(
 
       undo: () => stepHistory('undo'),
       redo: () => stepHistory('redo'),
+
+      revertLastChange: () => stepHistory('undo'),
+
+      revertAllChanges: async () => {
+        const state = get();
+        const songId = state.songId;
+
+        clearBothWipKeys(songId);
+        if (songId) {
+          try {
+            await api.fetch(`/api/editing/wip/${encodeURIComponent(songId)}`, { method: 'DELETE' });
+          } catch {}
+        }
+
+        const freshMasterEq = createDefaultMasterEq();
+        const dur = state.duration > 0 ? state.duration : 60;
+
+        runtime.runApplying(() => {
+          for (const t of state.tracks) {
+            dawEngine.clearAutomation(t.id);
+            if (t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel' || t.id.startsWith('paste-')) {
+              dawEngine.disposeTrack(t.id);
+            }
+          }
+
+          const cleanTracks: DAWTrack[] = state.tracks
+            .filter(
+              (t) =>
+                t.type !== 'pianoroll' &&
+                t.type !== 'sequencer' &&
+                t.type !== 'strudel' &&
+                !t.id.startsWith('paste-'),
+            )
+            .map((t) => {
+              const resetMixer = { volume: 1.0, pan: 0, muted: false, solo: false };
+              const resetFx = structuredClone(DEFAULT_FX);
+              return {
+                ...t,
+                volume: 1.0,
+                pan: 0,
+                muted: false,
+                solo: false,
+                mixer: resetMixer,
+                fx: resetFx,
+                devices: [],
+                bus: createDefaultBus(),
+                spatial: createDefaultSpatial(),
+                automationLanes: [],
+                modRoutes: [],
+                versions: undefined,
+                activeVersionId: undefined,
+                sequencerVoices: undefined,
+                activeVersionTakeId: t.hasOriginalStem ? (t.id === 'master' ? 'MST' : 'ORG') : null,
+                sculpt: createDefaultWaveSculpt(),
+                clips: t.originalUrl
+                  ? [
+                      {
+                        id: t.id === 'master' ? 'clip-master' : `clip-${t.id}`,
+                        name: t.name,
+                        url: t.originalUrl,
+                        startTime: 0,
+                        offset: 0,
+                        duration: dur,
+                      },
+                    ]
+                  : t.clips.map((c) => ({ ...c, sculpt: undefined })),
+              };
+            });
+
+          const cleanTakes = state.takes.filter((tk) => !tk.id.startsWith('paste-'));
+
+          set({
+            tracks: cleanTracks,
+            takes: cleanTakes,
+            selectedTrackId: 'master',
+            selection: null,
+            sectionEdits: [],
+            originals: [],
+            masterEq: freshMasterEq,
+            matchTargetLufs: -14,
+            abCompareOriginal: false,
+            automationLanes: [],
+            modRoutes: [],
+            past: [],
+            future: [],
+            clipboard: null,
+            anchor: null,
+          });
+
+          // Unconditionally sync engine even when devices === []
+          dawEngine.syncAllTracks(cleanTracks, get().bpm);
+          dawEngine.setMasterEq(freshMasterEq);
+          dawEngine.syncSectionEdits([]);
+          dawEngine.syncOriginals();
+        });
+      },
     };
   };
 }

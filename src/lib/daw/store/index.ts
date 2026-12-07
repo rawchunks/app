@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { onBackgroundStemsReady } from '../../api/editing';
 import { bus } from '../../bus';
+import { createDawDoc, MerkleDag } from '../doc';
 import { dawEngine } from '../engine';
 import { isMasterLocallyModified, type DAWState } from '../types';
 import { createHistoryRuntime, createHistorySlice } from './history';
@@ -13,7 +14,13 @@ import {
 } from './sections';
 import { createSynthsSlice, DEFAULT_SEQUENCER_VOICES } from './synths';
 import { createTakesSlice } from './takes';
-import { createTracksSlice } from './tracks';
+import {
+  createTracksSlice,
+  ensureInstrumentTrackOnCommit,
+  findInstrumentTrack,
+  hasInstrumentContent,
+  type InstrumentTrackKind,
+} from './tracks';
 import { createTransportSlice } from './transport';
 import { createUiSlice } from './ui';
 import { createWipSlice } from './wip';
@@ -21,13 +28,18 @@ import { createWipSlice } from './wip';
 export {
   DEFAULT_SEQUENCER_VOICES,
   createDefaultSectionEdit,
+  ensureInstrumentTrackOnCommit,
+  findInstrumentTrack,
+  hasInstrumentContent,
   isMasterLocallyModified,
   trimSectionEditsForRange,
 };
-export type { DAWState };
+export type { DAWState, InstrumentTrackKind };
 
 const historyRuntime = createHistoryRuntime();
 const watcherRegistry = createWatcherRegistry();
+export const dawDoc = createDawDoc();
+export const merkleDag = new MerkleDag();
 
 let busBound = false;
 let unbindBusHandlers: (() => void) | null = null;
@@ -97,6 +109,8 @@ dawEngine.connectSession({
       originals: state.originals,
       sectionEdits: state.sectionEdits,
       selectedTrackId: state.selectedTrackId,
+      masterEq: state.masterEq,
+      automationLanes: state.automationLanes,
     };
   },
   setPlaying: (playing) => {

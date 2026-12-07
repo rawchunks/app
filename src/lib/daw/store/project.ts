@@ -4,10 +4,14 @@ import { getStemColor } from '../palette';
 import { retained } from '../takes';
 import {
   DEFAULT_FX,
+  createDefaultBus,
+  createDefaultMasterEq,
+  createDefaultSpatial,
   extractProvenance,
   type DAWState,
   type DAWTrack,
 } from '../types';
+import { setMusicalTypingTargetGlobal } from '../keymap';
 import type { HistoryRuntime } from './history';
 import type { WatcherRegistry } from './remote';
 import { consolidateCanonicalTracks } from './tracks';
@@ -54,6 +58,11 @@ export function createProjectSlice(
         solo: false,
         mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
         fx: structuredClone(DEFAULT_FX),
+        devices: [],
+        bus: createDefaultBus(),
+        spatial: createDefaultSpatial(),
+        automationLanes: [],
+        modRoutes: [],
         hasOriginalStem: true,
         originalUrl: masterUrl || undefined,
         activeVersionTakeId: null,
@@ -105,7 +114,19 @@ export function createProjectSlice(
         hasExistingLyrics: Boolean(provenance.lyrics),
         isTranscribingLyrics: false,
         isAligningLyrics: false,
+        activeWorkbenchTab: 'master',
+        activeRightTab: 'create',
+        masterEq: createDefaultMasterEq(),
+        matchTargetLufs: -14,
+        abCompareOriginal: false,
+        songScore: null,
+        musicalTypingTarget: null,
+        automationVisible: false,
+        spectralMode: 'wave',
+        modRoutes: [],
+        automationLanes: [],
       });
+      setMusicalTypingTargetGlobal(null);
 
       if (project) get().restoreSession(project.commits);
       if (project?.stems.length) get().syncStems(project.stems);
@@ -142,6 +163,7 @@ export function createProjectSlice(
     resetDaw: () => {
       watchers.abortAll();
       history.reset();
+      setMusicalTypingTargetGlobal(null);
       dawEngine.resetProject();
       set({
         songId: '',
@@ -150,6 +172,17 @@ export function createProjectSlice(
         selectedTrackId: 'master',
         activeView: 'timeline',
         sculptMode: 'granular',
+        activeWorkbenchTab: 'master',
+        activeRightTab: 'create',
+        masterEq: createDefaultMasterEq(),
+        matchTargetLufs: -14,
+        abCompareOriginal: false,
+        songScore: null,
+        musicalTypingTarget: null,
+        automationVisible: false,
+        spectralMode: 'wave',
+        modRoutes: [],
+        automationLanes: [],
         isPlaying: false,
         playhead: 0,
         duration: 60,
