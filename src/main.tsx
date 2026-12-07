@@ -1,7 +1,6 @@
 import { detachLegacyIframes } from '@/lib/dom/iframe';
 
 if (typeof window !== 'undefined') {
-  (window as unknown as { TONE_SILENCE_LOGGING?: boolean }).TONE_SILENCE_LOGGING = true;
   detachLegacyIframes();
 }
 

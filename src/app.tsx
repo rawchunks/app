@@ -8,6 +8,7 @@ import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useSongs } from '@/hooks/use-songs';
 import { useWorkstation } from '@/hooks/use-workstation';
 import { bus } from '@/lib/bus';
+import { dawEngine } from '@/lib/daw/engine';
 import {
   editorId,
   editorPath,
@@ -154,7 +155,14 @@ export const App: React.FC = () => {
     };
   }, [resetEditor, resetVideo]);
 
+  const prevRouteRef = useRef<Route>(route);
   useEffect(() => {
+    if (prevRouteRef.current === 'editor' && route !== 'editor') {
+      dawEngine.stopTransport();
+      dawEngine.resetProject();
+      bus.release('daw');
+    }
+    prevRouteRef.current = route;
     if (route !== 'song') {
       lastNonSongRouteRef.current = route;
     }
@@ -284,6 +292,9 @@ export const App: React.FC = () => {
   };
 
   const handleBackFromEditor = () => {
+    dawEngine.stopTransport();
+    dawEngine.resetProject();
+    bus.release('daw');
     editor.close();
     navigate(resolveWorkstationReturnRoute());
   };

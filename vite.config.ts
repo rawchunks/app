@@ -15,10 +15,13 @@ export default defineConfig(({ mode }) => {
   return {
     envPrefix: ['VITE_', 'NETWORK_MODE'],
     plugins: [react()],
+    worker: {
+      format: 'es',
+    },
+    assetsInclude: ['**/*.wasm'],
     resolve: {
       alias: [
         { find: '@', replacement: path.resolve(import.meta.dirname, './src') },
-        { find: /^tone$/, replacement: path.resolve(import.meta.dirname, './src/lib/daw/tone.ts') },
       ],
     },
     test: {
