@@ -1,13 +1,14 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
+import { Board } from '../src/components/daw/board/board';
 import {
-  Board,
   computeClampedHudPosition,
-  computeRangeHandleLayout,
+  computeLayout,
   computeRulerTicks,
-} from '../src/components/daw/Board.js';
-import { useDawStore, type Take, type DAWTrack } from '../src/lib/daw/store.js';
+} from '../src/components/wave/geometry';
+import { useDawStore } from '../src/lib/daw/store';
+import { DEFAULT_FX, type Take, type DAWTrack } from '../src/lib/daw/types';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { createElement } = require('react');
@@ -35,7 +36,12 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       activeTakeId: 'earlier',
       name: 'Take #2',
       type: 'sample',
+      color: '#ff2a85',
+      volume: 1,
+      pan: 0,
       muted: false,
+      solo: false,
+      fx: DEFAULT_FX,
       clips: [{ id: 'segment', name: 'Take #2', url: 'earlier.wav', startTime: 10, offset: 0, duration: 5 }],
     };
     const html = render('master', [mountedTake]);
@@ -65,6 +71,7 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       muted: false,
       solo: false,
       mounted: true,
+      fx: DEFAULT_FX,
       clips: [],
       strudelCode: 'note("c3 e3 g3").s("sawtooth")',
     };
@@ -108,6 +115,7 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       muted: false,
       solo: false,
       mounted: true,
+      fx: DEFAULT_FX,
       clips: [],
       strudelCode: 'note("c3 e3 g3").s("sawtooth")',
     };
@@ -121,6 +129,7 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       muted: true,
       solo: false,
       mounted: false,
+      fx: DEFAULT_FX,
       clips: [],
       pianoRollNotes: [{ id: 'n1', pitch: 'C4', midi: 60, startTime: 0, duration: 1, velocity: 0.8 }],
     };
@@ -134,6 +143,7 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       muted: false,
       solo: false,
       mounted: true,
+      fx: DEFAULT_FX,
       clips: [],
       sequencerVoices: [{ name: 'KICK', steps: [true, false], velocity: [0.8, 0.8], muted: false }],
     };
@@ -161,7 +171,18 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
     const committed = { ...takes[1], is_active: true, provenance: { target: 'master', region: { start: 0, end: 5 } } };
     const consumed = { ...takes[0], is_active: false, provenance: { mergedInto: 'merged' } };
     const baseline = { ...takes[0], id: 'merged', task: 'merge', is_active: true };
-    const master = { id: 'master', type: 'audio', clips: [{ url: committed.url }] } as DAWTrack;
+    const master: DAWTrack = {
+      id: 'master',
+      name: 'Master',
+      type: 'stem',
+      color: '#00ffff',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      fx: DEFAULT_FX,
+      clips: [{ id: 'master-clip', name: 'Master', url: committed.url, startTime: 0, offset: 0, duration: 60 }],
+    };
     const html = render('master', [master], [committed, consumed, baseline, takes[2]]);
     expect(html).not.toContain('aria-label="Select Take #2 section"');
     expect(html).toContain('aria-label="Select Take #3 section"');
@@ -191,7 +212,12 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       activeTakeId: 'earlier',
       name: 'Take #2',
       type: 'sample',
+      color: '#ff2a85',
+      volume: 1,
+      pan: 0,
       muted: false,
+      solo: false,
+      fx: DEFAULT_FX,
       clips: [{ id: 'segment', name: 'Take #2', url: 'earlier.wav', startTime: 10, offset: 0, duration: 5 }],
     };
     Object.assign(useDawStore.getInitialState(), {
@@ -227,6 +253,7 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       muted: false,
       solo: false,
       mounted: true,
+      fx: DEFAULT_FX,
       clips: [{ id: 'c-vocals', name: 'Vocals', url: 'vocals.wav', startTime: 0, offset: 0, duration: 60 }],
     };
     const nativeStemHtml = render('stem-vocals', [vocalsStem]);
@@ -244,7 +271,7 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
       url: 'layer-voc.wav',
       is_active: false,
       created_at: '2026-10-09T00:00:04Z',
-      provenance: { trackName: 'vocals' },
+      provenance: { layerName: 'vocals' },
     };
     const vocalsWithActiveLayer: DAWTrack = {
       ...vocalsStem,
@@ -305,9 +332,9 @@ describe('computeClampedHudPosition', () => {
   });
 });
 
-describe('computeRangeHandleLayout', () => {
+describe('computeLayout', () => {
   it('keeps handles strictly inside [0, laneW] and spans pan from startPx to endPx', () => {
-    const full = computeRangeHandleLayout(0, 366, 366, 34);
+    const full = computeLayout(0, 366, 366, 34);
     expect(full.flippedOutward).toBe(false);
     expect(full.startLeft).toBeGreaterThanOrEqual(0);
     expect(full.endLeft + full.endWidth).toBeLessThanOrEqual(366);
@@ -319,7 +346,7 @@ describe('computeRangeHandleLayout', () => {
   });
 
   it('flips narrow selection handles outward without overlapping each other or escaping viewport', () => {
-    const midNarrow = computeRangeHandleLayout(180, 190, 366, 34);
+    const midNarrow = computeLayout(180, 190, 366, 34);
     expect(midNarrow.flippedOutward).toBe(true);
     expect(midNarrow.startLeft).toBe(180 - 34);
     expect(midNarrow.endLeft).toBe(190);
@@ -327,13 +354,13 @@ describe('computeRangeHandleLayout', () => {
     expect(midNarrow.panLeft).toBe(180);
     expect(midNarrow.panWidth).toBe(10);
 
-    const leftEdgeNarrow = computeRangeHandleLayout(0, 4, 366, 34);
+    const leftEdgeNarrow = computeLayout(0, 4, 366, 34);
     expect(leftEdgeNarrow.flippedOutward).toBe(true);
     expect(leftEdgeNarrow.startLeft).toBe(0);
     expect(leftEdgeNarrow.endLeft).toBeGreaterThanOrEqual(leftEdgeNarrow.startLeft + leftEdgeNarrow.startWidth);
     expect(leftEdgeNarrow.endLeft + leftEdgeNarrow.endWidth).toBeLessThanOrEqual(366);
 
-    const rightEdgeNarrow = computeRangeHandleLayout(362, 366, 366, 34);
+    const rightEdgeNarrow = computeLayout(362, 366, 366, 34);
     expect(rightEdgeNarrow.flippedOutward).toBe(true);
     expect(rightEdgeNarrow.endLeft + rightEdgeNarrow.endWidth).toBeLessThanOrEqual(366);
     expect(rightEdgeNarrow.startLeft).toBeGreaterThanOrEqual(0);
@@ -341,7 +368,7 @@ describe('computeRangeHandleLayout', () => {
   });
 
   it('prevents desktop handle overlap when selection span equals handle width', () => {
-    const tight = computeRangeHandleLayout(100, 114, 800, 14);
+    const tight = computeLayout(100, 114, 800, 14);
     expect(tight.flippedOutward).toBe(false);
     expect(tight.startLeft + tight.startWidth).toBeLessThanOrEqual(tight.endLeft);
   });
