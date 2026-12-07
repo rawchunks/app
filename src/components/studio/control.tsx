@@ -38,6 +38,12 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
     patch({ tagDimension: dim, activeModal: 'tags' });
   };
 
+  const selectSection = (section: 'details' | 'params') => {
+    const compactMobile =
+      typeof window !== 'undefined' && window.innerWidth <= 768 && window.innerHeight <= 620;
+    patch(compactMobile ? { activeSection: section, financialsOpen: false } : { activeSection: section });
+  };
+
   const canGenerateCover = Boolean(
     state.prompt.trim() || state.lyrics.trim() || state.title.trim(),
   );
@@ -61,7 +67,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
           type="button"
           className="studio-card-header"
           aria-expanded={state.activeSection === 'details'}
-          onClick={() => patch({ activeSection: 'details' })}
+          onClick={() => selectSection('details')}
         >
           <div className="studio-card-header-left">
             <span className="studio-card-icon">
@@ -245,7 +251,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
           type="button"
           className="studio-card-header"
           aria-expanded={state.activeSection === 'params'}
-          onClick={() => patch({ activeSection: 'params' })}
+          onClick={() => selectSection('params')}
         >
           <div className="studio-card-header-left">
             <span className="studio-card-icon">
