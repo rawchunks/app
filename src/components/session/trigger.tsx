@@ -1,34 +1,88 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Sparkles, Zap } from 'lucide-react';
 import { prepareViews, useGuideOwner } from '@/components/guide/owners';
 import { Modal } from '@/components/ui/modal';
 import { Tooltip } from '@/components/ui/tooltip';
+import { useChain } from '@/contexts/network';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useSession } from '@/hooks/use-session';
 import { creditLabel, isPromoEligible } from '@/lib/credits';
 import { credits as formatCredits } from '@/lib/format';
 import { useGate } from '@/lib/gate';
+import { warmOnramp } from '@/lib/onramp';
+import { resolveCardRail } from '@/lib/session';
 import { cn } from '@/lib/utils';
 import { FundingPanel } from './panel';
 
 export const Session: React.FC = () => {
-  const { session, activeSource, credits, creditsEnabled } = useSession();
-  const { userAddress, readAddress } = useSelectedUserAddress();
+  const { session, credit, creditOwner, credits, creditsEnabled } = useSession();
+  const { userAddress, readAddress, evmAddress, svmAddress } = useSelectedUserAddress();
+  const { chains } = useChain();
   const gate = useGate();
 
   const [manualOpen, setManualOpen] = useState(false);
 
   const displayAddress = userAddress ?? readAddress;
+  const cardRail = useMemo(
+    () =>
+      resolveCardRail({
+        chains,
+        evmAddress,
+        svmAddress,
+        userAddress,
+        readAddress,
+        creditOwner,
+      }),
+    [chains, creditOwner, evmAddress, readAddress, svmAddress, userAddress],
+  );
+
+  // #313: Idle background API cache pre-warm after login (config + customer + quotes; 0 scripts/iframes/SMS)
+  useEffect(() => {
+    if (!cardRail) return;
+    const run = () => {
+      warmOnramp({
+        userAddress: cardRail.address,
+        network: cardRail.network,
+        walletAddress: cardRail.address,
+        prefetchIntent: false,
+      });
+    };
+    const win = typeof window !== 'undefined' ? (window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    }) : null;
+    if (win?.requestIdleCallback) {
+      const id = win.requestIdleCallback(run, { timeout: 1_500 });
+      return () => {
+        win.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = setTimeout(run, 250);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [cardRail]);
+
+  const warmOnHover = () => {
+    if (!cardRail) return;
+    warmOnramp({
+      userAddress: cardRail.address,
+      network: cardRail.network,
+      walletAddress: cardRail.address,
+      prefetchIntent: false,
+    });
+  };
+
   const promo = credits.promo;
   const promoAmountAtomics = promo?.amountAtomics ?? '0';
   const promoEligible = isPromoEligible(promo, Boolean(displayAddress && creditsEnabled));
   const promoAvailableAtomics = promo?.availableAtomics ?? '0';
-  const hasActiveUsdcSession = Boolean(
-    session.active && BigInt(session.budgetRemaining || '0') > 0n,
-  );
+  const hasActiveCredit = Boolean(credit.active && BigInt(credit.budgetRemaining || '0') > 0n);
+  const hasActiveSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
 
   const combinedAtomics =
-    (hasActiveUsdcSession ? BigInt(session.budgetRemaining || '0') : 0n) +
+    (hasActiveCredit ? BigInt(credit.budgetRemaining || '0') : 0n) +
+    (hasActiveSession ? BigInt(session.budgetRemaining || '0') : 0n) +
     BigInt(promoAvailableAtomics);
   const hasCombinedCredits = combinedAtomics > 0n;
 
@@ -80,10 +134,10 @@ export const Session: React.FC = () => {
       <Tooltip
         title={
           hasCombinedCredits
-            ? `${creditLabel(combinedAtomics.toString())} available (${activeSource.toUpperCase()})`
+            ? `${creditLabel(combinedAtomics.toString())} available`
             : promoEligible
               ? `Claim ${formatCredits(promoAmountAtomics)} Free Studio Credits`
-              : 'Credits & Session'
+              : 'Credits'
         }
         position="bottom"
       >
@@ -94,6 +148,8 @@ export const Session: React.FC = () => {
             hasCombinedCredits && 'active',
             !hasCombinedCredits && promoEligible && 'promo',
           )}
+          onMouseEnter={warmOnHover}
+          onFocus={warmOnHover}
           onClick={() => setManualOpen(true)}
           aria-label={
             hasCombinedCredits

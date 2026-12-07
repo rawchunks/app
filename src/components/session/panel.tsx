@@ -1,4 +1,4 @@
-import React, { useEffect, useState, type ReactNode } from 'react';
+import React, { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { CircleDollarSign, CreditCard, RefreshCw, Sparkles, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { NetworkGlyph } from '@/components/auth/network';
@@ -11,8 +11,14 @@ import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useMultiChainBalance } from '@/hooks/use-multichain';
 import { useSession, type FundingSource } from '@/hooks/use-session';
 import { isPromoEligible } from '@/lib/credits';
-import { credits as formatCredits, dollars as formatDollars } from '@/lib/format';
+import {
+  credits as formatCredits,
+  dollars as formatDollars,
+  remaining as formatTimeRemaining,
+} from '@/lib/format';
 import { openGate, type Funding } from '@/lib/gate';
+import { warmOnramp } from '@/lib/onramp';
+import { resolveCardRail } from '@/lib/session';
 import { cn } from '@/lib/utils';
 import { SessionSetup } from './setup';
 import { SessionStatus } from './status';
@@ -36,12 +42,15 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
 }) => {
   const {
     session,
+    credit,
+    creditOwner,
     activeSource,
     setActiveSource,
     isCreating,
     error,
     createSession,
     refreshSession,
+    refreshCredit,
     endSession,
     credits,
     creditsLoading,
@@ -71,7 +80,44 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
     else if (funding === 'campaign') setStep('overview');
   }, [funding]);
 
-  const isUsdcSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
+  const cardRail = useMemo(
+    () =>
+      resolveCardRail({
+        chains,
+        evmAddress,
+        svmAddress,
+        userAddress,
+        readAddress,
+        creditOwner,
+      }),
+    [chains, creditOwner, evmAddress, readAddress, svmAddress, userAddress],
+  );
+
+  // #313: Pre-warm onramp API caches + prefetched Link intent on mount (Stripe SDK boots only on card intent)
+  useEffect(() => {
+    if (!cardRail) return;
+    warmOnramp({
+      userAddress: cardRail.address,
+      network: cardRail.network,
+      walletAddress: cardRail.address,
+      prefetchIntent: true,
+      sdk: funding === 'card',
+    });
+  }, [cardRail, funding]);
+
+  const warmCardCheckout = () => {
+    if (!cardRail) return;
+    warmOnramp({
+      userAddress: cardRail.address,
+      network: cardRail.network,
+      walletAddress: cardRail.address,
+      prefetchIntent: true,
+      sdk: true,
+    });
+  };
+
+  const hasActiveCredit = Boolean(credit.active && BigInt(credit.budgetRemaining || '0') > 0n);
+  const hasActiveSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
 
   const displayAddress = userAddress ?? readAddress;
   const promo = credits.promo;
@@ -81,10 +127,13 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
   const hasAvailablePromo = BigInt(totalPromoAtomics) > 0n;
 
   const combinedAtomics =
-    (isUsdcSession ? BigInt(session.budgetRemaining || '0') : 0n) + BigInt(totalPromoAtomics);
+    (hasActiveCredit ? BigInt(credit.budgetRemaining || '0') : 0n) +
+    (hasActiveSession ? BigInt(session.budgetRemaining || '0') : 0n) +
+    BigInt(totalPromoAtomics);
 
   const isPromoSelected = hasAvailablePromo && activeSource === 'promo';
-  const isUsdcSelected = isUsdcSession && activeSource === 'usdc';
+  const isCreditSelected = hasActiveCredit && activeSource === 'credit';
+  const isSessionSelected = hasActiveSession && activeSource === 'session';
 
   const activeNetwork = session.active && session.network ? session.network : selectedNetwork;
   const chainInfo = activeNetwork ? getChainByNetworkId(activeNetwork) : undefined;
@@ -98,7 +147,7 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
     scope: displayAddress ?? 'guest',
     handles: (guideStep) => ['F4', 'F5'].includes(guideStep.id),
     prepare: ({ step: guideStep }) =>
-      isUsdcSession
+      hasActiveSession
         ? {
           target: guideStep.id === 'F5' ? 'funding.network-status' : 'funding.usdc-status',
           description:
@@ -115,7 +164,7 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
     try {
-      await Promise.allSettled([refreshCredits(), refreshSession()]);
+      await Promise.allSettled([refreshCredits(), refreshCredit(), refreshSession()]);
     } finally {
       setRefreshingAll(false);
     }
@@ -188,14 +237,26 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
         },
       ]
       : []),
-    ...(isUsdcSession
+    ...(hasActiveCredit
       ? [
         {
-          id: 'usdc' as FundingSource,
+          id: 'credit' as FundingSource,
+          label: 'Credits',
+          scope: 'Never expires',
+          atomics: credit.budgetRemaining,
+          selected: isCreditSelected,
+          icon: <CreditCard size={13} className="session-compartment-icon" />,
+        },
+      ]
+      : []),
+    ...(hasActiveSession
+      ? [
+        {
+          id: 'session' as FundingSource,
           label: chainInfo?.name ? `${chainInfo.name} Session` : 'Active Session',
-          scope: null,
+          scope: session.expiresAt ? formatTimeRemaining(session.expiresAt) : null,
           atomics: session.budgetRemaining,
-          selected: isUsdcSelected,
+          selected: isSessionSelected,
           icon: (
             <NetworkGlyph
               network={session.network}
@@ -328,6 +389,8 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
                 variant="primary"
                 size="md"
                 className="btn-solid credits-cta-btn"
+                onMouseEnter={warmCardCheckout}
+                onFocus={warmCardCheckout}
                 onClick={() => setStep('card')}
               >
                 <CreditCard size={14} />
@@ -372,6 +435,7 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
               cancelLabel="← CREDITS"
               onComplete={onDone}
               onCancel={() => setStep('overview')}
+              onSwitchCrypto={() => setStep('crypto')}
               onAuthRedirect={handleCancel}
             />
           </div>

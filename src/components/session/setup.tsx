@@ -4,6 +4,8 @@ import { toast } from 'sonner';
 import { NetworkSelector } from '@/components/auth/network';
 import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
+import { useSelectedUserAddress } from '@/hooks/use-address';
+import { isTestnet } from '@/lib/chain/registry';
 import { creditLabel } from '@/lib/credits';
 import { openGate } from '@/lib/gate';
 import { cn } from '@/lib/utils';
@@ -22,6 +24,18 @@ const DURATION_PRESETS = [
   { label: '24 HOURS', hours: 24, desc: 'Full day pass' },
   { label: '7 DAYS', hours: 168, desc: 'Weekly pass' },
 ] as const;
+
+function formatSol(lamports: bigint | null | undefined): string | null {
+  if (lamports == null) return null;
+  let formatted = (Number(lamports) / 1_000_000_000).toFixed(9);
+  while (formatted.endsWith('0')) {
+    formatted = formatted.slice(0, -1);
+  }
+  if (formatted.endsWith('.')) {
+    formatted = formatted.slice(0, -1);
+  }
+  return formatted;
+}
 
 export interface SessionSetupProps {
   displayAddress: string | null;
@@ -48,9 +62,23 @@ export const SessionSetup: React.FC<SessionSetupProps> = ({
   onCancel,
   onBack,
 }) => {
+  const {
+    isEvm,
+    isActivated,
+    paymentNetwork,
+    requiredFundingLamports,
+    currentFundingLamports,
+  } = useSelectedUserAddress();
   const [selectedBudgetPreset, setSelectedBudgetPreset] = useState<string>('10000000');
   const [customBudget, setCustomBudget] = useState<string>('');
   const [duration, setDuration] = useState<number>(24);
+
+  const requiredActivationSol = formatSol(requiredFundingLamports);
+  const currentActivationSol = formatSol(currentFundingLamports);
+  const isActivationFunded =
+    requiredFundingLamports != null &&
+    currentFundingLamports != null &&
+    currentFundingLamports >= requiredFundingLamports;
 
   const effectiveBudgetWei = customBudget.trim()
     ? Math.floor(Math.max(0, parseFloat(customBudget) || 0) * 10_000).toString()
@@ -92,6 +120,20 @@ export const SessionSetup: React.FC<SessionSetupProps> = ({
           {balanceLoading ? 'CHECKING...' : `$${currentBalance} ${assetSymbol}`}
         </div>
       </div>
+
+      {!isEvm && !isActivated && requiredActivationSol && (
+        <div className="session-notice-strip" role="status">
+          <ShieldCheck className="session-notice-icon" size={14} />
+          <span>
+            {isActivationFunded
+              ? 'Ready to activate when you start a session.'
+              : paymentNetwork && !isTestnet(paymentNetwork)
+                ? `Fund this address with ${requiredActivationSol} SOL or USDC to activate it.`
+                : `Fund this address with ${requiredActivationSol} SOL to activate it.`}
+            {currentActivationSol ? ` (Detected: ${currentActivationSol} SOL)` : ''}
+          </span>
+        </div>
+      )}
 
       <div className="session-section">
         <div className="session-section-head">
