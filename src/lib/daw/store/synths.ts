@@ -1,0 +1,465 @@
+import type { StateCreator } from 'zustand';
+import { dawEngine } from '../engine';
+import { DRUM_STEPS } from '../notes';
+import {
+  isDrumStem,
+  type DAWState,
+  type DAWTrack,
+  type SequencerVoice,
+  type SynthTrackVersion,
+} from '../types';
+
+export const DEFAULT_SEQUENCER_VOICES: SequencerVoice[] = [
+  { name: 'KICK', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.9), muted: false },
+  { name: 'SNARE', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.8), muted: false },
+  { name: 'CLAP', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.85), muted: false },
+  { name: 'HI-HAT', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.7), muted: false },
+  { name: 'PERC', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.75), muted: false },
+];
+
+export function syncActiveSynthVersion(track: DAWTrack): DAWTrack {
+  if (!track.versions || track.versions.length === 0) return track;
+  const activeId = track.activeVersionId || track.versions[track.versions.length - 1].id;
+  return {
+    ...track,
+    activeVersionId: activeId,
+    versions: track.versions.map((v) =>
+      v.id === activeId
+        ? {
+            ...v,
+            sequencerVoices: track.sequencerVoices ? structuredClone(track.sequencerVoices) : v.sequencerVoices,
+            pianoRollNotes: track.pianoRollNotes ? structuredClone(track.pianoRollNotes) : v.pianoRollNotes,
+            strudelCode: track.strudelCode ?? v.strudelCode,
+          }
+        : v,
+    ),
+  };
+}
+
+export type SynthsSlice = Pick<
+  DAWState,
+  | 'sequencerSteps'
+  | 'setSequencerStep'
+  | 'addSynthVersion'
+  | 'selectSynthVersion'
+  | 'deleteSynthVersion'
+  | 'toggleSequencerStep'
+  | 'setSequencerVoiceVolume'
+  | 'clearSequencerSteps'
+  | 'randomizeSequencerSteps'
+  | 'addPianoRollNote'
+  | 'removePianoRollNote'
+  | 'clearPianoRollNotes'
+  | 'quantizePianoRoll'
+  | 'updateStrudelCode'
+>;
+
+export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (set, get) => ({
+  sequencerSteps: {},
+
+  setSequencerStep: (trackId, step) =>
+    set((state) => ({
+      sequencerSteps: { ...state.sequencerSteps, [trackId]: step },
+    })),
+
+  addSynthVersion: (trackId) => {
+    const track = get().tracks.find((t) => t.id === trackId);
+    const drumStem = isDrumStem(track);
+    if (
+      !track ||
+      (track.type !== 'pianoroll' && track.type !== 'sequencer' && track.type !== 'strudel' && !drumStem)
+    ) {
+      return null;
+    }
+    const effectiveSynthType = drumStem ? 'sequencer' : track.type;
+    const syncedTrack = syncActiveSynthVersion(track);
+    const existingVersions =
+      syncedTrack.versions && syncedTrack.versions.length > 0
+        ? syncedTrack.versions
+        : drumStem
+          ? []
+          : [
+              {
+                id: `ver-${effectiveSynthType}-1`,
+                versionNumber: 1,
+                number: 1,
+                createdAt: new Date().toISOString(),
+                sequencerVoices: track.sequencerVoices ? structuredClone(track.sequencerVoices) : undefined,
+                pianoRollNotes: track.pianoRollNotes ? structuredClone(track.pianoRollNotes) : undefined,
+                strudelCode: track.strudelCode,
+              },
+            ];
+
+    const nextVerNum = Math.max(0, ...existingVersions.map((v) => v.versionNumber)) + 1;
+    const newVersion: SynthTrackVersion = {
+      id: `ver-${effectiveSynthType}-${nextVerNum}-${Date.now().toString(36)}`,
+      versionNumber: nextVerNum,
+      number: nextVerNum,
+      createdAt: new Date().toISOString(),
+      sequencerVoices: effectiveSynthType === 'sequencer' ? structuredClone(DEFAULT_SEQUENCER_VOICES) : undefined,
+      pianoRollNotes: effectiveSynthType === 'pianoroll' ? [] : undefined,
+      strudelCode: effectiveSynthType === 'strudel' ? '' : undefined,
+    };
+
+    const nextMounted = true;
+    const nextMuted = false;
+    const nextMixer = {
+      volume: track.mixer?.volume ?? track.volume ?? 1.0,
+      pan: track.mixer?.pan ?? track.pan ?? 0,
+      muted: nextMuted,
+      solo: track.mixer?.solo ?? track.solo ?? false,
+    };
+
+    if (effectiveSynthType === 'sequencer') {
+      dawEngine.clearTrackSources(trackId);
+    }
+
+    set((state) => ({
+      selectedTrackId: trackId,
+      tracks: state.tracks.map((t) =>
+        t.id === trackId
+          ? {
+              ...syncedTrack,
+              mounted: nextMounted,
+              isWip: true,
+              muted: nextMuted,
+              mixer: nextMixer,
+              versions: [...existingVersions, newVersion],
+              activeVersionId: newVersion.id,
+              activeVersionTakeId: drumStem ? newVersion.id : syncedTrack.activeVersionTakeId,
+              sequencerVoices: newVersion.sequencerVoices
+                ? structuredClone(newVersion.sequencerVoices)
+                : t.sequencerVoices,
+              pianoRollNotes: newVersion.pianoRollNotes
+                ? structuredClone(newVersion.pianoRollNotes)
+                : t.pianoRollNotes,
+              strudelCode: newVersion.strudelCode ?? t.strudelCode,
+            }
+          : t,
+      ),
+    }));
+
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated) {
+      dawEngine.scheduleTrack(updated);
+      dawEngine.updateTrackMixer(trackId, nextMixer);
+    }
+
+    return newVersion;
+  },
+
+  selectSynthVersion: (trackId, versionId) => {
+    const track = get().tracks.find((t) => t.id === trackId);
+    if (!track || !track.versions) return;
+    const drumStem = isDrumStem(track);
+    const syncedTrack = syncActiveSynthVersion(track);
+    const targetVer = syncedTrack.versions?.find((v) => v.id === versionId);
+    if (!targetVer) return;
+
+    const nextMounted = true;
+    const nextMuted = false;
+    const nextMixer = {
+      volume: track.mixer?.volume ?? track.volume ?? 1.0,
+      pan: track.mixer?.pan ?? track.pan ?? 0,
+      muted: nextMuted,
+      solo: track.mixer?.solo ?? track.solo ?? false,
+    };
+
+    if (track.type === 'sequencer' || drumStem) {
+      dawEngine.clearTrackSources(trackId);
+    }
+
+    set((state) => ({
+      selectedTrackId: trackId,
+      tracks: state.tracks.map((t) =>
+        t.id === trackId
+          ? {
+              ...syncedTrack,
+              mounted: nextMounted,
+              muted: nextMuted,
+              mixer: nextMixer,
+              activeVersionId: targetVer.id,
+              activeVersionTakeId: drumStem ? targetVer.id : syncedTrack.activeVersionTakeId,
+              sequencerVoices: targetVer.sequencerVoices
+                ? structuredClone(targetVer.sequencerVoices)
+                : t.sequencerVoices,
+              pianoRollNotes: targetVer.pianoRollNotes
+                ? structuredClone(targetVer.pianoRollNotes)
+                : t.pianoRollNotes,
+              strudelCode: targetVer.strudelCode ?? t.strudelCode,
+            }
+          : t,
+      ),
+    }));
+
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated) {
+      dawEngine.scheduleTrack(updated);
+      if (updated.fx) dawEngine.updateTrackFx(trackId, updated.fx);
+      dawEngine.updateTrackMixer(trackId, nextMixer);
+    }
+  },
+
+  deleteSynthVersion: (trackId, versionId) => {
+    const track = get().tracks.find((t) => t.id === trackId);
+    if (!track || !track.versions) return;
+    const drumStem = isDrumStem(track);
+    const remaining = track.versions.filter((v) => v.id !== versionId);
+    if (remaining.length === 0) {
+      if (track.hasOriginalStem || drumStem) {
+        set((state) => ({
+          tracks: state.tracks.map((t) =>
+            t.id === trackId
+              ? {
+                  ...t,
+                  versions: [],
+                  activeVersionId: undefined,
+                  sequencerVoices: undefined,
+                }
+              : t,
+          ),
+        }));
+        void get().selectLaneVersion(trackId, 'ORG');
+        return;
+      }
+      get().removeTrack(trackId);
+      return;
+    }
+    const nextActive = remaining.find((v) => v.id === track.activeVersionId) || remaining[remaining.length - 1];
+    set((state) => ({
+      tracks: state.tracks.map((t) =>
+        t.id === trackId
+          ? {
+              ...t,
+              versions: remaining,
+              activeVersionId: nextActive.id,
+              activeVersionTakeId: drumStem ? nextActive.id : t.activeVersionTakeId,
+              sequencerVoices: nextActive.sequencerVoices
+                ? structuredClone(nextActive.sequencerVoices)
+                : t.sequencerVoices,
+              pianoRollNotes: nextActive.pianoRollNotes
+                ? structuredClone(nextActive.pianoRollNotes)
+                : t.pianoRollNotes,
+              strudelCode: nextActive.strudelCode ?? t.strudelCode,
+            }
+          : t,
+      ),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated && updated.mounted !== false) {
+      dawEngine.scheduleTrack(updated);
+    }
+  },
+
+  toggleSequencerStep: (trackId, voiceIdx, stepIdx) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (
+          t.id !== trackId ||
+          !t.sequencerVoices ||
+          voiceIdx < 0 ||
+          voiceIdx >= t.sequencerVoices.length ||
+          stepIdx < 0 ||
+          stepIdx >= (t.sequencerVoices[voiceIdx]?.steps?.length ?? 0)
+        ) {
+          return t;
+        }
+        const newVoices = [...t.sequencerVoices];
+        const v = { ...newVoices[voiceIdx] };
+        const newSteps = [...v.steps];
+        newSteps[stepIdx] = !newSteps[stepIdx];
+        v.steps = newSteps;
+        newVoices[voiceIdx] = v;
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          mounted: true,
+          muted: false,
+          mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
+          sequencerVoices: newVoices,
+        });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.sequencerVoices) {
+      dawEngine.scheduleTrack(updated);
+      dawEngine.updateTrackMixer(trackId, updated.mixer as any);
+    }
+  },
+
+  setSequencerVoiceVolume: (trackId, voiceIdx, stepIdx, velocity) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (
+          t.id !== trackId ||
+          !t.sequencerVoices ||
+          voiceIdx < 0 ||
+          voiceIdx >= t.sequencerVoices.length ||
+          stepIdx < 0 ||
+          stepIdx >= (t.sequencerVoices[voiceIdx]?.velocity?.length ?? 0)
+        ) {
+          return t;
+        }
+        const newVoices = [...t.sequencerVoices];
+        const v = { ...newVoices[voiceIdx] };
+        const newVel = [...v.velocity];
+        newVel[stepIdx] = velocity;
+        v.velocity = newVel;
+        newVoices[voiceIdx] = v;
+        return syncActiveSynthVersion({ ...t, isWip: true, sequencerVoices: newVoices });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.sequencerVoices && updated.mounted !== false) {
+      dawEngine.scheduleTrack(updated);
+    }
+  },
+
+  clearSequencerSteps: (trackId) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId || !t.sequencerVoices) return t;
+        const newVoices = t.sequencerVoices.map((v) => ({
+          ...v,
+          steps: new Array(v.steps.length).fill(false),
+        }));
+        return syncActiveSynthVersion({ ...t, isWip: true, sequencerVoices: newVoices });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.sequencerVoices) {
+      dawEngine.scheduleTrack(updated);
+    }
+  },
+
+  randomizeSequencerSteps: (trackId, density = 0.3) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId || !t.sequencerVoices) return t;
+        const newVoices = t.sequencerVoices.map((v) => ({
+          ...v,
+          steps: v.steps.map(() => Math.random() < density),
+        }));
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          mounted: true,
+          muted: false,
+          mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
+          sequencerVoices: newVoices,
+        });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.sequencerVoices) {
+      dawEngine.scheduleTrack(updated);
+      dawEngine.updateTrackMixer(trackId, updated.mixer as any);
+    }
+  },
+
+  addPianoRollNote: (trackId, note) => {
+    const id = `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const notes = t.pianoRollNotes || [];
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          mounted: true,
+          muted: false,
+          mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
+          pianoRollNotes: [...notes, { ...note, id }],
+        });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.pianoRollNotes) {
+      dawEngine.scheduleTrack(updated);
+      dawEngine.updateTrackMixer(trackId, updated.mixer as any);
+    }
+  },
+
+  removePianoRollNote: (trackId, noteId) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId || !t.pianoRollNotes) return t;
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          pianoRollNotes: t.pianoRollNotes.filter((n) => n.id !== noteId),
+        });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.pianoRollNotes && updated.mounted !== false) {
+      dawEngine.scheduleTrack(updated);
+    }
+  },
+
+  clearPianoRollNotes: (trackId) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          pianoRollNotes: [],
+        });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.pianoRollNotes) {
+      dawEngine.scheduleTrack(updated);
+    }
+  },
+
+  quantizePianoRoll: (trackId, gridDivision) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId || !t.pianoRollNotes) return t;
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          pianoRollNotes: t.pianoRollNotes.map((n) => ({
+            ...n,
+            startTime: Math.round(n.startTime / gridDivision) * gridDivision,
+            duration: Math.max(gridDivision, Math.round(n.duration / gridDivision) * gridDivision),
+          })),
+        });
+      }),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated?.pianoRollNotes && updated.mounted !== false) {
+      dawEngine.scheduleTrack(updated);
+    }
+  },
+
+  updateStrudelCode: (trackId, strudelCode) => {
+    const prevTrack = get().tracks.find((t) => t.id === trackId);
+    const wasMutedOrUnmounted = Boolean(
+      prevTrack && (prevTrack.muted || prevTrack.mixer?.muted || prevTrack.mounted === false),
+    );
+    set((state) => ({
+      tracks: state.tracks.map((t) =>
+        t.id === trackId
+          ? syncActiveSynthVersion({
+              ...t,
+              isWip: true,
+              mounted: true,
+              muted: false,
+              mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
+              strudelCode,
+            })
+          : t,
+      ),
+    }));
+    const updated = get().tracks.find((t) => t.id === trackId);
+    if (updated) {
+      dawEngine.scheduleTrack(updated);
+      if (wasMutedOrUnmounted) {
+        dawEngine.updateTrackMixer(trackId, updated.mixer as any);
+      }
+    }
+  },
+});

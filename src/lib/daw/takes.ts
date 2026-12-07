@@ -1,14 +1,4 @@
-interface Version {
-  id: string;
-  stem_id?: string | null;
-  url: string;
-  is_active: boolean;
-  model?: string;
-  task?: string;
-  editing_start?: number | null;
-  editing_end?: number | null;
-  provenance?: { target?: string; layerName?: string; audioOffset?: number; region?: { start: number; end: number } | null; regions?: { start: number; end: number }[]; outputDuration?: number | null; mergedInto?: string; parameters?: Record<string, any> } | null;
-}
+import type { DAWTrack, Take } from './types';
 
 export interface MasterSegment {
   id?: string;
@@ -50,11 +40,11 @@ export function taskBadgeLabel(task?: string | null): string {
   return TASK_BADGE_LABELS[task.toLowerCase()] ?? task.slice(0, 3).toUpperCase();
 }
 
-export function isLayerTake(take?: Version | null): boolean {
+export function isLayerTake(take?: Take | null): boolean {
   return Boolean(take && (take.task === 'lego' || take.provenance?.target === 'layer'));
 }
 
-export function isMasterTargetTake(take?: Version | null): boolean {
+export function isMasterTargetTake(take?: Take | null): boolean {
   if (!take || isLayerTake(take)) return false;
   if (take.provenance?.target === 'stem') return false;
   if (take.provenance?.target === 'master' || take.task === 'text2music' || take.task === 'merge') return true;
@@ -62,7 +52,7 @@ export function isMasterTargetTake(take?: Version | null): boolean {
   return take.stem_id.startsWith('stem-master') || take.stem_id.startsWith('stm-master');
 }
 
-export function layerTrackName(take?: Version | null): string {
+export function layerTrackName(take?: Take | null): string {
   const raw = take?.provenance?.layerName
     || take?.provenance?.parameters?.trackName
     || take?.provenance?.parameters?.submitted?.trackName
@@ -71,7 +61,7 @@ export function layerTrackName(take?: Version | null): string {
   return String(raw).trim().toLowerCase().replace(/\s+/g, '_');
 }
 
-export function isFullSongRemixTake(take?: Version | null): boolean {
+export function isFullSongRemixTake(take?: Take | null): boolean {
   return Boolean(
     take &&
     take.task === 'remix' &&
@@ -81,7 +71,7 @@ export function isFullSongRemixTake(take?: Version | null): boolean {
   );
 }
 
-export function pending(take: Version): boolean {
+export function pending(take: Take): boolean {
   return (
     !take.provenance?.mergedInto &&
     take.task !== 'merge' &&
@@ -146,63 +136,22 @@ export function masterArrangement(
   return { segments, duration: total };
 }
 
-interface Snapshot {
-  id: string;
-  parent_commit_id?: string | null;
-  timeline_snapshot?: { action?: string; activeTakeId?: string; provenance?: { target?: string; region?: { start: number; end: number } | null } };
-}
-
-export function segments(commits: Snapshot[]) {
-  let applied: { id: string; start: number; end: number }[] = [];
-  const versions = new Map<string, typeof applied>();
-  for (const commit of [...commits].reverse()) {
-    const snapshot = commit.timeline_snapshot;
-    if (snapshot?.provenance?.target && snapshot.provenance.target !== 'master') continue;
-    const id = snapshot?.activeTakeId;
-    if (!id) continue;
-    if (snapshot.action === 'merge' && snapshot.provenance?.region) {
-      const { start, end } = snapshot.provenance.region;
-      applied = applied.flatMap(segment => {
-        if (segment.end <= start || segment.start >= end) return [segment];
-        return [
-          ...(segment.start < start ? [{ ...segment, end: start }] : []),
-          ...(segment.end > end ? [{ ...segment, start: end }] : []),
-        ];
-      });
-      applied.push({ id, start, end });
-    } else if (snapshot.action === 'base') {
-      applied = [...(versions.get(id) ?? [])];
-    }
-    versions.set(id, [...applied]);
-  }
-  return applied;
-}
-
-interface Lane {
-  id: string;
-  stemId?: string;
-  activeTakeId?: string;
-  activeVersionTakeId?: string | null;
-  muted?: boolean;
-  clips: { url: string; startTime?: number; duration?: number; origin?: number }[];
-}
-
-export function retained<T extends Lane>(tracks: T[], takes: Version[]): T[] {
+export function retained<T extends DAWTrack>(tracks: T[], takes: Take[]): T[] {
   const ids = new Set(takes.filter(t => pending(t) && !isLayerTake(t) && !isFullSongRemixTake(t)).map(take => take.id));
   return tracks.filter(track => track.id !== track.activeTakeId || ids.has(track.id));
 }
 
-export function isBase(take: Version, tracks: Lane[], takes: Version[]): boolean {
+export function isBase(take: Take, tracks: DAWTrack[], takes: Take[]): boolean {
   const isMaster = isMasterTargetTake(take);
   const lane = !isMaster && take.stem_id
-    ? tracks.find(track => track.id === take.stem_id || (track as Lane & { stemId?: string }).stemId === take.stem_id)
+    ? tracks.find(track => track.id === take.stem_id || track.stemId === take.stem_id)
     : tracks.find(track => track.id === 'master');
   if (!take.is_active || !lane) return false;
   const active = takes.filter(version => version.is_active && (isMaster ? isMasterTargetTake(version) : (version.stem_id ?? null) === (take.stem_id ?? null)));
   return active.length === 1 || lane.clips[0]?.url === take.url;
 }
 
-export function mounted(take: Version, tracks: Lane[], takes: Version[]): boolean {
+export function mounted(take: Take, tracks: DAWTrack[], takes: Take[]): boolean {
   if (tracks.some(track => track.activeVersionTakeId === take.id)) return true;
   const track = tracks.find(track => track.id === take.id && track.activeTakeId === take.id);
   if (track) return true;
@@ -213,36 +162,36 @@ export function mounted(take: Version, tracks: Lane[], takes: Version[]): boolea
   return Boolean(lane && !lane.muted && isBase(take, tracks, takes));
 }
 
-export function preview(take: Version) {
+export function preview(take: Take) {
   const region = take.provenance?.region ?? (take.editing_start != null && take.editing_end != null ? { start: take.editing_start, end: take.editing_end } : null);
   const start = take.provenance?.audioOffset ?? region?.start ?? 0;
   const duration = region ? region.end - region.start : undefined;
   return { start, end: duration === undefined ? undefined : start + duration, timelineStart: region?.start ?? 0 };
 }
 
-export function interval(take: Version, duration: number) {
+export function interval(take: Take, duration: number) {
   const range = preview(take);
   return { start: range.timelineStart, end: range.timelineStart + (range.end === undefined ? take.provenance?.outputDuration ?? duration : range.end - range.start) };
 }
 
-export function source(take: Version, tracks: Array<Lane & { stemId?: string }>) {
+export function source(take: Take, tracks: DAWTrack[]) {
   const id = isMasterTargetTake(take) || (take.provenance?.target === 'layer' && !take.stem_id) ? 'master' : take.stem_id;
   return tracks.find(track => track.id === id || track.stemId === id)?.id ?? null;
 }
 
-export function clips(take: Version, duration: number) {
+export function clips(take: Take, duration: number) {
   const range = preview(take);
   return (take.provenance?.regions ?? [interval(take, duration)]).map(region => ({
-    id: `${take.id}:${region.start}:${region.end}`, name: `Take`, url: take.url,
+    id: `${take.id}:${region.start}:${region.end}`, name: 'Take', url: take.url,
     startTime: region.start, offset: range.start + region.start - range.timelineStart,
     duration: region.end - region.start,
   }));
 }
 
-export function sourceInterval(take: Version, tracks: Lane[], region: { start: number; end: number }) {
+export function sourceInterval(take: Take, tracks: DAWTrack[], region: { start: number; end: number }) {
   const track = tracks.find(track => track.id === take.id && track.activeTakeId === take.id);
   const part = track?.clips.find(clip => clip.startTime !== undefined && clip.duration !== undefined && region.start >= clip.startTime && region.end <= clip.startTime + clip.duration) ?? track?.clips[0];
-  const shift = part ? part.startTime! - (part.origin ?? part.startTime!) : 0;
+  const shift = part ? part.startTime - (part.origin ?? part.startTime) : 0;
   const range = preview(take);
   const delta = range.start - range.timelineStart;
   return { start: Math.max(0, region.start - shift + delta), end: Math.max(0, region.end - shift + delta) };

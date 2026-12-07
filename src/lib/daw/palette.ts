@@ -1,3 +1,173 @@
+export type TrackRole = 'master' | 'vocals' | 'drums' | 'bass' | 'guitar' | 'keys' | 'other';
+
+export interface StemSpec {
+  readonly key: string;
+  readonly color: string;
+  readonly code: string;
+  readonly label: string;
+  readonly role: TrackRole;
+  readonly exact: readonly string[];
+  readonly keywords: readonly string[];
+  readonly requireAll?: readonly string[];
+}
+
+export const STEMS: readonly StemSpec[] = [
+  {
+    key: 'backing_vocals',
+    color: '#38bdf8',
+    code: 'BGV',
+    label: 'BACKING VOCALS',
+    role: 'vocals',
+    exact: ['backing vocals', 'backing_vocals'],
+    keywords: [],
+    requireAll: ['backing', 'vocal'],
+  },
+  {
+    key: 'vocals',
+    color: '#00f0ff',
+    code: 'VOC',
+    label: 'VOCALS',
+    role: 'vocals',
+    exact: ['vocals', 'vocal'],
+    keywords: ['vocal', 'vox', 'sing'],
+  },
+  {
+    key: 'percussion',
+    color: '#fb923c',
+    code: 'PER',
+    label: 'PERCUSSION',
+    role: 'drums',
+    exact: ['percussion'],
+    keywords: ['percussion', 'perc'],
+  },
+  {
+    key: 'drums',
+    color: '#ff5500',
+    code: 'DRM',
+    label: 'DRUMS',
+    role: 'drums',
+    exact: ['drums', 'drum', 'drum seq', 'sequencer'],
+    keywords: ['drum', 'sequencer', 'beat'],
+  },
+  {
+    key: 'bass',
+    color: '#ffb700',
+    code: 'BAS',
+    label: 'BASS',
+    role: 'bass',
+    exact: ['bass'],
+    keywords: ['bass', 'sub', '808'],
+  },
+  {
+    key: 'code',
+    color: '#d946ef',
+    code: 'COD',
+    label: 'CODE',
+    role: 'keys',
+    exact: ['strudel', 'code', 'live code'],
+    keywords: ['strudel', 'code'],
+  },
+  {
+    key: 'synth',
+    color: '#d946ef',
+    code: 'SYN',
+    label: 'SYNTH',
+    role: 'keys',
+    exact: ['synth'],
+    keywords: ['synth', 'pad'],
+  },
+  {
+    key: 'keys',
+    color: '#ec4899',
+    code: 'KEY',
+    label: 'KEYS',
+    role: 'keys',
+    exact: ['keyboard', 'keys', 'keys synth', 'pianoroll'],
+    keywords: ['key', 'piano'],
+  },
+  {
+    key: 'guitar',
+    color: '#10b981',
+    code: 'GTR',
+    label: 'GUITAR',
+    role: 'guitar',
+    exact: ['guitar'],
+    keywords: ['guitar', 'gtr'],
+  },
+  {
+    key: 'strings',
+    color: '#f43f5e',
+    code: 'STR',
+    label: 'STRINGS',
+    role: 'other',
+    exact: ['strings'],
+    keywords: ['string'],
+  },
+  {
+    key: 'woodwinds',
+    color: '#2dd4bf',
+    code: 'WIN',
+    label: 'WOODWINDS',
+    role: 'other',
+    exact: ['woodwinds'],
+    keywords: ['woodwind', 'flute', 'sax'],
+  },
+  {
+    key: 'brass',
+    color: '#facc15',
+    code: 'BRS',
+    label: 'BRASS',
+    role: 'other',
+    exact: ['brass'],
+    keywords: ['brass', 'horn', 'trumpet'],
+  },
+  {
+    key: 'fx',
+    color: '#818cf8',
+    code: 'FX',
+    label: 'FX',
+    role: 'other',
+    exact: ['fx'],
+    keywords: ['fx', 'sfx'],
+  },
+  {
+    key: 'sample',
+    color: '#00e676',
+    code: 'SMP',
+    label: 'SAMPLE',
+    role: 'other',
+    exact: ['sample', 'sampler'],
+    keywords: ['sample'],
+  },
+  {
+    key: 'master',
+    color: '#a855f7',
+    code: 'MST',
+    label: 'MASTER',
+    role: 'master',
+    exact: ['master', 'main'],
+    keywords: ['master', 'main'],
+  },
+  {
+    key: 'instrumental',
+    color: '#3b82f6',
+    code: 'INS',
+    label: 'INSTRUMENTAL',
+    role: 'other',
+    exact: ['instrumental'],
+    keywords: ['instrumental'],
+  },
+  {
+    key: 'other',
+    color: '#00e676',
+    code: 'OTH',
+    label: 'OTHER',
+    role: 'other',
+    exact: ['other'],
+    keywords: ['other'],
+  },
+] as const;
+
 export const STEM_PALETTE = {
   master: '#a855f7',
   vocals: '#00f0ff',
@@ -18,133 +188,62 @@ export const STEM_PALETTE = {
 
 export type StemType = keyof typeof STEM_PALETTE;
 
+function matchSpec(text: string): StemSpec | undefined {
+  const normalized = (text || '').trim().toLowerCase();
+  if (!normalized) return undefined;
+  const spaced = normalized.replace(/_/g, ' ');
+  for (const spec of STEMS) {
+    if (spec.exact.includes(normalized) || spec.exact.includes(spaced)) return spec;
+  }
+  for (const spec of STEMS) {
+    if (spec.requireAll && spec.requireAll.every((token) => normalized.includes(token))) {
+      return spec;
+    }
+    if (spec.keywords.some((kw) => normalized.includes(kw))) {
+      return spec;
+    }
+  }
+  return undefined;
+}
+
+function splitTrackSuffix(raw: string): { base: string; suffix: string | null } {
+  const trimmed = raw.trim();
+  const lastSpace = trimmed.lastIndexOf(' ');
+  if (lastSpace > 0) {
+    const tail = trimmed.slice(lastSpace + 1);
+    if (tail.length > 0 && /^\d+$/.test(tail)) {
+      return { base: trimmed.slice(0, lastSpace).trim().toLowerCase(), suffix: tail };
+    }
+  }
+  return { base: trimmed.toLowerCase(), suffix: null };
+}
+
 export function getStemColor(name: string): string {
-  const lower = (name || '').toLowerCase();
-  if (lower.includes('backing') && lower.includes('vocal')) return STEM_PALETTE.backing_vocals;
-  if (lower.includes('vocal')) return STEM_PALETTE.vocals;
-  if (lower.includes('percussion')) return STEM_PALETTE.percussion;
-  if (lower.includes('drum') || lower.includes('sequencer')) return STEM_PALETTE.drums;
-  if (lower.includes('bass')) return STEM_PALETTE.bass;
-  if (lower.includes('synth') || lower.includes('strudel') || lower.includes('code')) return STEM_PALETTE.synth;
-  if (lower.includes('key') || lower.includes('piano')) return STEM_PALETTE.keys;
-  if (lower.includes('guitar')) return STEM_PALETTE.guitar;
-  if (lower.includes('string')) return STEM_PALETTE.strings;
-  if (lower.includes('woodwind') || lower.includes('flute') || lower.includes('sax')) return STEM_PALETTE.woodwinds;
-  if (lower.includes('brass') || lower.includes('horn') || lower.includes('trumpet')) return STEM_PALETTE.brass;
-  if (lower.includes('fx') || lower.includes('sfx')) return STEM_PALETTE.fx;
-  if (lower.includes('master') || lower.includes('main')) return STEM_PALETTE.master;
-  if (lower.includes('instrumental')) return STEM_PALETTE.instrumental;
-  return STEM_PALETTE.other;
+  return matchSpec(name)?.color ?? STEM_PALETTE.other;
+}
+
+export function inferTrackRole(name?: string, id?: string): TrackRole {
+  const combined = `${name || ''} ${id || ''}`.trim();
+  const matched = matchSpec(combined);
+  if (!matched || matched.role === 'other') return 'master';
+  return matched.role;
 }
 
 export function formatTrackBadgeCode(trackItem: { id?: string; name?: string; type?: string }): string {
   if (trackItem.id === 'master') return 'MST';
   const raw = (trackItem.name || trackItem.type || '').trim();
-  const numMatch = raw.match(/\s+(\d+)$/);
-  const base = raw.replace(/\s+\d+$/, '').toLowerCase();
-  const codeMap: Record<string, string> = {
-    vocals: 'VOC',
-    'backing vocals': 'BGV',
-    backing_vocals: 'BGV',
-    drums: 'DRM',
-    'drum seq': 'DRM',
-    sequencer: 'DRM',
-    bass: 'BAS',
-    guitar: 'GTR',
-    keyboard: 'KEY',
-    keys: 'KEY',
-    'keys synth': 'KEY',
-    pianoroll: 'KEY',
-    strings: 'STR',
-    synth: 'SYN',
-    woodwinds: 'WIN',
-    brass: 'BRS',
-    percussion: 'PER',
-    fx: 'FX',
-    sample: 'SMP',
-    sampler: 'SMP',
-    strudel: 'COD',
-    code: 'COD',
-    'live code': 'COD',
-    other: 'OTH',
-    instrumental: 'INS',
-  };
-  let matched = codeMap[base];
-  if (!matched) {
-    if (base.includes('backing') && base.includes('vocal')) matched = 'BGV';
-    else if (base.includes('vocal')) matched = 'VOC';
-    else if (base.includes('percussion')) matched = 'PER';
-    else if (base.includes('drum') || base.includes('sequencer')) matched = 'DRM';
-    else if (base.includes('bass')) matched = 'BAS';
-    else if (base.includes('guitar')) matched = 'GTR';
-    else if (base.includes('key') || base.includes('piano')) matched = 'KEY';
-    else if (base.includes('synth')) matched = 'SYN';
-    else if (base.includes('string')) matched = 'STR';
-    else if (base.includes('woodwind') || base.includes('flute') || base.includes('sax')) matched = 'WIN';
-    else if (base.includes('brass') || base.includes('horn') || base.includes('trumpet')) matched = 'BRS';
-    else if (base.includes('fx') || base.includes('sfx')) matched = 'FX';
-    else if (base.includes('sample')) matched = 'SMP';
-    else if (base.includes('strudel') || base.includes('code')) matched = 'COD';
-    else if (base.includes('other')) matched = 'OTH';
-    else if (base.includes('instrumental')) matched = 'INS';
-  }
-  const code = matched || (trackItem.type ? codeMap[trackItem.type] : undefined) || base.slice(0, 3).toUpperCase();
-  return numMatch ? `${code} ${numMatch[1]}` : code;
+  const { base, suffix } = splitTrackSuffix(raw);
+  const matched = matchSpec(base) ?? (trackItem.type ? matchSpec(trackItem.type) : undefined);
+  const code = matched?.code ?? base.slice(0, 3).toUpperCase();
+  return suffix ? `${code} ${suffix}` : code;
 }
 
 export function formatTrackBadgeFull(trackItem: { id?: string; name?: string; type?: string }): string {
   if (trackItem.id === 'master') return 'MASTER';
   const raw = (trackItem.name || trackItem.type || '').trim();
-  const numMatch = raw.match(/\s+(\d+)$/);
-  const base = raw.replace(/\s+\d+$/, '').toLowerCase();
-  const fullMap: Record<string, string> = {
-    vocals: 'VOCALS',
-    'backing vocals': 'BACKING VOCALS',
-    backing_vocals: 'BACKING VOCALS',
-    drums: 'DRUMS',
-    'drum seq': 'DRUMS',
-    sequencer: 'DRUMS',
-    bass: 'BASS',
-    guitar: 'GUITAR',
-    keyboard: 'KEYS',
-    keys: 'KEYS',
-    'keys synth': 'KEYS',
-    pianoroll: 'KEYS',
-    strings: 'STRINGS',
-    synth: 'SYNTH',
-    woodwinds: 'WOODWINDS',
-    brass: 'BRASS',
-    percussion: 'PERCUSSION',
-    fx: 'FX',
-    sample: 'SAMPLE',
-    sampler: 'SAMPLE',
-    strudel: 'CODE',
-    code: 'CODE',
-    'live code': 'LIVE CODE',
-    other: 'OTHER',
-    instrumental: 'INSTRUMENTAL',
-  };
-  let matched = fullMap[base];
-  if (!matched) {
-    if (base.includes('backing') && base.includes('vocal')) matched = 'BACKING VOCALS';
-    else if (base.includes('vocal')) matched = 'VOCALS';
-    else if (base.includes('percussion')) matched = 'PERCUSSION';
-    else if (base.includes('drum') || base.includes('sequencer')) matched = 'DRUMS';
-    else if (base.includes('bass')) matched = 'BASS';
-    else if (base.includes('guitar')) matched = 'GUITAR';
-    else if (base.includes('key') || base.includes('piano')) matched = 'KEYS';
-    else if (base.includes('synth')) matched = 'SYNTH';
-    else if (base.includes('string')) matched = 'STRINGS';
-    else if (base.includes('woodwind') || base.includes('flute') || base.includes('sax')) matched = 'WOODWINDS';
-    else if (base.includes('brass') || base.includes('horn') || base.includes('trumpet')) matched = 'BRASS';
-    else if (base.includes('fx') || base.includes('sfx')) matched = 'FX';
-    else if (base.includes('sample')) matched = 'SAMPLE';
-    else if (base.includes('strudel') || base.includes('code')) matched = 'LIVE CODE';
-    else if (base.includes('other')) matched = 'OTHER';
-    else if (base.includes('instrumental')) matched = 'INSTRUMENTAL';
-  }
-  const full = matched || (trackItem.type ? fullMap[trackItem.type] : undefined) || base.toUpperCase() || 'TRACK';
-  return numMatch ? `${full} ${numMatch[1]}` : full;
+  const { base, suffix } = splitTrackSuffix(raw);
+  if (base === 'live code') return suffix ? `LIVE CODE ${suffix}` : 'LIVE CODE';
+  const matched = matchSpec(base) ?? (trackItem.type ? matchSpec(trackItem.type) : undefined);
+  const full = matched?.label ?? (base.toUpperCase() || 'TRACK');
+  return suffix ? `${full} ${suffix}` : full;
 }
-
-

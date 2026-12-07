@@ -1,15 +1,4 @@
-import type { DAWClip } from './store';
-
-export interface ClipboardSegment {
-  sourceTrackId: string;
-  duration: number;
-  clips: Array<Omit<DAWClip, 'buffer'>>;
-}
-
-export interface SilenceGap {
-  start: number;
-  end: number;
-}
+import type { ClipboardSegment, DAWClip, SilenceGap } from './types';
 
 const EPS = 0.005;
 const MIN_CLIP_DUR = 0.02;
