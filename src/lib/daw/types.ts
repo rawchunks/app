@@ -143,6 +143,164 @@ export interface SynthTrackVersion {
   strudelCode?: string;
 }
 
+export type DeviceKind =
+  | 'sculpt'
+  | 'eq'
+  | 'comp'
+  | 'limiter'
+  | 'reverb'
+  | 'delay'
+  | 'saturator'
+  | 'pitch'
+  | 'modulator'
+  | 'spatial'
+  | 'synth'
+  | 'drums'
+  | 'sampler'
+  | 'filter'
+  | 'wclap'
+  | 'custom';
+
+export interface Device {
+  id: string;
+  kind: DeviceKind;
+  name: string;
+  enabled: boolean;
+  bypassed?: boolean;
+  preset?: string;
+  pluginId?: string;
+  source?: string;
+  params: Record<string, number | string | boolean>;
+}
+
+export interface Bus {
+  trimDb: number;
+  hpfHz: number;
+  width: number;
+  polarity: boolean;
+  mono: boolean;
+  sendA: number;
+  sendB: number;
+  outBus: string;
+  sidechainSource: string | null;
+  dim: boolean;
+}
+
+export interface OrbitKeyframe {
+  time: number;
+  azimuth: number;
+  elevation: number;
+  distance: number;
+}
+
+export interface Spatial {
+  enabled: boolean;
+  azimuth: number;
+  elevation: number;
+  distance: number;
+  roomSize: number;
+  roomPreset: string;
+  spread: number;
+  mode: 'binaural' | 'hoa' | 'stereo';
+  binaural: boolean;
+  orbitKeyframes: OrbitKeyframe[];
+}
+
+export interface AutomationPoint {
+  id: string;
+  time: number;
+  value: number;
+  curve?: number;
+}
+
+export interface AutomationLane {
+  id: string;
+  trackId: string;
+  param: string;
+  mode: 'read' | 'write' | 'touch' | 'latch';
+  visible: boolean;
+  trimOffset: number;
+  points: AutomationPoint[];
+}
+
+export interface ModRoute {
+  id: string;
+  sourceTrackId: string;
+  sourceId: string;
+  targetTrackId: string;
+  targetDeviceId: string;
+  targetParam: string;
+  depth: number;
+  bipolar?: boolean;
+}
+
+export interface EqBand {
+  id: string;
+  label: string;
+  type: 'lowshelf' | 'peaking' | 'highshelf' | 'highpass' | 'lowpass';
+  freq: number;
+  gainDb: number;
+  q: number;
+  enabled: boolean;
+  dynamic?: number;
+}
+
+export interface MasterEq {
+  enabled: boolean;
+  linearPhase: boolean;
+  bypassed: boolean;
+  bands: EqBand[];
+  ceilDb: number;
+  driveDb: number;
+  widthPct: number;
+}
+
+export type WorkbenchTab = 'master' | 'fx' | 'instruments' | 'stage';
+export type RightTab = 'create' | 'lyrics' | 'assistant';
+export type TypingTarget = 'keys' | 'drums' | null;
+export type SpectralMode = 'wave' | 'spec' | 'blend';
+
+export interface ScoreSection {
+  id: string;
+  label: string;
+  startSec: number;
+  endSec: number;
+  color?: string;
+}
+
+export interface ScoreChord {
+  chord: string;
+  startSec: number;
+  endSec: number;
+  confidence?: number;
+}
+
+export interface ScoreBeat {
+  timeSec: number;
+  bar: number;
+  beat: number;
+  downbeat?: boolean;
+}
+
+export interface ScoreWord {
+  text: string;
+  startSec: number;
+  endSec: number;
+  confidence?: number;
+}
+
+export interface SongScore {
+  songId: string;
+  bpm: number;
+  key: string;
+  timeSignature: [number, number];
+  durationSec: number;
+  sections: ScoreSection[];
+  chords: ScoreChord[];
+  beats: ScoreBeat[];
+  words: ScoreWord[];
+}
+
 export interface DAWTrack {
   id: string;
   stemId?: string;
