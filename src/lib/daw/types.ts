@@ -301,6 +301,39 @@ export interface SongScore {
   words: ScoreWord[];
 }
 
+export interface TrackTelemetry {
+  left: number;
+  right: number;
+  peakDb: number;
+  rmsDb: number;
+  grDb: number;
+}
+
+export interface Telemetry {
+  playheadSec: number;
+  playing: boolean;
+  sampleRate: number;
+  leftPeak: number;
+  rightPeak: number;
+  leftRms: number;
+  rightRms: number;
+  gainReductionDb: number;
+  lufsMomentary: number;
+  lufsShortTerm: number;
+  lufsIntegrated: number;
+  lra: number;
+  truePeakLeft: number;
+  truePeakRight: number;
+  truePeakMax: number;
+  phase: number;
+  pdcSamples: number;
+  pdcMs: number;
+  cpuLoad: number;
+  fftBins: Float32Array;
+  trackMeters: Record<string, TrackTelemetry>;
+  timestamp: number;
+}
+
 export interface DAWTrack {
   id: string;
   stemId?: string;
@@ -315,6 +348,12 @@ export interface DAWTrack {
   solo: boolean;
   mixer?: { volume: number; pan: number; muted: boolean; solo: boolean };
   fx: DSPFxConfig;
+  devices?: Device[];
+  bus?: Bus;
+  spatial?: Spatial;
+  automationLanes?: AutomationLane[];
+  modRoutes?: ModRoute[];
+  recordArmed?: boolean;
   sculpt?: WaveSculptState;
   clips: DAWClip[];
   sequencerVoices?: SequencerVoice[];
@@ -410,6 +449,11 @@ export interface HistorySnapshot {
   duration: number;
   sectionEdits: SectionEditRegion[];
   serverMasterTakeId?: string | null;
+  masterEq?: MasterEq;
+  matchTargetLufs?: number;
+  abCompareOriginal?: boolean;
+  modRoutes?: ModRoute[];
+  automationLanes?: AutomationLane[];
 }
 
 export interface ProjectInput {
@@ -473,11 +517,62 @@ export interface DAWState {
   clearHistory: () => void;
   undo: () => boolean;
   redo: () => boolean;
+  revertLastChange: () => boolean;
+  revertAllChanges: () => Promise<void>;
   carveSelection: (trackId?: string) => boolean;
   copySelection: (trackId?: string) => boolean;
   cutSelection: (trackId?: string) => boolean;
   pasteClipboard: (targetTime?: number, trackId?: string, overlay?: boolean) => boolean;
   moveClip: (trackId: string, clipId: string, newStartTime: number) => void;
+
+  // Concept 1 Workbench, Mastering, Spatial, Devices, Automation & Score State
+  activeWorkbenchTab: WorkbenchTab;
+  setActiveWorkbenchTab: (tab: WorkbenchTab) => void;
+  activeRightTab: RightTab;
+  setActiveRightTab: (tab: RightTab) => void;
+  masterEq: MasterEq;
+  updateMasterEq: (partial: Partial<MasterEq>) => void;
+  updateMasterEqBand: (bandId: string, partial: Partial<EqBand>) => void;
+  resetMasterEq: () => void;
+  matchTargetLufs: number;
+  setMatchTargetLufs: (lufs: number) => void;
+  abCompareOriginal: boolean;
+  setAbCompareOriginal: (enabled: boolean) => void;
+  toggleAbCompare: () => void;
+  songScore: SongScore | null;
+  setSongScore: (score: SongScore | null) => void;
+  musicalTypingTarget: TypingTarget;
+  setMusicalTypingTarget: (target: TypingTarget) => void;
+  automationVisible: boolean;
+  setAutomationVisible: (visible: boolean) => void;
+  spectralMode: SpectralMode;
+  setSpectralMode: (mode: SpectralMode) => void;
+  modRoutes: ModRoute[];
+  setModRoutes: (routes: ModRoute[]) => void;
+  addModRoute: (route: Omit<ModRoute, 'id'> & { id?: string }) => ModRoute;
+  removeModRoute: (routeId: string) => void;
+  automationLanes: AutomationLane[];
+  upsertAutomationLane: (lane: AutomationLane) => void;
+  setAutomationPoint: (
+    trackId: string,
+    param: string,
+    point: Omit<AutomationPoint, 'id'> & { id?: string },
+  ) => void;
+  removeAutomationPoint: (trackId: string, param: string, pointId: string) => void;
+  setAutomationLaneMode: (trackId: string, param: string, mode: AutomationLane['mode']) => void;
+  setAutomationTrim: (trackId: string, param: string, trimOffset: number) => void;
+  setTrackDevices: (trackId: string, devices: Device[]) => void;
+  addTrackDevice: (trackId: string, kind: DeviceKind, preset?: string) => Device;
+  updateTrackDevice: (
+    trackId: string,
+    deviceId: string,
+    partial: Partial<Device> & { params?: Record<string, number | string | boolean> },
+  ) => void;
+  removeTrackDevice: (trackId: string, deviceId: string) => void;
+  reorderTrackDevices: (trackId: string, fromIndex: number, toIndex: number) => void;
+  updateTrackBus: (trackId: string, partial: Partial<Bus>) => void;
+  updateTrackSpatial: (trackId: string, partial: Partial<Spatial>) => void;
+  clearAllSolos: () => void;
 
   // Project & Transport actions
   initProject: (songId: string, songTitle: string, duration: number, masterUrl: string, project?: ProjectInput) => void;
