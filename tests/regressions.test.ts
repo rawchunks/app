@@ -2,33 +2,34 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   applyWaveSculptToAudioBuffer,
-  createDefaultWaveSculpt,
   evaluateGranularField,
   evaluateRegionMask,
-  type WaveSculptState,
-} from '@/lib/daw/peaks';
+} from '@/lib/audio/sculpt';
+import {
+  getCachedDecodedAudioBuffer,
+  setCachedDecodedAudioBuffer,
+} from '@/lib/audio/fetch';
 import { computeTakeMakeupGain, dawEngine } from '@/lib/daw/engine';
 import {
-  DEFAULT_FX,
-  findSectionEditForRegion,
   isMasterLocallyModified,
+  useDawStore,
+} from '@/lib/daw/store';
+import {
+  DEFAULT_FX,
+  createDefaultWaveSculpt,
+  findSectionEditForRegion,
   isRangeCoveredByIntervals,
   isSectionEditFxModified,
   isSectionEditMixerModified,
   isSectionEditModified,
   mergeIntervals,
   subtractInterval,
-  useDawStore,
-} from '@/lib/daw/store';
-import { api, isPublicReadRequest } from '@/lib/api';
-import {
-  canonicalAddress,
-  readSongs,
-  readSongsWithTimestamp,
-  readTimedCache,
-  writeSongs,
-  writeTimedCache,
-} from '@/lib/cache';
+  type WaveSculptState,
+} from '@/lib/daw/types';
+import { api, isPublicRead } from '@/lib/api/client';
+import { canonical } from '@/lib/address';
+import { readSongs, readSongsWithTimestamp, writeSongs } from '@/lib/storage/catalog';
+import { readTimed, writeTimed } from '@/lib/storage/quota';
 
 function makeFakeAudioBuffer(channels: Float32Array[], sampleRate = 44100): AudioBuffer {
   const length = channels[0]?.length ?? 0;
@@ -347,7 +348,8 @@ describe('Pinned regional Master FX, Mixer, Volume, DAW Actions & Playback Track
       ),
     }));
 
-    const fetchMock = vi.spyOn(api, 'fetch').mockImplementation(async (url: string) => {
+    const fetchMock = vi.spyOn(api, 'fetch').mockImplementation(async (input: URL | RequestInfo) => {
+      const url = String(input);
       if (url.includes('/api/editing/activate')) {
         return new Response(
           JSON.stringify({ success: true, take: { ...originalTake, is_active: true } }),
@@ -428,42 +430,40 @@ describe('Pinned regional Master FX, Mixer, Volume, DAW Actions & Playback Track
   });
 
   it('toggles ORG/TK#* layers live without seeking/restarting and never kills playhead tracking while transport is running', () => {
-    const engineAny = dawEngine as any;
     const seekSpy = vi.spyOn(dawEngine, 'seek');
     const startSpy = vi.spyOn(dawEngine, 'startTransport');
 
-    engineAny.auditionLayerIds = ['master', 'tk-6'];
+    dawEngine.audition.auditionLayerIds = ['master', 'tk-6'];
     dawEngine.updateAuditionLayers(['tk-6']);
-    expect(engineAny.auditionLayerIds).toEqual(['tk-6']);
+    expect(dawEngine.audition.auditionLayerIds).toEqual(['tk-6']);
     expect(seekSpy).not.toHaveBeenCalled();
     expect(startSpy).not.toHaveBeenCalled();
 
     // Seeking beyond an active audition window clears stale auditionEnd & layer filters
-    engineAny.loopEnabled = false;
-    engineAny.auditionStart = 0;
-    engineAny.auditionEnd = 15;
-    engineAny.auditionLayerIds = ['master', 'tk-6'];
+    dawEngine.context.loopEnabled = false;
+    dawEngine.audition.auditionStart = 0;
+    dawEngine.audition.auditionEnd = 15;
+    dawEngine.audition.auditionLayerIds = ['master', 'tk-6'];
     dawEngine.seek(22);
-    expect(engineAny.auditionEnd).toBeNull();
-    expect(engineAny.auditionStart).toBeNull();
-    expect(engineAny.auditionLayerIds).toBeNull();
+    expect(dawEngine.audition.auditionEnd).toBeNull();
+    expect(dawEngine.audition.auditionStart).toBeNull();
+    expect(dawEngine.audition.auditionLayerIds).toBeNull();
 
     // clearAuditionFilter clears filters cleanly without error
-    engineAny.auditionLayerIds = ['tk-6'];
-    engineAny.auditionStart = 0;
-    engineAny.auditionEnd = 15;
+    dawEngine.audition.auditionLayerIds = ['tk-6'];
+    dawEngine.audition.auditionStart = 0;
+    dawEngine.audition.auditionEnd = 15;
     dawEngine.clearAuditionFilter();
-    expect(engineAny.auditionLayerIds).toBeNull();
-    expect(engineAny.auditionEnd).toBeNull();
+    expect(dawEngine.audition.auditionLayerIds).toBeNull();
+    expect(dawEngine.audition.auditionEnd).toBeNull();
   });
 
   it('never reuses or poisons AudioBuffer cache when syncTrackClips swaps clip-master to a newly merged URL', () => {
-    const engineAny = dawEngine as any;
     const oldBuf = makeFakeAudioBuffer([new Float32Array([0.1, 0.2, 0.3, 0.4])], 44100);
     const loadClipSpy = vi.spyOn(dawEngine, 'loadClip').mockResolvedValue();
 
-    engineAny.decodedBuffersByUrl.set('https://example.test/old-master.wav', oldBuf);
-    engineAny.clipLoads.set('master:clip-master', {
+    setCachedDecodedAudioBuffer('https://example.test/old-master.wav', oldBuf);
+    dawEngine.clips.clipLoads.set('master:clip-master', {
       trackId: 'master',
       clipId: 'clip-master',
       url: 'https://example.test/old-master.wav',
@@ -492,7 +492,7 @@ describe('Pinned regional Master FX, Mixer, Volume, DAW Actions & Playback Track
 
     dawEngine.syncTrackClips(mergedMasterTrack);
 
-    expect(engineAny.decodedBuffersByUrl.get('https://example.test/merged-master.wav')).toBeUndefined();
+    expect(getCachedDecodedAudioBuffer('https://example.test/merged-master.wav')).toBeNull();
     expect(loadClipSpy).toHaveBeenCalledWith(
       'master',
       'clip-master',
@@ -654,7 +654,8 @@ describe('Pinned regional Master FX, Mixer, Volume, DAW Actions & Playback Track
     let capturedActivateBody: any = null;
     let currentBase = mergedTake;
 
-    vi.spyOn(api, 'fetch').mockImplementation(async (url: string, init?: any) => {
+    vi.spyOn(api, 'fetch').mockImplementation(async (input: URL | RequestInfo, init?: any) => {
+      const url = String(input);
       if (url.includes('/api/editing/source')) {
         return new Response(JSON.stringify({ url: 'https://example.test/rendered-slice.wav' }), { status: 200 });
       }
@@ -747,8 +748,8 @@ describe('App-wide caching, canonical EVM keys, and preflight-free public GETs (
   it('canonicalizes mixed-case EVM addresses while keeping base58 Solana addresses intact', () => {
     const mixed = '0xe396121f1dFcA456D816A132Bd7639689f920794';
     const sol = 'J62vBhiY1skwoXLmh3VG7jpgu6nrwczXh7NAfZgZn2tz';
-    expect(canonicalAddress(mixed)).toBe(mixed.toLowerCase());
-    expect(canonicalAddress(sol)).toBe(sol);
+    expect(canonical(mixed)).toBe(mixed.toLowerCase());
+    expect(canonical(sol)).toBe(sol);
 
     writeSongs([{ id: 'sng-1', title: 'Track' } as any], mixed);
     expect(readSongs(mixed.toLowerCase())?.[0].id).toBe('sng-1');
@@ -758,28 +759,28 @@ describe('App-wide caching, canonical EVM keys, and preflight-free public GETs (
   });
 
   it('reads and writes timestamped cache entries for instant SWR hydration', () => {
-    writeTimedCache('market:folds:50:60', { count: 42 });
-    const entry = readTimedCache<{ count: number }>('market:folds:50:60');
+    writeTimed('market:folds:50:60', { count: 42 });
+    const entry = readTimed<{ count: number }>('market:folds:50:60');
     expect(entry?.data.count).toBe(42);
     expect(entry?.updatedAt).toBeGreaterThan(0);
   });
 
   it('classifies public read GETs as header-less simple CORS requests while preserving auth on private/write requests', () => {
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/songs'))).toBe(true);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/market/folds?limit=50'))).toBe(true);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/albums?public=true'))).toBe(true);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/playlists?limit=50'))).toBe(true);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/users?addresses=0x1'))).toBe(true);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/user/0x1'))).toBe(true);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/options'))).toBe(true);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/genres/covers?genres=pop'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/songs'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/market/folds?limit=50'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/albums?public=true'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/playlists?limit=50'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/users?addresses=0x1'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/user/0x1'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/options'))).toBe(true);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/genres/covers?genres=pop'))).toBe(true);
 
     // Private creator endpoints and mutations must NEVER bypass auth headers
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/songs?creator=0x1'))).toBe(false);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/albums?creator=0x1'))).toBe(false);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/playlists?creator=0x1'))).toBe(false);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/earnings?creator=0x1'))).toBe(false);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/songs'), { method: 'POST' })).toBe(false);
-    expect(isPublicReadRequest(new URL('https://api.rawchunks.space/api/songs'), { userAddress: '0x1' })).toBe(false);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/songs?creator=0x1'))).toBe(false);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/albums?creator=0x1'))).toBe(false);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/playlists?creator=0x1'))).toBe(false);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/earnings?creator=0x1'))).toBe(false);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/songs'), { method: 'POST' })).toBe(false);
+    expect(isPublicRead(new URL('https://api.rawchunks.space/api/songs'), { userAddress: '0x1' })).toBe(false);
   });
 });
