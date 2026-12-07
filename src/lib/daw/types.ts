@@ -699,6 +699,172 @@ export const DEFAULT_FX: DSPFxConfig = {
   spatial: { enabled: false, azimuth: 0, elevation: 0, distance: 1 },
 };
 
+export const DEFAULT_BUS: Bus = {
+  trimDb: 0,
+  hpfHz: 0,
+  width: 1,
+  polarity: false,
+  mono: false,
+  sendA: 0,
+  sendB: 0,
+  outBus: 'master',
+  sidechainSource: null,
+  dim: false,
+};
+
+export const DEFAULT_SPATIAL: Spatial = {
+  enabled: false,
+  azimuth: 0,
+  elevation: 0,
+  distance: 1,
+  roomSize: 0.35,
+  roomPreset: 'studio',
+  spread: 0.5,
+  mode: 'binaural',
+  binaural: true,
+  orbitKeyframes: [],
+};
+
+export const DEFAULT_MASTER_EQ: MasterEq = {
+  enabled: true,
+  linearPhase: true,
+  bypassed: false,
+  ceilDb: -1.0,
+  driveDb: 0,
+  widthPct: 100,
+  bands: [
+    { id: 'sub', label: 'SUB', type: 'lowshelf', freq: 60, gainDb: 0, q: 0.7, enabled: true },
+    { id: 'low', label: 'LOW', type: 'peaking', freq: 200, gainDb: 0, q: 1.0, enabled: true },
+    { id: 'pres', label: 'PRES', type: 'peaking', freq: 2500, gainDb: 0, q: 1.1, enabled: true },
+    { id: 'air', label: 'AIR', type: 'highshelf', freq: 10000, gainDb: 0, q: 0.7, enabled: true },
+  ],
+};
+
+export function createDefaultBus(): Bus {
+  return { ...DEFAULT_BUS };
+}
+
+export function createDefaultSpatial(): Spatial {
+  return { ...DEFAULT_SPATIAL, orbitKeyframes: [] };
+}
+
+export function createDefaultMasterEq(): MasterEq {
+  return {
+    ...DEFAULT_MASTER_EQ,
+    bands: DEFAULT_MASTER_EQ.bands.map((b) => ({ ...b })),
+  };
+}
+
+let deviceSeq = 0;
+
+export function createDefaultDevice(kind: DeviceKind, preset?: string): Device {
+  deviceSeq += 1;
+  const id = `dev-${kind}-${Date.now().toString(36)}-${deviceSeq}`;
+  const defaults: Record<DeviceKind, { name: string; params: Record<string, number | string | boolean> }> = {
+    sculpt: { name: 'Wave Sculpt', params: { crest: 0, texture: 0, drive: 0, fadeIn: 0, fadeOut: 0 } },
+    eq: {
+      name: '8-Band EQ',
+      params: {
+        hpfHz: 30,
+        b1Freq: 60, b1Gain: 0, b1Q: 0.7,
+        b2Freq: 160, b2Gain: 0, b2Q: 1.0,
+        b3Freq: 350, b3Gain: 0, b3Q: 1.1,
+        b4Freq: 900, b4Gain: 0, b4Q: 1.0,
+        b5Freq: 2200, b5Gain: 0, b5Q: 1.1,
+        b6Freq: 4800, b6Gain: 0, b6Q: 1.2,
+        b7Freq: 8500, b7Gain: 0, b7Q: 0.9,
+        b8Freq: 12000, b8Gain: 0, b8Q: 0.7,
+        linearPhase: false,
+      },
+    },
+    comp: {
+      name: 'Dynamics Comp',
+      params: { mode: 'vca', threshold: -18, ratio: 3.5, attackMs: 10, releaseMs: 120, knee: 6, makeupDb: 0, mix: 1 },
+    },
+    limiter: {
+      name: 'True-Peak Limiter',
+      params: { ceilingDb: -1.0, driveDb: 0, releaseMs: 80, oversample: 4, lufsTarget: -14 },
+    },
+    reverb: {
+      name: 'FDN Reverb',
+      params: { decay: 2.2, predelayMs: 18, damping: 0.35, size: 0.65, width: 1.0, wet: 0.28, shimmer: 0 },
+    },
+    delay: {
+      name: 'Tempo Delay',
+      params: { division: '1/8', timeMs: 350, sync: true, feedback: 0.38, pingPong: true, filterHz: 6500, wet: 0.24 },
+    },
+    saturator: {
+      name: 'Tape Saturator',
+      params: { mode: 'tape', drive: 0.25, tone: 0.5, bias: 0, outputDb: 0, wet: 1.0 },
+    },
+    pitch: {
+      name: 'Pitch & Time',
+      params: { semitones: 0, cents: 0, formant: 0, stretch: 1.0, scaleLock: false },
+    },
+    modulator: {
+      name: 'Modulator',
+      params: { mode: 'lfo', rateHz: 1.5, depth: 0.5, shape: 'sine', sync: true, phase: 0 },
+    },
+    spatial: {
+      name: '3D Spatial',
+      params: { azimuth: 0, elevation: 0, distance: 1.0, roomSize: 0.35, spread: 0.5, binaural: true },
+    },
+    synth: {
+      name: 'Poly Synth',
+      params: { waveform: 'sawtooth', cutoff: 4200, resonance: 1.2, attack: 0.015, decay: 0.2, sustain: 0.6, release: 0.35, unison: 2, detune: 8 },
+    },
+    drums: {
+      name: 'Drum Synth',
+      params: { kit: '909', punch: 0.6, tone: 0.5, swing: 0, drive: 0.15 },
+    },
+    sampler: {
+      name: 'Multi-Zone Sampler',
+      params: { mode: 'multizone', pitch: 0, attack: 0.005, release: 0.25, warp: false, grainSizeMs: 60 },
+    },
+    filter: {
+      name: 'Multimode Filter',
+      params: { cutoff: 4200, resonance: 1.0, mode: 'lowpass', drive: 0, wet: 1.0 },
+    },
+    wclap: {
+      name: 'WebCLAP Plugin',
+      params: { mix: 1.0 },
+    },
+    custom: {
+      name: 'Custom DSP',
+      params: { mix: 1.0, p0: 0.5, p1: 0.5, p2: 0.5, p3: 0.5 },
+    },
+  };
+  const spec = defaults[kind];
+  return {
+    id,
+    kind,
+    name: spec.name,
+    enabled: true,
+    bypassed: false,
+    ...(preset ? { preset } : {}),
+    params: { ...spec.params },
+  };
+}
+
+export function isTrackBusModified(track?: DAWTrack | null): boolean {
+  const b = track?.bus;
+  if (!b) return false;
+  return (
+    Math.abs(b.trimDb) > 0.05 ||
+    b.hpfHz > 1 ||
+    Math.abs(b.width - 1) > 0.01 ||
+    b.polarity ||
+    b.mono ||
+    b.sendA > 0.005 ||
+    b.sendB > 0.005 ||
+    b.dim
+  );
+}
+
+export function isTrackDevicesModified(track?: DAWTrack | null): boolean {
+  return Boolean(track?.devices?.some((d) => d.enabled && !d.bypassed));
+}
+
 export function snapTime(time: number, bpm: number, grid: string, triplet?: boolean): number {
   const secondsPerBeat = 60 / (bpm || 120);
   let stepSec = secondsPerBeat / 4;
@@ -878,6 +1044,8 @@ export function isMasterLocallyModified(
   if (sculpted) return true;
   if (isMasterClipsModified(master, state.duration)) return true;
   if (isTrackFxModified(master)) return true;
+  if (isTrackDevicesModified(master)) return true;
+  if (isTrackBusModified(master)) return true;
   if (isTrackMixerModified(master)) return true;
   return false;
 }
