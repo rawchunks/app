@@ -9,7 +9,10 @@ export type MacroMethod =
   | 'room'
   | 'delay'
   | 'scale'
-  | 'rev';
+  | 'rev'
+  | 'jux'
+  | 'degrade'
+  | 'degradeBy';
 
 export interface ModifierCall {
   method: string;

@@ -19,6 +19,7 @@ export interface StrudelEvent {
   duration: number; // 0.0 to 1.0 (normalized duration)
   type: 'sound' | 'note';
   value: string; // e.g. 'bd', 'sd', 'hh', 'oh', 'cp', 'rim', 'tom', 'ht', 'mt', 'lt', 'ride' or note 'C3', 'Eb3'
+  voiceId?: number; // Isolated voice/layer index inside stack() or multi-line patterns
   synthSound?: string; // e.g. 'sawtooth', 'square', 'triangle', 'sine', 'supersaw'
   gain?: number;
   lpf?: number;
@@ -26,6 +27,7 @@ export interface StrudelEvent {
   pan?: number;
   room?: number;
   delay?: number;
+  speed?: number;
   cycle?: number;
 }
 
@@ -301,18 +303,49 @@ function resolveCycleAlternations(str: string, cycleIndex: number): string {
 }
 
 interface SubExpressionPlan {
+  voiceId: number;
   patternType: 'sound' | 'note';
   patternContent: string;
   synthSound?: string;
   scaleSpec?: { rootSemi: number; intervals: number[]; useFlats: boolean };
   subRateModifier: number;
+  speed?: number;
   gain?: number;
   lpf?: number;
   hpf?: number;
   pan?: number;
   room?: number;
   delay?: number;
+  degradeProb?: number;
+  juxTransform?: 'rev' | 'fast2' | 'slow2' | 'none';
   subReversed: boolean;
+}
+
+function deterministicHash(seed: number): number {
+  let x = (seed | 0) ^ 0x9e3779b9;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+}
+
+function detectMiniSlowCycles(str: string): number {
+  let period = 1;
+  const matches = str.matchAll(/\/(\d+)/g);
+  for (const m of matches) {
+    const n = parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > 1 && n <= 16) {
+      period = lcm(period, n);
+    }
+  }
+  return period;
+}
+
+function parseJuxTransform(argText: string): 'rev' | 'fast2' | 'slow2' | 'none' {
+  const clean = argText.trim().toLowerCase();
+  if (!clean || clean === 'rev' || clean.includes('.rev')) return 'rev';
+  if (clean.includes('fast')) return 'fast2';
+  if (clean.includes('slow')) return 'slow2';
+  return 'rev';
 }
 
 const PARSE_CACHE_LIMIT = 64;
@@ -333,7 +366,7 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
   const subExprs = splitSubExpressions(cleanedCode);
 
   let overallRateModifier = 1.0;
-  const globalReversed = findModifierCalls(cleanedCode, 'rev').length > 0;
+  let anyReversed = false;
   const plans: SubExpressionPlan[] = [];
   let totalCycles = 1;
 
@@ -343,6 +376,7 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
 
     const calls = findModifierCalls(trimmed);
     let subRateModifier = 1.0;
+    let speed: number | undefined;
     let gain: number | undefined;
     let lpf: number | undefined;
     let hpf: number | undefined;
@@ -350,12 +384,18 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
     let room: number | undefined;
     let delay: number | undefined;
     let scaleStr: string | undefined;
-    let subReversed = globalReversed;
+    let degradeProb: number | undefined;
+    let juxTransform: 'rev' | 'fast2' | 'slow2' | 'none' | undefined;
+    let subReversed = false;
 
     for (const call of calls) {
-      if (call.method === 'fast' || call.method === 'speed') {
+      if (call.method === 'fast') {
         const val = call.numberValue !== null && call.numberValue > 0 ? call.numberValue : 1.0;
         subRateModifier *= val;
+      } else if (call.method === 'speed') {
+        const val = call.numberValue !== null && call.numberValue > 0 ? call.numberValue : 1.0;
+        subRateModifier *= val;
+        speed = val;
       } else if (call.method === 'slow') {
         const val = call.numberValue !== null && call.numberValue > 0 ? call.numberValue : 1.0;
         subRateModifier /= val;
@@ -375,6 +415,14 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
         scaleStr = call.stringValue;
       } else if (call.method === 'rev') {
         subReversed = true;
+        anyReversed = true;
+      } else if (call.method === 'degrade') {
+        degradeProb = 0.5;
+      } else if (call.method === 'degradeBy') {
+        const p = call.numberValue !== null ? Math.max(0, Math.min(1, call.numberValue)) : 0.5;
+        degradeProb = p;
+      } else if (call.method === 'jux') {
+        juxTransform = parseJuxTransform(call.argText);
       }
     }
 
@@ -421,7 +469,7 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
 
     patternContent = expandEuclideanRhythms(patternContent);
 
-    const exprCycles = detectAngleBracketCycles(patternContent);
+    const exprCycles = lcm(detectAngleBracketCycles(patternContent), detectMiniSlowCycles(patternContent));
     totalCycles = lcm(totalCycles, exprCycles);
     if (plans.length > 0 && subRateModifier < 1.0 && subRateModifier >= 0.125) {
       const slowSpan = Math.round(1 / subRateModifier);
@@ -429,17 +477,21 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
     }
 
     plans.push({
+      voiceId: plans.length,
       patternType,
       patternContent,
       synthSound,
       scaleSpec,
       subRateModifier,
+      speed,
       gain,
       lpf,
       hpf,
       pan,
       room,
       delay,
+      degradeProb,
+      juxTransform,
       subReversed,
     });
   }
@@ -465,34 +517,63 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
           ? Math.min(8, Math.max(1, Math.round(plan.subRateModifier)))
           : 1;
 
-      for (let rep = 0; rep < layerFastReps; rep++) {
-        const effectiveCycleIdx = c * layerFastReps + rep;
-        const resolvedContent = resolveCycleAlternations(plan.patternContent, effectiveCycleIdx);
-        const lanes = splitByTopLevelComma(resolvedContent);
+      const emitForPlan = (
+        voiceId: number,
+        reverseOverride: boolean,
+        panOverride: number | undefined,
+        rateBoost = 1,
+      ) => {
+        const reps = Math.min(8, Math.max(1, Math.round(layerFastReps * rateBoost)));
+        let evCounter = 0;
+        for (let rep = 0; rep < reps; rep++) {
+          const effectiveCycleIdx = c * reps + rep;
+          const resolvedContent = resolveCycleAlternations(plan.patternContent, effectiveCycleIdx);
+          const lanes = splitByTopLevelComma(resolvedContent);
 
-        const sliceStart = rep / layerFastReps;
-        const sliceEnd = (rep + 1) / layerFastReps;
+          const sliceStart = rep / reps;
+          const sliceEnd = (rep + 1) / reps;
 
-        for (const lane of lanes) {
-          if (cycleEvents.length >= 256) break;
-          const rawLaneEvents = parseLane(lane, sliceStart, sliceEnd, plan.patternType, plan.scaleSpec, effectiveCycleIdx);
-          for (const ev of rawLaneEvents) {
+          for (const lane of lanes) {
             if (cycleEvents.length >= 256) break;
-            const time = plan.subReversed ? Math.max(0, 1 - ev.time - ev.duration) : ev.time;
-            cycleEvents.push({
-              ...ev,
-              time,
-              cycle: c,
-              ...(plan.synthSound ? { synthSound: plan.synthSound } : {}),
-              ...(plan.gain !== undefined ? { gain: ev.gain !== undefined ? ev.gain * plan.gain : plan.gain } : {}),
-              ...(plan.lpf !== undefined ? { lpf: plan.lpf } : {}),
-              ...(plan.hpf !== undefined ? { hpf: plan.hpf } : {}),
-              ...(plan.pan !== undefined ? { pan: plan.pan } : {}),
-              ...(plan.room !== undefined ? { room: plan.room } : {}),
-              ...(plan.delay !== undefined ? { delay: plan.delay } : {}),
-            });
+            const rawLaneEvents = parseLane(lane, sliceStart, sliceEnd, plan.patternType, plan.scaleSpec, effectiveCycleIdx);
+            for (const ev of rawLaneEvents) {
+              if (cycleEvents.length >= 256) break;
+              evCounter += 1;
+              if (plan.degradeProb !== undefined && plan.degradeProb > 0) {
+                const roll = deterministicHash((voiceId + 1) * 7919 + c * 104729 + evCounter * 31);
+                if (roll < plan.degradeProb) continue;
+              }
+              const time = reverseOverride ? Math.max(0, 1 - ev.time - ev.duration) : ev.time;
+              const finalPan = panOverride !== undefined ? panOverride : plan.pan;
+              cycleEvents.push({
+                ...ev,
+                voiceId,
+                time,
+                cycle: c,
+                ...(plan.synthSound ? { synthSound: plan.synthSound } : {}),
+                ...(plan.gain !== undefined ? { gain: ev.gain !== undefined ? ev.gain * plan.gain : plan.gain } : {}),
+                ...(plan.lpf !== undefined ? { lpf: plan.lpf } : {}),
+                ...(plan.hpf !== undefined ? { hpf: plan.hpf } : {}),
+                ...(finalPan !== undefined ? { pan: finalPan } : {}),
+                ...(plan.room !== undefined ? { room: plan.room } : {}),
+                ...(plan.delay !== undefined ? { delay: plan.delay } : {}),
+                ...(plan.speed !== undefined ? { speed: plan.speed } : {}),
+              });
+            }
           }
         }
+      };
+
+      if (plan.juxTransform && plan.juxTransform !== 'none') {
+        emitForPlan(plan.voiceId * 2, plan.subReversed, -0.6, 1);
+        emitForPlan(
+          plan.voiceId * 2 + 1,
+          plan.juxTransform === 'rev' ? !plan.subReversed : plan.subReversed,
+          0.6,
+          plan.juxTransform === 'fast2' ? 2 : 1,
+        );
+      } else {
+        emitForPlan(plan.voiceId, plan.subReversed, plan.pan, 1);
       }
     }
 
@@ -507,7 +588,7 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
     cycles,
     cycleCount: totalCycles,
     effectiveBarRate: isMultiLayer ? 1.0 : overallRateModifier,
-    isReversed: globalReversed,
+    isReversed: anyReversed,
     isValid: true,
     rawCode,
   };
@@ -585,12 +666,41 @@ export function validateStrudelPattern(code: string): StrudelValidationResult {
   };
 }
 
+function unwrapStackCall(expr: string): { inner: string; suffix: string } | null {
+  const trimmed = expr.trim();
+  const match = trimmed.match(/^stack\s*\(/i);
+  if (!match) return null;
+  const openIdx = trimmed.indexOf('(');
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = openIdx; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (!inSingle && !inDouble) {
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          return {
+            inner: trimmed.slice(openIdx + 1, i),
+            suffix: trimmed.slice(i + 1).trim(),
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function splitSubExpressions(code: string): string[] {
   const trimmed = code.trim();
-  if (/^stack\s*\(/i.test(trimmed) && trimmed.endsWith(')')) {
-    const openParen = trimmed.indexOf('(');
-    const inner = trimmed.slice(openParen + 1, -1);
-    return splitSubExpressions(inner);
+  const unwrapped = unwrapStackCall(trimmed);
+  if (unwrapped) {
+    return splitSubExpressions(unwrapped.inner).map((item) =>
+      unwrapped.suffix ? `${item}${unwrapped.suffix}` : item,
+    );
   }
 
   const subExprs: string[] = [];
@@ -634,9 +744,11 @@ function splitSubExpressions(code: string): string[] {
 
   return subExprs.flatMap((expr) => {
     const cleanExpr = expr.trim();
-    if (/^stack\s*\(/i.test(cleanExpr) && cleanExpr.endsWith(')')) {
-      const openParen = cleanExpr.indexOf('(');
-      return splitSubExpressions(cleanExpr.slice(openParen + 1, -1));
+    const nested = unwrapStackCall(cleanExpr);
+    if (nested) {
+      return splitSubExpressions(nested.inner).map((item) =>
+        nested.suffix ? `${item}${nested.suffix}` : item,
+      );
     }
     return [cleanExpr];
   });
@@ -753,6 +865,10 @@ function parseLane(
 
     const slowMatch = content.match(/^(.*?)\/([\d.]+)$/);
     if (slowMatch && slowMatch[1]) {
+      const slowDiv = Math.max(1, Math.round(parseFloat(slowMatch[2]) || 1));
+      if (slowDiv > 1 && cycleIndex % slowDiv !== 0) {
+        continue;
+      }
       content = slowMatch[1];
     }
 
