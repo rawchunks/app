@@ -237,3 +237,133 @@ export function exportDawProjectBlob(project: {
 
   return new Blob([zip.buffer as ArrayBuffer], { type: 'application/vnd.bitwig.dawproject+zip' });
 }
+
+// ---------- Standard MIDI File Format 1 (.mid) Exporter ----------
+
+function writeVlq(value: number): number[] {
+  let v = Math.max(0, Math.floor(value));
+  const bytes = [v & 0x7f];
+  v >>= 7;
+  while (v > 0) {
+    bytes.unshift((v & 0x7f) | 0x80);
+    v >>= 7;
+  }
+  return bytes;
+}
+
+const NOTE_NAME_TO_MIDI_BASE: Record<string, number> = {
+  C: 0, 'C#': 1, DB: 1, D: 2, 'D#': 3, EB: 3, E: 4, F: 5,
+  'F#': 6, GB: 6, G: 7, 'G#': 8, AB: 8, A: 9, 'A#': 10, BB: 10, B: 11,
+};
+
+function pitchStringToMidi(pitch: string): number {
+  const m = pitch.trim().toUpperCase().match(/^([A-G][#B]?)(-?\d)$/);
+  if (!m) return 60;
+  const semi = NOTE_NAME_TO_MIDI_BASE[m[1]] ?? 0;
+  const oct = parseInt(m[2], 10);
+  return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
+}
+
+function buildMidiTrackChunk(events: Array<{ tick: number; bytes: number[] }>): Uint8Array {
+  const sorted = [...events].sort((a, b) => a.tick - b.tick);
+  const body: number[] = [];
+  let prevTick = 0;
+  for (const ev of sorted) {
+    const delta = Math.max(0, Math.round(ev.tick - prevTick));
+    prevTick = ev.tick;
+    body.push(...writeVlq(delta), ...ev.bytes);
+  }
+  body.push(0x00, 0xff, 0x2f, 0x00); // End of Track
+
+  const chunk = new Uint8Array(8 + body.length);
+  const view = new DataView(chunk.buffer);
+  chunk.set([0x4d, 0x54, 0x72, 0x6b], 0); // 'MTrk'
+  view.setUint32(4, body.length, false);
+  chunk.set(body, 8);
+  return chunk;
+}
+
+export function encodeMidi(
+  tracks: DAWTrack[],
+  bpm = 120,
+  timeSignature: [number, number] = [4, 4],
+): Uint8Array {
+  const ppq = 480;
+  const usPerBeat = Math.round(60_000_000 / Math.max(20, bpm || 120));
+  const denomPow = Math.round(Math.log2(Math.max(1, timeSignature[1] || 4)));
+
+  const tempoTrack = buildMidiTrackChunk([
+    { tick: 0, bytes: [0xff, 0x51, 0x03, (usPerBeat >> 16) & 0xff, (usPerBeat >> 8) & 0xff, usPerBeat & 0xff] },
+    { tick: 0, bytes: [0xff, 0x58, 0x04, timeSignature[0] & 0xff, denomPow & 0xff, 24, 8] },
+  ]);
+
+  const chunks: Uint8Array[] = [tempoTrack];
+  const DRUM_GM_NOTES = [36, 38, 39, 42, 47];
+
+  for (const track of tracks) {
+    const events: Array<{ tick: number; bytes: number[] }> = [];
+    if (track.pianoRollNotes?.length) {
+      for (const n of track.pianoRollNotes) {
+        const startTick = Math.round((n.startTime / 4) * ppq);
+        const endTick = Math.max(startTick + 30, Math.round(((n.startTime + n.duration) / 4) * ppq));
+        const vel = Math.max(1, Math.min(127, Math.round((n.velocity ?? 0.8) * 127)));
+        const midi = Number.isFinite(n.midi) ? n.midi : pitchStringToMidi(n.pitch);
+        events.push({ tick: startTick, bytes: [0x90, midi & 0x7f, vel] });
+        events.push({ tick: endTick, bytes: [0x80, midi & 0x7f, 0] });
+      }
+    } else if (track.sequencerVoices?.length) {
+      track.sequencerVoices.forEach((voice, vIdx) => {
+        if (voice.muted) return;
+        const note = DRUM_GM_NOTES[vIdx % DRUM_GM_NOTES.length];
+        voice.steps.forEach((active, stepIdx) => {
+          if (!active) return;
+          const startTick = Math.round((stepIdx / 4) * ppq);
+          const vel = Math.max(1, Math.min(127, Math.round((voice.velocity[stepIdx] ?? 0.8) * 127)));
+          events.push({ tick: startTick, bytes: [0x99, note, vel] });
+          events.push({ tick: startTick + Math.round(ppq / 4), bytes: [0x89, note, 0] });
+        });
+      });
+    } else if (track.strudelCode?.trim()) {
+      const parsed = parseStrudelPattern(track.strudelCode);
+      const barTicks = ppq * (timeSignature[0] || 4);
+      parsed.cycles.forEach((cyc, cIdx) => {
+        for (const ev of cyc) {
+          const startTick = Math.round((cIdx + ev.time) * barTicks);
+          const endTick = Math.max(startTick + 30, Math.round((cIdx + ev.time + ev.duration) * barTicks));
+          const vel = Math.max(1, Math.min(127, Math.round((ev.gain ?? 0.8) * 127)));
+          const midi = ev.type === 'note' ? pitchStringToMidi(ev.value) : 36;
+          const ch = ev.type === 'sound' ? 9 : 0;
+          events.push({ tick: startTick, bytes: [0x90 | ch, midi & 0x7f, vel] });
+          events.push({ tick: endTick, bytes: [0x80 | ch, midi & 0x7f, 0] });
+        }
+      });
+    }
+
+    if (events.length > 0) {
+      chunks.push(buildMidiTrackChunk(events));
+    }
+  }
+
+  const header = new Uint8Array(14);
+  const hv = new DataView(header.buffer);
+  header.set([0x4d, 0x54, 0x68, 0x64], 0); // 'MThd'
+  hv.setUint32(4, 6, false);
+  hv.setUint16(8, 1, false); // Format 1
+  hv.setUint16(10, chunks.length, false);
+  hv.setUint16(12, ppq, false);
+
+  const totalLen = header.byteLength + chunks.reduce((s, c) => s + c.byteLength, 0);
+  const out = new Uint8Array(totalLen);
+  out.set(header, 0);
+  let pos = header.byteLength;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+export function exportMidiBlob(tracks: DAWTrack[], bpm = 120, timeSignature: [number, number] = [4, 4]): Blob {
+  const bytes = encodeMidi(tracks, bpm, timeSignature);
+  return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/midi' });
+}
