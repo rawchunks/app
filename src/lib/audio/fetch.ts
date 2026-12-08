@@ -1,15 +1,30 @@
 import { decodeAudioBuffer } from './decode';
+import { api, API_URL } from '../api/client';
 import { readCachedAudio, writeCachedAudio } from '../storage/media';
 
-export type AudioLoadPriority = 'high' | 'normal';
+let cachedApiOrigin: string | null = null;
 
-const MAX_BACKGROUND_CONCURRENCY = 3;
-export const MAX_DECODED_BUFFER_CACHE_ENTRIES = 6;
+function isApiOriginUrl(url: string): boolean {
+  try {
+    if (!cachedApiOrigin) cachedApiOrigin = new URL(API_URL).origin;
+    const base = typeof window !== 'undefined' ? window.location.href : API_URL;
+    return new URL(url, base).origin === cachedApiOrigin;
+  } catch (err) {
+    console.warn('[audio] Failed to resolve audio origin:', err);
+    return false;
+  }
+}
+
+export type AudioLoadPriority = 'high' | 'normal' | 'low';
+
+const MAX_BACKGROUND_CONCURRENCY = 6;
+export const MAX_DECODED_BUFFER_CACHE_ENTRIES = 24;
 
 let activeBackgroundFetches = 0;
 
 interface QueuedFetch {
   url: string;
+  priority: 'normal' | 'low';
   start: (asHigh: boolean) => void;
   abort: () => void;
 }
@@ -106,9 +121,14 @@ export function abortBackgroundAudioFetches(immediate = false): void {
   }
 }
 
+export interface AudioFetchOptions {
+  songId?: string;
+}
+
 export function fetchAudioArrayBuffer(
   url: string,
   priority: AudioLoadPriority = 'normal',
+  opts?: AudioFetchOptions,
 ): Promise<ArrayBuffer> {
   if (!url) return Promise.reject(new Error('Audio source is required'));
   cancelPendingAudioFetchAbort();
@@ -140,11 +160,64 @@ export function fetchAudioArrayBuffer(
   };
 
   const doFetch = async (): Promise<ArrayBuffer> => {
+    if (url.startsWith('opfs://')) {
+      const opfsKey = url.slice('opfs://'.length);
+      if (!opfsKey) {
+        throw new Error('Saved local audio key is empty');
+      }
+      const { opfsStore } = await import('../daw/worker/pool');
+      const stream = opfsStore.openVirtualSampleStream(opfsKey, 262_144);
+      const first = await stream.readNext();
+      if (first && first.byteLength > 0) {
+        const total = stream.totalBytes ?? first.byteLength;
+        if (first.byteLength >= total) {
+          return first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength) as ArrayBuffer;
+        }
+        const merged = new Uint8Array(total);
+        merged.set(first, 0);
+        let offset = first.byteLength;
+        while (offset < total) {
+          const chunk = await stream.readNext();
+          if (!chunk || chunk.byteLength === 0) break;
+          const take = Math.min(chunk.byteLength, total - offset);
+          merged.set(chunk.subarray(0, take), offset);
+          offset += take;
+        }
+        return merged.buffer.slice(0, offset);
+      }
+      const res = await opfsStore.get(opfsKey);
+      if (!res.bytes || res.bytes.byteLength === 0) {
+        throw new Error('Saved local audio could not be loaded');
+      }
+      return res.bytes;
+    }
+    if (url.startsWith('cas://')) {
+      const hash = url.slice('cas://'.length).trim();
+      if (!hash) {
+        throw new Error('Content-addressed audio hash is empty');
+      }
+      let resolvedSongId = opts?.songId?.trim() || undefined;
+      if (!resolvedSongId) {
+        try {
+          const { useDawStore } = await import('../daw/store');
+          const activeSongId = useDawStore.getState().songId;
+          if (typeof activeSongId === 'string' && activeSongId.trim()) {
+            resolvedSongId = activeSongId.trim();
+          }
+        } catch (err) {
+          console.warn('[audio/fetch] Failed to read active songId for cas:// fetch:', err);
+        }
+      }
+      const { fetchCasChunk } = await import('../daw/cas');
+      return fetchCasChunk(hash, resolvedSongId, { signal: controller.signal });
+    }
     const cachedBuf = await readCachedAudio(url);
     if (cachedBuf && cachedBuf.byteLength > 0) {
       return cachedBuf;
     }
-    const response = await fetch(url, { signal: controller.signal });
+    const response = isApiOriginUrl(url)
+      ? await api.fetch(url, { signal: controller.signal })
+      : await fetch(url, { signal: controller.signal });
     if (!response.ok) throw new Error(`Failed to load waveform (${response.status})`);
     const buf = await response.arrayBuffer();
     void writeCachedAudio(url, buf, response.headers?.get?.('content-type') || 'audio/wav');
@@ -165,8 +238,10 @@ export function fetchAudioArrayBuffer(
     });
   } else {
     raw = new Promise<ArrayBuffer>((resolve, reject) => {
+      const queuedPriority: 'normal' | 'low' = priority === 'low' ? 'low' : 'normal';
       const queuedEntry: QueuedFetch = {
         url,
+        priority: queuedPriority,
         start: (asHigh: boolean) => {
           if (asHigh) entryState.isHigh = true;
           doFetch()
@@ -185,12 +260,20 @@ export function fetchAudioArrayBuffer(
           reject(new DOMException('Aborted background audio fetch', 'AbortError'));
         },
       };
-      backgroundQueue.push(queuedEntry);
+      if (queuedPriority === 'normal') {
+        const firstLowIdx = backgroundQueue.findIndex((item) => item.priority === 'low');
+        if (firstLowIdx === -1) backgroundQueue.push(queuedEntry);
+        else backgroundQueue.splice(firstLowIdx, 0, queuedEntry);
+      } else {
+        backgroundQueue.push(queuedEntry);
+      }
       pumpBackgroundQueue();
     });
   }
 
-  raw.catch(() => {});
+  raw.catch((err) => {
+    console.warn('[audio/fetch] audio buffer fetch rejected:', err);
+  });
   entryState.promise = raw;
   inFlightFetches.set(url, entryState);
   return raw;
@@ -199,13 +282,19 @@ export function fetchAudioArrayBuffer(
 export function getDecodedAudioBuffer(
   url: string,
   priority: AudioLoadPriority = 'normal',
+  opts?: AudioFetchOptions,
 ): Promise<AudioBuffer> {
   if (!url) return Promise.reject(new Error('Audio source is required'));
   cancelPendingAudioFetchAbort();
   const cached = decodedBufferCache.get(url);
   if (cached) {
+    // Refresh LRU position on hit
+    decodedBufferCache.delete(url);
+    decodedBufferCache.set(url, cached);
     if (priority === 'high') {
-      void fetchAudioArrayBuffer(url, 'high').catch(() => {});
+      void fetchAudioArrayBuffer(url, 'high', opts).catch((err) => {
+        console.warn('[audio/fetch] high-priority audio prefetch warning:', err);
+      });
     }
     return cached;
   }
@@ -213,26 +302,35 @@ export function getDecodedAudioBuffer(
   if (syncBuffer) {
     return Promise.resolve(syncBuffer);
   }
-  const pending = fetchAudioArrayBuffer(url, priority).then(async (raw) => {
+  const pending = fetchAudioArrayBuffer(url, priority, opts).then(async (raw) => {
     for (const listener of rawListeners) {
       try {
         listener(url, raw);
-      } catch { /* non-fatal peak warmup */ }
+      } catch (err) {
+        console.warn('[audio/fetch] raw listener error:', err);
+      }
     }
     const decoded = await decodeAudioBuffer(raw);
     setCachedDecodedAudioBuffer(url, decoded);
     for (const listener of decodedListeners) {
       try {
         listener(url, decoded);
-      } catch { /* non-fatal peak warmup */ }
+      } catch (err) {
+        console.warn('[audio/fetch] decoded listener error:', err);
+      }
     }
     return decoded;
   });
-  if (decodedBufferCache.size >= MAX_DECODED_BUFFER_CACHE_ENTRIES) {
+  decodedBufferCache.delete(url);
+  while (decodedBufferCache.size >= MAX_DECODED_BUFFER_CACHE_ENTRIES) {
     const oldest = decodedBufferCache.keys().next().value;
     if (oldest !== undefined) decodedBufferCache.delete(oldest);
+    else break;
   }
   decodedBufferCache.set(url, pending);
-  pending.catch(() => decodedBufferCache.delete(url));
+  pending.catch((err) => {
+    console.warn('[audio/fetch] decoded buffer promise failed:', err);
+    decodedBufferCache.delete(url);
+  });
   return pending;
 }

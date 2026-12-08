@@ -1,3 +1,5 @@
+import { dspHost } from '../daw/host';
+
 export interface ParsedWav {
   format: number;
   channels: number;
@@ -129,19 +131,34 @@ export function parseWav(
   };
 }
 
-export function encodeWavBuffer(
+export type WavBitDepth = 16 | 24 | 32;
+
+function tpdfNoise(): number {
+  return Math.random() - Math.random();
+}
+
+/**
+ * Single shared RIFF/WAVE encoder for the entire app:
+ * supports 16-bit PCM (with optional TPDF dither), 24-bit PCM, and 32-bit IEEE float.
+ */
+export function encodeWav(
   channels: Float32Array[],
   sampleRate: number,
-  numSamples: number,
-  floating = false,
-): ArrayBuffer {
-  const numChannels = channels.length;
-  const bytesPerSample = floating ? 4 : 2;
+  bitDepth: WavBitDepth = 24,
+  options?: { dither?: boolean; gainLinear?: number; numSamples?: number },
+): Uint8Array {
+  const numChannels = Math.max(1, channels.length);
+  const numSamples =
+    options?.numSamples !== undefined ? Math.max(0, options.numSamples) : (channels[0]?.length ?? 0);
+  const isFloat = bitDepth === 32;
+  const bytesPerSample = bitDepth / 8;
   const blockAlign = numChannels * bytesPerSample;
-  const byteRate = sampleRate * blockAlign;
+  const sr = Math.round(sampleRate) || 48000;
   const dataSize = numSamples * blockAlign;
   const buffer = new ArrayBuffer(44 + dataSize);
   const view = new DataView(buffer);
+  const gain = options?.gainLinear ?? 1.0;
+  const useDither = options?.dither ?? bitDepth === 16;
 
   const writeStr = (offset: number, str: string) => {
     for (let i = 0; i < str.length; i++) {
@@ -154,30 +171,51 @@ export function encodeWavBuffer(
   writeStr(8, 'WAVE');
   writeStr(12, 'fmt ');
   view.setUint32(16, 16, true);
-  view.setUint16(20, floating ? 3 : 1, true);
+  view.setUint16(20, isFloat ? 3 : 1, true);
   view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, byteRate, true);
+  view.setUint32(24, sr, true);
+  view.setUint32(28, sr * blockAlign, true);
   view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bytesPerSample * 8, true);
+  view.setUint16(34, bitDepth, true);
   writeStr(36, 'data');
   view.setUint32(40, dataSize, true);
 
   let offset = 44;
   for (let i = 0; i < numSamples; i++) {
     for (let c = 0; c < numChannels; c++) {
-      const sample = channels[c][i] || 0;
-      if (floating) {
-        view.setFloat32(offset, sample, true);
+      const sample = (channels[c]?.[i] ?? 0) * gain;
+      if (isFloat) {
+        view.setFloat32(offset, Number.isFinite(sample) ? sample : 0, true);
+      } else if (bitDepth === 24) {
+        const clamped = Math.max(-1, Math.min(1, Number.isFinite(sample) ? sample : 0));
+        const val = Math.max(-8388608, Math.min(8388607, Math.round(clamped * 8388607)));
+        view.setUint8(offset, val & 0xff);
+        view.setUint8(offset + 1, (val >> 8) & 0xff);
+        view.setUint8(offset + 2, (val >> 16) & 0xff);
       } else {
-        const s = Math.max(-1, Math.min(1, sample));
-        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        const dither = useDither ? tpdfNoise() / 32768 : 0;
+        const clamped = Math.max(-1, Math.min(1, (Number.isFinite(sample) ? sample : 0) + dither));
+        const val = Math.max(-32768, Math.min(32767, Math.round(clamped * 32767)));
+        view.setInt16(offset, val, true);
       }
       offset += bytesPerSample;
     }
   }
 
-  return buffer;
+  return new Uint8Array(buffer);
+}
+
+export function encodeWavBuffer(
+  channels: Float32Array[],
+  sampleRate: number,
+  numSamples: number,
+  floating = false,
+): ArrayBuffer {
+  const bytes = encodeWav(channels, sampleRate, floating ? 32 : 16, {
+    dither: false,
+    numSamples,
+  });
+  return bytes.buffer as ArrayBuffer;
 }
 
 export function encodeWavBlob(
@@ -189,6 +227,26 @@ export function encodeWavBlob(
   return new Blob([encodeWavBuffer(channels, sampleRate, numSamples, floating)], {
     type: 'audio/wav',
   });
+}
+
+export function exportWavBlob(
+  channels: Float32Array[],
+  sampleRate: number,
+  bitDepth: WavBitDepth = 24,
+  options?: { dither?: boolean; gainLinear?: number },
+): Blob {
+  const bytes = encodeWav(channels, sampleRate, bitDepth, options);
+  return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+}
+
+export function wavBufferToDataUrl(wavBuffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(wavBuffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
 }
 
 export function resampleMono(
@@ -223,22 +281,18 @@ export function encodeWavDataUrl(
   numSamples: number,
   floating = false,
 ): string {
-  const bytes = new Uint8Array(encodeWavBuffer(channels, sampleRate, numSamples, floating));
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return `data:audio/wav;base64,${btoa(binary)}`;
+  return wavBufferToDataUrl(encodeWavBuffer(channels, sampleRate, numSamples, floating));
 }
 
 let sharedDecodeContext: BaseAudioContext | null = null;
+let sharedDecodeSampleRate = 0;
 
 export function getDecodeContext(): BaseAudioContext {
   if (typeof window === 'undefined') {
     throw new Error('Web Audio not available in SSR');
   }
-  if (sharedDecodeContext) {
+  const targetSampleRate = dspHost.sampleRate || 48000;
+  if (sharedDecodeContext && sharedDecodeSampleRate === targetSampleRate) {
     return sharedDecodeContext;
   }
   const OfflineCtx =
@@ -246,7 +300,8 @@ export function getDecodeContext(): BaseAudioContext {
     (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
       .webkitOfflineAudioContext;
   if (OfflineCtx) {
-    sharedDecodeContext = new OfflineCtx(1, 1, 44100);
+    sharedDecodeContext = new OfflineCtx(1, 1, targetSampleRate);
+    sharedDecodeSampleRate = targetSampleRate;
     return sharedDecodeContext;
   }
   const AudioCtx =
@@ -256,6 +311,7 @@ export function getDecodeContext(): BaseAudioContext {
     throw new Error('Web Audio API not supported in this environment');
   }
   sharedDecodeContext = new AudioCtx();
+  sharedDecodeSampleRate = sharedDecodeContext.sampleRate || targetSampleRate;
   return sharedDecodeContext;
 }
 
@@ -266,9 +322,10 @@ export function getDecodeContext(): BaseAudioContext {
 export async function decodeAudioBuffer(arrayBuffer: ArrayBuffer): Promise<AudioBuffer> {
   await Promise.resolve();
   const decodeCtx = getDecodeContext();
+  const copy = arrayBuffer.slice(0);
   return new Promise<AudioBuffer>((resolve, reject) => {
     decodeCtx.decodeAudioData(
-      arrayBuffer,
+      copy,
       (decoded) => resolve(decoded),
       (err) => reject(err),
     );
