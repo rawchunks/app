@@ -551,3 +551,205 @@ export function analyzeReferenceMetrics(
     correlation: round2(correlation),
   };
 }
+
+/**
+ * Extracts the highest-energy contiguous analysis excerpt from stereo PCM
+ * so silent intros/outros never bias reference matching.
+ */
+export function extractActiveExcerpt(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+  maxSec = 3.0,
+): { left: Float32Array; right: Float32Array; startFrame: number } {
+  const frames = Math.min(left.length, right.length);
+  const sr = Math.max(8000, Math.round(sampleRate) || 48000);
+  const targetFrames = Math.max(4096, Math.round(clamp(maxSec, 0.5, 8.0) * sr));
+  if (frames <= targetFrames) {
+    return {
+      left: left.subarray(0, frames).slice(),
+      right: right.subarray(0, frames).slice(),
+      startFrame: 0,
+    };
+  }
+
+  const step = Math.max(1024, Math.floor((frames - targetFrames) / 12));
+  let bestStart = 0;
+  let bestEnergy = -1;
+  const stride = Math.max(1, Math.floor(targetFrames / 4096));
+  for (let s = 0; s + targetFrames <= frames; s += step) {
+    let e = 0;
+    for (let i = 0; i < targetFrames; i += stride) {
+      const l = left[s + i];
+      const r = right[s + i];
+      e += l * l + r * r;
+    }
+    if (e > bestEnergy) {
+      bestEnergy = e;
+      bestStart = s;
+    }
+  }
+  return {
+    left: left.subarray(bestStart, bestStart + targetFrames).slice(),
+    right: right.subarray(bestStart, bestStart + targetFrames).slice(),
+    startFrame: bestStart,
+  };
+}
+
+/**
+ * Clamps all stock chain parameters strictly to safe studio bounds.
+ */
+export function clampMatchParams(params: MatchChainParams): MatchChainParams {
+  const B = MATCH_PARAM_BOUNDS;
+  const eqBands: MatchEqBand[] = EQ8_BAND_SPECS.map((spec, idx) => {
+    const src = params.eqBands[idx];
+    return {
+      id: spec.id,
+      label: spec.label,
+      freq: spec.freq,
+      type: spec.type,
+      enabled: src?.enabled ?? true,
+      gainDb: round2(clamp(src?.gainDb ?? 0, B.eqGainDb.min, B.eqGainDb.max)),
+      q: round2(clamp(src?.q ?? spec.defaultQ, B.eqQ.min, B.eqQ.max)),
+    };
+  });
+
+  const comp: MatchCompPatch = {
+    thresholdDb: round2(clamp(params.comp.thresholdDb, B.compThresholdDb.min, B.compThresholdDb.max)),
+    ratio: round2(clamp(params.comp.ratio, B.compRatio.min, B.compRatio.max)),
+    attackMs: round2(clamp(params.comp.attackMs, B.compAttackMs.min, B.compAttackMs.max)),
+    releaseMs: round2(clamp(params.comp.releaseMs, B.compReleaseMs.min, B.compReleaseMs.max)),
+    kneeDb: round2(clamp(params.comp.kneeDb, B.compKneeDb.min, B.compKneeDb.max)),
+    makeupDb: round2(clamp(params.comp.makeupDb, B.compMakeupDb.min, B.compMakeupDb.max)),
+    mix: round2(clamp(params.comp.mix, B.compMix.min, B.compMix.max)),
+  };
+
+  const saturator: MatchSaturatorPatch = {
+    drive: round2(clamp(params.saturator.drive, B.satDrive.min, B.satDrive.max)),
+    mix: round2(clamp(params.saturator.mix, B.satMix.min, B.satMix.max)),
+    tone: round2(clamp(params.saturator.tone, B.satTone.min, B.satTone.max)),
+    mode: params.saturator.mode === 'soft' || params.saturator.mode === 'tube' ? params.saturator.mode : 'tape',
+  };
+
+  const limiter: MatchLimiterPatch = {
+    ceilingDb: round2(clamp(params.limiter.ceilingDb, B.limCeilingDb.min, B.limCeilingDb.max)),
+    gainDb: round2(clamp(params.limiter.gainDb, B.limGainDb.min, B.limGainDb.max)),
+    liftDb: round2(clamp(params.limiter.liftDb, B.limLiftDb.min, B.limLiftDb.max)),
+    releaseMs: round2(clamp(params.limiter.releaseMs, B.limReleaseMs.min, B.limReleaseMs.max)),
+    clipKnee: round2(clamp(params.limiter.clipKnee, B.limClipKnee.min, B.limClipKnee.max)),
+  };
+
+  return {
+    eqBands,
+    comp,
+    saturator,
+    limiter,
+    stereoWidth: round2(clamp(params.stereoWidth, B.stereoWidth.min, B.stereoWidth.max)),
+  };
+}
+
+/**
+ * Analytical Stage: projects 31-band LTAS, BS.1770-4 LUFS, crest factor, and M/S stereo width
+ * deltas onto an initial studio-safe DSP seed for Eq8, Comp, Saturator, and Limiter.
+ */
+export function computeAnalyticalSeed(
+  source: MatchMetrics,
+  reference: MatchMetrics,
+  options?: Pick<MatchOptions, 'strength'>,
+): MatchChainParams {
+  const strength = clamp(options?.strength ?? 0.85, 0.1, 1.0);
+
+  // Compute 31-band relative LTAS delta (mean-centered across 63 Hz..12.5 kHz so EQ targets tonal shape)
+  const rawDeltas = LTAS_31_CENTERS_HZ.map((_, i) => (reference.ltas31Db[i] ?? -96) - (source.ltas31Db[i] ?? -96));
+  let midSum = 0;
+  let midCount = 0;
+  for (let i = 5; i <= 28; i++) {
+    if ((source.ltas31Db[i] ?? -96) > -82 && (reference.ltas31Db[i] ?? -96) > -82) {
+      midSum += rawDeltas[i];
+      midCount++;
+    }
+  }
+  const meanOffset = midCount > 0 ? midSum / midCount : 0;
+
+  const eqBands: MatchEqBand[] = EQ8_BAND_SPECS.map((spec) => {
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < LTAS_31_CENTERS_HZ.length; i++) {
+      const fc = LTAS_31_CENTERS_HZ[i];
+      if (fc >= spec.rangeHz[0] && fc <= spec.rangeHz[1]) {
+        const sDb = source.ltas31Db[i] ?? -96;
+        const rDb = reference.ltas31Db[i] ?? -96;
+        if (sDb > -85 || rDb > -85) {
+          sum += rawDeltas[i] - meanOffset;
+          count++;
+        }
+      }
+    }
+    const avgDelta = count > 0 ? sum / count : 0;
+    // Slight damping on extreme sub/air bands to prevent rumble/hiss blow-up
+    const edgeWeight = spec.id === 'sub' || spec.id === 'air' ? 0.72 : 0.88;
+    const gainDb = clamp(avgDelta * strength * edgeWeight, MATCH_PARAM_BOUNDS.eqGainDb.min, MATCH_PARAM_BOUNDS.eqGainDb.max);
+    return {
+      id: spec.id,
+      label: spec.label,
+      freq: spec.freq,
+      type: spec.type,
+      q: spec.defaultQ,
+      gainDb: round2(gainDb),
+      enabled: true,
+    };
+  });
+
+  // Crest factor delta (>0 means source is more dynamic than reference and needs glue/density)
+  const crestDelta = source.crestDb - reference.crestDb;
+  const needDensity = Math.max(0, crestDelta);
+  const compRatio = clamp(1.25 + needDensity * 0.42, 1.1, 6.0);
+  const compThresholdDb = clamp(source.rmsDb - Math.max(1.5, needDensity * 0.8), -32, -8);
+  const estGrDb = Math.max(0, needDensity * 0.45);
+  const compMakeupDb = clamp(estGrDb * 0.75, 0, 8.0);
+  const compMix = needDensity > 0.3 ? clamp(0.45 + needDensity * 0.1, 0.35, 1.0) : 0.25;
+
+  // Gentle harmonic saturation scales with density gap and upper-mid warmth gap
+  const satDrive = clamp(needDensity > 0.8 ? 0.08 + needDensity * 0.055 : 0.05, 0, 0.55);
+  const satMix = clamp(needDensity > 0.8 ? 0.18 + needDensity * 0.07 : 0.12, 0, 0.6);
+
+  // Loudness & headroom targeting via Limiter + Upward Lift
+  const lufsDelta = reference.lufsI - source.lufsI;
+  const limCeilingDb = clamp(Math.min(-0.3, reference.truePeakDbtp), -2.0, -0.3);
+  const limGainDb = clamp(lufsDelta - compMakeupDb * 0.5, 0, 12.0);
+  const limLiftDb = clamp(needDensity > 1.5 ? (needDensity - 1.0) * 0.35 : 0, 0, 2.8);
+  const limClipKnee = clamp(needDensity > 1.2 ? 0.18 + needDensity * 0.06 : 0.1, 0, 0.65);
+
+  // Mid/Side stereo width delta
+  const stereoWidth =
+    source.msWidth > 0.05 && reference.msWidth > 0.01
+      ? clamp(1.0 + ((reference.msWidth / source.msWidth) - 1.0) * strength, 0.55, 1.45)
+      : 1.0;
+
+  return clampMatchParams({
+    eqBands,
+    comp: {
+      thresholdDb: compThresholdDb,
+      ratio: compRatio,
+      attackMs: 14,
+      releaseMs: 120,
+      kneeDb: 6,
+      makeupDb: compMakeupDb,
+      mix: compMix,
+    },
+    saturator: {
+      drive: satDrive,
+      mix: satMix,
+      tone: 0.62,
+      mode: 'tape',
+    },
+    limiter: {
+      ceilingDb: limCeilingDb,
+      gainDb: limGainDb,
+      liftDb: limLiftDb,
+      releaseMs: 90,
+      clipKnee: limClipKnee,
+    },
+    stereoWidth,
+  });
+}
