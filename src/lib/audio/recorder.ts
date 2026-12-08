@@ -1,7 +1,8 @@
-import { decodeAudioBuffer, encodeWavDataUrl, resampleMono } from './decode';
+import { decodeAudioBuffer, encodeWavBuffer, resampleMono, wavBufferToDataUrl } from './decode';
 
 export interface RecordingResult {
   blob: Blob;
+  wavBlob: Blob;
   buffer: AudioBuffer;
   dataUrl: string;
   durationSec: number;
@@ -47,9 +48,10 @@ export async function startMicRecording(options: {
   maxSeconds?: number;
   targetSampleRate?: number;
   onElapsed?: (seconds: number) => void;
+  onLevel?: (level: number) => void;
   onAutoStop?: (result: RecordingResult | null) => void;
 } = {}): Promise<MicRecorder> {
-  const { maxSeconds = 30, targetSampleRate = 16000, onElapsed, onAutoStop } = options;
+  const { maxSeconds = 30, targetSampleRate = 16000, onElapsed, onLevel, onAutoStop } = options;
 
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -66,6 +68,36 @@ export async function startMicRecording(options: {
   let cancelled = false;
   let stopPromise: Promise<RecordingResult | null> | null = null;
 
+  let meterCtx: AudioContext | null = null;
+  let meterTimer: number | null = null;
+  if (onLevel && typeof window !== 'undefined') {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      try {
+        meterCtx = new AudioCtx();
+        const source = meterCtx.createMediaStreamSource(stream);
+        const analyser = meterCtx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+        const samples = new Float32Array(analyser.fftSize);
+        meterTimer = window.setInterval(() => {
+          if (finished || cancelled) return;
+          analyser.getFloatTimeDomainData(samples);
+          let sumSq = 0;
+          for (let i = 0; i < samples.length; i++) {
+            sumSq += samples[i] * samples[i];
+          }
+          const rms = Math.sqrt(sumSq / samples.length);
+          onLevel(Math.min(1, rms * 4));
+        }, 80);
+      } catch {
+        meterCtx = null;
+      }
+    }
+  }
+
   recorder.ondataavailable = (ev) => {
     if (ev.data && ev.data.size > 0) chunks.push(ev.data);
   };
@@ -81,6 +113,14 @@ export async function startMicRecording(options: {
 
   const cleanup = () => {
     window.clearInterval(timer);
+    if (meterTimer !== null) {
+      window.clearInterval(meterTimer);
+      meterTimer = null;
+    }
+    if (meterCtx) {
+      void meterCtx.close().catch(() => {});
+      meterCtx = null;
+    }
     stream.getTracks().forEach((track) => track.stop());
   };
 
@@ -100,9 +140,11 @@ export async function startMicRecording(options: {
           const buffer = await decodeAudioBuffer(rawBuffer);
           const mono = mixToMono(buffer);
           const resampled = resampleMono([mono], buffer.sampleRate || 44100, targetSampleRate);
-          const dataUrl = encodeWavDataUrl([resampled], targetSampleRate, resampled.length, false);
+          const wavBuffer = encodeWavBuffer([resampled], targetSampleRate, resampled.length, false);
+          const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+          const dataUrl = wavBufferToDataUrl(wavBuffer);
           const durationSec = Math.max(1, Math.round(resampled.length / targetSampleRate));
-          resolve({ blob, buffer, dataUrl, durationSec });
+          resolve({ blob, wavBlob, buffer, dataUrl, durationSec });
         } catch {
           resolve(null);
         }

@@ -6,7 +6,7 @@ import {
   onAudioFetched,
   type AudioLoadPriority,
 } from './fetch';
-import { API_URL } from '../api/client';
+import { api, API_URL } from '../api/client';
 import {
   readAllPeakRecords,
   readPeaksRecord,
@@ -25,41 +25,51 @@ export interface BipolarPeaks {
 }
 
 const MAX_PEAK_CACHE_ENTRIES = 128;
-const MAX_LOCALSTORAGE_WAVEFORMS = 24;
-
-export const MAX_DECODED_PEAK_BUFFERS = 6;
-const decodedPeakBuffers = new Map<string, AudioBuffer>();
-
-export function cacheDecodedPeakBuffer(url: string, buffer: AudioBuffer): void {
-  if (!url || !buffer) return;
-  decodedPeakBuffers.delete(url);
-  while (decodedPeakBuffers.size >= MAX_DECODED_PEAK_BUFFERS) {
-    const oldest = decodedPeakBuffers.keys().next().value;
-    if (oldest !== undefined) decodedPeakBuffers.delete(oldest);
-    else break;
-  }
-  decodedPeakBuffers.set(url, buffer);
-}
-
-export function getCachedDecodedPeakBuffer(url: string): AudioBuffer | null {
-  if (!url) return null;
-  const hit = decodedPeakBuffers.get(url);
-  if (!hit) return null;
-  decodedPeakBuffers.delete(url);
-  decodedPeakBuffers.set(url, hit);
-  return hit;
-}
 
 export function clearPeakMemoryCaches(): void {
-  decodedPeakBuffers.clear();
   canonicalPeakCache.clear();
   resolvedCanonicalPeaks.clear();
+  opfsPendingHydrations.clear();
+  idbHydrationStarted = false;
 }
 
 const canonicalPeakCache = new Map<string, Promise<BipolarPeaks>>();
 const resolvedCanonicalPeaks = new Map<string, BipolarPeaks>();
+const opfsPendingHydrations = new Set<string>();
 
 let idbHydrationStarted = false;
+let staleLocalStoragePurged = false;
+
+/**
+ * One-time migration cleanup on boot: deletes stale `peak:*` / `peak:lru` entries from
+ * `localStorage` without reading or writing peak payloads in `localStorage`.
+ */
+export function purgeStaleLocalStoragePeaks(force = false): number {
+  if ((staleLocalStoragePurged && !force) || typeof localStorage === 'undefined') return 0;
+  staleLocalStoragePurged = true;
+  try {
+    const len = typeof localStorage.length === 'number' ? localStorage.length : 0;
+    if (len <= 0 || typeof localStorage.key !== 'function' || typeof localStorage.removeItem !== 'function') {
+      return 0;
+    }
+    const staleKeys: string[] = [];
+    for (let i = 0; i < len; i++) {
+      const k = localStorage.key(i);
+      if (k && (k === 'peak:lru' || k.startsWith('peak:'))) {
+        staleKeys.push(k);
+      }
+    }
+    for (const k of staleKeys) {
+      localStorage.removeItem(k);
+    }
+    return staleKeys.length;
+  } catch (err) {
+    console.warn('[peaks] Could not purge stale localStorage peak entries:', err);
+    return 0;
+  }
+}
+
+purgeStaleLocalStoragePeaks();
 
 function ensureIdbHydrated(): void {
   if (idbHydrationStarted || typeof indexedDB === 'undefined') return;
@@ -111,8 +121,8 @@ function envelope(
   const high = new Float32Array(count);
   const alphaLow = 1 - Math.exp((-2 * Math.PI * 250) / Math.max(8000, rate));
   const alphaMid = 1 - Math.exp((-2 * Math.PI * 4000) / Math.max(8000, rate));
-  let lpLow = 0;
-  let lpMid = 0;
+  const lpLow = new Float64Array(Math.max(1, channels));
+  const lpMid = new Float64Array(Math.max(1, channels));
   for (let bin = 0; bin < count; bin++) {
     const start = first + Math.floor((bin * frames) / count);
     const end = first + Math.floor(((bin + 1) * frames) / count);
@@ -131,11 +141,13 @@ function envelope(
         mins[bin] = Math.min(mins[bin], value);
         maxs[bin] = Math.max(maxs[bin], value);
         energy += value * value;
-        lpLow += alphaLow * (value - lpLow);
-        lpMid += alphaMid * (value - lpMid);
-        const bLow = lpLow;
-        const bMid = lpMid - lpLow;
-        const bHigh = value - lpMid;
+        const nextLow = lpLow[channel] + alphaLow * (value - lpLow[channel]);
+        const nextMid = lpMid[channel] + alphaMid * (value - lpMid[channel]);
+        lpLow[channel] = nextLow;
+        lpMid[channel] = nextMid;
+        const bLow = nextLow;
+        const bMid = nextMid - nextLow;
+        const bHigh = value - nextMid;
         eLow += bLow * bLow;
         eMid += bMid * bMid;
         eHigh += bHigh * bHigh;
@@ -207,17 +219,16 @@ function canonicalCacheKey(url: string, offset = 0, duration?: number): string {
 }
 
 function peakStorageKey(url: string, bins = 512, offset = 0, duration?: number): string {
-  return `waveform:${JSON.stringify([url, bins, offset, duration])}`;
+  return `peaks:${JSON.stringify([url, bins, offset, duration])}`;
 }
 
-function persistPeakToLocalStorage(
+function persistPeakToOpfs(
   url: string,
   bins: number,
   offset: number,
   duration: number | undefined,
   peaks: BipolarPeaks,
 ): void {
-  if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return;
   const key = peakStorageKey(url, bins, offset, duration);
   let payload: string;
   try {
@@ -225,41 +236,57 @@ function persistPeakToLocalStorage(
       mins: Array.from(peaks.mins, roundPeakVal),
       maxs: Array.from(peaks.maxs, roundPeakVal),
       rms: Array.from(peaks.rms, roundPeakVal),
+      ...(peaks.low ? { low: Array.from(peaks.low, roundPeakVal) } : {}),
+      ...(peaks.mid ? { mid: Array.from(peaks.mid, roundPeakVal) } : {}),
+      ...(peaks.high ? { high: Array.from(peaks.high, roundPeakVal) } : {}),
       bins: peaks.bins,
       duration: roundPeakVal(peaks.duration),
     });
-  } catch {
+  } catch (err) {
+    console.warn('[peaks] Failed to serialize waveform peaks:', err);
     return;
   }
+  const encoded = new TextEncoder().encode(payload);
+  void import('../daw/worker/pool')
+    .then(({ opfsStore }) => opfsStore.put(key, encoded, 'application/json'))
+    .catch((err) => {
+      console.warn('[peaks] Failed to cache waveform peaks in OPFS:', err);
+    });
+}
+
+async function readPeakFromOpfs(
+  url: string,
+  bins: number,
+  offset: number,
+  duration: number | undefined,
+): Promise<BipolarPeaks | null> {
   try {
-    const waveformKeys: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith('waveform:') && k !== key) waveformKeys.push(k);
-    }
-    if (waveformKeys.length >= MAX_LOCALSTORAGE_WAVEFORMS) {
-      const excess = waveformKeys.length - MAX_LOCALSTORAGE_WAVEFORMS + 1;
-      for (let i = 0; i < excess; i++) {
-        localStorage.removeItem(waveformKeys[i]);
-      }
-    }
-    localStorage.setItem(key, payload);
-  } catch {
-    try {
-      const waveformKeys: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && k.startsWith('waveform:')) waveformKeys.push(k);
-      }
-      const evictCount = Math.max(1, Math.ceil(waveformKeys.length * 0.5));
-      for (let i = 0; i < evictCount && i < waveformKeys.length; i++) {
-        localStorage.removeItem(waveformKeys[i]);
-      }
-      localStorage.setItem(key, payload);
-    } catch {
-      // Ignore storage quota errors
-    }
+    const { opfsStore } = await import('../daw/worker/pool');
+    const res = await opfsStore.get(peakStorageKey(url, bins, offset, duration));
+    if (!res.bytes || res.bytes.byteLength === 0) return null;
+    const rawStr = new TextDecoder().decode(res.bytes);
+    return hydratePeakRecord(JSON.parse(rawStr));
+  } catch (err) {
+    console.warn('[peaks] Failed to read cached waveform peaks from OPFS:', err);
+    return null;
   }
+}
+
+function scheduleOpfsPeakWarmup(url: string, fullKey: string): void {
+  if (opfsPendingHydrations.has(fullKey) || resolvedCanonicalPeaks.has(fullKey)) return;
+  opfsPendingHydrations.add(fullKey);
+  void readPeakFromOpfs(url, 512, 0, undefined)
+    .then((opfsCached) => {
+      if (opfsCached && !resolvedCanonicalPeaks.has(fullKey)) {
+        storeResolvedPeak(fullKey, opfsCached);
+        if (!canonicalPeakCache.has(fullKey)) {
+          canonicalPeakCache.set(fullKey, Promise.resolve(opfsCached));
+        }
+      }
+    })
+    .finally(() => {
+      opfsPendingHydrations.delete(fullKey);
+    });
 }
 
 function hydratePeakRecord(raw: {
@@ -297,22 +324,6 @@ function hydratePeakRecord(raw: {
   };
 }
 
-function readPeakFromLocalStorage(
-  url: string,
-  bins: number,
-  offset: number,
-  duration: number | undefined,
-): BipolarPeaks | null {
-  if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return null;
-  try {
-    const rawStr = localStorage.getItem(peakStorageKey(url, bins, offset, duration));
-    if (!rawStr) return null;
-    return hydratePeakRecord(JSON.parse(rawStr));
-  } catch {
-    return null;
-  }
-}
-
 function storeResolvedPeak(key: string, peaks: BipolarPeaks): void {
   if (resolvedCanonicalPeaks.size >= MAX_PEAK_CACHE_ENTRIES) {
     const oldest = resolvedCanonicalPeaks.keys().next().value;
@@ -324,10 +335,15 @@ function storeResolvedPeak(key: string, peaks: BipolarPeaks): void {
 function cacheCanonicalPeaks(url: string, key: string, peaks: BipolarPeaks, rounded = false): void {
   storeResolvedPeak(key, peaks);
   canonicalPeakCache.set(key, Promise.resolve(peaks));
-  persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(peaks, 512));
+  persistPeakToOpfs(url, 512, 0, undefined, resampleBipolarPeaks(peaks, 512));
+  const mapVal = (arr: Float32Array) => (rounded ? Array.from(arr, roundPeakVal) : Array.from(arr));
   void writePeaksRecord(key, {
-    mins: rounded ? Array.from(peaks.mins, roundPeakVal) : Array.from(peaks.mins),
-    maxs: rounded ? Array.from(peaks.maxs, roundPeakVal) : Array.from(peaks.maxs),
+    mins: mapVal(peaks.mins),
+    maxs: mapVal(peaks.maxs),
+    rms: mapVal(peaks.rms),
+    ...(peaks.low ? { low: mapVal(peaks.low) } : {}),
+    ...(peaks.mid ? { mid: mapVal(peaks.mid) } : {}),
+    ...(peaks.high ? { high: mapVal(peaks.high) } : {}),
     duration: rounded ? roundPeakVal(peaks.duration) : peaks.duration,
     updatedAt: Date.now(),
   });
@@ -343,7 +359,6 @@ onAudioFetched((url, raw) => {
 });
 
 onAudioDecoded((url, decoded) => {
-  cacheDecodedPeakBuffer(url, decoded);
   const key = canonicalCacheKey(url, 0, undefined);
   if (resolvedCanonicalPeaks.has(key)) return;
   const bufPeaks = extractBipolarPeaksFromBuffer(decoded, 512, 0, undefined);
@@ -454,11 +469,7 @@ export function readPeaks(url: string, bins = 512, offset = 0, duration?: number
   if (direct) return resampleBipolarPeaks(direct, bins);
 
   const fullKey = canonicalCacheKey(url, 0, undefined);
-  let full = resolvedCanonicalPeaks.get(fullKey) ?? null;
-  if (!full) {
-    full = readPeakFromLocalStorage(url, 512, 0, undefined);
-    if (full) storeResolvedPeak(fullKey, full);
-  }
+  const full = resolvedCanonicalPeaks.get(fullKey) ?? null;
   if (full) {
     if (offset === 0 && (duration === undefined || (full.duration > 0 && duration >= full.duration - 1.5))) {
       return resampleBipolarPeaks(full, bins);
@@ -466,12 +477,7 @@ export function readPeaks(url: string, bins = 512, offset = 0, duration?: number
     const sliced = sliceBipolarPeaks(full, offset, duration, bins);
     if (sliced) return sliced;
   }
-
-  const exactLs = readPeakFromLocalStorage(url, bins, offset, duration);
-  if (exactLs) {
-    storeResolvedPeak(key, exactLs);
-    return resampleBipolarPeaks(exactLs, bins);
-  }
+  scheduleOpfsPeakWarmup(url, fullKey);
   return null;
 }
 
@@ -512,20 +518,25 @@ export async function extractBipolarPeaksFromUrl(
   if (!canonicalPeakCache.has(key)) {
     const canonicalBins = 512;
     const pending = (async () => {
+      const opfsCached = await readPeakFromOpfs(url, 512, 0, undefined);
+      if (opfsCached) {
+        storeResolvedPeak(key, opfsCached);
+        return opfsCached;
+      }
       const persisted = await readPeaksRecord(key);
       if (persisted) {
         const hydrated = hydratePeakRecord(persisted);
         if (hydrated) {
           storeResolvedPeak(key, hydrated);
-          persistPeakToLocalStorage(url, 512, 0, undefined, resampleBipolarPeaks(hydrated, 512));
+          persistPeakToOpfs(url, 512, 0, undefined, resampleBipolarPeaks(hydrated, 512));
           return hydrated;
         }
       }
-      if (typeof window !== 'undefined' && /^https?:\/\//i.test(url)) {
+      const isHttpUrl = url.startsWith('https://') || url.startsWith('http://');
+      if (typeof window !== 'undefined' && isHttpUrl) {
+        const endpoint = `${API_URL}/api/editing/peaks?url=${encodeURIComponent(url)}&bins=${canonicalBins}`;
         try {
-          const resp = await fetch(
-            `${API_URL}/api/editing/peaks?url=${encodeURIComponent(url)}&bins=${canonicalBins}`,
-          );
+          const resp = await api.fetch(endpoint);
           if (resp.ok) {
             const data = await resp.json();
             const remotePeaks = hydratePeakRecord(data);
@@ -534,8 +545,8 @@ export async function extractBipolarPeaksFromUrl(
               return remotePeaks;
             }
           }
-        } catch {
-          // Fall back to direct audio fetch if peak endpoint is unreachable
+        } catch (err) {
+          console.warn('[peaks] Remote peak lookup unavailable, decoding audio directly:', err);
         }
       }
 
