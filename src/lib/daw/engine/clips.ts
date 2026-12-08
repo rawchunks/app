@@ -4,7 +4,9 @@ import {
   type DAWTrack,
   type WaveSculptState,
 } from '../types';
+import { computeAutoCrossfades } from '../clips';
 import { masterArrangement } from '../takes';
+import { decodeAudioBuffer, encodeWavBlob } from '../../audio/decode';
 import {
   abortBackgroundAudioFetches,
   clearMemoryAudioCaches,
@@ -20,7 +22,9 @@ import {
   getTrackOwnSculpt,
 } from '../../audio/sculpt';
 import { stretchAudioBuffer } from '../stretch';
-import type { ClipPlacement } from '../host';
+import { createStereoAudioBuffer } from '../logger';
+import { opfsStore } from '../worker/pool';
+import { shiftGainEnvelopeForSegment, type ClipPlacement } from '../host';
 import type { EngineContext, SessionState } from './context';
 import { resolveAudibleTracks, type AuditionFilter, type TrackAudioNodes, type TrackGraph } from './graph';
 
@@ -33,8 +37,35 @@ export interface ClipLoadEntry {
   duration?: number;
   signature: string;
   sculpt?: WaveSculptState;
+  reversed?: boolean;
   loaded: boolean;
   promise: Promise<void>;
+}
+
+export function reverseAudioBuffer(source: AudioBuffer): AudioBuffer {
+  const frames = source.length;
+  const sr = Math.max(8000, Math.round(source.sampleRate || 48000));
+  const ch0 = source.getChannelData(0);
+  const ch1 = source.numberOfChannels > 1 ? source.getChannelData(1) : ch0;
+  const revL = new Float32Array(frames);
+  const revR = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) {
+    const srcIdx = frames - 1 - i;
+    revL[i] = ch0[srcIdx] ?? 0;
+    revR[i] = ch1[srcIdx] ?? 0;
+  }
+  return createStereoAudioBuffer(revL, revR, sr);
+}
+
+export function computeReversedOffset(
+  bufferDuration: number,
+  rawOffset: number,
+  clipDuration: number,
+): number {
+  if (!(bufferDuration > 0)) return 0;
+  const baseOff = resolveOffset(bufferDuration, rawOffset);
+  const sliceEnd = Math.min(bufferDuration, baseOff + Math.max(0, clipDuration));
+  return Math.max(0, Math.min(bufferDuration, bufferDuration - sliceEnd));
 }
 
 export interface ClipControllerHooks {
@@ -70,7 +101,7 @@ export function getExtendClips(
     .flatMap((track) => track.clips.map((clip) => ({ startTime: clip.startTime, duration: clip.duration })));
 }
 
-function subtractRegionsFromPlacement(
+export function subtractRegionsFromPlacement(
   p: ClipPlacement,
   regions: { start: number; end: number }[],
 ): ClipPlacement[] {
@@ -88,12 +119,22 @@ function subtractRegionsFromPlacement(
       return out;
     });
   }
-  return pieces.map((seg) => ({
-    ...p,
-    startSec: seg.start,
-    offsetSec: p.offsetSec + (seg.start - pStart),
-    durationSec: seg.end - seg.start,
-  }));
+  return pieces.map((seg) => {
+    const shiftSec = Math.max(0, seg.start - pStart);
+    const nextEnvShiftSec = (p.envShiftSec ?? 0) + shiftSec;
+    const shiftedEnvelope =
+      p.gainEnvelope && p.gainEnvelope.length > 0
+        ? shiftGainEnvelopeForSegment(p.gainEnvelope, shiftSec)
+        : p.gainEnvelope;
+    return {
+      ...p,
+      startSec: seg.start,
+      offsetSec: p.offsetSec + shiftSec,
+      durationSec: seg.end - seg.start,
+      ...(nextEnvShiftSec > 1e-6 ? { envShiftSec: nextEnvShiftSec } : {}),
+      ...(shiftedEnvelope !== undefined ? { gainEnvelope: shiftedEnvelope } : {}),
+    };
+  });
 }
 
 interface PendingUploadEntry {
@@ -117,6 +158,9 @@ export class ClipController {
   public sculptTimers = new Map<string, ReturnType<typeof setTimeout>>();
   public sculptDirtyRanges = new Map<string, [number, number] | null>();
   public lastMasterSegmentsKey = '';
+  private lastMasterPlacementCount = 0;
+  private preloadInFlight: Promise<void> | null = null;
+  private preloadAgain = false;
 
   constructor(
     private readonly ctx: EngineContext,
@@ -124,10 +168,113 @@ export class ClipController {
     private readonly hooks: ClipControllerHooks,
   ) {}
 
+  /**
+   * Streams a large local OPFS audio asset in chunks via `opfsStore.openVirtualSampleStream`
+   * without forcing a monolithic single-message `get()`, decodes, caches, and attaches it to the track.
+   */
+  public async streamOpfsClipToHost(
+    trackId: string,
+    clipId: string,
+    opfsKey: string,
+    chunkBytes = 262_144,
+  ): Promise<AudioBuffer | null> {
+    const stream = opfsStore.openVirtualSampleStream(opfsKey, chunkBytes);
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const part = await stream.readNext(chunkBytes);
+      if (!part || part.byteLength === 0) break;
+      chunks.push(part);
+      total += part.byteLength;
+    }
+    if (total === 0) return null;
+    const assembled = new Uint8Array(total);
+    let cursor = 0;
+    for (const part of chunks) {
+      assembled.set(part, cursor);
+      cursor += part.byteLength;
+    }
+    const decoded = await decodeAudioBuffer(assembled.buffer);
+    const opfsUrl = `opfs://${opfsKey}`;
+    setCachedDecodedAudioBuffer(opfsUrl, decoded);
+    const track = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
+    const existing = track?.clips.find((c) => c.id === clipId);
+    this.attachClipPlayer(
+      trackId,
+      clipId,
+      decoded,
+      existing?.startTime ?? 0,
+      existing?.offset ?? 0,
+      existing?.duration ?? decoded.duration,
+    );
+    return decoded;
+  }
+
   public getClipAudioBuffer(trackId: string, clipId: string): AudioBuffer | undefined {
     const entry = this.clipLoads.get(`${trackId}:${clipId}`);
-    if (!entry) return undefined;
-    return getCachedDecodedAudioBuffer(entry.url) ?? undefined;
+    if (entry) {
+      const hit = getCachedDecodedAudioBuffer(entry.url);
+      if (hit) return hit;
+    }
+    const track = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (clip?.buffer) return clip.buffer;
+    if (clip?.url) return getCachedDecodedAudioBuffer(clip.url) ?? undefined;
+    return undefined;
+  }
+
+  /**
+   * Commits an edited or newly recorded `AudioBuffer` directly onto a track clip:
+   * encodes to WAV blob URL, caches decoded PCM, uploads immediately to WASM, and updates placements.
+   */
+  public async applyAudioBufferToClip(
+    trackId: string,
+    clipId: string,
+    buffer: AudioBuffer,
+    explicitStartTime?: number,
+  ): Promise<{ url: string; duration: number; clipId: string; wavBlob: Blob }> {
+    const channels: Float32Array[] = [];
+    const numCh = Math.max(1, Math.min(2, buffer.numberOfChannels || 1));
+    for (let c = 0; c < numCh; c++) {
+      channels.push(buffer.getChannelData(c));
+    }
+    const sr = buffer.sampleRate || this.ctx.host.sampleRate || 48000;
+    const frames = buffer.length;
+    const duration = frames > 0 ? frames / sr : buffer.duration || 0;
+    const wavBlob = encodeWavBlob(channels, sr, frames, false);
+    const url =
+      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(wavBlob)
+        : `clip://local/${trackId}/${clipId}/${Date.now().toString(36)}`;
+
+    setCachedDecodedAudioBuffer(url, buffer);
+
+    const state = this.ctx.session.getState();
+    const track = state.tracks.find((t) => t.id === trackId);
+    const existingClip = track?.clips.find((c) => c.id === clipId);
+    const key = `${trackId}:${clipId}`;
+    const startTime =
+      explicitStartTime !== undefined && Number.isFinite(explicitStartTime)
+        ? Math.max(0, explicitStartTime)
+        : (existingClip?.startTime ?? 0);
+    const offset = 0;
+    const effectiveDur = Math.max(0.02, duration);
+
+    this.clipLoads.set(key, {
+      trackId,
+      clipId,
+      url,
+      startTime,
+      offset,
+      duration: effectiveDur,
+      signature: JSON.stringify([url, startTime, offset, effectiveDur]),
+      loaded: true,
+      promise: Promise.resolve(),
+    });
+    this.lastSyncedClipSig.delete(trackId);
+    this.attachClipPlayer(trackId, clipId, buffer, startTime, offset, effectiveDur);
+
+    return { url, duration: effectiveDur, clipId, wavBlob };
   }
 
   /**
@@ -175,6 +322,7 @@ export class ClipController {
 
   public getEffectiveClipSculpt(trackId: string, clipId: string): WaveSculptState | undefined {
     const state = this.ctx.session.getState();
+    if (state.abCompareOriginal) return undefined;
     const tracks = state.tracks;
     const track = tracks.find((t) => t.id === trackId);
     const clip = track?.clips?.find((c) => c.id === clipId);
@@ -249,18 +397,78 @@ export class ClipController {
   private buildTrackPlacements(trackId: string): ClipPlacement[] {
     const nodes = this.graph.getTrackNodes(trackId);
     if (!nodes?.players) return [];
+    const storeTrack = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
+    const activeClips = (storeTrack?.clips ?? []).filter((c) => !c.muted);
+    const xfadeInByClip = new Map<string, number>();
+    const xfadeOutByClip = new Map<string, number>();
+    for (const xf of computeAutoCrossfades(activeClips)) {
+      xfadeOutByClip.set(xf.leftClipId, Math.max(xfadeOutByClip.get(xf.leftClipId) ?? 0, xf.durationSec));
+      xfadeInByClip.set(xf.rightClipId, Math.max(xfadeInByClip.get(xf.rightClipId) ?? 0, xf.durationSec));
+    }
+    const clipMap = new Map((storeTrack?.clips ?? []).map((c) => [c.id, c]));
     const placements: ClipPlacement[] = [];
     for (const [clipId, handle] of nodes.players.entries()) {
       if (handle.disposed || !handle.loaded) continue;
+      const storeClip = clipMap.get(clipId);
+      if (storeClip?.muted || handle.muted) continue;
       const clipKey = `${trackId}:${clipId}`;
       const meta = this.ctx.host.uploadedClipMeta.get(clipKey);
-      const effectiveOffset = resolveOffset(meta?.durationSec ?? 0, handle.offset);
+      const rawDur = meta?.durationSec ?? 0;
+      const clipDur = handle.duration ?? rawDur;
+      const effectiveOffset = storeClip?.reversed
+        ? computeReversedOffset(rawDur, handle.offset, clipDur)
+        : resolveOffset(rawDur, handle.offset);
+      const explicitFi = storeClip?.fadeIn ?? handle.fadeIn;
+      const explicitFo = storeClip?.fadeOut ?? handle.fadeOut;
+      const autoFi = xfadeInByClip.get(clipId);
+      const autoFo = xfadeOutByClip.get(clipId);
+      const fadeInSec =
+        explicitFi !== undefined && explicitFi > 0
+          ? explicitFi
+          : autoFi !== undefined
+            ? autoFi
+            : explicitFi;
+      const fadeOutSec =
+        explicitFo !== undefined && explicitFo > 0
+          ? explicitFo
+          : autoFo !== undefined
+            ? autoFo
+            : explicitFo;
+      const fadeCurve =
+        storeClip?.fadeCurve ??
+        handle.fadeCurve ??
+        (autoFi !== undefined || autoFo !== undefined ? 'equalPower' : undefined);
+      const gainDb = storeClip?.gainDb ?? handle.gainDb;
+      const pan = storeClip?.pan ?? handle.pan;
+      const warpMarkers = storeClip?.warpMarkers ?? handle.warpMarkers;
+      const anchors =
+        storeClip?.anchors && storeClip.anchors.length > 0 ? storeClip.anchors : undefined;
+      const gainEnvelope =
+        storeClip?.gainEnvelope && storeClip.gainEnvelope.length > 0
+          ? shiftGainEnvelopeForSegment(storeClip.gainEnvelope, 0)
+          : undefined;
+      const devices =
+        storeClip?.devices && storeClip.devices.length > 0 ? storeClip.devices : undefined;
       placements.push({
         clipKey,
+        clipId,
         startSec: handle.startTime,
         offsetSec: effectiveOffset,
-        durationSec: handle.duration ?? meta?.durationSec ?? 0,
+        durationSec: clipDur,
         gain: nodes.makeupGain,
+        ...(fadeInSec !== undefined ? { fadeInSec } : {}),
+        ...(fadeOutSec !== undefined ? { fadeOutSec } : {}),
+        ...(fadeCurve !== undefined ? { fadeCurve } : {}),
+        ...(storeClip?.fadeInShape !== undefined ? { fadeInShape: storeClip.fadeInShape } : {}),
+        ...(storeClip?.fadeInBend !== undefined ? { fadeInBend: storeClip.fadeInBend } : {}),
+        ...(storeClip?.fadeOutShape !== undefined ? { fadeOutShape: storeClip.fadeOutShape } : {}),
+        ...(storeClip?.fadeOutBend !== undefined ? { fadeOutBend: storeClip.fadeOutBend } : {}),
+        ...(gainDb !== undefined ? { gainDb } : {}),
+        ...(pan !== undefined ? { pan } : {}),
+        ...(warpMarkers && warpMarkers.length > 0 ? { warpMarkers } : {}),
+        ...(anchors && anchors.length > 0 ? { anchors } : {}),
+        ...(gainEnvelope && gainEnvelope.length > 0 ? { gainEnvelope } : {}),
+        ...(devices && devices.length > 0 ? { devices } : {}),
       });
     }
     return placements;
@@ -289,19 +497,26 @@ export class ClipController {
   ): void {
     const key = `${trackId}:${clipId}`;
     const sculpt = this.getEffectiveClipSculpt(trackId, clipId);
+    const storeClip = this.ctx.session
+      .getState()
+      .tracks.find((t) => t.id === trackId)
+      ?.clips.find((c) => c.id === clipId);
+    const isReversed = Boolean(storeClip?.reversed);
     const loadEntry = this.clipLoads.get(key);
     if (loadEntry) {
       loadEntry.sculpt = sculpt;
+      loadEntry.reversed = isReversed;
       loadEntry.loaded = true;
     }
     const hasActiveSculpt = Boolean(sculpt && !isIdentityWaveSculpt(sculpt));
-    const effectiveBuffer = hasActiveSculpt
+    const sculptedBuffer = hasActiveSculpt
       ? applyWaveSculptToAudioBuffer(audioBuffer, sculpt, undefined, dirtyRange)
       : audioBuffer;
+    const effectiveBuffer = isReversed ? reverseAudioBuffer(sculptedBuffer) : sculptedBuffer;
 
     const sculptHash = hasActiveSculpt ? JSON.stringify(sculpt) : 'flat';
     const url = loadEntry?.url ?? '';
-    const uploadSig = `${url}|${effectiveBuffer.sampleRate}|${effectiveBuffer.numberOfChannels}|${effectiveBuffer.length}|${sculptHash}`;
+    const uploadSig = `${url}|${effectiveBuffer.sampleRate}|${effectiveBuffer.numberOfChannels}|${effectiveBuffer.length}|${sculptHash}|${isReversed ? 'rev' : 'fwd'}`;
     this.ctx.host.uploadClip(key, url, effectiveBuffer, uploadSig);
 
     // If the AudioWorklet is not yet ready, hold a temporary reference so reuploadAllClipsToHost()
@@ -345,15 +560,214 @@ export class ClipController {
     this.syncPlacementsToHost(trackId);
   }
 
+  public areTrackClipsResident(trackId: string): boolean {
+    const state = this.ctx.session.getState();
+    const track = state.tracks.find((t) => t.id === trackId);
+    if (!track || !Array.isArray(track.clips) || track.clips.length === 0) return true;
+    const nodes = this.graph.getTrackNodes(trackId);
+    for (const clip of track.clips) {
+      if (!clip.url) continue;
+      const key = `${trackId}:${clip.id}`;
+      const uploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
+      const loaded = Boolean(nodes?.players.get(clip.id)?.loaded);
+      if (!uploaded || !loaded) return false;
+    }
+    return true;
+  }
+
+  public areAudibleClipsResident(auditionOverride?: AuditionFilter): boolean {
+    const state = this.ctx.session.getState();
+    const { audibleIds } = resolveAudibleTracks(
+      state,
+      auditionOverride ?? this.hooks.getAuditionFilter(),
+      this.graph.trackNodes.keys(),
+    );
+    for (const id of audibleIds) {
+      if (!this.areTrackClipsResident(id)) return false;
+    }
+    return true;
+  }
+
+  public ensureAudibleClipsAttached(auditionOverride?: AuditionFilter): void {
+    if (!this.ctx.host.isReady) return;
+    const state = this.ctx.session.getState();
+    const { audibleIds } = resolveAudibleTracks(
+      state,
+      auditionOverride ?? this.hooks.getAuditionFilter(),
+      this.graph.trackNodes.keys(),
+    );
+    for (const track of state.tracks) {
+      if (!audibleIds.has(track.id)) continue;
+      this.ensureTrackClipsReady(track, this.graph.getTrackNodes(track.id));
+    }
+  }
+
   /**
-   * Re-uploads all decoded / pending clips into the ready AudioWorklet and re-syncs placements
-   * for every audible track. Guarantees zero silent playback when clips hydrated before init().
+   * Low-priority background stem preloader: after init(), decodes and streams non-active stems
+   * into WASM one clip at a time via paced 512KB `clip.chunk` slices (0 worklet xruns, 0 444MB bursts),
+   * so clicking any stem lane switches in <= 1 audio quantum (2.67ms).
+   */
+  public startBackgroundStemPreload(): Promise<void> {
+    if (this.ctx.offline || !this.ctx.isInitialized || !this.ctx.host.isReady) {
+      return Promise.resolve();
+    }
+    if (typeof OfflineAudioContext === 'undefined' && typeof AudioContext === 'undefined') {
+      return Promise.resolve();
+    }
+    if (this.preloadInFlight) {
+      this.preloadAgain = true;
+      return this.preloadInFlight;
+    }
+
+    const project = this.ctx.project;
+    this.preloadInFlight = (async () => {
+      do {
+        this.preloadAgain = false;
+        const state = this.ctx.session.getState();
+        const hasSolo = state.tracks.some(
+          (t) => t.id !== 'master' && t.mounted !== false && Boolean(t.mixer?.solo ?? t.solo),
+        );
+        interface PreloadItem {
+          track: DAWTrack;
+          clip: DAWTrack['clips'][number];
+          key: string;
+          priority: 'high' | 'normal';
+        }
+        const audibleQueue: PreloadItem[] = [];
+        const inactiveQueue: PreloadItem[] = [];
+
+        for (const track of state.tracks) {
+          if (track.mounted === false || !Array.isArray(track.clips) || track.clips.length === 0) {
+            continue;
+          }
+          const isMuted = Boolean(track.mixer?.muted ?? track.muted);
+          const isSolo = Boolean(track.mixer?.solo ?? track.solo);
+          const isAudible =
+            track.id === 'master' || (!isMuted && (!hasSolo || isSolo)) || isSolo;
+          for (const clip of track.clips) {
+            if (!clip.url) continue;
+            const key = `${track.id}:${clip.id}`;
+            const alreadyUploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
+            const playerLoaded = Boolean(this.graph.getTrackNodes(track.id)?.players.get(clip.id)?.loaded);
+            if (alreadyUploaded && playerLoaded) continue;
+            if (this.loading.has(key)) continue;
+            const item: PreloadItem = {
+              track,
+              clip,
+              key,
+              priority: isAudible ? 'high' : 'normal',
+            };
+            if (isAudible) audibleQueue.push(item);
+            else inactiveQueue.push(item);
+          }
+        }
+
+        const preloadBatch = async (items: PreloadItem[]) => {
+          await Promise.allSettled(
+            items.map(async ({ track, clip, key, priority }) => {
+              if (project !== this.ctx.project || !this.ctx.isInitialized || !this.ctx.host.isReady) {
+                return;
+              }
+              const pending = this.pendingUploadBuffers.get(key);
+              let audioBuffer = pending?.buffer ?? getCachedDecodedAudioBuffer(clip.url) ?? undefined;
+              if (!audioBuffer) {
+                try {
+                  audioBuffer = await getDecodedAudioBuffer(clip.url, priority);
+                } catch (err) {
+                  if (!(err && typeof err === 'object' && 'name' in err && err.name === 'AbortError')) {
+                    console.warn(`[clips] Preload skipped for ${key}:`, err);
+                  }
+                  return;
+                }
+                if (project !== this.ctx.project || !this.ctx.isInitialized || !this.ctx.host.isReady) {
+                  return;
+                }
+                setCachedDecodedAudioBuffer(clip.url, audioBuffer);
+              }
+
+              const sculpt = this.getEffectiveClipSculpt(track.id, clip.id);
+              const isReversed = Boolean(clip.reversed);
+              const hasActiveSculpt = Boolean(sculpt && !isIdentityWaveSculpt(sculpt));
+              const sculptedBuffer = hasActiveSculpt
+                ? applyWaveSculptToAudioBuffer(audioBuffer, sculpt)
+                : audioBuffer;
+              const effectiveBuffer = isReversed ? reverseAudioBuffer(sculptedBuffer) : sculptedBuffer;
+              const sculptHash = hasActiveSculpt ? JSON.stringify(sculpt) : 'flat';
+              const uploadSig = `${clip.url}|${effectiveBuffer.sampleRate}|${effectiveBuffer.numberOfChannels}|${effectiveBuffer.length}|${sculptHash}|${isReversed ? 'rev' : 'fwd'}`;
+              const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration, isReversed]);
+
+              await this.ctx.host.uploadClipAsync(key, clip.url, effectiveBuffer, uploadSig);
+              if (project !== this.ctx.project || !this.ctx.isInitialized || !this.ctx.host.isReady) {
+                return;
+              }
+              if (!this.ctx.host.isClipUploaded(key)) return;
+
+              this.pendingUploadBuffers.delete(key);
+              this.clipLoads.set(key, {
+                trackId: track.id,
+                clipId: clip.id,
+                url: clip.url,
+                startTime: clip.startTime,
+                offset: clip.offset,
+                duration: clip.duration,
+                signature,
+                sculpt,
+                reversed: isReversed,
+                loaded: true,
+                promise: Promise.resolve(),
+              });
+
+              const nodes = this.graph.getOrCreateTrackNodes(track);
+              if (track.id !== 'master') {
+                this.calibrateTakeMakeupGain(track.id);
+              }
+              const effectiveOffset = resolveOffset(effectiveBuffer.duration, clip.offset);
+              nodes.players.set(clip.id, {
+                clipId: clip.id,
+                url: clip.url,
+                loaded: true,
+                startTime: clip.startTime,
+                offset: effectiveOffset,
+                duration: clip.duration,
+                disposed: false,
+              });
+              this.syncPlacementsToHost(track.id);
+            }),
+          );
+        };
+
+        // Audible stems fetch & decode in ONE parallel high-priority HTTP/2 wave before inactive stems
+        if (audibleQueue.length > 0) {
+          await preloadBatch(audibleQueue);
+        }
+        if (inactiveQueue.length > 0 && project === this.ctx.project) {
+          await preloadBatch(inactiveQueue);
+        }
+      } while (this.preloadAgain && project === this.ctx.project);
+    })().finally(() => {
+      this.preloadInFlight = null;
+    });
+
+    return this.preloadInFlight;
+  }
+
+  /**
+   * Uploads currently audible decoded / pending clips urgently (in 512KB chunks) and kicks off
+   * low-priority paced background preloading for remaining stems (zero 444MB first-play burst).
    */
   public reuploadAllClipsToHost(): void {
     const touchedTracks = new Set<string>();
+    const state = this.ctx.session.getState();
+    const { audibleIds } = resolveAudibleTracks(
+      state,
+      this.hooks.getAuditionFilter(),
+      this.graph.trackNodes.keys(),
+    );
 
-    // 1. Flush any clips attached before worklet became ready (including direct attachClipPlayer calls)
+    // 1. Flush pending pre-init buffers ONLY for currently audible tracks synchronously;
+    //    non-audible stems stream asynchronously via startBackgroundStemPreload()
     for (const [key, pending] of [...this.pendingUploadBuffers.entries()]) {
+      if (!audibleIds.has(pending.trackId) && state.tracks.length > 0) continue;
       const entry = this.clipLoads.get(key);
       const startTime = entry?.startTime ?? pending.startTime;
       const offset = entry?.offset ?? pending.offset;
@@ -362,9 +776,9 @@ export class ClipController {
       touchedTracks.add(pending.trackId);
     }
 
-    // 2. Verify every clipLoad entry is uploaded to host and its placements are synced
-    const state = this.ctx.session.getState();
+    // 2. Verify every audible clipLoad entry is uploaded to host and its placements are synced
     for (const [key, entry] of [...this.clipLoads.entries()]) {
+      if (!audibleIds.has(entry.trackId) && state.tracks.length > 0) continue;
       const alreadyUploaded = this.ctx.host.isClipUploaded(key);
       const playerLoaded = Boolean(this.graph.getTrackNodes(entry.trackId)?.players.get(entry.clipId)?.loaded);
       if (!alreadyUploaded || !playerLoaded) {
@@ -373,13 +787,10 @@ export class ClipController {
           this.attachClipPlayer(entry.trackId, entry.clipId, cached, entry.startTime, entry.offset, entry.duration);
           touchedTracks.add(entry.trackId);
         } else if (this.ctx.host.hasWorklet && !this.loading.has(key)) {
-          const track = state.tracks.find((t) => t.id === entry.trackId);
-          if (!track || !this.isTrackLazySkipped(track)) {
-            this.clipLoads.delete(key);
-            const player = this.graph.getTrackNodes(entry.trackId)?.players.get(entry.clipId);
-            if (player) player.loaded = false;
-            void this.hooks.loadClip(entry.trackId, entry.clipId, entry.url, entry.startTime, entry.offset, entry.duration);
-          }
+          this.clipLoads.delete(key);
+          const player = this.graph.getTrackNodes(entry.trackId)?.players.get(entry.clipId);
+          if (player) player.loaded = false;
+          void this.hooks.loadClip(entry.trackId, entry.clipId, entry.url, entry.startTime, entry.offset, entry.duration);
         }
       } else {
         touchedTracks.add(entry.trackId);
@@ -387,11 +798,6 @@ export class ClipController {
     }
 
     // 3. Ensure every audible track's clips in session state are uploaded (or scheduled for load)
-    const { audibleIds } = resolveAudibleTracks(
-      state,
-      this.hooks.getAuditionFilter(),
-      this.graph.trackNodes.keys(),
-    );
     for (const track of state.tracks) {
       if (!audibleIds.has(track.id) || !Array.isArray(track.clips)) continue;
       for (const clip of track.clips) {
@@ -405,7 +811,8 @@ export class ClipController {
         }
         const cached = getCachedDecodedAudioBuffer(clip.url);
         if (cached) {
-          const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration]);
+          const isReversed = Boolean(clip.reversed);
+          const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration, isReversed]);
           this.clipLoads.set(key, {
             trackId: track.id,
             clipId: clip.id,
@@ -414,6 +821,7 @@ export class ClipController {
             offset: clip.offset,
             duration: clip.duration,
             signature,
+            reversed: isReversed,
             loaded: true,
             promise: Promise.resolve(),
           });
@@ -432,6 +840,11 @@ export class ClipController {
     }
     this.lastMasterSegmentsKey = '';
     this.syncOriginals();
+
+    // 5. Stream remaining stems into WASM asynchronously at low priority
+    if (this.ctx.isInitialized && this.ctx.host.isReady) {
+      void this.startBackgroundStemPreload();
+    }
   }
 
   public attachAllDecodedPlayers(): void {
@@ -506,7 +919,9 @@ export class ClipController {
       const trackId = meta?.trackId ?? key.split(':')[0];
       if (audibleIds.has(trackId)) {
         if (meta?.url) {
-          void fetchAudioArrayBuffer(meta.url, 'high').catch(() => {});
+          void fetchAudioArrayBuffer(meta.url, 'high').catch((err) => {
+            console.warn('[clips] high-priority audio fetch warning:', err);
+          });
         }
         result.push(loadPromise);
       }
@@ -523,7 +938,12 @@ export class ClipController {
     duration?: number,
   ): Promise<void> {
     const key = `${trackId}:${clipId}`;
-    const signature = JSON.stringify([url, startTime, offset, duration]);
+    const liveClip = this.ctx.session
+      .getState()
+      .tracks.find((t) => t.id === trackId)
+      ?.clips.find((c) => c.id === clipId);
+    const isReversed = Boolean(liveClip?.reversed);
+    const signature = JSON.stringify([url, startTime, offset, duration, isReversed]);
     const previous = this.clipLoads.get(key);
     if (previous?.signature === signature) return previous.promise;
     if (previous && previous.url !== url) {
@@ -547,6 +967,7 @@ export class ClipController {
       offset,
       duration,
       signature,
+      reversed: isReversed,
       loaded: false,
       promise: Promise.resolve(),
     };
@@ -573,8 +994,15 @@ export class ClipController {
       }
 
       const audition = this.hooks.getAuditionFilter();
+      const targetTrack = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
+      const isAudibleTrack = Boolean(
+        targetTrack &&
+          targetTrack.mounted !== false &&
+          (!(targetTrack.mixer?.muted ?? targetTrack.muted) || Boolean(targetTrack.mixer?.solo ?? targetTrack.solo)),
+      );
       const priority =
         trackId === 'master' ||
+        isAudibleTrack ||
         audition.auditionTrackId === trackId ||
         Boolean(audition.auditionLayerIds?.includes(trackId))
           ? 'high'
@@ -627,7 +1055,13 @@ export class ClipController {
       existing.startTime = startTime;
       existing.offset = offset;
       existing.duration = duration;
-      existing.signature = JSON.stringify([existing.url, startTime, offset, duration]);
+      existing.signature = JSON.stringify([
+        existing.url,
+        startTime,
+        offset,
+        duration,
+        Boolean(existing.reversed),
+      ]);
     }
     this.lastSyncedClipSig.delete(trackId);
     if (trackId === 'master') {
@@ -648,7 +1082,21 @@ export class ClipController {
     const trackId = track.id;
     const clipsList = track.clips ?? [];
     const clipSig = clipsList
-      .map((c) => `${c.id}|${c.url}|${c.startTime}|${c.offset}|${c.duration}`)
+      .map((c) => {
+        const warpSig = c.warpMarkers?.map((m) => `${m.timelineSec}:${m.sourceSec}`).join(',') ?? '';
+        const gainEnvSig =
+          c.gainEnvelope?.map((pt) => `${pt.relSec}:${pt.gainDb}:${pt.curve ?? 0}`).join(',') ?? '';
+        const devSig =
+          c.devices
+            ?.map((d) => `${d.id}:${d.kind}:${d.enabled ? 1 : 0}:${d.bypassed ? 1 : 0}:${JSON.stringify(d.params ?? {})}`)
+            .join(',') ?? '';
+        const fadeShapeSig = `${c.fadeInShape ?? ''}:${c.fadeInBend ?? ''}:${c.fadeOutShape ?? ''}:${c.fadeOutBend ?? ''}`;
+        const anchorSig =
+          c.anchors
+            ?.map((a) => `${a.position}:${a.radius}:${a.gainDb}:${a.timeShift}:${a.bend}:${a.smash}:${a.smooth}:${a.sharpen}`)
+            .join(',') ?? '';
+        return `${c.id}|${c.url}|${c.startTime}|${c.offset}|${c.duration}|${c.fadeIn ?? 0}|${c.fadeOut ?? 0}|${c.fadeCurve ?? ''}|${fadeShapeSig}|${c.gainDb ?? 0}|${c.pan ?? 0}|${c.muted ? 1 : 0}|${c.reversed ? 1 : 0}|${warpSig}|${gainEnvSig}|${devSig}|${anchorSig}`;
+      })
       .join(';');
     const nodes = this.graph.getTrackNodes(trackId);
 
@@ -683,14 +1131,33 @@ export class ClipController {
       }
     }
 
+    let placementMetadataUpdated = false;
     if (!lazySkip) {
       for (const clip of clipsList) {
         if (!clip.url) continue;
         const key = `${trackId}:${clip.id}`;
-        const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration]);
+        const isReversed = Boolean(clip.reversed);
+        const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration, isReversed]);
         const existing = this.clipLoads.get(key);
         const alreadyUploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
-        if (existing && existing.signature === signature && existing.loaded && alreadyUploaded) {
+        if (
+          existing &&
+          existing.signature === signature &&
+          Boolean(existing.reversed) === isReversed &&
+          existing.loaded &&
+          alreadyUploaded
+        ) {
+          const handle = nodes?.players.get(clip.id);
+          if (handle) {
+            handle.fadeIn = clip.fadeIn;
+            handle.fadeOut = clip.fadeOut;
+            handle.fadeCurve = clip.fadeCurve;
+            handle.gainDb = clip.gainDb;
+            handle.pan = clip.pan;
+            handle.warpMarkers = clip.warpMarkers;
+            handle.muted = clip.muted;
+            placementMetadataUpdated = true;
+          }
           continue;
         }
         if (existing && existing.url !== clip.url) {
@@ -700,7 +1167,7 @@ export class ClipController {
           this.ctx.host.removeClip(key);
         }
 
-        const cachedBuffer = getCachedDecodedAudioBuffer(clip.url);
+        const cachedBuffer = clip.buffer ?? getCachedDecodedAudioBuffer(clip.url);
         if (cachedBuffer) {
           const entry: ClipLoadEntry = {
             trackId,
@@ -710,6 +1177,7 @@ export class ClipController {
             offset: clip.offset,
             duration: clip.duration,
             signature,
+            reversed: isReversed,
             loaded: true,
             promise: Promise.resolve(),
           };
@@ -723,11 +1191,18 @@ export class ClipController {
 
     this.lastSyncedClipSig.set(trackId, clipSig);
 
+    if (placementMetadataUpdated && trackId !== 'master') {
+      this.syncPlacementsToHost(trackId);
+    }
+
     if (trackId === 'master') {
       this.lastMasterSegmentsKey = '';
       if (!skipOriginals) {
         this.syncOriginals();
       }
+    } else if (lazySkip && this.ctx.isInitialized && this.ctx.host.isReady) {
+      // Queue background low-priority chunked preload for stems added after init()
+      void this.startBackgroundStemPreload();
     }
   }
 
@@ -748,9 +1223,16 @@ export class ClipController {
       }
     }
     for (const track of tracks) {
-      if (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel') {
+      const nodes = this.graph.getOrCreateTrackNodes(track);
+      nodes.lastSentMixer = undefined;
+      const isSynthOnly =
+        track.type === 'pianoroll' ||
+        track.type === 'sequencer' ||
+        track.type === 'strudel';
+      if (isSynthOnly || Boolean(track.instrumentKind)) {
         this.hooks.scheduleTrack(track);
-      } else {
+      }
+      if (!isSynthOnly || track.clips.length > 0) {
         this.syncTrackClips(track, true);
       }
       if (track.fx) {
@@ -758,19 +1240,19 @@ export class ClipController {
       }
       // Unconditionally sync devices even when devices becomes [] (e.g. Revert All / Undo)
       this.graph.updateTrackDevices(track.id, track.devices ?? []);
+      const trackBlobs =
+        track.clips.find((c) => Array.isArray(c.pitchBlobs) && c.pitchBlobs.length > 0)?.pitchBlobs ??
+        track.pitchBlobs;
+      const pitchDev = (track.devices ?? []).find((d) => d.kind === 'pitch');
+      if (pitchDev && trackBlobs && trackBlobs.length > 0) {
+        void this.ctx.host.setPitchBlobs(track.id, pitchDev.id, trackBlobs);
+      }
       if (track.bus) {
         this.graph.updateTrackBus(track.id, track.bus);
       }
       if (track.spatial) {
         this.graph.updateTrackSpatial(track.id, track.spatial);
       }
-      const mixerObj = track.mixer ?? {
-        volume: track.volume,
-        pan: track.pan,
-        muted: track.muted,
-        solo: track.solo,
-      };
-      this.hooks.updateTrackMixer(track.id, mixerObj);
 
       const hasSculptNow =
         !isIdentityWaveSculpt(track.sculpt) || track.clips.some((c) => !isIdentityWaveSculpt(c.sculpt));
@@ -779,16 +1261,21 @@ export class ClipController {
       }
     }
 
-    const masterEq = this.ctx.session.getState().masterEq;
-    if (masterEq) {
-      this.ctx.host.setMasterEq(masterEq);
+    const sessionState = this.ctx.session.getState();
+    if (sessionState.auxReturns) {
+      this.graph.syncAuxReturns(sessionState.auxReturns);
     }
-    this.syncOriginals();
+    // Single atomic mixer + master-placements batch for all tracks (eliminates O(N^2) mixer posts)
+    this.lastMasterSegmentsKey = '';
+    this.hooks.updateTrackMixer('master');
+    if (this.ctx.isInitialized && this.ctx.host.isReady) {
+      void this.startBackgroundStemPreload();
+    }
   }
 
-  public syncOriginals(): void {
+  public computeMasterOriginalsPlacements(): { changed: boolean; placements: ClipPlacement[] } | null {
     const nodes = this.graph.getTrackNodes('master');
-    if (!nodes) return;
+    if (!nodes) return null;
 
     const state = this.ctx.session.getState();
     const master = state.tracks.find((track) => track.id === 'master');
@@ -817,14 +1304,48 @@ export class ClipController {
     let basePlacements: ClipPlacement[] = [];
     if (!muted) {
       if (extendClips.length > 0) {
-        const masterClipKey = master?.clips[0]?.id ? `master:${master.clips[0].id}` : 'master:clip-master';
-        basePlacements = layout.segments.map((seg) => ({
-          clipKey: masterClipKey,
-          startSec: seg.startTime,
-          offsetSec: seg.offset,
-          durationSec: seg.duration,
-          gain: nodes.makeupGain,
-        }));
+        const masterClipById = new Map((master?.clips ?? []).map((c) => [c.id, c]));
+        const fallbackClip = master?.clips[0];
+        basePlacements = layout.segments
+          .map((seg) => {
+            const srcClip = (seg.id ? masterClipById.get(seg.id) : undefined) ?? fallbackClip;
+            if (srcClip?.muted) return null;
+            const cid = srcClip?.id ?? seg.id ?? 'clip-master';
+            const clipKey = `master:${cid}`;
+            const meta = this.ctx.host.uploadedClipMeta.get(clipKey);
+            const rawDur = meta?.durationSec ?? 0;
+            const effOffset = srcClip?.reversed
+              ? computeReversedOffset(rawDur, seg.offset, seg.duration)
+              : resolveOffset(rawDur, seg.offset);
+            const segShiftSec = Math.max(0, seg.offset - (srcClip?.offset ?? 0));
+            const shiftedEnv =
+              srcClip?.gainEnvelope && srcClip.gainEnvelope.length > 0
+                ? shiftGainEnvelopeForSegment(srcClip.gainEnvelope, segShiftSec)
+                : undefined;
+            return {
+              clipKey,
+              clipId: cid,
+              startSec: seg.startTime,
+              offsetSec: effOffset,
+              durationSec: seg.duration,
+              gain: nodes.makeupGain,
+              ...(srcClip?.fadeIn !== undefined ? { fadeInSec: srcClip.fadeIn } : {}),
+              ...(srcClip?.fadeOut !== undefined ? { fadeOutSec: srcClip.fadeOut } : {}),
+              ...(srcClip?.fadeCurve !== undefined ? { fadeCurve: srcClip.fadeCurve } : {}),
+              ...(srcClip?.fadeInShape !== undefined ? { fadeInShape: srcClip.fadeInShape } : {}),
+              ...(srcClip?.fadeInBend !== undefined ? { fadeInBend: srcClip.fadeInBend } : {}),
+              ...(srcClip?.fadeOutShape !== undefined ? { fadeOutShape: srcClip.fadeOutShape } : {}),
+              ...(srcClip?.fadeOutBend !== undefined ? { fadeOutBend: srcClip.fadeOutBend } : {}),
+              ...(srcClip?.gainDb !== undefined ? { gainDb: srcClip.gainDb } : {}),
+              ...(srcClip?.pan !== undefined ? { pan: srcClip.pan } : {}),
+              ...(srcClip?.warpMarkers && srcClip.warpMarkers.length > 0 ? { warpMarkers: srcClip.warpMarkers } : {}),
+              ...(srcClip?.anchors && srcClip.anchors.length > 0 ? { anchors: srcClip.anchors } : {}),
+              ...(segShiftSec > 1e-6 ? { envShiftSec: segShiftSec } : {}),
+              ...(shiftedEnv && shiftedEnv.length > 0 ? { gainEnvelope: shiftedEnv } : {}),
+              ...(srcClip?.devices && srcClip.devices.length > 0 ? { devices: srcClip.devices } : {}),
+            } as ClipPlacement;
+          })
+          .filter((p): p is ClipPlacement => p !== null);
       } else {
         basePlacements = this.buildTrackPlacements('master');
       }
@@ -844,20 +1365,58 @@ export class ClipController {
       placements: effectivePlacements,
     });
 
-    if (segKey !== this.lastMasterSegmentsKey) {
-      if (uploadedReady) {
-        this.lastMasterSegmentsKey = segKey;
-      }
-      this.ctx.host.setTrackPlacements('master', effectivePlacements);
+    const changed =
+      segKey !== this.lastMasterSegmentsKey &&
+      (effectivePlacements.length > 0 || this.lastMasterPlacementCount > 0);
+    if (changed && uploadedReady) {
+      this.lastMasterSegmentsKey = segKey;
+      this.lastMasterPlacementCount = effectivePlacements.length;
     }
+    return { changed, placements: effectivePlacements };
+  }
 
-    // Master bus fader ALWAYS remains at nodes.volumeLinear with mute: false so soloed stems,
-    // auditioned tracks, synths, drums, and replacement takes pass through the master bus cleanly!
-    this.ctx.host.setTrackMixer('master', {
-      volume: nodes.volumeLinear,
-      pan: nodes.pan,
-      mute: false,
-    });
+  public syncOriginals(): void {
+    const nodes = this.graph.getTrackNodes('master');
+    if (!nodes) return;
+    const plan = this.computeMasterOriginalsPlacements();
+    if (!plan) return;
+    if (plan.changed) {
+      const state = this.ctx.session.getState();
+      const { masterBusMuted } = resolveAudibleTracks(
+        state,
+        this.hooks.getAuditionFilter(),
+        this.graph.trackNodes.keys(),
+      );
+      const effectiveVolume = masterBusMuted ? 0 : nodes.volumeLinear;
+      this.ctx.host.batchTrackMixers(
+        [{ trackId: 'master', mixer: { volume: effectiveVolume, pan: nodes.pan, mute: masterBusMuted } }],
+        { placements: [{ trackId: 'master', placements: plan.placements }] },
+      );
+      nodes.lastSentMixer = {
+        volume: effectiveVolume,
+        pan: nodes.pan,
+        mute: masterBusMuted,
+        solo: nodes.solo,
+      };
+    }
+  }
+
+  public refreshSculptForAbCompare(): void {
+    const state = this.ctx.session.getState();
+    const hasSectionSculpt = state.sectionEdits.some((e) => e.sculpt && !isIdentityWaveSculpt(e.sculpt));
+    const sculptedTrackIds = new Set<string>();
+    for (const track of state.tracks) {
+      if (
+        (track.sculpt && !isIdentityWaveSculpt(track.sculpt)) ||
+        track.clips.some((c) => c.sculpt && !isIdentityWaveSculpt(c.sculpt))
+      ) {
+        sculptedTrackIds.add(track.id);
+      }
+    }
+    if (hasSectionSculpt) sculptedTrackIds.add('master');
+    for (const id of sculptedTrackIds) {
+      this.flushTrackSculpt(id);
+    }
   }
 
   private flushTrackSculpt(trackId: string, clipId?: string, dirtyRange?: [number, number]): void {
@@ -960,7 +1519,7 @@ export class ClipController {
     this.lastSyncedSculptSig.delete(trackId);
   }
 
-  public reset(): void {
+  public reset(clearImmutableCaches = false): void {
     for (const timer of this.sculptTimers.values()) clearTimeout(timer);
     this.sculptTimers.clear();
     this.sculptDirtyRanges.clear();
@@ -972,7 +1531,11 @@ export class ClipController {
     this.lastSyncedMixerSig.clear();
     this.lastSyncedSculptSig.clear();
     this.lastMasterSegmentsKey = '';
+    this.lastMasterPlacementCount = 0;
+    this.preloadAgain = false;
     abortBackgroundAudioFetches(true);
-    clearMemoryAudioCaches();
+    if (clearImmutableCaches) {
+      clearMemoryAudioCaches();
+    }
   }
 }

@@ -1,16 +1,29 @@
+import { getDecodedAudioBuffer, setCachedDecodedAudioBuffer } from '../../audio/fetch';
 import { resolveOffset } from '../../audio/measure';
+import type { TrackMixerPayload } from '../host';
 import type { DAWTrack } from '../types';
 import type { AuditionBounds, EngineContext } from './context';
 import type { AuditionFilter, TrackGraph } from './graph';
 
+export const AUDITION_TAKE_TRACK_ID = '__audition_take__';
+export const AUDITION_TAKE_CLIP_KEY = '__audition_take__:clip';
+
 export interface AuditionHooks {
+  init: () => Promise<void>;
   startTransport: (preserveAudition?: boolean) => Promise<void>;
   pauseTransport: () => void;
   seek: (seconds: number) => void;
   setLoop: (loop: boolean, start?: number, end?: number) => void;
   startTimeTracker: () => void;
   stopTimeTracker: () => void;
-  updateTrackMixer: (trackId: string) => void;
+  updateTrackMixer: (
+    trackId: string,
+    options?: {
+      seekSec?: number;
+      skipEnsureClips?: boolean;
+      extraUpdates?: Array<{ trackId: string; mixer: TrackMixerPayload }>;
+    },
+  ) => void;
   syncOriginals: () => void;
   loadClip: (
     trackId: string,
@@ -21,12 +34,15 @@ export interface AuditionHooks {
     duration?: number,
   ) => Promise<void>;
   isClipLoading: (key: string) => boolean;
+  areTrackClipsResident: (trackId: string) => boolean;
+  areAudibleClipsResident: () => boolean;
+  ensureTrackClipsReady: (track: DAWTrack) => void;
+  ensureAudibleClipsAttached: () => void;
 }
 
 export class AuditionController {
-  public auditionTakeAudio: HTMLAudioElement | null = null;
-  public auditionReadyHandler: (() => void) | null = null;
-  public auditionOffset = 0;
+  private auditionTakeActive = false;
+  private auditionTakeSeq = 0;
   public auditionTrackId: string | null = null;
   public auditionLayerIds: string[] | null = null;
   public isAuditionLooping = false;
@@ -63,37 +79,29 @@ export class AuditionController {
   }
 
   public isTakeRunning(): boolean {
-    return Boolean(this.auditionTakeAudio && !this.auditionTakeAudio.paused);
-  }
-
-  public getTakeTime(): number | null {
-    if (this.auditionTakeAudio && !this.auditionTakeAudio.paused) {
-      return this.auditionTakeAudio.currentTime + this.auditionOffset;
-    }
-    return null;
-  }
-
-  public seekTake(target: number): void {
-    if (this.auditionTakeAudio && this.auditionTakeAudio.readyState >= 1) {
-      try {
-        this.auditionTakeAudio.currentTime = Math.max(0, target - this.auditionOffset);
-      } catch {}
-    }
+    return this.auditionTakeActive && this.ctx.host.isPlaying();
   }
 
   public pauseTake(resetTime = false): void {
-    if (this.auditionTakeAudio) {
-      this.auditionTakeAudio.pause();
-      if (resetTime) {
-        this.auditionTakeAudio.currentTime = 0;
-      }
+    if (!this.auditionTakeActive) return;
+    this.auditionTakeSeq += 1;
+    if (resetTime) {
+      this.cleanupWasmTakeTrack();
     }
   }
 
   public cancelAuditionReady(): void {
-    if (this.auditionReadyHandler) {
-      this.auditionTakeAudio?.removeEventListener('canplay', this.auditionReadyHandler);
-      this.auditionReadyHandler = null;
+    this.auditionTakeSeq += 1;
+  }
+
+  private cleanupWasmTakeTrack(): void {
+    if (!this.auditionTakeActive) return;
+    this.auditionTakeActive = false;
+    this.ctx.host.setTrackPlacements(AUDITION_TAKE_TRACK_ID, []);
+    this.ctx.host.setTrackMixer(AUDITION_TAKE_TRACK_ID, { mute: true, volume: 0 });
+    this.ctx.host.removeClip(AUDITION_TAKE_CLIP_KEY);
+    if (this.auditionTrackId === AUDITION_TAKE_TRACK_ID) {
+      this.auditionTrackId = null;
     }
   }
 
@@ -103,7 +111,8 @@ export class AuditionController {
       this.auditionEnd !== null &&
       (target < (this.auditionStart ?? 0) - 0.05 || target >= this.auditionEnd - 0.05)
     ) {
-      const hadFilter = Boolean(this.auditionLayerIds || this.auditionTrackId);
+      const hadFilter = Boolean(this.auditionLayerIds || this.auditionTrackId || this.auditionTakeActive);
+      this.cleanupWasmTakeTrack();
       this.auditionStart = null;
       this.auditionEnd = null;
       this.auditionLayerIds = null;
@@ -115,15 +124,13 @@ export class AuditionController {
     }
   }
 
-  public onAuditionEndReached(isTakeRunning: boolean): void {
+  public onAuditionEndReached(_isTakeRunning: boolean): void {
     const restartPos = this.auditionStart ?? 0;
     if (this.isAuditionLooping) {
       this.hooks.seek(restartPos);
-      if (isTakeRunning && this.auditionTakeAudio && this.auditionTakeAudio.paused) {
-        this.auditionTakeAudio.play().catch(() => {});
-      }
     } else {
-      const hadFilter = Boolean(this.auditionLayerIds || this.auditionTrackId);
+      const hadFilter = Boolean(this.auditionLayerIds || this.auditionTrackId || this.auditionTakeActive);
+      this.cleanupWasmTakeTrack();
       this.auditionLayerIds = null;
       this.auditionTrackId = null;
       this.auditionStart = null;
@@ -132,12 +139,15 @@ export class AuditionController {
       if (hadFilter) {
         this.ctx.session.setAuditionId(null);
         this.hooks.updateTrackMixer('master');
-        this.hooks.syncOriginals();
       }
       this.hooks.seek(restartPos);
     }
   }
 
+  /**
+   * Routes standalone take/sample audition directly through the unified WASM engine track
+   * instead of a detached `HTMLAudioElement` (single sample-exact clock for playhead & lyrics).
+   */
   public auditionTake(
     url: string,
     startSec = 0,
@@ -146,64 +156,93 @@ export class AuditionController {
     _targetTrackId?: string,
   ): void {
     if (typeof window === 'undefined' || !url) return;
-    if (this.auditionTrackId || this.auditionLayerIds) {
-      this.auditionTrackId = null;
-      this.auditionLayerIds = null;
-      this.hooks.updateTrackMixer('master');
-    }
-    this.hooks.pauseTransport();
-    if (!this.auditionTakeAudio) {
-      this.auditionTakeAudio = new Audio();
-      this.auditionTakeAudio.crossOrigin = 'anonymous';
-      this.auditionTakeAudio.preload = 'auto';
-      this.auditionTakeAudio.addEventListener('ended', () => {
-        this.hooks.stopTimeTracker();
-        this.ctx.session.setPlaying(false);
-      });
-    }
+    const seq = ++this.auditionTakeSeq;
+    const project = this.ctx.project;
+    const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    const safeTimelineStart = Math.max(0, Number.isFinite(timelineStart) ? timelineStart : safeStart);
+    const requestedDur =
+      endSec !== undefined && Number.isFinite(endSec) ? Math.max(0.05, endSec - safeStart) : undefined;
 
-    const safeStart = Math.max(0, startSec);
-    const clipDur = endSec !== undefined ? Math.max(0.1, endSec - safeStart) : undefined;
-    this.auditionOffset = timelineStart - safeStart;
-    this.auditionStart = timelineStart;
-    this.auditionEnd = clipDur !== undefined ? timelineStart + clipDur : null;
-    this.isAuditionLooping = false;
-
-    const playTake = () => {
-      if (!this.auditionTakeAudio) return;
-      const audioDur = Number.isFinite(this.auditionTakeAudio.duration) ? this.auditionTakeAudio.duration : 0;
-      const effectiveStart = resolveOffset(audioDur, safeStart);
-      this.auditionOffset = timelineStart - effectiveStart;
-      this.auditionStart = timelineStart;
-      this.auditionEnd = clipDur !== undefined ? timelineStart + clipDur : null;
+    void (async () => {
       try {
-        this.auditionTakeAudio.currentTime = effectiveStart;
-      } catch {}
-      this.hooks.seek(timelineStart);
-      this.auditionTakeAudio.play().catch(() => {});
-      this.ctx.session.setPlaying(true);
-      this.hooks.startTimeTracker();
-    };
+        await this.hooks.init();
+        if (seq !== this.auditionTakeSeq || project !== this.ctx.project) return;
 
-    if (this.auditionTakeAudio.src !== url) {
-      this.auditionTakeAudio.src = url;
-      this.auditionTakeAudio.load();
-      if (this.auditionTakeAudio.readyState >= 1) {
-        playTake();
-      } else {
-        const onCanPlay = () => {
-          this.cancelAuditionReady();
-          playTake();
-        };
-        this.auditionReadyHandler = onCanPlay;
-        this.auditionTakeAudio.addEventListener('canplay', onCanPlay, { once: true });
+        const audioBuffer = await getDecodedAudioBuffer(url, 'high');
+        if (seq !== this.auditionTakeSeq || project !== this.ctx.project) return;
+        setCachedDecodedAudioBuffer(url, audioBuffer);
+
+        const effectiveStart = resolveOffset(audioBuffer.duration, safeStart);
+        const maxRemaining = Math.max(0.05, audioBuffer.duration - effectiveStart);
+        const clipDur = requestedDur !== undefined ? Math.min(requestedDur, maxRemaining) : maxRemaining;
+
+        this.ctx.host.uploadClip(AUDITION_TAKE_CLIP_KEY, url, audioBuffer);
+        if (seq !== this.auditionTakeSeq || project !== this.ctx.project) return;
+
+        this.auditionTakeActive = true;
+        this.auditionTrackId = AUDITION_TAKE_TRACK_ID;
+        this.auditionLayerIds = null;
+        this.auditionStart = safeTimelineStart;
+        this.auditionEnd = safeTimelineStart + clipDur;
+        this.isAuditionLooping = false;
+        this.ctx.session.setAuditionId(null);
+
+        this.ctx.host.setTrackPlacements(AUDITION_TAKE_TRACK_ID, [
+          {
+            clipKey: AUDITION_TAKE_CLIP_KEY,
+            startSec: safeTimelineStart,
+            offsetSec: effectiveStart,
+            durationSec: clipDur,
+            gain: 1.0,
+          },
+        ]);
+
+        // Atomically mute all project tracks + master placements and open __audition_take__
+        this.hooks.updateTrackMixer('master', {
+          skipEnsureClips: true,
+          extraUpdates: [
+            {
+              trackId: AUDITION_TAKE_TRACK_ID,
+              mixer: { volume: 1.0, pan: 0, mute: false, solo: false },
+            },
+          ],
+        });
+
+        this.ctx.pendingSeekSeconds = safeTimelineStart;
+        this.ctx.hasExplicitSeek = false;
+        this.ctx.targetTransportState = 'started';
+        this.ctx.host.setLoop(false, safeTimelineStart, safeTimelineStart + clipDur);
+        this.ctx.host.setTransport('play', safeTimelineStart);
+        this.ctx.session.setPlaying(true);
+        this.hooks.startTimeTracker();
+      } catch {
+        if (seq === this.auditionTakeSeq) {
+          this.cleanupWasmTakeTrack();
+        }
       }
-    } else {
-      playTake();
-    }
+    })();
   }
 
   public stopAuditionTake(restoreMixer = true): void {
+    this.auditionTakeSeq += 1;
+    const wasTakeActive = this.auditionTakeActive;
+    if (wasTakeActive) {
+      this.cleanupWasmTakeTrack();
+      if (restoreMixer) {
+        if (!this.ctx.loopEnabled) {
+          this.auditionStart = null;
+          this.auditionEnd = null;
+          this.isAuditionLooping = false;
+        }
+        this.ctx.host.setTransport('pause');
+        this.hooks.stopTimeTracker();
+        this.hooks.updateTrackMixer('master');
+        this.ctx.session.setAuditionId(null);
+        this.ctx.session.setPlaying(false);
+        return;
+      }
+    }
+
     const transportRunning = this.ctx.host.isPlaying();
     if (restoreMixer && (this.auditionTrackId || this.auditionLayerIds)) {
       this.auditionTrackId = null;
@@ -214,19 +253,16 @@ export class AuditionController {
         this.isAuditionLooping = false;
       }
       this.hooks.updateTrackMixer('master');
-      this.hooks.syncOriginals();
     }
-    this.cancelAuditionReady();
-    this.pauseTake(true);
     if (restoreMixer) {
       this.ctx.session.setAuditionId(null);
     }
-    if (transportRunning) {
+    if (transportRunning && !wasTakeActive) {
       this.ctx.session.setPlaying(true);
       if (this.ctx.timeUpdateTimer === null) {
         this.hooks.startTimeTracker();
       }
-    } else {
+    } else if (!wasTakeActive) {
       if (restoreMixer) {
         this.hooks.stopTimeTracker();
       } else if (this.ctx.timeUpdateTimer !== null) {
@@ -238,12 +274,16 @@ export class AuditionController {
   }
 
   public clearAuditionFilter(): void {
+    this.auditionTakeSeq += 1;
     const hadFilter = Boolean(
-      this.auditionTrackId ||
+      this.auditionTakeActive ||
+        this.auditionTrackId ||
         this.auditionLayerIds ||
         this.auditionStart !== null ||
         this.auditionEnd !== null,
     );
+    const wasTakeActive = this.auditionTakeActive;
+    this.cleanupWasmTakeTrack();
     this.auditionTrackId = null;
     this.auditionLayerIds = null;
     if (!this.ctx.loopEnabled) {
@@ -251,14 +291,15 @@ export class AuditionController {
       this.auditionEnd = null;
       this.isAuditionLooping = false;
     }
-    this.cancelAuditionReady();
-    this.pauseTake(true);
     this.ctx.session.setAuditionId(null);
     if (hadFilter) {
       this.hooks.updateTrackMixer('master');
-      this.hooks.syncOriginals();
     }
-    if (this.ctx.host.isPlaying()) {
+    if (wasTakeActive) {
+      this.ctx.host.setTransport('pause');
+      this.hooks.stopTimeTracker();
+      this.ctx.session.setPlaying(false);
+    } else if (this.ctx.host.isPlaying()) {
       this.ctx.session.setPlaying(true);
       if (this.ctx.timeUpdateTimer === null) {
         this.hooks.startTimeTracker();
@@ -278,18 +319,11 @@ export class AuditionController {
       for (const id of ids) {
         const track = tracks.find((t) => t.id === id);
         if (!track || !Array.isArray(track.clips)) continue;
-        for (const clip of track.clips) {
-          if (!clip.url) continue;
-          const key = `${id}:${clip.id}`;
-          const loaded = this.graph.getTrackNodes(id)?.players.get(clip.id)?.loaded;
-          if (!loaded && !this.hooks.isClipLoading(key)) {
-            void this.hooks.loadClip(id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
-          }
-        }
+        this.hooks.ensureTrackClipsReady(track);
       }
     }
-    this.hooks.updateTrackMixer('master');
-    this.hooks.syncOriginals();
+    // Single atomic mixer + master-placements batch (<= 2.67ms A/B switch)
+    this.hooks.updateTrackMixer('master', { skipEnsureClips: true });
     if (this.ctx.host.isPlaying() && this.ctx.timeUpdateTimer === null) {
       this.hooks.startTimeTracker();
     }
@@ -314,6 +348,58 @@ export class AuditionController {
     }
   }
 
+  /**
+   * Switches playback to the Master mix.
+   * Hot-switch fast path (<= 2.67ms): if already playing & audible clips are resident in WASM,
+   * emits 1 atomic `batch` (mixers + master placements + optional seek ONLY if `startSec !== undefined`)
+   * without calling `startTransport()`, `reuploadAllClipsToHost()`, or seeking backwards.
+   */
+  public async switchToMaster(startSec?: number): Promise<void> {
+    const safeStart =
+      startSec !== undefined && Number.isFinite(startSec) ? Math.max(0, startSec) : undefined;
+    const wasTakeActive = this.auditionTakeActive;
+    this.auditionTakeSeq += 1;
+    this.cleanupWasmTakeTrack();
+
+    this.auditionTrackId = null;
+    this.auditionLayerIds = null;
+    if (!this.ctx.loopEnabled) {
+      this.auditionStart = null;
+      this.auditionEnd = null;
+      this.isAuditionLooping = false;
+    }
+    this.ctx.session.setAuditionId(null);
+
+    if (this.ctx.isInitialized && this.ctx.host.isReady) {
+      this.hooks.ensureAudibleClipsAttached();
+    }
+
+    if (
+      this.ctx.isInitialized &&
+      this.ctx.host.isReady &&
+      this.ctx.host.isPlaying() &&
+      !wasTakeActive &&
+      this.hooks.areAudibleClipsResident()
+    ) {
+      this.hooks.updateTrackMixer('master', { seekSec: safeStart, skipEnsureClips: true });
+      if (safeStart !== undefined) {
+        this.ctx.pendingSeekSeconds = safeStart;
+        this.ctx.hasExplicitSeek = false;
+      }
+      this.ctx.session.setPlaying(true);
+      if (this.ctx.timeUpdateTimer === null) {
+        this.hooks.startTimeTracker();
+      }
+      return;
+    }
+
+    if (safeStart !== undefined) {
+      this.hooks.seek(safeStart);
+    }
+    this.hooks.updateTrackMixer('master');
+    await this.hooks.startTransport(false);
+  }
+
   public async auditionSelection(
     startSec: number,
     endSec: number,
@@ -331,33 +417,74 @@ export class AuditionController {
         ? state.tracks.find((t) => t.id === targetId && !t.activeTakeId)
         : undefined;
 
+    const wasTakeActive = this.auditionTakeActive;
+    this.auditionTakeSeq += 1;
+    this.cleanupWasmTakeTrack();
+
     // Clear stale bounds before seek so onSeekOutsideAudition never clears the new filter
     this.auditionStart = null;
     this.auditionEnd = null;
     this.isAuditionLooping = false;
 
-    if (targetTrack) {
-      this.auditionLayerIds = null;
-      this.auditionTrackId = targetTrack.id;
-      this.ensureClipsLoading(targetTrack);
-      this.hooks.updateTrackMixer(targetTrack.id);
-      this.ctx.session.setAuditionId(targetTrack.id);
-    } else {
-      const hadFilter = Boolean(this.auditionTrackId || this.auditionLayerIds);
-      this.auditionTrackId = null;
-      this.auditionLayerIds = null;
-      this.ctx.session.setAuditionId(null);
-      if (hadFilter) {
-        this.hooks.updateTrackMixer('master');
-        this.hooks.syncOriginals();
-      }
-    }
-
     const cur = this.ctx.host.getPlayhead();
     const keepPlayhead =
       preservePlayheadIfInside && cur >= safeStart - 0.05 && cur < safeEnd - 0.1;
-    if (!keepPlayhead) {
-      this.hooks.seek(safeStart);
+    const seekTarget = keepPlayhead ? undefined : safeStart;
+
+    if (targetTrack) {
+      this.auditionLayerIds = null;
+      this.auditionTrackId = targetTrack.id;
+      this.ctx.session.setAuditionId(targetTrack.id);
+      if (this.ctx.isInitialized && this.ctx.host.isReady) {
+        this.hooks.ensureTrackClipsReady(targetTrack);
+      }
+    } else {
+      this.auditionTrackId = null;
+      this.auditionLayerIds = null;
+      this.ctx.session.setAuditionId(null);
+      if (this.ctx.isInitialized && this.ctx.host.isReady) {
+        this.hooks.ensureAudibleClipsAttached();
+      }
+    }
+
+    const canHotSwitch =
+      this.ctx.isInitialized &&
+      this.ctx.host.isReady &&
+      this.ctx.host.isPlaying() &&
+      !wasTakeActive &&
+      (targetTrack ? this.hooks.areTrackClipsResident(targetTrack.id) : this.hooks.areAudibleClipsResident());
+
+    if (canHotSwitch) {
+      this.auditionStart = safeStart;
+      this.auditionEnd = safeEnd;
+      this.isAuditionLooping = loop;
+      if (loop && this.ctx.loopEnabled) {
+        this.hooks.setLoop(true, safeStart, safeEnd);
+      }
+      this.hooks.updateTrackMixer(targetTrack ? targetTrack.id : 'master', {
+        seekSec: seekTarget,
+        skipEnsureClips: true,
+      });
+      if (seekTarget !== undefined) {
+        this.ctx.pendingSeekSeconds = seekTarget;
+        this.ctx.hasExplicitSeek = false;
+      }
+      this.ctx.session.setPlaying(true);
+      if (this.ctx.timeUpdateTimer === null) {
+        this.hooks.startTimeTracker();
+      }
+      return;
+    }
+
+    if (targetTrack) {
+      this.ensureClipsLoading(targetTrack);
+      this.hooks.updateTrackMixer(targetTrack.id);
+    } else {
+      this.hooks.updateTrackMixer('master');
+    }
+
+    if (seekTarget !== undefined) {
+      this.hooks.seek(seekTarget);
     }
 
     this.auditionStart = safeStart;
@@ -379,11 +506,45 @@ export class AuditionController {
 
   public async auditionLayer(ids: string[], start: number, end: number): Promise<void> {
     if (!ids.length) throw new Error('Select original or take audio to play');
+    const wasTakeActive = this.auditionTakeActive;
+    this.auditionTakeSeq += 1;
+    this.cleanupWasmTakeTrack();
+
     this.auditionTrackId = null;
     this.auditionLayerIds = [...ids];
     this.auditionStart = null;
     this.auditionEnd = null;
     this.isAuditionLooping = false;
+
+    const tracks = this.ctx.session.getState().tracks;
+    if (this.ctx.isInitialized && this.ctx.host.isReady) {
+      for (const id of ids) {
+        const track = tracks.find((t) => t.id === id);
+        if (track) this.hooks.ensureTrackClipsReady(track);
+      }
+    }
+
+    const allResident = ids.every((id) => this.hooks.areTrackClipsResident(id));
+    if (
+      this.ctx.isInitialized &&
+      this.ctx.host.isReady &&
+      this.ctx.host.isPlaying() &&
+      !wasTakeActive &&
+      allResident
+    ) {
+      this.auditionStart = start;
+      this.auditionEnd = end;
+      this.isAuditionLooping = false;
+      this.hooks.updateTrackMixer('master', { seekSec: start, skipEnsureClips: true });
+      this.ctx.pendingSeekSeconds = start;
+      this.ctx.hasExplicitSeek = false;
+      this.ctx.session.setPlaying(true);
+      if (this.ctx.timeUpdateTimer === null) {
+        this.hooks.startTimeTracker();
+      }
+      return;
+    }
+
     this.hooks.seek(start);
     this.auditionStart = start;
     this.auditionEnd = end;
@@ -394,11 +555,18 @@ export class AuditionController {
     this.isAuditionLooping = false;
   }
 
-  public auditionTrack(trackId: string, startSec?: number, endSec?: number, loop?: boolean): void {
-    const tracks = this.ctx.session.getState().tracks;
-    const track = tracks.find((t) => t.id === trackId);
-    if (!track) return;
-
+  /**
+   * Switches playback to a single track (stem/layer/synth).
+   * Hot-switch fast path (<= 2.67ms): if already playing & target clips are resident in WASM,
+   * emits 1 atomic `batch` (all track mixers + master placements + optional seek ONLY if `startSec !== undefined`)
+   * without calling `startTransport()`, `reuploadAllClipsToHost()`, or seeking backwards.
+   */
+  public async auditionTrack(
+    trackId: string,
+    startSec?: number,
+    endSec?: number,
+    loop?: boolean,
+  ): Promise<void> {
     const hasBounds =
       startSec !== undefined &&
       endSec !== undefined &&
@@ -409,12 +577,58 @@ export class AuditionController {
       startSec !== undefined && Number.isFinite(startSec) ? Math.max(0, startSec) : undefined;
     const safeEnd = hasBounds ? Math.max((safeStart ?? 0) + 0.05, endSec!) : undefined;
 
+    if (trackId === 'master' && !hasBounds) {
+      return this.switchToMaster(safeStart);
+    }
+
+    const tracks = this.ctx.session.getState().tracks;
+    const track = tracks.find((t) => t.id === trackId);
+    if (!track) return;
+
+    const wasTakeActive = this.auditionTakeActive;
+    this.auditionTakeSeq += 1;
+    this.cleanupWasmTakeTrack();
+
     this.auditionLayerIds = null;
     this.auditionTrackId = trackId;
     // Clear stale bounds before seeking so onSeekOutsideAudition never wipes auditionTrackId
     this.auditionStart = null;
     this.auditionEnd = null;
     this.isAuditionLooping = false;
+    this.ctx.session.setAuditionId(trackId);
+
+    if (this.ctx.isInitialized && this.ctx.host.isReady) {
+      this.hooks.ensureTrackClipsReady(track);
+    }
+
+    // 1-quantum atomic hot-switch fast path when already playing & clips resident in WASM
+    if (
+      this.ctx.isInitialized &&
+      this.ctx.host.isReady &&
+      this.ctx.host.isPlaying() &&
+      !wasTakeActive &&
+      this.hooks.areTrackClipsResident(trackId)
+    ) {
+      if (hasBounds && safeStart !== undefined && safeEnd !== undefined) {
+        const shouldLoop = loop ?? this.ctx.loopEnabled;
+        this.auditionStart = safeStart;
+        this.auditionEnd = safeEnd;
+        this.isAuditionLooping = shouldLoop;
+        if (this.ctx.loopEnabled) {
+          this.hooks.setLoop(true, safeStart, safeEnd);
+        }
+      }
+      this.hooks.updateTrackMixer(trackId, { seekSec: safeStart, skipEnsureClips: true });
+      if (safeStart !== undefined) {
+        this.ctx.pendingSeekSeconds = safeStart;
+        this.ctx.hasExplicitSeek = false;
+      }
+      this.ctx.session.setPlaying(true);
+      if (this.ctx.timeUpdateTimer === null) {
+        this.hooks.startTimeTracker();
+      }
+      return;
+    }
 
     this.ensureClipsLoading(track);
     this.hooks.updateTrackMixer(trackId);
@@ -432,11 +646,12 @@ export class AuditionController {
       this.hooks.seek(safeStart);
     }
 
-    this.ctx.session.setAuditionId(trackId);
-    void this.hooks.startTransport(true);
+    await this.hooks.startTransport(true);
   }
 
   public reset(): void {
+    this.auditionTakeSeq += 1;
+    this.auditionTakeActive = false;
     this.auditionTrackId = null;
     this.auditionLayerIds = null;
     this.isAuditionLooping = false;
