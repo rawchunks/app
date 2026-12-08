@@ -1,7 +1,8 @@
 import { ComposeSDK } from '@compose-market/sdk';
 import { compose } from './compose';
 import { openGate } from '../gate';
-import { emitCreditCharge } from '../bus';
+import { emitCreditBudget, emitCreditCharge } from '../bus';
+import type { FundingSource } from '../storage/catalog';
 import { write as writeStorage } from '../storage/quota';
 
 const env = ((import.meta as any).env ?? {}) as Record<string, string | undefined>;
@@ -58,15 +59,35 @@ const apiStorage = {
 (compose as any).storage = apiStorage;
 
 const SIGNED_SESSION_STORAGE_KEY = 'rc_session_token';
+const SESSION_ENSURE_FAILURE_COOLDOWN_MS = 15_000;
 let signedSessionMemory: string | null = null;
 let sessionEnsurer: ((address: string) => Promise<string | null>) | null = null;
 let addressGetter: (() => string | null) | null = null;
+const sessionEnsureCooldownByAddress = new Map<string, number>();
+
+async function ensureSignedSessionWithCooldown(address: string): Promise<string | null> {
+  if (!address || !sessionEnsurer) return null;
+  const key = address.trim().toLowerCase();
+  const blockedUntil = sessionEnsureCooldownByAddress.get(key) ?? 0;
+  if (Date.now() < blockedUntil) return null;
+  try {
+    const token = await sessionEnsurer(address);
+    if (token && token.trim()) {
+      sessionEnsureCooldownByAddress.delete(key);
+      return token.trim();
+    }
+  } catch (err) {
+    console.warn('[api] session refresh failed:', err);
+  }
+  sessionEnsureCooldownByAddress.set(key, Date.now() + SESSION_ENSURE_FAILURE_COOLDOWN_MS);
+  return null;
+}
 
 export function registerAddressGetter(fn: (() => string | null) | null): void {
   addressGetter = fn;
 }
 
-interface DecodedSignedSession {
+export interface DecodedSignedSession {
   sub?: string;
   evm?: string;
   svm?: string;
@@ -125,8 +146,17 @@ export function getSignedSessionToken(forAddress?: string | null): string | null
   return candidate;
 }
 
+export function getSignedSessionPayload(forAddress?: string | null): DecodedSignedSession | null {
+  const token = getSignedSessionToken(forAddress);
+  if (!token) return null;
+  return decodeSignedSession(token);
+}
+
 export function setSignedSessionToken(token: string | null): void {
   signedSessionMemory = token && token.trim() ? token.trim() : null;
+  if (signedSessionMemory) {
+    sessionEnsureCooldownByAddress.clear();
+  }
   try {
     if (typeof localStorage !== 'undefined') {
       if (signedSessionMemory) writeStorage(localStorage, SIGNED_SESSION_STORAGE_KEY, signedSessionMemory);
@@ -135,11 +165,14 @@ export function setSignedSessionToken(token: string | null): void {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(SIGNED_SESSION_STORAGE_KEY);
     }
-  } catch { /* Ignore */ }
+  } catch (err) {
+    console.warn('[api] session token storage sync failed:', err);
+  }
 }
 
 export function registerSessionEnsurer(fn: ((address: string) => Promise<string | null>) | null): void {
   sessionEnsurer = fn;
+  sessionEnsureCooldownByAddress.clear();
 }
 
 const transport = new ComposeSDK({
@@ -169,6 +202,11 @@ function normalizePathSegments(pathname: string): string[] {
 function isCreditsPath(pathname: string): boolean {
   const segs = normalizePathSegments(pathname);
   return segs[0] === 'credits';
+}
+
+function isOnrampPath(pathname: string): boolean {
+  const segs = normalizePathSegments(pathname);
+  return segs[0] === 'onramp';
 }
 
 function isStreamCheckpointPath(pathname: string): boolean {
@@ -215,6 +253,7 @@ export function isPublicRead(
   const segs = normalizePathSegments(url.pathname);
   if (segs.length === 0) return false;
   const root = segs[0];
+  if (root === 'onramp' && (segs[1] === 'config' || segs[1] === 'quote')) return true;
   if (root === 'options' || root === 'users' || root === 'blog' || root === 'showcase' || root === 'snippets') return true;
   if (root === 'lyrics' && url.searchParams.get('scope') !== 'editor') return true;
   if (root === 'market' && segs[1] === 'folds') return true;
@@ -247,13 +286,17 @@ export function isPublicRead(
   return false;
 }
 
-export type FundingSource = 'usdc' | 'promo';
+export type { FundingSource };
 
 export interface CreditRequestContext {
   userAddress: string;
   authToken?: string | null;
   preferredSource?: FundingSource;
-  usdcActive?: boolean;
+  creditToken?: string | null;
+  creditAddress?: string | null;
+  creditNetwork?: string | null;
+  creditAvailableAtomics?: string;
+  sessionAvailableAtomics?: string;
   promoAvailableAtomics?: string;
   /** Optional explicit override for unit tests */
   creditSource?: 'promo' | null;
@@ -279,8 +322,16 @@ function parseAtomics(value?: string | null): bigint {
   }
 }
 
-export function hasStreamBudget(): boolean {
+function hasCreditBudget(): boolean {
+  return Boolean(creditContext?.creditToken && parseAtomics(creditContext.creditAvailableAtomics) > 0n);
+}
+
+function hasSessionBudget(): boolean {
   return Boolean(compose.keys.currentToken());
+}
+
+export function hasStreamBudget(): boolean {
+  return hasCreditBudget() || hasSessionBudget();
 }
 
 export function hasStudioBudget(): boolean {
@@ -295,8 +346,29 @@ export function hasPromoCreditsOnly(): boolean {
 }
 
 function buildCandidateSources(pathname: string): FundingSource[] {
+  const creditAvail = hasCreditBudget();
+  const sessionAvail = hasSessionBudget();
+  const pref = creditContext?.preferredSource;
+
   if (isStreamCheckpointPath(pathname) || isStreamAuthPath(pathname)) {
-    return ['usdc'];
+    const streamOrder: FundingSource[] = ['credit', 'session'];
+    const fundedStream: Record<'credit' | 'session', boolean> = {
+      credit: creditAvail,
+      session: sessionAvail,
+    };
+    const streamCandidates: FundingSource[] = [];
+    if ((pref === 'credit' || pref === 'session') && fundedStream[pref]) {
+      streamCandidates.push(pref);
+    }
+    for (const source of streamOrder) {
+      if (fundedStream[source as 'credit' | 'session'] && !streamCandidates.includes(source)) {
+        streamCandidates.push(source);
+      }
+    }
+    if (streamCandidates.length === 0) {
+      streamCandidates.push(creditContext?.creditToken ? 'credit' : 'session');
+    }
+    return streamCandidates;
   }
 
   if (creditContext?.creditSource === 'promo') {
@@ -305,13 +377,12 @@ function buildCandidateSources(pathname: string): FundingSource[] {
 
   const hasUser = Boolean(creditContext?.userAddress);
   const promoAvail = hasUser ? parseAtomics(creditContext?.promoAvailableAtomics) > 0n : false;
-  const usdcAvail = Boolean(compose.keys.currentToken());
-  const pref = creditContext?.preferredSource;
 
-  const eligibleOrder: FundingSource[] = ['promo', 'usdc'];
+  const eligibleOrder: FundingSource[] = ['promo', 'credit', 'session'];
   const fundedMap: Record<FundingSource, boolean> = {
     promo: promoAvail,
-    usdc: usdcAvail,
+    credit: creditAvail,
+    session: sessionAvail,
   };
 
   const candidates: FundingSource[] = [];
@@ -324,13 +395,13 @@ function buildCandidateSources(pathname: string): FundingSource[] {
     }
   }
   if (candidates.length === 0) {
-    candidates.push('usdc');
+    candidates.push(creditContext?.creditToken ? 'credit' : 'session');
   }
   return candidates;
 }
 
 export interface StreamBilling {
-  source: 'usdc';
+  source: 'credit' | 'session';
   token: string | null;
   account: string;
   network: string;
@@ -339,13 +410,56 @@ export interface StreamBilling {
 
 export function captureStreamBilling(account: string): StreamBilling[] {
   const wallet = compose.wallets.current();
+  const sessionToken = compose.keys.currentToken();
+  const creditAvail = hasCreditBudget();
+  const pref = creditContext?.preferredSource;
+
+  const creditEntry: StreamBilling | null = creditAvail
+    ? {
+      source: 'credit',
+      token: creditContext?.creditToken ?? null,
+      account: creditContext?.creditAddress || account || creditContext?.userAddress || wallet.address || '',
+      network: creditContext?.creditNetwork || wallet.network || '',
+      walletToken: creditContext?.authToken || null,
+    }
+    : null;
+
+  const sessionEntry: StreamBilling | null = sessionToken
+    ? {
+      source: 'session',
+      token: sessionToken,
+      account: account || creditContext?.userAddress || wallet.address || '',
+      network: wallet.network || '',
+      walletToken: creditContext?.authToken || null,
+    }
+    : null;
+
+  const ordered: StreamBilling[] = [];
+  if (pref === 'session') {
+    if (sessionEntry) ordered.push(sessionEntry);
+    if (creditEntry) ordered.push(creditEntry);
+  } else {
+    if (creditEntry) ordered.push(creditEntry);
+    if (sessionEntry) ordered.push(sessionEntry);
+  }
+
+  if (ordered.length > 0) return ordered;
   return [{
-    source: 'usdc',
-    token: compose.keys.currentToken(),
+    source: 'session',
+    token: null,
     account: account || creditContext?.userAddress || wallet.address || '',
     network: wallet.network || '',
     walletToken: creditContext?.authToken || null,
   }];
+}
+
+function extractKeyBudget(headers: Headers) {
+  const limitWei = headers.get('x-key-budget-limit') ?? undefined;
+  const usedWei = headers.get('x-key-budget-used') ?? undefined;
+  const lockedWei = headers.get('x-key-budget-reserved') ?? undefined;
+  const remainingWei = headers.get('x-key-budget-remaining') ?? undefined;
+  if (!limitWei && !usedWei && !lockedWei && !remainingWei) return null;
+  return { limitWei, usedWei, lockedWei, remainingWei };
 }
 
 export type StreamFetchOptions = Omit<NonNullable<Parameters<ComposeSDK['fetch']>[1]>, 'headers'> & {
@@ -408,6 +522,7 @@ export async function request(
       userAddress: init.userAddress,
       network: init.network,
       storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      fetch: (reqInput, reqInit) => globalThis.fetch(reqInput, { credentials: 'include', ...reqInit }),
     });
     const scoped = <T extends { userAddress?: string | null; network?: string | null }>(event: T): T => ({
       ...event,
@@ -420,7 +535,22 @@ export async function request(
       playback.events.on('sessionInvalid', (event) => compose.events.emit('sessionInvalid', scoped(event))),
     ];
     try {
-      return await playback.fetch(target, init);
+      const response = await playback.fetch(target, init);
+      const keyBudget = extractKeyBudget(response.headers);
+      if (keyBudget) {
+        emitCreditBudget({
+          ...keyBudget,
+          userAddress: init.userAddress || creditContext?.creditAddress || creditContext?.userAddress || null,
+          network: (init.network as string | undefined) || creditContext?.creditNetwork || null,
+        });
+      } else if (
+        response.ok &&
+        Boolean(init.key && creditContext?.creditToken && init.key === creditContext.creditToken) &&
+        !response.headers.get('x-session-budget-remaining')
+      ) {
+        emitCreditCharge();
+      }
+      return response;
     } finally {
       disposers.forEach((dispose) => dispose());
     }
@@ -429,7 +559,8 @@ export async function request(
   const effectiveUserAddress = init?.userAddress || creditContext?.userAddress || addressGetter?.() || currentWallet.address || '';
   const effectiveNetwork = init?.network ?? (currentWallet.network as any) ?? undefined;
 
-  if (isCreditsPath(url.pathname)) {
+  if (isCreditsPath(url.pathname) || isOnrampPath(url.pathname)) {
+    const onrampPath = isOnrampPath(url.pathname);
     const headers = new Headers(init?.headers);
     headers.delete('x-credit-source');
     for (const name of ['authorization', 'payment-signature', 'x-x402-max-amount-wei']) {
@@ -446,12 +577,12 @@ export async function request(
     }
     let signedSession = getSignedSessionToken(effectiveUserAddress);
     if (!signedSession && !headers.has('x-wallet-auth-token') && effectiveUserAddress && sessionEnsurer) {
-      signedSession = await sessionEnsurer(effectiveUserAddress).catch(() => null);
+      signedSession = await ensureSignedSessionWithCooldown(effectiveUserAddress);
     }
     if (signedSession) {
       headers.set('x-session-token', signedSession);
     }
-    return transport.fetch(target, {
+    let response = await transport.fetch(target, {
       ...init,
       headers: Object.fromEntries(headers.entries()),
       userAddress: effectiveUserAddress || undefined,
@@ -460,26 +591,69 @@ export async function request(
       paymentMode: 'key',
       paymentSignature: undefined,
     });
+    if (
+      onrampPath &&
+      response.status === 401 &&
+      effectiveUserAddress &&
+      sessionEnsurer &&
+      !headers.has('x-session-retry')
+    ) {
+      let bodyCode: string | null = null;
+      try {
+        const cloned = (await response.clone().json()) as { code?: unknown } | null;
+        bodyCode = typeof cloned?.code === 'string' ? cloned.code : null;
+      } catch {
+        bodyCode = null;
+      }
+      if (bodyCode === 'unauthorized') {
+        setSignedSessionToken(null);
+        const refreshed = await ensureSignedSessionWithCooldown(effectiveUserAddress);
+        if (refreshed) {
+          headers.set('x-session-token', refreshed);
+          headers.set('x-session-retry', '1');
+          response = await transport.fetch(target, {
+            ...init,
+            headers: Object.fromEntries(headers.entries()),
+            userAddress: effectiveUserAddress || undefined,
+            network: effectiveNetwork,
+            key: null,
+            paymentMode: 'key',
+            paymentSignature: undefined,
+          });
+        }
+      }
+    }
+    return response;
   }
 
   const candidates = buildCandidateSources(url.pathname);
   let lastResponse: Response | null = null;
+  let usedSource: FundingSource = candidates[0];
 
   for (let i = 0; i < candidates.length; i++) {
     const source = candidates[i];
+    usedSource = source;
     const usePrepaidCredits = source === 'promo' && Boolean(effectiveUserAddress);
+    const useCreditKey = source === 'credit';
     const headers = new Headers(init?.headers);
     headers.delete('x-wallet-auth-token');
     headers.delete('x-credit-source');
 
+    const candidateUser = useCreditKey
+      ? (creditContext?.creditAddress || effectiveUserAddress)
+      : effectiveUserAddress;
+    const candidateNetwork = useCreditKey
+      ? ((creditContext?.creditNetwork as any) || effectiveNetwork)
+      : effectiveNetwork;
+
     if (creditContext?.authToken) {
       headers.set('x-wallet-auth-token', creditContext.authToken);
     }
-    if (creditContext?.userAddress) {
-      headers.set('x-session-user-address', creditContext.userAddress);
+    if (candidateUser) {
+      headers.set('x-session-user-address', candidateUser);
     }
-    if (effectiveUserAddress && !headers.has('x-session-user-address')) {
-      headers.set('x-session-user-address', effectiveUserAddress);
+    if (candidateNetwork) {
+      headers.set('x-network-id', String(candidateNetwork));
     }
 
     if (usePrepaidCredits) {
@@ -489,16 +663,20 @@ export async function request(
       }
     }
 
-    const activeKey = init && 'key' in init ? init.key : currentToken;
-    let signedSession = getSignedSessionToken(effectiveUserAddress);
+    const activeKey = init && 'key' in init
+      ? init.key
+      : useCreditKey
+        ? (creditContext?.creditToken ?? null)
+        : currentToken;
+    let signedSession = getSignedSessionToken(candidateUser);
     if (
       !signedSession &&
       !headers.has('x-wallet-auth-token') &&
       !activeKey &&
-      effectiveUserAddress &&
+      candidateUser &&
       sessionEnsurer
     ) {
-      signedSession = await sessionEnsurer(effectiveUserAddress).catch(() => null);
+      signedSession = await ensureSignedSessionWithCooldown(candidateUser);
     }
     if (signedSession) {
       headers.set('x-session-token', signedSession);
@@ -507,8 +685,8 @@ export async function request(
     let response = await transport.fetch(target, {
       ...init,
       headers: Object.fromEntries(headers.entries()),
-      userAddress: effectiveUserAddress || undefined,
-      network: effectiveNetwork,
+      userAddress: candidateUser || undefined,
+      network: candidateNetwork,
       ...(usePrepaidCredits
         ? { key: null, paymentMode: 'key', paymentSignature: undefined }
         : { key: activeKey }),
@@ -516,20 +694,20 @@ export async function request(
 
     if (
       (response.status === 401 || (response.status === 403 && !headers.has('x-session-token'))) &&
-      effectiveUserAddress &&
+      candidateUser &&
       sessionEnsurer &&
       !headers.has('x-session-retry')
     ) {
       setSignedSessionToken(null);
-      const refreshed = await sessionEnsurer(effectiveUserAddress).catch(() => null);
+      const refreshed = await ensureSignedSessionWithCooldown(candidateUser);
       if (refreshed) {
         headers.set('x-session-token', refreshed);
         headers.set('x-session-retry', '1');
         response = await transport.fetch(target, {
           ...init,
           headers: Object.fromEntries(headers.entries()),
-          userAddress: effectiveUserAddress || undefined,
-          network: effectiveNetwork,
+          userAddress: candidateUser || undefined,
+          network: candidateNetwork,
           ...(usePrepaidCredits
             ? { key: null, paymentMode: 'key', paymentSignature: undefined }
             : { key: activeKey }),
@@ -543,8 +721,25 @@ export async function request(
     }
   }
 
-  if (lastResponse && lastResponse.ok && lastResponse.headers.get('x-credit-hold-id')) {
-    emitCreditCharge();
+  if (lastResponse) {
+    const keyBudget = extractKeyBudget(lastResponse.headers);
+    if (keyBudget) {
+      emitCreditBudget({
+        ...keyBudget,
+        userAddress: usedSource === 'credit'
+          ? (creditContext?.creditAddress || effectiveUserAddress || null)
+          : (effectiveUserAddress || null),
+        network: usedSource === 'credit'
+          ? (creditContext?.creditNetwork || (effectiveNetwork as string | undefined) || null)
+          : ((effectiveNetwork as string | undefined) || null),
+      });
+    } else if (
+      lastResponse.ok &&
+      (lastResponse.headers.get('x-credit-hold-id') ||
+        (usedSource === 'credit' && !lastResponse.headers.get('x-session-budget-remaining')))
+    ) {
+      emitCreditCharge();
+    }
   }
 
   if (lastResponse && lastResponse.status === 402) {
@@ -553,8 +748,8 @@ export async function request(
       steps: ['login', 'funding'],
       action: isStream ? 'stream' : 'studio',
       reason: isStream && hasPromoCreditsOnly()
-        ? 'Welcome credits are for Studio creation only. Start a session to stream.'
-        : 'Session or credit budget exhausted',
+        ? 'Welcome credits are for Studio creation only. Add credits to stream.'
+        : 'Out of credits. Add credits to continue.',
       force: true,
     });
   }
@@ -583,6 +778,7 @@ export const api = {
   fetch: request,
   json: requestJson,
   getSignedSessionToken,
+  getSignedSessionPayload,
   setSignedSessionToken,
   registerSessionEnsurer,
 };

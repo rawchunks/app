@@ -33,6 +33,8 @@ export const keys = {
       ['songs', 'detail', songId, canonical(viewer) || 'public'] as const,
     meta: (songId: string) => ['songs', 'meta', songId] as const,
     lyrics: (songId: string) => ['songs', 'lyrics', songId] as const,
+    score: (songId: string, url?: string | null) =>
+      ['songs', 'score', songId, url ?? ''] as const,
   },
   market: {
     all: ['market', 'folds'] as const,

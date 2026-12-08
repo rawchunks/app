@@ -22,8 +22,14 @@ export interface PaymentEvent {
   budget?: PaymentBudget;
 }
 
+export interface Budget extends PaymentBudget {
+  userAddress: string | null;
+  network: string | null;
+}
+
 const paymentListeners = new Set<(event: PaymentEvent) => void>();
 const creditChargeListeners = new Set<() => void>();
+const creditBudgetListeners = new Set<(event: Budget) => void>();
 
 export function emitPayment(event: PaymentEvent): void {
   for (const listener of paymentListeners) {
@@ -52,6 +58,21 @@ export function onCreditCharge(listener: () => void): () => void {
   creditChargeListeners.add(listener);
   return () => {
     creditChargeListeners.delete(listener);
+  };
+}
+
+export function emitCreditBudget(event: Budget): void {
+  for (const listener of creditBudgetListeners) {
+    try {
+      listener(event);
+    } catch { }
+  }
+}
+
+export function onCreditBudget(listener: (event: Budget) => void): () => void {
+  creditBudgetListeners.add(listener);
+  return () => {
+    creditBudgetListeners.delete(listener);
   };
 }
 
