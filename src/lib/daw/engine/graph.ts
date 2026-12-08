@@ -3,12 +3,16 @@ import {
   DEFAULT_FX,
   DEFAULT_SPATIAL,
   isIdentityWaveSculpt,
+  type AuxReturns,
   type Bus,
   type DAWTrack,
   type Device,
   type DSPFxConfig,
+  type FadeCurve,
   type Spatial,
+  type WarpMarker,
 } from '../types';
+import type { ClipPlacement, TrackMixerPayload } from '../host';
 import type { EngineContext, SessionState } from './context';
 
 export interface ClipHandle {
@@ -18,6 +22,13 @@ export interface ClipHandle {
   startTime: number;
   offset: number;
   duration?: number;
+  fadeIn?: number;
+  fadeOut?: number;
+  fadeCurve?: FadeCurve;
+  gainDb?: number;
+  pan?: number;
+  warpMarkers?: WarpMarker[];
+  muted?: boolean;
   disposed: boolean;
 }
 
@@ -37,6 +48,7 @@ export interface TrackAudioNodes {
   bus: Bus;
   spatial: Spatial;
   players: Map<string, ClipHandle>;
+  lastSentMixer?: { volume: number; pan: number; mute: boolean; solo: boolean };
   disposed: boolean;
 }
 
@@ -53,15 +65,206 @@ export interface MixerOverrides {
   solo?: boolean;
 }
 
+export const DIM_SOLO_GAIN = Math.pow(10, -12 / 20);
+
+export interface GroupSoloState {
+  hasSolo: boolean;
+  directSoloIds: Set<string>;
+  effectiveSoloIds: Set<string>;
+  ancestorBusOfSoloIds: Set<string>;
+  soloedExtraAuxIds: Set<string>;
+  auxFeedIds: Set<string>;
+}
+
+/**
+ * Resolves solo propagation across Group Buses in BOTH directions (cycle-safe), plus
+ * backward transitive feed detection for soloed dynamic Aux Buses (`auxBuses[2..15]`):
+ * - Upward: soloing a child track keeps its destination group bus(es) open without soloing sibling children.
+ * - Downward: soloing a group bus keeps all child tracks routed into it audible.
+ * - Aux 3–16 Return Solo: soloing an assigned extra aux bus tracks all non-muted feeding source tracks/groups
+ *   so `engine.wasm` executes zero-bleed `aux_feed_buf` routing without muting/skipping dry feeders.
+ */
+export function resolveGroupSoloState(
+  tracks: readonly Partial<DAWTrack>[],
+  overrides?: MixerOverrides,
+  auxBuses?: Readonly<Record<number, string>>,
+): GroupSoloState {
+  const overrideId = overrides?.trackId;
+  const trackIdSet = new Set<string>();
+  const directSoloIds = new Set<string>();
+  const outBusByTrack = new Map<string, string>();
+  const childrenByBus = new Map<string, string[]>();
+
+  for (const t of tracks) {
+    if (!t.id) continue;
+    trackIdSet.add(t.id);
+    const isTrackSolo =
+      t.id === overrideId && overrides?.solo !== undefined
+        ? overrides.solo
+        : Boolean(t.mixer?.solo ?? t.solo ?? false);
+    if (isTrackSolo) {
+      directSoloIds.add(t.id);
+    }
+  }
+
+  for (const t of tracks) {
+    if (!t.id) continue;
+    const outBus = t.bus?.outBus;
+    if (outBus && outBus !== 'master' && outBus !== t.id && trackIdSet.has(outBus)) {
+      outBusByTrack.set(t.id, outBus);
+      let list = childrenByBus.get(outBus);
+      if (!list) {
+        list = [];
+        childrenByBus.set(outBus, list);
+      }
+      list.push(t.id);
+    }
+  }
+
+  const effectiveSoloIds = new Set<string>(directSoloIds);
+  const ancestorBusOfSoloIds = new Set<string>();
+
+  // Upward: child solo -> keep destination group bus(es) open
+  for (const id of directSoloIds) {
+    let cur = outBusByTrack.get(id);
+    const seen = new Set<string>([id]);
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      effectiveSoloIds.add(cur);
+      ancestorBusOfSoloIds.add(cur);
+      cur = outBusByTrack.get(cur);
+    }
+  }
+
+  // Downward: group bus solo -> keep all routed child tracks (and nested sub-buses) audible
+  const queue = Array.from(directSoloIds);
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const children = childrenByBus.get(cur);
+    if (!children) continue;
+    for (const childId of children) {
+      if (!effectiveSoloIds.has(childId)) {
+        effectiveSoloIds.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+
+  // Backward transitive Aux 3–16 feed discovery matching `engine.rs` (`aux_feed_buf`)
+  const extraAuxIds = new Set<string>();
+  const auxIdByIndex = new Map<number, string>();
+  if (auxBuses) {
+    for (const [idxStr, auxTrackId] of Object.entries(auxBuses)) {
+      const auxIdx = Number(idxStr);
+      if (!Number.isFinite(auxIdx) || auxIdx < 2 || auxIdx >= 16 || !auxTrackId) continue;
+      if (trackIdSet.has(auxTrackId)) {
+        extraAuxIds.add(auxTrackId);
+        auxIdByIndex.set(Math.round(auxIdx), auxTrackId);
+      }
+    }
+  }
+
+  const soloedExtraAuxIds = new Set<string>();
+  for (const id of effectiveSoloIds) {
+    if (extraAuxIds.has(id)) {
+      soloedExtraAuxIds.add(id);
+    }
+  }
+
+  const auxFeedIds = new Set<string>();
+  if (soloedExtraAuxIds.size > 0) {
+    const auxTargetIds = new Set<string>(soloedExtraAuxIds);
+    for (let iter = 0; iter < tracks.length; iter++) {
+      let changed = false;
+      for (const t of tracks) {
+        const tid = t.id;
+        if (!tid || tid === 'master' || auxFeedIds.has(tid) || t.mounted === false) continue;
+        const isMuted =
+          tid === overrideId && overrides?.muted !== undefined
+            ? overrides.muted
+            : Boolean(t.mixer?.muted ?? t.muted ?? false);
+        const isExplicitlyMuted = isMuted && !directSoloIds.has(tid) && !ancestorBusOfSoloIds.has(tid);
+        if (isExplicitlyMuted) continue;
+
+        let feedsTarget = false;
+        const sends = t.bus?.sends;
+        if (Array.isArray(sends)) {
+          for (const s of sends) {
+            if (s.muted || (s.gain ?? 0) <= 1e-4) continue;
+            const targetId = auxIdByIndex.get(Math.round(s.auxIdx));
+            if (targetId && targetId !== tid && auxTargetIds.has(targetId)) {
+              feedsTarget = true;
+              break;
+            }
+          }
+        }
+        if (!feedsTarget) {
+          const dst = outBusByTrack.get(tid);
+          if (dst && auxFeedIds.has(dst)) {
+            feedsTarget = true;
+          }
+        }
+        if (feedsTarget) {
+          auxFeedIds.add(tid);
+          if (extraAuxIds.has(tid)) {
+            auxTargetIds.add(tid);
+          }
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  }
+
+  return {
+    hasSolo: directSoloIds.size > 0,
+    directSoloIds,
+    effectiveSoloIds,
+    ancestorBusOfSoloIds,
+    soloedExtraAuxIds,
+    auxFeedIds,
+  };
+}
+
+/**
+ * Returns true iff `trackId` routes (directly or transitively) into a non-soloed Group Bus
+ * that will carry the single `-12 dB` Dim-Solo attenuation stage into Master/a soloed bus,
+ * preventing `-24 dB` double-attenuation across child -> Group Bus -> Master chains.
+ */
+export function hasDimmedAncestorBus(
+  trackId: string,
+  tracksById: ReadonlyMap<string, Partial<DAWTrack>>,
+  effectiveSoloIds: ReadonlySet<string>,
+): boolean {
+  const seen = new Set<string>([trackId]);
+  let curOut = tracksById.get(trackId)?.bus?.outBus;
+  while (curOut && curOut !== 'master' && !seen.has(curOut)) {
+    seen.add(curOut);
+    const parent = tracksById.get(curOut);
+    if (!parent) break;
+    if (!effectiveSoloIds.has(curOut)) {
+      return true;
+    }
+    curOut = parent.bus?.outBus;
+  }
+  return false;
+}
+
 export interface AudibilityResult {
   audibleIds: Set<string>;
   mutedByTrack: Map<string, boolean>;
+  gainScaleByTrack: Map<string, number>;
+  wasmSoloByTrack: Map<string, boolean>;
+  auxFeedIds: Set<string>;
   masterMutedForOriginals: boolean;
+  masterClipGainScale: number;
+  masterBusMuted: boolean;
 }
 
 export interface MixerSyncCallbacks {
   ensureTrackClipsReady: (track: DAWTrack, nodes: TrackAudioNodes | undefined) => void;
   syncOriginals: () => void;
+  computeMasterPlacements?: () => { changed: boolean; placements: ClipPlacement[] } | null;
 }
 
 export function gainToDb(gain: number): number {
@@ -80,17 +283,21 @@ export function hasClipEdits(track: DAWTrack | undefined, totalDuration: number)
 }
 
 /**
- * Single source of truth for track audibility & mute/solo evaluation across
- * mixer updates, lazy stem clip loading, and master originals gating.
+ * Single source of truth for track audibility & mute/solo/dimSolo/group-bus evaluation across
+ * mixer updates, lazy stem clip loading, offline bounce, and master originals gating.
  */
 export function resolveAudibleTracks(
-  state: Pick<SessionState, 'tracks' | 'duration'>,
+  state: Pick<SessionState, 'tracks' | 'duration'> & {
+    dimSolo?: boolean;
+    auxBuses?: Record<number, string>;
+  },
   audition: AuditionFilter,
   existingNodeIds: Iterable<string> = [],
   overrides?: MixerOverrides,
 ): AudibilityResult {
   const storeTracks = state.tracks;
   const overrideId = overrides?.trackId;
+  const dimSolo = Boolean(state.dimSolo);
   const tracksToEval: Partial<DAWTrack>[] =
     storeTracks.length > 0
       ? storeTracks
@@ -111,23 +318,23 @@ export function resolveAudibleTracks(
               : undefined,
         }));
 
-  const hasSolo = tracksToEval.some((t) => {
-    const isTrackSolo =
-      t.id === overrideId && overrides?.solo !== undefined
-        ? overrides.solo
-        : (t.mixer?.solo ?? t.solo ?? false);
-    return Boolean(isTrackSolo);
-  });
+  const {
+    hasSolo,
+    directSoloIds,
+    effectiveSoloIds,
+    ancestorBusOfSoloIds,
+    soloedExtraAuxIds,
+    auxFeedIds,
+  } = resolveGroupSoloState(tracksToEval, overrides, state.auxBuses);
 
   const masterTrackObj = tracksToEval.find((t) => t.id === 'master');
   const masterMuted =
     overrideId === 'master' && overrides?.muted !== undefined
       ? overrides.muted
-      : Boolean(masterTrackObj?.mixer?.muted ?? masterTrackObj?.muted ?? false);
-  const masterSolo =
-    overrideId === 'master' && overrides?.solo !== undefined
-      ? overrides.solo
-      : Boolean(masterTrackObj?.mixer?.solo ?? masterTrackObj?.solo ?? false);
+      : Boolean(masterTrackObj?.muted || masterTrackObj?.mixer?.muted);
+  const masterSolo = effectiveSoloIds.has('master');
+  const isAuditioning = Boolean(audition.auditionTrackId || audition.auditionLayerIds);
+  const hasExtraAuxSolo = !isAuditioning && soloedExtraAuxIds.size > 0;
 
   const allTrackIds = new Set<string>([
     ...tracksToEval.map((t) => t.id!).filter(Boolean),
@@ -135,19 +342,31 @@ export function resolveAudibleTracks(
   ]);
 
   const mutedByTrack = new Map<string, boolean>();
+  const gainScaleByTrack = new Map<string, number>();
+  const wasmSoloByTrack = new Map<string, boolean>();
   const audibleIds = new Set<string>();
+  const tracksById = new Map<string, Partial<DAWTrack>>();
+  const busTargetIds = new Set<string>();
+  for (const t of tracksToEval) {
+    if (t.id) tracksById.set(t.id, t);
+    const out = t.bus?.outBus;
+    if (out && out !== 'master' && out !== t.id) {
+      busTargetIds.add(out);
+    }
+  }
 
   for (const id of allTrackIds) {
-    const trackObj = tracksToEval.find((t) => t.id === id) as DAWTrack | undefined;
+    const trackObj = tracksById.get(id) as DAWTrack | undefined;
     const isUnmounted = trackObj?.mounted === false;
     const isMuted =
       (id === overrideId && overrides?.muted !== undefined
         ? overrides.muted
         : Boolean(trackObj?.mixer?.muted ?? trackObj?.muted ?? false)) || isUnmounted;
-    const isSoloed =
-      id === overrideId && overrides?.solo !== undefined
-        ? overrides.solo
-        : Boolean(trackObj?.mixer?.solo ?? trackObj?.solo ?? false);
+    const isDirectSolo = directSoloIds.has(id);
+    const isEffectiveSolo = effectiveSoloIds.has(id);
+    const isExplicitlyMuted = isMuted && !isDirectSolo && !ancestorBusOfSoloIds.has(id);
+    const isSoloSafe = Boolean(trackObj?.bus?.soloSafe);
+    const isAuxFeed = hasExtraAuxSolo && auxFeedIds.has(id) && !isExplicitlyMuted && !isEffectiveSolo;
 
     const isSculpted =
       !isIdentityWaveSculpt(trackObj?.sculpt) ||
@@ -156,6 +375,7 @@ export function resolveAudibleTracks(
     const hasActiveDevices = Boolean(trackObj?.devices?.some((d) => d.enabled));
     const isUnmodifiedOrgStem =
       id !== 'master' &&
+      !busTargetIds.has(id) &&
       trackObj?.type === 'stem' &&
       !trackObj?.activeTakeId &&
       !trackObj?.activeVersionId &&
@@ -164,15 +384,40 @@ export function resolveAudibleTracks(
       !isClipEdited &&
       !hasActiveDevices;
 
-    const shouldBeMuted = audition.auditionLayerIds
-      ? isMuted || !audition.auditionLayerIds.includes(id)
-      : audition.auditionTrackId
-        ? id !== audition.auditionTrackId
-        : (isMuted && !isSoloed) ||
-          (hasSolo && !isSoloed) ||
-          (!hasSolo && !masterMuted && isUnmodifiedOrgStem);
+    let shouldBeMuted = false;
+    let gainScale = 1.0;
+    const wasmSolo = hasExtraAuxSolo && id !== 'master' && isEffectiveSolo && !isExplicitlyMuted;
+
+    if (audition.auditionLayerIds) {
+      shouldBeMuted = isMuted || !audition.auditionLayerIds.includes(id);
+    } else if (audition.auditionTrackId) {
+      shouldBeMuted = id !== audition.auditionTrackId;
+    } else if (isExplicitlyMuted) {
+      shouldBeMuted = true;
+    } else if (isAuxFeed) {
+      shouldBeMuted = false;
+      gainScale = 1.0;
+    } else if (isSoloSafe) {
+      shouldBeMuted = false;
+      gainScale = 1.0;
+    } else if (!isEffectiveSolo && !masterMuted && isUnmodifiedOrgStem) {
+      shouldBeMuted = true;
+    } else if (hasSolo && !isEffectiveSolo) {
+      if (dimSolo) {
+        shouldBeMuted = false;
+        gainScale = hasExtraAuxSolo
+          ? 1.0
+          : hasDimmedAncestorBus(id, tracksById, effectiveSoloIds)
+            ? 1.0
+            : DIM_SOLO_GAIN;
+      } else {
+        shouldBeMuted = true;
+      }
+    }
 
     mutedByTrack.set(id, shouldBeMuted);
+    gainScaleByTrack.set(id, gainScale);
+    wasmSoloByTrack.set(id, wasmSolo);
     if (!shouldBeMuted) {
       audibleIds.add(id);
       if (trackObj && trackObj.id === trackObj.activeTakeId) {
@@ -181,16 +426,32 @@ export function resolveAudibleTracks(
     }
   }
 
+  const masterBusMuted = isAuditioning ? false : Boolean(masterMuted && !masterSolo);
+
   const masterMutedForOriginals = audition.auditionLayerIds
     ? masterMuted || !audition.auditionLayerIds.includes('master')
     : audition.auditionTrackId
       ? audition.auditionTrackId !== 'master'
-      : masterMuted || (hasSolo && !masterSolo);
+      : masterMuted || (hasSolo && !masterSolo && !dimSolo);
 
-  return { audibleIds, mutedByTrack, masterMutedForOriginals };
+  const masterClipGainScale =
+    !isAuditioning && !masterMuted && hasSolo && !masterSolo && dimSolo
+      ? DIM_SOLO_GAIN
+      : 1.0;
+
+  return {
+    audibleIds,
+    mutedByTrack,
+    gainScaleByTrack,
+    wasmSoloByTrack,
+    auxFeedIds,
+    masterMutedForOriginals,
+    masterClipGainScale,
+    masterBusMuted,
+  };
 }
 
-function fxConfigToDevices(trackId: string, fx: DSPFxConfig, explicitDevices?: Device[]): Device[] {
+export function fxConfigToDevices(trackId: string, fx: DSPFxConfig, explicitDevices?: Device[]): Device[] {
   const mapped: Device[] = [];
   if (fx.eq.enabled && (Math.abs(fx.eq.low) > 0.01 || Math.abs(fx.eq.mid) > 0.01 || Math.abs(fx.eq.high) > 0.01)) {
     mapped.push({
@@ -260,19 +521,6 @@ function fxConfigToDevices(trackId: string, fx: DSPFxConfig, explicitDevices?: D
       },
     });
   }
-  if (fx.spatial?.enabled) {
-    mapped.push({
-      id: `__fx_spatial_${trackId}`,
-      kind: 'spatial',
-      name: '3D Spatial',
-      enabled: true,
-      params: {
-        azimuth: fx.spatial.azimuth,
-        elevation: fx.spatial.elevation,
-        distance: fx.spatial.distance,
-      },
-    });
-  }
   if (Array.isArray(explicitDevices) && explicitDevices.length > 0) {
     mapped.push(...explicitDevices);
   }
@@ -281,8 +529,16 @@ function fxConfigToDevices(trackId: string, fx: DSPFxConfig, explicitDevices?: D
 
 export class TrackGraph {
   public trackNodes = new Map<string, TrackAudioNodes>();
+  private getAuditionFilter: () => AuditionFilter = () => ({
+    auditionTrackId: null,
+    auditionLayerIds: null,
+  });
 
   constructor(private readonly ctx: EngineContext) {}
+
+  public setAuditionFilterGetter(getter: () => AuditionFilter): void {
+    this.getAuditionFilter = getter;
+  }
 
   public getTrackNodes(trackId: string): TrackAudioNodes | undefined {
     return this.trackNodes.get(trackId);
@@ -340,13 +596,35 @@ export class TrackGraph {
 
   private pushTrackConfigToHost(nodes: TrackAudioNodes): void {
     const isMaster = nodes.id === 'master';
-    this.ctx.host.setTrackMixer(nodes.id, {
-      // Master bus (trackId 0) is the summing output stage: NEVER gate master bus fader by sourceGain
-      // (master clip gating is applied via master clip placements in syncOriginals() so soloed/auditioned child tracks stay audible!)
-      volume: nodes.volumeLinear * nodes.makeupGain,
+    const state = this.ctx.session.getState();
+    const audition = this.getAuditionFilter();
+    const {
+      mutedByTrack,
+      gainScaleByTrack,
+      wasmSoloByTrack,
+      masterClipGainScale,
+      masterBusMuted,
+    } = resolveAudibleTracks(state, audition, this.trackNodes.keys());
+    const effectiveMute = isMaster ? masterBusMuted : (mutedByTrack.get(nodes.id) ?? nodes.muted);
+    const gainScale = isMaster ? (masterBusMuted ? 0 : 1.0) : (gainScaleByTrack.get(nodes.id) ?? 1.0);
+    // Pass real solo into engine.wasm when dynamic Aux 3–16 return solo is active so native zero-bleed aux_feed_buf runs
+    const effectiveSolo = isMaster ? false : Boolean(wasmSoloByTrack.get(nodes.id));
+    const effectiveVol = nodes.volumeLinear * gainScale;
+    nodes.muted = effectiveMute;
+    if (isMaster) {
+      nodes.makeupGain = masterClipGainScale;
+    }
+    nodes.lastSentMixer = {
+      volume: effectiveVol,
       pan: nodes.pan,
-      mute: isMaster ? false : nodes.muted,
-      solo: isMaster ? false : (!nodes.muted && nodes.solo),
+      mute: effectiveMute,
+      solo: effectiveSolo,
+    };
+    this.ctx.host.setTrackMixer(nodes.id, {
+      volume: effectiveVol,
+      pan: nodes.pan,
+      mute: effectiveMute,
+      solo: effectiveSolo,
       trimDb: nodes.bus.trimDb,
       hpfHz: nodes.bus.hpfHz,
       width: nodes.bus.width,
@@ -363,6 +641,18 @@ export class TrackGraph {
     if (nodes.spatial.enabled) {
       this.ctx.host.setTrackSpatial(nodes.id, nodes.spatial);
     }
+    const storeTrack = state.tracks.find((t) => t.id === nodes.id);
+    if (storeTrack && (storeTrack.armed || storeTrack.recordArmed || storeTrack.monitor === 'in')) {
+      this.ctx.host.setRecordArm(
+        nodes.id,
+        Boolean(storeTrack.armed || storeTrack.recordArmed),
+        storeTrack.monitor ?? 'auto',
+      );
+    }
+  }
+
+  public syncAuxReturns(auxReturns: AuxReturns): void {
+    this.ctx.host.syncAuxReturns(auxReturns);
   }
 
   public updateTrackDevices(trackId: string, devices: Device[]): void {
@@ -404,6 +694,13 @@ export class TrackGraph {
 
     const combined = fxConfigToDevices(nodes.id, nodes.fx, storeTrack?.devices ?? nodes.devices);
     this.ctx.host.syncTrackDevices(nodes.id, combined);
+    if (fxOrKey === 'spatial' || (typeof fxOrKey === 'object' && fxOrKey?.spatial)) {
+      const nextSpatial = nodes.fx.spatial;
+      if (nextSpatial) {
+        nodes.spatial = { ...nodes.spatial, ...nextSpatial };
+        this.ctx.host.setTrackSpatial(nodes.id, nodes.spatial);
+      }
+    }
   }
 
   public updateTrackMixer(
@@ -414,6 +711,7 @@ export class TrackGraph {
     panArg?: number,
     mutedArg?: boolean,
     soloArg?: boolean,
+    options?: { seekSec?: number; skipEnsureClips?: boolean; extraUpdates?: Array<{ trackId: string; mixer: TrackMixerPayload }> },
   ): void {
     this.getOrCreateTrackNodes(trackId);
 
@@ -435,19 +733,31 @@ export class TrackGraph {
     }
 
     const state = this.ctx.session.getState();
-    const { mutedByTrack } = resolveAudibleTracks(state, audition, this.trackNodes.keys(), {
-      trackId,
-      volume: volumeVal,
-      pan: panVal,
-      muted: mutedVal,
-      solo: soloVal,
-    });
+    const {
+      mutedByTrack,
+      gainScaleByTrack,
+      wasmSoloByTrack,
+      masterClipGainScale,
+      masterBusMuted,
+    } = resolveAudibleTracks(
+      state,
+      audition,
+      this.trackNodes.keys(),
+      {
+        trackId,
+        volume: volumeVal,
+        pan: panVal,
+        muted: mutedVal,
+        solo: soloVal,
+      },
+    );
 
-    const isAuditioning = Boolean(audition.auditionTrackId || audition.auditionLayerIds);
+    const updates: Array<{ trackId: string; mixer: TrackMixerPayload }> = [];
+
     for (const [id, shouldBeMuted] of mutedByTrack.entries()) {
       const trackObj = state.tracks.find((t) => t.id === id);
       let nodes = this.trackNodes.get(id);
-      if (trackObj && !shouldBeMuted) {
+      if (trackObj && !shouldBeMuted && !options?.skipEnsureClips) {
         callbacks.ensureTrackClipsReady(trackObj, nodes);
         nodes = this.trackNodes.get(id);
       }
@@ -470,17 +780,49 @@ export class TrackGraph {
       nodes.volumeDb = gainToDb(vol);
       nodes.pan = pan;
       nodes.solo = solo;
-      nodes.muted = id === 'master' ? false : shouldBeMuted;
+      nodes.muted = id === 'master' ? masterBusMuted : shouldBeMuted;
+      if (id === 'master') {
+        nodes.makeupGain = masterClipGainScale;
+      }
 
-      this.ctx.host.setTrackMixer(id, {
-        volume: vol * nodes.makeupGain,
+      const gainScale = id === 'master' ? (masterBusMuted ? 0 : 1.0) : (gainScaleByTrack.get(id) ?? 1.0);
+      const nextMixer = {
+        volume: vol * gainScale,
         pan,
         mute: nodes.muted,
-        solo: id === 'master' || isAuditioning ? false : (!nodes.muted && solo),
-      });
+        solo: id === 'master' ? false : Boolean(wasmSoloByTrack.get(id)),
+      };
+      const prev = nodes.lastSentMixer;
+      const changed =
+        id === trackId ||
+        !prev ||
+        prev.volume !== nextMixer.volume ||
+        prev.pan !== nextMixer.pan ||
+        prev.mute !== nextMixer.mute ||
+        prev.solo !== nextMixer.solo;
+      if (changed) {
+        nodes.lastSentMixer = nextMixer;
+        updates.push({ trackId: id, mixer: nextMixer });
+      }
     }
 
-    callbacks.syncOriginals();
+    if (options?.extraUpdates?.length) {
+      updates.push(...options.extraUpdates);
+    }
+
+    const masterPlan = callbacks.computeMasterPlacements?.();
+    if (masterPlan) {
+      this.ctx.host.batchTrackMixers(updates, {
+        ...(masterPlan.changed ? { placements: [{ trackId: 'master', placements: masterPlan.placements }] } : {}),
+        ...(options?.seekSec !== undefined ? { seekSec: options.seekSec } : {}),
+      });
+    } else {
+      this.ctx.host.batchTrackMixers(
+        updates,
+        options?.seekSec !== undefined ? { seekSec: options.seekSec } : undefined,
+      );
+      callbacks.syncOriginals();
+    }
   }
 
   public disposeTrackNodes(trackId: string, onDisposeMaster?: () => void): void {

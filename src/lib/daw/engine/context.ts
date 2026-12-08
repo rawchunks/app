@@ -1,4 +1,19 @@
-import type { AutomationLane, DAWTrack, MasterEq, SectionEditRegion, Take } from '../types';
+import type {
+  AutomationLane,
+  AuxReturns,
+  ControlRoomState,
+  DAWClip,
+  DAWTrack,
+  GlobalModRoute,
+  GlobalModSource,
+  Marker,
+  MeterNode,
+  ModRoute,
+  SectionEditRegion,
+  Take,
+  TempoNode,
+  VcaStrip,
+} from '../types';
 import { masterArrangement } from '../takes';
 import { bus } from '../../bus';
 import { DspHost, dspHost } from '../host';
@@ -8,11 +23,42 @@ export interface SessionState {
   takes: Take[];
   duration: number;
   bpm: number;
+  timeSignature?: [number, number];
   originals: { start: number; end: number }[];
   sectionEdits: SectionEditRegion[];
   selectedTrackId: string;
-  masterEq?: MasterEq;
   automationLanes?: AutomationLane[];
+  modRoutes?: ModRoute[];
+  auxReturns?: AuxReturns;
+  auxBuses?: Record<number, string>;
+  tempoMap?: TempoNode[];
+  meterMap?: MeterNode[];
+  markers?: Marker[];
+  vcaGroups?: VcaStrip[];
+  modMacros?: [number, number, number, number];
+  modSources?: GlobalModSource[];
+  globalModRoutes?: GlobalModRoute[];
+  abCompareOriginal?: boolean;
+  metronomeEnabled?: boolean;
+  dimSolo?: boolean;
+  monoMaster?: boolean;
+  controlRoom?: ControlRoomState;
+}
+
+/**
+ * Feature-detects Chrome 153+ `AudioContext({ renderSizeHint })` support and returns
+ * low-latency options (`renderSizeHint: 64`) when armed for live recording.
+ */
+export function buildAudioContextOptions(armedForLiveRecording: boolean): AudioContextOptions & {
+  renderSizeHint?: number | string;
+} {
+  const opts: AudioContextOptions & { renderSizeHint?: number | string } = {
+    latencyHint: 'interactive',
+  };
+  if (armedForLiveRecording) {
+    opts.renderSizeHint = 64;
+  }
+  return opts;
 }
 
 export interface Session {
@@ -20,6 +66,12 @@ export interface Session {
   setPlaying(playing: boolean): void;
   setAuditionId(id: string | null): void;
   setSequencerStep(trackId: string, step: number): void;
+  commitRecordedClip?: (
+    trackId: string,
+    clip: DAWClip,
+    opts?: { overdub?: boolean },
+  ) => { overdubLaneId?: string } | void;
+  armTrack?: (trackId: string, armed: boolean) => void;
 }
 
 export const EMPTY_SESSION: Session = {
@@ -51,8 +103,6 @@ export interface TransportHooks {
   cancelAuditionReady: () => void;
   pauseAuditionTake: (resetTime?: boolean) => void;
   isTakeRunning: () => boolean;
-  getTakeTime: () => number | null;
-  seekTake: (seconds: number) => void;
   getAuditionBounds: () => AuditionBounds;
   clearAuditionBounds: () => void;
   syncAuditionWithLoop: (loop: boolean, start: number | null, end: number | null) => void;
@@ -80,10 +130,15 @@ export class EngineContext {
   public loopStart = 0;
   public loopEnd = 30;
   public pendingSeekSeconds = 0;
+  public hasExplicitSeek = false;
   public pendingBpm = 120;
   public transportOpSeq = 0;
   public project = 0;
   public session: Session;
+  private cachedEndTracks: DAWTrack[] | null = null;
+  private cachedEndTakes: Take[] | null = null;
+  private cachedEndDuration = -1;
+  private cachedArrangementEnd = 0;
 
   constructor(
     public readonly offline = false,
@@ -113,6 +168,16 @@ export class EngineContext {
     await this.host.suspendAudio();
   }
 
+  /**
+   * Requests Chrome 153+ `renderSizeHint: 64` low-latency audio rendering when any track
+   * is armed for live recording (safely ignored on browsers without `renderSizeHint`).
+   */
+  public setLiveRecordingArmed(armed: boolean): void {
+    if (this.offline) return;
+    const opts = buildAudioContextOptions(armed);
+    this.host.setLowLatencyHint(Boolean(opts.renderSizeHint === 64));
+  }
+
   public setStepCallback(cb: (step: number) => void): void {
     this.onStepCallback = cb;
   }
@@ -140,14 +205,20 @@ export class EngineContext {
     onLoopSync?.(loop, loop ? this.loopStart : null, loop ? this.loopEnd : null);
   }
 
-  public getCurrentTime(takeTime: number | null): number {
-    if (takeTime !== null) return takeTime;
+  public getCurrentTime(): number {
     if (!this.isInitialized && !this.host.isPlaying()) return this.pendingSeekSeconds;
     return this.host.getPlayhead();
   }
 
   public computeArrangementEnd(): number {
     const state = this.session.getState();
+    if (
+      state.tracks === this.cachedEndTracks &&
+      state.takes === this.cachedEndTakes &&
+      state.duration === this.cachedEndDuration
+    ) {
+      return this.cachedArrangementEnd;
+    }
     const master = state.tracks.find((track) => track.id === 'master');
     const extendClips = state.tracks
       .filter(
@@ -159,12 +230,19 @@ export class EngineContext {
       )
       .flatMap((track) => track.clips.map((clip) => ({ startTime: clip.startTime, duration: clip.duration })));
     const masterEnd = masterArrangement(state.duration, extendClips, master?.clips).duration;
-    return Math.max(
-      masterEnd,
-      ...state.tracks
-        .filter((track) => !track.muted && track.mounted !== false)
-        .flatMap((track) => track.clips.map((clip) => clip.startTime + clip.duration)),
-    );
+    let maxEnd = masterEnd;
+    for (const track of state.tracks) {
+      if (track.muted || track.mounted === false) continue;
+      for (const clip of track.clips) {
+        const end = clip.startTime + clip.duration;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    this.cachedEndTracks = state.tracks;
+    this.cachedEndTakes = state.takes;
+    this.cachedEndDuration = state.duration;
+    this.cachedArrangementEnd = maxEnd;
+    return maxEnd;
   }
 
   public startTimeTracker(hooks: TransportHooks): void {
@@ -181,8 +259,7 @@ export class EngineContext {
       const isTakeRunning = hooks.isTakeRunning();
 
       if (isEngineRunning || isTakeRunning) {
-        const takeTime = hooks.getTakeTime();
-        const sec = isTakeRunning && takeTime !== null ? takeTime : this.host.getPlayhead();
+        const sec = this.host.getPlayhead();
         this.pendingSeekSeconds = sec;
 
         if (this.onTimeCallback) {
@@ -285,7 +362,14 @@ export class EngineContext {
         ? activeBounds.auditionEnd
         : this.loopEnd;
     this.host.setLoop(effectiveLoop, effectiveLoopStart, effectiveLoopEnd);
-    this.host.setTransport('play', this.pendingSeekSeconds);
+    const alreadyPlaying = this.host.isPlaying();
+    if (alreadyPlaying && !this.hasExplicitSeek) {
+      // Preserve live advancing WASM playhead instead of snapping backwards to stale pendingSeekSeconds
+      this.host.setTransport('play');
+    } else {
+      this.hasExplicitSeek = false;
+      this.host.setTransport('play', this.pendingSeekSeconds);
+    }
     this.startTimeTracker(hooks);
   }
 
@@ -296,6 +380,7 @@ export class EngineContext {
     this.targetTransportState = 'paused';
     const currentPos = this.host.getPlayhead();
     this.pendingSeekSeconds = currentPos;
+    this.hasExplicitSeek = false;
     this.host.setTransport('pause', currentPos);
     hooks.pauseAuditionTake(false);
     this.stopTimeTracker(hooks);
@@ -309,6 +394,7 @@ export class EngineContext {
     hooks.stopAuditionPattern?.();
     this.targetTransportState = 'stopped';
     this.pendingSeekSeconds = 0;
+    this.hasExplicitSeek = false;
     this.host.setTransport('stop', 0);
     hooks.pauseAuditionTake(true);
     this.stopTimeTracker(hooks);
@@ -321,13 +407,13 @@ export class EngineContext {
     if (!Number.isFinite(seconds)) return;
     const target = Math.max(0, seconds);
     this.pendingSeekSeconds = target;
+    this.hasExplicitSeek = true;
 
     hooks.onSeekOutsideAudition(target, this.loopEnabled);
 
     this.host.setTransport('seek', target);
     hooks.syncOriginals();
     hooks.applySectionGateAtTime(target);
-    hooks.seekTake(target);
 
     if (this.onTimeCallback) this.onTimeCallback(target);
   }
