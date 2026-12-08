@@ -1581,7 +1581,10 @@ export function cloneTrackForRender(track: DAWTrack): DAWTrack {
 }
 
 /**
- * Pure 64-bit IEEE-754 headless offline renderer — zero Tone.js, never interrupts live audio playback.
+ * Isolated 64-bit Rust/WASM Offline Bounce Renderer — renders all clips, devices, external
+ * `.wclap` plugins, instruments (Keys/Drums/Sampler/Patterns), buses, sends, automation,
+ * modulation routes, and Master EQ/Limiter identically to live playback without interrupting
+ * real-time audio.
  */
 export class RenderController {
   private renderQueue: Promise<unknown> = Promise.resolve();
@@ -1627,13 +1630,58 @@ export class RenderController {
     return { blobUrl, duration };
   }
 
-  public render(trackIds: string[], duration: number, commit = false, startTime = 0): Promise<Blob> {
+  public render(
+    trackIds: string[],
+    duration: number,
+    commit = false,
+    startTime = 0,
+    options?: RenderOptions,
+  ): Promise<Blob> {
     const task = this.renderQueue.then(
-      () => this.executeRender(trackIds, duration, commit, startTime),
-      () => this.executeRender(trackIds, duration, commit, startTime),
+      () => this.executeRender(trackIds, duration, commit, startTime, options),
+      () => this.executeRender(trackIds, duration, commit, startTime, options),
     );
-    this.renderQueue = task.catch(() => {});
+    this.renderQueue = task.catch((err) => {
+      console.warn('[render] queued wav render failed:', err);
+    });
     return task;
+  }
+
+  /**
+   * Renders directly to raw stereo planar Float32Array PCM + sampleRate (zero main-thread WAV re-decode).
+   */
+  public renderPcm(
+    trackIds: string[],
+    duration: number,
+    startTime = 0,
+    options?: RenderOptions,
+  ): Promise<RenderedPcmResult> {
+    const task = this.renderQueue.then(
+      () => this.executeRenderPcm(trackIds, duration, startTime, options),
+      () => this.executeRenderPcm(trackIds, duration, startTime, options),
+    );
+    this.renderQueue = task.catch((err) => {
+      console.warn('[render] queued pcm render failed:', err);
+    });
+    return task;
+  }
+
+  /**
+   * Concurrent isolated snapshot render (used by `dawEngine.renderBranchState` and
+   * `dawEngine.renderPhaseNullDelta`). Never disturbs live transport or queues behind other snapshots.
+   */
+  public renderStatePcm(
+    stateOverride: SessionState,
+    trackIds: string[],
+    duration: number,
+    startTime = 0,
+    options?: Omit<RenderOptions, 'stateOverride'>,
+  ): Promise<RenderedPcmResult> {
+    return this.executeRenderPcm(trackIds, duration, startTime, {
+      ...options,
+      stateOverride,
+      allowSilence: options?.allowSilence ?? true,
+    });
   }
 
   private async executeRender(
@@ -1641,201 +1689,2051 @@ export class RenderController {
     duration: number,
     commit = false,
     startTime = 0,
+    options?: RenderOptions,
   ): Promise<Blob> {
-    if (!trackIds.length || !Number.isFinite(duration) || duration <= 0) {
+    return (await this.executeRenderCore(trackIds, duration, commit, startTime, options, 'wav')) as Blob;
+  }
+
+  private async executeRenderPcm(
+    trackIds: string[],
+    duration: number,
+    startTime = 0,
+    options?: RenderOptions,
+  ): Promise<RenderedPcmResult> {
+    return (await this.executeRenderCore(trackIds, duration, false, startTime, options, 'pcm')) as RenderedPcmResult;
+  }
+
+  private async executeRenderCore(
+    trackIds: string[],
+    duration: number,
+    commit: boolean,
+    startTime: number,
+    options: RenderOptions | undefined,
+    outputMode: 'wav' | 'pcm',
+  ): Promise<Blob | RenderedPcmResult> {
+    const safeStart = Math.max(0, Number.isFinite(startTime) ? startTime : 0);
+    if (!trackIds.length || !Number.isFinite(duration) || duration <= safeStart) {
       throw new Error('Select reference lanes with a valid duration');
     }
 
-    const state = this.ctx.session.getState();
-    const tracks = trackIds.map((id) => {
+    const state = options?.stateOverride ?? this.ctx.session.getState();
+    const dry = Boolean(options?.dry);
+    const bypassFx = dry || Boolean(state.abCompareOriginal);
+
+    const requestedTracks: DAWTrack[] = trackIds.map((id) => {
       const track = state.tracks.find((t) => t.id === id);
       if (!track) throw new Error('A reference lane is unavailable');
-      return structuredClone(track);
+      return cloneTrackForRender(track);
     });
 
     if (commit) {
       this.onPauseTransport();
     }
 
-    const buffers = new Map<string, AudioBuffer>();
-    for (const track of tracks) {
-      for (const clip of track.clips) {
-        if (!clip.url || buffers.has(clip.url)) continue;
-        buffers.set(clip.url, await getDecodedAudioBuffer(clip.url, 'high'));
-      }
-    }
-
-    const sampleRate = buffers.values().next().value?.sampleRate || this.ctx.host.sampleRate || 48000;
-    const totalFrames = Math.max(1, Math.round(duration * sampleRate));
-    const startFrame = Math.max(0, Math.min(totalFrames, Math.round(startTime * sampleRate)));
-    const outFrames = Math.max(1, totalFrames - startFrame);
-
-    // 64-bit IEEE-754 stereo summing bus
-    const mixL = new Float64Array(outFrames);
-    const mixR = new Float64Array(outFrames);
-
-    const solo = state.tracks.some((track) => track.solo);
-    const activeSectionEdits = state.sectionEdits.filter(
-      (e) => isSectionEditModified(e) && e.region.end > e.region.start + 0.01,
-    );
-    let composedSectionSculpt: WaveSculptState | undefined;
-    for (const edit of activeSectionEdits) {
-      if (edit.sculpt && !isIdentityWaveSculpt(edit.sculpt)) {
-        composedSectionSculpt = composeWaveSculpts(composedSectionSculpt, edit.sculpt);
-      }
-    }
-
+    // Collect routing dependencies (outBus, sidechainSource, assigned aux tracks, feeding tracks of requested aux buses,
+    // child tracks of group buses, and Master summing bus Track 0 config)
+    const requestedIdSet = new Set(trackIds);
+    const includeMasterClip = requestedIdSet.has('master');
+    const includedIds = new Set<string>(trackIds);
     const masterTrackForRef = state.tracks.find((t) => t.id === 'master');
+    if (masterTrackForRef && !includedIds.has('master')) {
+      includedIds.add('master');
+      requestedTracks.push(cloneTrackForRender(masterTrackForRef));
+    }
+
+    const auxTracks = this.ctx.host.getAuxTracks();
+    const groupSoloState = resolveGroupSoloState(state.tracks, undefined, state.auxBuses);
+    if (!bypassFx) {
+      const queue = [...requestedTracks];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const bus = cur.bus;
+        const deps: string[] = [];
+        if (bus) {
+          if (bus.outBus && bus.outBus !== 'master') deps.push(bus.outBus);
+          if (bus.sidechainSource && bus.sidechainSource !== 'none') deps.push(bus.sidechainSource);
+          if (bus.sendA > 1e-4 && auxTracks.auxA) deps.push(auxTracks.auxA);
+          if (bus.sendB > 1e-4 && auxTracks.auxB) deps.push(auxTracks.auxB);
+          if (Array.isArray(bus.sends) && state.auxBuses) {
+            for (const s of bus.sends) {
+              if (!s.muted && s.gain > 1e-4 && s.auxIdx >= 2) {
+                const auxTargetId = state.auxBuses[s.auxIdx];
+                if (auxTargetId && auxTargetId !== cur.id) deps.push(auxTargetId);
+              }
+            }
+          }
+        }
+        // Include child tracks routed to a requested NON-MASTER group bus AND tracks feeding a requested Aux 3–16 bus
+        if (cur.id !== 'master') {
+          for (const candidate of state.tracks) {
+            if (candidate.bus?.outBus === cur.id && !includedIds.has(candidate.id)) {
+              deps.push(candidate.id);
+            }
+          }
+          if (state.auxBuses) {
+            for (const [idxStr, auxTargetId] of Object.entries(state.auxBuses)) {
+              const auxIdx = Number(idxStr);
+              if (auxTargetId !== cur.id || !Number.isFinite(auxIdx) || auxIdx < 2 || auxIdx >= 16) continue;
+              const targetIdx = Math.round(auxIdx);
+              for (const candidate of state.tracks) {
+                if (includedIds.has(candidate.id) || candidate.id === cur.id) continue;
+                const feedsAux = candidate.bus?.sends?.some(
+                  (s) => !s.muted && s.gain > 1e-4 && Math.round(s.auxIdx) === targetIdx,
+                );
+                if (feedsAux) deps.push(candidate.id);
+              }
+            }
+          }
+        }
+        for (const depId of deps) {
+          if (includedIds.has(depId)) continue;
+          const depTrack = state.tracks.find((t) => t.id === depId);
+          if (depTrack) {
+            includedIds.add(depId);
+            const cloned = cloneTrackForRender(depTrack);
+            requestedTracks.push(cloned);
+            queue.push(cloned);
+          }
+        }
+      }
+    }
+
+    const buffers = new Map<string, AudioBuffer>();
+    if (options?.hydratedBuffers) {
+      for (const [k, v] of options.hydratedBuffers.entries()) {
+        buffers.set(k, v);
+      }
+    }
+    for (const track of requestedTracks) {
+      if (track.id === 'master' && !includeMasterClip) continue;
+      for (const clip of track.clips) {
+        const key = clip.url || `${track.id}:${clip.id}`;
+        if (clip.buffer) {
+          buffers.set(key, clip.buffer);
+          continue;
+        }
+        if (buffers.has(key) || (clip.url && buffers.has(clip.url))) continue;
+        if (!clip.url) continue;
+        const cached = getCachedDecodedAudioBuffer(clip.url);
+        if (cached) {
+          buffers.set(clip.url, cached);
+          continue;
+        }
+        buffers.set(
+          clip.url,
+          await getDecodedAudioBuffer(clip.url, 'high', {
+            songId: (state as SessionState & { songId?: string }).songId,
+          }),
+        );
+      }
+    }
+
     const masterRefUrl = masterTrackForRef?.originalUrl ?? masterTrackForRef?.clips[0]?.url;
     let masterRefBuf = masterRefUrl ? buffers.get(masterRefUrl) : undefined;
     if (
       !masterRefBuf &&
       masterRefUrl &&
-      tracks.some((t) => t.activeTakeId && t.id === t.activeTakeId && !t.id.startsWith('paste-'))
+      requestedTracks.some((t) => t.activeTakeId && t.id === t.activeTakeId && !t.id.startsWith('paste-'))
     ) {
-      masterRefBuf = await getDecodedAudioBuffer(masterRefUrl, 'high');
+      masterRefBuf =
+        getCachedDecodedAudioBuffer(masterRefUrl) ??
+        (await getDecodedAudioBuffer(masterRefUrl, 'high', {
+          songId: (state as SessionState & { songId?: string }).songId,
+        }));
+    }
+
+    const sampleRate =
+      options?.sampleRate ||
+      buffers.values().next().value?.sampleRate ||
+      this.ctx.host.sampleRate ||
+      48000;
+    const bounceDurationSec = Math.max(0.01, duration - safeStart);
+    const {
+      hasSolo: solo,
+      directSoloIds,
+      effectiveSoloIds,
+      ancestorBusOfSoloIds,
+      soloedExtraAuxIds,
+      auxFeedIds,
+    } = groupSoloState;
+    const dimSolo = Boolean(state.dimSolo);
+    const activeSectionEdits = state.sectionEdits.filter(
+      (e) => isSectionEditModified(e) && e.region.end > e.region.start + 0.01,
+    );
+    let composedSectionSculpt: WaveSculptState | undefined;
+    if (!bypassFx) {
+      for (const edit of activeSectionEdits) {
+        if (edit.sculpt && !isIdentityWaveSculpt(edit.sculpt)) {
+          composedSectionSculpt = composeWaveSculpts(composedSectionSculpt, edit.sculpt);
+        }
+      }
     }
 
     const mutedMasterRanges = mergeIntervals(state.originals);
-    const trackIdSet = new Set(trackIds);
+    const applyMasterBus = !commit || includeMasterClip;
+    const bpm = options?.stateOverride?.bpm || this.ctx.pendingBpm || state.bpm || 120;
+    const [timeSigNum, timeSigDen] = state.timeSignature ?? [4, 4];
 
-    const sumClipBuffer = (
-      buf: AudioBuffer,
-      clipStartSec: number,
-      clipOffsetSec: number,
-      clipDurationSec: number,
-      gainL: number,
-      gainR: number,
-      isMaster: boolean,
-    ) => {
-      const srcL = buf.getChannelData(0);
-      const srcR = buf.numberOfChannels > 1 ? buf.getChannelData(1) : srcL;
-      const effOff = resolveOffset(buf.duration, clipOffsetSec);
-      const srcStartSample = Math.floor(effOff * buf.sampleRate);
-      const clipEndSec = clipStartSec + clipDurationSec;
-      const winStartSec = Math.max(startTime, clipStartSec);
-      const winEndSec = Math.min(duration, clipEndSec);
-      if (winEndSec <= winStartSec) return;
-
-      const ratio = buf.sampleRate / sampleRate;
-      const firstOut = Math.max(0, Math.floor((winStartSec - startTime) * sampleRate));
-      const lastOut = Math.min(outFrames, Math.ceil((winEndSec - startTime) * sampleRate));
-
-      for (let i = firstOut; i < lastOut; i++) {
-        const timelineSec = startTime + i / sampleRate;
-        if (isMaster && mutedMasterRanges.some((r) => timelineSec >= r.start && timelineSec < r.end)) {
-          continue;
-        }
-        let secGain = 1;
-        if (isMaster && activeSectionEdits.length > 0) {
-          const hit = activeSectionEdits.find((e) => timelineSec >= e.region.start && timelineSec < e.region.end);
-          if (hit) secGain = hit.volume ?? 1;
-        }
-
-        const relSec = timelineSec - clipStartSec;
-        const srcIdx = Math.floor(srcStartSample + relSec * sampleRate * ratio);
-        if (srcIdx < 0 || srcIdx >= srcL.length) continue;
-        mixL[i] += srcL[srcIdx] * gainL * secGain;
-        mixR[i] += srcR[srcIdx] * gainR * secGain;
+    // Pre-scan for per-note MPE expressions (pitchBend / slide / pressure) so offline bounce
+    // injects sample-accurate `event_push_note` events identically to live WASM synth playback
+    const hasActiveMpeNotes = requestedTracks.some((t) => {
+      const notes = t.midiNotes ?? t.pianoRollNotes;
+      if (!notes?.length) return false;
+      const synthDev = (t.devices ?? []).find((d) => isSynthPluginDevice(d));
+      if (typeof synthDev?.params?.mpeMap === 'string' && synthDev.params.mpeMap.trim().length > 2) {
+        return true;
       }
-    };
+      return notes.some(
+        (n) =>
+          (typeof n.pitchBend === 'number' && Math.abs(n.pitchBend) > 1e-4) ||
+          (typeof n.slide === 'number' && Math.abs(n.slide - 0.5) > 0.005) ||
+          (typeof n.pressure === 'number' && n.pressure > 1e-4),
+      );
+    });
 
-    for (const track of tracks) {
-      const isMuted = track.id === 'master'
-        ? (commit ? Boolean(track.muted) : track.muted || (solo && !track.solo))
-        : (commit ? false : track.muted || (solo && !track.solo));
-      if (isMuted) continue;
-      if (track.id === 'master' && isRangeCoveredByIntervals(mutedMasterRanges, startTime, duration)) {
-        continue;
+    // Offload engine.wasm + WCLAP offline bounces to dedicated `worker/bounce.ts` whenever
+    // Web Workers are available (only sample-accurate per-chunk MPE `event_push_note` runs direct).
+    const useWorkerBounce =
+      typeof Worker !== 'undefined' &&
+      typeof window !== 'undefined' &&
+      !hasActiveMpeNotes;
+
+    const tapeClips: OfflineBounceClip[] = [];
+    const tapeCommands: OfflineBounceCommand[] = [];
+    const tapeWclapSlots: OfflineBounceWclapSlot[] = [];
+    const tapePitchBlobs: OfflineBouncePitchBlobSlot[] = [];
+    const tapeReverbIrs: OfflineBounceReverbIrSlot[] = [];
+    const workerClapSlotsByTrack = new Map<string, OfflineBounceWclapSlot[]>();
+    const tapeTransfers: Transferable[] = [];
+
+    // Load any needed WCLAP binaries up front before starting synchronous WASM chunk rendering
+    const clapSlots = new Map<string, ClapOfflineInstance>();
+    let offlineWasm: OfflineEngineWasm | null = null;
+    const wasm = useWorkerBounce
+      ? createOfflineTapeRecorder(tapeCommands)
+      : await instantiateOfflineEngine((tId, sId, frames) => {
+          const clap = clapSlots.get(`${tId}:${sId}`);
+          if (!clap || !offlineWasm || frames <= 0) return 0;
+          const buf = offlineWasm.memory.buffer;
+          if (
+            typeof offlineWasm.get_ext_param_count === 'function' &&
+            typeof offlineWasm.get_ext_param_ids_ptr === 'function' &&
+            typeof offlineWasm.get_ext_param_vals_ptr === 'function' &&
+            typeof offlineWasm.get_ext_param_offsets_ptr === 'function'
+          ) {
+            const pc = offlineWasm.get_ext_param_count() >>> 0;
+            if (pc > 0) {
+              const limit = Math.min(pc, MAX_CLAP_EVENTS);
+              const ids = new Uint32Array(buf, offlineWasm.get_ext_param_ids_ptr() >>> 0, limit);
+              const vals = new Float64Array(buf, offlineWasm.get_ext_param_vals_ptr() >>> 0, limit);
+              const offs = new Uint32Array(buf, offlineWasm.get_ext_param_offsets_ptr() >>> 0, limit);
+              const kinds =
+                typeof offlineWasm.get_ext_param_kinds_ptr === 'function'
+                  ? new Uint8Array(buf, offlineWasm.get_ext_param_kinds_ptr() >>> 0, limit)
+                  : null;
+              for (let i = 0; i < limit; i++) {
+                clap.queueParamAt(ids[i], vals[i], offs[i], kinds ? kinds[i] : 0);
+              }
+            }
+          }
+          if (
+            !clap.hasScheduledNotes &&
+            typeof offlineWasm.get_ext_note_count === 'function' &&
+            typeof offlineWasm.get_ext_notes_ptr === 'function'
+          ) {
+            const nc = offlineWasm.get_ext_note_count() >>> 0;
+            if (nc > 0) {
+              const limit = Math.min(nc, MAX_CLAP_EVENTS);
+              const notes = new Float32Array(buf, offlineWasm.get_ext_notes_ptr() >>> 0, limit * 8);
+              for (let i = 0; i < limit; i++) {
+                const base = i * 8;
+                const pitch = notes[base + 0] | 0;
+                const vel = notes[base + 1];
+                const isOn = notes[base + 2] | 0;
+                const offset = notes[base + 3] >>> 0;
+                const chan = notes[base + 4] | 0;
+                const bend = notes[base + 5];
+                const slide = notes[base + 6];
+                const pressure = notes[base + 7];
+                if (isOn === 2) {
+                  clap.queueRawNote(4, pitch, bend, chan, offset, 2);
+                  clap.queueRawNote(4, pitch, slide, chan, offset, 5);
+                  clap.queueRawNote(4, pitch, pressure, chan, offset, 6);
+                } else if (isOn === 3) {
+                  if (pitch === 255) {
+                    clap.queueRawNote(2, -1, 0, -1, offset, 0, -1);
+                  } else {
+                    clap.queueRawNote(2, pitch, 0, chan, offset);
+                  }
+                } else if (isOn === 4) {
+                  clap.queueRawNote(4, pitch, vel, chan, offset, bend | 0);
+                } else {
+                  const kind = isOn === 0 ? 1 : 0;
+                  clap.queueRawNote(kind, pitch, vel, chan, offset);
+                  if (isOn === 1 && bend !== 0) {
+                    clap.queueRawNote(4, pitch, bend, chan, offset, 2);
+                  }
+                }
+              }
+            }
+          }
+          const inL = new Float32Array(buf, offlineWasm.get_ext_in_left_ptr() >>> 0, frames);
+          const inR = new Float32Array(buf, offlineWasm.get_ext_in_right_ptr() >>> 0, frames);
+          const outL = new Float32Array(buf, offlineWasm.get_ext_out_left_ptr() >>> 0, frames);
+          const outR = new Float32Array(buf, offlineWasm.get_ext_out_right_ptr() >>> 0, frames);
+          const hasSc =
+            typeof offlineWasm.get_ext_has_sc === 'function' &&
+            typeof offlineWasm.get_ext_sc_left_ptr === 'function' &&
+            typeof offlineWasm.get_ext_sc_right_ptr === 'function' &&
+            offlineWasm.get_ext_has_sc() !== 0;
+          const scL = hasSc
+            ? new Float32Array(buf, offlineWasm.get_ext_sc_left_ptr!() >>> 0, frames)
+            : null;
+          const scR = hasSc
+            ? new Float32Array(buf, offlineWasm.get_ext_sc_right_ptr!() >>> 0, frames)
+            : null;
+          return clap.processBlock(inL, inR, outL, outR, frames, scL, scR) ? 1 : 0;
+        });
+    offlineWasm = wasm;
+
+    try {
+      wasm.engine_init(sampleRate);
+      wasm.engine_set_render_quality?.(options?.renderQualityOffline === false ? 0 : 1);
+      wasm.engine_set_dim_solo?.(dimSolo ? 1 : 0);
+      wasm.transport_set_bpm(bpm);
+      wasm.transport_set_time_sig(Math.max(1, Math.round(timeSigNum)), Math.max(1, Math.round(timeSigDen)));
+      if (Array.isArray(state.tempoMap) && state.tempoMap.length > 0) {
+        wasm.tempo_clear?.();
+        for (const node of state.tempoMap) {
+          wasm.tempo_add_node?.(
+            Math.max(0, Number(node.beat) || 0),
+            Math.max(20, Math.min(360, Number(node.bpm) || bpm)),
+            Number(node.curve) || 0,
+          );
+        }
       }
-
-      const vol = track.mixer?.volume ?? track.volume ?? 1.0;
-      const pan = Math.max(-1, Math.min(1, track.mixer?.pan ?? track.pan ?? 0));
-      const panAngle = ((pan + 1) * Math.PI) / 4;
-      let makeup = 1.0;
+      if (Array.isArray(state.meterMap) && state.meterMap.length > 0) {
+        wasm.meter_clear?.();
+        for (const node of state.meterMap) {
+          wasm.meter_add_node?.(
+            Math.max(0, Math.round(node.bar || 0)),
+            Math.max(1, Math.round(node.num || timeSigNum)),
+            Math.max(1, Math.round(node.den || timeSigDen)),
+          );
+        }
+      }
+      if (Array.isArray(state.vcaGroups)) {
+        for (const vca of state.vcaGroups) {
+          const idx = Math.max(0, Math.min(15, Math.round(vca.index)));
+          wasm.vca_set_gain?.(idx, Math.max(0, Math.min(2, Number.isFinite(vca.gain) ? vca.gain : 1)));
+          wasm.vca_set_mute?.(idx, vca.muted ? 1 : 0);
+        }
+      }
       if (
-        track.activeTakeId &&
-        track.id === track.activeTakeId &&
-        !track.id.startsWith('paste-') &&
-        masterRefBuf &&
-        track.clips[0]
+        options?.ditherBits !== undefined ||
+        options?.ditherShape !== undefined ||
+        (options?.maxTailSec !== undefined && options.maxTailSec > 0)
       ) {
-        const takeBuf = buffers.get(track.clips[0].url);
-        makeup = computeMakeupGain(
-          takeBuf,
-          masterRefBuf,
-          track.clips[0].startTime,
-          track.clips[0].offset,
-          track.clips[0].duration,
+        const shapeCode =
+          options.ditherShape !== undefined ? (DITHER_SHAPE_MAP[options.ditherShape] ?? 0) : 0;
+        wasm.bounce_set_dither?.(
+          options.ditherBits ?? (commit ? 24 : 16),
+          shapeCode,
+          Math.max(0, options.maxTailSec ?? 0),
         );
       }
 
-      const gainL = vol * makeup * Math.cos(panAngle) * Math.SQRT2;
-      const gainR = vol * makeup * Math.sin(panAngle) * Math.SQRT2;
+      // Map track string IDs -> WASM numeric IDs ('master' -> 0, others -> 1..N)
+      const trackNumIds = new Map<string, number>([['master', 0]]);
+      let nextTrackNum = 1;
+      const getNumTrackId = (id: string): number => {
+        const hit = trackNumIds.get(id);
+        if (hit !== undefined) return hit;
+        const assigned = nextTrackNum++;
+        trackNumIds.set(id, assigned);
+        wasm.track_create(assigned);
+        return assigned;
+      };
+      for (const track of requestedTracks) {
+        getNumTrackId(track.id);
+      }
 
-      const extendClips = track.id === 'master' ? getExtendClips(state, trackIdSet) : [];
-      const masterSegs =
-        track.id === 'master' && extendClips.length > 0
-          ? masterArrangement(state.duration, extendClips).segments
-          : null;
-
-      if (masterSegs && masterSegs.length > 1 && track.clips[0]) {
-        const clip = track.clips[0];
-        const rawBuf = buffers.get(clip.url);
-        if (!rawBuf) continue;
-        const ownSculpt =
-          clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
-            ? clip.sculpt
-            : track.sculpt && !isIdentityWaveSculpt(track.sculpt)
-              ? track.sculpt
-              : undefined;
-        const clipSculpt = composeWaveSculpts(ownSculpt, composedSectionSculpt);
-        const effBuf =
-          clipSculpt && !isIdentityWaveSculpt(clipSculpt)
-            ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
-            : rawBuf;
-        for (const seg of masterSegs) {
-          sumClipBuffer(effBuf, seg.startTime, seg.offset, seg.duration, gainL, gainR, true);
+      if (!bypassFx) {
+        let auxANum = auxTracks.auxA && trackNumIds.has(auxTracks.auxA) ? trackNumIds.get(auxTracks.auxA)! : -1;
+        let auxBNum = auxTracks.auxB && trackNumIds.has(auxTracks.auxB) ? trackNumIds.get(auxTracks.auxB)! : -1;
+        if (state.auxReturns) {
+          if (auxANum < 0) auxANum = getNumTrackId('__aux_a__');
+          if (auxBNum < 0) auxBNum = getNumTrackId('__aux_b__');
         }
-      } else {
-        const masterSculpt = getTrackOwnSculpt(masterTrackForRef);
-        for (const clip of track.clips) {
-          const rawBuf = buffers.get(clip.url);
-          if (!rawBuf) continue;
-          const ownSculpt =
-            clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
-              ? clip.sculpt
-              : track.sculpt && !isIdentityWaveSculpt(track.sculpt)
-                ? track.sculpt
-                : undefined;
-          const clipSculpt =
-            track.id === 'master'
-              ? composeWaveSculpts(ownSculpt, composedSectionSculpt)
-              : composeWaveSculpts(masterSculpt, ownSculpt);
-          const effBuf =
-            clipSculpt && !isIdentityWaveSculpt(clipSculpt)
-              ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
-              : rawBuf;
-          sumClipBuffer(effBuf, clip.startTime, clip.offset, clip.duration, gainL, gainR, track.id === 'master');
+        wasm.aux_assign(auxANum, auxBNum);
+        if (state.auxBuses) {
+          for (const [idxStr, auxTrackId] of Object.entries(state.auxBuses)) {
+            const auxIdx = Number(idxStr);
+            if (!Number.isFinite(auxIdx) || auxIdx < 2 || auxIdx >= 16 || !auxTrackId) continue;
+            const auxNum = trackNumIds.get(auxTrackId);
+            if (auxNum !== undefined) {
+              wasm.aux_set_bus?.(Math.round(auxIdx), auxNum);
+            }
+          }
         }
       }
-    }
 
-    // Flush denormals and downcast 64-bit summing bus to f32 output
-    const outL = new Float32Array(outFrames);
-    const outR = new Float32Array(outFrames);
-    let hasAudible = false;
-    for (let i = 0; i < outFrames; i++) {
-      const l = Math.abs(mixL[i]) < 1e-24 ? 0 : mixL[i];
-      const r = Math.abs(mixR[i]) < 1e-24 ? 0 : mixR[i];
-      outL[i] = commit ? l : Math.max(-1, Math.min(1, l));
-      outR[i] = commit ? r : Math.max(-1, Math.min(1, r));
-      if (outL[i] !== 0 || outR[i] !== 0) hasAudible = true;
-    }
+      let nextClipId = 1;
+      let nextSlotId = 1;
+      const deviceSlotMap = new Map<string, number>();
+      const getSlotId = (trackId: string, deviceId: string): number => {
+        const k = `${trackId}:${deviceId}`;
+        const hit = deviceSlotMap.get(k);
+        if (hit !== undefined) return hit;
+        const assigned = nextSlotId++;
+        deviceSlotMap.set(k, assigned);
+        return assigned;
+      };
 
-    if (!hasAudible) {
-      throw new Error('Selected reference lanes contain no audible sound');
+      const uploadedClipIds = new Map<string, number>();
+      const firstUploadedClipIdByTrack = new Map<string, number>();
+      const uploadedClipIdByTrackClip = new Map<string, number>();
+      const recordUploadedClip = (trackId: string, clipId: string, wasmClipId: number): number => {
+        if (!firstUploadedClipIdByTrack.has(trackId)) {
+          firstUploadedClipIdByTrack.set(trackId, wasmClipId);
+        }
+        uploadedClipIdByTrackClip.set(`${trackId}:${clipId}`, wasmClipId);
+        return wasmClipId;
+      };
+      const ensureUploadedClip = (key: string, buf: AudioBuffer): number => {
+        const existing = uploadedClipIds.get(key);
+        if (existing !== undefined) return existing;
+        const cid = nextClipId++;
+        if (useWorkerBounce) {
+          const left = new Float32Array(buf.getChannelData(0));
+          const right =
+            buf.numberOfChannels > 1 ? new Float32Array(buf.getChannelData(1)) : new Float32Array(left);
+          tapeClips.push({
+            clipId: cid,
+            sampleRate: buf.sampleRate || 48000,
+            left,
+            right,
+          });
+          tapeTransfers.push(left.buffer, right.buffer);
+        } else {
+          uploadBufferToOfflineClip(wasm, cid, buf);
+        }
+        uploadedClipIds.set(key, cid);
+        return cid;
+      };
+
+      // Lazy shelf fetch only if any active track mounts a WCLAP device not already in wclapHost
+      let shelfPromise: ReturnType<typeof fetchPluginShelf> | null = null;
+      const resolveWclapMeta = async (
+        dev: Device,
+      ): Promise<{ bytes: ArrayBuffer; category?: string } | null> => {
+        const liveInst = wclapHost.getInstance(dev.id);
+        if (liveInst?.manifest.wasmBytes) {
+          return { bytes: liveInst.manifest.wasmBytes.slice(0), category: liveInst.manifest.category };
+        }
+        if (liveInst?.manifest.moduleWasmUrl) {
+          return {
+            bytes: await fetchPluginWasmBytes(liveInst.manifest.moduleWasmUrl),
+            category: liveInst.manifest.category,
+          };
+        }
+        if (!dev.pluginId) return null;
+        if (!shelfPromise) shelfPromise = fetchPluginShelf();
+        const shelf = await shelfPromise;
+        const manifest = shelf.find((m) => m.id === dev.pluginId);
+        if (!manifest) return null;
+        if (manifest.wasmBytes) {
+          return { bytes: manifest.wasmBytes.slice(0), category: manifest.category };
+        }
+        if (manifest.moduleWasmUrl) {
+          return {
+            bytes: await fetchPluginWasmBytes(manifest.moduleWasmUrl),
+            category: manifest.category,
+          };
+        }
+        return null;
+      };
+
+      const masterSculpt = bypassFx ? undefined : getTrackOwnSculpt(masterTrackForRef);
+      const trackById = new Map(requestedTracks.map((t) => [t.id, t]));
+      const masterExplicitMuted = Boolean(masterTrackForRef?.muted || masterTrackForRef?.mixer?.muted);
+      const masterEffectiveSolo = effectiveSoloIds.has('master');
+      const masterBusMuted = applyMasterBus && masterExplicitMuted && !masterEffectiveSolo;
+      const hasExtraAuxSolo = !bypassFx && !commit && soloedExtraAuxIds.size > 0;
+
+      // Single-source audibility, Group Bus Solo (bidirectional), Aux 3–16 Return Solo, DIM SOLO (-12 dB), and Master Mute evaluation
+      const resolveTrackRenderMix = (
+        track: DAWTrack,
+      ): { audible: boolean; gainScale: number; wasmSolo: boolean } => {
+        if (track.id === 'master' && !includeMasterClip) {
+          return { audible: false, gainScale: 1.0, wasmSolo: false };
+        }
+        const explicitMuted = Boolean(track.mixer?.muted ?? track.muted) || track.mounted === false;
+        const isDirectSolo = directSoloIds.has(track.id);
+        const isEffectiveSolo = effectiveSoloIds.has(track.id);
+        const isExplicitlyMuted = explicitMuted && !isDirectSolo && !ancestorBusOfSoloIds.has(track.id);
+        const isSoloSafe = Boolean(track.bus?.soloSafe);
+        const isAuxFeed = hasExtraAuxSolo && auxFeedIds.has(track.id) && !isExplicitlyMuted && !isEffectiveSolo;
+        const wasmSolo = hasExtraAuxSolo && track.id !== 'master' && isEffectiveSolo && !isExplicitlyMuted;
+
+        if (!requestedIdSet.has(track.id)) {
+          // Routing dependency (bus / aux / sidechain / feeder / child of a soloed bus)
+          if (isExplicitlyMuted) return { audible: false, gainScale: 1.0, wasmSolo: false };
+          if (isAuxFeed) return { audible: true, gainScale: 1.0, wasmSolo: false };
+          if (isSoloSafe) return { audible: true, gainScale: 1.0, wasmSolo };
+          if (solo && !isEffectiveSolo) {
+            if (!dimSolo) return { audible: false, gainScale: 1.0, wasmSolo: false };
+            const ancestorDimmed = !bypassFx && hasDimmedAncestorBus(track.id, trackById, effectiveSoloIds);
+            return {
+              audible: true,
+              gainScale: hasExtraAuxSolo || ancestorDimmed ? 1.0 : DIM_SOLO_GAIN,
+              wasmSolo: false,
+            };
+          }
+          return { audible: true, gainScale: 1.0, wasmSolo };
+        }
+        if (commit) {
+          return { audible: track.id === 'master' ? !explicitMuted : true, gainScale: 1.0, wasmSolo: false };
+        }
+        if (isExplicitlyMuted) {
+          return { audible: false, gainScale: 1.0, wasmSolo: false };
+        }
+        if (isAuxFeed) {
+          return { audible: true, gainScale: 1.0, wasmSolo: false };
+        }
+        if (isSoloSafe) {
+          return { audible: true, gainScale: 1.0, wasmSolo };
+        }
+        if (solo && !isEffectiveSolo) {
+          if (dimSolo) {
+            const ancestorDimmed = !bypassFx && hasDimmedAncestorBus(track.id, trackById, effectiveSoloIds);
+            return {
+              audible: true,
+              gainScale: hasExtraAuxSolo || ancestorDimmed ? 1.0 : DIM_SOLO_GAIN,
+              wasmSolo: false,
+            };
+          }
+          return { audible: false, gainScale: 1.0, wasmSolo: false };
+        }
+        return { audible: true, gainScale: 1.0, wasmSolo };
+      };
+
+      const hasAudibleNonMaster = requestedTracks.some(
+        (t) => t.id !== 'master' && resolveTrackRenderMix(t).audible,
+      );
+      interface OfflineMpeEvent {
+        sample: number;
+        trackNumId: number;
+        midi: number;
+        velocity: number;
+        isOn: number;
+        channel: number;
+        pitchBend: number;
+        slide: number;
+        pressure: number;
+      }
+      const offlineMpeEvents: OfflineMpeEvent[] = [];
+      let nextMpeChannel = 1;
+      const mountedInstruments = new Map<string, Set<'synth' | 'drums' | 'sampler'>>();
+      const markInstrument = (trackId: string, kind: 'synth' | 'drums' | 'sampler') => {
+        let set = mountedInstruments.get(trackId);
+        if (!set) {
+          set = new Set();
+          mountedInstruments.set(trackId, set);
+        }
+        set.add(kind);
+      };
+
+      let hrirBytesPromise: Promise<Uint8Array> | null = null;
+      const getVerifiedHrirBytes = (): Promise<Uint8Array> => {
+        if (!hrirBytesPromise) {
+          hrirBytesPromise = fetchHrirBytes();
+        }
+        return hrirBytesPromise;
+      };
+      const weightBytesPromises = new Map<'amp' | 'denoise', Promise<Uint8Array>>();
+      const getVerifiedWeightBytes = (assetKey: 'amp' | 'denoise'): Promise<Uint8Array> => {
+        let p = weightBytesPromises.get(assetKey);
+        if (!p) {
+          p = fetchShelfAssetBytes(assetKey);
+          weightBytesPromises.set(assetKey, p);
+        }
+        return p;
+      };
+
+      const trackClapInsts = new Map<string, ClapOfflineInstance[]>();
+      const mountOfflineWclap = async (
+        trackId: string,
+        numId: number,
+        slotId: number,
+        dev: Device,
+        insertIndex = -1,
+      ): Promise<void> => {
+        const meta = await resolveWclapMeta(dev);
+        if (!meta) return;
+        const { bytes, category } = meta;
+        const hrirBytes = dev.pluginId === ORBIT_PLUGIN_ID ? await getVerifiedHrirBytes() : null;
+        const weightKey = resolvePluginWeightAssetKey(dev.pluginId);
+        const weightsBytes = weightKey ? await getVerifiedWeightBytes(weightKey) : null;
+        const stateBase64 = dev.stateBase64 ?? wclapHost.getInstanceState(dev.id);
+        const numericParams: Array<{ id: number; value: number }> = [];
+        for (const [pk, pv] of Object.entries(dev.params ?? {})) {
+          if (pk.length === 0) continue;
+          let allDigits = true;
+          for (let ci = 0; ci < pk.length; ci++) {
+            const cc = pk.charCodeAt(ci);
+            if (cc < 48 || cc > 57) {
+              allDigits = false;
+              break;
+            }
+          }
+          if (!allDigits) continue;
+          const pid = Number(pk);
+          if (Number.isFinite(pid) && typeof pv === 'number' && Number.isFinite(pv)) {
+            numericParams.push({ id: pid, value: pv });
+          }
+        }
+        const wrapEncoded = encodeDeviceParams('wclap', dev.params ?? {});
+
+        if (useWorkerBounce) {
+          const wasmBytes = new Uint8Array(bytes.slice(0));
+          const hrirCopy = hrirBytes ? new Uint8Array(hrirBytes) : undefined;
+          const weightsCopy = weightsBytes ? new Uint8Array(weightsBytes) : undefined;
+          const slot: OfflineBounceWclapSlot = {
+            trackNumId: numId,
+            slotId,
+            ...(dev.pluginId ? { pluginId: dev.pluginId } : {}),
+            ...(category ? { category } : {}),
+            wasmBytes,
+            ...(hrirCopy ? { hrirBytes: hrirCopy } : {}),
+            ...(weightsCopy ? { weightsBytes: weightsCopy } : {}),
+            ...(stateBase64 ? { stateBase64 } : {}),
+            ...(numericParams.length > 0 ? { params: numericParams } : {}),
+            notes: [],
+          };
+          tapeWclapSlots.push(slot);
+          tapeTransfers.push(wasmBytes.buffer);
+          if (hrirCopy) tapeTransfers.push(hrirCopy.buffer);
+          if (weightsCopy) tapeTransfers.push(weightsCopy.buffer);
+          const wList = workerClapSlotsByTrack.get(trackId) ?? [];
+          wList.push(slot);
+          workerClapSlotsByTrack.set(trackId, wList);
+
+          wasm.device_add(numId, slotId, DEVICE_KIND_TO_RUST.wclap, insertIndex);
+          wasm.device_set_bypass(numId, slotId, 0);
+          wasm.device_set_param(numId, slotId, 0, wrapEncoded[0] ?? 1.0);
+          wasm.device_set_param(numId, slotId, 1, wrapEncoded[1] ?? 0.0);
+          wasm.device_set_param(numId, slotId, 2, 0);
+          wasm.device_set_param(numId, slotId, 3, 1.0);
+          return;
+        }
+
+        const { instance: clapMod } = await WebAssembly.instantiate(
+          bytes,
+          createSandboxedWasiImports(),
+        );
+        const clapInst = new ClapOfflineInstance(
+          clapMod,
+          sampleRate,
+          bpm,
+          timeSigNum,
+          timeSigDen,
+          safeStart,
+        );
+        if (clapInst.requiresHrir) {
+          const verifiedHrir = hrirBytes ?? (await getVerifiedHrirBytes());
+          if (!clapInst.loadHrirBytes(verifiedHrir)) {
+            clapInst.destroy();
+            throw new Error(`Failed to load binaural HRIR asset for ${dev.pluginId ?? dev.id}`);
+          }
+        }
+        if (clapInst.requiresWeights) {
+          const fallbackKey = weightKey ?? resolvePluginWeightAssetKey(clapInst.pluginId);
+          const verifiedWeights =
+            weightsBytes ?? (fallbackKey ? await getVerifiedWeightBytes(fallbackKey) : null);
+          if (!verifiedWeights || !clapInst.loadWeightsBytes(verifiedWeights)) {
+            clapInst.destroy();
+            throw new Error(`Failed to load neural weights asset for ${dev.pluginId ?? dev.id}`);
+          }
+        }
+        if (stateBase64) {
+          clapInst.loadState(stateBase64);
+        }
+        for (const p of numericParams) {
+          clapInst.queueParam(p.id, p.value);
+        }
+        clapSlots.set(`${numId}:${slotId}`, clapInst);
+        const list = trackClapInsts.get(trackId) ?? [];
+        list.push(clapInst);
+        trackClapInsts.set(trackId, list);
+
+        wasm.device_add(numId, slotId, DEVICE_KIND_TO_RUST.wclap, insertIndex);
+        wasm.device_set_bypass(numId, slotId, 0);
+        // Set ONLY canonical External wrapper params (0=mix, 1=output_db, 2=latency, 3=active);
+        // NEVER leak numeric CLAP param IDs ('0'..'N') into the Rust External wrapper!
+        wasm.device_set_param(numId, slotId, 0, wrapEncoded[0] ?? 1.0);
+        wasm.device_set_param(numId, slotId, 1, wrapEncoded[1] ?? 0.0);
+        wasm.device_set_param(numId, slotId, 2, clapInst.latencySamples);
+        wasm.device_set_param(numId, slotId, 3, 1.0);
+        if (clapInst.tailSamples > 0) {
+          wasm.external_set_tail?.(numId, slotId, clapInst.tailSamples);
+        }
+      };
+
+      // 1. Configure mixer strips, clips, instruments, FX devices, WCLAPs, and spatial per track
+      for (const track of requestedTracks) {
+        const numId = getNumTrackId(track.id);
+        const { audible, gainScale, wasmSolo } = resolveTrackRenderMix(track);
+        const isMaster = track.id === 'master';
+
+        const vol = track.mixer?.volume ?? track.volume ?? 1.0;
+        const pan = Math.max(-1, Math.min(1, track.mixer?.pan ?? track.pan ?? 0));
+        let makeup = 1.0;
+        if (
+          track.activeTakeId &&
+          track.id === track.activeTakeId &&
+          !track.id.startsWith('paste-') &&
+          masterRefBuf &&
+          track.clips[0]
+        ) {
+          const takeBuf = buffers.get(track.clips[0].url || `${track.id}:${track.clips[0].id}`);
+          makeup = computeMakeupGain(
+            takeBuf,
+            masterRefBuf,
+            track.clips[0].startTime,
+            track.clips[0].offset,
+            track.clips[0].duration,
+          );
+        }
+        if (isMaster) {
+          // Attenuate Master's own clip by -12 dB during DIM SOLO while keeping Track 0 summing bus at unity for soloed children
+          makeup *= gainScale;
+        }
+
+        const bus = { ...DEFAULT_BUS, ...(track.bus ?? {}) };
+        const outBusNum =
+          !bypassFx && bus.outBus && bus.outBus !== 'master' && trackNumIds.has(bus.outBus)
+            ? trackNumIds.get(bus.outBus)!
+            : 0;
+        const scNum =
+          !bypassFx &&
+          bus.sidechainSource &&
+          bus.sidechainSource !== 'none' &&
+          trackNumIds.has(bus.sidechainSource)
+            ? trackNumIds.get(bus.sidechainSource)!
+            : -1;
+
+        const stripMute = isMaster
+          ? masterBusMuted || !(audible || hasAudibleNonMaster)
+          : !audible;
+        const effectiveVol = isMaster
+          ? stripMute
+            ? 0
+            : applyMasterBus
+              ? vol
+              : 1.0
+          : vol * gainScale;
+        const effectiveMono = !bypassFx && (bus.mono || (isMaster && Boolean(state.monoMaster)));
+        const masterWidth = bypassFx ? 1.0 : effectiveMono ? 0.0 : bus.width;
+
+        wasm.track_set_mixer(
+          numId,
+          effectiveVol,
+          isMaster && !applyMasterBus ? 0.0 : pan,
+          bypassFx || (isMaster && !applyMasterBus) ? 0 : bus.trimDb,
+          bypassFx || (isMaster && !applyMasterBus) ? 0 : bus.hpfHz,
+          masterWidth,
+          !bypassFx && (!isMaster || applyMasterBus) && bus.polarity ? 1 : 0,
+          effectiveMono ? 1 : 0,
+          stripMute ? 1 : 0,
+          wasmSolo ? 1 : 0,
+          !bypassFx && (!isMaster || applyMasterBus) && bus.dim ? 1 : 0,
+          bypassFx ? 0 : bus.sendA,
+          bypassFx ? 0 : bus.sendB,
+          outBusNum,
+          scNum,
+        );
+        if (bus.soloSafe) {
+          wasm.track_set_solo_safe?.(numId, 1);
+        }
+        if (typeof bus.vcaIndex === 'number' && bus.vcaIndex >= 0) {
+          wasm.track_set_vca?.(numId, bus.vcaIndex);
+        }
+        if (!bypassFx && Array.isArray(bus.sends)) {
+          for (const send of bus.sends) {
+            wasm.track_set_send?.(
+              numId,
+              Math.max(0, Math.min(15, Math.round(send.auxIdx))),
+              Math.max(0, Math.min(2, Number(send.gain) || 0)),
+              Math.max(-1, Math.min(1, Number(send.pan) || 0)),
+              send.tap ? (SEND_TAP_MAP[send.tap] ?? 2) : 2,
+              send.followPan !== false ? 1 : 0,
+              send.muted ? 1 : 0,
+            );
+          }
+        }
+
+        // Place clips if audible (for master, only when master clip was explicitly requested & unmuted)
+        if (
+          audible &&
+          !(isMaster && (!includeMasterClip || masterBusMuted)) &&
+          !(isMaster && isRangeCoveredByIntervals(mutedMasterRanges, safeStart, duration))
+        ) {
+          const extendClips = isMaster ? getExtendClips(state, requestedIdSet) : [];
+          const masterSegs =
+            isMaster && extendClips.length > 0
+              ? masterArrangement(state.duration, extendClips).segments
+              : null;
+
+          const placementsToAdd: Array<{ clipId: number; placement: ClipPlacement }> = [];
+
+          if (masterSegs && masterSegs.length > 1 && track.clips[0]) {
+            const clip = track.clips[0];
+            const bufKey = clip.url || `${track.id}:${clip.id}`;
+            const rawBuf = buffers.get(bufKey);
+            if (rawBuf) {
+              const ownSculpt = bypassFx
+                ? undefined
+                : clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
+                  ? clip.sculpt
+                  : track.sculpt && !isIdentityWaveSculpt(track.sculpt)
+                    ? track.sculpt
+                    : undefined;
+              const clipSculpt = bypassFx ? undefined : composeWaveSculpts(ownSculpt, composedSectionSculpt);
+              const sculptedBuf =
+                clipSculpt && !isIdentityWaveSculpt(clipSculpt)
+                  ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
+                  : rawBuf;
+              const isReversed = Boolean(clip.reversed);
+              const effBuf = isReversed ? reverseAudioBuffer(sculptedBuf) : sculptedBuf;
+              const wasmClipId = recordUploadedClip(
+                track.id,
+                clip.id,
+                ensureUploadedClip(
+                  `${track.id}:${clip.id}:${clipSculpt ? 'sculpt' : 'raw'}:${isReversed ? 'rev' : 'fwd'}`,
+                  effBuf,
+                ),
+              );
+              for (const seg of masterSegs) {
+                const effOff = isReversed
+                  ? computeReversedOffset(effBuf.duration, seg.offset, seg.duration)
+                  : resolveOffset(effBuf.duration, seg.offset);
+                const segShiftSec = Math.max(0, seg.offset - (clip.offset || 0));
+                const shiftedEnv =
+                  clip.gainEnvelope && clip.gainEnvelope.length > 0
+                    ? shiftGainEnvelopeForSegment(clip.gainEnvelope, segShiftSec)
+                    : undefined;
+                const segPlacements = subtractRegionsFromPlacement(
+                  {
+                    clipKey: `${wasmClipId}`,
+                    clipId: clip.id,
+                    startSec: seg.startTime,
+                    offsetSec: effOff,
+                    durationSec: seg.duration,
+                    fadeInSec: clip.fadeIn ?? 0,
+                    fadeOutSec: clip.fadeOut ?? 0,
+                    fadeCurve: clip.fadeCurve,
+                    fadeInShape: clip.fadeInShape,
+                    fadeInBend: clip.fadeInBend,
+                    fadeOutShape: clip.fadeOutShape,
+                    fadeOutBend: clip.fadeOutBend,
+                    gain: makeup,
+                    gainDb: clip.gainDb,
+                    pan: clip.pan,
+                    warpMarkers: clip.warpMarkers,
+                    anchors: clip.anchors,
+                    ...(segShiftSec > 1e-6 ? { envShiftSec: segShiftSec } : {}),
+                    ...(shiftedEnv && shiftedEnv.length > 0 ? { gainEnvelope: shiftedEnv } : {}),
+                    ...(clip.devices && clip.devices.length > 0 ? { devices: clip.devices } : {}),
+                  },
+                  mutedMasterRanges,
+                );
+                for (const sp of segPlacements) {
+                  placementsToAdd.push({ clipId: wasmClipId, placement: sp });
+                }
+              }
+            }
+          } else {
+            for (const clip of track.clips) {
+              if (clip.muted) continue;
+              const bufKey = clip.url || `${track.id}:${clip.id}`;
+              const rawBuf = buffers.get(bufKey);
+              if (!rawBuf) continue;
+              const ownSculpt = bypassFx
+                ? undefined
+                : clip.sculpt && !isIdentityWaveSculpt(clip.sculpt)
+                  ? clip.sculpt
+                  : track.sculpt && !isIdentityWaveSculpt(track.sculpt)
+                    ? track.sculpt
+                    : undefined;
+              const clipSculpt = bypassFx
+                ? undefined
+                : isMaster
+                  ? composeWaveSculpts(ownSculpt, composedSectionSculpt)
+                  : composeWaveSculpts(masterSculpt, ownSculpt);
+              const sculptedBuf =
+                clipSculpt && !isIdentityWaveSculpt(clipSculpt)
+                  ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
+                  : rawBuf;
+              const isReversed = Boolean(clip.reversed);
+              const effBuf = isReversed ? reverseAudioBuffer(sculptedBuf) : sculptedBuf;
+              const wasmClipId = recordUploadedClip(
+                track.id,
+                clip.id,
+                ensureUploadedClip(
+                  `${track.id}:${clip.id}:${clipSculpt ? 'sculpt' : 'raw'}:${isReversed ? 'rev' : 'fwd'}`,
+                  effBuf,
+                ),
+              );
+              const baseOff = resolveOffset(effBuf.duration, clip.offset || 0);
+              const effDur = Math.max(0.01, clip.duration || Math.max(0.01, effBuf.duration - baseOff));
+              const effOff = isReversed
+                ? computeReversedOffset(effBuf.duration, clip.offset || 0, effDur)
+                : baseOff;
+              const autoXfades = computeAutoCrossfades(track.clips);
+              const autoFi = autoXfades.reduce(
+                (m, x) => (x.rightClipId === clip.id ? Math.max(m, x.durationSec) : m),
+                0,
+              );
+              const autoFo = autoXfades.reduce(
+                (m, x) => (x.leftClipId === clip.id ? Math.max(m, x.durationSec) : m),
+                0,
+              );
+              const fadeInSec = (clip.fadeIn ?? 0) > 0 ? (clip.fadeIn ?? 0) : autoFi;
+              const fadeOutSec = (clip.fadeOut ?? 0) > 0 ? (clip.fadeOut ?? 0) : autoFo;
+              const basePl: ClipPlacement = {
+                clipKey: `${wasmClipId}`,
+                clipId: clip.id,
+                startSec: clip.startTime || 0,
+                offsetSec: effOff,
+                durationSec: effDur,
+                fadeInSec,
+                fadeOutSec,
+                fadeCurve: clip.fadeCurve ?? (autoFi > 0 || autoFo > 0 ? 'equalPower' : undefined),
+                fadeInShape: clip.fadeInShape,
+                fadeInBend: clip.fadeInBend,
+                fadeOutShape: clip.fadeOutShape,
+                fadeOutBend: clip.fadeOutBend,
+                gain: makeup,
+                gainDb: clip.gainDb,
+                pan: clip.pan,
+                warpMarkers: clip.warpMarkers,
+                anchors: clip.anchors,
+                ...(clip.gainEnvelope && clip.gainEnvelope.length > 0
+                  ? { gainEnvelope: shiftGainEnvelopeForSegment(clip.gainEnvelope, 0) }
+                  : {}),
+                ...(clip.devices && clip.devices.length > 0 ? { devices: clip.devices } : {}),
+              };
+              const finalPls =
+                isMaster && mutedMasterRanges.length > 0
+                  ? subtractRegionsFromPlacement(basePl, mutedMasterRanges)
+                  : [basePl];
+              for (const pl of finalPls) {
+                placementsToAdd.push({ clipId: wasmClipId, placement: pl });
+              }
+            }
+          }
+
+          for (const { clipId, placement } of placementsToAdd) {
+            const pIdx = wasm.track_add_placement(
+              numId,
+              clipId,
+              placement.startSec,
+              placement.offsetSec,
+              placement.durationSec,
+              placement.fadeInSec ?? 0,
+              placement.fadeOutSec ?? 0,
+              placement.gain ?? 1.0,
+            );
+            if (pIdx >= 0) {
+              if (
+                typeof wasm.clip_set_fades === 'function' &&
+                (placement.fadeCurve !== undefined || (placement.fadeInSec ?? 0) > 0 || (placement.fadeOutSec ?? 0) > 0)
+              ) {
+                wasm.clip_set_fades(
+                  numId,
+                  pIdx >>> 0,
+                  Math.max(0, Math.round((placement.fadeInSec ?? 0) * sampleRate)) >>> 0,
+                  Math.max(0, Math.round((placement.fadeOutSec ?? 0) * sampleRate)) >>> 0,
+                  placement.fadeCurve ? (FADE_CURVE_MAP[placement.fadeCurve] ?? 3) : 3,
+                );
+              }
+              if (
+                typeof wasm.clip_set_fade_curves === 'function' &&
+                (placement.fadeInShape !== undefined ||
+                  placement.fadeInBend !== undefined ||
+                  placement.fadeOutShape !== undefined ||
+                  placement.fadeOutBend !== undefined)
+              ) {
+                wasm.clip_set_fade_curves(
+                  numId,
+                  pIdx >>> 0,
+                  placement.fadeInShape ?? 0,
+                  placement.fadeInBend ?? 0,
+                  placement.fadeOutShape ?? 0,
+                  placement.fadeOutBend ?? 0,
+                );
+              }
+              if (
+                typeof wasm.clip_set_gain_pan === 'function' &&
+                (placement.gainDb !== undefined || placement.pan !== undefined)
+              ) {
+                wasm.clip_set_gain_pan(numId, pIdx >>> 0, placement.gainDb ?? 0, placement.pan ?? 0);
+              }
+              if (
+                typeof wasm.clip_clear_warp_markers === 'function' &&
+                typeof wasm.clip_add_warp_marker === 'function' &&
+                placement.warpMarkers &&
+                placement.warpMarkers.length > 0
+              ) {
+                wasm.clip_clear_warp_markers(numId, pIdx >>> 0);
+                for (const m of placement.warpMarkers) {
+                  wasm.clip_add_warp_marker(numId, pIdx >>> 0, m.timelineSec, m.sourceSec);
+                }
+              }
+              const srcClip = placement.clipId ? track.clips.find((c) => c.id === placement.clipId) : undefined;
+              const effectiveAnchors =
+                placement.anchors && placement.anchors.length > 0
+                  ? placement.anchors
+                  : srcClip?.anchors && srcClip.anchors.length > 0
+                    ? srcClip.anchors
+                    : undefined;
+              if (
+                typeof wasm.placement_add_anchor === 'function' &&
+                effectiveAnchors &&
+                effectiveAnchors.length > 0
+              ) {
+                for (const a of effectiveAnchors) {
+                  wasm.placement_add_anchor(
+                    numId,
+                    pIdx >>> 0,
+                    Math.max(0, Math.min(1, Number(a.position) || 0)),
+                    Math.max(0.004, Math.min(0.5, Number(a.radius) || 0.02)),
+                    Math.max(-24, Math.min(24, Number(a.gainDb) || 0)),
+                    Math.max(-0.25, Math.min(0.25, Number(a.timeShift) || 0)),
+                    Math.max(-1, Math.min(1, Number(a.bend) || 0)),
+                    Math.max(0, Math.min(1, Number(a.smash) || 0)),
+                    Math.max(0, Math.min(1, Number(a.smooth) || 0)),
+                    Math.max(0, Math.min(1, Number(a.sharpen) || 0)),
+                  );
+                }
+              }
+              const effectiveGainEnvelope = placement.gainEnvelope ?? srcClip?.gainEnvelope;
+              if (effectiveGainEnvelope && effectiveGainEnvelope.length > 0) {
+                wasm.placement_gain_clear?.(numId, pIdx >>> 0);
+                for (const pt of effectiveGainEnvelope) {
+                  wasm.placement_gain_add_point?.(
+                    numId,
+                    pIdx >>> 0,
+                    Math.max(0, pt.relSec),
+                    Math.max(-60, Math.min(24, pt.gainDb)),
+                    pt.curve ?? 0,
+                  );
+                }
+              }
+              const effectiveDevices = placement.devices ?? srcClip?.devices;
+              if (!bypassFx && effectiveDevices && effectiveDevices.length > 0) {
+                for (const cdev of effectiveDevices) {
+                  if (!cdev.enabled || cdev.bypassed) continue;
+                  const cKind = DEVICE_KIND_TO_RUST[cdev.kind];
+                  if (!cKind || cdev.kind === 'wclap') continue;
+                  const cSlot = getSlotId(`${track.id}:${placement.clipId ?? srcClip?.id ?? pIdx}`, cdev.id);
+                  wasm.placement_fx_add?.(numId, pIdx >>> 0, cSlot, cKind);
+                  const cEncoded = encodeDeviceParams(cdev.kind, cdev.params ?? {});
+                  for (const [pidStr, val] of Object.entries(cEncoded)) {
+                    wasm.placement_fx_set_param?.(numId, pIdx >>> 0, cSlot, Number(pidStr), val);
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Mount devices (instruments ALWAYS mount even in dry mode so instrument tracks produce audio;
+        // insert FX / WCLAP / spatial only mount when !bypassFx, and Master bus FX mount whenever applyMasterBus)
+        const combinedDevices =
+          isMaster && !applyMasterBus
+            ? []
+            : fxConfigToDevices(track.id, track.fx ?? DEFAULT_FX, track.devices ?? []).map(
+                migrateRetiredDevice,
+              );
+        for (const dev of combinedDevices) {
+          const isSynthWclap = isSynthPluginDevice(dev);
+          const isInst = dev.kind === 'drums' || dev.kind === 'sampler' || isSynthWclap;
+          if (!isInst && bypassFx) continue;
+          if (options?.bypassSpatial && isOrbitPluginDevice(dev)) continue;
+          const userBypassed = !dev.enabled || Boolean(dev.bypassed);
+          if (userBypassed) continue;
+
+          const slotId = getSlotId(track.id, dev.id);
+          if (dev.kind === 'wclap') {
+            await mountOfflineWclap(track.id, numId, slotId, dev, isSynthWclap ? 0 : -1);
+            if (isSynthWclap) {
+              markInstrument(track.id, 'synth');
+            }
+            continue;
+          }
+
+          const kindCode = DEVICE_KIND_TO_RUST[dev.kind];
+          if (!kindCode) continue;
+          wasm.device_add(numId, slotId, kindCode, isInst ? 0 : -1);
+          wasm.device_set_bypass(numId, slotId, 0);
+          let paramsForEncode = dev.params ?? {};
+          if (dev.kind === 'drums') {
+            const { merged, chokeList } = expandDrumChokeParams(dev.params);
+            paramsForEncode = merged;
+            for (const c of chokeList) {
+              wasm.engine_drum_set_choke_group?.(numId, c.voice, c.group);
+            }
+          }
+          const encoded = encodeDeviceParams(dev.kind, paramsForEncode);
+          for (const [pidStr, val] of Object.entries(encoded)) {
+            wasm.device_set_param(numId, slotId, Number(pidStr), val);
+          }
+          if (dev.kind === 'reverb' && typeof dev.params?.irBase64 === 'string' && dev.params.irBase64.length > 0) {
+            const irSamples = decodeIrFloat32Base64(dev.params.irBase64);
+            const irChannels = Number(dev.params.irChannels) === 2 ? 2 : 1;
+            if (irSamples.length >= irChannels) {
+              tapeReverbIrs.push({ trackNumId: numId, slotId, channels: irChannels, samples: irSamples });
+              if (useWorkerBounce) tapeTransfers.push(irSamples.buffer);
+            }
+          }
+          if (isInst) {
+            markInstrument(track.id, dev.kind as 'drums' | 'sampler');
+          }
+        }
+
+        // Load persisted Pitch-Blobs into mounted Pitch device (or auto-mount Pitch device if blobs exist)
+        if (!bypassFx) {
+          const clipBlobs: PitchBlob[] = [];
+          for (const clip of track.clips) {
+            if (Array.isArray(clip.pitchBlobs) && clip.pitchBlobs.length > 0) {
+              for (const b of clip.pitchBlobs) clipBlobs.push(b);
+            }
+          }
+          const trackBlobs = clipBlobs.length > 0 ? clipBlobs : (track.pitchBlobs ?? []);
+          if (trackBlobs.length > 0) {
+            const activePitch = combinedDevices.find(
+              (d) => d.kind === 'pitch' && d.enabled && !d.bypassed,
+            );
+            let pitchSlotId: number;
+            if (activePitch) {
+              pitchSlotId = getSlotId(track.id, activePitch.id);
+              wasm.device_set_param(numId, pitchSlotId, 14, 1);
+            } else {
+              pitchSlotId = getSlotId(track.id, '__pitch_blobs__');
+              wasm.device_add(numId, pitchSlotId, DEVICE_KIND_TO_RUST.pitch, -1);
+              wasm.device_set_bypass(numId, pitchSlotId, 0);
+              wasm.device_set_param(numId, pitchSlotId, 5, 1.0);
+              wasm.device_set_param(numId, pitchSlotId, 14, 1);
+            }
+            tapePitchBlobs.push({
+              trackNumId: numId,
+              slotId: pitchSlotId,
+              blobs: trackBlobs,
+            });
+          }
+        }
+
+        // Single canonical 3D Spatializer via `space.wasm` + verified `hrir.bin`
+        // (skipped if the track already mounts an active user `Orbit` plugin device).
+        const hasUserOrbit = combinedDevices.some(
+          (d) => isOrbitPluginDevice(d) && d.enabled && !d.bypassed,
+        );
+        const activeSpatial = track.spatial?.enabled
+          ? track.spatial
+          : track.fx?.spatial?.enabled
+            ? { ...DEFAULT_SPATIAL, ...track.fx.spatial }
+            : null;
+        if (!bypassFx && !options?.bypassSpatial && activeSpatial?.enabled && !hasUserOrbit) {
+          const spSlotId = getSlotId(track.id, '__spatial__');
+          const orbitParams = spatialToOrbitParams(activeSpatial);
+          const kfs = activeSpatial.orbitKeyframes ?? [];
+          let orbStateBase64: string | undefined;
+          if (kfs.length > 0) {
+            const orbChunk = encodeOrb1Chunk(
+              kfs.map((k) => ({
+                timeSec: k.time,
+                azimuthDeg: k.azimuth,
+                elevationDeg: k.elevation,
+                distance: k.distance,
+              })),
+            );
+            orbStateBase64 = bytesToBase64(encodeRcstState(orbitParams, [orbChunk]));
+          }
+          await mountOfflineWclap(track.id, numId, spSlotId, {
+            id: '__spatial__',
+            kind: 'wclap',
+            pluginId: ORBIT_PLUGIN_ID,
+            name: 'Orbit',
+            enabled: true,
+            params: orbitParams,
+            ...(orbStateBase64 ? { stateBase64: orbStateBase64 } : {}),
+          });
+        }
+
+        // Schedule instruments (Keys/PianoRoll, Drums/Sequencer, Strudel, Sampler)
+        if (audible) {
+          const renderHorizon = Math.max(duration, state.duration || duration);
+          const instMounted = mountedInstruments.get(track.id);
+
+          // Sampler zones (supports 16-zone samplerZones with loopMode + default first uploaded clip)
+          if (track.samplerZones && track.samplerZones.length > 0) {
+            if (!instMounted?.has('sampler')) {
+              const smSlot = getSlotId(track.id, '__inst_sampler__');
+              wasm.device_add(numId, smSlot, DEVICE_KIND_TO_RUST.sampler, 0);
+              markInstrument(track.id, 'sampler');
+            }
+            const samplerDev = (track.devices ?? []).find((d) => d.kind === 'sampler');
+            const smSlotId = getSlotId(track.id, samplerDev?.id ?? '__inst_sampler__');
+            const firstClip = track.clips[0];
+            const defaultCid =
+              (firstClip ? uploadedClipIdByTrackClip.get(`${track.id}:${firstClip.id}`) : undefined) ??
+              firstUploadedClipIdByTrack.get(track.id);
+            track.samplerZones.slice(0, 16).forEach((z, zIdx) => {
+              const loopNum =
+                z.loopMode === 'pingpong' ? 2 : z.loopMode === 'forward' || z.loopMode === true ? 1 : 0;
+              if (typeof wasm.sampler_set_zone === 'function') {
+                wasm.sampler_set_zone(
+                  numId,
+                  smSlotId,
+                  zIdx,
+                  z.startSample >>> 0,
+                  z.endSample >>> 0,
+                  z.rootNote >>> 0,
+                  z.lowKey >>> 0,
+                  z.highKey >>> 0,
+                  z.gainDb ?? 0,
+                  z.pan ?? 0,
+                  loopNum,
+                );
+              }
+              const explicitCid =
+                typeof z.clipId === 'number'
+                  ? z.clipId
+                  : typeof z.clipId === 'string'
+                    ? uploadedClipIdByTrackClip.get(`${track.id}:${z.clipId}`)
+                    : undefined;
+              const cid = explicitCid ?? defaultCid;
+              if (cid !== undefined && typeof wasm.sampler_set_zone_clip === 'function') {
+                wasm.sampler_set_zone_clip(numId, smSlotId, zIdx, cid >>> 0);
+              }
+              if (
+                typeof wasm.sampler_set_zone_rr === 'function' &&
+                ((z.rrGroup ?? 0) > 0 || (z.rrIndex ?? 0) > 0)
+              ) {
+                wasm.sampler_set_zone_rr(
+                  numId,
+                  smSlotId,
+                  zIdx,
+                  Math.max(0, Math.min(8, Math.round(z.rrGroup ?? 0))),
+                  Math.max(0, Math.min(7, Math.round(z.rrIndex ?? 0))),
+                );
+              }
+            });
+          } else if (instMounted?.has('sampler')) {
+            const firstClip = track.clips[0];
+            const cid =
+              (firstClip ? uploadedClipIdByTrackClip.get(`${track.id}:${firstClip.id}`) : undefined) ??
+              firstUploadedClipIdByTrack.get(track.id);
+            if (cid !== undefined) {
+              wasm.sampler_add_zone(numId, cid, 0, 127, 60, 0, 1, 0, 0, 0, 0, 0);
+            }
+          }
+
+          // Piano roll / Keys notes (skip live synths when track is frozen into PCM clip)
+          if (
+            !track.frozen &&
+            (track.type === 'pianoroll' ||
+              track.instrumentKind === 'keys' ||
+              instMounted?.has('sampler') ||
+              (Boolean(track.activeVersionId) && (track.midiNotes !== undefined || track.pianoRollNotes !== undefined)))
+          ) {
+            const notes = buildPianoNotes(track, bpm, renderHorizon);
+            if (notes.length > 0) {
+              let noteClaps = (trackClapInsts.get(track.id) ?? []).filter((c) => c.hasNotePorts);
+              let instClaps = noteClaps.filter((c) => c.isInstrument || isInstrumentPlugin(c.pluginId));
+              let workerClaps = workerClapSlotsByTrack.get(track.id) ?? [];
+              let workerInstClaps = workerClaps.filter((s) => isInstrumentPlugin(s.pluginId, s.category));
+              const hasDrums = Boolean(
+                instMounted?.has('drums') ||
+                  track.type === 'sequencer' ||
+                  track.instrumentKind === 'drums',
+              );
+              if (
+                !instMounted?.has('synth') &&
+                !instMounted?.has('sampler') &&
+                !hasDrums &&
+                instClaps.length === 0 &&
+                workerInstClaps.length === 0
+              ) {
+                const sSlot = getSlotId(track.id, '__inst_synth__');
+                const firstWave = notes.find((n) => n.wave !== undefined)?.wave;
+                await mountOfflineWclap(
+                  track.id,
+                  numId,
+                  sSlot,
+                  {
+                    ...createSynthDevice(firstWave !== undefined ? String(firstWave) : undefined),
+                    id: '__inst_synth__',
+                  },
+                  0,
+                );
+                markInstrument(track.id, 'synth');
+                noteClaps = (trackClapInsts.get(track.id) ?? []).filter((c) => c.hasNotePorts);
+                instClaps = noteClaps.filter((c) => c.isInstrument || isInstrumentPlugin(c.pluginId));
+                workerClaps = workerClapSlotsByTrack.get(track.id) ?? [];
+                workerInstClaps = workerClaps.filter((s) => isInstrumentPlugin(s.pluginId, s.category));
+              }
+              const workerNoteTargets = workerClaps.filter(
+                (s) => isInstrumentPlugin(s.pluginId, s.category) || s.pluginId === VOCODER_PLUGIN_ID || !s.pluginId,
+              );
+              for (const n of notes) {
+                const bend =
+                  typeof n.pitchBend === 'number' && Number.isFinite(n.pitchBend) ? n.pitchBend : 0;
+                const slide =
+                  typeof n.slide === 'number' && Number.isFinite(n.slide) ? n.slide : 0.5;
+                const pressure =
+                  typeof n.pressure === 'number' && Number.isFinite(n.pressure) ? n.pressure : 0;
+                const hasMpe =
+                  Math.abs(bend) > 1e-4 || Math.abs(slide - 0.5) > 0.005 || pressure > 1e-4;
+                const mpeChannel = hasMpe ? ((nextMpeChannel++ - 1) % 15) + 1 : 0;
+                const waveCode = encodeSynthWave(n.wave);
+
+                const explicitLpfHz = n.slide === undefined ? n.lpfHz : undefined;
+
+                for (const nc of noteClaps) {
+                  nc.scheduleNote(
+                    n.startSec ?? 0,
+                    n.durationSec ?? 0.25,
+                    n.midi,
+                    n.velocity,
+                    mpeChannel,
+                    hasMpe || waveCode >= 0 || explicitLpfHz !== undefined || n.hpfHz !== undefined || n.pan !== undefined || n.gain !== undefined
+                      ? {
+                          ...(hasMpe ? { pitchBend: bend, slide, pressure } : {}),
+                          ...(waveCode >= 0 ? { wave: waveCode } : {}),
+                          ...(explicitLpfHz !== undefined ? { lpfHz: explicitLpfHz } : {}),
+                          ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
+                          ...(n.pan !== undefined ? { pan: n.pan } : {}),
+                          ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                        }
+                      : undefined,
+                  );
+                }
+                for (const wc of workerNoteTargets) {
+                  wc.notes?.push({
+                    startSec: n.startSec ?? 0,
+                    durationSec: n.durationSec ?? 0.25,
+                    midi: n.midi,
+                    velocity: n.velocity,
+                    channel: mpeChannel,
+                    ...(hasMpe ? { pitchBend: bend, slide, pressure } : {}),
+                    ...(waveCode >= 0 ? { wave: waveCode } : {}),
+                    ...(explicitLpfHz !== undefined ? { lpfHz: explicitLpfHz } : {}),
+                    ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
+                    ...(n.pan !== undefined ? { pan: n.pan } : {}),
+                    ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                  });
+                }
+
+                if (hasMpe && !useWorkerBounce && typeof wasm.event_push_note === 'function') {
+                  const noteStartSec = n.startSec ?? 0;
+                  const noteEndSec = noteStartSec + Math.max(0.02, n.durationSec ?? 0.25);
+                  if (noteEndSec > safeStart && noteStartSec < duration) {
+                    const startSample = Math.max(0, Math.round((noteStartSec - safeStart) * sampleRate));
+                    const endSample = Math.max(
+                      startSample + 1,
+                      Math.round((noteEndSec - safeStart) * sampleRate),
+                    );
+                    offlineMpeEvents.push({
+                      sample: startSample,
+                      trackNumId: numId,
+                      midi: Math.max(0, Math.min(127, Math.round(n.midi))),
+                      velocity: Math.max(0.01, Math.min(1, n.velocity ?? 0.8)),
+                      isOn: 1,
+                      channel: mpeChannel,
+                      pitchBend: bend,
+                      slide,
+                      pressure,
+                    });
+                    offlineMpeEvents.push({
+                      sample: endSample,
+                      trackNumId: numId,
+                      midi: Math.max(0, Math.min(127, Math.round(n.midi))),
+                      velocity: 0,
+                      isOn: 0,
+                      channel: mpeChannel,
+                      pitchBend: 0,
+                      slide: 0.5,
+                      pressure: 0,
+                    });
+                  }
+                } else {
+                  const shiftedMidi =
+                    Math.abs(bend) > 1e-4
+                      ? Math.max(0, Math.min(127, Math.round(n.midi + bend)))
+                      : n.midi;
+                  wasm.track_add_note(
+                    numId,
+                    n.startSec ?? 0,
+                    n.durationSec ?? 0.25,
+                    shiftedMidi,
+                    n.velocity,
+                    waveCode,
+                    n.lpfHz ?? 0,
+                    n.hpfHz ?? 0,
+                    n.pan ?? 0,
+                    n.gain ?? 1,
+                  );
+                }
+              }
+            }
+          }
+
+          // Drum sequencer hits (skip live drums when track is frozen into PCM clip)
+          if (
+            !track.frozen &&
+            (track.type === 'sequencer' ||
+              track.instrumentKind === 'drums' ||
+              (Boolean(track.activeVersionId) && (track.drumPattern !== undefined || track.sequencerVoices !== undefined)))
+          ) {
+            const hits = buildSequencerHits(track, bpm, renderHorizon);
+            if (hits.length > 0) {
+              if (!mountedInstruments.get(track.id)?.has('drums')) {
+                const dSlot = getSlotId(track.id, '__inst_drums__');
+                wasm.device_add(numId, dSlot, DEVICE_KIND_TO_RUST.drums, 0);
+                markInstrument(track.id, 'drums');
+              }
+              const chokeGroups = resolveDrumChokeGroups(track);
+              for (let v = 0; v < chokeGroups.length; v++) {
+                wasm.engine_drum_set_choke_group?.(numId, v, chokeGroups[v]);
+              }
+              for (const h of hits) {
+                wasm.track_add_drum(
+                  numId,
+                  h.startSec ?? 0,
+                  encodeDrumVoice(h.voice),
+                  h.velocity,
+                  h.pan ?? 0,
+                  h.tuneSemi ?? 0,
+                  h.decayScale ?? 1,
+                );
+              }
+            }
+          }
+
+          // Strudel / Pattern Code events (skip live pattern synthesis when track is frozen into PCM clip)
+          const patternCode = track.patternCode ?? track.strudelCode ?? '';
+          if (
+            !track.frozen &&
+            (track.type === 'strudel' || track.instrumentKind === 'pattern' || Boolean(patternCode.trim()))
+          ) {
+            const { synthNotes, drumHits } = buildStrudelEvents(patternCode, bpm, renderHorizon);
+            if (synthNotes.length > 0) {
+              let noteClaps = (trackClapInsts.get(track.id) ?? []).filter((c) => c.hasNotePorts);
+              let instClaps = noteClaps.filter((c) => c.isInstrument || isInstrumentPlugin(c.pluginId));
+              let workerClaps = workerClapSlotsByTrack.get(track.id) ?? [];
+              let workerInstClaps = workerClaps.filter((s) => isInstrumentPlugin(s.pluginId, s.category));
+              if (!mountedInstruments.get(track.id)?.has('synth') && instClaps.length === 0 && workerInstClaps.length === 0) {
+                const sSlot = getSlotId(track.id, '__inst_synth__');
+                const firstWave = synthNotes.find((n) => n.wave !== undefined)?.wave;
+                await mountOfflineWclap(
+                  track.id,
+                  numId,
+                  sSlot,
+                  {
+                    ...createSynthDevice(firstWave !== undefined ? String(firstWave) : undefined),
+                    id: '__inst_synth__',
+                  },
+                  0,
+                );
+                markInstrument(track.id, 'synth');
+                noteClaps = (trackClapInsts.get(track.id) ?? []).filter((c) => c.hasNotePorts);
+                instClaps = noteClaps.filter((c) => c.isInstrument || isInstrumentPlugin(c.pluginId));
+                workerClaps = workerClapSlotsByTrack.get(track.id) ?? [];
+                workerInstClaps = workerClaps.filter((s) => isInstrumentPlugin(s.pluginId, s.category));
+              }
+              const workerNoteTargets = workerClaps.filter(
+                (s) => isInstrumentPlugin(s.pluginId, s.category) || s.pluginId === VOCODER_PLUGIN_ID || !s.pluginId,
+              );
+              for (const n of synthNotes) {
+                const waveCode = encodeSynthWave(n.wave);
+                const overrides = {
+                  ...(waveCode >= 0 ? { wave: waveCode } : {}),
+                  ...(n.lpfHz !== undefined ? { lpfHz: n.lpfHz } : {}),
+                  ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
+                  ...(n.pan !== undefined ? { pan: n.pan } : {}),
+                  ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                };
+                for (const nc of noteClaps) {
+                  nc.scheduleNote(n.startSec ?? 0, n.durationSec ?? 0.25, n.midi, n.velocity, 0, overrides);
+                }
+                for (const wc of workerNoteTargets) {
+                  wc.notes?.push({
+                    startSec: n.startSec ?? 0,
+                    durationSec: n.durationSec ?? 0.25,
+                    midi: n.midi,
+                    velocity: n.velocity,
+                    ...overrides,
+                  });
+                }
+                wasm.track_add_note(
+                  numId,
+                  n.startSec ?? 0,
+                  n.durationSec ?? 0.25,
+                  n.midi,
+                  n.velocity,
+                  waveCode,
+                  n.lpfHz ?? 0,
+                  n.hpfHz ?? 0,
+                  n.pan ?? 0,
+                  n.gain ?? 1,
+                );
+              }
+            }
+            if (drumHits.length > 0) {
+              if (!mountedInstruments.get(track.id)?.has('drums')) {
+                const dSlot = getSlotId(track.id, '__inst_drums__');
+                const drumIdx = mountedInstruments.get(track.id)?.has('synth') ? 1 : 0;
+                wasm.device_add(numId, dSlot, DEVICE_KIND_TO_RUST.drums, drumIdx);
+                markInstrument(track.id, 'drums');
+              }
+              for (const h of drumHits) {
+                wasm.track_add_drum(
+                  numId,
+                  h.startSec ?? 0,
+                  encodeDrumVoice(h.voice),
+                  h.velocity,
+                  h.pan ?? 0,
+                  h.tuneSemi ?? 0,
+                  h.decayScale ?? 1,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      // Ensure Track 0 Master summing bus honors `monoMaster` even when `state.tracks` omits a `'master'` entry
+      if (!requestedTracks.some((t) => t.id === 'master')) {
+        const effectiveMono = !bypassFx && Boolean(state.monoMaster);
+        const stripMute = !hasAudibleNonMaster;
+        wasm.track_set_mixer(
+          0,
+          stripMute ? 0 : 1.0,
+          0,
+          0,
+          0,
+          effectiveMono ? 0.0 : 1.0,
+          0,
+          effectiveMono ? 1 : 0,
+          stripMute ? 1 : 0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          -1,
+        );
+      }
+
+      // 1b. Configure Aux A & Aux B Return channels (`state.auxReturns`) when rendering wet
+      if (!bypassFx && state.auxReturns) {
+        const mountAuxReturn = async (auxTrackId: string, ch: typeof state.auxReturns.a) => {
+          const auxNumId = trackNumIds.get(auxTrackId);
+          if (auxNumId === undefined) return;
+          const gainLinear = Math.pow(10, Math.max(-60, Math.min(12, ch.gainDb)) / 20);
+          wasm.track_set_mixer(
+            auxNumId,
+            gainLinear,
+            Math.max(-1, Math.min(1, ch.pan)),
+            0,
+            0,
+            1.0,
+            0,
+            0,
+            ch.mute ? 1 : 0,
+            ch.solo ? 1 : 0,
+            0,
+            0,
+            0,
+            0,
+            -1,
+          );
+          if (ch.soloSafe) {
+            wasm.track_set_solo_safe?.(auxNumId, 1);
+          }
+          for (const rawDev of ch.devices ?? []) {
+            const dev = migrateRetiredDevice(rawDev);
+            if (!dev.enabled || dev.bypassed) continue;
+            const slotId = getSlotId(auxTrackId, dev.id);
+            if (dev.kind === 'wclap') {
+              await mountOfflineWclap(auxTrackId, auxNumId, slotId, dev);
+              continue;
+            }
+            const kindCode = DEVICE_KIND_TO_RUST[dev.kind];
+            if (!kindCode) continue;
+            wasm.device_add(auxNumId, slotId, kindCode, -1);
+            wasm.device_set_bypass(auxNumId, slotId, 0);
+            const encoded = encodeDeviceParams(dev.kind, dev.params ?? {});
+            for (const [pidStr, val] of Object.entries(encoded)) {
+              wasm.device_set_param(auxNumId, slotId, Number(pidStr), val);
+            }
+            if (dev.kind === 'reverb' && typeof dev.params?.irBase64 === 'string' && dev.params.irBase64.length > 0) {
+              const irSamples = decodeIrFloat32Base64(dev.params.irBase64);
+              const irChannels = Number(dev.params.irChannels) === 2 ? 2 : 1;
+              if (irSamples.length >= irChannels) {
+                tapeReverbIrs.push({ trackNumId: auxNumId, slotId, channels: irChannels, samples: irSamples });
+                if (useWorkerBounce) tapeTransfers.push(irSamples.buffer);
+              }
+            }
+          }
+        };
+        await mountAuxReturn('__aux_a__', state.auxReturns.a);
+        await mountAuxReturn('__aux_b__', state.auxReturns.b);
+      }
+
+      // 2. Single-source master chain: `master.devices` mounted in step 1 is the sole truth for Master EQ & Master Limiter.
+
+      // 3. Apply ModRoutes when rendering wet
+      if (!bypassFx && Array.isArray(state.modRoutes)) {
+        for (const route of state.modRoutes) {
+          const targetTrack = trackById.get(route.targetTrackId);
+          if (!targetTrack) continue;
+          const targetDev = (targetTrack.devices ?? []).find((d) => d.id === route.targetDeviceId);
+          if (!targetDev || !targetDev.enabled || targetDev.bypassed) continue;
+          const targetParamId = resolveDeviceParamId(targetDev.kind, route.targetParam);
+          if (targetParamId === null) continue;
+          const targetNumId = trackNumIds.get(route.targetTrackId);
+          const targetSlotId = deviceSlotMap.get(`${route.targetTrackId}:${targetDev.id}`);
+          if (targetNumId === undefined || targetSlotId === undefined) continue;
+
+          const existingMod =
+            route.sourceTrackId === route.targetTrackId
+              ? (targetTrack.devices ?? []).find(
+                  (d) => d.id === route.sourceId && d.kind === 'modulator' && d.enabled && !d.bypassed,
+                )
+              : undefined;
+
+          if (existingMod) {
+            const srcSlot = deviceSlotMap.get(`${route.targetTrackId}:${existingMod.id}`);
+            if (srcSlot !== undefined) {
+              wasm.device_set_param(targetNumId, srcSlot, 8, targetSlotId);
+              wasm.device_set_param(targetNumId, srcSlot, 9, targetParamId);
+              wasm.device_set_param(targetNumId, srcSlot, 10, route.depth);
+            }
+          } else {
+            const modSlot = getSlotId(route.targetTrackId, `__mod_route_${route.id}__`);
+            wasm.device_add(targetNumId, modSlot, DEVICE_KIND_TO_RUST.modulator, 0);
+            wasm.device_set_param(targetNumId, modSlot, 0, 1.5);
+            wasm.device_set_param(targetNumId, modSlot, 1, 1.0);
+            wasm.device_set_param(targetNumId, modSlot, 2, 1.0);
+            wasm.device_set_param(targetNumId, modSlot, 3, route.sourceId.toLowerCase().includes('env') ? 5 : 0);
+            wasm.device_set_param(targetNumId, modSlot, 4, MOD_MODE_MAP.param);
+            wasm.device_set_param(targetNumId, modSlot, 8, targetSlotId);
+            wasm.device_set_param(targetNumId, modSlot, 9, targetParamId);
+            wasm.device_set_param(targetNumId, modSlot, 10, route.depth);
+          }
+        }
+      }
+
+      // 3b. Apply Global DAW-Wide Modulation Matrix (macros, LFO/Env/S&H sources, and routes) when rendering wet
+      if (
+        !bypassFx &&
+        ((Array.isArray(state.globalModRoutes) && state.globalModRoutes.length > 0) ||
+          (Array.isArray(state.modSources) && state.modSources.length > 0) ||
+          (Array.isArray(state.modMacros) && state.modMacros.length > 0))
+      ) {
+        wasm.mod_clear?.();
+        if (Array.isArray(state.modMacros)) {
+          for (let i = 0; i < Math.min(4, state.modMacros.length); i++) {
+            wasm.mod_set_macro?.(i, Math.max(0, Math.min(1, Number(state.modMacros[i]) || 0)));
+          }
+        }
+        if (Array.isArray(state.modSources)) {
+          for (const src of state.modSources) {
+            if (src.kind === 'macro') {
+              wasm.mod_set_macro?.(
+                Math.max(0, Math.min(7, Math.round(src.id))),
+                Math.max(0, Math.min(1, Number(src.p0) || 0)),
+              );
+            } else {
+              const kindCode = MOD_SOURCE_KIND_MAP[src.kind as keyof typeof MOD_SOURCE_KIND_MAP] ?? 0;
+              wasm.mod_set_source?.(
+                Math.max(0, Math.min(31, Math.round(src.id))),
+                kindCode,
+                Number(src.p0) || 0,
+                Number(src.p1) || 0,
+                Number(src.p2) || 0,
+                Number(src.p3) || 0,
+              );
+            }
+          }
+        }
+        if (Array.isArray(state.globalModRoutes)) {
+          for (const route of state.globalModRoutes) {
+            const targetTrack = trackById.get(route.targetTrackId);
+            const targetDev = (targetTrack?.devices ?? []).find((d) => d.id === route.targetDeviceId);
+            const targetNumId = trackNumIds.get(route.targetTrackId);
+            const targetSlotId = deviceSlotMap.get(`${route.targetTrackId}:${route.targetDeviceId}`);
+            if (targetNumId === undefined || targetSlotId === undefined) continue;
+            const targetParamId =
+              typeof route.targetParam === 'number'
+                ? route.targetParam
+                : resolveDeviceParamId(route.deviceKind ?? targetDev?.kind ?? 'eq', route.targetParam);
+            if (targetParamId === null) continue;
+            wasm.mod_add_route?.(
+              Math.max(0, Math.min(31, Math.round(route.srcId))),
+              targetNumId,
+              targetSlotId,
+              targetParamId,
+              Number(route.depth) || 0,
+              route.bipolar ? 1 : 0,
+            );
+          }
+        }
+      }
+
+      // 4. Apply automation lanes (curved Bezier + DeviceParam target) + section edit volume automation
+      if (!dry) {
+        let hasMasterVolAuto = false;
+        const addAutoPoint = (
+          tid: number,
+          tgt: number,
+          slotId: number,
+          paramId: number,
+          tSec: number,
+          val: number,
+          curve: number,
+        ) => {
+          if (typeof wasm.automation_add_point_curved === 'function') {
+            wasm.automation_add_point_curved(tid, tgt, slotId, paramId, tSec, val, curve);
+          } else {
+            wasm.automation_add_point(tid, tgt, slotId, paramId, tSec, val, curve);
+          }
+        };
+        for (const lane of state.automationLanes ?? []) {
+          if (!lane.points.length) continue;
+          const numId = trackNumIds.get(lane.trackId);
+          if (numId === undefined) continue;
+
+          if (lane.param.startsWith('spatial:')) {
+            const pKey = lane.param.slice('spatial:'.length);
+            const paramId = SPATIAL_PARAM_TO_ORBIT_ID[pKey];
+            if (paramId === undefined) continue;
+            const targetTrack = trackById.get(lane.trackId);
+            const userOrbit = (targetTrack?.devices ?? []).find(
+              (d) => isOrbitPluginDevice(d) && d.enabled && !d.bypassed,
+            );
+            const slotId =
+              (userOrbit ? deviceSlotMap.get(`${lane.trackId}:${userOrbit.id}`) : undefined) ??
+              deviceSlotMap.get(`${lane.trackId}:__spatial__`);
+            if (slotId === undefined) continue;
+            const trim = lane.trimOffset || 0;
+            for (const pt of lane.points) {
+              addAutoPoint(
+                numId,
+                8,
+                slotId,
+                paramId,
+                pt.time,
+                scaleDeviceAutomationPoint('spatial', pKey, pt.value, trim),
+                pt.curve ?? 0,
+              );
+            }
+            continue;
+          }
+
+          const isDeviceTarget = Boolean(lane.deviceId && lane.paramKey) || lane.param.startsWith('device:');
+          if (isDeviceTarget) {
+            let devId = lane.deviceId ?? '';
+            let pKey = lane.paramKey ?? '';
+            if (!devId || !pKey) {
+              const parts = lane.param.split(':');
+              if (parts.length >= 3 && parts[0] === 'device') {
+                devId = parts[1];
+                pKey = parts.slice(2).join(':');
+              }
+            }
+            const targetTrack = trackById.get(lane.trackId);
+            const targetDev = (targetTrack?.devices ?? []).find((d) => d.id === devId);
+            const slotId = deviceSlotMap.get(`${lane.trackId}:${devId}`);
+            if (!targetDev || slotId === undefined) continue;
+            const paramId =
+              resolveDeviceParamId(targetDev.kind, pKey) ??
+              (targetDev.kind === 'wclap' && Number.isFinite(Number(pKey)) ? Number(pKey) : null);
+            if (paramId === null) continue;
+            const trim = lane.trimOffset || 0;
+            const autoTargetCode = targetDev.kind === 'wclap' ? 8 : 7;
+            for (const pt of lane.points) {
+              addAutoPoint(
+                numId,
+                autoTargetCode,
+                slotId,
+                paramId,
+                pt.time,
+                scaleDeviceAutomationPoint(targetDev.kind, pKey, pt.value, trim),
+                pt.curve ?? 0,
+              );
+            }
+            continue;
+          }
+
+          const targetKey = lane.param.toLowerCase();
+          const targetCode = AUTO_TARGET_TO_RUST[targetKey];
+          if (targetCode === undefined) continue;
+          if (lane.trackId === 'master' && targetCode === 0) {
+            if (masterBusMuted) continue;
+            hasMasterVolAuto = true;
+          }
+          for (const pt of lane.points) {
+            addAutoPoint(
+              numId,
+              targetCode,
+              0,
+              0,
+              pt.time,
+              scaleAutomationPoint(lane.param, pt.value, lane.trimOffset || 0),
+              pt.curve ?? 0,
+            );
+          }
+        }
+
+        if (includeMasterClip && !masterBusMuted && activeSectionEdits.length > 0 && !hasMasterVolAuto) {
+          const sortedEdits = [...activeSectionEdits].sort((a, b) => a.region.start - b.region.start);
+          const unityNorm = volumeToAutomationNorm(1.0);
+          wasm.automation_add_point(0, 0, 0, 0, 0, scaleAutomationPoint('volume', unityNorm), 0);
+          for (const edit of sortedEdits) {
+            const editVol = scaleAutomationPoint('volume', volumeToAutomationNorm(edit.volume ?? 1.0));
+            const unityVol = scaleAutomationPoint('volume', unityNorm);
+            wasm.automation_add_point(0, 0, 0, 0, Math.max(0, edit.region.start - 0.01), unityVol, 0);
+            wasm.automation_add_point(0, 0, 0, 0, edit.region.start, editVol, 0);
+            wasm.automation_add_point(0, 0, 0, 0, Math.max(edit.region.start, edit.region.end - 0.01), editVol, 0);
+            wasm.automation_add_point(0, 0, 0, 0, edit.region.end, unityVol, 0);
+          }
+        }
+      }
+
+      // 5. Execute offline WASM (+ WCLAP) bounce off the main thread in `worker/bounce.ts` when possible
+      const targetFormat: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 =
+        options?.format !== undefined ? options.format : commit || outputMode === 'pcm' ? 2 : 0;
+      const mimeByFormat: Record<number, string> = {
+        0: 'audio/wav',
+        1: 'audio/wav',
+        2: 'audio/wav',
+        3: 'audio/flac',
+        4: 'audio/flac',
+        5: 'audio/mpeg',
+        6: 'audio/mpeg',
+        7: 'audio/wav',
+      };
+      if (useWorkerBounce) {
+        const res = await callBounceWorker<
+          Extract<BounceWorkerResponse, { ok: true; kind: 'renderOffline' }>
+        >(
+          {
+            kind: 'renderOffline',
+            sampleRate,
+            startSec: safeStart,
+            durationSec: bounceDurationSec,
+            format: targetFormat,
+            clips: tapeClips,
+            commands: tapeCommands,
+            ...(tapeWclapSlots.length > 0 ? { wclapSlots: tapeWclapSlots } : {}),
+            ...(tapePitchBlobs.length > 0 ? { pitchBlobs: tapePitchBlobs } : {}),
+            ...(tapeReverbIrs.length > 0 ? { reverbIrs: tapeReverbIrs } : {}),
+            bpm,
+            timeSigNum,
+            timeSigDen,
+            honorMasterMute: true,
+            renderQuality: options?.renderQualityOffline === false ? 'live' : 'offline',
+            ...(options?.ditherBits !== undefined ? { ditherBits: options.ditherBits } : {}),
+            ...(options?.ditherShape !== undefined ? { ditherShape: options.ditherShape } : {}),
+            ...(options?.maxTailSec !== undefined ? { maxTailSec: options.maxTailSec } : {}),
+            ...(outputMode === 'pcm' ? { returnPcm: true } : {}),
+            ...(options?.allowSilence ? { allowSilent: true } : {}),
+          },
+          tapeTransfers,
+        );
+        if (outputMode === 'pcm') {
+          if (res.left && res.right) {
+            return {
+              channels: [res.left, res.right],
+              sampleRate: res.sampleRate || sampleRate,
+            };
+          }
+          if (res.wavBytes && res.wavBytes.byteLength >= 44) {
+            const ab = res.wavBytes.buffer.slice(
+              res.wavBytes.byteOffset,
+              res.wavBytes.byteOffset + res.wavBytes.byteLength,
+            ) as ArrayBuffer;
+            const parsed = parseWav(ab, { strict: false });
+            if (parsed && parsed.totalFrames > 0) {
+              const left = new Float32Array(parsed.totalFrames);
+              const right = new Float32Array(parsed.totalFrames);
+              const hasStereo = parsed.channels >= 2;
+              for (let i = 0; i < parsed.totalFrames; i++) {
+                left[i] = parsed.readSample(i, 0);
+                right[i] = hasStereo ? parsed.readSample(i, 1) : left[i];
+              }
+              return { channels: [left, right], sampleRate: parsed.sampleRate || sampleRate };
+            }
+          }
+          const emptyFrames = Math.max(1, Math.round(sampleRate * bounceDurationSec));
+          return {
+            channels: [new Float32Array(emptyFrames), new Float32Array(emptyFrames)],
+            sampleRate,
+          };
+        }
+        return new Blob([res.wavBytes.buffer as ArrayBuffer], {
+          type: mimeByFormat[targetFormat] ?? 'audio/wav',
+        });
+      }
+
+      // Direct engine.wasm chunked bounce (headless tests, external WCLAP plugins, or sample-accurate MPE)
+      if (
+        tapePitchBlobs.length > 0 &&
+        typeof wasm.blobs_set_list === 'function' &&
+        typeof wasm.wasm_alloc === 'function' &&
+        typeof wasm.wasm_free === 'function'
+      ) {
+        for (const entry of tapePitchBlobs) {
+          const count = Math.min(512, entry.blobs.length);
+          if (count === 0) continue;
+          const floatsNeeded = count * 14;
+          const ptr = wasm.wasm_alloc(floatsNeeded >>> 0) >>> 0;
+          if (ptr === 0) continue;
+          try {
+            const dv = new DataView(wasm.memory.buffer, ptr, count * 56);
+            for (let i = 0; i < count; i++) {
+              const b = entry.blobs[i];
+              const off = i * 56;
+              dv.setFloat64(off + 0, Number(b.startSec) || 0, true);
+              dv.setFloat64(off + 8, Number(b.endSec) || 0, true);
+              dv.setUint32(off + 16, (b.id || i + 1) >>> 0, true);
+              dv.setFloat32(off + 20, Number(b.origMidi) || 69, true);
+              dv.setFloat32(off + 24, Number(b.targetMidi ?? b.origMidi) || 69, true);
+              dv.setFloat32(off + 28, b.driftAmt !== undefined ? Number(b.driftAmt) : 1.0, true);
+              dv.setFloat32(off + 32, b.vibScale !== undefined ? Number(b.vibScale) : 1.0, true);
+              dv.setFloat32(off + 36, Number(b.formantSt) || 0, true);
+              dv.setFloat32(off + 40, Number(b.gainDb) || 0, true);
+              dv.setFloat32(off + 44, Number(b.timeShiftS) || 0, true);
+              dv.setUint8(off + 48, b.unpitched ? 1 : 0);
+            }
+            wasm.blobs_set_list(entry.trackNumId >>> 0, entry.slotId >>> 0, ptr >>> 0, count >>> 0);
+          } finally {
+            wasm.wasm_free(ptr >>> 0, floatsNeeded >>> 0);
+          }
+        }
+      }
+      if (
+        tapeReverbIrs.length > 0 &&
+        typeof wasm.reverb_load_ir === 'function' &&
+        typeof wasm.wasm_alloc === 'function' &&
+        typeof wasm.wasm_free === 'function'
+      ) {
+        for (const entry of tapeReverbIrs) {
+          const ch = entry.channels === 2 ? 2 : 1;
+          const frames = Math.min(Math.floor(entry.samples.length / ch), 48000 * 6);
+          if (frames <= 0) continue;
+          const total = frames * ch;
+          const ptr = wasm.wasm_alloc(total >>> 0) >>> 0;
+          if (ptr === 0) continue;
+          try {
+            new Float32Array(wasm.memory.buffer, ptr, total).set(entry.samples.subarray(0, total));
+            wasm.reverb_load_ir(entry.trackNumId >>> 0, entry.slotId >>> 0, ptr >>> 0, frames >>> 0, ch >>> 0);
+          } finally {
+            wasm.wasm_free(ptr >>> 0, total >>> 0);
+          }
+        }
+      }
+      if (offlineMpeEvents.length > 0) {
+        offlineMpeEvents.sort((a, b) => a.sample - b.sample || a.isOn - b.isOn);
+      }
+      let mpeCursor = 0;
+      const totalFrames = (
+        typeof wasm.bounce_begin_opts === 'function'
+          ? wasm.bounce_begin_opts(safeStart, bounceDurationSec, 1)
+          : wasm.bounce_begin(safeStart, bounceDurationSec)
+      ) >>> 0;
+      const maxTailSec = Math.max(0, Math.min(30, Number(options?.maxTailSec ?? 0) || 0));
+      const maxCapFrames = totalFrames + Math.ceil((maxTailSec + 1) * sampleRate);
+      const CHUNK_FRAMES = 4096;
+      let rendered = 0;
+      let chunksSinceYield = 0;
+      while (
+        typeof wasm.bounce_is_active === 'function'
+          ? wasm.bounce_is_active() !== 0 && rendered < maxCapFrames
+          : rendered < totalFrames
+      ) {
+        const chunkLen =
+          rendered < totalFrames ? Math.min(CHUNK_FRAMES, totalFrames - rendered) : CHUNK_FRAMES;
+        if (offlineMpeEvents.length > 0 && typeof wasm.event_push_note === 'function') {
+          const chunkEnd = rendered + chunkLen;
+          while (mpeCursor < offlineMpeEvents.length && offlineMpeEvents[mpeCursor].sample < chunkEnd) {
+            const ev = offlineMpeEvents[mpeCursor++];
+            const offset = Math.max(0, Math.min(chunkLen - 1, ev.sample - rendered));
+            wasm.event_push_note(
+              ev.trackNumId >>> 0,
+              ev.midi >>> 0,
+              ev.velocity,
+              ev.isOn >>> 0,
+              offset >>> 0,
+              ev.channel >>> 0,
+              ev.pitchBend,
+              ev.slide,
+              ev.pressure,
+            );
+          }
+        }
+        const next = wasm.bounce_chunk(chunkLen) >>> 0;
+        if (next <= rendered) break;
+        rendered = next;
+        chunksSinceYield += 1;
+        if (chunksSinceYield >= 4) {
+          chunksSinceYield = 0;
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+      }
+
+      const pcmFrames = wasm.bounce_get_frames() >>> 0;
+      const pcmL = new Float32Array(wasm.memory.buffer, wasm.bounce_get_pcm_left_ptr() >>> 0, pcmFrames);
+      const pcmR = new Float32Array(wasm.memory.buffer, wasm.bounce_get_pcm_right_ptr() >>> 0, pcmFrames);
+      let hasAudible = false;
+      for (let i = 0; i < pcmFrames; i++) {
+        if (Math.abs(pcmL[i]) > 1e-7 || Math.abs(pcmR[i]) > 1e-7) {
+          hasAudible = true;
+          break;
+        }
+      }
+      if (!hasAudible && !options?.allowSilence) {
+        throw new Error('Selected reference lanes contain no audible sound');
+      }
+
+      if (outputMode === 'pcm') {
+        return {
+          channels: [pcmL.slice(), pcmR.slice()],
+          sampleRate,
+        };
+      }
+
+      // Encode directly inside engine.wasm (0=WAV16, 1=WAV24, 2=WAV32f, 3=FLAC16, 4=FLAC24, 5=MP3-192, 6=MP3-320, 7=ADM-BWF)
+      const wavLen = wasm.bounce_finish(targetFormat) >>> 0;
+      if (wavLen === 0) {
+        throw new Error('Offline audio bounce produced empty output');
+      }
+      const wavBytes = new Uint8Array(wavLen);
+      wavBytes.set(new Uint8Array(wasm.memory.buffer, wasm.bounce_get_ptr() >>> 0, wavLen));
+      return new Blob([wavBytes.buffer], { type: mimeByFormat[targetFormat] ?? 'audio/wav' });
+    } finally {
+      for (const clap of clapSlots.values()) {
+        clap.destroy();
+      }
+      clapSlots.clear();
+      if (!useWorkerBounce) {
+        wasm.bounce_clear();
+      }
     }
-    return this.encodeWavBlob([outL, outR], sampleRate, outFrames, commit);
   }
 }
