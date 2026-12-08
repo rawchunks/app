@@ -753,3 +753,299 @@ export function computeAnalyticalSeed(
     stereoWidth,
   });
 }
+
+/**
+ * Weighted perceptual loss: relative 31-band LTAS L2 + integrated LUFS + crest factor + M/S width + light regularization.
+ */
+export function computePerceptualLoss(
+  candidate: MatchMetrics,
+  reference: MatchMetrics,
+  params?: MatchChainParams,
+  weights?: Partial<MatchLossWeights>,
+): number {
+  const w: MatchLossWeights = { ...DEFAULT_WEIGHTS, ...(weights ?? {}) };
+
+  // Compare relative LTAS shape (mean-subtracted across active bands) so LTAS & LUFS decouple cleanly
+  let sumDiff = 0;
+  let activeCount = 0;
+  for (let i = 0; i < LTAS_31_CENTERS_HZ.length; i++) {
+    const rDb = reference.ltas31Db[i] ?? -96;
+    const cDb = candidate.ltas31Db[i] ?? -96;
+    if (rDb > -82 || cDb > -82) {
+      sumDiff += cDb - rDb;
+      activeCount++;
+    }
+  }
+  const offset = activeCount > 0 ? sumDiff / activeCount : 0;
+
+  let weightedSq = 0;
+  let weightSum = 0;
+  for (let i = 0; i < LTAS_31_CENTERS_HZ.length; i++) {
+    const fc = LTAS_31_CENTERS_HZ[i];
+    const rDb = reference.ltas31Db[i] ?? -96;
+    const cDb = candidate.ltas31Db[i] ?? -96;
+    if (rDb <= -82 && cDb <= -82) continue;
+    // Perceptual A-ish weighting: emphasize 80 Hz..10 kHz speech/music core slightly over extremes
+    const bandW = fc >= 80 && fc <= 10000 ? 1.2 : 0.7;
+    const err = cDb - rDb - offset;
+    weightedSq += bandW * err * err;
+    weightSum += bandW;
+  }
+  const ltasRmsDb = weightSum > 0 ? Math.sqrt(weightedSq / weightSum) : 0;
+
+  const lufsErr = Math.abs(candidate.lufsI - reference.lufsI);
+  const crestErr = Math.abs(candidate.crestDb - reference.crestDb);
+  const widthErr = Math.abs(candidate.msWidth - reference.msWidth) * 6.0;
+
+  let reg = 0;
+  if (params) {
+    let eqEnergy = 0;
+    for (const b of params.eqBands) eqEnergy += b.gainDb * b.gainDb;
+    reg = Math.sqrt(eqEnergy / 8) * 0.25 + params.saturator.drive * 1.2 + Math.abs(params.stereoWidth - 1) * 0.5;
+  }
+
+  return round2(
+    w.ltas * ltasRmsDb +
+      w.lufs * lufsErr +
+      w.crest * crestErr +
+      w.width * widthErr +
+      w.regularization * reg,
+  );
+}
+
+/**
+ * Deterministic pure-DSP fast evaluator mirroring the stock Eq8 -> Comp -> Saturator -> Limiter + M/S chain
+ * for headless Node tests or when `engine.wasm` is not booted.
+ */
+export function evaluateChainPureDsp(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+  params: MatchChainParams,
+): { left: Float32Array; right: Float32Array; metrics: MatchMetrics } {
+  const safe = clampMatchParams(params);
+  const frames = Math.min(left.length, right.length);
+  const sr = Math.max(8000, Math.round(sampleRate) || 48000);
+  const outL = new Float32Array(frames);
+  const outR = new Float32Array(frames);
+
+  // 1. Mid/Side Stereo Width
+  const w = safe.stereoWidth;
+  for (let i = 0; i < frames; i++) {
+    const m = 0.5 * (left[i] + right[i]);
+    const s = 0.5 * (left[i] - right[i]) * w;
+    outL[i] = m + s;
+    outR[i] = m - s;
+  }
+
+  // 2. 8-Band Parametric EQ (RBJ biquads)
+  for (const band of safe.eqBands) {
+    if (!band.enabled || Math.abs(band.gainDb) < 0.02) continue;
+    const coeffs = designRbjBiquad(band.type, band.freq, band.gainDb, band.q, sr);
+    applyBiquadInPlace(outL, coeffs);
+    applyBiquadInPlace(outR, coeffs);
+  }
+
+  // 3. Feed-forward stereo-linked Dynamics Compressor
+  const threshDb = safe.comp.thresholdDb;
+  const ratio = Math.max(1, safe.comp.ratio);
+  const knee = Math.max(0, safe.comp.kneeDb);
+  const atkCoef = Math.exp(-1 / Math.max(1, (safe.comp.attackMs / 1000) * sr));
+  const relCoef = Math.exp(-1 / Math.max(1, (safe.comp.releaseMs / 1000) * sr));
+  const makeupLin = dbToLin(safe.comp.makeupDb);
+  const compMix = safe.comp.mix;
+  let env = 0;
+
+  if (ratio > 1.01 && compMix > 0.001) {
+    for (let i = 0; i < frames; i++) {
+      const l = outL[i];
+      const r = outR[i];
+      const det = Math.max(Math.abs(l), Math.abs(r));
+      env = det > env ? atkCoef * env + (1 - atkCoef) * det : relCoef * env + (1 - relCoef) * det;
+      const envDb = linToDb(env);
+      let overDb = envDb - threshDb;
+      let gainRedDb = 0;
+      if (knee > 0.1 && overDb > -knee * 0.5 && overDb < knee * 0.5) {
+        const x = overDb + knee * 0.5;
+        gainRedDb = ((1 / ratio - 1) * x * x) / (2 * knee);
+      } else if (overDb >= knee * 0.5) {
+        gainRedDb = (1 / ratio - 1) * overDb;
+      }
+      const wetGain = dbToLin(gainRedDb) * makeupLin;
+      const g = (1 - compMix) + compMix * wetGain;
+      outL[i] = l * g;
+      outR[i] = r * g;
+    }
+  }
+
+  // 4. Harmonic Tape/Soft Saturator
+  if (safe.saturator.drive > 0.005 && safe.saturator.mix > 0.005) {
+    const k = 1 + safe.saturator.drive * 4.5;
+    const norm = 1 / Math.tanh(k);
+    const satMix = safe.saturator.mix;
+    const lpAlpha = clamp(0.15 + safe.saturator.tone * 0.82, 0.15, 0.97);
+    let lpL = 0;
+    let lpR = 0;
+    for (let i = 0; i < frames; i++) {
+      const dryL = outL[i];
+      const dryR = outR[i];
+      const shapedL = Math.tanh(dryL * k) * norm;
+      const shapedR = Math.tanh(dryR * k) * norm;
+      lpL += lpAlpha * (shapedL - lpL);
+      lpR += lpAlpha * (shapedR - lpR);
+      outL[i] = dryL * (1 - satMix) + lpL * satMix;
+      outR[i] = dryR * (1 - satMix) + lpR * satMix;
+    }
+  }
+
+  // 5. True-Peak Ceiling Limiter + Upward Lift + Soft Clipper
+  const driveLin = dbToLin(safe.limiter.gainDb);
+  const ceilLin = dbToLin(safe.limiter.ceilingDb);
+  const liftAmt = safe.limiter.liftDb;
+  const clipKnee = safe.limiter.clipKnee;
+  const limRelCoef = Math.exp(-1 / Math.max(1, (safe.limiter.releaseMs / 1000) * sr));
+  let limGain = 1.0;
+  let liftEnv = 0.05;
+  const liftCoef = Math.exp(-1 / Math.max(1, 0.06 * sr));
+
+  for (let i = 0; i < frames; i++) {
+    let l = outL[i] * driveLin;
+    let r = outR[i] * driveLin;
+
+    // Gentle upward compression lift on quieter passages
+    if (liftAmt > 0.02) {
+      const mag = Math.max(Math.abs(l), Math.abs(r));
+      liftEnv = liftCoef * liftEnv + (1 - liftCoef) * mag;
+      const lvlDb = linToDb(liftEnv);
+      const belowDb = clamp((-16 - lvlDb) / 24, 0, 1);
+      const upGain = dbToLin(liftAmt * belowDb);
+      l *= upGain;
+      r *= upGain;
+    }
+
+    // Soft clip knee just below ceiling
+    if (clipKnee > 0.02) {
+      const softStart = ceilLin * (1 - clipKnee * 0.35);
+      const softClip = (x: number): number => {
+        const ax = Math.abs(x);
+        if (ax <= softStart) return x;
+        const excess = ax - softStart;
+        const span = Math.max(1e-4, ceilLin - softStart);
+        return Math.sign(x) * (softStart + span * Math.tanh(excess / span));
+      };
+      l = softClip(l);
+      r = softClip(r);
+    }
+
+    const peak = Math.max(Math.abs(l), Math.abs(r));
+    const needed = peak > ceilLin ? ceilLin / peak : 1.0;
+    limGain = needed < limGain ? needed : limRelCoef * limGain + (1 - limRelCoef) * needed;
+    outL[i] = clamp(l * limGain, -ceilLin, ceilLin);
+    outR[i] = clamp(r * limGain, -ceilLin, ceilLin);
+  }
+
+  const metrics = analyzeReferenceMetrics(outL, outR, sr);
+  return { left: outL, right: outR, metrics };
+}
+
+/**
+ * Encodes a `MatchChainParams` into canonical stock parameter maps for `engine.wasm`
+ * (`eq`, `comp`, `saturator`, `limiter`) matching `@rawchunks/dsp/params.js`.
+ */
+export function buildStockDeviceParamMaps(params: MatchChainParams): {
+  eq: Record<string, number | string | boolean>;
+  comp: Record<string, number | string | boolean>;
+  saturator: Record<string, number | string | boolean>;
+  limiter: Record<string, number | string | boolean>;
+  stereoWidth: number;
+} {
+  const safe = clampMatchParams(params);
+  const eq: Record<string, number | string | boolean> = { linearPhase: false };
+  safe.eqBands.forEach((b, idx) => {
+    const slot = idx + 1;
+    eq[`b${slot}Enabled`] = b.enabled;
+    eq[`b${slot}Freq`] = b.freq;
+    eq[`b${slot}Gain`] = b.gainDb;
+    eq[`b${slot}Q`] = b.q;
+    eq[`b${slot}Type`] = b.type;
+    eq[`b${slot}Mode`] = 'stereo';
+  });
+
+  return {
+    eq,
+    comp: {
+      mode: 'bus',
+      thresholdDb: safe.comp.thresholdDb,
+      ratio: safe.comp.ratio,
+      attackMs: safe.comp.attackMs,
+      releaseMs: safe.comp.releaseMs,
+      kneeDb: safe.comp.kneeDb,
+      makeupDb: safe.comp.makeupDb,
+      mix: safe.comp.mix,
+    },
+    saturator: {
+      mode: safe.saturator.mode,
+      drive: safe.saturator.drive,
+      mix: safe.saturator.mix,
+      tone: safe.saturator.tone,
+      bias: 0,
+      outputDb: 0,
+    },
+    limiter: {
+      ceilingDb: safe.limiter.ceilingDb,
+      driveDb: safe.limiter.gainDb,
+      liftDb: safe.limiter.liftDb,
+      releaseMs: safe.limiter.releaseMs,
+      clipKnee: safe.limiter.clipKnee,
+      deltaListen: false,
+    },
+    stereoWidth: safe.stereoWidth,
+  };
+}
+
+/**
+ * Converts a `MatchResult` into 100% editable stock `Device[]` (Eq8, Comp, Saturator, Limiter)
+ * ready to mount on an isolated preview branch or target track.
+ */
+export function matchResultToDevices(result: MatchResult): Device[] {
+  const maps = buildStockDeviceParamMaps(result);
+  const stamp = Date.now().toString(36);
+  return [
+    {
+      id: `match-eq-${stamp}`,
+      kind: 'eq',
+      name: 'Mix Match EQ',
+      enabled: true,
+      bypassed: false,
+      preset: 'Mix Match',
+      params: maps.eq,
+    },
+    {
+      id: `match-comp-${stamp}`,
+      kind: 'comp',
+      name: 'Mix Match Comp',
+      enabled: true,
+      bypassed: false,
+      preset: 'Mix Match',
+      params: maps.comp,
+    },
+    {
+      id: `match-sat-${stamp}`,
+      kind: 'saturator',
+      name: 'Mix Match Color',
+      enabled: true,
+      bypassed: false,
+      preset: 'Mix Match',
+      params: maps.saturator,
+    },
+    {
+      id: `match-lim-${stamp}`,
+      kind: 'limiter',
+      name: 'Mix Match Limiter',
+      enabled: true,
+      bypassed: false,
+      preset: 'Mix Match',
+      params: maps.limiter,
+    },
+  ];
+}
