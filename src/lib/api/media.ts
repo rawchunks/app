@@ -46,7 +46,7 @@ export async function generateCover(
   });
   if (res.status === 402) {
     const result = await res.json().catch(() => ({}));
-    throw new UnpaidError(result?.error || 'Session budget exhausted');
+    throw new UnpaidError(result?.error || 'Out of credits. Add credits to continue.');
   }
   const result = await res.json().catch(() => ({}));
   if (!res.ok || !result?.imageUrl) {

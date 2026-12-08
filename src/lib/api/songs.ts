@@ -1,7 +1,8 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { api } from './client';
+import { api, API_URL } from './client';
 import { keys } from './keys';
 import { fetchPublicLyrics, type PublicLyrics } from '../lyrics/api';
+import { readCachedAudio, writeCachedAudio } from '../storage/media';
 import type { Song } from '../schema';
 
 export interface SongMeta {
@@ -22,6 +23,15 @@ const lyricsCache = new Map<string, CacheEntry<PublicLyrics>>();
 const songCache = new Map<string, CacheEntry<Song>>();
 const inflightMeta = new Map<string, Promise<SongMeta | null>>();
 const inflightLyrics = new Map<string, Promise<PublicLyrics | null>>();
+let activeQueryClient: QueryClient | null = null;
+
+export function bindSongsQueryClient(client: QueryClient | null): void {
+  if (client) activeQueryClient = client;
+}
+
+export function getSongsQueryClient(): QueryClient | null {
+  return activeQueryClient;
+}
 
 function prune<T>(map: Map<string, CacheEntry<T>>) {
   while (map.size > MAX_ENTRIES) {
@@ -112,6 +122,45 @@ export function setCachedSongRecord(song: Song): void {
   prune(songCache);
 }
 
+export function patchCachedSongRecord(
+  songId: string,
+  updates: Partial<Song>,
+  queryClient: QueryClient | null = activeQueryClient,
+): void {
+  if (!songId) return;
+  const existing = songCache.get(songId)?.value;
+  if (existing) {
+    const merged: Song = { ...existing, ...updates };
+    songCache.delete(songId);
+    songCache.set(songId, { value: merged, at: Date.now() });
+    prune(songCache);
+  } else {
+    songCache.delete(songId);
+  }
+  if (updates.url !== undefined || updates.duration !== undefined) {
+    lyricsCache.delete(songId);
+  }
+  if (queryClient) {
+    queryClient.setQueriesData<Song>(
+      { queryKey: ['songs', 'detail', songId] },
+      (prev) => (prev ? { ...prev, ...updates } : prev),
+    );
+    queryClient.setQueriesData<Song[]>(
+      { queryKey: keys.songs.creatorAll },
+      (prev) => (Array.isArray(prev) ? prev.map((s) => (s.id === songId ? { ...s, ...updates } : s)) : prev),
+    );
+    queryClient.setQueryData<Song[]>(keys.songs.public, (prev) =>
+      Array.isArray(prev) ? prev.map((s) => (s.id === songId ? { ...s, ...updates } : s)) : prev,
+    );
+    void queryClient.invalidateQueries({ queryKey: ['songs', 'detail', songId] });
+    void queryClient.invalidateQueries({ queryKey: keys.history.song(songId) });
+    if (updates.url !== undefined) {
+      void queryClient.invalidateQueries({ queryKey: ['songs', 'score', songId] });
+      void queryClient.invalidateQueries({ queryKey: keys.songs.lyrics(songId) });
+    }
+  }
+}
+
 export function clearSongPrefetchCache(): void {
   metaCache.clear();
   lyricsCache.clear();
@@ -186,10 +235,41 @@ export async function deleteSong(id: string, userAddress?: string): Promise<void
   lyricsCache.delete(id);
 }
 
-export async function downloadSong(url: string, filename: string): Promise<void> {
-  const response = await fetch(url);
+function isApiOriginAudio(url: string): boolean {
+  try {
+    const base = typeof window !== 'undefined' ? window.location.href : API_URL;
+    return new URL(url, base).origin === new URL(API_URL).origin;
+  } catch (err) {
+    console.warn('[songs] Could not parse download URL origin:', err);
+    return false;
+  }
+}
+
+export async function loadDownloadableAudio(
+  url: string,
+  userAddress?: string,
+): Promise<{ blob: Blob; contentType: string }> {
+  const cached = await readCachedAudio(url);
+  if (cached && cached.byteLength > 0) {
+    const inferredType = url.toLowerCase().includes('.mp3')
+      ? 'audio/mpeg'
+      : url.toLowerCase().includes('.flac')
+        ? 'audio/flac'
+        : 'audio/wav';
+    return { blob: new Blob([cached], { type: inferredType }), contentType: inferredType };
+  }
+  const response = isApiOriginAudio(url)
+    ? await api.fetch(url, userAddress ? { userAddress } : undefined)
+    : await fetch(url);
   if (!response.ok) throw new Error('Could not download audio');
-  const blob = await response.blob();
+  const contentType = response.headers?.get?.('content-type') || 'audio/wav';
+  const buf = await response.arrayBuffer();
+  void writeCachedAudio(url, buf, contentType);
+  return { blob: new Blob([buf], { type: contentType }), contentType };
+}
+
+export async function downloadSong(url: string, filename: string, userAddress?: string): Promise<void> {
+  const { blob } = await loadDownloadableAudio(url, userAddress);
   const objectUrl = URL.createObjectURL(blob);
   try {
     const anchor = document.createElement('a');
@@ -208,6 +288,7 @@ export function prefetchSong(
   song: Song | null | undefined,
   userAddress?: string,
 ): void {
+  if (queryClient) bindSongsQueryClient(queryClient);
   if (!song?.id || typeof window === 'undefined') return;
   setCachedSongRecord(song);
   queryClient?.setQueryData(keys.songs.detail(song.id, userAddress), song);
