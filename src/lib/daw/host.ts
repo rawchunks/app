@@ -516,12 +516,101 @@ export function extractScopeSamplesFromTelemetry(
 
 export interface ClipPlacement {
   clipKey: string;
+  clipId?: string;
   startSec: number;
   offsetSec: number;
   durationSec: number;
   fadeInSec?: number;
   fadeOutSec?: number;
+  fadeCurve?: FadeCurve;
+  fadeInShape?: number;
+  fadeInBend?: number;
+  fadeOutShape?: number;
+  fadeOutBend?: number;
   gain?: number;
+  gainDb?: number;
+  pan?: number;
+  warpMarkers?: ReadonlyArray<{ timelineSec: number; sourceSec: number }>;
+  anchors?: ReadonlyArray<ClipAnchor>;
+  gainEnvelope?: ReadonlyArray<ClipGainPoint>;
+  envShiftSec?: number;
+  devices?: ReadonlyArray<Device>;
+}
+
+/**
+ * Normalizes and time-shifts a pre-FX clip gain envelope relative to a split segment starting
+ * `shiftSec` seconds after the original clip start, preserving exact linear and quadratic-Bezier
+ * curve parity with `packages/dsp`'s `Envelope::eval_lin`.
+ */
+export function shiftGainEnvelopeForSegment(
+  points: readonly ClipGainPoint[],
+  shiftSec: number,
+): ClipGainPoint[] {
+  if (!points || points.length === 0) return [];
+  const raw = points
+    .filter((pt) => Number.isFinite(Number(pt.relSec)) && Number.isFinite(Number(pt.gainDb)))
+    .map((pt) => ({
+      relSec: Math.max(0, Number(pt.relSec) || 0),
+      gainDb: Math.max(-60, Math.min(24, Number(pt.gainDb) || 0)),
+      curve: Number.isFinite(pt.curve) ? Math.max(-1, Math.min(1, Number(pt.curve))) : 0,
+    }))
+    .sort((a, b) => a.relSec - b.relSec);
+
+  const shift = Math.max(0, Number.isFinite(shiftSec) ? shiftSec : 0);
+  if (raw.length === 0) return [];
+  if (shift <= 1e-6) return raw;
+
+  const sorted: ClipGainPoint[] = [];
+  for (const pt of raw) {
+    const prev = sorted[sorted.length - 1];
+    if (prev && Math.abs(pt.relSec - prev.relSec) < 1e-4) {
+      sorted[sorted.length - 1] = pt;
+    } else {
+      sorted.push(pt);
+    }
+  }
+  if (sorted.length === 0) return [];
+
+  const exact = sorted.find((pt) => Math.abs(pt.relSec - shift) <= 1e-4);
+  const out: ClipGainPoint[] = [];
+
+  if (exact) {
+    out.push({ relSec: 0, gainDb: exact.gainDb, curve: exact.curve ?? 0 });
+  } else if (sorted.length === 1 || shift <= sorted[0].relSec) {
+    out.push({ relSec: 0, gainDb: sorted[0].gainDb, curve: 0 });
+  } else if (shift >= sorted[sorted.length - 1].relSec) {
+    out.push({ relSec: 0, gainDb: sorted[sorted.length - 1].gainDb, curve: 0 });
+  } else {
+    let idx = 0;
+    for (let i = 0; i < sorted.length - 1; i++) {
+      if (sorted[i].relSec <= shift) idx = i;
+      else break;
+    }
+    const a = sorted[idx];
+    const b = sorted[idx + 1];
+    const span = Math.max(1e-9, b.relSec - a.relSec);
+    const u0 = Math.max(0, Math.min(1, (shift - a.relSec) / span));
+    const c = Math.max(-1, Math.min(1, a.curve ?? 0));
+    const frac = Math.abs(c) > 1e-6 ? u0 + c * u0 * (1 - u0) : u0;
+    const startDb = a.gainDb + (b.gainDb - a.gainDb) * frac;
+    const denom = 1 - c * u0;
+    const startCurve =
+      Math.abs(c) > 1e-6 && denom > 1e-9
+        ? Math.max(-1, Math.min(1, (c * (1 - u0)) / denom))
+        : 0;
+    out.push({ relSec: 0, gainDb: startDb, curve: startCurve });
+  }
+
+  for (const pt of sorted) {
+    if (pt.relSec > shift + 1e-4) {
+      out.push({
+        relSec: pt.relSec - shift,
+        gainDb: pt.gainDb,
+        curve: pt.curve ?? 0,
+      });
+    }
+  }
+  return out;
 }
 
 export interface SynthNoteTrigger {
@@ -534,6 +623,9 @@ export interface SynthNoteTrigger {
   pan?: number;
   gain?: number;
   startSec?: number;
+  pitchBend?: number;
+  slide?: number;
+  pressure?: number;
 }
 
 export interface DrumHitTrigger {
@@ -596,6 +688,11 @@ function createInitialTelemetry(): Telemetry {
     truePeakRight: -96,
     truePeakMax: -96,
     phase: 0,
+    correlation: 1,
+    xyPairs: new Float32Array(TELEMETRY_SCOPE_PAIRS * 2),
+    scopeLeft: new Float32Array(TELEMETRY_SCOPE_PAIRS),
+    scopeRight: new Float32Array(TELEMETRY_SCOPE_PAIRS),
+    scopeOffset: TELEMETRY_SCOPE_OFFSET,
     pdcSamples: 0,
     pdcMs: 0,
     cpuLoad: 0,
@@ -605,13 +702,103 @@ function createInitialTelemetry(): Telemetry {
   };
 }
 
+function encodeBase64(bytes: Uint8Array): string {
+  if (typeof btoa === 'function') {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+  return Buffer.from(bytes).toString('base64');
+}
+
+function decodeBase64(b64: string): Uint8Array {
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  const buf = Buffer.from(b64, 'base64');
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+const MAX_REVERB_IR_FRAMES = 48000 * 6;
+
+export function encodeIrFloat32Base64(interleaved: Float32Array): string {
+  const byteLen = interleaved.length * 4;
+  const bytes = new Uint8Array(byteLen);
+  const dv = new DataView(bytes.buffer);
+  for (let i = 0; i < interleaved.length; i++) {
+    dv.setFloat32(i * 4, Number.isFinite(interleaved[i]) ? interleaved[i] : 0, true);
+  }
+  return encodeBase64(bytes);
+}
+
+export function decodeIrFloat32Base64(b64: string): Float32Array {
+  if (!b64 || typeof b64 !== 'string') return new Float32Array(0);
+  const bytes = decodeBase64(b64);
+  const count = Math.floor(bytes.byteLength / 4);
+  if (count <= 0) return new Float32Array(0);
+  const out = new Float32Array(count);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, count * 4);
+  for (let i = 0; i < count; i++) {
+    out[i] = dv.getFloat32(i * 4, true);
+  }
+  return out;
+}
+
 function nowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
+function encodeSpatialOrbitStateBase64(spatial: Spatial, includeEmpty = false): string | undefined {
+  const kfs = Array.isArray(spatial.orbitKeyframes) ? spatial.orbitKeyframes : [];
+  if (kfs.length === 0 && !includeEmpty) return undefined;
+  const sorted = [...kfs]
+    .filter((k) => Number.isFinite(k.time) && k.time >= 0)
+    .sort((a, b) => a.time - b.time)
+    .slice(0, 64);
+  if (sorted.length === 0 && !includeEmpty) return undefined;
+
+  const params = spatialToOrbitParams(spatial);
+  const paramEntries = Object.entries(params)
+    .map(([k, v]) => [Number(k), v] as const)
+    .sort((a, b) => a[0] - b[0]);
+  const orbPayloadLen = 4 + sorted.length * 16;
+  const totalBytes = 8 + paramEntries.length * 12 + 8 + orbPayloadLen;
+  const out = new Uint8Array(totalBytes);
+  const dv = new DataView(out.buffer);
+
+  out[0] = 0x52; // R
+  out[1] = 0x43; // C
+  out[2] = 0x53; // S
+  out[3] = 0x54; // T
+  dv.setUint32(4, paramEntries.length >>> 0, true);
+  let pos = 8;
+  for (const [id, val] of paramEntries) {
+    dv.setUint32(pos, id >>> 0, true);
+    dv.setFloat64(pos + 4, val, true);
+    pos += 12;
+  }
+  out[pos + 0] = 0x4f; // O
+  out[pos + 1] = 0x52; // R
+  out[pos + 2] = 0x42; // B
+  out[pos + 3] = 0x31; // 1
+  dv.setUint32(pos + 4, orbPayloadLen >>> 0, true);
+  pos += 8;
+  dv.setUint32(pos, sorted.length >>> 0, true);
+  pos += 4;
+  for (const kf of sorted) {
+    dv.setFloat32(pos + 0, kf.time, true);
+    dv.setFloat32(pos + 4, Math.max(-180, Math.min(180, kf.azimuth)), true);
+    dv.setFloat32(pos + 8, Math.max(-90, Math.min(90, kf.elevation)), true);
+    dv.setFloat32(pos + 12, Math.max(0.2, Math.min(20, kf.distance)), true);
+    pos += 16;
+  }
+  return encodeBase64(out);
+}
+
 function mapDeviceKindForWorklet(kind: DeviceKind): string {
-  if (kind === 'custom') return 'script';
-  if (kind === 'wclap') return 'wclap';
   return kind;
 }
 
