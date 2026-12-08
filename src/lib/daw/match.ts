@@ -1,0 +1,553 @@
+/**
+ * $0 Bounded Reference-to-DSP-Chain Matcher (`match.ts`)
+ * - Pure local acoustic analyzer + two-stage optimizer (zero cloud API cost):
+ *   1. Analytical Stage: 31-band 1/3-octave LTAS (20 Hz–20 kHz), ITU-R BS.1770-4
+ *      integrated LUFS, 4x true-peak, crest factor, and Mid/Side stereo width delta
+ *      -> computes studio-safe initial seed for Eq8, Comp, Saturator, and Limiter.
+ *   2. Iterative Bounded Powell / Nelder-Mead Stage: 25–40 bounded evaluations against
+ *      real `engine.wasm` offline bounce (inside `worker/bounce.ts`) or deterministic
+ *      pure-DSP fast evaluator, minimizing weighted perceptual loss.
+ * - Returns 100% editable stock knob patches ready for isolated preview or target track
+ *   application with loudness-matched A/B audition.
+ */
+
+import type { Device } from './types';
+
+export const LTAS_31_CENTERS_HZ: readonly number[] = [
+  20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630,
+  800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000,
+  12500, 16000, 20000,
+];
+
+export interface Eq8BandSpec {
+  id: string;
+  label: string;
+  freq: number;
+  rangeHz: readonly [number, number];
+  type: 'lowshelf' | 'peaking' | 'highshelf';
+  defaultQ: number;
+}
+
+export const EQ8_BAND_SPECS: readonly Eq8BandSpec[] = [
+  { id: 'sub', label: 'SUB', freq: 40, rangeHz: [20, 70], type: 'lowshelf', defaultQ: 0.71 },
+  { id: 'bass', label: 'BASS', freq: 100, rangeHz: [70, 170], type: 'peaking', defaultQ: 1.05 },
+  { id: 'lowmid', label: 'L-MID', freq: 250, rangeHz: [170, 420], type: 'peaking', defaultQ: 1.15 },
+  { id: 'mid', label: 'MID', freq: 600, rangeHz: [420, 1000], type: 'peaking', defaultQ: 1.1 },
+  { id: 'uppermid', label: 'U-MID', freq: 1500, rangeHz: [1000, 2400], type: 'peaking', defaultQ: 1.1 },
+  { id: 'pres', label: 'PRES', freq: 3500, rangeHz: [2400, 5500], type: 'peaking', defaultQ: 1.15 },
+  { id: 'brill', label: 'BRILL', freq: 7500, rangeHz: [5500, 10500], type: 'peaking', defaultQ: 1.0 },
+  { id: 'air', label: 'AIR', freq: 14000, rangeHz: [10500, 20000], type: 'highshelf', defaultQ: 0.71 },
+];
+
+export const MATCH_PARAM_BOUNDS = {
+  eqGainDb: { min: -9.0, max: 9.0 },
+  eqQ: { min: 0.5, max: 4.0 },
+  compThresholdDb: { min: -36.0, max: -4.0 },
+  compRatio: { min: 1.0, max: 8.0 },
+  compAttackMs: { min: 3.0, max: 60.0 },
+  compReleaseMs: { min: 40.0, max: 400.0 },
+  compKneeDb: { min: 0.0, max: 12.0 },
+  compMakeupDb: { min: -6.0, max: 12.0 },
+  compMix: { min: 0.0, max: 1.0 },
+  satDrive: { min: 0.0, max: 0.75 },
+  satMix: { min: 0.0, max: 0.8 },
+  satTone: { min: 0.2, max: 0.9 },
+  limCeilingDb: { min: -2.0, max: -0.1 },
+  limGainDb: { min: 0.0, max: 14.0 },
+  limLiftDb: { min: 0.0, max: 4.0 },
+  limReleaseMs: { min: 30.0, max: 300.0 },
+  limClipKnee: { min: 0.0, max: 0.8 },
+  stereoWidth: { min: 0.5, max: 1.5 },
+} as const;
+
+export interface MatchMetrics {
+  /** 31-band 1/3-octave LTAS power spectrum in dBFS (20 Hz..20 kHz). */
+  ltas31Db: number[];
+  /** ITU-R BS.1770-4 gated integrated loudness in LUFS. */
+  lufsI: number;
+  /** 4x oversampled true peak in dBTP. */
+  truePeakDbtp: number;
+  /** Stereo RMS level in dBFS. */
+  rmsDb: number;
+  /** Peak-to-RMS crest factor in dB. */
+  crestDb: number;
+  /** Mid/Side stereo width ratio (0 = mono, 1 = balanced stereo, >1 = wide). */
+  msWidth: number;
+  /** L/R stereo phase correlation in [-1, 1]. */
+  correlation: number;
+}
+
+export interface MatchEqBand {
+  id: string;
+  label: string;
+  freq: number;
+  gainDb: number;
+  q: number;
+  type: 'lowshelf' | 'peaking' | 'highshelf';
+  enabled: boolean;
+}
+
+export interface MatchCompPatch {
+  thresholdDb: number;
+  ratio: number;
+  attackMs: number;
+  releaseMs: number;
+  kneeDb: number;
+  makeupDb: number;
+  mix: number;
+}
+
+export interface MatchSaturatorPatch {
+  drive: number;
+  mix: number;
+  tone: number;
+  mode: 'tape' | 'soft' | 'tube';
+}
+
+export interface MatchLimiterPatch {
+  ceilingDb: number;
+  gainDb: number;
+  liftDb: number;
+  releaseMs: number;
+  clipKnee: number;
+}
+
+export interface MatchChainParams {
+  eqBands: MatchEqBand[];
+  comp: MatchCompPatch;
+  saturator: MatchSaturatorPatch;
+  limiter: MatchLimiterPatch;
+  stereoWidth: number;
+}
+
+export interface MatchLossWeights {
+  ltas: number;
+  lufs: number;
+  crest: number;
+  width: number;
+  regularization: number;
+}
+
+export interface MatchOptions {
+  /** Spectral match strength [0.1..1.0], default 0.85. */
+  strength?: number;
+  /** Bounded evaluation budget clamped to [25, 40], default 32. */
+  maxEvaluations?: number;
+  /** Maximum analysis excerpt duration in seconds, default 3.0. */
+  analysisWindowSec?: number;
+  /** Optional custom loss weights. */
+  weights?: Partial<MatchLossWeights>;
+}
+
+export interface MatchResult {
+  eqBands: MatchEqBand[];
+  comp: MatchCompPatch;
+  saturator: MatchSaturatorPatch;
+  limiter: MatchLimiterPatch;
+  stereoWidth: number;
+  abCompensationDb: number;
+  beforeMetrics: MatchMetrics;
+  afterMetrics: MatchMetrics;
+  beforeLoss: number;
+  afterLoss: number;
+  iterations: number;
+  elapsedMs: number;
+  backend: 'wasm' | 'dsp';
+}
+
+export type ChainEvaluator = (
+  params: MatchChainParams,
+) => Promise<MatchMetrics> | MatchMetrics;
+
+const DEFAULT_WEIGHTS: MatchLossWeights = {
+  ltas: 1.0,
+  lufs: 1.15,
+  crest: 0.75,
+  width: 0.9,
+  regularization: 0.04,
+};
+
+function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+function dbToLin(db: number): number {
+  return Math.pow(10, db / 20);
+}
+
+function linToDb(lin: number): number {
+  return 20 * Math.log10(Math.max(1e-7, lin));
+}
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/**
+ * In-place iterative radix-2 Cooley-Tukey FFT (`N` must be a power of 2).
+ */
+function fftRadix2(re: Float64Array, im: Float64Array): void {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const ang = (-2 * Math.PI) / len;
+    const wLenRe = Math.cos(ang);
+    const wLenIm = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1;
+      let wIm = 0;
+      for (let j = 0; j < half; j++) {
+        const uRe = re[i + j];
+        const uIm = im[i + j];
+        const vRe = re[i + j + half] * wRe - im[i + j + half] * wIm;
+        const vIm = re[i + j + half] * wIm + im[i + j + half] * wRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const nextWRe = wRe * wLenRe - wIm * wLenIm;
+        wIm = wRe * wLenIm + wIm * wLenRe;
+        wRe = nextWRe;
+      }
+    }
+  }
+}
+
+interface BiquadCoeffs {
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+function designRbjBiquad(
+  type: 'lowshelf' | 'peaking' | 'highshelf' | 'highpass',
+  freqHz: number,
+  gainDb: number,
+  q: number,
+  sampleRate: number,
+): BiquadCoeffs {
+  const sr = Math.max(8000, sampleRate);
+  const f = clamp(freqHz, 15, sr * 0.48);
+  const w0 = (2 * Math.PI * f) / sr;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const safeQ = Math.max(0.2, q);
+  const alpha = sinW0 / (2 * safeQ);
+  const A = Math.pow(10, gainDb / 40);
+
+  let b0 = 1;
+  let b1 = 0;
+  let b2 = 0;
+  let a0 = 1;
+  let a1 = 0;
+  let a2 = 0;
+
+  if (type === 'peaking') {
+    b0 = 1 + alpha * A;
+    b1 = -2 * cosW0;
+    b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha / A;
+  } else if (type === 'lowshelf') {
+    const twoSqrtAAlpha = 2 * Math.sqrt(A) * (sinW0 / (2 * Math.max(0.4, safeQ)));
+    b0 = A * (A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = 2 * A * (A - 1 - (A + 1) * cosW0);
+    b2 = A * (A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = -2 * (A - 1 + (A + 1) * cosW0);
+    a2 = A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha;
+  } else if (type === 'highshelf') {
+    const twoSqrtAAlpha = 2 * Math.sqrt(A) * (sinW0 / (2 * Math.max(0.4, safeQ)));
+    b0 = A * (A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = -2 * A * (A - 1 + (A + 1) * cosW0);
+    b2 = A * (A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = 2 * (A - 1 - (A + 1) * cosW0);
+    a2 = A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha;
+  } else {
+    // highpass (RLB K-weighting Stage 2)
+    b0 = (1 + cosW0) * 0.5;
+    b1 = -(1 + cosW0);
+    b2 = (1 + cosW0) * 0.5;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  }
+
+  return {
+    b0: b0 / a0,
+    b1: b1 / a0,
+    b2: b2 / a0,
+    a1: a1 / a0,
+    a2: a2 / a0,
+  };
+}
+
+function applyBiquadInPlace(buf: Float32Array, c: BiquadCoeffs): void {
+  let x1 = 0;
+  let x2 = 0;
+  let y1 = 0;
+  let y2 = 0;
+  const { b0, b1, b2, a1, a2 } = c;
+  for (let i = 0; i < buf.length; i++) {
+    const x0 = buf[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = y0;
+    buf[i] = y0;
+  }
+}
+
+/**
+ * Exact ITU-R BS.1770-4 K-weighted dual-gated integrated LUFS measurement.
+ */
+export function measureBs1770Lufs(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+): number {
+  const frames = Math.min(left.length, right.length);
+  if (frames === 0) return -70;
+  const sr = Math.max(8000, Math.round(sampleRate) || 48000);
+
+  // Stage 1: pre-filter high-shelf (+4 dB @ 1681.97 Hz), Stage 2: RLB high-pass (38.14 Hz)
+  const shelf = designRbjBiquad('highshelf', 1681.97445, 3.99984385, 0.7071752, sr);
+  const rlb = designRbjBiquad('highpass', 38.13547, 0, 0.500327, sr);
+
+  const kl = left.slice(0, frames);
+  const kr = right.slice(0, frames);
+  applyBiquadInPlace(kl, shelf);
+  applyBiquadInPlace(kl, rlb);
+  applyBiquadInPlace(kr, shelf);
+  applyBiquadInPlace(kr, rlb);
+
+  const blockFrames = Math.max(64, Math.round(0.4 * sr));
+  const hopFrames = Math.max(32, Math.round(0.1 * sr));
+
+  if (frames < blockFrames) {
+    let sumSq = 0;
+    for (let i = 0; i < frames; i++) {
+      sumSq += kl[i] * kl[i] + kr[i] * kr[i];
+    }
+    const meanPow = sumSq / frames;
+    if (!(meanPow > 1e-12)) return -70;
+    return clamp(-0.691 + 10 * Math.log10(meanPow), -70, 0);
+  }
+
+  const blockPowers: number[] = [];
+  for (let start = 0; start + blockFrames <= frames; start += hopFrames) {
+    let sumSq = 0;
+    for (let i = 0; i < blockFrames; i++) {
+      const idx = start + i;
+      sumSq += kl[idx] * kl[idx] + kr[idx] * kr[idx];
+    }
+    const meanPow = sumSq / blockFrames;
+    const blockLufs = meanPow > 1e-12 ? -0.691 + 10 * Math.log10(meanPow) : -120;
+    if (blockLufs > -70) {
+      blockPowers.push(meanPow);
+    }
+  }
+
+  if (blockPowers.length === 0) return -70;
+  let absSum = 0;
+  for (let i = 0; i < blockPowers.length; i++) absSum += blockPowers[i];
+  const ungatedPow = absSum / blockPowers.length;
+  const relThreshLufs = -0.691 + 10 * Math.log10(Math.max(1e-12, ungatedPow)) - 10;
+  const relThreshPow = Math.pow(10, (relThreshLufs + 0.691) / 10);
+
+  let gatedSum = 0;
+  let gatedCount = 0;
+  for (let i = 0; i < blockPowers.length; i++) {
+    if (blockPowers[i] > relThreshPow) {
+      gatedSum += blockPowers[i];
+      gatedCount++;
+    }
+  }
+  const finalPow = gatedCount > 0 ? gatedSum / gatedCount : ungatedPow;
+  if (!(finalPow > 1e-12)) return -70;
+  return clamp(-0.691 + 10 * Math.log10(finalPow), -70, 0);
+}
+
+/**
+ * 4x cubic Hermite oversampled True-Peak measurement in dBTP.
+ */
+export function measureTruePeakDbtp(left: Float32Array, right: Float32Array): number {
+  const frames = Math.min(left.length, right.length);
+  if (frames === 0) return -96;
+
+  let peak = 0;
+  const scanChannel = (buf: Float32Array) => {
+    for (let i = 0; i < frames; i++) {
+      const a = Math.abs(buf[i]);
+      if (a > peak) peak = a;
+      if (i >= 1 && i + 2 < frames) {
+        const y0 = buf[i - 1];
+        const y1 = buf[i];
+        const y2 = buf[i + 1];
+        const y3 = buf[i + 2];
+        const c0 = y1;
+        const c1 = 0.5 * (y2 - y0);
+        const c2 = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3;
+        const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        for (let sub = 1; sub <= 3; sub++) {
+          const t = sub * 0.25;
+          const interp = Math.abs(((c3 * t + c2) * t + c1) * t + c0);
+          if (interp > peak) peak = interp;
+        }
+      }
+    }
+  };
+  scanChannel(left);
+  scanChannel(right);
+  return clamp(linToDb(peak), -96, 12);
+}
+
+/**
+ * Computes 31-band 1/3-octave LTAS (20 Hz..20 kHz), BS.1770-4 LUFS, true-peak,
+ * crest factor, Mid/Side stereo width, and L/R correlation.
+ */
+export function analyzeReferenceMetrics(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+  overrides?: { lufsI?: number; truePeakDbtp?: number },
+): MatchMetrics {
+  const frames = Math.min(left.length, right.length);
+  const sr = Math.max(8000, Math.round(sampleRate) || 48000);
+  if (frames === 0) {
+    return {
+      ltas31Db: LTAS_31_CENTERS_HZ.map(() => -96),
+      lufsI: -70,
+      truePeakDbtp: -96,
+      rmsDb: -96,
+      crestDb: 1,
+      msWidth: 1,
+      correlation: 1,
+    };
+  }
+
+  // RMS, Mid/Side width, and stereo phase correlation
+  let sumL2 = 0;
+  let sumR2 = 0;
+  let sumLR = 0;
+  let sumM2 = 0;
+  let sumS2 = 0;
+  for (let i = 0; i < frames; i++) {
+    const l = left[i];
+    const r = right[i];
+    sumL2 += l * l;
+    sumR2 += r * r;
+    sumLR += l * r;
+    const m = 0.5 * (l + r);
+    const s = 0.5 * (l - r);
+    sumM2 += m * m;
+    sumS2 += s * s;
+  }
+  const rms = Math.sqrt((sumL2 + sumR2) / (2 * frames));
+  const rmsDb = clamp(linToDb(rms), -96, 6);
+  const rmsM = Math.sqrt(sumM2 / frames);
+  const rmsS = Math.sqrt(sumS2 / frames);
+  const msWidth = clamp(rmsM > 1e-7 ? rmsS / rmsM : 0, 0, 2.0);
+  const correlation = clamp(sumLR / (Math.sqrt(sumL2 * sumR2) + 1e-12), -1, 1);
+
+  const lufsI =
+    typeof overrides?.lufsI === 'number' && Number.isFinite(overrides.lufsI)
+      ? clamp(overrides.lufsI, -70, 0)
+      : measureBs1770Lufs(left, right, sr);
+  const truePeakDbtp =
+    typeof overrides?.truePeakDbtp === 'number' && Number.isFinite(overrides.truePeakDbtp)
+      ? clamp(overrides.truePeakDbtp, -96, 12)
+      : measureTruePeakDbtp(left, right);
+  const crestDb = clamp(truePeakDbtp - rmsDb, 1.0, 30.0);
+
+  // 31-band 1/3-octave LTAS via Hann-windowed radix-2 FFT (4096 bins)
+  const fftSize = 4096;
+  const halfBins = fftSize >> 1;
+  const win = new Float64Array(fftSize);
+  let winPowerSum = 0;
+  for (let i = 0; i < fftSize; i++) {
+    const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (fftSize - 1)));
+    win[i] = w;
+    winPowerSum += w * w;
+  }
+  const normFactor = 2 / Math.max(1e-9, fftSize * winPowerSum);
+
+  const maxWindows = 48;
+  const availableStarts = Math.max(1, frames - fftSize + 1);
+  const numWindows = frames <= fftSize ? 1 : Math.min(maxWindows, Math.max(1, Math.ceil(frames / (fftSize >> 1))));
+  const hop = numWindows > 1 ? Math.floor((availableStarts - 1) / (numWindows - 1)) : 0;
+
+  const avgSpec = new Float64Array(halfBins + 1);
+  const re = new Float64Array(fftSize);
+  const im = new Float64Array(fftSize);
+
+  for (let w = 0; w < numWindows; w++) {
+    const start = Math.min(Math.max(0, frames - fftSize), w * hop);
+    re.fill(0);
+    im.fill(0);
+    const len = Math.min(fftSize, frames - start);
+    for (let i = 0; i < len; i++) {
+      const mono = 0.5 * (left[start + i] + right[start + i]);
+      re[i] = mono * win[i];
+    }
+    fftRadix2(re, im);
+    for (let b = 0; b <= halfBins; b++) {
+      avgSpec[b] += (re[b] * re[b] + im[b] * im[b]) * normFactor;
+    }
+  }
+  for (let b = 0; b <= halfBins; b++) {
+    avgSpec[b] /= numWindows;
+  }
+
+  const binHz = sr / fftSize;
+  const thirdOctRatio = Math.pow(2, 1 / 6);
+  const ltas31Db = LTAS_31_CENTERS_HZ.map((fc) => {
+    const fLo = fc / thirdOctRatio;
+    const fHi = Math.min(sr * 0.495, fc * thirdOctRatio);
+    const bLo = clamp(Math.floor(fLo / binHz), 1, halfBins);
+    const bHi = clamp(Math.ceil(fHi / binHz), bLo, halfBins);
+    let bandPower = 0;
+    let count = 0;
+    for (let b = bLo; b <= bHi; b++) {
+      bandPower += avgSpec[b];
+      count++;
+    }
+    const meanP = count > 0 ? bandPower / count : 1e-12;
+    return round2(clamp(10 * Math.log10(Math.max(meanP, 1e-12)), -96, 12));
+  });
+
+  return {
+    ltas31Db,
+    lufsI: round2(lufsI),
+    truePeakDbtp: round2(truePeakDbtp),
+    rmsDb: round2(rmsDb),
+    crestDb: round2(crestDb),
+    msWidth: round2(msWidth),
+    correlation: round2(correlation),
+  };
+}
