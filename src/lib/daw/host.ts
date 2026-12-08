@@ -422,6 +422,21 @@ export function normalizeDeviceParam(
   return Math.max(0, Math.min(1, (rawValue - range.min) / (range.max - range.min)));
 }
 
+export function scaleDeviceAutomationPoint(
+  kind: DeviceKind | 'spatial' | undefined,
+  paramKey: string,
+  normValue: number,
+  trimOffset = 0,
+): number {
+  const safeNorm = Number.isFinite(normValue) ? normValue : 0;
+  const range = getDeviceParamRange(kind, paramKey);
+  if (!range || range.max <= range.min) {
+    return safeNorm + trimOffset;
+  }
+  const clamped = Math.max(0, Math.min(1, safeNorm + trimOffset));
+  return range.min + clamped * (range.max - range.min);
+}
+
 export const PROCESSOR_NAME = 'dsp';
 export const WORKLET_URL = '/dsp/worklet.js';
 export const WASM_URL = '/dsp/engine.wasm';
