@@ -463,13 +463,6 @@ export interface PluginTelemetryMeter {
   vocoderBands?: Float32Array | number[];
 }
 
-export const PROCESSOR_NAME = 'dsp';
-export const WORKLET_URL = '/dsp/worklet.js';
-export const WASM_URL = '/dsp/engine.wasm';
-export const TELEMETRY_FLOATS = 664;
-export const SPECTRUM_BINS = 128;
-export const AUTHORITATIVE_TRANSPORT_WINDOW_MS = 600;
-
 export interface UploadedClipMeta {
   clipId: number;
   clipKey: string;
@@ -802,319 +795,6 @@ function mapDeviceKindForWorklet(kind: DeviceKind): string {
   return kind;
 }
 
-const SYNTH_WAVE_MAP: Record<string, number> = {
-  sawtooth: 0,
-  saw: 0,
-  bass: 0,
-  square: 1,
-  pulse: 1,
-  triangle: 2,
-  tri: 2,
-  sine: 3,
-  sub: 3,
-  supersaw: 4,
-  pad: 4,
-  lead: 4,
-  rhodes: 5,
-  fm: 5,
-  ep: 5,
-  piano: 5,
-  keys: 5,
-  pluck: 5,
-};
-
-export function encodeSynthWave(wave?: string | number): number {
-  if (typeof wave === 'number' && Number.isFinite(wave)) return Math.round(wave);
-  if (typeof wave !== 'string' || !wave.trim()) return -1;
-  return SYNTH_WAVE_MAP[wave.trim().toLowerCase()] ?? 0;
-}
-
-const DRUM_VOICE_MAP: Record<string, number> = {
-  bd: 0,
-  kick: 0,
-  sd: 1,
-  snare: 1,
-  hh: 2,
-  ch: 2,
-  hat: 2,
-  hihat: 2,
-  oh: 3,
-  openhat: 3,
-  cp: 4,
-  clap: 4,
-  rim: 5,
-  rimshot: 5,
-  lt: 6,
-  lowtom: 6,
-  tom: 6,
-  mt: 7,
-  midtom: 7,
-  ht: 8,
-  hightom: 8,
-  rd: 9,
-  ride: 9,
-  cr: 10,
-  crash: 10,
-  cy: 10,
-  cb: 11,
-  cowbell: 11,
-  cl: 12,
-  clave: 12,
-  sh: 13,
-  shaker: 13,
-  perc: 14,
-  pc: 14,
-  sub: 15,
-  '808': 15,
-  boom: 15,
-};
-
-export function encodeDrumVoice(voice: string | number): number {
-  if (typeof voice === 'number' && Number.isFinite(voice)) return Math.max(0, Math.min(15, Math.round(voice)));
-  if (typeof voice !== 'string') return 0;
-  return DRUM_VOICE_MAP[voice.trim().toLowerCase()] ?? 0;
-}
-
-const FILTER_KIND_MAP: Record<string, number> = {
-  peaking: 0,
-  bell: 0,
-  lowshelf: 1,
-  highshelf: 2,
-  highpass: 3,
-  hp: 3,
-  lowpass: 4,
-  lp: 4,
-  notch: 5,
-  bandpass: 6,
-  bp: 6,
-};
-
-const COMP_MODE_MAP: Record<string, number> = { vca: 0, fet: 1, opto: 2, bus: 3 };
-const SAT_MODE_MAP: Record<string, number> = { soft: 0, tape: 1, tube: 2, fold: 3, bitcrush: 4, diode: 5 };
-const MOD_MODE_MAP: Record<string, number> = { chorus: 0, flanger: 1, phaser: 2, tremolo: 3, autopan: 4, lfo: 5 };
-const MOD_SHAPE_MAP: Record<string, number> = { sine: 0, triangle: 1, saw: 2, sawtooth: 2, square: 3, random: 4, snh: 5 };
-const FILTER_MODE_MAP: Record<string, number> = { lowpass: 0, lp: 0, highpass: 1, hp: 1, bandpass: 2, bp: 2, notch: 3 };
-const KIT_MODE_MAP: Record<string, number> = { '808': 0, '909': 1, acoustic: 2 };
-const DELAY_DIV_MAP: Record<string, number> = {
-  '1/1': 0, '1/2d': 1, '1/2': 2, '1/2t': 3, '1/4d': 4, '1/4': 5, '1/4t': 6, '1/8d': 7,
-  '1/8': 8, '1/8t': 9, '1/16d': 10, '1/16': 11, '1/16t': 12, '1/32': 13,
-};
-
-function toNum(v: number | string | boolean, map?: Record<string, number>): number {
-  if (typeof v === 'boolean') return v ? 1 : 0;
-  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
-  const k = v.trim().toLowerCase();
-  if (map && k in map) return map[k];
-  const parsed = Number(v);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-/**
- * Translates high-level Device params into the exact numeric `param_id -> f64` table
- * expected by `app/dsp/src/devices/*.rs` via `worklet.js` (`device.params`).
- * Already-numeric keys (e.g. from `/dsp/shelf.json` `defaults`) pass through verbatim.
- */
-export function encodeDeviceParams(
-  kind: DeviceKind,
-  params: Record<string, number | string | boolean>,
-): Record<number, number> {
-  const out: Record<number, number> = {};
-  for (const [key, raw] of Object.entries(params)) {
-    if (/^\d+$/.test(key)) {
-      out[Number(key)] = toNum(raw);
-      continue;
-    }
-
-    switch (kind) {
-      case 'eq': {
-        if (key === 'linearPhase') out[0] = toNum(raw);
-        else if (key === 'masterMode') out[1] = toNum(raw);
-        else if (key === 'firTaps') out[2] = toNum(raw);
-        else if (key === 'outputDb' || key === 'outputGainDb') out[3] = toNum(raw);
-        else if (key === 'low') { out[10] = 1; out[11] = 120; out[12] = toNum(raw); out[14] = 1; }
-        else if (key === 'mid') { out[20] = 1; out[21] = 1000; out[22] = toNum(raw); out[24] = 0; }
-        else if (key === 'high') { out[30] = 1; out[31] = 8000; out[32] = toNum(raw); out[34] = 2; }
-        else {
-          const m = /^b([1-8])(Enabled|Freq|Gain|Q|Type|Kind|Mode)$/i.exec(key);
-          if (m) {
-            const base = 10 + (Number(m[1]) - 1) * 10;
-            const field = m[2].toLowerCase();
-            if (field === 'enabled') out[base] = toNum(raw);
-            else if (field === 'freq') out[base + 1] = toNum(raw);
-            else if (field === 'gain') { out[base] = 1; out[base + 2] = toNum(raw); }
-            else if (field === 'q') out[base + 3] = toNum(raw);
-            else if (field === 'type' || field === 'kind') out[base + 4] = toNum(raw, FILTER_KIND_MAP);
-          }
-        }
-        break;
-      }
-      case 'comp': {
-        if (key === 'threshold' || key === 'thresholdDb') out[0] = toNum(raw);
-        else if (key === 'ratio') out[1] = toNum(raw);
-        else if (key === 'attack' || key === 'attackSec') out[2] = toNum(raw);
-        else if (key === 'attackMs') out[2] = toNum(raw) / 1000;
-        else if (key === 'release' || key === 'releaseSec') out[3] = toNum(raw);
-        else if (key === 'releaseMs') out[3] = toNum(raw) / 1000;
-        else if (key === 'knee' || key === 'kneeDb') out[4] = toNum(raw);
-        else if (key === 'makeup' || key === 'makeupDb') out[5] = toNum(raw);
-        else if (key === 'scHpfHz' || key === 'sidechainHpf') out[6] = toNum(raw);
-        else if (key === 'mix' || key === 'wet') out[7] = toNum(raw);
-        else if (key === 'mode') out[8] = toNum(raw, COMP_MODE_MAP);
-        else if (key === 'lookaheadMs' || key === 'lookahead') out[9] = toNum(raw);
-        else if (key === 'useSidechain' || key === 'sidechain') out[10] = toNum(raw);
-        break;
-      }
-      case 'limiter': {
-        if (key === 'ceiling' || key === 'ceilingDb' || key === 'ceilDb') out[0] = toNum(raw);
-        else if (key === 'drive' || key === 'driveDb') out[1] = toNum(raw);
-        else if (key === 'release' || key === 'releaseSec') out[2] = toNum(raw);
-        else if (key === 'releaseMs') out[2] = toNum(raw) / 1000;
-        else if (key === 'lookaheadMs' || key === 'lookahead') out[3] = toNum(raw);
-        else if (key === 'targetLufs' || key === 'lufsTarget') out[4] = toNum(raw);
-        else if (key === 'ditherBits') out[5] = toNum(raw);
-        break;
-      }
-      case 'reverb': {
-        if (key === 'decay' || key === 'decaySec') out[0] = toNum(raw);
-        else if (key === 'wet' || key === 'mix') out[1] = toNum(raw);
-        else if (key === 'damping' || key === 'dampHz') {
-          const val = toNum(raw);
-          out[2] = val <= 1 ? 600 + (1 - val) * 14000 : val;
-        } else if (key === 'preDelayMs' || key === 'predelayMs' || key === 'preDelay') out[3] = toNum(raw);
-        else if (key === 'size') out[4] = toNum(raw);
-        else if (key === 'width') out[5] = toNum(raw);
-        else if (key === 'shimmer') out[6] = toNum(raw);
-        else if (key === 'freeze') out[7] = toNum(raw);
-        else if (key === 'duck') out[8] = toNum(raw);
-        break;
-      }
-      case 'delay': {
-        if (key === 'time' || key === 'timeSec') out[0] = toNum(raw);
-        else if (key === 'timeMs') out[0] = toNum(raw) / 1000;
-        else if (key === 'feedback') out[1] = toNum(raw);
-        else if (key === 'wet' || key === 'mix') out[2] = toNum(raw);
-        else if (key === 'sync') out[3] = toNum(raw);
-        else if (key === 'division') out[4] = toNum(raw, DELAY_DIV_MAP);
-        else if (key === 'mode') out[5] = toNum(raw);
-        else if (key === 'pingPong') out[5] = toNum(raw) ? 1 : 0;
-        else if (key === 'hpfHz' || key === 'hpf') out[6] = toNum(raw);
-        else if (key === 'lpfHz' || key === 'lpf' || key === 'filterHz') out[7] = toNum(raw);
-        else if (key === 'spread') out[8] = toNum(raw);
-        else if (key === 'duck') out[9] = toNum(raw);
-        break;
-      }
-      case 'saturator': {
-        if (key === 'drive') out[0] = toNum(raw);
-        else if (key === 'wet' || key === 'mix') out[1] = toNum(raw);
-        else if (key === 'mode') out[2] = toNum(raw, SAT_MODE_MAP);
-        else if (key === 'bias') out[3] = toNum(raw);
-        else if (key === 'tone' || key === 'toneHz') {
-          const val = toNum(raw);
-          out[4] = val <= 1 ? 1200 + val * 16800 : val;
-        } else if (key === 'output' || key === 'outputDb') out[5] = toNum(raw);
-        break;
-      }
-      case 'filter': {
-        if (key === 'cutoff' || key === 'freq') out[0] = toNum(raw);
-        else if (key === 'resonance' || key === 'q') out[1] = toNum(raw);
-        else if (key === 'mode' || key === 'type') out[2] = toNum(raw, FILTER_MODE_MAP);
-        else if (key === 'drive') out[3] = toNum(raw);
-        else if (key === 'wet' || key === 'mix') out[4] = toNum(raw);
-        break;
-      }
-      case 'pitch': {
-        if (key === 'semitones' || key === 'pitch') out[0] = toNum(raw);
-        else if (key === 'cents' || key === 'fine') out[1] = toNum(raw);
-        else if (key === 'formant') out[2] = toNum(raw);
-        else if (key === 'timeRatio' || key === 'stretch') out[3] = toNum(raw);
-        else if (key === 'grainMs') out[4] = toNum(raw);
-        else if (key === 'wet' || key === 'mix') out[5] = toNum(raw);
-        break;
-      }
-      case 'modulator': {
-        if (key === 'rate' || key === 'rateHz') out[0] = toNum(raw);
-        else if (key === 'depth') out[1] = toNum(raw);
-        else if (key === 'wet' || key === 'mix') out[2] = toNum(raw);
-        else if (key === 'shape') out[3] = toNum(raw, MOD_SHAPE_MAP);
-        else if (key === 'mode') out[4] = toNum(raw, MOD_MODE_MAP);
-        else if (key === 'sync') out[5] = toNum(raw);
-        else if (key === 'division') out[6] = toNum(raw, DELAY_DIV_MAP);
-        else if (key === 'phase' || key === 'phaseDeg') out[7] = toNum(raw);
-        else if (key === 'targetSlot') out[8] = toNum(raw);
-        else if (key === 'targetParam') out[9] = toNum(raw);
-        else if (key === 'modAmount') out[10] = toNum(raw);
-        break;
-      }
-      case 'spatial': {
-        if (key === 'azimuth') out[0] = toNum(raw);
-        else if (key === 'elevation') out[1] = toNum(raw);
-        else if (key === 'distance') out[2] = toNum(raw);
-        else if (key === 'roomSize') out[3] = toNum(raw);
-        else if (key === 'spread') out[4] = toNum(raw);
-        else if (key === 'hoaOrder') out[5] = toNum(raw);
-        break;
-      }
-      case 'sculpt': {
-        if (key === 'crest') out[0] = toNum(raw);
-        else if (key === 'texture') out[1] = toNum(raw);
-        else if (key === 'drive') out[2] = toNum(raw);
-        else if (key === 'fadeIn') out[3] = toNum(raw);
-        else if (key === 'fadeOut') out[4] = toNum(raw);
-        else if (key === 'mix' || key === 'wet') out[5] = toNum(raw);
-        else if (key === 'durationHint') out[6] = toNum(raw);
-        break;
-      }
-      case 'synth': {
-        if (key === 'waveform' || key === 'wave') out[0] = encodeSynthWave(raw as string | number);
-        else if (key === 'attack') out[1] = toNum(raw);
-        else if (key === 'decay') out[2] = toNum(raw);
-        else if (key === 'sustain') out[3] = toNum(raw);
-        else if (key === 'release') out[4] = toNum(raw);
-        else if (key === 'cutoff') out[5] = toNum(raw);
-        else if (key === 'resonance') out[6] = toNum(raw);
-        else if (key === 'filterEnvAmt') out[7] = toNum(raw);
-        else if (key === 'detune' || key === 'detuneCents') out[8] = toNum(raw);
-        else if (key === 'subLevel') out[9] = toNum(raw);
-        else if (key === 'gain') out[10] = toNum(raw);
-        break;
-      }
-      case 'drums': {
-        if (key === 'kit') out[0] = toNum(raw, KIT_MODE_MAP);
-        else if (key === 'tune' || key === 'tuneSemi') out[1] = toNum(raw);
-        else if (key === 'decay' || key === 'decayScale') out[2] = toNum(raw);
-        else if (key === 'drive') out[3] = toNum(raw);
-        else if (key === 'gain') out[4] = toNum(raw);
-        break;
-      }
-      case 'sampler': {
-        if (key === 'attack') out[0] = toNum(raw);
-        else if (key === 'decay') out[1] = toNum(raw);
-        else if (key === 'sustain') out[2] = toNum(raw);
-        else if (key === 'release') out[3] = toNum(raw);
-        else if (key === 'cutoff') out[4] = toNum(raw);
-        else if (key === 'resonance') out[5] = toNum(raw);
-        else if (key === 'gain') out[6] = toNum(raw);
-        break;
-      }
-      case 'wclap':
-      case 'custom': {
-        if (key === 'drive' || key === 'p0') out[0] = toNum(raw);
-        else if (key === 'freq' || key === 'freqHz' || key === 'p1') out[1] = toNum(raw);
-        else if (key === 'q' || key === 'p2') out[2] = toNum(raw);
-        else if (key === 'delayMs' || key === 'p3') out[3] = toNum(raw);
-        else if (key === 'feedback') out[4] = toNum(raw);
-        else if (key === 'mix' || key === 'wet') out[5] = toNum(raw);
-        else if (key === 'outputDb') out[6] = toNum(raw);
-        else if (key === 'latency') out[7] = toNum(raw);
-        else if (key === 'filterKind') out[8] = toNum(raw, FILTER_KIND_MAP);
-        else if (key === 'filterGainDb') out[9] = toNum(raw);
-        break;
-      }
-    }
-  }
-  return out;
-}
-
 function linearToDb(v: number): number {
   if (!(v > 1e-6)) return -96;
   return Math.max(-96, 20 * Math.log10(v));
@@ -1123,14 +803,34 @@ function linearToDb(v: number): number {
 export class DspHost {
   private audioCtx: AudioContext | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private transport: WorkletTransport = new WorkletTransport({ telemetryFloats: TELEMETRY_FLOATS });
+  private micStream: MediaStream | null = null;
+  private micSourceNode: MediaStreamAudioSourceNode | null = null;
+  private lowLatencyHint = false;
   private initPromise: Promise<void> | null = null;
   private ready = false;
   private workletReadyResolve: (() => void) | null = null;
   private pendingOps: Array<{ msg: Record<string, unknown>; transfer?: Transferable[] }> = [];
 
-  // Upload deduplication (ZERO full-song PCM clones kept in JS!)
+  // Track placement index lookup (`trackId -> clipId[]` in placement order) for clip fade/gain/warp updates
+  private trackPlacementClipIds = new Map<string, string[]>();
+  private trackPlacementEnvShifts = new Map<string, number[]>();
+  private lastTrackPlacements = new Map<string, ClipPlacement[]>();
+  private clipAnchors = new Map<string, ClipAnchor[]>();
+  private scopeOffset = TELEMETRY_SCOPE_OFFSET;
+  private captureListeners = new Set<(left: Float32Array, right: Float32Array) => void>();
+  private loggerActive = false;
+  private activeRecording = false;
+  private armedTrackIds = new Set<string>();
+
+  // Upload deduplication & chunked streaming state (ZERO full-song PCM clones kept in JS!)
   public readonly uploadedClipMeta = new Map<string, UploadedClipMeta>();
   private nextClipId = 1;
+  private clipGeneration = 0;
+  private pendingChunkUploads = new Map<
+    string,
+    { flush: () => void; promise: Promise<UploadedClipMeta> }
+  >();
 
   // Track ID mapping ('master' -> 0, dynamic tracks -> 1..63)
   private trackIdToNum = new Map<string, number>([['master', 0]]);
@@ -1141,7 +841,79 @@ export class DspHost {
   private deviceSlotIds = new Map<string, number>();
   private addedDeviceSlots = new Map<string, string>();
   private lastTrackDeviceOrder = new Map<string, string>();
+  private slotUserBypassed = new Map<string, boolean>();
+  private trackUserStripFx = new Map<
+    string,
+    { width?: number; hpfHz?: number; trimDb?: number; polarity?: boolean; mono?: boolean; sendA?: number; sendB?: number }
+  >();
+  private activeModRouteSlots = new Map<string, { trackId: string; slotId: number }>();
+  private activeModSourceSlots = new Map<string, { trackId: string; slotId: number }>();
+  private loadedReverbIrSig = new Map<string, string>();
+  private instrumentWclapKeys = new Set<string>();
+  private devicePluginIds = new Map<string, string>();
+  private orbitWclapTracks = new Set<string>();
+  private desiredSpatial = new Map<string, Spatial>();
+  private desiredSpatialOrbSig = new Map<string, string>();
+  private mountedBuiltinSlots = new Set<string>();
+  private pendingBuiltinMounts = new Map<string, Promise<void>>();
+  private builtinPluginLoader:
+    | ((
+        pluginId: string,
+        trackId: string,
+        slotId: string,
+        opts?: {
+          initialParams?: Record<string, number>;
+          stateBase64?: string;
+          index?: number;
+        },
+      ) => Promise<void>)
+    | null = null;
+  private pendingHrirResolvers = new Map<
+    string,
+    (res: { ok: boolean; byteLength: number; loadedSlots: number }) => void
+  >();
+  private pendingWeightsResolvers = new Map<
+    string,
+    (res: { ok: boolean; pluginId: string; byteLength: number; loadedSlots: number }) => void
+  >();
+  private masterUserDeviceIds: string[] = [];
+  private auxATrackId: string | null = null;
+  private auxBTrackId: string | null = null;
+  private abCompareActive = false;
+  private dimSoloEnabled = false;
   private nextSlotId = 1;
+  private idleSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+  private detachAudioTelemetry: (() => void) | null = null;
+  private audioContextErrorCount = 0;
+  private pendingBlobsAnalyzeResolvers = new Map<string, (blobs: PitchBlob[]) => void>();
+  private pendingBlobsDoneResolvers = new Map<string, (ok: boolean) => void>();
+  private pendingAlignPhaseResolvers = new Map<
+    string,
+    (res: { delaySamples: number; correlation: number; invertPolarity: boolean }) => void
+  >();
+  private pendingAlignDtwResolvers = new Map<
+    string,
+    (pins: Array<{ sourceSec: number; targetSec: number }>) => void
+  >();
+
+  private static spatialDevId(trackId: string): string {
+    return trackId === 'master' ? '__spatial__' : `__spatial_${trackId}__`;
+  }
+
+  private static synthDevId(trackId: string): string {
+    return `__inst_synth_${trackId}__`;
+  }
+
+  private static isInstrumentKey(key: string): boolean {
+    const sep = key.indexOf(':');
+    const devId = sep >= 0 ? key.slice(sep + 1) : key;
+    return (
+      devId === '__inst_synth__' ||
+      devId.startsWith('__inst_synth_') ||
+      devId === '__inst_drums__' ||
+      devId === '__inst_sampler__'
+    );
+  }
 
   private static isReservedDeviceKey(key: string): boolean {
     const sep = key.indexOf(':');
@@ -1150,9 +922,12 @@ export class DspHost {
       devId === '__master_eq__' ||
       devId === '__master_limiter__' ||
       devId === '__spatial__' ||
+      devId.startsWith('__spatial_') ||
       devId === '__inst_synth__' ||
+      devId.startsWith('__inst_synth_') ||
       devId === '__inst_drums__' ||
-      devId === '__inst_sampler__'
+      devId === '__inst_sampler__' ||
+      devId.startsWith('__mod_route_')
     );
   }
 
@@ -1167,22 +942,25 @@ export class DspHost {
     );
   }
 
-  // Authoritative transport window (600ms) preventing stale telemetry snap-back
+  // Monotonic transport sequence ack preventing stale telemetry snap-back (< 16ms settle)
   private authPlaying = false;
   private authPlayheadSec = 0;
   private authAnchorMs = 0;
-  private authUntilMs = 0;
+  private transportSeq = 0;
+  private ackTransportSeq = 0;
   private bpm = 120;
   private loopEnabled = false;
   private loopStartSec = 0;
   private loopEndSec = 30;
   private timeSig: [number, number] = [4, 4];
 
-  // Zero-re-render 120Hz telemetry pub/sub
+  // Zero-re-render demand-driven telemetry & time pub/sub (<= 60 Hz active, 0 Hz idle)
   private telemetry: Telemetry = createInitialTelemetry();
   private telemetryListeners = new Set<(frame: Telemetry) => void>();
   private timeListeners = new Set<(seconds: number) => void>();
   private rafId: number | null = null;
+  private dirtyTelemetry = false;
+  private dirtyTime = false;
   private pendingLufsResolvers: Array<(res: { targetLufs: number; gainDb: number }) => void> = [];
   private pendingEqCurveResolvers = new Map<string, (res: { freqs: Float32Array; db: Float32Array }) => void>();
   private pendingPluginResolvers = new Map<
@@ -1193,24 +971,135 @@ export class DspHost {
         name?: string;
         vendor?: string;
         latencySamples?: number;
+        tailSamples?: number;
+        hasSidechain?: boolean;
+        hrirLoaded?: boolean;
+        weightsLoaded?: boolean;
         pdcSamples?: number;
-        params?: Array<{ id: number; key: string; name: string; min: number; max: number; default: number }>;
+        params?: Array<{
+          id: number;
+          key: string;
+          name: string;
+          min: number;
+          max: number;
+          default: number;
+          flags?: number;
+        }>;
+        capabilities?: ClapCapabilities;
+        notePorts?: ClapNotePortsMeta;
         mode: string;
       }) => void;
       reject: (err: Error) => void;
     }
   >();
+  private pendingStateSaveResolvers = new Map<string, (stateBase64: string | null) => void>();
+  private pendingStateLoadResolvers = new Map<string, (params: Record<string, number> | null) => void>();
   private pendingPerfResolvers = new Map<string, (stats: Record<string, number>) => void>();
   private pluginTelemetryListeners = new Set<
-    (meters: Record<string, { inPeak: number; outPeak: number; grDb: number; bypassed: boolean }>) => void
+    (meters: Record<string, PluginTelemetryMeter>) => void
   >();
+  private trackErbMasking = new Map<string, Float32Array>();
+  private compiledWasmModule: WebAssembly.Module | null = null;
   private reqCounter = 0;
+  private static readonly MAX_PENDING_SYNTH_NOTES = 64;
+  private readyExternalSlots = new Set<string>();
+  private externalSlotLatencySamples = new Map<string, number>();
+  private pendingSynthNotes = new Map<
+    string,
+    Array<
+      | {
+          kind: 'event.note';
+          cmd: {
+            trackId: number;
+            pitch: number;
+            velocity: number;
+            isOn: number;
+            sampleOffset: number;
+            channel: number;
+            pitchBend: number;
+            slide: number;
+            pressure: number;
+          };
+        }
+      | { kind: 'synth.noteOn'; payload: Record<string, unknown> }
+      | { kind: 'synth.noteOff'; payload: Record<string, unknown> }
+    >
+  >();
 
   // Diagnostic command log for headless verification & tests (stores small metadata only, never PCM)
   private lastPostedCommand: string | null = null;
 
   public get isReady(): boolean {
     return this.ready;
+  }
+
+  public get transportMode(): TransportMode {
+    return this.transport.mode;
+  }
+
+  public getAudioContext(): AudioContext | null {
+    return this.audioCtx;
+  }
+
+  public setLowLatencyHint(enabled: boolean): void {
+    this.lowLatencyHint = Boolean(enabled);
+  }
+
+  public isLowLatencyMonitor(): boolean {
+    return this.lowLatencyHint;
+  }
+
+  /**
+   * Reads `AudioContext.renderQuantumSize` dynamically (Chrome 153+ `renderSizeHint: 64` safe;
+   * falls back cleanly to 128 on browsers that do not expose `renderQuantumSize`).
+   */
+  public getRenderQuantumSize(): number {
+    const q = (this.audioCtx as (AudioContext & { renderQuantumSize?: number }) | null)?.renderQuantumSize;
+    return typeof q === 'number' && Number.isFinite(q) && q > 0 ? Math.round(q) : 128;
+  }
+
+  /**
+   * Opt-in low-latency monitoring toggle (`renderSizeHint: 64` on Chromium 153+).
+   * Applies immediately on next AudioContext creation or live-rebuilds while stopped.
+   */
+  public async setLowLatencyMonitor(enabled: boolean): Promise<void> {
+    const next = Boolean(enabled);
+    if (this.lowLatencyHint === next) return;
+    this.lowLatencyHint = next;
+    // Rebuild context only when stopped and already initialized with a different quantum size
+    if (
+      this.ready &&
+      this.audioCtx &&
+      !this.authPlaying &&
+      !this.activeRecording &&
+      this.getRenderQuantumSize() !== (next ? 64 : 128)
+    ) {
+      const prevNode = this.workletNode;
+      const prevCtx = this.audioCtx;
+      this.workletNode = null;
+      this.audioCtx = null;
+      this.ready = false;
+      this.initPromise = null;
+      try {
+        prevNode?.disconnect();
+      } catch (err) {
+        console.warn('[dsp-host] failed to disconnect previous worklet node:', err);
+      }
+      try {
+        await prevCtx.close();
+      } catch (err) {
+        console.warn('[dsp-host] failed to close previous AudioContext:', err);
+      }
+      await this.init();
+    }
+  }
+
+  public get currentTransportSeq(): number {
+    return this.transportSeq;
+  }
+
+  public get acknowledgedTransportSeq(): number {
+    return this.ackTransportSeq;
   }
 
   public get hasWorklet(): boolean {
@@ -1262,7 +1151,45 @@ export class DspHost {
         this.addedDeviceSlots.delete(key);
       }
     }
+    for (const key of [...this.slotUserBypassed.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.slotUserBypassed.delete(key);
+      }
+    }
+    for (const [routeId, meta] of [...this.activeModRouteSlots.entries()]) {
+      if (meta.trackId === trackId) {
+        this.activeModRouteSlots.delete(routeId);
+      }
+    }
+    for (const [srcKey, meta] of [...this.activeModSourceSlots.entries()]) {
+      if (meta.trackId === trackId) {
+        this.activeModSourceSlots.delete(srcKey);
+      }
+    }
+    for (const key of [...this.mountedBuiltinSlots]) {
+      if (key.startsWith(prefix)) this.mountedBuiltinSlots.delete(key);
+    }
+    for (const key of [...this.instrumentWclapKeys]) {
+      if (key.startsWith(prefix)) this.instrumentWclapKeys.delete(key);
+    }
+    for (const key of [...this.devicePluginIds.keys()]) {
+      if (key.startsWith(prefix)) this.devicePluginIds.delete(key);
+    }
+    for (const key of [...this.readyExternalSlots]) {
+      if (key.startsWith(prefix)) this.readyExternalSlots.delete(key);
+    }
+    for (const key of [...this.externalSlotLatencySamples.keys()]) {
+      if (key.startsWith(prefix)) this.externalSlotLatencySamples.delete(key);
+    }
+    this.pendingSynthNotes.delete(trackId);
+    this.orbitWclapTracks.delete(trackId);
+    this.desiredSpatial.delete(trackId);
+    this.desiredSpatialOrbSig.delete(trackId);
+    this.trackUserStripFx.delete(trackId);
     this.lastTrackDeviceOrder.delete(trackId);
+    this.trackPlacementClipIds.delete(trackId);
+    this.trackPlacementEnvShifts.delete(trackId);
+    this.armedTrackIds.delete(trackId);
     delete this.telemetry.trackMeters[trackId];
   }
 
@@ -1275,12 +1202,66 @@ export class DspHost {
     return slot;
   }
 
+  public registerBuiltinPluginLoader(
+    loader: (
+      pluginId: string,
+      trackId: string,
+      slotId: string,
+      opts?: {
+        initialParams?: Record<string, number>;
+        stateBase64?: string;
+        index?: number;
+      },
+    ) => Promise<void>,
+  ): void {
+    this.builtinPluginLoader = loader;
+  }
+
+  private async mountBuiltinPlugin(
+    pluginId: string,
+    trackId: string,
+    devId: string,
+    opts?: {
+      initialParams?: Record<string, number>;
+      stateBase64?: string;
+      index?: number;
+    },
+  ): Promise<void> {
+    const key = `${trackId}:${devId}`;
+    const existing = this.pendingBuiltinMounts.get(key);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const task = (async () => {
+      let loader = this.builtinPluginLoader;
+      if (!loader) {
+        const mod = await import('./wclap');
+        loader = async (pid, tid, sid, mOpts) => {
+          await mod.wclapHost.instantiateBuiltin(pid, tid, sid, {
+            ...mOpts,
+            targetHost: this as unknown as Parameters<typeof mod.wclapHost.instantiateBuiltin>[3] extends { targetHost?: infer H } ? H : never,
+          });
+        };
+      }
+      await loader(pluginId, trackId, devId, opts);
+      this.mountedBuiltinSlots.add(key);
+    })();
+    this.pendingBuiltinMounts.set(key, task);
+    try {
+      await task;
+    } finally {
+      if (this.pendingBuiltinMounts.get(key) === task) {
+        this.pendingBuiltinMounts.delete(key);
+      }
+    }
+  }
+
   /**
-   * Ensures a track has a live Rust/WASM instrument device slot (`synth`, `drums`, or `sampler`)
-   * at the front of its chain (index 0) so insert FX process the instrument output and triggers
-   * (`synth.noteOn`, `drum.trigger`, `sampler.noteOn`, scheduled notes/drums) are always audible.
+   * Ensures a track has a live stock Rust/WASM instrument device slot (`drums` or `sampler`)
+   * at index 0. For polyphonic synthesis, mounts flagship `space.rawchunks.synth` (`.wclap`) via `ensureSynthPlugin`.
    */
-  public ensureInstrumentDevice(trackId: string, kind: 'synth' | 'drums' | 'sampler'): number {
+  public ensureInstrumentDevice(trackId: string, kind: 'drums' | 'sampler'): number {
     const numId = this.getNumericTrackId(trackId);
     const prefix = `${trackId}:`;
     for (const [key, addedKind] of this.addedDeviceSlots.entries()) {
@@ -1293,13 +1274,190 @@ export class DspHost {
     const key = `${prefix}${devId}`;
     const slotId = this.getDeviceSlotId(trackId, devId);
     this.addedDeviceSlots.set(key, kind);
-    this.post({ type: 'device.add', trackId: numId, slotId, kind, index: 0 });
+    const hasSynthWclap = [...this.instrumentWclapKeys].some((k) => k.startsWith(prefix));
+    this.post({ type: 'device.add', trackId: numId, slotId, kind, index: hasSynthWclap ? 1 : 0 });
     return slotId;
+  }
+
+  private findExistingInstrumentSlot(
+    trackId: string,
+  ): { key: string; devId: string; slotId: number; kind: string } | null {
+    const prefix = `${trackId}:`;
+    for (const key of this.instrumentWclapKeys) {
+      if (key.startsWith(prefix) && this.addedDeviceSlots.get(key) === 'wclap') {
+        const slotId = this.deviceSlotIds.get(key);
+        if (slotId !== undefined) {
+          return { key, devId: key.slice(prefix.length), slotId, kind: 'wclap' };
+        }
+      }
+    }
+    for (const [key, addedKind] of this.addedDeviceSlots.entries()) {
+      if (key.startsWith(prefix) && (addedKind === 'sampler' || addedKind === 'drums')) {
+        const slotId = this.deviceSlotIds.get(key);
+        if (slotId !== undefined) {
+          return { key, devId: key.slice(prefix.length), slotId, kind: addedKind };
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Ensures a track has a live flagship `space.rawchunks.synth` CLAP 1.2.11 instrument slot at index 0
+   * (or reuses an existing sampler, drums, or note-capable instrument plugin on the track without mounting
+   * a phantom synth at slot 0).
+   */
+  public async ensureSynthPlugin(trackId: string, waveOrPatch?: string): Promise<number> {
+    const prefix = `${trackId}:`;
+    const existingInst = this.findExistingInstrumentSlot(trackId);
+    if (existingInst) {
+      if (
+        existingInst.kind === 'wclap' &&
+        waveOrPatch &&
+        existingInst.devId.startsWith('__inst_synth_')
+      ) {
+        const presetParams = resolveSynthWaveParams(waveOrPatch);
+        for (const [pid, val] of Object.entries(presetParams)) {
+          this.setExternalParam(trackId, existingInst.devId, Number(pid), val);
+        }
+      }
+      return existingInst.slotId;
+    }
+
+    const trackWclaps: Array<{ key: string; devId: string; slotId: number }> = [];
+    for (const [key, addedKind] of this.addedDeviceSlots.entries()) {
+      if (key.startsWith(prefix) && addedKind === 'wclap') {
+        const slotId = this.deviceSlotIds.get(key);
+        if (slotId !== undefined) {
+          trackWclaps.push({ key, devId: key.slice(prefix.length), slotId });
+        }
+      }
+    }
+    if (trackWclaps.length > 0) {
+      const mod = await import('./wclap');
+      for (const entry of trackWclaps) {
+        const inst = mod.wclapHost.getInstance(entry.devId);
+        const manifest = inst?.manifest ?? mod.wclapHost.getManifest(this.devicePluginIds.get(entry.key));
+        if (
+          mod.wclapHost.canReceiveNotes(entry.devId) ||
+          manifest?.category === 'instrument' ||
+          inst?.capabilities?.isInstrument
+        ) {
+          this.instrumentWclapKeys.add(entry.key);
+          return entry.slotId;
+        }
+      }
+    }
+
+    const devId = DspHost.synthDevId(trackId);
+    const key = `${prefix}${devId}`;
+    const slotId = this.getDeviceSlotId(trackId, devId);
+    this.instrumentWclapKeys.add(key);
+    const initialParams = resolveSynthWaveParams(waveOrPatch);
+    await this.mountBuiltinPlugin(SYNTH_PLUGIN_ID, trackId, devId, {
+      initialParams,
+      index: 0,
+    });
+    this.readyExternalSlots.add(key);
+    this.flushPendingSynthNotes(trackId);
+    return slotId;
+  }
+
+  private hasPendingSynthMount(trackId: string): boolean {
+    const prefix = `${trackId}:`;
+    for (const key of this.pendingBuiltinMounts.keys()) {
+      if (key.startsWith(prefix) && this.instrumentWclapKeys.has(key)) return true;
+    }
+    return false;
+  }
+
+  private isTrackInstrumentReady(trackId: string): boolean {
+    const prefix = `${trackId}:`;
+    for (const [key, addedKind] of this.addedDeviceSlots.entries()) {
+      if (key.startsWith(prefix) && (addedKind === 'sampler' || addedKind === 'drums')) {
+        return true;
+      }
+    }
+    for (const key of this.instrumentWclapKeys) {
+      if (!key.startsWith(prefix)) continue;
+      if (this.pendingBuiltinMounts.has(key)) continue;
+      if (this.mountedBuiltinSlots.has(key) || this.readyExternalSlots.has(key)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private enqueuePendingSynthNote(
+    trackId: string,
+    entry:
+      | {
+          kind: 'event.note';
+          cmd: {
+            trackId: number;
+            pitch: number;
+            velocity: number;
+            isOn: number;
+            sampleOffset: number;
+            channel: number;
+            pitchBend: number;
+            slide: number;
+            pressure: number;
+          };
+        }
+      | { kind: 'synth.noteOn'; payload: Record<string, unknown> }
+      | { kind: 'synth.noteOff'; payload: Record<string, unknown> },
+  ): void {
+    let queue = this.pendingSynthNotes.get(trackId);
+    if (!queue) {
+      queue = [];
+      this.pendingSynthNotes.set(trackId, queue);
+    }
+    if (queue.length >= DspHost.MAX_PENDING_SYNTH_NOTES) {
+      queue.shift();
+    }
+    queue.push(entry);
+  }
+
+  private dispatchRealtimeNoteCmd(cmd: {
+    trackId: number;
+    pitch: number;
+    velocity: number;
+    isOn: number;
+    sampleOffset: number;
+    channel: number;
+    pitchBend: number;
+    slide: number;
+    pressure: number;
+  }): void {
+    this.lastPostedCommand = 'event.note';
+    if (this.workletNode && this.ready) {
+      this.transport.pushRealtimeNote(cmd);
+    } else {
+      this.post({ type: 'event.note', ...cmd });
+    }
+  }
+
+  private flushPendingSynthNotes(trackId: string): void {
+    const queue = this.pendingSynthNotes.get(trackId);
+    if (!queue || queue.length === 0) return;
+    this.pendingSynthNotes.delete(trackId);
+    for (const item of queue) {
+      if (item.kind === 'event.note') {
+        this.dispatchRealtimeNoteCmd(item.cmd);
+      } else {
+        this.post(item.payload);
+      }
+    }
+  }
+
+  public getSlotLatencySamples(trackId: string, deviceId: string): number | undefined {
+    return this.externalSlotLatencySamples.get(`${trackId}:${deviceId}`);
   }
 
   public async init(): Promise<void> {
     if (this.ready) {
-      await this.resumeAudio();
+      this.tryResumeAudioNonBlocking();
       return;
     }
     if (this.initPromise) return this.initPromise;
@@ -1325,12 +1483,42 @@ export class DspHost {
       return;
     }
 
-    const ctx = this.audioCtx ?? new AudioCtx({ latencyHint: 'interactive' });
+    let ctx = this.audioCtx;
+    if (!ctx) {
+      const ctxOpts: AudioContextOptions & { renderSizeHint?: number | string } = {
+        latencyHint: 'interactive',
+      };
+      if (this.lowLatencyHint || this.armedTrackIds.size > 0) {
+        ctxOpts.renderSizeHint = 64;
+      }
+      try {
+        ctx = new AudioCtx(ctxOpts);
+      } catch (err) {
+        console.warn('[daw-host] AudioContext renderSizeHint rejected, retrying default interactive latency:', err);
+        ctx = new AudioCtx({ latencyHint: 'interactive' });
+      }
+    }
     this.audioCtx = ctx;
+    this.detachAudioTelemetry?.();
+    try {
+      this.detachAudioTelemetry = attachAudioContextTelemetry(
+        ctx,
+        undefined,
+        () => {
+          this.audioContextErrorCount += 1;
+        },
+        500,
+      );
+    } catch (err) {
+      console.warn('[daw-host] audio telemetry attach unavailable:', err);
+      this.detachAudioTelemetry = null;
+    }
     this.telemetry.sampleRate = ctx.sampleRate || 48000;
-    // Kick off AudioContext unlock synchronously inside the user-gesture turn before async module/WASM loads
+    // Kick off AudioContext unlock non-blockingly so pre-gesture hydration never hangs on autoplay policy
     if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      void ctx.resume().catch(() => {});
+      void ctx.resume().catch((err) => {
+        console.warn('[dsp-host] pre-gesture AudioContext resume deferred:', err);
+      });
     }
 
     if (!ctx.audioWorklet || typeof ctx.audioWorklet.addModule !== 'function') {
@@ -1339,15 +1527,33 @@ export class DspHost {
       return;
     }
 
-    await ctx.audioWorklet.addModule(WORKLET_URL);
+    try {
+      await ctx.audioWorklet.addModule(WORKLET_URL);
+    } catch (err) {
+      console.error('[dsp] AudioWorklet module load failed', err);
+      throw new Error('Audio engine could not initialize. Please reload and try again.');
+    }
     const wasmRes = await fetch(WASM_URL);
     if (!wasmRes.ok) {
-      throw new Error(`Failed to load DSP WASM (${wasmRes.status})`);
+      console.error('[dsp] WASM fetch failed', wasmRes.status);
+      throw new Error('Audio engine could not load. Please reload and try again.');
     }
     const wasmBytes = await wasmRes.arrayBuffer();
 
+    // Precompile WebAssembly.Module on main thread so AudioWorklet never stalls compiling WASM
+    let wasmModule = this.compiledWasmModule;
+    if (!wasmModule && typeof WebAssembly !== 'undefined' && typeof WebAssembly.compile === 'function') {
+      try {
+        wasmModule = await WebAssembly.compile(wasmBytes);
+        this.compiledWasmModule = wasmModule;
+      } catch (err) {
+        console.warn('[host] main-thread WASM precompile skipped, worklet will compile:', err);
+        wasmModule = null;
+      }
+    }
+
     const node = new AudioWorkletNode(ctx, PROCESSOR_NAME, {
-      numberOfInputs: 0,
+      numberOfInputs: 1,
       numberOfOutputs: 1,
       outputChannelCount: [2],
     });
@@ -1358,14 +1564,31 @@ export class DspHost {
       this.workletReadyResolve = resolve;
     });
 
-    node.port.onmessage = (event: MessageEvent) => {
-      this.handleWorkletMessage(event.data);
-    };
+    this.transport.attachPort(node.port, (data) => {
+      this.handleWorkletMessage(data);
+    });
 
-    node.port.postMessage(
-      { type: 'init', wasmBytes, sampleRate: ctx.sampleRate },
-      [wasmBytes],
-    );
+    const sabHandshake = this.transport.getHandshakePayload();
+    if (wasmModule) {
+      node.port.postMessage({
+        type: 'init',
+        wasmModule,
+        sampleRate: ctx.sampleRate,
+        quantumSize: this.getRenderQuantumSize(),
+        ...(sabHandshake.mode === 'sab' ? { sab: sabHandshake } : {}),
+      });
+    } else {
+      node.port.postMessage(
+        {
+          type: 'init',
+          wasmBytes,
+          sampleRate: ctx.sampleRate,
+          quantumSize: this.getRenderQuantumSize(),
+          ...(sabHandshake.mode === 'sab' ? { sab: sabHandshake } : {}),
+        },
+        [wasmBytes],
+      );
+    }
 
     await Promise.race([
       readyWait,
@@ -1374,8 +1597,111 @@ export class DspHost {
 
     this.ready = true;
     this.flushPendingOps();
-    this.startTelemetryPump();
-    await this.resumeAudio();
+    this.tryResumeAudioNonBlocking();
+    if (this.armedTrackIds.size > 0 || this.activeRecording) {
+      void this.ensureMicInputConnected();
+    }
+    if (this.isSabCaptureActive()) {
+      this.scheduleUiFlush();
+    } else if (!this.authPlaying) {
+      this.scheduleIdleSuspend();
+    }
+  }
+
+  public async ensureMicInputConnected(): Promise<boolean> {
+    if (!this.audioCtx || !this.workletNode) return false;
+    if (this.micSourceNode && this.micStream) return true;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      return false;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
+      this.micStream = stream;
+      const src = this.audioCtx.createMediaStreamSource(stream);
+      src.connect(this.workletNode);
+      this.micSourceNode = src;
+      return true;
+    } catch (err) {
+      console.warn('[host] microphone input attach failed:', err);
+      return false;
+    }
+  }
+
+  public disconnectMicInput(): void {
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch (err) {
+        console.warn('[dsp-host] failed to disconnect mic input node:', err);
+      }
+      this.micSourceNode = null;
+    }
+    if (this.micStream) {
+      try {
+        this.micStream.getTracks().forEach((t) => t.stop());
+      } catch (err) {
+        console.warn('[dsp-host] failed to stop mic stream tracks:', err);
+      }
+      this.micStream = null;
+    }
+  }
+
+  public subscribeCaptureChunks(listener: (left: Float32Array, right: Float32Array) => void): () => void {
+    this.captureListeners.add(listener);
+    return () => {
+      this.captureListeners.delete(listener);
+    };
+  }
+
+  public async setLoggerActive(active: boolean, connectMic = false): Promise<void> {
+    this.loggerActive = Boolean(active);
+    this.post({ type: 'logger.set', active: this.loggerActive });
+    if (this.loggerActive) {
+      this.cancelIdleSuspend();
+      void this.resumeAudio();
+      if (this.workletNode && (connectMic || this.armedTrackIds.size > 0 || this.activeRecording)) {
+        await this.ensureMicInputConnected();
+      }
+      if (this.isSabCaptureActive()) this.scheduleUiFlush();
+    } else {
+      if (this.transport.mode === 'sab') this.drainCaptureRing();
+      if (!this.activeRecording && this.armedTrackIds.size === 0) {
+        this.disconnectMicInput();
+      }
+      if (this.telemetryListeners.size === 0 && this.timeListeners.size === 0 && !this.isSabCaptureActive()) {
+        this.cancelUiFlush();
+      }
+      if (!this.authPlaying) this.scheduleIdleSuspend();
+    }
+  }
+
+  public setCaptureActive(active: boolean): void {
+    this.activeRecording = Boolean(active);
+    this.post({ type: this.activeRecording ? 'capture.start' : 'capture.stop' });
+    this.post({ type: 'transport.recording', recording: this.activeRecording });
+    if (this.activeRecording) {
+      this.cancelIdleSuspend();
+      void this.resumeAudio();
+      if (this.workletNode) {
+        void this.ensureMicInputConnected();
+      }
+      if (this.isSabCaptureActive()) this.scheduleUiFlush();
+    } else {
+      if (this.transport.mode === 'sab') this.drainCaptureRing();
+      if (!this.loggerActive && this.armedTrackIds.size === 0) {
+        this.disconnectMicInput();
+      }
+      if (this.telemetryListeners.size === 0 && this.timeListeners.size === 0 && !this.isSabCaptureActive()) {
+        this.cancelUiFlush();
+      }
+      if (!this.authPlaying) this.scheduleIdleSuspend();
+    }
   }
 
   private handleWorkletMessage(msg: any): void {
@@ -1398,11 +1724,109 @@ export class DspHost {
     }
 
     if (msg.type === 'telemetry' && msg.buffer instanceof ArrayBuffer) {
-      this.ingestTelemetryBuffer(msg.buffer);
-      // Recycle buffer back to worklet for zero-allocation pooling
-      try {
-        this.workletNode?.port.postMessage({ type: 'telemetry.recycle', buffer: msg.buffer }, [msg.buffer]);
-      } catch {}
+      const ackSeq = typeof msg.ackTransportSeq === 'number' ? msg.ackTransportSeq : undefined;
+      const cpuLoad = typeof msg.cpuLoad === 'number' && Number.isFinite(msg.cpuLoad) ? msg.cpuLoad : undefined;
+      this.ingestTelemetryBuffer(msg.buffer, ackSeq, cpuLoad);
+      this.transport.recycleTelemetryBuffer(msg.buffer);
+      return;
+    }
+
+    if (msg.type === 'telemetry.sab') {
+      const snap = this.transport.pollSharedTelemetry();
+      if (snap) {
+        this.ingestTelemetryView(snap.view, snap.ackTransportSeq, snap.cpuLoad);
+      }
+      const erb = this.transport.pollSharedErb();
+      if (erb) {
+        this.ingestErbTelemetry(erb.count, erb.stride, erb.bands, erb.data);
+      }
+      this.drainCaptureRing();
+      return;
+    }
+
+    if (msg.type === 'erb.sab') {
+      const erb = this.transport.pollSharedErb();
+      if (erb) {
+        this.ingestErbTelemetry(erb.count, erb.stride, erb.bands, erb.data);
+      }
+      return;
+    }
+
+    if (msg.type === 'erb.telemetry' && msg.data instanceof Float32Array) {
+      this.ingestErbTelemetry(
+        Number(msg.count || 0),
+        Number(msg.stride || ERB_TRACK_STRIDE),
+        Number(msg.bands || ERB_BANDS),
+        msg.data,
+      );
+      return;
+    }
+
+    if (msg.type === 'blobs.analyzed' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingBlobsAnalyzeResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingBlobsAnalyzeResolvers.delete(msg.reqId);
+        resolver(Array.isArray(msg.blobs) ? (msg.blobs as PitchBlob[]) : []);
+      }
+      return;
+    }
+
+    if (
+      (msg.type === 'blobs.setList.done' || msg.type === 'blobs.resynth.done') &&
+      typeof msg.reqId === 'string'
+    ) {
+      const resolver = this.pendingBlobsDoneResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingBlobsDoneResolvers.delete(msg.reqId);
+        resolver(Boolean(msg.ok));
+      }
+      return;
+    }
+
+    if (msg.type === 'align.phase.done' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingAlignPhaseResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingAlignPhaseResolvers.delete(msg.reqId);
+        resolver({
+          delaySamples: Number(msg.delaySamples) || 0,
+          correlation: Number(msg.correlation) || 0,
+          invertPolarity: Boolean(msg.invertPolarity),
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'align.dtw.done' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingAlignDtwResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingAlignDtwResolvers.delete(msg.reqId);
+        resolver(Array.isArray(msg.pins) ? msg.pins : []);
+      }
+      return;
+    }
+
+    if (msg.type === 'capture.chunk' && msg.left instanceof Float32Array && msg.right instanceof Float32Array) {
+      this.dispatchCapturedChunk(msg.left, msg.right);
+      const leftBuf = msg.left.buffer;
+      const rightBuf = msg.right.buffer;
+      if (
+        leftBuf instanceof ArrayBuffer &&
+        rightBuf instanceof ArrayBuffer &&
+        leftBuf.byteLength > 0 &&
+        rightBuf.byteLength > 0 &&
+        leftBuf !== rightBuf
+      ) {
+        if (!this.transport.recycleCaptureBuffers(leftBuf, rightBuf) && this.workletNode?.port) {
+          try {
+            this.workletNode.port.postMessage(
+              { type: 'capture.recycle', left: leftBuf, right: rightBuf },
+              [leftBuf, rightBuf],
+            );
+          } catch (err) {
+            console.warn('[dsp-host] capture buffer recycle failed:', err);
+          }
+        }
+      }
       return;
     }
 
@@ -1428,6 +1852,33 @@ export class DspHost {
       return;
     }
 
+    if (msg.type === 'hrir.loaded' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingHrirResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingHrirResolvers.delete(msg.reqId);
+        resolver({
+          ok: Boolean(msg.ok),
+          byteLength: typeof msg.byteLength === 'number' ? msg.byteLength : 0,
+          loadedSlots: typeof msg.loadedSlots === 'number' ? msg.loadedSlots : 0,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'weights.loaded' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingWeightsResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingWeightsResolvers.delete(msg.reqId);
+        resolver({
+          ok: Boolean(msg.ok),
+          pluginId: typeof msg.pluginId === 'string' ? msg.pluginId : '',
+          byteLength: typeof msg.byteLength === 'number' ? msg.byteLength : 0,
+          loadedSlots: typeof msg.loadedSlots === 'number' ? msg.loadedSlots : 0,
+        });
+      }
+      return;
+    }
+
     if (msg.type === 'plugin.ready') {
       const key = `${msg.trackId}:${msg.slotId}`;
       const pending = this.pendingPluginResolvers.get(key);
@@ -1438,8 +1889,14 @@ export class DspHost {
           name: typeof msg.name === 'string' ? msg.name : undefined,
           vendor: typeof msg.vendor === 'string' ? msg.vendor : undefined,
           latencySamples: typeof msg.latencySamples === 'number' ? msg.latencySamples : 0,
+          tailSamples: typeof msg.tailSamples === 'number' ? msg.tailSamples : 0,
+          hasSidechain: typeof msg.hasSidechain === 'boolean' ? msg.hasSidechain : undefined,
+          hrirLoaded: typeof msg.hrirLoaded === 'boolean' ? msg.hrirLoaded : undefined,
+          weightsLoaded: typeof msg.weightsLoaded === 'boolean' ? msg.weightsLoaded : undefined,
           pdcSamples: typeof msg.pdcSamples === 'number' ? msg.pdcSamples : undefined,
           params: Array.isArray(msg.params) ? msg.params : undefined,
+          capabilities: msg.capabilities && typeof msg.capabilities === 'object' ? msg.capabilities : undefined,
+          notePorts: msg.notePorts && typeof msg.notePorts === 'object' ? msg.notePorts : undefined,
           mode: String(msg.mode || 'clap-c-abi'),
         });
       }
@@ -1451,7 +1908,26 @@ export class DspHost {
       const pending = this.pendingPluginResolvers.get(key);
       if (pending) {
         this.pendingPluginResolvers.delete(key);
-        pending.reject(new Error(String(msg.message || 'WCLAP instantiation failed')));
+        pending.reject(new Error('Audio plugin could not start'));
+      }
+      return;
+    }
+
+    if (msg.type === 'wclap.state.saved' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingStateSaveResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingStateSaveResolvers.delete(msg.reqId);
+        const bytes = msg.bytes instanceof Uint8Array ? msg.bytes : null;
+        resolver(bytes && bytes.byteLength > 0 ? encodeBase64(bytes) : null);
+      }
+      return;
+    }
+
+    if (msg.type === 'wclap.state.loaded' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingStateLoadResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingStateLoadResolvers.delete(msg.reqId);
+        resolver(msg.params && typeof msg.params === 'object' ? msg.params : null);
       }
       return;
     }
@@ -1460,7 +1936,9 @@ export class DspHost {
       for (const listener of this.pluginTelemetryListeners) {
         try {
           listener(msg.meters);
-        } catch {}
+        } catch (err) {
+          console.warn('[dsp-host] plugin telemetry listener error:', err);
+        }
       }
       return;
     }
@@ -1474,19 +1952,44 @@ export class DspHost {
     }
   }
 
-  public ingestTelemetryBuffer(buffer: ArrayBuffer): void {
-    const view = new Float32Array(buffer);
+  private dispatchCapturedChunk(left: Float32Array, right: Float32Array): void {
+    if (audioLogger.getState().active) {
+      audioLogger.pushInterleavedOrStereo(left, right);
+    }
+    for (const listener of this.captureListeners) {
+      try {
+        listener(left, right);
+      } catch (err) {
+        console.warn('[dsp-host] capture listener error:', err);
+      }
+    }
+  }
+
+  private drainCaptureRing(): void {
+    this.transport.drainSharedCapture((left, right) => {
+      this.dispatchCapturedChunk(left, right);
+    });
+  }
+
+  public ingestTelemetryBuffer(buffer: ArrayBuffer, ackSeq?: number, cpuLoad?: number): void {
+    this.ingestTelemetryView(new Float32Array(buffer), ackSeq, cpuLoad);
+  }
+
+  public ingestTelemetryView(view: Float32Array, ackSeq?: number, cpuLoad?: number): void {
     if (view.length < 152) return;
 
     const now = nowMs();
-    const inAuthoritativeWindow = now < this.authUntilMs;
+    if (typeof ackSeq === 'number' && Number.isFinite(ackSeq) && ackSeq > this.ackTransportSeq) {
+      this.ackTransportSeq = ackSeq;
+    }
+    const isAcked = this.ackTransportSeq >= this.transportSeq;
 
     const rawPlayhead = Number.isFinite(view[0]) ? view[0] : 0;
     const rawPlaying = view[1] >= 0.5;
     const pdcSamples = Math.max(0, Math.round(view[3] || 0));
     const sr = view[4] > 0 ? view[4] : this.telemetry.sampleRate;
 
-    if (!inAuthoritativeWindow) {
+    if (isAcked) {
       this.authPlayheadSec = rawPlayhead;
       this.authPlaying = rawPlaying;
       this.authAnchorMs = now;
@@ -1497,6 +2000,9 @@ export class DspHost {
     this.telemetry.sampleRate = sr;
     this.telemetry.pdcSamples = pdcSamples;
     this.telemetry.pdcMs = (pdcSamples / Math.max(8000, sr)) * 1000;
+    if (cpuLoad !== undefined && Number.isFinite(cpuLoad)) {
+      this.telemetry.cpuLoad = Math.max(0, Math.min(2, cpuLoad));
+    }
     this.telemetry.leftPeak = view[5] || 0;
     this.telemetry.rightPeak = view[6] || 0;
     this.telemetry.leftRms = view[7] || 0;
@@ -1505,11 +2011,19 @@ export class DspHost {
     this.telemetry.lufsMomentary = Number.isFinite(view[10]) ? view[10] : -70;
     this.telemetry.lufsShortTerm = Number.isFinite(view[11]) ? view[11] : -70;
     this.telemetry.lufsIntegrated = Number.isFinite(view[12]) ? view[12] : -70;
-    this.telemetry.lra = Number.isFinite(view[13]) ? view[13] : 0;
+    const lraHeader = Number.isFinite(view[13]) ? view[13] : 0;
+    const lraGonio = view.length > 665 && Number.isFinite(view[665]) ? view[665] : 0;
+    this.telemetry.lra = Math.abs(lraGonio) > 1e-6 || Math.abs(lraHeader) < 1e-6 ? lraGonio : lraHeader;
     this.telemetry.truePeakLeft = Number.isFinite(view[14]) ? view[14] : -96;
     this.telemetry.truePeakRight = Number.isFinite(view[15]) ? view[15] : -96;
     this.telemetry.truePeakMax = Math.max(this.telemetry.truePeakLeft, this.telemetry.truePeakRight);
-    this.telemetry.phase = Number.isFinite(view[16]) ? Math.max(-1, Math.min(1, view[16])) : 0;
+    const phaseHeader = Number.isFinite(view[16]) ? Math.max(-1, Math.min(1, view[16])) : 0;
+    const corrGonio = view.length > 664 && Number.isFinite(view[664]) ? Math.max(-1, Math.min(1, view[664])) : phaseHeader;
+    this.telemetry.phase = phaseHeader;
+    this.telemetry.correlation =
+      view.length > 664 && (Math.abs(view[664]) > 1e-6 || Math.abs(phaseHeader) < 1e-6)
+        ? corrGonio
+        : phaseHeader;
     this.telemetry.timestamp = now;
 
     // 128-bin log FFT spectrum at [24..152]
@@ -1539,59 +2053,212 @@ export class DspHost {
       };
     }
 
-    this.notifyTelemetry();
-  }
-
-  private startTelemetryPump(): void {
-    if (this.rafId !== null || typeof requestAnimationFrame !== 'function') return;
-    const tick = () => {
-      if (this.authPlaying) {
-        const sec = this.getPlayhead();
-        this.telemetry.playheadSec = sec;
-        for (const listener of this.timeListeners) {
-          try {
-            listener(sec);
-          } catch {}
-        }
+    // 32 interleaved (L, R) waveform oscilloscope & goniometer XY pairs at [scopeOffset..scopeOffset+64]
+    const scopeBase = this.scopeOffset;
+    const scopeLen = TELEMETRY_SCOPE_PAIRS * 2;
+    if (view.length >= scopeBase + scopeLen) {
+      if (!this.telemetry.xyPairs || this.telemetry.xyPairs.length !== scopeLen) {
+        this.telemetry.xyPairs = new Float32Array(scopeLen);
       }
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
+      if (!this.telemetry.scopeLeft || this.telemetry.scopeLeft.length !== TELEMETRY_SCOPE_PAIRS) {
+        this.telemetry.scopeLeft = new Float32Array(TELEMETRY_SCOPE_PAIRS);
+      }
+      if (!this.telemetry.scopeRight || this.telemetry.scopeRight.length !== TELEMETRY_SCOPE_PAIRS) {
+        this.telemetry.scopeRight = new Float32Array(TELEMETRY_SCOPE_PAIRS);
+      }
+      this.telemetry.scopeOffset = scopeBase;
+      this.telemetry.xyPairs.set(view.subarray(scopeBase, scopeBase + scopeLen));
+      for (let i = 0; i < TELEMETRY_SCOPE_PAIRS; i++) {
+        this.telemetry.scopeLeft[i] = view[scopeBase + i * 2];
+        this.telemetry.scopeRight[i] = view[scopeBase + i * 2 + 1];
+      }
+    }
+
+    this.dirtyTelemetry = true;
+    this.dirtyTime = true;
+    this.scheduleUiFlush();
   }
 
-  private stopTelemetryPump(): void {
+  private isSabCaptureActive(): boolean {
+    return (
+      this.transport.mode === 'sab' &&
+      (this.activeRecording ||
+        this.armedTrackIds.size > 0 ||
+        (this.loggerActive && this.micSourceNode !== null) ||
+        this.transport.hasPendingCapture())
+    );
+  }
+
+  private cancelIdleSuspend(): void {
+    if (this.idleSuspendTimer !== null) {
+      clearTimeout(this.idleSuspendTimer);
+      this.idleSuspendTimer = null;
+    }
+  }
+
+  private wakeForLiveTrigger(idleDelayMs = 4000): void {
+    this.cancelIdleSuspend();
+    void this.resumeAudio();
+    if (
+      !this.authPlaying &&
+      !this.activeRecording &&
+      this.armedTrackIds.size === 0 &&
+      !this.loggerActive
+    ) {
+      this.scheduleIdleSuspend(idleDelayMs);
+    }
+  }
+
+  private scheduleIdleSuspend(delayMs = 2000): void {
+    this.cancelIdleSuspend();
+    if (!this.audioCtx || typeof setTimeout !== 'function') return;
+    if (
+      this.authPlaying ||
+      this.activeRecording ||
+      this.armedTrackIds.size > 0 ||
+      this.loggerActive
+    ) {
+      return;
+    }
+    this.idleSuspendTimer = setTimeout(() => {
+      this.idleSuspendTimer = null;
+      if (
+        !this.authPlaying &&
+        !this.activeRecording &&
+        this.armedTrackIds.size === 0 &&
+        !this.loggerActive
+      ) {
+        void this.suspendAudio();
+      }
+    }, delayMs);
+  }
+
+  private cancelUiFlush(): void {
     if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
   }
 
-  private notifyTelemetry(): void {
-    for (const listener of this.telemetryListeners) {
-      try {
-        listener(this.telemetry);
-      } catch {}
+  private flushUiNow(): void {
+    this.rafId = null;
+    if (this.transport.mode === 'sab') {
+      const snap = this.transport.pollSharedTelemetry();
+      if (snap) {
+        this.ingestTelemetryView(snap.view, snap.ackTransportSeq, snap.cpuLoad);
+      }
+      const erb = this.transport.pollSharedErb();
+      if (erb) {
+        this.ingestErbTelemetry(erb.count, erb.stride, erb.bands, erb.data);
+      }
+      this.drainCaptureRing();
     }
-    const sec = this.telemetry.playheadSec;
-    for (const listener of this.timeListeners) {
-      try {
-        listener(sec);
-      } catch {}
+    const sec = this.getPlayhead();
+    this.telemetry.playheadSec = sec;
+
+    if (this.dirtyTelemetry) {
+      this.dirtyTelemetry = false;
+      for (const listener of this.telemetryListeners) {
+        try {
+          listener(this.telemetry);
+        } catch (err) {
+          console.warn('[dsp-host] telemetry listener error:', err);
+        }
+      }
     }
+
+    if (this.dirtyTime || this.authPlaying) {
+      this.dirtyTime = false;
+      for (const listener of this.timeListeners) {
+        try {
+          listener(sec);
+        } catch (err) {
+          console.warn('[dsp-host] time listener error:', err);
+        }
+      }
+    }
+
+    // Demand-driven RAF: continue while playing with listeners, or while draining SAB capture/logger ring
+    const hasListeners = this.telemetryListeners.size > 0 || this.timeListeners.size > 0;
+    const sabCaptureActive = this.isSabCaptureActive();
+    if ((hasListeners && (this.authPlaying || this.dirtyTelemetry || this.dirtyTime)) || sabCaptureActive) {
+      this.scheduleUiFlush();
+    }
+  }
+
+  private scheduleUiFlush(): void {
+    const sabCaptureActive = this.isSabCaptureActive();
+    if (this.telemetryListeners.size === 0 && this.timeListeners.size === 0 && !sabCaptureActive) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.flushUiNow();
+      return;
+    }
+    if (this.rafId !== null) return;
+    this.rafId = requestAnimationFrame(() => this.flushUiNow());
   }
 
   public subscribeTelemetry(listener: (frame: Telemetry) => void): () => void {
     this.telemetryListeners.add(listener);
+    if (this.dirtyTelemetry || this.authPlaying) {
+      this.scheduleUiFlush();
+    }
     return () => {
       this.telemetryListeners.delete(listener);
+      if (this.telemetryListeners.size === 0 && this.timeListeners.size === 0 && !this.isSabCaptureActive()) {
+        this.cancelUiFlush();
+      }
     };
   }
 
   public subscribeTime(listener: (seconds: number) => void): () => void {
     this.timeListeners.add(listener);
+    if (this.dirtyTime || this.authPlaying) {
+      this.scheduleUiFlush();
+    }
     return () => {
       this.timeListeners.delete(listener);
+      if (this.telemetryListeners.size === 0 && this.timeListeners.size === 0 && !this.isSabCaptureActive()) {
+        this.cancelUiFlush();
+      }
     };
+  }
+
+  public ingestErbTelemetry(
+    count: number,
+    stride = ERB_TRACK_STRIDE,
+    bands = ERB_BANDS,
+    data: Float32Array,
+  ): void {
+    const safeBands = Math.max(1, Math.min(ERB_BANDS, Math.round(bands)));
+    const safeStride = Math.max(safeBands + 1, Math.round(stride));
+    const maxRows = Math.min(Math.max(0, Math.round(count)), Math.floor(data.length / safeStride));
+    for (let r = 0; r < maxRows; r++) {
+      const base = r * safeStride;
+      const numId = Math.round(data[base]);
+      const trackId = this.numToTrackId.get(numId);
+      if (!trackId) continue;
+      let dst = this.trackErbMasking.get(trackId);
+      if (!dst || dst.length !== safeBands) {
+        dst = new Float32Array(safeBands);
+        this.trackErbMasking.set(trackId, dst);
+      }
+      for (let b = 0; b < safeBands; b++) {
+        const v = data[base + 1 + b];
+        dst[b] = Number.isFinite(v) ? v : -96;
+      }
+    }
+  }
+
+  public getTrackErbMasking(trackId: string): Float32Array | null {
+    return this.trackErbMasking.get(trackId) ?? null;
+  }
+
+  public getAllTrackErbMasking(): Record<string, Float32Array> {
+    const out: Record<string, Float32Array> = {};
+    for (const [id, arr] of this.trackErbMasking.entries()) {
+      out[id] = arr;
+    }
+    return out;
   }
 
   public getTelemetry(): Telemetry {
@@ -1617,11 +2284,12 @@ export class DspHost {
           this.workletNode.port.postMessage(msg);
         }
         return true;
-      } catch {
+      } catch (err) {
+        console.warn('[host] worklet postMessage failed:', err);
         return false;
       }
     }
-    if (!this.ready && msg.type !== 'clip.load') {
+    if (!this.ready && msg.type !== 'clip.begin' && msg.type !== 'clip.chunk') {
       // Queue ALL non-clip state commands (track.*, device.*, transport.*, automation.*, aux.*, batch, synth.*, drum.*, sampler.*)
       // whenever !this.workletNode || !this.ready so pre-init hydration state is never silently dropped!
       this.pendingOps.push({ msg, transfer });
@@ -1636,55 +2304,102 @@ export class DspHost {
     }
   }
 
+  private tryResumeAudioNonBlocking(): void {
+    this.cancelIdleSuspend();
+    if (!this.audioCtx || this.audioCtx.state === 'running') return;
+    if (typeof this.audioCtx.resume !== 'function') return;
+    void this.audioCtx.resume().catch((err) => {
+      console.warn('[dsp-host] pre-gesture AudioContext resume deferred:', err);
+    });
+  }
+
   public async resumeAudio(): Promise<void> {
+    this.cancelIdleSuspend();
     if (!this.audioCtx) return;
     if (this.audioCtx.state !== 'running') {
+      const userActivation =
+        typeof navigator !== 'undefined'
+          ? (navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } }).userActivation
+          : undefined;
+      if (userActivation && userActivation.hasBeenActive === false) {
+        this.tryResumeAudioNonBlocking();
+        return;
+      }
       try {
         await this.audioCtx.resume();
-      } catch {}
+      } catch (err) {
+        console.warn('[dsp-host] AudioContext resume failed:', err);
+      }
     }
   }
 
   public async suspendAudio(): Promise<void> {
-    this.stopTelemetryPump();
+    this.cancelIdleSuspend();
+    this.cancelUiFlush();
     if (!this.audioCtx) return;
     if (this.audioCtx.state === 'running') {
       try {
         await this.audioCtx.suspend();
-      } catch {}
+      } catch (err) {
+        console.warn('[dsp-host] AudioContext suspend failed:', err);
+      }
     }
   }
 
   /**
-   * Authoritative transport command with 600ms protection window against stale worklet telemetry.
+   * Authoritative transport command sequenced with monotonic `transportSeq` ack (< 16ms lock).
    */
   public setTransport(action: 'play' | 'pause' | 'stop' | 'seek', sec?: number): void {
     const now = nowMs();
+    const seq = ++this.transportSeq;
     if (action === 'play') {
+      this.cancelIdleSuspend();
+      void this.resumeAudio();
       if (sec !== undefined && Number.isFinite(sec)) {
         this.authPlayheadSec = Math.max(0, sec);
-        this.post({ type: 'transport.seek', sec: this.authPlayheadSec });
+        this.post({
+          type: 'batch',
+          ops: [
+            { type: 'transport.seek', sec: this.authPlayheadSec, seq },
+            { type: 'transport.play', seq },
+          ],
+        });
       } else {
         this.authPlayheadSec = this.getPlayhead();
+        this.post({ type: 'transport.play', seq });
       }
       this.authPlaying = true;
       this.authAnchorMs = now;
-      this.authUntilMs = now + AUTHORITATIVE_TRANSPORT_WINDOW_MS;
       this.telemetry.playing = true;
       this.telemetry.playheadSec = this.authPlayheadSec;
-      this.post({ type: 'transport.play' });
-      this.startTelemetryPump();
+      this.dirtyTelemetry = true;
+      this.dirtyTime = true;
+      this.scheduleUiFlush();
       return;
     }
 
     if (action === 'pause') {
-      this.authPlayheadSec = sec !== undefined && Number.isFinite(sec) ? Math.max(0, sec) : this.getPlayhead();
+      if (sec !== undefined && Number.isFinite(sec)) {
+        this.authPlayheadSec = Math.max(0, sec);
+        this.post({
+          type: 'batch',
+          ops: [
+            { type: 'transport.seek', sec: this.authPlayheadSec, seq },
+            { type: 'transport.pause', seq },
+          ],
+        });
+      } else {
+        this.authPlayheadSec = this.getPlayhead();
+        this.post({ type: 'transport.pause', seq });
+      }
       this.authPlaying = false;
       this.authAnchorMs = now;
-      this.authUntilMs = now + AUTHORITATIVE_TRANSPORT_WINDOW_MS;
       this.telemetry.playing = false;
       this.telemetry.playheadSec = this.authPlayheadSec;
-      this.post({ type: 'transport.pause' });
+      this.dirtyTelemetry = true;
+      this.dirtyTime = true;
+      this.scheduleUiFlush();
+      this.scheduleIdleSuspend();
       return;
     }
 
@@ -1692,10 +2407,18 @@ export class DspHost {
       this.authPlayheadSec = 0;
       this.authPlaying = false;
       this.authAnchorMs = now;
-      this.authUntilMs = now + AUTHORITATIVE_TRANSPORT_WINDOW_MS;
       this.telemetry.playing = false;
       this.telemetry.playheadSec = 0;
-      this.post({ type: 'transport.stop' });
+      this.telemetry.leftPeak = 0;
+      this.telemetry.rightPeak = 0;
+      this.telemetry.xyPairs?.fill(0);
+      this.telemetry.scopeLeft?.fill(0);
+      this.telemetry.scopeRight?.fill(0);
+      this.post({ type: 'transport.stop', seq });
+      this.dirtyTelemetry = true;
+      this.dirtyTime = true;
+      this.scheduleUiFlush();
+      this.scheduleIdleSuspend();
       return;
     }
 
@@ -1703,9 +2426,11 @@ export class DspHost {
       const target = Math.max(0, Number.isFinite(sec) ? sec! : 0);
       this.authPlayheadSec = target;
       this.authAnchorMs = now;
-      this.authUntilMs = now + AUTHORITATIVE_TRANSPORT_WINDOW_MS;
       this.telemetry.playheadSec = target;
-      this.post({ type: 'transport.seek', sec: target });
+      this.post({ type: 'transport.seek', sec: target, seq });
+      this.dirtyTelemetry = true;
+      this.dirtyTime = true;
+      this.scheduleUiFlush();
     }
   }
 
@@ -1752,7 +2477,8 @@ export class DspHost {
   }
 
   /**
-   * Uploads clip PCM directly to WASM linear memory with strict upload deduplication.
+   * Streams clip PCM directly to WASM linear memory in bounded 512KB (`CLIP_CHUNK_SAMPLES`)
+   * transferable chunks so real-time `process()` never overruns its 2.667ms quantum.
    * ZERO full-song PCM clone is retained on the JS heap!
    */
   public uploadClip(
@@ -1765,6 +2491,16 @@ export class DspHost {
     const existing = this.uploadedClipMeta.get(clipKey);
     if (existing && existing.signature === sig) {
       return existing;
+    }
+
+    // If a background chunked upload for this exact clipKey is already in-flight, flush remaining chunks immediately
+    const inFlight = this.pendingChunkUploads.get(clipKey);
+    if (inFlight) {
+      inFlight.flush();
+      const flushedMeta = this.uploadedClipMeta.get(clipKey);
+      if (flushedMeta && flushedMeta.signature === sig) {
+        return flushedMeta;
+      }
     }
 
     const channels = Math.min(2, Math.max(1, buffer.numberOfChannels));
@@ -1800,30 +2536,36 @@ export class DspHost {
     };
 
     if (this.workletNode && this.ready) {
-      // Copy out compact Float32Array slice exclusively for zero-copy Transferable transfer to worklet
-      const leftCopy = new Float32Array(frames);
-      leftCopy.set(buffer.getChannelData(0));
-      let rightCopy: Float32Array | undefined;
-      const transfer: Transferable[] = [leftCopy.buffer];
-      if (channels > 1) {
-        rightCopy = new Float32Array(frames);
-        rightCopy.set(buffer.getChannelData(1));
-        transfer.push(rightCopy.buffer);
-      }
-
-      const sent = this.post(
-        {
-          type: 'clip.load',
-          clipId,
-          channels,
-          sampleRate: sr,
-          left: leftCopy,
-          ...(rightCopy ? { right: rightCopy } : {}),
-        },
-        transfer,
-      );
-      if (!sent) {
+      const begun = this.post({
+        type: 'clip.begin',
+        clipId,
+        channels,
+        frames,
+        sampleRate: sr,
+      });
+      if (!begun) {
         return meta;
+      }
+      for (let ch = 0; ch < channels; ch++) {
+        const src = buffer.getChannelData(ch);
+        for (let offset = 0; offset < frames; offset += CLIP_CHUNK_SAMPLES) {
+          const count = Math.min(CLIP_CHUNK_SAMPLES, frames - offset);
+          const chunk = new Float32Array(count);
+          chunk.set(src.subarray(offset, offset + count));
+          const sent = this.post(
+            {
+              type: 'clip.chunk',
+              clipId,
+              channel: ch,
+              offset,
+              samples: chunk,
+            },
+            [chunk.buffer],
+          );
+          if (!sent) {
+            return meta;
+          }
+        }
       }
     }
 
@@ -1831,19 +2573,177 @@ export class DspHost {
     return meta;
   }
 
+  /**
+   * Low-priority paced chunked clip upload (131,072 samples / 512KB per slice) for background
+   * stem preloading without AudioWorklet bursts. Urgent `uploadClip()` calls flush any in-flight stream immediately.
+   */
+  public uploadClipAsync(
+    clipKey: string,
+    url: string,
+    buffer: AudioBuffer,
+    signature?: string,
+  ): Promise<UploadedClipMeta> {
+    const sig = signature ?? `${url}|${buffer.sampleRate}|${buffer.numberOfChannels}|${buffer.length}`;
+    const existing = this.uploadedClipMeta.get(clipKey);
+    if (existing && existing.signature === sig) {
+      return Promise.resolve(existing);
+    }
+    const existingInFlight = this.pendingChunkUploads.get(clipKey);
+    if (existingInFlight) {
+      return existingInFlight.promise;
+    }
+
+    const channels = Math.min(2, Math.max(1, buffer.numberOfChannels));
+    const frames = buffer.length;
+    const sr = buffer.sampleRate || 48000;
+    const needsWorklet = this.workletNode !== null || this.isBrowserWorkletEnv();
+    if (!this.workletNode || !this.ready) {
+      if (needsWorklet) {
+        return Promise.resolve({
+          clipId: existing?.clipId ?? 0,
+          clipKey,
+          url,
+          signature: sig,
+          sampleRate: sr,
+          channels,
+          frames,
+          durationSec: sr > 0 ? frames / sr : 0,
+        });
+      }
+      return Promise.resolve(this.uploadClip(clipKey, url, buffer, sig));
+    }
+
+    const clipId = existing?.clipId ?? this.nextClipId++;
+    const meta: UploadedClipMeta = {
+      clipId,
+      clipKey,
+      url,
+      signature: sig,
+      sampleRate: sr,
+      channels,
+      frames,
+      durationSec: sr > 0 ? frames / sr : 0,
+    };
+
+    const gen = this.clipGeneration;
+    if (!this.post({ type: 'clip.begin', clipId, channels, frames, sampleRate: sr })) {
+      return Promise.resolve(meta);
+    }
+
+    let curCh = 0;
+    let curOffset = 0;
+    let completed = false;
+    let aborted = false;
+
+    const sendNextChunk = (): boolean => {
+      if (aborted || completed || gen !== this.clipGeneration || !this.workletNode || !this.ready) {
+        aborted = true;
+        return false;
+      }
+      while (curCh < channels && curOffset >= frames) {
+        curCh += 1;
+        curOffset = 0;
+      }
+      if (curCh >= channels) {
+        completed = true;
+        this.uploadedClipMeta.set(clipKey, meta);
+        this.pendingChunkUploads.delete(clipKey);
+        return false;
+      }
+      const src = buffer.getChannelData(curCh);
+      const count = Math.min(CLIP_CHUNK_SAMPLES, frames - curOffset);
+      const chunk = new Float32Array(count);
+      chunk.set(src.subarray(curOffset, curOffset + count));
+      const sent = this.post(
+        {
+          type: 'clip.chunk',
+          clipId,
+          channel: curCh,
+          offset: curOffset,
+          samples: chunk,
+        },
+        [chunk.buffer],
+      );
+      if (!sent) {
+        aborted = true;
+        this.pendingChunkUploads.delete(clipKey);
+        return false;
+      }
+      curOffset += count;
+      if (curOffset >= frames) {
+        curCh += 1;
+        curOffset = 0;
+      }
+      if (curCh >= channels) {
+        completed = true;
+        this.uploadedClipMeta.set(clipKey, meta);
+        this.pendingChunkUploads.delete(clipKey);
+        return false;
+      }
+      return true;
+    };
+
+    const flush = () => {
+      while (sendNextChunk()) {
+        // drain remaining chunks synchronously
+      }
+    };
+
+    const promise = (async () => {
+      while (!completed && !aborted && gen === this.clipGeneration) {
+        const more = sendNextChunk();
+        if (!more) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, this.authPlaying ? 8 : 2));
+      }
+      this.pendingChunkUploads.delete(clipKey);
+      return meta;
+    })();
+
+    this.pendingChunkUploads.set(clipKey, { flush, promise });
+    return promise;
+  }
+
   public removeClip(clipKey: string): void {
+    this.pendingChunkUploads.delete(clipKey);
     const meta = this.uploadedClipMeta.get(clipKey);
     if (!meta) return;
     this.post({ type: 'clip.remove', clipId: meta.clipId });
     this.uploadedClipMeta.delete(clipKey);
   }
 
-  public setTrackPlacements(trackId: string, placements: ClipPlacement[]): void {
+  public getScopeSamples(): {
+    left: Float32Array;
+    right: Float32Array;
+    interleaved: Float32Array;
+    offset: number;
+  } {
+    const left = this.telemetry.scopeLeft
+      ? new Float32Array(this.telemetry.scopeLeft)
+      : new Float32Array(TELEMETRY_SCOPE_PAIRS);
+    const right = this.telemetry.scopeRight
+      ? new Float32Array(this.telemetry.scopeRight)
+      : new Float32Array(TELEMETRY_SCOPE_PAIRS);
+    const interleaved = this.telemetry.xyPairs
+      ? new Float32Array(this.telemetry.xyPairs)
+      : new Float32Array(TELEMETRY_SCOPE_PAIRS * 2);
+    return { left, right, interleaved, offset: this.scopeOffset };
+  }
+
+  public buildTrackPlacementsOps(trackId: string, placements: ClipPlacement[]): Record<string, unknown>[] {
+    this.lastTrackPlacements.set(trackId, placements.map((p) => ({ ...p })));
     const numId = this.getNumericTrackId(trackId);
     const ops: Record<string, unknown>[] = [{ type: 'track.placements.clear', trackId: numId }];
+    const clipIds: string[] = [];
+    const envShifts: number[] = [];
     for (const p of placements) {
       const meta = this.uploadedClipMeta.get(p.clipKey);
       if (!meta) continue;
+      const placementIdx = clipIds.length;
+      const cid = p.clipId ?? (p.clipKey.includes(':') ? p.clipKey.slice(p.clipKey.indexOf(':') + 1) : p.clipKey);
+      clipIds.push(cid);
+      envShifts.push(Math.max(0, Number(p.envShiftSec) || 0));
+      const effectiveAnchors =
+        p.anchors && p.anchors.length > 0 ? p.anchors : (this.clipAnchors.get(p.clipKey) ?? undefined);
       ops.push({
         type: 'track.placement.add',
         trackId: numId,
@@ -1853,17 +2753,330 @@ export class DspHost {
         durationSec: p.durationSec,
         ...(p.fadeInSec !== undefined ? { fadeInSec: p.fadeInSec } : {}),
         ...(p.fadeOutSec !== undefined ? { fadeOutSec: p.fadeOutSec } : {}),
+        ...(p.fadeCurve !== undefined ? { fadeCurve: FADE_CURVE_MAP[p.fadeCurve] ?? 3 } : {}),
+        ...(p.fadeInShape !== undefined ? { fadeInShape: p.fadeInShape } : {}),
+        ...(p.fadeInBend !== undefined ? { fadeInBend: p.fadeInBend } : {}),
+        ...(p.fadeOutShape !== undefined ? { fadeOutShape: p.fadeOutShape } : {}),
+        ...(p.fadeOutBend !== undefined ? { fadeOutBend: p.fadeOutBend } : {}),
         ...(p.gain !== undefined ? { gain: p.gain } : {}),
+        ...(p.gainDb !== undefined ? { gainDb: p.gainDb } : {}),
+        ...(p.pan !== undefined ? { pan: p.pan } : {}),
+        ...(p.warpMarkers && p.warpMarkers.length > 0 ? { warpMarkers: p.warpMarkers } : {}),
+        ...(effectiveAnchors && effectiveAnchors.length > 0
+          ? {
+              anchors: effectiveAnchors.map((a) => ({
+                position: Math.max(0, Math.min(1, Number(a.position) || 0)),
+                radius: Math.max(0.004, Math.min(0.5, Number(a.radius) || 0.02)),
+                gainDb: Math.max(-24, Math.min(24, Number(a.gainDb) || 0)),
+                timeShift: Math.max(-0.25, Math.min(0.25, Number(a.timeShift) || 0)),
+                bend: Math.max(-1, Math.min(1, Number(a.bend) || 0)),
+                smash: Math.max(0, Math.min(1, Number(a.smash) || 0)),
+                smooth: Math.max(0, Math.min(1, Number(a.smooth) || 0)),
+                sharpen: Math.max(0, Math.min(1, Number(a.sharpen) || 0)),
+              })),
+            }
+          : {}),
       });
+      if (p.gainEnvelope && p.gainEnvelope.length > 0) {
+        ops.push({
+          type: 'placement.gain.set',
+          trackId: numId,
+          placementIdx,
+          points: p.gainEnvelope.map((pt) => ({
+            relSec: Math.max(0, Number(pt.relSec) || 0),
+            gainDb: Math.max(-60, Math.min(24, Number(pt.gainDb) || 0)),
+            curve: Number(pt.curve) || 0,
+          })),
+        });
+      }
+      if (p.devices && p.devices.length > 0) {
+        p.devices.forEach((dev, devIdx) => {
+          if (!dev.enabled || dev.bypassed || dev.kind === 'wclap') return;
+          const kindCode = DEVICE_KIND_MAP[dev.kind as keyof typeof DEVICE_KIND_MAP] ?? 0;
+          if (!kindCode) return;
+          const slotId = (devIdx + 1) >>> 0;
+          ops.push({
+            type: 'placement.fx.add',
+            trackId: numId,
+            placementIdx,
+            slotId,
+            kind: kindCode,
+          });
+          const encoded = encodeDeviceParams(dev.kind, dev.params ?? {});
+          for (const [pidStr, val] of Object.entries(encoded)) {
+            ops.push({
+              type: 'placement.fx.param',
+              trackId: numId,
+              placementIdx,
+              slotId,
+              paramId: Number(pidStr) >>> 0,
+              value: Number.isFinite(val) ? val : 0,
+            });
+          }
+        });
+      }
     }
     // Avoid queuing empty clears when placements reference clips waiting for post-init upload
     if (placements.length > 0 && ops.length === 1 && !this.ready) {
-      return;
+      return [];
     }
+    this.trackPlacementClipIds.set(trackId, clipIds);
+    this.trackPlacementEnvShifts.set(trackId, envShifts);
+    return ops;
+  }
+
+  private resolvePlacementIndex(trackId: string, clipIdOrIndex: string | number): number {
+    if (typeof clipIdOrIndex === 'number' && Number.isFinite(clipIdOrIndex)) {
+      return Math.max(0, Math.round(clipIdOrIndex));
+    }
+    const list = this.trackPlacementClipIds.get(trackId);
+    if (!list) return 0;
+    const idx = list.indexOf(String(clipIdOrIndex));
+    return idx >= 0 ? idx : 0;
+  }
+
+  public setClipFades(
+    trackId: string,
+    clipIdOrIndex: string | number,
+    fadeInSec: number,
+    fadeOutSec: number,
+    fadeCurve: FadeCurve = 'equalPower',
+    shapes?: {
+      fadeInShape?: number;
+      fadeInBend?: number;
+      fadeOutShape?: number;
+      fadeOutBend?: number;
+    },
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const placementIdx = this.resolvePlacementIndex(trackId, clipIdOrIndex);
+    this.post({
+      type: 'clip.fades',
+      trackId: numId,
+      placementIdx,
+      fadeInSec: Math.max(0, Number.isFinite(fadeInSec) ? fadeInSec : 0),
+      fadeOutSec: Math.max(0, Number.isFinite(fadeOutSec) ? fadeOutSec : 0),
+      fadeCurve: FADE_CURVE_MAP[fadeCurve] ?? 3,
+      ...(shapes?.fadeInShape !== undefined ? { fadeInShape: Math.max(-1, Math.min(1, shapes.fadeInShape)) } : {}),
+      ...(shapes?.fadeInBend !== undefined ? { fadeInBend: Math.max(0, Math.min(1, shapes.fadeInBend)) } : {}),
+      ...(shapes?.fadeOutShape !== undefined ? { fadeOutShape: Math.max(-1, Math.min(1, shapes.fadeOutShape)) } : {}),
+      ...(shapes?.fadeOutBend !== undefined ? { fadeOutBend: Math.max(0, Math.min(1, shapes.fadeOutBend)) } : {}),
+    });
+  }
+
+  public setClipGainPan(
+    trackId: string,
+    clipIdOrIndex: string | number,
+    gainDb: number,
+    pan = 0,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const placementIdx = this.resolvePlacementIndex(trackId, clipIdOrIndex);
+    this.post({
+      type: 'clip.gainPan',
+      trackId: numId,
+      placementIdx,
+      gainDb: Math.max(-60, Math.min(24, Number.isFinite(gainDb) ? gainDb : 0)),
+      pan: Math.max(-1, Math.min(1, Number.isFinite(pan) ? pan : 0)),
+    });
+  }
+
+  public setClipWarpMarkers(
+    trackId: string,
+    clipIdOrIndex: string | number,
+    markers: ReadonlyArray<{ timelineSec: number; sourceSec: number }>,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const placementIdx = this.resolvePlacementIndex(trackId, clipIdOrIndex);
+    this.post({
+      type: 'clip.warp',
+      trackId: numId,
+      placementIdx,
+      markers: markers.map((m) => ({
+        timelineSec: Math.max(0, Number.isFinite(m.timelineSec) ? m.timelineSec : 0),
+        sourceSec: Math.max(0, Number.isFinite(m.sourceSec) ? m.sourceSec : 0),
+      })),
+    });
+  }
+
+  public setPlacementAnchors(
+    trackId: string,
+    clipId: string,
+    anchors: readonly ClipAnchor[],
+  ): void {
+    const clipKey = `${trackId}:${clipId}`;
+    const sanitized: ClipAnchor[] = anchors.map((a) => ({
+      position: Math.max(0, Math.min(1, Number(a.position) || 0)),
+      radius: Math.max(0.004, Math.min(0.5, Number(a.radius) || 0.02)),
+      gainDb: Math.max(-24, Math.min(24, Number(a.gainDb) || 0)),
+      timeShift: Math.max(-0.25, Math.min(0.25, Number(a.timeShift) || 0)),
+      bend: Math.max(-1, Math.min(1, Number(a.bend) || 0)),
+      smash: Math.max(0, Math.min(1, Number(a.smash) || 0)),
+      smooth: Math.max(0, Math.min(1, Number(a.smooth) || 0)),
+      sharpen: Math.max(0, Math.min(1, Number(a.sharpen) || 0)),
+    }));
+    if (sanitized.length === 0) {
+      this.clipAnchors.delete(clipKey);
+    } else {
+      this.clipAnchors.set(clipKey, sanitized);
+    }
+    const cached = this.lastTrackPlacements.get(trackId);
+    if (cached && cached.length > 0) {
+      const updated = cached.map((p) =>
+        p.clipKey === clipKey || p.clipId === clipId ? { ...p, anchors: sanitized } : p,
+      );
+      this.setTrackPlacements(trackId, updated);
+    }
+  }
+
+  public addPlacementAnchor(trackId: string, clipId: string, anchor: ClipAnchor): void {
+    const clipKey = `${trackId}:${clipId}`;
+    const prev = this.clipAnchors.get(clipKey) ?? [];
+    this.setPlacementAnchors(trackId, clipId, [...prev, anchor]);
+  }
+
+  public setMetronome(enabled: boolean, gain = 0.7): void {
+    this.post({
+      type: 'transport.metronome',
+      enabled: Boolean(enabled),
+      gain: Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 0.7)),
+    });
+  }
+
+  public setRecordArm(
+    trackId: string,
+    armed: boolean,
+    monitorMode: TrackMonitorMode | 0 | 1 | 2 = 'auto',
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const monNum =
+      typeof monitorMode === 'number'
+        ? Math.max(0, Math.min(2, Math.round(monitorMode)))
+        : (MONITOR_MODE_MAP[monitorMode] ?? 2);
+    if (armed || monNum === 1) {
+      this.armedTrackIds.add(trackId);
+      this.lowLatencyHint = true;
+      this.cancelIdleSuspend();
+      void this.resumeAudio();
+      if (this.workletNode) {
+        void this.ensureMicInputConnected();
+      }
+    } else {
+      this.armedTrackIds.delete(trackId);
+      if (this.armedTrackIds.size === 0 && !this.loggerActive && !this.activeRecording) {
+        this.disconnectMicInput();
+        if (!this.authPlaying) this.scheduleIdleSuspend();
+      }
+    }
+    this.post({
+      type: 'track.recordArm',
+      trackId: numId,
+      armed: Boolean(armed),
+      monitorMode: monNum,
+    });
+  }
+
+  public loadReverbIr(
+    trackId: string,
+    deviceId: string,
+    buffer: AudioBuffer | Float32Array[],
+    _sampleRate?: number,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    let ch0: Float32Array;
+    let ch1: Float32Array | null = null;
+    if (Array.isArray(buffer)) {
+      if (buffer.length === 0) return;
+      ch0 = buffer[0];
+      ch1 = buffer.length > 1 ? buffer[1] : null;
+    } else {
+      ch0 = buffer.getChannelData(0);
+      ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+    }
+    const maxFrames = Math.min(ch0.length, MAX_REVERB_IR_FRAMES);
+    if (maxFrames <= 0) return;
+    const channels = ch1 ? 2 : 1;
+    const interleaved = new Float32Array(maxFrames * channels);
+    if (channels === 2 && ch1) {
+      for (let i = 0; i < maxFrames; i++) {
+        interleaved[i * 2] = ch0[i];
+        interleaved[i * 2 + 1] = ch1[i];
+      }
+    } else {
+      interleaved.set(ch0.subarray(0, maxFrames));
+    }
+    this.post(
+      {
+        type: 'reverb.loadIr',
+        trackId: numId,
+        slotId,
+        channels,
+        samples: interleaved,
+      },
+      [interleaved.buffer],
+    );
+  }
+
+  public loadReverbIrFromBase64(
+    trackId: string,
+    deviceId: string,
+    irBase64: string,
+    channels = 1,
+  ): void {
+    const samples = decodeIrFloat32Base64(irBase64);
+    const ch = channels === 2 ? 2 : 1;
+    const frames = Math.min(Math.floor(samples.length / ch), MAX_REVERB_IR_FRAMES);
+    if (frames <= 0) return;
+    const trimmed = samples.length === frames * ch ? samples : samples.slice(0, frames * ch);
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    this.post(
+      {
+        type: 'reverb.loadIr',
+        trackId: numId,
+        slotId,
+        channels: ch,
+        samples: trimmed,
+      },
+      [trimmed.buffer],
+    );
+  }
+
+  public clearReverbIr(trackId: string, deviceId: string): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    this.loadedReverbIrSig.delete(`${trackId}:${deviceId}`);
+    this.post({
+      type: 'reverb.clearIr',
+      trackId: numId,
+      slotId,
+    });
+  }
+
+  public syncAuxReturns(auxReturns: AuxReturns): void {
+    const syncOne = (auxTrackId: string, ch: AuxReturns['a']) => {
+      const gainLinear = Math.pow(10, Math.max(-60, Math.min(12, ch.gainDb)) / 20);
+      this.setTrackMixer(auxTrackId, {
+        volume: gainLinear,
+        pan: Math.max(-1, Math.min(1, ch.pan)),
+        mute: Boolean(ch.mute),
+        solo: Boolean(ch.solo),
+      });
+      this.syncTrackDevices(auxTrackId, ch.devices ?? []);
+    };
+    syncOne('__aux_a__', auxReturns.a);
+    syncOne('__aux_b__', auxReturns.b);
+    this.setAuxTracks('__aux_a__', '__aux_b__');
+  }
+
+  public setTrackPlacements(trackId: string, placements: ClipPlacement[]): void {
+    const ops = this.buildTrackPlacementsOps(trackId, placements);
+    if (ops.length === 0) return;
     this.post({ type: 'batch', ops });
   }
 
-  public setTrackMixer(trackId: string, mixer: TrackMixerPayload): void {
+  public buildTrackMixerOp(trackId: string, mixer: TrackMixerPayload): Record<string, unknown> {
     const numId = this.getNumericTrackId(trackId);
     const hasSidechain = 'sidechainSource' in mixer;
     const sidechainNum =
@@ -1871,32 +3084,107 @@ export class DspHost {
         ? this.getNumericTrackId(mixer.sidechainSource)
         : -1;
     const outBusNum = mixer.outBus && mixer.outBus !== 'master' ? this.getNumericTrackId(mixer.outBus) : 0;
-    this.post({
+
+    if (
+      mixer.trimDb !== undefined ||
+      mixer.hpfHz !== undefined ||
+      mixer.width !== undefined ||
+      mixer.polarity !== undefined ||
+      mixer.mono !== undefined ||
+      mixer.sendA !== undefined ||
+      mixer.sendB !== undefined
+    ) {
+      const prev = this.trackUserStripFx.get(trackId) ?? {};
+      this.trackUserStripFx.set(trackId, {
+        ...prev,
+        ...(mixer.trimDb !== undefined ? { trimDb: mixer.trimDb } : {}),
+        ...(mixer.hpfHz !== undefined ? { hpfHz: mixer.hpfHz } : {}),
+        ...(mixer.width !== undefined ? { width: mixer.width } : {}),
+        ...(mixer.polarity !== undefined ? { polarity: mixer.polarity } : {}),
+        ...(mixer.mono !== undefined ? { mono: mixer.mono } : {}),
+        ...(mixer.sendA !== undefined ? { sendA: mixer.sendA } : {}),
+        ...(mixer.sendB !== undefined ? { sendB: mixer.sendB } : {}),
+      });
+    }
+
+    const bypass = this.abCompareActive;
+    return {
       type: 'track.mixer',
       trackId: numId,
       ...(mixer.volume !== undefined ? { volume: mixer.volume } : {}),
       ...(mixer.pan !== undefined ? { pan: mixer.pan } : {}),
-      ...(mixer.trimDb !== undefined ? { trimDb: mixer.trimDb } : {}),
-      ...(mixer.hpfHz !== undefined ? { hpfHz: mixer.hpfHz } : {}),
-      ...(mixer.width !== undefined ? { width: mixer.width } : {}),
-      ...(mixer.polarity !== undefined ? { polarity: mixer.polarity } : {}),
-      ...(mixer.mono !== undefined ? { mono: mixer.mono } : {}),
+      ...(mixer.trimDb !== undefined ? { trimDb: bypass ? 0 : mixer.trimDb } : {}),
+      ...(mixer.hpfHz !== undefined ? { hpfHz: bypass ? 0 : mixer.hpfHz } : {}),
+      ...(mixer.width !== undefined ? { width: bypass ? 1.0 : mixer.width } : {}),
+      ...(mixer.polarity !== undefined ? { polarity: bypass ? false : mixer.polarity } : {}),
+      ...(mixer.mono !== undefined ? { mono: bypass ? false : mixer.mono } : {}),
       ...(mixer.mute !== undefined ? { mute: mixer.mute } : {}),
       ...(mixer.solo !== undefined ? { solo: mixer.solo } : {}),
       ...(mixer.dim !== undefined ? { dim: mixer.dim } : {}),
-      ...(mixer.sendA !== undefined ? { sendA: mixer.sendA } : {}),
-      ...(mixer.sendB !== undefined ? { sendB: mixer.sendB } : {}),
+      ...(mixer.sendA !== undefined ? { sendA: bypass ? 0 : mixer.sendA } : {}),
+      ...(mixer.sendB !== undefined ? { sendB: bypass ? 0 : mixer.sendB } : {}),
       ...(mixer.outBus !== undefined ? { outBus: outBusNum } : {}),
       ...(hasSidechain ? { sidechainSource: sidechainNum } : {}),
-    });
+    };
+  }
+
+  public setTrackMixer(trackId: string, mixer: TrackMixerPayload): void {
+    this.post(this.buildTrackMixerOp(trackId, mixer));
+  }
+
+  /**
+   * Emits all track mixer updates (+ optional placement updates and seek) in ONE atomic `batch`
+   * applied inside a single 128-frame AudioWorklet quantum (<= 2.67ms @ 48kHz).
+   */
+  public batchTrackMixers(
+    updates: Array<{ trackId: string; mixer: TrackMixerPayload }>,
+    options?: {
+      placements?: Array<{ trackId: string; placements: ClipPlacement[] }>;
+      seekSec?: number;
+    },
+  ): void {
+    const hasPlacements = Boolean(options?.placements && options.placements.length > 0);
+    const hasSeek = options?.seekSec !== undefined && Number.isFinite(options.seekSec);
+    if (updates.length === 1 && !hasPlacements && !hasSeek) {
+      this.setTrackMixer(updates[0].trackId, updates[0].mixer);
+      return;
+    }
+    const ops: Record<string, unknown>[] = [];
+    for (const u of updates) {
+      ops.push(this.buildTrackMixerOp(u.trackId, u.mixer));
+    }
+    if (options?.placements) {
+      for (const pl of options.placements) {
+        ops.push(...this.buildTrackPlacementsOps(pl.trackId, pl.placements));
+      }
+    }
+    if (options?.seekSec !== undefined && Number.isFinite(options.seekSec)) {
+      const target = Math.max(0, options.seekSec);
+      const seq = ++this.transportSeq;
+      this.authPlayheadSec = target;
+      this.authAnchorMs = nowMs();
+      this.telemetry.playheadSec = target;
+      ops.push({ type: 'transport.seek', sec: target, seq });
+      this.dirtyTelemetry = true;
+      this.dirtyTime = true;
+      this.scheduleUiFlush();
+    }
+    if (ops.length === 0) return;
+    this.post({ type: 'batch', ops });
   }
 
   public setAuxTracks(auxATrackId: string | null, auxBTrackId: string | null): void {
+    this.auxATrackId = auxATrackId;
+    this.auxBTrackId = auxBTrackId;
     this.post({
       type: 'aux.assign',
       auxA: auxATrackId ? this.getNumericTrackId(auxATrackId) : -1,
       auxB: auxBTrackId ? this.getNumericTrackId(auxBTrackId) : -1,
     });
+  }
+
+  public getAuxTracks(): { auxA: string | null; auxB: string | null } {
+    return { auxA: this.auxATrackId, auxB: this.auxBTrackId };
   }
 
   public setTrackBus(trackId: string, bus: Bus): void {
@@ -1912,6 +3200,79 @@ export class DspHost {
       sidechainSource: bus.sidechainSource,
       dim: bus.dim,
     });
+    if (bus.soloSafe !== undefined) {
+      this.setTrackSoloSafe(trackId, Boolean(bus.soloSafe));
+    }
+    if (bus.vcaIndex !== undefined) {
+      this.setTrackVca(trackId, bus.vcaIndex);
+    }
+    if (Array.isArray(bus.sends)) {
+      for (const send of bus.sends) {
+        const authoritativeGain =
+          send.auxIdx === 0 ? bus.sendA : send.auxIdx === 1 ? bus.sendB : send.gain;
+        this.setTrackSend(trackId, { ...send, gain: authoritativeGain });
+      }
+    }
+  }
+
+  /**
+   * Computes the canonical device order on Master (Track 0) strictly from `master.devices`
+   * (single source of truth — zero phantom `__master_eq__` / `__master_limiter__` duplicates).
+   */
+  public getMasterSlotOrder(): string[] {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const pushIfAdded = (devId: string) => {
+      const fullKey = `master:${devId}`;
+      if (!seen.has(devId) && this.addedDeviceSlots.has(fullKey)) {
+        seen.add(devId);
+        ordered.push(devId);
+      }
+    };
+
+    // 1. Dedicated Master modulation routes (pre-FX)
+    for (const [routeId, meta] of this.activeModRouteSlots.entries()) {
+      if (meta.trackId === 'master') {
+        pushIfAdded(`__mod_route_${routeId}__`);
+      }
+    }
+    // 2. Master user devices & `.wclap` plugins in exact rack order
+    for (const devId of this.masterUserDeviceIds) {
+      pushIfAdded(devId);
+    }
+    // Include any external `.wclap` attached directly before syncTrackDevices ran
+    for (const fullKey of this.addedDeviceSlots.keys()) {
+      if (fullKey.startsWith('master:') && !DspHost.isReservedDeviceKey(fullKey)) {
+        pushIfAdded(fullKey.slice('master:'.length));
+      }
+    }
+    // 3. Master Spatializer (if enabled, placed before any terminal limiter in master.devices)
+    const spatialKey = 'master:__spatial__';
+    if (this.addedDeviceSlots.has(spatialKey) && !seen.has('__spatial__')) {
+      let insertIdx = ordered.length;
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        if (this.addedDeviceSlots.get(`master:${ordered[i]}`) === 'limiter') {
+          insertIdx = i;
+          break;
+        }
+      }
+      ordered.splice(insertIdx, 0, '__spatial__');
+      seen.add('__spatial__');
+    }
+    return ordered;
+  }
+
+  private buildMasterOrderOps(): Record<string, unknown>[] {
+    const order = this.getMasterSlotOrder();
+    if (order.length <= 1) return [];
+    const ops: Record<string, unknown>[] = [];
+    for (let idx = 0; idx < order.length; idx++) {
+      const slotId = this.deviceSlotIds.get(`master:${order[idx]}`);
+      if (slotId !== undefined) {
+        ops.push({ type: 'device.move', trackId: 0, slotId, toIndex: idx });
+      }
+    }
+    return ops;
   }
 
   /**
@@ -1922,23 +3283,36 @@ export class DspHost {
     const prefix = `${trackId}:`;
     const activeKeys = new Set(devices.map((d) => `${prefix}${d.id}`));
     const ops: Record<string, unknown>[] = [];
+    if (trackId === 'master') {
+      this.masterUserDeviceIds = devices.map((d) => d.id);
+    }
 
     // Remove stale user/FX device slots unconditionally while preserving host-managed slots
-    // (__master_eq__, __master_limiter__, __spatial__, __inst_synth__, __inst_drums__, __inst_sampler__)
+    // (__master_eq__, __master_limiter__, __spatial_*, __inst_synth_*, __inst_drums__, __inst_sampler__)
     for (const [key, slotId] of [...this.deviceSlotIds.entries()]) {
       if (key.startsWith(prefix) && !DspHost.isReservedDeviceKey(key) && !activeKeys.has(key)) {
         ops.push({ type: 'device.remove', trackId: numId, slotId });
         this.deviceSlotIds.delete(key);
         this.addedDeviceSlots.delete(key);
+        this.slotUserBypassed.delete(key);
+        this.loadedReverbIrSig.delete(key);
+        this.instrumentWclapKeys.delete(key);
+        this.devicePluginIds.delete(key);
+        this.readyExternalSlots.delete(key);
+        this.externalSlotLatencySamples.delete(key);
       }
+    }
+
+    const hasUserOrbit = devices.some((d) => isOrbitPluginDevice(d) && d.enabled && !d.bypassed);
+    if (hasUserOrbit) {
+      this.orbitWclapTracks.add(trackId);
+    } else {
+      this.orbitWclapTracks.delete(trackId);
     }
 
     let instPrefixCount = 0;
     for (const key of this.addedDeviceSlots.keys()) {
-      if (
-        key.startsWith(prefix) &&
-        (key.endsWith(':__inst_synth__') || key.endsWith(':__inst_drums__') || key.endsWith(':__inst_sampler__'))
-      ) {
+      if (key.startsWith(prefix) && DspHost.isInstrumentKey(key)) {
         instPrefixCount += 1;
       }
     }
@@ -1950,7 +3324,13 @@ export class DspHost {
       const key = `${prefix}${dev.id}`;
       const slotId = this.getDeviceSlotId(trackId, dev.id);
       const workletKind = mapDeviceKindForWorklet(dev.kind);
-      const isInstrument = dev.kind === 'synth' || dev.kind === 'drums' || dev.kind === 'sampler';
+      const isInstrument = dev.kind === 'drums' || dev.kind === 'sampler' || isSynthPluginDevice(dev);
+      if (dev.kind === 'wclap' && dev.pluginId) {
+        this.devicePluginIds.set(key, dev.pluginId);
+      }
+      if (isSynthPluginDevice(dev)) {
+        this.instrumentWclapKeys.add(key);
+      }
       const alreadyAdded = this.addedDeviceSlots.get(key) === workletKind;
 
       if (!alreadyAdded) {
@@ -1962,7 +3342,7 @@ export class DspHost {
           index: isInstrument ? 0 : -1,
         });
         this.addedDeviceSlots.set(key, workletKind);
-      } else if (orderChanged) {
+      } else if (orderChanged && trackId !== 'master') {
         ops.push({
           type: 'device.move',
           trackId: numId,
@@ -1971,24 +3351,65 @@ export class DspHost {
         });
       }
 
+      const userBypassed = !dev.enabled || Boolean(dev.bypassed);
+      if (!isInstrument) {
+        this.slotUserBypassed.set(key, userBypassed);
+      }
       ops.push({
         type: 'device.bypass',
         trackId: numId,
         slotId,
-        bypassed: !dev.enabled || Boolean(dev.bypassed),
+        bypassed: isInstrument ? userBypassed : this.abCompareActive || userBypassed,
       });
-      ops.push({
-        type: 'device.params',
-        trackId: numId,
-        slotId,
-        params: encodeDeviceParams(dev.kind, dev.params),
-      });
+
+      let paramsToEncode = dev.params;
+      if (dev.kind === 'drums') {
+        const { merged, chokeList } = expandDrumChokeParams(dev.params);
+        paramsToEncode = merged;
+        for (const c of chokeList) {
+          ops.push({
+            type: 'drum.chokeGroup',
+            trackId: numId,
+            voice: c.voice,
+            group: c.group,
+          });
+        }
+      }
+
+      const encodedParams = encodeDeviceParams(dev.kind, paramsToEncode);
+      if (dev.kind !== 'wclap' || Object.keys(encodedParams).length > 0) {
+        ops.push({
+          type: 'device.params',
+          trackId: numId,
+          slotId,
+          params: encodedParams,
+        });
+      }
     });
+
+    if (trackId === 'master') {
+      ops.push(...this.buildMasterOrderOps());
+    }
 
     this.lastTrackDeviceOrder.set(trackId, nextOrderSig);
 
     if (ops.length > 0) {
       this.post({ type: 'batch', ops });
+    }
+
+    for (const dev of devices) {
+      if (dev.kind !== 'reverb') continue;
+      const key = `${prefix}${dev.id}`;
+      const irBase64 = typeof dev.params?.irBase64 === 'string' ? dev.params.irBase64 : '';
+      const irChannels = Number(dev.params?.irChannels) === 2 ? 2 : 1;
+      const sig = irBase64.length > 0 ? `${irChannels}:${irBase64.length}:${irBase64.slice(0, 32)}:${irBase64.slice(-16)}` : '';
+      const prevSig = this.loadedReverbIrSig.get(key) ?? '';
+      if (sig && sig !== prevSig) {
+        this.loadedReverbIrSig.set(key, sig);
+        this.loadReverbIrFromBase64(trackId, dev.id, irBase64, irChannels);
+      } else if (!sig && prevSig) {
+        this.clearReverbIr(trackId, dev.id);
+      }
     }
   }
 
@@ -2000,7 +3421,7 @@ export class DspHost {
   }
 
   public subscribePluginTelemetry(
-    listener: (meters: Record<string, { inPeak: number; outPeak: number; grDb: number; bypassed: boolean }>) => void,
+    listener: (meters: Record<string, PluginTelemetryMeter>) => void,
   ): () => void {
     this.pluginTelemetryListeners.add(listener);
     return () => {
@@ -2020,46 +3441,269 @@ export class DspHost {
     });
   }
 
+  public sendExternalNote(trackId: string, deviceId: string, event: ClapNoteEventPayload): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    this.post({
+      type: 'wclap.note',
+      trackId: numId,
+      slotId,
+      event,
+    });
+  }
+
+  public saveExternalState(trackId: string, deviceId: string): Promise<string | null> {
+    if (!this.workletNode) return Promise.resolve(null);
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    const reqId = `wsave-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingStateSaveResolvers.delete(reqId);
+        resolve(null);
+      }, 1500);
+      this.pendingStateSaveResolvers.set(reqId, (b64) => {
+        clearTimeout(timer);
+        resolve(b64);
+      });
+      this.post({
+        type: 'wclap.state.save',
+        reqId,
+        trackId: numId,
+        slotId,
+      });
+    });
+  }
+
+  public loadExternalState(
+    trackId: string,
+    deviceId: string,
+    stateBase64: string,
+  ): Promise<Record<string, number> | null> {
+    if (!this.workletNode || !stateBase64) return Promise.resolve(null);
+    let bytes: Uint8Array;
+    try {
+      bytes = decodeBase64(stateBase64);
+    } catch (err) {
+      console.warn('[host] failed to decode plugin state base64:', err);
+      return Promise.resolve(null);
+    }
+    if (bytes.byteLength === 0) return Promise.resolve(null);
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    const reqId = `wload-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingStateLoadResolvers.delete(reqId);
+        resolve(null);
+      }, 1500);
+      this.pendingStateLoadResolvers.set(reqId, (params) => {
+        clearTimeout(timer);
+        resolve(params);
+      });
+      this.post(
+        {
+          type: 'wclap.state.load',
+          reqId,
+          trackId: numId,
+          slotId,
+          bytes,
+        },
+        [bytes.buffer as ArrayBuffer],
+      );
+    });
+  }
+
+  /**
+   * Loads the verified KEMAR/OBR HRIR dataset (`hrir.bin`) into the AudioWorklet so every
+   * mounted and future `space.wasm` slot convolves real measured binaural IRs (zero fallback).
+   */
+  public loadHrir(
+    bytes: Uint8Array | ArrayBuffer,
+  ): Promise<{ ok: boolean; byteLength: number; loadedSlots: number }> {
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (view.byteLength === 0) {
+      return Promise.resolve({ ok: false, byteLength: 0, loadedSlots: 0 });
+    }
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    if (!this.workletNode) {
+      this.post({ type: 'hrir.load', bytes: copy }, [copy.buffer]);
+      return Promise.resolve({ ok: true, byteLength: copy.byteLength, loadedSlots: 0 });
+    }
+    const reqId = `hrir-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingHrirResolvers.delete(reqId);
+        resolve({ ok: false, byteLength: 0, loadedSlots: 0 });
+      }, 2000);
+      this.pendingHrirResolvers.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.post(
+        {
+          type: 'hrir.load',
+          reqId,
+          bytes: copy,
+        },
+        [copy.buffer],
+      );
+    });
+  }
+
+  /**
+   * Loads verified neural weights (`amp.bin`, `denoise.bin`) into the AudioWorklet for matching
+   * mounted and future plugins exposing `load_weights`.
+   */
+  public loadWeights(
+    pluginId: string,
+    bytes: Uint8Array | ArrayBuffer,
+  ): Promise<{ ok: boolean; pluginId: string; byteLength: number; loadedSlots: number }> {
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (!pluginId || view.byteLength === 0) {
+      return Promise.resolve({ ok: false, pluginId, byteLength: 0, loadedSlots: 0 });
+    }
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    if (!this.workletNode) {
+      this.post({ type: 'weights.load', pluginId, bytes: copy }, [copy.buffer]);
+      return Promise.resolve({ ok: true, pluginId, byteLength: copy.byteLength, loadedSlots: 0 });
+    }
+    const reqId = `weights-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingWeightsResolvers.delete(reqId);
+        resolve({ ok: false, pluginId, byteLength: 0, loadedSlots: 0 });
+      }, 2000);
+      this.pendingWeightsResolvers.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.post(
+        {
+          type: 'weights.load',
+          reqId,
+          pluginId,
+          bytes: copy,
+        },
+        [copy.buffer],
+      );
+    });
+  }
+
   public attachExternalPlugin(
     trackId: string,
     deviceId: string,
     opts: {
       pluginId?: string;
-      format?: 'wclap' | 'faust' | 'cmajor' | 'script';
+      format?: 'wclap';
       wasmBytes?: ArrayBuffer;
       wasmModule?: WebAssembly.Module;
+      hrirBytes?: Uint8Array;
+      weightsBytes?: Uint8Array;
+      index?: number;
       params?: Record<string, number>;
+      stateBase64?: string;
+      notePorts?: ClapNotePortsMeta;
+      capabilities?: ClapCapabilities;
     },
   ): Promise<{
     pluginId: string;
     name?: string;
     vendor?: string;
     latencySamples?: number;
+    tailSamples?: number;
+    hasSidechain?: boolean;
+    hrirLoaded?: boolean;
+    weightsLoaded?: boolean;
     pdcSamples?: number;
-    params?: Array<{ id: number; key: string; name: string; min: number; max: number; default: number }>;
+    params?: Array<{
+      id: number;
+      key: string;
+      name: string;
+      min: number;
+      max: number;
+      default: number;
+      flags?: number;
+    }>;
+    capabilities?: ClapCapabilities;
+    notePorts?: ClapNotePortsMeta;
     mode: string;
   }> {
     const numId = this.getNumericTrackId(trackId);
     const slotId = this.getDeviceSlotId(trackId, deviceId);
     const slotKey = `${numId}:${slotId}`;
-    this.addedDeviceSlots.set(`${trackId}:${deviceId}`, opts.format === 'wclap' ? 'wclap' : 'script');
+    const fullKey = `${trackId}:${deviceId}`;
+    this.addedDeviceSlots.set(fullKey, 'wclap');
+    if (opts.pluginId) {
+      this.devicePluginIds.set(fullKey, opts.pluginId);
+    }
+    if (
+      opts.pluginId === SYNTH_PLUGIN_ID ||
+      opts.capabilities?.isInstrument ||
+      (opts.capabilities?.notePorts && (opts.notePorts?.inputs?.length ?? 0) > 0)
+    ) {
+      this.instrumentWclapKeys.add(fullKey);
+    }
     const transfer: Transferable[] = !opts.wasmModule && opts.wasmBytes ? [opts.wasmBytes] : [];
+    let stateBytes: Uint8Array | undefined;
+    if (opts.stateBase64) {
+      try {
+        const decoded = decodeBase64(opts.stateBase64);
+        if (decoded.byteLength > 0) {
+          stateBytes = decoded;
+          transfer.push(decoded.buffer as ArrayBuffer);
+        }
+      } catch (err) {
+        console.warn('[dsp-host] invalid stateBase64 passed to attachExternalPlugin:', err);
+      }
+    }
+    let hrirCopy: Uint8Array | undefined;
+    if (opts.hrirBytes && opts.hrirBytes.byteLength > 0) {
+      hrirCopy = new Uint8Array(opts.hrirBytes.byteLength);
+      hrirCopy.set(opts.hrirBytes);
+      transfer.push(hrirCopy.buffer);
+    }
+    let weightsCopy: Uint8Array | undefined;
+    if (opts.weightsBytes && opts.weightsBytes.byteLength > 0) {
+      weightsCopy = new Uint8Array(opts.weightsBytes.byteLength);
+      weightsCopy.set(opts.weightsBytes);
+      transfer.push(weightsCopy.buffer);
+    }
     const payload = {
-      type: opts.format === 'wclap' ? 'wclap.load' : 'script.load',
+      type: 'wclap.load',
       trackId: numId,
       slotId,
       pluginId: opts.pluginId,
-      format: opts.format ?? 'wclap',
+      format: 'wclap',
       ...(opts.wasmModule ? { wasmModule: opts.wasmModule } : {}),
       ...(!opts.wasmModule && opts.wasmBytes ? { wasmBytes: opts.wasmBytes } : {}),
+      ...(hrirCopy ? { hrirBytes: hrirCopy } : {}),
+      ...(weightsCopy ? { weightsBytes: weightsCopy } : {}),
+      ...(opts.index !== undefined ? { index: opts.index } : {}),
       ...(opts.params ? { params: opts.params } : {}),
+      ...(stateBytes ? { stateBytes } : {}),
     };
 
     if (!this.workletNode) {
       this.post(payload, transfer);
+      this.readyExternalSlots.add(fullKey);
+      this.externalSlotLatencySamples.set(fullKey, 0);
+      if (this.instrumentWclapKeys.has(fullKey)) {
+        this.flushPendingSynthNotes(trackId);
+      }
+      if (trackId === 'master') {
+        const orderOps = this.buildMasterOrderOps();
+        if (orderOps.length > 0) this.post({ type: 'batch', ops: orderOps });
+      }
       return Promise.resolve({
         pluginId: opts.pluginId || 'wclap',
         latencySamples: 0,
+        ...(hrirCopy ? { hrirLoaded: true } : {}),
+        ...(weightsCopy ? { weightsLoaded: true } : {}),
+        ...(opts.capabilities ? { capabilities: opts.capabilities } : {}),
+        ...(opts.notePorts ? { notePorts: opts.notePorts } : {}),
         mode: 'headless',
       });
     }
@@ -2067,11 +3711,22 @@ export class DspHost {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingPluginResolvers.delete(slotKey);
-        reject(new Error(`Timed out loading plugin ${opts.pluginId || deviceId}`));
+        reject(new Error('Audio plugin timed out while starting'));
       }, 4000);
       this.pendingPluginResolvers.set(slotKey, {
         resolve: (ack) => {
           clearTimeout(timer);
+          this.readyExternalSlots.add(fullKey);
+          if (typeof ack.latencySamples === 'number' && Number.isFinite(ack.latencySamples)) {
+            this.externalSlotLatencySamples.set(fullKey, Math.max(0, Math.round(ack.latencySamples)));
+          }
+          if (this.instrumentWclapKeys.has(fullKey)) {
+            this.flushPendingSynthNotes(trackId);
+          }
+          if (trackId === 'master') {
+            const orderOps = this.buildMasterOrderOps();
+            if (orderOps.length > 0) this.post({ type: 'batch', ops: orderOps });
+          }
           resolve(ack);
         },
         reject: (err) => {
@@ -2087,7 +3742,9 @@ export class DspHost {
     const ctx = this.audioCtx as unknown as { playbackStats?: { resetLatency?: () => void } } | null;
     try {
       ctx?.playbackStats?.resetLatency?.();
-    } catch {}
+    } catch (err) {
+      console.warn('[dsp-host] failed to reset AudioContext playbackStats:', err);
+    }
     this.post({ type: 'perf.reset' });
   }
 
@@ -2152,111 +3809,369 @@ export class DspHost {
     };
   }
 
-  public setMasterEq(eq: MasterEq): void {
-    const eqKey = 'master:__master_eq__';
-    const limKey = 'master:__master_limiter__';
-    const slotId = this.getDeviceSlotId('master', '__master_eq__');
-    const limSlotId = this.getDeviceSlotId('master', '__master_limiter__');
-    const eqParams: Record<number, number> = {
-      0: eq.linearPhase ? 1 : 0,
-      1: 1, // master_mode = true
-    };
-    eq.bands.slice(0, 8).forEach((b, idx) => {
-      const base = 10 + idx * 10;
-      eqParams[base] = b.enabled ? 1 : 0;
-      eqParams[base + 1] = b.freq;
-      eqParams[base + 2] = b.enabled ? b.gainDb : 0;
-      eqParams[base + 3] = b.q;
-      eqParams[base + 4] = FILTER_KIND_MAP[b.type] ?? 0;
-    });
-
-    const ops: Record<string, unknown>[] = [];
-    if (this.addedDeviceSlots.get(eqKey) !== 'eq') {
-      ops.push({ type: 'device.add', trackId: 0, slotId, kind: 'eq', index: -1 });
-      this.addedDeviceSlots.set(eqKey, 'eq');
-    }
-    ops.push(
-      { type: 'device.bypass', trackId: 0, slotId, bypassed: !eq.enabled || eq.bypassed },
-      { type: 'device.params', trackId: 0, slotId, params: eqParams },
-    );
-    if (this.addedDeviceSlots.get(limKey) !== 'limiter') {
-      ops.push({ type: 'device.add', trackId: 0, slotId: limSlotId, kind: 'limiter', index: -1 });
-      this.addedDeviceSlots.set(limKey, 'limiter');
-    }
-    ops.push(
-      {
-        type: 'device.params',
-        trackId: 0,
-        slotId: limSlotId,
-        params: { 0: eq.ceilDb, 1: eq.driveDb },
-      },
-      { type: 'track.mixer', trackId: 0, width: Math.max(0, Math.min(2, eq.widthPct / 100)) },
-    );
-
-    this.post({ type: 'batch', ops });
-  }
-
-  public setTrackSpatial(trackId: string, spatial: Spatial): void {
+  private applyMountedSpatialParams(trackId: string, spatial: Spatial): void {
     const numId = this.getNumericTrackId(trackId);
-    const key = `${trackId}:__spatial__`;
-    const slotId = this.getDeviceSlotId(trackId, '__spatial__');
-    const ops: Record<string, unknown>[] = [];
-    if (this.addedDeviceSlots.get(key) !== 'spatial') {
-      ops.push({ type: 'device.add', trackId: numId, slotId, kind: 'spatial', index: -1 });
-      this.addedDeviceSlots.set(key, 'spatial');
-    }
-    ops.push(
-      { type: 'device.bypass', trackId: numId, slotId, bypassed: !spatial.enabled },
+    const devId = DspHost.spatialDevId(trackId);
+    const key = `${trackId}:${devId}`;
+    const slotId = this.getDeviceSlotId(trackId, devId);
+    const userBypassed = !spatial.enabled || this.orbitWclapTracks.has(trackId);
+    this.slotUserBypassed.set(key, userBypassed);
+    const orbitParams = spatialToOrbitParams(spatial);
+    const ops: Record<string, unknown>[] = [
       {
-        type: 'device.params',
+        type: 'device.bypass',
         trackId: numId,
         slotId,
-        params: {
-          0: spatial.azimuth,
-          1: spatial.elevation,
-          2: spatial.distance,
-          3: spatial.roomSize,
-          4: spatial.spread,
-          5: spatial.mode === 'hoa' ? 3 : 1,
-        },
+        bypassed: this.abCompareActive || userBypassed,
       },
-    );
+    ];
+    for (const [pid, val] of Object.entries(orbitParams)) {
+      ops.push({
+        type: 'wclap.param',
+        trackId: numId,
+        slotId,
+        paramId: Number(pid),
+        value: val,
+      });
+    }
+    if (trackId === 'master') {
+      ops.push(...this.buildMasterOrderOps());
+    }
     this.post({ type: 'batch', ops });
+
+    const kfs = spatial.orbitKeyframes ?? [];
+    const orbSig = kfs.length > 0
+      ? kfs.map((k) => `${k.time}:${k.azimuth}:${k.elevation}:${k.distance}`).join('|')
+      : '';
+    const prevOrbSig = this.desiredSpatialOrbSig.get(trackId) ?? '';
+    if (orbSig !== prevOrbSig) {
+      this.desiredSpatialOrbSig.set(trackId, orbSig);
+      const stateB64 = encodeSpatialOrbitStateBase64(spatial, true);
+      if (stateB64) {
+        void this.loadExternalState(trackId, devId, stateB64).catch((err) => {
+          console.warn('[dsp-host] failed to update spatial orbit keyframes:', err);
+        });
+      }
+    }
   }
 
-  public setAutomationLane(lane: AutomationLane): void {
-    const numId = this.getNumericTrackId(lane.trackId);
-    const scalePoint = (raw: number): number => {
-      const norm = Math.max(0, Math.min(1, raw + (lane.trimOffset || 0)));
-      switch (lane.param) {
-        case 'volume':
-          return norm * 2.0; // UI 0..1 midpoint 0.5 => unity 1.0 linear gain in WASM
-        case 'pan':
-          return (norm - 0.5) * 2.0; // -1..+1
-        case 'width':
-          return norm * 2.0; // midpoint 0.5 => 1.0 normal stereo width
-        case 'trimDb':
-        case 'trim':
-          return (norm - 0.5) * 48.0; // -24..+24 dB
-        case 'hpfHz':
-        case 'hpf':
-          return norm * 2000.0;
-        case 'sendA':
-        case 'sendB':
-          return norm * 1.5;
-        default:
-          return norm;
+  /**
+   * Drives 3D spatialization via the real `space.rawchunks.space` (`.wclap`) + OPFS-cached
+   * BLAKE3-verified `hrir.bin` plugin slot (zero retired stock spatial device).
+   */
+  public setTrackSpatial(trackId: string, spatial: Spatial): void {
+    this.desiredSpatial.set(trackId, spatial);
+    const devId = DspHost.spatialDevId(trackId);
+    const key = `${trackId}:${devId}`;
+    const hasUserOrbit = this.orbitWclapTracks.has(trackId);
+
+    if (this.mountedBuiltinSlots.has(key)) {
+      this.applyMountedSpatialParams(trackId, spatial);
+      return;
+    }
+
+    if (!spatial.enabled || hasUserOrbit) {
+      this.slotUserBypassed.set(key, true);
+      return;
+    }
+
+    // Synchronously reserve the spatial slot so getMasterSlotOrder() and setAbCompare()
+    // observe deterministic ordering & bypass state while space.wasm + hrir.bin hydrate.
+    this.getDeviceSlotId(trackId, devId);
+    this.addedDeviceSlots.set(key, 'wclap');
+    this.slotUserBypassed.set(key, false);
+    void this.ensureTrackSpatial(trackId, spatial).catch((err) => {
+      console.warn('[dsp-host] failed to mount Orbit spatial plugin:', err);
+    });
+  }
+
+  public async ensureTrackSpatial(trackId: string, spatial: Spatial): Promise<void> {
+    this.desiredSpatial.set(trackId, spatial);
+    const devId = DspHost.spatialDevId(trackId);
+    const key = `${trackId}:${devId}`;
+    if (this.orbitWclapTracks.has(trackId) || !spatial.enabled) {
+      if (this.mountedBuiltinSlots.has(key)) {
+        this.applyMountedSpatialParams(trackId, spatial);
       }
-    };
+      return;
+    }
+    if (!this.mountedBuiltinSlots.has(key)) {
+      const initialParams = spatialToOrbitParams(spatial);
+      const stateBase64 = encodeSpatialOrbitStateBase64(spatial);
+      await this.mountBuiltinPlugin(ORBIT_PLUGIN_ID, trackId, devId, {
+        initialParams,
+        ...(stateBase64 ? { stateBase64 } : {}),
+      });
+    }
+    const latest = this.desiredSpatial.get(trackId) ?? spatial;
+    if (this.mountedBuiltinSlots.has(key)) {
+      this.applyMountedSpatialParams(trackId, latest);
+    }
+  }
+
+  /**
+   * True full-chain A/B bypass: bypasses EVERY track & master insert FX, spatializer,
+   * master EQ, master limiter, modulation route, and strip FX (width, HPF, trim, mono,
+   * polarity, aux sends) while keeping instruments active, and restores exact stored
+   * user values when switched back to processed monitoring.
+   */
+  public setAbCompare(bypassAllFx: boolean): void {
+    this.abCompareActive = Boolean(bypassAllFx);
+    const ops: Record<string, unknown>[] = [];
+
+    for (const [key, kind] of this.addedDeviceSlots.entries()) {
+      if (
+        DspHost.isInstrumentKey(key) ||
+        this.instrumentWclapKeys.has(key) ||
+        kind === 'drums' ||
+        kind === 'sampler'
+      ) {
+        continue;
+      }
+      const sep = key.indexOf(':');
+      if (sep <= 0) continue;
+      const trackId = key.slice(0, sep);
+      const numId = trackId === 'master' ? 0 : this.trackIdToNum.get(trackId);
+      const slotId = this.deviceSlotIds.get(key);
+      if (numId === undefined || slotId === undefined) continue;
+      const userBypassed = this.slotUserBypassed.get(key) ?? false;
+      ops.push({
+        type: 'device.bypass',
+        trackId: numId,
+        slotId,
+        bypassed: this.abCompareActive || userBypassed,
+      });
+    }
+
+    for (const [trackId, fx] of this.trackUserStripFx.entries()) {
+      const numId = trackId === 'master' ? 0 : this.trackIdToNum.get(trackId);
+      if (numId === undefined) continue;
+      ops.push({
+        type: 'track.mixer',
+        trackId: numId,
+        ...(fx.trimDb !== undefined ? { trimDb: this.abCompareActive ? 0 : fx.trimDb } : {}),
+        ...(fx.hpfHz !== undefined ? { hpfHz: this.abCompareActive ? 0 : fx.hpfHz } : {}),
+        ...(fx.width !== undefined
+          ? { width: this.abCompareActive ? 1.0 : fx.width }
+          : {}),
+        ...(fx.polarity !== undefined ? { polarity: this.abCompareActive ? false : fx.polarity } : {}),
+        ...(fx.mono !== undefined ? { mono: this.abCompareActive ? false : fx.mono } : {}),
+        ...(fx.sendA !== undefined ? { sendA: this.abCompareActive ? 0 : fx.sendA } : {}),
+        ...(fx.sendB !== undefined ? { sendB: this.abCompareActive ? 0 : fx.sendB } : {}),
+      });
+    }
+
+    if (ops.length > 0) {
+      this.post({ type: 'batch', ops });
+    }
+  }
+
+  public isAbCompareActive(): boolean {
+    return this.abCompareActive;
+  }
+
+  /**
+   * Synchronizes UI modulation routes (`ModRoute[]`) directly to WASM `Device::Modulator` slots.
+   * When `sourceId` matches a modulator device on the target track, binds that slot's `targetSlot`,
+   * `targetParam`, and `modAmount`; otherwise allocates a dedicated transparent `mode=6` (`param`)
+   * modulator slot on the target track so dry audio is untouched while target params modulate cleanly.
+   */
+  public syncModRoutes(routes: readonly ModRoute[], tracks: readonly DAWTrack[]): void {
+    const trackMap = new Map<string, DAWTrack>();
+    for (const t of tracks) trackMap.set(t.id, t);
+
+    const ops: Record<string, unknown>[] = [];
+    const nextDedicated = new Map<string, { trackId: string; slotId: number }>();
+    const nextSourceBound = new Map<string, { trackId: string; slotId: number }>();
+
+    for (const route of routes) {
+      const targetTrack = trackMap.get(route.targetTrackId);
+      if (!targetTrack) continue;
+      const targetDevice = (targetTrack.devices ?? []).find((d) => d.id === route.targetDeviceId);
+      if (!targetDevice) continue;
+      const targetParamId = resolveDeviceParamId(targetDevice.kind, route.targetParam);
+      if (targetParamId === null) continue;
+
+      const targetNumId = this.getNumericTrackId(route.targetTrackId);
+      const targetSlotId = this.getDeviceSlotId(route.targetTrackId, targetDevice.id);
+
+      const existingSourceMod =
+        route.sourceTrackId === route.targetTrackId
+          ? (targetTrack.devices ?? []).find(
+              (d) => d.id === route.sourceId && d.kind === 'modulator',
+            )
+          : undefined;
+
+      if (existingSourceMod) {
+        const srcKey = `${route.targetTrackId}:${existingSourceMod.id}`;
+        const srcSlotId = this.getDeviceSlotId(route.targetTrackId, existingSourceMod.id);
+        nextSourceBound.set(srcKey, { trackId: route.targetTrackId, slotId: srcSlotId });
+        ops.push({
+          type: 'device.params',
+          trackId: targetNumId,
+          slotId: srcSlotId,
+          params: {
+            8: targetSlotId,
+            9: targetParamId,
+            10: route.depth,
+          },
+        });
+      } else {
+        const devKeyName = `__mod_route_${route.id}__`;
+        const fullKey = `${route.targetTrackId}:${devKeyName}`;
+        const modSlotId = this.getDeviceSlotId(route.targetTrackId, devKeyName);
+        if (this.addedDeviceSlots.get(fullKey) !== 'modulator') {
+          ops.push({
+            type: 'device.add',
+            trackId: targetNumId,
+            slotId: modSlotId,
+            kind: 'modulator',
+            index: -1,
+          });
+          this.addedDeviceSlots.set(fullKey, 'modulator');
+        }
+        this.slotUserBypassed.set(fullKey, false);
+        const shape = route.sourceId.toLowerCase().includes('env') ? 5 : 0;
+        ops.push(
+          {
+            type: 'device.bypass',
+            trackId: targetNumId,
+            slotId: modSlotId,
+            bypassed: this.abCompareActive,
+          },
+          {
+            type: 'device.params',
+            trackId: targetNumId,
+            slotId: modSlotId,
+            params: {
+              0: 1.5, // rateHz
+              1: 1.0, // depth
+              2: 1.0, // mix
+              3: shape,
+              4: MOD_MODE_MAP.param,
+              8: targetSlotId,
+              9: targetParamId,
+              10: route.depth,
+            },
+          },
+        );
+        nextDedicated.set(route.id, { trackId: route.targetTrackId, slotId: modSlotId });
+      }
+    }
+
+    for (const [routeId, prev] of this.activeModRouteSlots.entries()) {
+      const next = nextDedicated.get(routeId);
+      if (!next || next.trackId !== prev.trackId || next.slotId !== prev.slotId) {
+        const numId = prev.trackId === 'master' ? 0 : this.trackIdToNum.get(prev.trackId);
+        const fullKey = `${prev.trackId}:__mod_route_${routeId}__`;
+        if (numId !== undefined) {
+          ops.push({ type: 'device.remove', trackId: numId, slotId: prev.slotId });
+        }
+        this.deviceSlotIds.delete(fullKey);
+        this.addedDeviceSlots.delete(fullKey);
+        this.slotUserBypassed.delete(fullKey);
+      }
+    }
+
+    for (const [srcKey, prev] of this.activeModSourceSlots.entries()) {
+      if (!nextSourceBound.has(srcKey)) {
+        const numId = prev.trackId === 'master' ? 0 : this.trackIdToNum.get(prev.trackId);
+        if (numId !== undefined && this.addedDeviceSlots.has(srcKey)) {
+          ops.push({
+            type: 'device.params',
+            trackId: numId,
+            slotId: prev.slotId,
+            params: { 8: -1, 9: 0, 10: 0 },
+          });
+        }
+      }
+    }
+
+    this.activeModRouteSlots = nextDedicated;
+    this.activeModSourceSlots = nextSourceBound;
+
+    const touchesMaster =
+      [...nextDedicated.values()].some((m) => m.trackId === 'master') ||
+      ops.some((op) => op.trackId === 0);
+    if (touchesMaster) {
+      ops.push(...this.buildMasterOrderOps());
+    }
+
+    if (ops.length > 0) {
+      this.post({ type: 'batch', ops });
+    }
+  }
+
+  public setAutomationLane(lane: AutomationLane, deviceKind?: DeviceKind): void {
+    const numId = this.getNumericTrackId(lane.trackId);
+    if (lane.param.startsWith('spatial:')) {
+      const pKey = lane.param.slice('spatial:'.length);
+      const paramId = SPATIAL_PARAM_TO_ORBIT_ID[pKey] ?? 0;
+      const devId = DspHost.spatialDevId(lane.trackId);
+      const slotId = this.getDeviceSlotId(lane.trackId, devId);
+      const trim = lane.trimOffset || 0;
+      this.post({
+        type: 'automation.set',
+        trackId: numId,
+        target: 'externalParam',
+        slotId,
+        paramId,
+        enabled: lane.mode !== 'read' || lane.points.length > 0,
+        points: lane.points.map((p) => ({
+          timeSec: p.time,
+          value: scaleDeviceAutomationPoint('spatial', pKey, p.value, trim),
+          curve: p.curve ?? 0,
+        })),
+      });
+      return;
+    }
+
+    const isDeviceTarget = Boolean(lane.deviceId && lane.paramKey) || lane.param.startsWith('device:');
+    if (isDeviceTarget) {
+      let devId = lane.deviceId ?? '';
+      let pKey = lane.paramKey ?? '';
+      if (!devId || !pKey) {
+        const parts = lane.param.split(':');
+        if (parts.length >= 3 && parts[0] === 'device') {
+          devId = parts[1];
+          pKey = parts.slice(2).join(':');
+        }
+      }
+      const slotId = devId ? this.getDeviceSlotId(lane.trackId, devId) : 0;
+      const inferredKind =
+        deviceKind ??
+        (this.addedDeviceSlots.get(`${lane.trackId}:${devId}`) as DeviceKind | undefined);
+      const paramId =
+        inferredKind && pKey
+          ? (resolveDeviceParamId(inferredKind, pKey) ?? (Number(pKey) || 0))
+          : (Number(pKey) || 0);
+      const trim = lane.trimOffset || 0;
+      this.post({
+        type: 'automation.set',
+        trackId: numId,
+        target: inferredKind === 'wclap' ? 'externalParam' : 'deviceParam',
+        slotId,
+        paramId,
+        enabled: lane.mode !== 'read' || lane.points.length > 0,
+        points: lane.points.map((p) => ({
+          timeSec: p.time,
+          value: scaleDeviceAutomationPoint(inferredKind, pKey, p.value, trim),
+          curve: p.curve ?? 0,
+        })),
+      });
+      return;
+    }
+
+    const targetParam = lane.param === 'volumeDb' ? 'volume' : lane.param;
     this.post({
       type: 'automation.set',
       trackId: numId,
-      target: lane.param,
+      target: targetParam,
       enabled: lane.mode !== 'read' || lane.points.length > 0,
       points: lane.points.map((p) => ({
         timeSec: p.time,
-        value: scalePoint(p.value),
-        ...(p.curve !== undefined ? { curve: p.curve } : {}),
+        value: scaleAutomationPoint(targetParam, p.value, lane.trimOffset || 0),
+        curve: p.curve ?? 0,
       })),
     });
   }
@@ -2270,43 +4185,197 @@ export class DspHost {
     });
   }
 
+  /**
+   * Sample-accurate real-time note & MPE expression event queue (`0` quantum jitter).
+   * Dispatches over lock-free SharedArrayBuffer ring when isolated, or MessagePort otherwise.
+   */
+  public pushNote(trackId: string, note: PushNotePayload): void {
+    const numId = this.getNumericTrackId(trackId);
+    const isOnCode =
+      typeof note.isOn === 'boolean'
+        ? (note.isOn ? 1 : 0)
+        : note.isOn !== undefined
+          ? Math.max(0, Math.min(2, Math.round(note.isOn)))
+          : 1;
+    if (isOnCode !== 0) {
+      this.wakeForLiveTrigger(15000);
+    } else if (!this.authPlaying) {
+      this.scheduleIdleSuspend(3500);
+    }
+    const defaultVel = isOnCode === 0 ? 0 : 0.85;
+    const cmd = {
+      trackId: numId,
+      pitch: Math.max(0, Math.min(127, Math.round(note.pitch))),
+      velocity: Math.max(0, Math.min(1, Number.isFinite(note.velocity) ? note.velocity! : defaultVel)),
+      isOn: isOnCode,
+      sampleOffset: Math.max(0, Math.round(note.sampleOffset ?? 0)),
+      channel: Math.max(0, Math.min(15, Math.round(note.channel ?? 0))),
+      pitchBend: Math.max(-48, Math.min(48, Number.isFinite(note.pitchBend) ? note.pitchBend! : 0)),
+      slide: Math.max(0, Math.min(1, Number.isFinite(note.slide) ? note.slide! : 0.5)),
+      pressure: Math.max(0, Math.min(1, Number.isFinite(note.pressure) ? note.pressure! : 0)),
+    };
+    if (note.kind === 'drums' || note.kind === 'sampler') {
+      this.ensureInstrumentDevice(trackId, note.kind);
+      this.dispatchRealtimeNoteCmd(cmd);
+      return;
+    }
+    if ((note.kind === 'synth' || this.hasPendingSynthMount(trackId)) && !this.isTrackInstrumentReady(trackId)) {
+      this.enqueuePendingSynthNote(trackId, { kind: 'event.note', cmd });
+      void this.ensureSynthPlugin(trackId)
+        .then(() => {
+          this.flushPendingSynthNotes(trackId);
+        })
+        .catch((err) => {
+          console.warn('[dsp-host] failed to auto-mount Synth plugin for note:', err);
+          this.pendingSynthNotes.delete(trackId);
+        });
+      return;
+    }
+    this.dispatchRealtimeNoteCmd(cmd);
+  }
+
+  public setSamplerZone(
+    trackId: string,
+    zoneIndex: number,
+    zone: SamplerZone,
+    deviceId?: string,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = deviceId
+      ? this.getDeviceSlotId(trackId, deviceId)
+      : this.ensureInstrumentDevice(trackId, 'sampler');
+    const loopNum =
+      zone.loopMode === 'pingpong'
+        ? 2
+        : zone.loopMode === 'forward' || zone.loopMode === true
+          ? 1
+          : 0;
+    this.post({
+      type: 'sampler.zone.set',
+      trackId: numId,
+      slotId,
+      zoneIdx: Math.max(0, Math.min(15, Math.round(zoneIndex))),
+      startSample: Math.max(0, Math.round(zone.startSample || 0)),
+      endSample: Math.max(0, Math.round(zone.endSample || 0)),
+      rootNote: Math.max(0, Math.min(127, Math.round(zone.rootNote ?? 60))),
+      lowKey: Math.max(0, Math.min(127, Math.round(zone.lowKey ?? 0))),
+      highKey: Math.max(0, Math.min(127, Math.round(zone.highKey ?? 127))),
+      gainDb: Math.max(-60, Math.min(24, Number.isFinite(zone.gainDb) ? zone.gainDb : 0)),
+      pan: Math.max(-1, Math.min(1, Number.isFinite(zone.pan) ? zone.pan : 0)),
+      loopMode: loopNum,
+      ...(zone.clipId !== undefined ? { clipId: zone.clipId } : {}),
+    });
+  }
+
   public triggerSynthNote(trackId: string, note: SynthNoteTrigger): void {
     const numId = this.getNumericTrackId(trackId);
-    this.ensureInstrumentDevice(trackId, 'synth');
-    this.post({
+    const tailMs =
+      typeof note.durationSec === 'number' && Number.isFinite(note.durationSec)
+        ? Math.max(4000, Math.round((note.durationSec + 3) * 1000))
+        : 15000;
+    this.wakeForLiveTrigger(tailMs);
+    const slideLpf =
+      note.lpfHz !== undefined
+        ? note.lpfHz
+        : typeof note.slide === 'number' && Number.isFinite(note.slide) && Math.abs(note.slide - 0.5) > 0.005
+          ? Math.round(250 * Math.pow(18000 / 250, Math.max(0, Math.min(1, note.slide))))
+          : undefined;
+    const waveCode = encodeSynthWave(note.wave);
+    const noteOnPayload: Record<string, unknown> = {
       type: 'synth.noteOn',
       trackId: numId,
       midi: note.midi,
       velocity: note.velocity,
       ...(note.durationSec !== undefined ? { durationSec: note.durationSec } : {}),
-      ...(note.wave !== undefined ? { wave: encodeSynthWave(note.wave) } : {}),
-      ...(note.lpfHz !== undefined ? { lpfHz: note.lpfHz } : {}),
+      ...(waveCode >= 0 ? { wave: waveCode } : {}),
+      ...(slideLpf !== undefined ? { lpfHz: slideLpf } : {}),
       ...(note.hpfHz !== undefined ? { hpfHz: note.hpfHz } : {}),
       ...(note.pan !== undefined ? { pan: note.pan } : {}),
       ...(note.gain !== undefined ? { gain: note.gain } : {}),
-    });
+    };
+    const readyNow = this.isTrackInstrumentReady(trackId);
+    if (!readyNow) {
+      this.enqueuePendingSynthNote(trackId, { kind: 'synth.noteOn', payload: noteOnPayload });
+      void this.ensureSynthPlugin(trackId, note.wave)
+        .then(() => {
+          this.flushPendingSynthNotes(trackId);
+        })
+        .catch((err) => {
+          console.warn('[dsp-host] failed to ensure Synth plugin for triggerSynthNote:', err);
+          this.pendingSynthNotes.delete(trackId);
+        });
+    } else {
+      void this.ensureSynthPlugin(trackId, note.wave).catch((err) => {
+        console.warn('[dsp-host] failed to ensure Synth plugin for triggerSynthNote:', err);
+      });
+      this.post(noteOnPayload);
+    }
+    const hasMpe =
+      (typeof note.pitchBend === 'number' && Number.isFinite(note.pitchBend) && Math.abs(note.pitchBend) > 1e-4) ||
+      (typeof note.slide === 'number' && Number.isFinite(note.slide) && Math.abs(note.slide - 0.5) > 0.005) ||
+      (typeof note.pressure === 'number' && Number.isFinite(note.pressure) && note.pressure > 1e-4);
+    if (hasMpe) {
+      this.pushNote(trackId, {
+        pitch: note.midi,
+        velocity: note.velocity,
+        isOn: 2,
+        pitchBend: note.pitchBend ?? 0,
+        slide: note.slide ?? 0.5,
+        pressure: note.pressure ?? 0,
+        kind: 'synth',
+      });
+    }
   }
 
   public releaseSynthNote(trackId: string, midi: number): void {
     const numId = this.getNumericTrackId(trackId);
-    this.post({ type: 'synth.noteOff', trackId: numId, midi });
+    const payload: Record<string, unknown> = { type: 'synth.noteOff', trackId: numId, midi };
+    if (this.hasPendingSynthMount(trackId) && !this.isTrackInstrumentReady(trackId)) {
+      this.enqueuePendingSynthNote(trackId, { kind: 'synth.noteOff', payload });
+    } else {
+      this.post(payload);
+    }
+    if (!this.authPlaying) {
+      this.scheduleIdleSuspend(3500);
+    }
   }
 
   public scheduleSynthNotes(trackId: string, notes: SynthNoteTrigger[], clear = true): void {
     const numId = this.getNumericTrackId(trackId);
-    if (notes.length > 0) {
-      this.ensureInstrumentDevice(trackId, 'synth');
+    const existingInst = this.findExistingInstrumentSlot(trackId);
+    if (notes.length > 0 && (!existingInst || existingInst.devId.startsWith('__inst_synth_'))) {
+      void this.ensureSynthPlugin(trackId, notes[0]?.wave).catch((err) => {
+        console.warn('[dsp-host] failed to ensure Synth plugin for scheduleSynthNotes:', err);
+      });
     }
-    const encoded = notes.map((n) => ({
-      ...n,
-      ...(n.wave !== undefined ? { wave: encodeSynthWave(n.wave) } : {}),
-    }));
+    const encoded = notes.map((n) => {
+      const bend =
+        typeof n.pitchBend === 'number' && Number.isFinite(n.pitchBend)
+          ? Math.max(-48, Math.min(48, n.pitchBend))
+          : 0;
+      const intShift = Math.trunc(bend);
+      const effectiveMidi =
+        intShift !== 0 ? Math.max(0, Math.min(127, Math.round(n.midi + intShift))) : n.midi;
+      const slideLpf =
+        n.lpfHz !== undefined
+          ? n.lpfHz
+          : typeof n.slide === 'number' && Number.isFinite(n.slide) && Math.abs(n.slide - 0.5) > 0.005
+            ? Math.round(250 * Math.pow(18000 / 250, Math.max(0, Math.min(1, n.slide))))
+            : undefined;
+      return {
+        ...n,
+        midi: effectiveMidi,
+        ...(slideLpf !== undefined ? { lpfHz: slideLpf } : {}),
+        wave: encodeSynthWave(n.wave),
+      };
+    });
     this.post({ type: 'synth.schedule', trackId: numId, clear, notes: encoded });
   }
 
   public triggerDrum(trackId: string, hit: DrumHitTrigger): void {
     const numId = this.getNumericTrackId(trackId);
     this.ensureInstrumentDevice(trackId, 'drums');
+    this.wakeForLiveTrigger(4000);
     this.post({
       type: 'drum.trigger',
       trackId: numId,
@@ -2339,6 +4408,7 @@ export class DspHost {
   public triggerSamplerNote(trackId: string, midi: number, velocity = 0.9, pan = 0): void {
     const numId = this.getNumericTrackId(trackId);
     this.ensureInstrumentDevice(trackId, 'sampler');
+    this.wakeForLiveTrigger(15000);
     this.post({
       type: 'sampler.noteOn',
       trackId: numId,
@@ -2355,6 +4425,9 @@ export class DspHost {
       trackId: numId,
       midi: Math.max(0, Math.min(127, Math.round(midi))),
     });
+    if (!this.authPlaying) {
+      this.scheduleIdleSuspend(4000);
+    }
   }
 
   public matchLufs(targetLufs: number): Promise<{ targetLufs: number; gainDb: number }> {
@@ -2399,16 +4472,518 @@ export class DspHost {
     });
   }
 
+  public setDimSolo(enabled: boolean): void {
+    this.dimSoloEnabled = Boolean(enabled);
+    this.post({ type: 'engine.dimSolo', enabled: this.dimSoloEnabled });
+  }
+
+  public getDimSolo(): boolean {
+    return this.dimSoloEnabled;
+  }
+
+  public getAudioContextErrorCount(): number {
+    return this.audioContextErrorCount;
+  }
+
+  // --- Phase 1 Engine Bridges: Render Quality, Chokes, Tempo/Meter, Clip Gain/FX, 16-Aux, VCA, Control Room, Mod Matrix, Pitch Blobs & Aligner ---
+
+  public setRenderQuality(offline: boolean): void {
+    this.post({ type: 'engine.renderQuality', offline: Boolean(offline) });
+  }
+
+  public setEngineSampleRate(sampleRate: number): void {
+    if (!Number.isFinite(sampleRate) || sampleRate < 8000) return;
+    this.post({ type: 'engine.sampleRate', sampleRate: Math.round(sampleRate) });
+  }
+
+  public setDrumChokeGroup(trackId: string, voice: number, group: number): void {
+    const numId = this.getNumericTrackId(trackId);
+    const safeVoice = Math.max(0, Math.min(15, Math.round(voice)));
+    const safeGroup = Math.max(0, Math.min(7, Math.round(group)));
+    this.post({ type: 'drum.chokeGroup', trackId: numId, voice: safeVoice, group: safeGroup });
+  }
+
+  public setDrumChokeGroups(trackId: string, groups: readonly number[]): void {
+    const numId = this.getNumericTrackId(trackId);
+    const ops: Record<string, unknown>[] = [];
+    for (let i = 0; i < Math.min(16, groups.length); i++) {
+      ops.push({
+        type: 'drum.chokeGroup',
+        trackId: numId,
+        voice: i,
+        group: Math.max(0, Math.min(7, Math.round(groups[i] || 0))),
+      });
+    }
+    if (ops.length > 0) this.post({ type: 'batch', ops });
+  }
+
+  public setSamplerZoneRoundRobin(
+    trackId: string,
+    deviceId: string,
+    zoneIdx: number,
+    rrGroup: number,
+    rrIndex: number,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    this.post({
+      type: 'sampler.zone.rr',
+      trackId: numId,
+      slotId,
+      zoneIdx: Math.max(0, Math.min(15, Math.round(zoneIdx))),
+      rrGroup: Math.max(0, Math.round(rrGroup)),
+      rrIndex: Math.max(0, Math.round(rrIndex)),
+    });
+  }
+
+  public setTempoMap(nodes: readonly TempoNode[]): void {
+    this.post({
+      type: 'tempo.set',
+      nodes: nodes.map((n) => ({
+        beat: Math.max(0, Number(n.beat) || 0),
+        bpm: Math.max(20, Math.min(360, Number(n.bpm) || 120)),
+        curve: Number(n.curve) || 0,
+      })),
+    });
+  }
+
+  public setMeterMap(nodes: readonly MeterNode[]): void {
+    this.post({
+      type: 'meter.set',
+      nodes: nodes.map((m) => ({
+        bar: Math.max(0, Math.round(m.bar || 0)),
+        num: Math.max(1, Math.round(m.num || 4)),
+        den: Math.max(1, Math.round(m.den || 4)),
+      })),
+    });
+  }
+
+  private resolvePlacementIndices(trackId: string, clipId: string): number[] {
+    const ids = this.trackPlacementClipIds.get(trackId);
+    if (!ids || ids.length === 0) return [0];
+    const indices: number[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] === clipId) indices.push(i);
+    }
+    return indices.length > 0 ? indices : [0];
+  }
+
+  public setPlacementGainEnvelope(
+    trackId: string,
+    clipId: string,
+    points: readonly ClipGainPoint[],
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const indices = this.resolvePlacementIndices(trackId, clipId);
+    const shifts = this.trackPlacementEnvShifts.get(trackId);
+    for (const placementIdx of indices) {
+      const shiftSec = shifts?.[placementIdx] ?? 0;
+      const segPoints = points.length > 0 ? shiftGainEnvelopeForSegment(points, shiftSec) : [];
+      this.post({
+        type: 'placement.gain.set',
+        trackId: numId,
+        placementIdx,
+        points: segPoints.map((pt) => ({
+          relSec: Math.max(0, Number(pt.relSec) || 0),
+          gainDb: Math.max(-60, Math.min(24, Number(pt.gainDb) || 0)),
+          curve: Number(pt.curve) || 0,
+        })),
+      });
+    }
+  }
+
+  public addPlacementFx(trackId: string, clipId: string, slotId: number, kind: DeviceKind): void {
+    const numId = this.getNumericTrackId(trackId);
+    const kindCode = DEVICE_KIND_MAP[kind as keyof typeof DEVICE_KIND_MAP] ?? 0;
+    if (!kindCode) return;
+    for (const placementIdx of this.resolvePlacementIndices(trackId, clipId)) {
+      this.post({
+        type: 'placement.fx.add',
+        trackId: numId,
+        placementIdx,
+        slotId: slotId >>> 0,
+        kind: kindCode,
+      });
+    }
+  }
+
+  public removePlacementFx(trackId: string, clipId: string, slotId: number): void {
+    const numId = this.getNumericTrackId(trackId);
+    for (const placementIdx of this.resolvePlacementIndices(trackId, clipId)) {
+      this.post({
+        type: 'placement.fx.remove',
+        trackId: numId,
+        placementIdx,
+        slotId: slotId >>> 0,
+      });
+    }
+  }
+
+  public setPlacementFxParam(
+    trackId: string,
+    clipId: string,
+    slotId: number,
+    paramId: number,
+    value: number,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    for (const placementIdx of this.resolvePlacementIndices(trackId, clipId)) {
+      this.post({
+        type: 'placement.fx.param',
+        trackId: numId,
+        placementIdx,
+        slotId: slotId >>> 0,
+        paramId: paramId >>> 0,
+        value: Number.isFinite(value) ? value : 0,
+      });
+    }
+  }
+
+  public setAuxBus(auxIdx: number, trackId: string | null): void {
+    this.post({
+      type: 'aux.setBus',
+      auxIdx: Math.max(0, Math.min(15, Math.round(auxIdx))),
+      trackId: trackId ? this.getNumericTrackId(trackId) : -1,
+    });
+  }
+
+  public setTrackSend(trackId: string, send: SendSlot): void {
+    const numId = this.getNumericTrackId(trackId);
+    const tap =
+      send.tap !== undefined
+        ? (SEND_TAP_MAP[send.tap as keyof typeof SEND_TAP_MAP] ?? 2)
+        : 2;
+    this.post({
+      type: 'track.send',
+      trackId: numId,
+      auxIdx: Math.max(0, Math.min(15, Math.round(send.auxIdx))),
+      gain: Math.max(0, Math.min(2, Number(send.gain) || 0)),
+      pan: Math.max(-1, Math.min(1, Number(send.pan) || 0)),
+      tap,
+      followPan: send.followPan !== false,
+      muted: Boolean(send.muted),
+    });
+  }
+
+  public setTrackVca(trackId: string, vcaIdx: number | null): void {
+    const numId = this.getNumericTrackId(trackId);
+    this.post({
+      type: 'track.vca',
+      trackId: numId,
+      vcaIdx: vcaIdx === null || vcaIdx < 0 ? -1 : Math.min(15, Math.round(vcaIdx)),
+    });
+  }
+
+  public setVcaGain(vcaIdx: number, gain: number): void {
+    this.post({
+      type: 'vca.gain',
+      vcaIdx: Math.max(0, Math.min(15, Math.round(vcaIdx))),
+      gain: Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 1.0)),
+    });
+  }
+
+  public setVcaMute(vcaIdx: number, muted: boolean): void {
+    this.post({
+      type: 'vca.mute',
+      vcaIdx: Math.max(0, Math.min(15, Math.round(vcaIdx))),
+      muted: Boolean(muted),
+    });
+  }
+
+  public setTrackSoloSafe(trackId: string, enabled: boolean): void {
+    const numId = this.getNumericTrackId(trackId);
+    this.post({
+      type: 'track.soloSafe',
+      trackId: numId,
+      enabled: Boolean(enabled),
+    });
+  }
+
+  public setMonitorState(state: Partial<ControlRoomState>): void {
+    const checkMode =
+      state.checkMode !== undefined
+        ? (MONITOR_CHECK_MAP[state.checkMode] ?? 0)
+        : 0;
+    this.post({
+      type: 'monitor.state',
+      refClipId: state.refClipId !== undefined ? state.refClipId : -1,
+      refActive: Boolean(state.refActive),
+      refGainDb: Number.isFinite(state.refGainDb) ? state.refGainDb : 0,
+      checkMode,
+      crossfeed: Math.max(0, Math.min(1, Number(state.crossfeed) || 0)),
+      dim: Boolean(state.dim),
+    });
+    if (state.talkbackDim !== undefined) {
+      this.setMonitorTalkbackDim(Boolean(state.talkbackDim));
+    }
+    if (state.muted !== undefined) {
+      this.setMonitorMute(Boolean(state.muted));
+    }
+    if (Array.isArray(state.calBands)) {
+      for (const band of state.calBands) {
+        this.setMonitorCalBand(band.band, band.freq, band.gainDb, band.q);
+      }
+    }
+  }
+
+  public setMonitorCalBand(band: number, freq: number, gainDb: number, q: number): void {
+    this.post({
+      type: 'monitor.calBand',
+      band: Math.max(0, Math.min(7, Math.round(band))),
+      freq: Math.max(20, Math.min(20000, Number(freq) || 1000)),
+      gainDb: Math.max(-24, Math.min(24, Number(gainDb) || 0)),
+      q: Math.max(0.1, Math.min(18, Number(q) || 1.0)),
+    });
+  }
+
+  public setMonitorTalkbackDim(enabled: boolean): void {
+    this.post({ type: 'monitor.talkbackDim', enabled: Boolean(enabled) });
+  }
+
+  public setMonitorMute(muted: boolean): void {
+    this.post({ type: 'monitor.mute', muted: Boolean(muted) });
+  }
+
+  public clearGlobalMods(): void {
+    this.post({ type: 'mod.clear' });
+  }
+
+  public setGlobalModSource(src: GlobalModSource): void {
+    const kind = MOD_SOURCE_KIND_MAP[src.kind as keyof typeof MOD_SOURCE_KIND_MAP] ?? 0;
+    this.post({
+      type: 'mod.source',
+      id: Math.max(0, Math.min(31, Math.round(src.id))),
+      kind,
+      p0: Number(src.p0) || 0,
+      p1: Number(src.p1) || 0,
+      p2: Number(src.p2) || 0,
+      p3: Number(src.p3) || 0,
+    });
+  }
+
+  public addGlobalModRoute(route: GlobalModRoute, deviceKind?: DeviceKind): void {
+    const targetTrack = this.getNumericTrackId(route.targetTrackId);
+    const targetSlot = this.getDeviceSlotId(route.targetTrackId, route.targetDeviceId);
+    const targetParam =
+      typeof route.targetParam === 'number'
+        ? route.targetParam
+        : (resolveDeviceParamId(
+            deviceKind ??
+              ((this.addedDeviceSlots.get(`${route.targetTrackId}:${route.targetDeviceId}`) as DeviceKind) ||
+                'eq'),
+            route.targetParam,
+          ) ?? 0);
+    this.post({
+      type: 'mod.route',
+      srcId: Math.max(0, Math.min(31, Math.round(route.srcId))),
+      targetTrack,
+      targetSlot,
+      targetParam,
+      depth: Number(route.depth) || 0,
+      bipolar: Boolean(route.bipolar),
+    });
+  }
+
+  public setModMacro(id: number, value: number): void {
+    this.post({
+      type: 'mod.macro',
+      id: Math.max(0, Math.min(7, Math.round(id))),
+      value: Math.max(0, Math.min(1, Number(value) || 0)),
+    });
+  }
+
+  public setBounceDither(
+    bitDepth: 0 | 16 | 24,
+    shape: 'tpdf' | 'shaped' | 'none' = 'tpdf',
+    maxTailSec = 0,
+  ): void {
+    this.post({
+      type: 'bounce.dither',
+      bitDepth,
+      shape: DITHER_SHAPE_MAP[shape] ?? 1,
+      maxTailSec: Math.max(0, Number(maxTailSec) || 0),
+    });
+  }
+
+  public analyzePitchBlobs(clipKey: string): Promise<PitchBlob[]> {
+    const meta = this.uploadedClipMeta.get(clipKey);
+    if (!meta || !this.workletNode) return Promise.resolve([]);
+    const reqId = `blobs-an-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingBlobsAnalyzeResolvers.delete(reqId);
+        resolve([]);
+      }, 4000);
+      this.pendingBlobsAnalyzeResolvers.set(reqId, (blobs) => {
+        clearTimeout(timer);
+        resolve(blobs);
+      });
+      this.post({ type: 'blobs.analyze', reqId, clipId: meta.clipId });
+    });
+  }
+
+  public setPitchBlobs(
+    trackId: string,
+    deviceId: string,
+    blobs: readonly PitchBlob[],
+  ): Promise<boolean> {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    if (!this.workletNode) {
+      this.post({ type: 'blobs.setList', trackId: numId, slotId, blobs });
+      return Promise.resolve(true);
+    }
+    const reqId = `blobs-set-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingBlobsDoneResolvers.delete(reqId);
+        resolve(false);
+      }, 2000);
+      this.pendingBlobsDoneResolvers.set(reqId, (ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      });
+      this.post({ type: 'blobs.setList', reqId, trackId: numId, slotId, blobs });
+    });
+  }
+
+  public resynthPitchBlobs(
+    srcClipKey: string,
+    dstClipKey: string,
+    blobs: readonly PitchBlob[],
+  ): Promise<boolean> {
+    const srcMeta = this.uploadedClipMeta.get(srcClipKey);
+    const dstMeta = this.uploadedClipMeta.get(dstClipKey);
+    if (!srcMeta || !dstMeta || !this.workletNode) return Promise.resolve(false);
+    const reqId = `blobs-res-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingBlobsDoneResolvers.delete(reqId);
+        resolve(false);
+      }, 6000);
+      this.pendingBlobsDoneResolvers.set(reqId, (ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      });
+      this.post({
+        type: 'blobs.resynth',
+        reqId,
+        srcClipId: srcMeta.clipId,
+        dstClipId: dstMeta.clipId,
+        blobs,
+      });
+    });
+  }
+
+  public alignPhase(
+    refClipKey: string,
+    tgtClipKey: string,
+    maxLagSec = 0.05,
+  ): Promise<{ delaySamples: number; correlation: number; invertPolarity: boolean }> {
+    const refMeta = this.uploadedClipMeta.get(refClipKey);
+    const tgtMeta = this.uploadedClipMeta.get(tgtClipKey);
+    if (!refMeta || !tgtMeta || !this.workletNode) {
+      return Promise.resolve({ delaySamples: 0, correlation: 1, invertPolarity: false });
+    }
+    const reqId = `align-ph-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingAlignPhaseResolvers.delete(reqId);
+        resolve({ delaySamples: 0, correlation: 0, invertPolarity: false });
+      }, 4000);
+      this.pendingAlignPhaseResolvers.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.post({
+        type: 'align.phase',
+        reqId,
+        refClipId: refMeta.clipId,
+        tgtClipId: tgtMeta.clipId,
+        maxLagSec,
+      });
+    });
+  }
+
+  public alignVocalDtw(
+    refClipKey: string,
+    tgtClipKey: string,
+    opts?: { tightness?: number; applyTrackId?: string; applyClipId?: string },
+  ): Promise<Array<{ sourceSec: number; targetSec: number }>> {
+    const refMeta = this.uploadedClipMeta.get(refClipKey);
+    const tgtMeta = this.uploadedClipMeta.get(tgtClipKey);
+    if (!refMeta || !tgtMeta || !this.workletNode) return Promise.resolve([]);
+    const reqId = `align-dtw-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingAlignDtwResolvers.delete(reqId);
+        resolve([]);
+      }, 6000);
+      this.pendingAlignDtwResolvers.set(reqId, (pins) => {
+        clearTimeout(timer);
+        resolve(pins);
+      });
+      this.post({
+        type: 'align.dtw',
+        reqId,
+        refClipId: refMeta.clipId,
+        tgtClipId: tgtMeta.clipId,
+        tightness: opts?.tightness ?? 0.85,
+        ...(opts?.applyTrackId
+          ? {
+              applyTrackId: this.getNumericTrackId(opts.applyTrackId),
+              applyPlacementIdx: opts.applyClipId
+                ? this.resolvePlacementIndices(opts.applyTrackId, opts.applyClipId)[0]
+                : 0,
+            }
+          : {}),
+      });
+    });
+  }
+
+  public applyVocalAlign(trackId: string, clipId: string): void {
+    const numId = this.getNumericTrackId(trackId);
+    for (const placementIdx of this.resolvePlacementIndices(trackId, clipId)) {
+      this.post({ type: 'align.apply', trackId: numId, placementIdx });
+    }
+  }
+
   public reset(): void {
+    const seq = ++this.transportSeq;
+    this.clipGeneration += 1;
+    this.pendingChunkUploads.clear();
+    this.cancelIdleSuspend();
+    this.cancelUiFlush();
     this.authPlaying = false;
     this.authPlayheadSec = 0;
     this.authAnchorMs = nowMs();
-    this.authUntilMs = this.authAnchorMs + AUTHORITATIVE_TRANSPORT_WINDOW_MS;
     this.loopEnabled = false;
     this.uploadedClipMeta.clear();
     this.deviceSlotIds.clear();
     this.addedDeviceSlots.clear();
     this.lastTrackDeviceOrder.clear();
+    this.masterUserDeviceIds = [];
+    this.slotUserBypassed.clear();
+    this.trackUserStripFx.clear();
+    this.activeModRouteSlots.clear();
+    this.activeModSourceSlots.clear();
+    this.loadedReverbIrSig.clear();
+    this.instrumentWclapKeys.clear();
+    this.devicePluginIds.clear();
+    this.orbitWclapTracks.clear();
+    this.desiredSpatial.clear();
+    this.desiredSpatialOrbSig.clear();
+    this.mountedBuiltinSlots.clear();
+    this.pendingBuiltinMounts.clear();
+    this.readyExternalSlots.clear();
+    this.externalSlotLatencySamples.clear();
+    this.pendingSynthNotes.clear();
+    this.pendingHrirResolvers.clear();
+    this.pendingWeightsResolvers.clear();
+    this.auxATrackId = null;
+    this.auxBTrackId = null;
+    this.abCompareActive = false;
+    this.dimSoloEnabled = false;
     this.trackIdToNum.clear();
     this.trackIdToNum.set('master', 0);
     this.numToTrackId.clear();
@@ -2416,13 +4991,21 @@ export class DspHost {
     this.nextTrackNum = 1;
     this.nextClipId = 1;
     this.nextSlotId = 1;
+    this.trackPlacementClipIds.clear();
+    this.trackPlacementEnvShifts.clear();
+    this.trackErbMasking.clear();
+    this.armedTrackIds.clear();
+    this.activeRecording = false;
     this.pendingOps = [];
     this.telemetry = createInitialTelemetry();
     if (this.workletNode) {
-      this.post({ type: 'engine.reset' });
+      this.post({ type: 'engine.reset', seq });
     }
-    this.notifyTelemetry();
+    this.dirtyTelemetry = true;
+    this.dirtyTime = true;
+    this.scheduleUiFlush();
   }
 }
 
 export const dspHost = new DspHost();
+audioLogger.bindHostLifecycle((active) => dspHost.setLoggerActive(active));
