@@ -1,4 +1,5 @@
 import { DEFAULT_FX, isSectionEditModified, type SectionEditRegion } from '../types';
+import { volumeToAutomationNorm } from '../host';
 import type { EngineContext } from './context';
 import type { TrackGraph } from './graph';
 
@@ -14,6 +15,7 @@ export interface SectionAudioNodes {
 
 export class SectionController {
   public sectionNodesMap = new Map<string, SectionAudioNodes>();
+  private hasSectionVolAutomation = false;
 
   constructor(
     private readonly ctx: EngineContext,
@@ -25,6 +27,7 @@ export class SectionController {
       sec.disposed = true;
     }
     this.sectionNodesMap.clear();
+    this.hasSectionVolAutomation = false;
   }
 
   public applySectionGateAtTime(secPos: number, sectionEdits?: SectionEditRegion[]): void {
@@ -88,14 +91,15 @@ export class SectionController {
 
     // Push sample-accurate section volume automation to WASM host
     if (activeEdits.length > 0) {
-      const points: Array<{ id: string; time: number; value: number }> = [{ id: 'sec-0', time: 0, value: 0.5 }];
+      const unityNorm = volumeToAutomationNorm(1.0);
+      const points: Array<{ id: string; time: number; value: number }> = [{ id: 'sec-0', time: 0, value: unityNorm }];
       for (const edit of activeEdits) {
-        const normVol = Math.max(0, Math.min(1, (edit.volume ?? 1.0) / 2.0));
+        const normVol = volumeToAutomationNorm(edit.volume ?? 1.0);
         points.push(
-          { id: `${edit.id}-pre`, time: Math.max(0, edit.region.start - 0.01), value: 0.5 },
+          { id: `${edit.id}-pre`, time: Math.max(0, edit.region.start - 0.01), value: unityNorm },
           { id: `${edit.id}-in`, time: edit.region.start, value: normVol },
           { id: `${edit.id}-out`, time: Math.max(edit.region.start, edit.region.end - 0.01), value: normVol },
-          { id: `${edit.id}-post`, time: edit.region.end, value: 0.5 },
+          { id: `${edit.id}-post`, time: edit.region.end, value: unityNorm },
         );
       }
       this.ctx.host.setAutomationLane({
@@ -107,8 +111,17 @@ export class SectionController {
         trimOffset: 0,
         points,
       });
-    } else {
+      this.hasSectionVolAutomation = true;
+    } else if (this.hasSectionVolAutomation) {
+      // Clear only __section_vol__ and immediately restore any user-owned master volume automation lane
+      this.hasSectionVolAutomation = false;
       this.ctx.host.clearAutomation('master', 'volume');
+      const userLanes = this.ctx.session.getState().automationLanes ?? [];
+      for (const lane of userLanes) {
+        if (lane.id !== '__section_vol__' && lane.trackId === 'master' && lane.param === 'volume') {
+          this.ctx.host.setAutomationLane(lane);
+        }
+      }
     }
 
     this.applySectionGateAtTime(this.ctx.host.getPlayhead(), activeEdits);
