@@ -1,9 +1,8 @@
 import { api } from './client';
 import { watch } from './stream';
-import { readProject, writeProject } from '../storage/project';
-import type { Song } from '../schema';
+import { sanitizeError } from './voices';
+import type { LicenseSource, Scan } from '../schema';
 
-const inFlightStemIsolation = new Map<string, Promise<any>>();
 const stemSyncListeners = new Set<(songId: string, stems: any[]) => void>();
 
 export function onBackgroundStemsReady(listener: (songId: string, stems: any[]) => void): () => void {
@@ -17,18 +16,264 @@ export async function uploadWav(
   songId: string,
   wav: Blob | File,
   filename = 'source.wav',
+  purpose?: 'check' | 'render',
 ): Promise<Response> {
   const form = new FormData();
   form.append('file', wav, filename);
-  return api.fetch(`/api/editing/source?songId=${encodeURIComponent(songId)}`, {
+  const params = new URLSearchParams({ songId });
+  if (purpose) params.set('purpose', purpose);
+  return api.fetch(`/api/editing/source?${params}`, {
     method: 'POST',
     body: form,
   });
 }
 
+function sanitizeScan(scan: Scan): Scan {
+  if (!scan.error) return scan;
+  return {
+    ...scan,
+    error: sanitizeError(scan.error, 'Sample verification failed.'),
+  };
+}
+
+export interface SampleUpload {
+  url?: string;
+  scanId?: string;
+  scan?: Scan;
+  cached?: boolean;
+  exempt?: boolean;
+  aiAllowed?: boolean;
+}
+
+export async function uploadSample(
+  songId: string,
+  wav: Blob | File,
+  filename = 'sample.wav',
+  options?: { userAddress?: string; signal?: AbortSignal },
+): Promise<SampleUpload> {
+  const form = new FormData();
+  form.append('file', wav, filename);
+  const params = new URLSearchParams({ songId });
+  const res = await api.fetch(`/api/editing/sample?${params}`, {
+    method: 'POST',
+    body: form,
+    ...(options?.userAddress ? { userAddress: options.userAddress } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+
+  const data = (await res.json().catch((err) => {
+    console.warn('[editing] Failed to parse sample upload response JSON:', err);
+    return null;
+  })) as Record<string, unknown> | null;
+  const scan =
+    data && typeof data.scan === 'object' && data.scan !== null
+      ? sanitizeScan(data.scan as Scan)
+      : undefined;
+
+  if (!res.ok) {
+    if ((res.status === 409 || res.status === 422) && scan) {
+      return {
+        scanId: typeof data?.scanId === 'string' ? data.scanId : scan.id,
+        scan,
+        ...(typeof data?.url === 'string' ? { url: data.url } : {}),
+        ...(typeof data?.aiAllowed === 'boolean' ? { aiAllowed: data.aiAllowed } : {}),
+      };
+    }
+    throw new Error(sanitizeError(data?.error, 'Could not upload sample.'));
+  }
+
+  return {
+    ...(typeof data?.url === 'string' ? { url: data.url } : {}),
+    ...(typeof data?.scanId === 'string'
+      ? { scanId: data.scanId }
+      : scan?.id
+        ? { scanId: scan.id }
+        : {}),
+    ...(scan ? { scan } : {}),
+    ...(typeof data?.cached === 'boolean' ? { cached: data.cached } : {}),
+    ...(typeof data?.exempt === 'boolean' ? { exempt: data.exempt } : {}),
+    ...(typeof data?.aiAllowed === 'boolean' ? { aiAllowed: data.aiAllowed } : {}),
+  };
+}
+
+export interface SampleEvent {
+  type?: 'status' | 'complete' | 'error';
+  scan?: Scan;
+  url?: string;
+  aiAllowed?: boolean;
+  error?: string;
+}
+
+export async function watchSampleScan(
+  scanId: string,
+  signal: AbortSignal,
+  onEvent: (event: SampleEvent) => boolean | void | Promise<boolean | void>,
+  options?: { userAddress?: string },
+): Promise<void> {
+  try {
+    await watch(
+      `/api/editing/sample/events/${encodeURIComponent(scanId)}`,
+      signal,
+      async (raw) => {
+        if (signal.aborted) return true;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+        const payload = raw as Record<string, unknown>;
+        if (Object.keys(payload).length === 0) return false;
+
+        const scan =
+          payload.scan && typeof payload.scan === 'object'
+            ? sanitizeScan(payload.scan as Scan)
+            : undefined;
+        const error =
+          typeof payload.error === 'string'
+            ? sanitizeError(payload.error, 'Sample verification failed.')
+            : undefined;
+
+        const event: SampleEvent = {
+          ...(typeof payload.type === 'string'
+            ? { type: payload.type as SampleEvent['type'] }
+            : {}),
+          ...(scan ? { scan } : {}),
+          ...(typeof payload.url === 'string' ? { url: payload.url } : {}),
+          ...(typeof payload.aiAllowed === 'boolean' ? { aiAllowed: payload.aiAllowed } : {}),
+          ...(error ? { error } : {}),
+        };
+
+        const stop = await onEvent(event);
+        if (typeof stop === 'boolean') return stop;
+        if (event.type === 'complete' || event.type === 'error') return true;
+        return Boolean(scan && (scan.status === 'ready' || scan.status === 'error'));
+      },
+      options?.userAddress ? { userAddress: options.userAddress } : undefined,
+    );
+  } catch (err) {
+    if (signal.aborted) return;
+    throw new Error(sanitizeError(err, 'Could not follow sample verification.'));
+  }
+}
+
+export interface LicenseInput {
+  file: File | Blob;
+  source: LicenseSource;
+  address: string;
+  signature: string;
+  message: string;
+  filename?: string;
+  userAddress?: string;
+  signal?: AbortSignal;
+}
+
+export interface LicenseResult {
+  url: string;
+  scan?: Scan;
+  aiAllowed?: boolean;
+}
+
+export async function submitSampleLicense(
+  scanId: string,
+  input: LicenseInput,
+): Promise<LicenseResult> {
+  const form = new FormData();
+  const filename =
+    input.filename ?? (input.file instanceof File ? input.file.name : 'license.pdf');
+  form.append('file', input.file, filename);
+  form.append('source', input.source);
+  form.append('address', input.address);
+  form.append('signature', input.signature);
+  form.append('message', input.message);
+
+  const res = await api.fetch(`/api/editing/sample/${encodeURIComponent(scanId)}/license`, {
+    method: 'POST',
+    body: form,
+    userAddress: input.userAddress ?? input.address,
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+
+  const data = (await res.json().catch((err) => {
+    console.warn('[editing] Failed to parse sample license response JSON:', err);
+    return null;
+  })) as Record<string, unknown> | null;
+  if (!res.ok || typeof data?.url !== 'string' || !data.url) {
+    throw new Error(sanitizeError(data?.error, 'Could not submit license proof.'));
+  }
+
+  const scan =
+    data.scan && typeof data.scan === 'object' ? sanitizeScan(data.scan as Scan) : undefined;
+
+  return {
+    url: data.url,
+    ...(scan ? { scan } : {}),
+    ...(typeof data.aiAllowed === 'boolean' ? { aiAllowed: data.aiAllowed } : {}),
+  };
+}
+
+export type SeparatorMode =
+  | 'pro-vocals'
+  | 'hybrid'
+  | 'standard'
+  | '6stem'
+  | 'drum_kit'
+  | 'dereverb'
+  | 'debleed';
+
+export type MimoPassCount = 1 | 2 | 3;
+
+export interface MusicLayoutSection {
+  label: string;
+  startBar: number;
+  endBar: number;
+  chords?: string[];
+  activeTracks?: string[];
+  startSec?: number;
+  endSec?: number;
+}
+
+export interface MidiGuideEvent {
+  pitch: number;
+  startSec: number;
+  endSec: number;
+  velocity?: number;
+  channel?: number;
+  trackRole?: string;
+}
+
+export interface VoiceControlParams {
+  voiceId?: string;
+  voiceMode?: 'instant' | 'trained';
+  voiceCoverStrength?: number;
+  voiceBlend?: number;
+  voicePitch?: number;
+  voiceHarmony?: boolean;
+  voiceSpace?: string;
+  /** Vibrato modulation frequency in Hz (`0..12`). */
+  vibratoRate?: number;
+  /** Vibrato pitch excursion in cents (`0..150`). */
+  vibratoDepth?: number;
+  /** Vocal fry correction amount (`0..1` or boolean). */
+  fryCorrection?: boolean | number;
+}
+
+export interface EditSubmissionPayload extends VoiceControlParams {
+  songId: string;
+  userAddress?: string;
+  stemId?: string;
+  sourceTakeId?: string;
+  prompt?: string;
+  lyrics?: string;
+  start?: number;
+  end?: number;
+  sections?: MusicLayoutSection[];
+  sourceRepaintLatents?: string;
+  separatorMode?: SeparatorMode;
+  separatorModel?: string;
+  mimoPasses?: MimoPassCount;
+  midiEvents?: MidiGuideEvent[];
+  [key: string]: unknown;
+}
+
 export async function submitEdit(
   endpoint: string,
-  payload: Record<string, unknown>,
+  payload: EditSubmissionPayload | Record<string, unknown>,
   userAddress?: string,
 ): Promise<Response> {
   return api.fetch(endpoint, {
@@ -43,114 +288,29 @@ export async function isolateStems(
   songId: string,
   userAddress: string,
   stemType = 'all',
+  options?: {
+    separatorMode?: SeparatorMode;
+    separatorModel?: string;
+    mimoPasses?: MimoPassCount;
+    srcAudioUrl?: string;
+    audioFormat?: string;
+  },
 ): Promise<Response> {
   return api.fetch('/api/editing/isolate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ songId, userAddress, stemType }),
+    ...(userAddress ? { userAddress } : {}),
+    body: JSON.stringify({
+      songId,
+      userAddress,
+      stemType,
+      ...(options?.separatorMode ? { separatorMode: options.separatorMode } : {}),
+      ...(options?.separatorModel ? { separatorModel: options.separatorModel } : {}),
+      ...(options?.mimoPasses !== undefined ? { mimoPasses: options.mimoPasses } : {}),
+      ...(options?.srcAudioUrl ? { srcAudioUrl: options.srcAudioUrl } : {}),
+      ...(options?.audioFormat ? { audioFormat: options.audioFormat } : {}),
+    }),
   });
-}
-
-export function isolateBackground(
-  song: Song,
-  userAddress?: string,
-  onStemsReady?: (stems: any[]) => void,
-  signal?: AbortSignal,
-): Promise<any> {
-  const addr = userAddress || song.creator || '';
-  const storageAddr = addr || 'public';
-  if (!song.id || !song.url || !addr) return Promise.resolve(null);
-
-  const cachedProject = readProject(song.id, storageAddr) ?? (song.creator ? readProject(song.id, song.creator) : null);
-  const alreadyHasCachedStems =
-    Array.isArray(cachedProject?.stems) &&
-    cachedProject.stems.some((s: any) => String(s?.name || '').toLowerCase() !== 'master' && Boolean(s?.url));
-  if (alreadyHasCachedStems && cachedProject?.stems) {
-    onStemsReady?.(cachedProject.stems);
-    return Promise.resolve({ status: 'ready', stems: cachedProject.stems });
-  }
-
-  const existing = inFlightStemIsolation.get(song.id);
-  if (existing) return existing;
-
-  const syncToCache = async (stems: any[]) => {
-    try {
-      if (Array.isArray(stems) && stems.length > 0) {
-        for (const listener of stemSyncListeners) {
-          try {
-            listener(song.id, stems);
-          } catch { /* non-fatal listener */ }
-        }
-      }
-      const histRes = await api.fetch(`/api/editing/history/${encodeURIComponent(song.id)}`, addr ? { userAddress: addr } : {});
-      if (histRes.ok) {
-        const history = await histRes.json();
-        const prev = readProject(song.id, storageAddr);
-        writeProject(
-          {
-            song: prev?.song ?? song,
-            stems: Array.isArray(history.stems) && history.stems.length > 0 ? history.stems : stems,
-            takes: Array.isArray(history.takes) ? history.takes : prev?.takes ?? [],
-            commits: Array.isArray(history.commits) ? history.commits : prev?.commits ?? [],
-            ...(prev?.session ? { session: prev.session } : {}),
-          },
-          storageAddr,
-        );
-      }
-    } catch {
-      // non-fatal cache sync
-    }
-    onStemsReady?.(stems);
-  };
-
-  const task = (async () => {
-    try {
-      const res = await isolateStems(song.id, addr, 'all');
-      if (!res.ok) return null;
-      const data = await res.json();
-      if (data.status === 'ready') {
-        if (Array.isArray(data.stems) && data.stems.length > 0) {
-          await syncToCache(data.stems);
-        }
-        return data;
-      }
-      if (data.taskId) {
-        const query = new URLSearchParams({
-          songId: song.id,
-          task: data.task || 'extract',
-          userAddress: addr,
-        });
-        const ctrl = new AbortController();
-        if (signal) {
-          signal.addEventListener('abort', () => ctrl.abort(), { once: true });
-        }
-        await watch(
-          `/api/editing/events/${encodeURIComponent(data.taskId)}?${query}`,
-          ctrl.signal,
-          async (ev) => {
-            if (!ev || !ev.status) return false;
-            if (ev.status === 'error') return true;
-            if (ev.status === 'ready') {
-              if (Array.isArray(ev.stems) && ev.stems.length > 0) {
-                await syncToCache(ev.stems);
-              }
-              return true;
-            }
-            return false;
-          },
-          { userAddress: addr },
-        );
-      }
-      return data;
-    } catch {
-      return null;
-    } finally {
-      inFlightStemIsolation.delete(song.id);
-    }
-  })();
-
-  inFlightStemIsolation.set(song.id, task);
-  return task;
 }
 
 export async function commit(
