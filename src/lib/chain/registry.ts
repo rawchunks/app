@@ -21,8 +21,6 @@ export type NetworkFamily = 'base' | 'tempo' | 'solana' | 'other';
 export const NETWORK_LOGOS: Record<string, string> = {
   'eip155:8453': '/networks/base.png',
   'eip155:84532': '/networks/baseSepolia.png',
-  'eip155:42161': '/networks/arbitrum.png',
-  'eip155:421614': '/networks/arbitrum.png',
   'eip155:42431': '/networks/tempoModerato.png',
   'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1': '/networks/solanaDevnet.jpeg',
   'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp': '/networks/solana.jpeg',

@@ -8,6 +8,7 @@ import {
   isEvmNetwork,
   isSolanaNetwork,
 } from './registry';
+import { createSolanaRpcFromNetwork, readSvmTokenBalance } from '../svm/swig';
 
 export interface BalanceQuery {
   network: NetworkId;
@@ -32,7 +33,6 @@ export async function readUsdc(input: BalanceQuery): Promise<bigint> {
   }
   if (isSolanaNetwork(input.network)) {
     if (!input.rpcUrl) throw new Error(`RPC URL unavailable for ${input.network}`);
-    const { createSolanaRpcFromNetwork, readSvmTokenBalance } = await import('../svm/swig');
     const rpc = createSolanaRpcFromNetwork(input.network, input.rpcUrl);
     return readSvmTokenBalance({
       owner: input.owner as Parameters<typeof readSvmTokenBalance>[0]['owner'],
