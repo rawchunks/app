@@ -77,7 +77,7 @@ export function useCover({ userAddress, onResolved }: UseCoverOptions) {
       if (!silent && requireGate) {
         const wasLoggedIn = Boolean(options.userAddress ?? addressRef.current);
         const ready = await openGate({
-          steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'],
+          steps: wasLoggedIn ? ['terms'] : ['login', 'terms'],
         });
         if (!ready) return null;
       }
@@ -106,7 +106,7 @@ export function useCover({ userAddress, onResolved }: UseCoverOptions) {
           if (!silent && !retry) {
             const ready = await openGate({
               steps: ['terms', 'funding'],
-              reason: 'Session budget exhausted',
+              reason: 'Out of credits. Add credits to continue.',
             });
             if (ready && reqId === reqIdRef.current) {
               return generate(payload, { ...options, retry: true, requireGate: false });

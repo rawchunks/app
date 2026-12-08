@@ -5,17 +5,27 @@ import { useActiveAccount, useAdminWallet } from 'thirdweb/react';
 import { readContract, type PreparedTransaction } from 'thirdweb';
 import type { Confirmation, Order } from '@/components/checkout/rail';
 import { toast } from 'sonner';
-import type { SolanaNetworkId } from '@compose-market/sdk/chains';
+import type { NetworkId, SolanaNetworkId } from '@compose-market/sdk/chains';
 import { useSelectedUserAddress } from './use-address';
 import { canonical } from '../lib/address';
 import { getSmartAccountAdminWallet } from '../lib/evm/wallet';
 import { executeEvmTransaction } from '../lib/evm/execute';
 import { readTimed, writeTimed } from '../lib/storage/quota';
+import { waitUsdc } from '../lib/chain/balance';
 import { thirdwebClient } from '../lib/chain/client';
 import { getNetworkMode } from '../lib/chain/config';
-import { getEvmChainObject, getNetworkRpcUrl, isEvmNetwork, isMainnet } from '../lib/chain/registry';
+import {
+  getChainByNetwork,
+  getEvmChainObject,
+  getNetworkRpcUrl,
+  isEvmNetwork,
+  isMainnet,
+} from '../lib/chain/registry';
+import { Fault, type Session } from '../lib/onramp';
 import { buyLicense, getFactoryContract, requireEvmDeployment } from '../lib/evm/contracts';
+import { activateSolanaAccount } from '../lib/svm/activate';
 import { fetchSolanaHasLicense, fetchSolanaSong, relaySolanaBuyLicense, requireSolanaDeployment } from '../lib/svm/programs';
+import { isSolanaBrowserAccount } from '../lib/svm/wallet';
 import { creditsApi } from '../lib/credits';
 import { api } from '../lib/api/client';
 import { fetchFromIpfs } from '../lib/api/ipfs';
@@ -242,7 +252,7 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
   try { activeWallet = thirdwebReact.useActiveWallet(); } catch { /* Partial unit test mocks may omit useActiveWallet. */ }
   const rawAdminWallet = useAdminWallet();
   const adminWallet = getSmartAccountAdminWallet(activeWallet, account, rawAdminWallet);
-  const { userAddress, evmAddress, svmAddress, paymentNetwork, captureSolanaOperation, assertCurrent } = useSelectedUserAddress();
+  const { userAddress, evmAddress, svmAddress, evmSignerAddress, paymentNetwork, captureSolanaOperation, assertCurrent } = useSelectedUserAddress();
   const [pending, setPending] = useState(false);
   const queryClient = useQueryClient();
   const cachedSingle = readCachedLicense(song, evmAddress, svmAddress);
@@ -446,6 +456,142 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
       confirmation.price,
     );
 
+  const prefetchLicense = async (): Promise<bigint> => {
+    if (song.source || song.is_remix) {
+      throw new Fault('Remixes cannot be licensed', 'invalid_request', 400, false);
+    }
+    if (!song.chain_song_id || !song.network) {
+      throw new Fault('The license is unavailable', 'not_found', 404, false);
+    }
+    const buyerAddress = isEvmNetwork(song.network) ? evmAddress : svmAddress;
+    if (!account || !buyerAddress) {
+      throw new Fault('Connect your wallet', 'unauthorized', 401, false);
+    }
+    const state = await query.refetch({ throwOnError: true });
+    assertCurrent();
+    if (!state.data) throw new Fault('The license is unavailable', 'not_found', 404, false);
+    if (state.data.owned) throw new Fault('You already own a license for this song', 'conflict', 409, false);
+    if (!state.data.available || state.data.remaining === 0n) {
+      throw new Fault('No licenses are available', 'conflict', 409, false);
+    }
+    return state.data.price;
+  };
+
+  const completeCardLicense = async (fulfilled: Session, prefetchedPrice?: bigint): Promise<void> => {
+    if (pending) return;
+    if (!song.chain_song_id || !song.network) {
+      throw new Fault('The license is unavailable', 'not_found', 404, false);
+    }
+    if (fulfilled.network !== song.network) {
+      throw new Fault('Select the song network in your wallet', 'network_mismatch', 409, false);
+    }
+    const buyerAddress = fulfilled.walletAddress || (isEvmNetwork(song.network) ? evmAddress : svmAddress);
+    if (!account || !buyerAddress) {
+      throw new Fault('Connect your wallet', 'unauthorized', 401, false);
+    }
+    const chainMeta = getChainByNetwork(song.network);
+    if (!chainMeta?.assetAddress) {
+      throw new Fault('The song network is unavailable', 'unsupported_network', 503, false);
+    }
+    setPending(true);
+    try {
+      let solana: ReturnType<typeof captureSolanaOperation> | null = null;
+      if (!isEvmNetwork(song.network)) {
+        if (paymentNetwork === song.network) {
+          solana = captureSolanaOperation();
+        } else if (isSolanaBrowserAccount(account) && account.address === buyerAddress) {
+          const browserAccount = account;
+          solana = {
+            chain: chainMeta,
+            walletAddress: buyerAddress,
+            signerAddress: '',
+            assertCurrent,
+            activate: async () => {
+              assertCurrent();
+            },
+            signMessage: async (message: Uint8Array) => {
+              assertCurrent();
+              const signature = await browserAccount.signMessage({ message: { raw: message } });
+              assertCurrent();
+              return signature;
+            },
+            signTransaction: async (wireTransactionBytes: Uint8Array) => {
+              assertCurrent();
+              const signed = await browserAccount.signSolanaTransaction(wireTransactionBytes);
+              assertCurrent();
+              return signed;
+            },
+          };
+        } else {
+          const signer = adminWallet?.getAccount();
+          if (!signer || (evmSignerAddress && signer.address !== evmSignerAddress)) {
+            throw new Fault('Solana account signer is not ready', 'wallet_not_ready', 400, false);
+          }
+          solana = {
+            chain: chainMeta,
+            walletAddress: buyerAddress,
+            signerAddress: signer.address,
+            assertCurrent,
+            activate: async () => {
+              assertCurrent();
+              await activateSolanaAccount({
+                chain: chainMeta,
+                signer,
+                walletAddress: buyerAddress,
+                assertCurrent,
+              });
+              assertCurrent();
+            },
+            signMessage: async (message: Uint8Array) => {
+              assertCurrent();
+              const signature = await signer.signMessage({ message: { raw: message } });
+              assertCurrent();
+              return signature;
+            },
+            signTransaction: undefined,
+          };
+        }
+      }
+
+      const requiredAmount = prefetchedPrice ?? BigInt(fulfilled.destinationAmountAtomics);
+      const arrived = await waitUsdc({
+        network: song.network as NetworkId,
+        owner: buyerAddress,
+        assetAddress: chainMeta.assetAddress,
+        rpcUrl: chainMeta.rpcUrl,
+        minAmount: requiredAmount,
+        timeoutMs: 45_000,
+        intervalMs: 2_000,
+      });
+      assertCurrent();
+      if (arrived < requiredAmount) {
+        throw new Fault(
+          'Card funds have not settled on-chain yet. Retry shortly.',
+          'deposit_not_confirmed',
+          409,
+          true,
+        );
+      }
+      const state = await query.refetch({ throwOnError: true });
+      assertCurrent();
+      if (!state.data) {
+        throw new Fault('The license is unavailable', 'not_found', 404, false);
+      }
+      if (!state.data.owned) {
+        await executeOnChainPurchase(prefetchedPrice ?? state.data.price, solana);
+      } else {
+        await queryClient.invalidateQueries({ queryKey: ['license', song.id] });
+        assertCurrent();
+        toast.success('License purchased. You can remix this song from Profile.');
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not complete card license purchase');
+      throw error;
+    } finally {
+      setPending(false);
+    }
+  };
+
   const remix = async () => {
     if (pending || !onEditSong) return;
     if (!userAddress) { toast.error('Connect your wallet'); return; }
@@ -469,6 +615,19 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Could not open a remix'); }
     finally { setPending(false); }
   };
-  return { ...query, buy, createFiatOrder, completeFiatOrder, completeThirdwebOrder, testnetMode, remix, pending, sold, salesError };
+  return {
+    ...query,
+    buy,
+    createFiatOrder,
+    completeFiatOrder,
+    completeThirdwebOrder,
+    prefetchLicense,
+    completeCardLicense,
+    testnetMode,
+    remix,
+    pending,
+    sold,
+    salesError,
+  };
 }
 
