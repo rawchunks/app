@@ -1317,6 +1317,197 @@ async function instantiateOfflineEngine(
   return instance.exports as unknown as OfflineEngineWasm;
 }
 
+function createOfflineTapeRecorder(commands: OfflineBounceCommand[]): OfflineEngineWasm {
+  const placementCounts = new Map<number, number>();
+  const rec =
+    (fn: string) =>
+    (...args: number[]): number => {
+      commands.push({ fn, args });
+      return 0;
+    };
+  return {
+    memory: new WebAssembly.Memory({ initial: 1 }),
+    engine_init: () => 0,
+    get_transfer_ptr: () => 0,
+    get_transfer_len: () => 0,
+    get_ext_in_left_ptr: () => 0,
+    get_ext_in_right_ptr: () => 0,
+    get_ext_out_left_ptr: () => 0,
+    get_ext_out_right_ptr: () => 0,
+    transport_set_bpm: rec('transport_set_bpm'),
+    transport_set_time_sig: rec('transport_set_time_sig'),
+    clip_begin: () => {},
+    clip_write_chunk: () => 0,
+    track_create: rec('track_create'),
+    aux_assign: rec('aux_assign'),
+    track_set_mixer: rec('track_set_mixer'),
+    track_set_strip_field: rec('track_set_strip_field'),
+    track_add_placement: (trackId, clipId, startSec, offsetSec, durationSec, fadeInSec, fadeOutSec, gain) => {
+      commands.push({
+        fn: 'track_add_placement',
+        args: [trackId, clipId, startSec, offsetSec, durationSec, fadeInSec, fadeOutSec, gain],
+      });
+      const idx = placementCounts.get(trackId) ?? 0;
+      placementCounts.set(trackId, idx + 1);
+      return idx;
+    },
+    clip_set_fades: rec('clip_set_fades'),
+    clip_set_fade_curves: rec('clip_set_fade_curves'),
+    clip_set_gain_pan: rec('clip_set_gain_pan'),
+    clip_clear_warp_markers: rec('clip_clear_warp_markers'),
+    clip_add_warp_marker: rec('clip_add_warp_marker'),
+    placement_add_anchor: rec('placement_add_anchor'),
+    device_add: rec('device_add'),
+    device_set_bypass: rec('device_set_bypass'),
+    device_set_param: rec('device_set_param'),
+    external_set_tail: rec('external_set_tail'),
+    automation_clear: rec('automation_clear'),
+    automation_add_point: rec('automation_add_point'),
+    automation_add_point_curved: rec('automation_add_point_curved'),
+    track_add_note: rec('track_add_note'),
+    track_add_drum: rec('track_add_drum'),
+    sampler_add_zone: rec('sampler_add_zone'),
+    sampler_set_zone: rec('sampler_set_zone'),
+    sampler_set_zone_clip: rec('sampler_set_zone_clip'),
+    sampler_set_zone_rr: rec('sampler_set_zone_rr'),
+    engine_set_render_quality: rec('engine_set_render_quality'),
+    engine_set_dim_solo: rec('engine_set_dim_solo'),
+    engine_drum_set_choke_group: rec('engine_drum_set_choke_group'),
+    tempo_clear: rec('tempo_clear'),
+    tempo_add_node: rec('tempo_add_node'),
+    meter_clear: rec('meter_clear'),
+    meter_add_node: rec('meter_add_node'),
+    placement_gain_clear: rec('placement_gain_clear'),
+    placement_gain_add_point: rec('placement_gain_add_point'),
+    placement_fx_add: rec('placement_fx_add'),
+    placement_fx_set_param: rec('placement_fx_set_param'),
+    aux_set_bus: rec('aux_set_bus'),
+    track_set_solo_safe: rec('track_set_solo_safe'),
+    track_set_vca: rec('track_set_vca'),
+    vca_set_gain: rec('vca_set_gain'),
+    vca_set_mute: rec('vca_set_mute'),
+    mod_clear: rec('mod_clear'),
+    mod_set_source: rec('mod_set_source'),
+    mod_add_route: rec('mod_add_route'),
+    mod_set_macro: rec('mod_set_macro'),
+    track_set_send: rec('track_set_send'),
+    bounce_begin: () => 0,
+    bounce_begin_opts: () => 0,
+    bounce_set_dither: rec('bounce_set_dither'),
+    bounce_chunk: () => 0,
+    bounce_finish: () => 0,
+    bounce_get_frames: () => 0,
+    bounce_get_pcm_left_ptr: () => 0,
+    bounce_get_pcm_right_ptr: () => 0,
+    bounce_load_begin: () => {},
+    bounce_load_chunk: () => 0,
+    bounce_measure_lufs: () => -70,
+    bounce_measure_true_peak_dbtp: () => -96,
+    bounce_normalize: () => 0,
+    bounce_get_ptr: () => 0,
+    bounce_get_len: () => 0,
+    bounce_clear: () => {},
+  };
+}
+
+function uploadBufferToOfflineClip(
+  wasm: OfflineEngineWasm,
+  clipId: number,
+  buf: AudioBuffer,
+): void {
+  const channels = Math.min(2, Math.max(1, buf.numberOfChannels));
+  const frames = buf.length;
+  const sr = buf.sampleRate || 48000;
+  wasm.clip_begin(clipId >>> 0, channels >>> 0, frames >>> 0, sr);
+  const chunkMax = wasm.get_transfer_len();
+  for (let ch = 0; ch < channels; ch++) {
+    const src = buf.getChannelData(ch);
+    let offset = 0;
+    while (offset < frames) {
+      const count = Math.min(chunkMax, frames - offset);
+      const view = new Float32Array(wasm.memory.buffer, wasm.get_transfer_ptr(), chunkMax);
+      view.set(src.subarray(offset, offset + count), 0);
+      wasm.clip_write_chunk(clipId >>> 0, ch >>> 0, offset >>> 0, count >>> 0);
+      offset += count;
+    }
+  }
+}
+
+/**
+ * Measures true ITU-R BS.1770-4 K-weighted dual-gated Integrated LUFS and 4x oversampled
+ * True-Peak (dBTP) off the main thread inside `worker/bounce.ts`.
+ */
+export async function measureLoudness(
+  channels: Float32Array[],
+  sampleRate: number,
+): Promise<LoudnessMetrics> {
+  const srcL = channels[0] ?? new Float32Array(0);
+  const srcR = channels[1] ?? srcL;
+  const frames = Math.min(srcL.length, srcR.length);
+  if (frames === 0) {
+    return { lufsIntegrated: -120, truePeakDbTp: -120 };
+  }
+  const left = srcL.slice(0, frames);
+  const right = srcR.slice(0, frames);
+  const res = await callBounceWorker<Extract<BounceWorkerResponse, { ok: true; kind: 'measureLoudness' }>>(
+    {
+      kind: 'measureLoudness',
+      left,
+      right,
+      sampleRate: Math.round(sampleRate) || 48000,
+    },
+    [left.buffer, right.buffer],
+  );
+  return {
+    lufsIntegrated: res.lufsIntegrated,
+    truePeakDbTp: res.truePeakDbTp,
+  };
+}
+
+/**
+ * Normalizes stereo audio off the main thread inside `worker/bounce.ts` using real
+ * ITU-R BS.1770-4 Integrated LUFS and 4x True-Peak ceiling/limiting.
+ */
+export async function normalizeBounceAudio(
+  channels: Float32Array[],
+  sampleRate: number,
+  mode: BounceNormMode,
+  opts?: { targetLufs?: number; ceilingDbTp?: number },
+): Promise<NormalizedBounceResult> {
+  const srcL = channels[0] ?? new Float32Array(0);
+  const srcR = channels[1] ?? srcL;
+  const frames = Math.min(srcL.length, srcR.length);
+  if (frames === 0) {
+    return {
+      channels: [new Float32Array(0), new Float32Array(0)],
+      gainDb: 0,
+      lufsIntegrated: -120,
+      truePeakDbTp: -120,
+    };
+  }
+  const left = srcL.slice(0, frames);
+  const right = srcR.slice(0, frames);
+  const modeCode: 0 | 1 | 3 = mode === 'peak' ? 1 : mode === 'lufs14' ? 3 : 0;
+  const res = await callBounceWorker<Extract<BounceWorkerResponse, { ok: true; kind: 'normalizeBounce' }>>(
+    {
+      kind: 'normalizeBounce',
+      left,
+      right,
+      sampleRate: Math.round(sampleRate) || 48000,
+      mode: modeCode,
+      targetLufs: opts?.targetLufs ?? -14.0,
+      ceilingDbTp: opts?.ceilingDbTp ?? -1.0,
+    },
+    [left.buffer, right.buffer],
+  );
+  return {
+    channels: [res.left, res.right],
+    gainDb: res.gainDb,
+    lufsIntegrated: res.lufsIntegrated,
+    truePeakDbTp: res.truePeakDbTp,
+  };
+}
+
 /**
  * Pure 64-bit IEEE-754 headless offline renderer — zero Tone.js, never interrupts live audio playback.
  */
