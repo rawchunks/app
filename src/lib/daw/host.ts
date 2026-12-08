@@ -437,6 +437,32 @@ export function scaleDeviceAutomationPoint(
   return range.min + clamped * (range.max - range.min);
 }
 
+export interface PushNotePayload {
+  pitch: number;
+  velocity?: number;
+  isOn?: boolean | 0 | 1 | 2;
+  sampleOffset?: number;
+  channel?: number;
+  pitchBend?: number;
+  slide?: number;
+  pressure?: number;
+  kind?: 'synth' | 'drums' | 'sampler';
+}
+
+export interface PluginTelemetryMeter {
+  inPeak: number;
+  outPeak: number;
+  grDb: number;
+  bypassed: boolean;
+  params?: Record<string, number>;
+  detectedHz?: number;
+  cents?: number;
+  confidence?: number;
+  strobe?: number;
+  erbDelta?: Float32Array | number[];
+  vocoderBands?: Float32Array | number[];
+}
+
 export const PROCESSOR_NAME = 'dsp';
 export const WORKLET_URL = '/dsp/worklet.js';
 export const WASM_URL = '/dsp/engine.wasm';
@@ -453,6 +479,39 @@ export interface UploadedClipMeta {
   channels: number;
   frames: number;
   durationSec: number;
+}
+
+export const TELEMETRY_SCOPE_OFFSET = 666;
+export const TELEMETRY_SCOPE_PAIRS = 32;
+
+export function resolveScopeOffset(wasm?: { get_scope_offset?: () => number } | null): number {
+  if (wasm && typeof wasm.get_scope_offset === 'function') {
+    const off = wasm.get_scope_offset();
+    if (Number.isFinite(off) && off >= 0) return Math.floor(off);
+  }
+  return TELEMETRY_SCOPE_OFFSET;
+}
+
+export function extractScopeSamplesFromTelemetry(
+  view: Float32Array | readonly number[],
+  scopeOffset = TELEMETRY_SCOPE_OFFSET,
+): { left: Float32Array; right: Float32Array; interleaved: Float32Array; offset: number } {
+  const left = new Float32Array(TELEMETRY_SCOPE_PAIRS);
+  const right = new Float32Array(TELEMETRY_SCOPE_PAIRS);
+  const interleaved = new Float32Array(TELEMETRY_SCOPE_PAIRS * 2);
+  const base = Math.max(0, Math.floor(scopeOffset));
+  const needed = base + TELEMETRY_SCOPE_PAIRS * 2;
+  if (view.length >= needed) {
+    for (let i = 0; i < TELEMETRY_SCOPE_PAIRS; i++) {
+      const l = Number(view[base + i * 2]) || 0;
+      const r = Number(view[base + i * 2 + 1]) || 0;
+      left[i] = l;
+      right[i] = r;
+      interleaved[i * 2] = l;
+      interleaved[i * 2 + 1] = r;
+    }
+  }
+  return { left, right, interleaved, offset: base };
 }
 
 export interface ClipPlacement {
