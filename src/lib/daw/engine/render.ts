@@ -1509,6 +1509,78 @@ export async function normalizeBounceAudio(
 }
 
 /**
+ * Off-main-thread `$0` Reference-to-DSP-Chain Matcher delegating directly to `worker/bounce.ts`
+ * so EVERY candidate evaluation runs through real `engine.wasm` offline bounce (zero JS approximation).
+ */
+export async function runReferenceMatchOffThread(params: {
+  userLeft: Float32Array;
+  userRight: Float32Array;
+  refLeft: Float32Array;
+  refRight: Float32Array;
+  sampleRate: number;
+  options?: MatchOptions;
+}): Promise<MatchResult> {
+  const userLeft = params.userLeft.slice();
+  const userRight = params.userRight.slice();
+  const refLeft = params.refLeft.slice();
+  const refRight = params.refRight.slice();
+  const res = await callBounceWorker<
+    Extract<BounceWorkerResponse, { ok: true; kind: 'matchReference' }>
+  >(
+    {
+      kind: 'matchReference',
+      userLeft,
+      userRight,
+      refLeft,
+      refRight,
+      sampleRate: Math.max(8000, Math.round(params.sampleRate) || 48000),
+      options: params.options,
+    },
+    [userLeft.buffer, userRight.buffer, refLeft.buffer, refRight.buffer],
+  );
+  return res.result;
+}
+
+/**
+ * Deep-clones a `DAWTrack` for isolated offline rendering without triggering `DataCloneError`
+ * on non-cloneable `AudioBuffer` references stored on recorded/retrospective clips or take lanes,
+ * re-attaching `clip.buffer` references by index onto the cloned clips.
+ */
+export function cloneTrackForRender(track: DAWTrack): DAWTrack {
+  const clips = Array.isArray(track.clips) ? track.clips : [];
+  const clipBuffers = clips.map((clip) => clip.buffer);
+  const cleanClips = clips.map(({ buffer: _buffer, ...rest }) => rest);
+  const cleanTakeLanes = Array.isArray(track.takeLanes)
+    ? track.takeLanes.map((lane) => {
+        const { buffer: _laneBuffer, ...laneRest } = lane as TakeLane & { buffer?: unknown };
+        return {
+          ...laneRest,
+          ...(Array.isArray(lane.sourceClips)
+            ? {
+                sourceClips: lane.sourceClips.map((c) => {
+                  const { buffer: _clipBuffer, ...clipRest } = c as DAWClip;
+                  return clipRest;
+                }),
+              }
+            : {}),
+        };
+      })
+    : undefined;
+
+  const cloned = structuredClone({
+    ...track,
+    clips: cleanClips,
+    ...(cleanTakeLanes !== undefined ? { takeLanes: cleanTakeLanes } : {}),
+  }) as DAWTrack;
+
+  cloned.clips.forEach((clip, idx) => {
+    const buf = clipBuffers[idx];
+    if (buf) clip.buffer = buf;
+  });
+  return cloned;
+}
+
+/**
  * Pure 64-bit IEEE-754 headless offline renderer — zero Tone.js, never interrupts live audio playback.
  */
 export class RenderController {
