@@ -9,12 +9,39 @@ import {
   type SynthTrackVersion,
 } from '../types';
 
+function makeDrumVoice(
+  name: string,
+  voiceId: number,
+  defaultVelocity: number,
+  chokeGroup = 0,
+): SequencerVoice {
+  return {
+    name,
+    voiceId,
+    chokeGroup,
+    steps: new Array(DRUM_STEPS).fill(false),
+    velocity: new Array(DRUM_STEPS).fill(defaultVelocity),
+    muted: false,
+  };
+}
+
 export const DEFAULT_SEQUENCER_VOICES: SequencerVoice[] = [
-  { name: 'KICK', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.9), muted: false },
-  { name: 'SNARE', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.8), muted: false },
-  { name: 'CLAP', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.85), muted: false },
-  { name: 'HI-HAT', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.7), muted: false },
-  { name: 'PERC', steps: new Array(DRUM_STEPS).fill(false), velocity: new Array(DRUM_STEPS).fill(0.75), muted: false },
+  makeDrumVoice('KICK', 0, 0.92, 0),
+  makeDrumVoice('SNARE', 1, 0.85, 0),
+  makeDrumVoice('CLOSED HH', 2, 0.72, 1),
+  makeDrumVoice('OPEN HH', 3, 0.74, 1),
+  makeDrumVoice('CLAP', 4, 0.84, 0),
+  makeDrumVoice('RIM', 5, 0.78, 0),
+  makeDrumVoice('LOW TOM', 6, 0.82, 0),
+  makeDrumVoice('MID TOM', 7, 0.8, 0),
+  makeDrumVoice('HIGH TOM', 8, 0.78, 0),
+  makeDrumVoice('RIDE', 9, 0.7, 0),
+  makeDrumVoice('CRASH', 10, 0.76, 0),
+  makeDrumVoice('COWBELL', 11, 0.74, 0),
+  makeDrumVoice('CLAVE', 12, 0.72, 0),
+  makeDrumVoice('SHAKER', 13, 0.68, 0),
+  makeDrumVoice('PERC', 14, 0.75, 0),
+  makeDrumVoice('SUB 808', 15, 0.9, 0),
 ];
 
 export function syncActiveSynthVersion(track: DAWTrack): DAWTrack {
@@ -277,6 +304,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
           muted: false,
           mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
           sequencerVoices: newVoices,
+          ...(t.drumPattern !== undefined || t.instrumentKind === 'drums' ? { drumPattern: newVoices } : {}),
         });
       }),
     }));
@@ -306,7 +334,12 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
         newVel[stepIdx] = velocity;
         v.velocity = newVel;
         newVoices[voiceIdx] = v;
-        return syncActiveSynthVersion({ ...t, isWip: true, sequencerVoices: newVoices });
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          sequencerVoices: newVoices,
+          ...(t.drumPattern !== undefined || t.instrumentKind === 'drums' ? { drumPattern: newVoices } : {}),
+        });
       }),
     }));
     const updated = get().tracks.find((t) => t.id === trackId);
@@ -323,7 +356,12 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
           ...v,
           steps: new Array(v.steps.length).fill(false),
         }));
-        return syncActiveSynthVersion({ ...t, isWip: true, sequencerVoices: newVoices });
+        return syncActiveSynthVersion({
+          ...t,
+          isWip: true,
+          sequencerVoices: newVoices,
+          ...(t.drumPattern !== undefined || t.instrumentKind === 'drums' ? { drumPattern: newVoices } : {}),
+        });
       }),
     }));
     const updated = get().tracks.find((t) => t.id === trackId);
@@ -347,6 +385,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
           muted: false,
           mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
           sequencerVoices: newVoices,
+          ...(t.drumPattern !== undefined || t.instrumentKind === 'drums' ? { drumPattern: newVoices } : {}),
         });
       }),
     }));
@@ -362,14 +401,16 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
     set((state) => ({
       tracks: state.tracks.map((t) => {
         if (t.id !== trackId) return t;
-        const notes = t.pianoRollNotes || [];
+        const notes = t.pianoRollNotes || t.midiNotes || [];
+        const nextNotes = [...notes, { ...note, id }];
         return syncActiveSynthVersion({
           ...t,
           isWip: true,
           mounted: true,
           muted: false,
           mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
-          pianoRollNotes: [...notes, { ...note, id }],
+          pianoRollNotes: nextNotes,
+          ...(t.midiNotes !== undefined || t.instrumentKind === 'keys' ? { midiNotes: nextNotes } : {}),
         });
       }),
     }));
@@ -383,11 +424,13 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
   removePianoRollNote: (trackId, noteId) => {
     set((state) => ({
       tracks: state.tracks.map((t) => {
-        if (t.id !== trackId || !t.pianoRollNotes) return t;
+        if (t.id !== trackId || (!t.pianoRollNotes && !t.midiNotes)) return t;
+        const nextNotes = (t.pianoRollNotes ?? t.midiNotes ?? []).filter((n) => n.id !== noteId);
         return syncActiveSynthVersion({
           ...t,
           isWip: true,
-          pianoRollNotes: t.pianoRollNotes.filter((n) => n.id !== noteId),
+          pianoRollNotes: nextNotes,
+          ...(t.midiNotes !== undefined || t.instrumentKind === 'keys' ? { midiNotes: nextNotes } : {}),
         });
       }),
     }));
@@ -405,6 +448,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
           ...t,
           isWip: true,
           pianoRollNotes: [],
+          ...(t.midiNotes !== undefined || t.instrumentKind === 'keys' ? { midiNotes: [] } : {}),
         });
       }),
     }));
@@ -417,15 +461,18 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
   quantizePianoRoll: (trackId, gridDivision) => {
     set((state) => ({
       tracks: state.tracks.map((t) => {
-        if (t.id !== trackId || !t.pianoRollNotes) return t;
+        const src = t.pianoRollNotes ?? t.midiNotes;
+        if (t.id !== trackId || !src) return t;
+        const nextNotes = src.map((n) => ({
+          ...n,
+          startTime: Math.round(n.startTime / gridDivision) * gridDivision,
+          duration: Math.max(gridDivision, Math.round(n.duration / gridDivision) * gridDivision),
+        }));
         return syncActiveSynthVersion({
           ...t,
           isWip: true,
-          pianoRollNotes: t.pianoRollNotes.map((n) => ({
-            ...n,
-            startTime: Math.round(n.startTime / gridDivision) * gridDivision,
-            duration: Math.max(gridDivision, Math.round(n.duration / gridDivision) * gridDivision),
-          })),
+          pianoRollNotes: nextNotes,
+          ...(t.midiNotes !== undefined || t.instrumentKind === 'keys' ? { midiNotes: nextNotes } : {}),
         });
       }),
     }));
@@ -450,6 +497,9 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
               muted: false,
               mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
               strudelCode,
+              ...(t.patternCode !== undefined || t.instrumentKind === 'pattern'
+                ? { patternCode: strudelCode }
+                : {}),
             })
           : t,
       ),

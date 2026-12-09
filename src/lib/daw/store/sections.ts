@@ -1,7 +1,10 @@
 import type { StateCreator } from 'zustand';
 import { dawEngine } from '../engine';
+import { wclapHost } from '../wclap';
 import {
   DEFAULT_FX,
+  createDefaultBus,
+  createDefaultSpatial,
   createDefaultWaveSculpt,
   isIdentityWaveSculpt,
   isMasterLocallyModified,
@@ -304,6 +307,8 @@ export const createSectionsSlice: StateCreator<DAWState, [], [], SectionsSlice> 
     const dur = state.duration > 0 ? state.duration : 60;
     const resetMixer = { volume: 1.0, pan: 0, muted: false, solo: false };
     const resetFx: DSPFxConfig = structuredClone(DEFAULT_FX);
+    const resetBus = createDefaultBus();
+    const resetSpatial = createDefaultSpatial();
     let nextMasterTrack: DAWTrack | undefined;
     const nextTracks = state.tracks.map((t) => {
       if (t.id !== 'master') return t;
@@ -319,6 +324,9 @@ export const createSectionsSlice: StateCreator<DAWState, [], [], SectionsSlice> 
         solo: false,
         mixer: resetMixer,
         fx: resetFx,
+        devices: [],
+        bus: resetBus,
+        spatial: resetSpatial,
         sculpt: createDefaultWaveSculpt(),
         clips: cleanClips,
       };
@@ -341,8 +349,12 @@ export const createSectionsSlice: StateCreator<DAWState, [], [], SectionsSlice> 
     });
     dawEngine.syncSectionEdits([]);
     if (nextMasterTrack) {
+      wclapHost.destroyTrack('master');
       dawEngine.syncTrackClips(nextMasterTrack);
       dawEngine.updateTrackFx('master', resetFx);
+      dawEngine.updateTrackDevices('master', []);
+      dawEngine.updateTrackBus('master', resetBus);
+      dawEngine.updateTrackSpatial('master', resetSpatial);
       dawEngine.updateTrackMixer('master', resetMixer);
       dawEngine.applyTrackSculpt('master');
     }
