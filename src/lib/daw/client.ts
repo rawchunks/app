@@ -1,4 +1,6 @@
 import { api } from '../api/client';
+import { sanitizeUiError } from '../api/errors';
+import { UnpaidError } from '../api/stream';
 import type { ScoreBeat, ScoreChord, ScoreSection, ScoreWord, SongScore } from './types';
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -161,7 +163,7 @@ export async function fetchSongScore(songId: string, signal?: AbortSignal): Prom
   return normalizeSongScore(raw, songId);
 }
 
-export interface StudioTurnRequest {
+export interface AssistantTurnRequest {
   songId?: string;
   prompt: string;
   bpm?: number;
@@ -177,7 +179,7 @@ export interface StudioTurnRequest {
   stream?: boolean;
 }
 
-export interface StudioTurnResult {
+export interface AssistantTurnResult {
   summary: string;
   branch?: string;
   lufsDelta?: number;
@@ -376,102 +378,6 @@ export const editingClient = {
       'Transcription failed',
     ),
 
-  unmaskDeclip: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/unmask/declip',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Declip operation failed',
-    ),
-
-  unmaskDereverb: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/unmask/dereverb',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Dereverb operation failed',
-    ),
-
-  unmaskBand: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/unmask/band',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Band unmask operation failed',
-    ),
-
-  unmaskBandwidth: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/unmask/bandwidth',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Bandwidth restoration failed',
-    ),
-
-  latentMorph: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/latent/morph',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Latent morph failed',
-    ),
-
-  latentRepaint: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/latent/repaint',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Latent repaint failed',
-    ),
-
-  latentCodes: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/latent/codes',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Latent code extraction failed',
-    ),
-
-  latentAnalysis: (body: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/editing/latent/analysis',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      },
-      'Latent analysis failed',
-    ),
-
   cancel: (jobId: string, signal?: AbortSignal) =>
     api.json<{ cancelled: boolean; jobId: string; status: string }>(
       `/api/editing/cancel/${encodeURIComponent(jobId)}`,
@@ -480,37 +386,44 @@ export const editingClient = {
     ),
 };
 
-export const studioClient = {
+export const assistantClient = {
   prompts: (roles: string[] = [], lufs?: number, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     if (roles.length > 0) query.set('roles', roles.join(','));
     if (lufs !== undefined && Number.isFinite(lufs)) query.set('lufs', String(lufs));
     const qs = query.toString();
     return api.json<{ prompts: string[] }>(
-      `/api/studio/prompts${qs ? `?${qs}` : ''}`,
+      `/api/editor/prompts${qs ? `?${qs}` : ''}`,
       { method: 'GET', ...(signal ? { signal } : {}) },
       'Failed to load producer prompts',
     );
   },
 
   turn: async (
-    payload: StudioTurnRequest,
+    payload: AssistantTurnRequest,
     options?: { signal?: AbortSignal; onEvent?: (event: Record<string, unknown>) => void },
-  ): Promise<StudioTurnResult> => {
+  ): Promise<AssistantTurnResult> => {
     if (!options?.onEvent) {
-      return api.json<StudioTurnResult>(
-        '/api/studio/turn',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...payload, stream: false }),
-          ...(options?.signal ? { signal: options.signal } : {}),
-        },
-        'Studio assistant request failed',
-      );
+      const res = await api.fetch('/api/editor/assistant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, stream: false }),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      const data = await res.json().catch((err) => {
+        console.warn('[daw-client] Failed to parse mix assistant response JSON:', err);
+        return {};
+      });
+      if (res.status === 402) {
+        throw new UnpaidError((data as { error?: string }).error || 'Payment required');
+      }
+      if (!res.ok) {
+        throw new Error((data as { error?: string }).error || 'Mix assistant request failed');
+      }
+      return data as AssistantTurnResult;
     }
 
-    const res = await api.fetch('/api/studio/turn', {
+    const res = await api.fetch('/api/editor/assistant', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -520,19 +433,30 @@ export const studioClient = {
       ...(options?.signal ? { signal: options.signal } : {}),
     });
 
+    if (res.status === 402) {
+      const err = await res.json().catch((parseErr) => {
+        console.warn('[daw-client] Failed to parse 402 stream error JSON:', parseErr);
+        return {};
+      });
+      throw new UnpaidError((err as { error?: string }).error || 'Payment required');
+    }
+
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error((err as { error?: string }).error || 'Studio assistant stream failed');
+      const err = await res.json().catch((parseErr) => {
+        console.warn('[daw-client] Failed to parse mix assistant stream error JSON:', parseErr);
+        return {};
+      });
+      throw new Error((err as { error?: string }).error || 'Mix assistant stream failed');
     }
 
     const reader = res.body?.getReader();
     if (!reader) {
-      return (await res.json()) as StudioTurnResult;
+      return (await res.json()) as AssistantTurnResult;
     }
 
     const decoder = new TextDecoder();
     let buffer = '';
-    let finalResult: StudioTurnResult = { summary: '', operations: [] };
+    let finalResult: AssistantTurnResult = { summary: '', operations: [] };
 
     while (true) {
       const { value, done } = await reader.read();
@@ -547,9 +471,11 @@ export const studioClient = {
           const parsed = JSON.parse(trimmed) as Record<string, unknown>;
           options.onEvent(parsed);
           if (parsed.type === 'done' || parsed.type === 'result') {
-            finalResult = (parsed.result ?? parsed) as StudioTurnResult;
+            finalResult = (parsed.result ?? parsed) as AssistantTurnResult;
           }
-        } catch {}
+        } catch (err) {
+          console.warn('[daw-client] Skipping unreadable mix assistant stream line:', err);
+        }
       }
     }
 
@@ -766,3 +692,50 @@ export const ipfsClient = {
       'Failed to resolve IPFS CID',
     ),
 };
+
+export interface CompanionRequest {
+  songId: string;
+  audioBase64?: string;
+  mimeType?: string;
+  prompt?: string;
+  sessionDurationSec: number;
+  selectedTrackId?: string;
+  playheadSec?: number;
+  selection?: { start: number; end: number } | null;
+  snapshot?: Record<string, unknown>;
+}
+
+export interface CompanionResponse {
+  reply: string;
+  branchId?: string;
+  actions?: Array<Record<string, unknown>>;
+  proposedDiff?: Record<string, unknown>;
+  audioBase64?: string;
+  mimeType?: string;
+}
+
+export async function runCompanionTurn(
+  payload: CompanionRequest,
+  opts?: { userAddress?: string; signal?: AbortSignal },
+): Promise<CompanionResponse> {
+  const res = await api.fetch('/api/editor/companion', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    ...(opts?.userAddress ? { userAddress: opts.userAddress } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+    body: JSON.stringify(payload),
+  });
+  let data: Record<string, unknown> | null = null;
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch (err) {
+    console.warn('[daw-client] unreadable companion response JSON:', err);
+  }
+  if (res.status === 402) {
+    throw new UnpaidError(sanitizeUiError(data?.error, 'Payment required'));
+  }
+  if (!res.ok || !data) {
+    throw new Error(sanitizeUiError(data?.error, 'Could not complete voice companion turn.'));
+  }
+  return data as unknown as CompanionResponse;
+}
