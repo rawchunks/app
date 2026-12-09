@@ -521,6 +521,153 @@ export function decodeLengthPrefixedMoqFrames(
   };
 }
 
+function resolveBaseOrigin(apiBase?: string): string {
+  const trimmed = apiBase?.trim();
+  if (trimmed && isHttpUrlString(trimmed)) {
+    return stripTrailingSlashes(trimmed);
+  }
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  if (api.baseUrl && isHttpUrlString(api.baseUrl)) {
+    return stripTrailingSlashes(api.baseUrl);
+  }
+  return 'https://api.rawchunks.space';
+}
+
+function buildWebSocketUrl(
+  rawWsUrl: string,
+  ticket: string,
+  clientId: string,
+  sinceSeq: number,
+  apiBase?: string,
+): string {
+  const baseOrigin = resolveBaseOrigin(apiBase);
+  const url = new URL(rawWsUrl, baseOrigin);
+  if (url.protocol === 'http:') url.protocol = 'ws:';
+  else if (url.protocol === 'https:') url.protocol = 'wss:';
+  if (ticket && !url.searchParams.get('ticket')) {
+    url.searchParams.set('ticket', ticket);
+  }
+  if (clientId) url.searchParams.set('clientId', clientId);
+  if (sinceSeq > 0) url.searchParams.set('since', String(sinceSeq));
+  return url.toString();
+}
+
+function sanitizeMoqSegment(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'peer';
+  let out = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '/' || ch === '\\' || ch === '*') {
+      out += '-';
+    } else {
+      out += ch;
+    }
+  }
+  return out === '.' || out === '..' ? `p-${out.length}` : out;
+}
+
+function buildMoqSessionUrl(moqUrl: string, moqNamespace: string): URL {
+  const cleanBase = stripTrailingSlashes(moqUrl.trim());
+  const cleanNs = stripLeadingSlashes(moqNamespace.trim());
+  const parsed = new URL(cleanBase);
+  const basePath = stripTrailingSlashes(parsed.pathname);
+  if (cleanNs && basePath !== `/${cleanNs}` && !basePath.endsWith(`/${cleanNs}`)) {
+    parsed.pathname = basePath ? `${basePath}/${cleanNs}` : `/${cleanNs}`;
+  }
+  // Credential is passed via `@moq/net` `tokens` so both `?jwt=` (lite-05/06) and SETUP token (lite-07) carry it.
+  parsed.searchParams.delete('jwt');
+  return parsed;
+}
+
+export function isMoqAuthRevokedError(err: unknown): boolean {
+  if (err instanceof Errors.Session) {
+    if (err.code === SessionCode.Unauthorized || err.code === SessionCode.MalformedAuthToken) {
+      return true;
+    }
+    const msg = (err.message || '').toLowerCase();
+    if (
+      msg.includes('unauthorized') ||
+      msg.includes('revoked') ||
+      msg.includes('refused') ||
+      (err.code === SessionCode.Internal && msg.includes('announce stream failed'))
+    ) {
+      return true;
+    }
+  }
+  if (err instanceof Errors.Stream) {
+    if (err.code === StreamCode.Unauthorized) {
+      return true;
+    }
+    const msg = (err.message || '').toLowerCase();
+    if (msg.includes('unauthorized') || msg.includes('revoked') || msg.includes('refused')) {
+      return true;
+    }
+  }
+  if (err instanceof Error) {
+    const msg = (err.message || '').toLowerCase();
+    if (
+      msg.includes('unauthorized') ||
+      msg.includes('announce stream failed') ||
+      msg.includes('session revoked') ||
+      msg.includes('access revoked')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isExpectedMoqStreamEnd(err: unknown): boolean {
+  if (err instanceof Errors.Stream) {
+    return (
+      err.code === StreamCode.Cancel ||
+      err.code === StreamCode.SessionClosed ||
+      err.code === StreamCode.GoingAway ||
+      err.code === StreamCode.NotFound
+    );
+  }
+  return err instanceof Errors.Session && err.code === SessionCode.Cancel;
+}
+
+function normalizeCursorPresence(raw: Record<string, unknown>, fallbackRole: RoomRole = 'editor'): RoomPresence | null {
+  const peer = String(raw.peer ?? raw.clientId ?? raw.userAddress ?? '').trim();
+  if (!peer) return null;
+  const roleRaw = raw.role;
+  const role: RoomRole = roleRaw === 'owner' || roleRaw === 'viewer' ? roleRaw : fallbackRole;
+  const userAddress = typeof raw.userAddress === 'string' ? raw.userAddress : undefined;
+  const label = String(
+    raw.label ??
+      raw.displayName ??
+      (userAddress ? `${userAddress.slice(0, 6)}…${userAddress.slice(-4)}` : peer.slice(0, 10)),
+  );
+  const playheadRaw = Number(raw.playheadSec ?? raw.cursorSec ?? 0);
+  const selectionRaw =
+    raw.selection && typeof raw.selection === 'object'
+      ? (raw.selection as { start?: unknown; end?: unknown })
+      : null;
+  const selection =
+    selectionRaw && Number.isFinite(Number(selectionRaw.start)) && Number.isFinite(Number(selectionRaw.end))
+      ? { start: Number(selectionRaw.start), end: Number(selectionRaw.end) }
+      : null;
+  return {
+    peer,
+    ...(userAddress ? { userAddress } : {}),
+    label,
+    role,
+    ...(typeof raw.color === 'string' ? { color: raw.color } : {}),
+    playheadSec: Number.isFinite(playheadRaw) ? Math.max(0, playheadRaw) : 0,
+    selectedTrackId: String(raw.selectedTrackId ?? raw.trackId ?? 'master'),
+    selection,
+    ...(typeof raw.playing === 'boolean' ? { playing: raw.playing } : {}),
+    ...(typeof raw.bpm === 'number' && Number.isFinite(raw.bpm) ? { bpm: raw.bpm } : {}),
+    updatedAt:
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
+  };
+}
+
 export interface RoomMessage {
   type: 'ops' | 'presence' | 'sync_req' | 'sync_res' | 'ack';
   peer: string;
