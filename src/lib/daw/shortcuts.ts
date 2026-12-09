@@ -30,14 +30,21 @@ export interface DawShortcutHandlers {
   onToggleSolo: () => void;
   onEditSection: () => void;
   onClearSelection: () => void;
+  onExitTool?: () => boolean;
   onToggleHelp: () => void;
+  onSplitClip?: () => void;
+  onToggleMetronome?: () => void;
+  onToggleRecord?: () => void;
+  onToggleAutomation?: () => void;
+  onCaptureAutomation?: () => void;
   hasSelection: () => boolean;
   hasClipboard: () => boolean;
 }
 
 export function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  const raw = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+  return raw.includes('mac') || raw.includes('iphone') || raw.includes('ipad') || raw.includes('ipod');
 }
 
 export function modKeyLabel(): string {
@@ -64,7 +71,8 @@ export function getDawShortcutGroups(): ShortcutGroup[] {
         { keys: `${ms}Z / ${m}Y`, label: 'Redo reverted edit' },
         { keys: `${m}X`, label: 'Cut selected segment (leaves silence hole)' },
         { keys: `${m}C`, label: 'Copy selected segment' },
-        { keys: `${m}V`, label: 'Paste segment as a layer on top' },
+        { keys: `${m}V`, label: 'Paste segment (replace at playhead)' },
+        { keys: `${ms}V`, label: 'Paste segment as an overlay layer' },
         { keys: `${m}D / Del`, label: 'Delete selected segment (leaves silence hole)' },
         { keys: `${m}A`, label: 'Select full arrangement' },
         { keys: `${m}S`, label: 'Save / commit arrangement snapshot' },
@@ -77,6 +85,8 @@ export function getDawShortcutGroups(): ShortcutGroup[] {
         { keys: 'Shift+Space', label: 'Audition selected segment' },
         { keys: '0 / Home', label: 'Return playhead to start' },
         { keys: 'L', label: 'Toggle loop playback' },
+        { keys: 'K', label: 'Toggle metronome click' },
+        { keys: 'R', label: 'Toggle live recording' },
         { keys: '← / →', label: 'Nudge playhead 1 beat (Shift = 1 bar)' },
       ],
     },
@@ -84,10 +94,12 @@ export function getDawShortcutGroups(): ShortcutGroup[] {
       title: 'SELECTION & LANES',
       items: [
         { keys: '[ / ]', label: 'Shift selection 1 beat (Shift = 1 bar)' },
+        { keys: 'S', label: 'Split clip at playhead (Shift+S = Solo)' },
+        { keys: 'A', label: 'Toggle automation lanes' },
+        { keys: 'Shift+A', label: 'Capture automation snapshot at playhead' },
         { keys: 'M', label: 'Mute / unmute focused track' },
-        { keys: 'S', label: 'Solo / unsolo focused track' },
-        { keys: 'R', label: 'Open AI Edit on selected segment' },
-        { keys: 'Esc', label: 'Clear active selection' },
+        { keys: 'Shift+R', label: 'Open AI Edit on selected segment' },
+        { keys: 'Esc', label: 'Clear selection / exit active tool' },
         { keys: `? / ${m}/`, label: 'Show / hide keyboard shortcuts' },
       ],
     },
@@ -291,6 +303,32 @@ export function dispatchDawShortcut(
     return true;
   }
 
+  if (lower === 'k' && !e.shiftKey) {
+    if (handlers.onToggleMetronome) {
+      e.preventDefault();
+      handlers.onToggleMetronome();
+      return true;
+    }
+    return false;
+  }
+
+  if (lower === 'a') {
+    if (e.shiftKey) {
+      if (handlers.onCaptureAutomation) {
+        e.preventDefault();
+        handlers.onCaptureAutomation();
+        return true;
+      }
+      return false;
+    }
+    if (handlers.onToggleAutomation) {
+      e.preventDefault();
+      handlers.onToggleAutomation();
+      return true;
+    }
+    return false;
+  }
+
   if (key === 'Home' || key === '0') {
     e.preventDefault();
     handlers.onReturnToZero();
@@ -303,13 +341,30 @@ export function dispatchDawShortcut(
     return true;
   }
 
-  if (lower === 's' && !e.shiftKey) {
+  if (lower === 's') {
     e.preventDefault();
-    handlers.onToggleSolo();
+    if (e.shiftKey || !handlers.onSplitClip) {
+      handlers.onToggleSolo();
+    } else {
+      handlers.onSplitClip();
+    }
     return true;
   }
 
-  if (lower === 'r' && !e.shiftKey) {
+  if (lower === 'r') {
+    if (e.shiftKey) {
+      if (handlers.hasSelection()) {
+        e.preventDefault();
+        handlers.onEditSection();
+        return true;
+      }
+      return false;
+    }
+    if (handlers.onToggleRecord) {
+      e.preventDefault();
+      handlers.onToggleRecord();
+      return true;
+    }
     if (handlers.hasSelection()) {
       e.preventDefault();
       handlers.onEditSection();
@@ -331,6 +386,10 @@ export function dispatchDawShortcut(
     if (handlers.hasSelection()) {
       e.preventDefault();
       handlers.onClearSelection();
+      return true;
+    }
+    if (handlers.onExitTool && handlers.onExitTool()) {
+      e.preventDefault();
       return true;
     }
     return false;
