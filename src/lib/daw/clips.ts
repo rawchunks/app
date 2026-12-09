@@ -246,6 +246,123 @@ export function removeWarpMarker(
 }
 
 /**
+ * Splits a clip cleanly at splitTimeSec into adjacent left & right clips with exact
+ * source offset adjustment, clamped fades, and partitioned warp markers.
+ */
+export function splitClipAtTime(
+  clips: readonly DAWClip[],
+  clipId: string | null,
+  splitTimeSec: number,
+): { clips: DAWClip[]; leftId: string; rightId: string } | null {
+  if (!Number.isFinite(splitTimeSec) || clips.length === 0) return null;
+
+  const targetIndex = clipId
+    ? clips.findIndex((c) => c.id === clipId)
+    : clips.findIndex(
+        (c) =>
+          splitTimeSec > c.startTime + MIN_CLIP_DUR &&
+          splitTimeSec < c.startTime + c.duration - MIN_CLIP_DUR,
+      );
+  if (targetIndex < 0) return null;
+
+  const target = clips[targetIndex];
+  const cStart = Math.max(0, target.startTime || 0);
+  const cDur = Math.max(0, target.duration || 0);
+  const cEnd = cStart + cDur;
+
+  if (splitTimeSec <= cStart + MIN_CLIP_DUR || splitTimeSec >= cEnd - MIN_CLIP_DUR) {
+    return null;
+  }
+
+  const splitAt = Number(splitTimeSec.toFixed(4));
+  const leftDur = Number((splitAt - cStart).toFixed(4));
+  const rightDur = Number((cEnd - splitAt).toFixed(4));
+  if (leftDur < MIN_CLIP_DUR || rightDur < MIN_CLIP_DUR) return null;
+
+  const baseOffset = Math.max(0, target.offset || 0);
+  const hasWarp = Boolean(target.warpMarkers && target.warpMarkers.length > 0);
+  const rightOffset = hasWarp
+    ? Number(timelineToSourceSec(target, splitAt).toFixed(4))
+    : Number((baseOffset + leftDur).toFixed(4));
+
+  const leftFades = clampClipFades(leftDur, target.fadeIn ?? 0, 0);
+  const rightFades = clampClipFades(rightDur, 0, target.fadeOut ?? 0);
+
+  const leftMarkers = hasWarp
+    ? target.warpMarkers!.filter((m) => m.timelineSec <= splitAt + 1e-6).map((m) => ({ ...m }))
+    : undefined;
+  const rightMarkers = hasWarp
+    ? target.warpMarkers!.filter((m) => m.timelineSec >= splitAt - 1e-6).map((m) => ({ ...m }))
+    : undefined;
+
+  const baseStripped = stripClipBuffer(target);
+  const leftId = nextClipId(target.id, 'SL');
+  const rightId = nextClipId(target.id, 'SR');
+
+  const leftClip: DAWClip = {
+    ...baseStripped,
+    id: leftId,
+    startTime: Number(cStart.toFixed(4)),
+    offset: Number(baseOffset.toFixed(4)),
+    duration: leftDur,
+    fadeIn: leftFades.fadeIn,
+    fadeOut: leftFades.fadeOut,
+    ...(leftMarkers ? { warpMarkers: leftMarkers } : {}),
+  };
+
+  const rightClip: DAWClip = {
+    ...baseStripped,
+    id: rightId,
+    startTime: splitAt,
+    offset: rightOffset,
+    duration: rightDur,
+    fadeIn: rightFades.fadeIn,
+    fadeOut: rightFades.fadeOut,
+    ...(rightMarkers ? { warpMarkers: rightMarkers } : {}),
+  };
+
+  const nextClips = [
+    ...clips.slice(0, targetIndex).map((c) => ({ ...c })),
+    leftClip,
+    rightClip,
+    ...clips.slice(targetIndex + 1).map((c) => ({ ...c })),
+  ].sort((a, b) => a.startTime - b.startTime);
+
+  return { clips: nextClips, leftId, rightId };
+}
+
+/**
+ * Non-destructively slips audio content inside a clip window (adjusting source offset
+ * while preserving timeline startTime and duration).
+ */
+export function slipClip(
+  clip: DAWClip,
+  deltaSec: number,
+  maxSourceDuration?: number,
+): DAWClip {
+  if (!Number.isFinite(deltaSec)) return { ...clip };
+  const currentOffset = Math.max(0, clip.offset || 0);
+  const upperBound =
+    maxSourceDuration !== undefined && Number.isFinite(maxSourceDuration) && maxSourceDuration > 0
+      ? Math.max(0, maxSourceDuration - Math.max(0, clip.duration || 0))
+      : Number.POSITIVE_INFINITY;
+  const nextOffset = Math.max(0, Math.min(upperBound, currentOffset + deltaSec));
+  const actualDelta = nextOffset - currentOffset;
+  return {
+    ...clip,
+    offset: Number(nextOffset.toFixed(4)),
+    ...(clip.warpMarkers
+      ? {
+          warpMarkers: clip.warpMarkers.map((m) => ({
+            ...m,
+            sourceSec: Math.max(0, Number((m.sourceSec + actualDelta).toFixed(4))),
+          })),
+        }
+      : {}),
+  };
+}
+
+/**
  * Non-destructively removes the timeline region [start, end] from a track's clips,
  * splitting any spanning clip into left and right pieces with adjusted source offsets
  * so a genuine silence hole remains in [start, end].
