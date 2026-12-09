@@ -363,6 +363,65 @@ export function slipClip(
 }
 
 /**
+ * Promotes a comp range [start, end] on a target TakeLane while carving that range out
+ * of all sibling take lanes on the same track so active comping ranges never conflict.
+ */
+export function promoteCompRangeAcrossLanes(
+  lanes: readonly TakeLane[],
+  targetLaneId: string,
+  range: CompRange,
+): TakeLane[] {
+  const start = Math.max(0, Math.min(range.start, range.end));
+  const end = Math.max(range.start, range.end);
+  if (end - start < EPS) return lanes.map((l) => ({ ...l, compRanges: l.compRanges.map((r) => ({ ...r })) }));
+
+  const subtractRange = (list: readonly CompRange[], cutStart: number, cutEnd: number): CompRange[] => {
+    const out: CompRange[] = [];
+    for (const item of list) {
+      if (item.end <= cutStart + EPS || item.start >= cutEnd - EPS) {
+        out.push({ ...item });
+      } else {
+        if (item.start < cutStart - EPS) out.push({ start: item.start, end: cutStart });
+        if (item.end > cutEnd + EPS) out.push({ start: cutEnd, end: item.end });
+      }
+    }
+    return out.sort((a, b) => a.start - b.start);
+  };
+
+  const mergeRanges = (list: readonly CompRange[]): CompRange[] => {
+    const sorted = list
+      .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start + EPS)
+      .map((r) => ({ start: Number(r.start.toFixed(4)), end: Number(r.end.toFixed(4)) }))
+      .sort((a, b) => a.start - b.start);
+    const merged: CompRange[] = [];
+    for (const r of sorted) {
+      const last = merged[merged.length - 1];
+      if (last && r.start <= last.end + EPS) {
+        last.end = Math.max(last.end, r.end);
+      } else {
+        merged.push({ ...r });
+      }
+    }
+    return merged;
+  };
+
+  return lanes.map((lane) => {
+    if (lane.id === targetLaneId) {
+      return {
+        ...lane,
+        clipIds: [...lane.clipIds],
+        compRanges: mergeRanges([...lane.compRanges, { start, end }]),
+      };
+    }
+    return {
+      ...lane,
+      clipIds: [...lane.clipIds],
+      compRanges: subtractRange(lane.compRanges, start, end),
+    };
+  });
+}
+
+/**
  * Non-destructively removes the timeline region [start, end] from a track's clips,
  * splitting any spanning clip into left and right pieces with adjusted source offsets
  * so a genuine silence hole remains in [start, end].
@@ -397,33 +456,190 @@ export function carveClips(clips: DAWClip[], rawStart: number, rawEnd: number): 
     if (cStart < start - EPS) {
       const leftDur = Number((start - cStart).toFixed(4));
       if (leftDur >= MIN_CLIP_DUR) {
+        const leftFades = clampClipFades(leftDur, clip.fadeIn ?? 0, 0);
+        const leftMarkers = clip.warpMarkers
+          ? clip.warpMarkers.filter((m) => m.timelineSec <= start + 1e-6).map((m) => ({ ...m }))
+          : undefined;
         next.push({
           ...stripClipBuffer(clip),
           id: nextClipId(clip.id, 'L'),
           startTime: Number(cStart.toFixed(4)),
           offset: Number(baseOffset.toFixed(4)),
           duration: leftDur,
+          fadeIn: leftFades.fadeIn,
+          fadeOut: leftFades.fadeOut,
+          ...(leftMarkers ? { warpMarkers: leftMarkers } : {}),
         });
       }
     }
 
     // Right surviving fragment after hole
     if (cEnd > end + EPS) {
-      const trimDelta = end - cStart;
       const rightDur = Number((cEnd - end).toFixed(4));
       if (rightDur >= MIN_CLIP_DUR) {
+        const hasWarp = Boolean(clip.warpMarkers && clip.warpMarkers.length > 0);
+        const rightOffset = hasWarp
+          ? Number(timelineToSourceSec(clip, end).toFixed(4))
+          : Number((baseOffset + (end - cStart)).toFixed(4));
+        const rightFades = clampClipFades(rightDur, 0, clip.fadeOut ?? 0);
+        const rightMarkers = hasWarp
+          ? clip.warpMarkers!.filter((m) => m.timelineSec >= end - 1e-6).map((m) => ({ ...m }))
+          : undefined;
         next.push({
           ...stripClipBuffer(clip),
           id: nextClipId(clip.id, 'R'),
           startTime: Number(end.toFixed(4)),
-          offset: Number((baseOffset + trimDelta).toFixed(4)),
+          offset: rightOffset,
           duration: rightDur,
+          fadeIn: rightFades.fadeIn,
+          fadeOut: rightFades.fadeOut,
+          ...(rightMarkers ? { warpMarkers: rightMarkers } : {}),
         });
       }
     }
   }
 
   return next.sort((a, b) => a.startTime - b.startTime);
+}
+
+/**
+ * Cascading folder/group razor edit: carves `[rawStart, rawEnd]` across all specified
+ * tracks cleanly, clamping fades and rebasing warp markers on every surviving fragment.
+ */
+export function carveTrackFolderClips(
+  tracks: readonly DAWTrack[],
+  trackIds: string | ReadonlySet<string> | readonly string[],
+  rawStart: number,
+  rawEnd: number,
+): DAWTrack[] {
+  const idSet = new Set<string>(
+    typeof trackIds === 'string' ? [trackIds] : Array.from(trackIds),
+  );
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const t of tracks) {
+      const parentBus = t.bus?.outBus;
+      if (parentBus && parentBus !== 'master' && idSet.has(parentBus) && !idSet.has(t.id)) {
+        idSet.add(t.id);
+        grew = true;
+      }
+    }
+  }
+  return tracks.map((t) =>
+    idSet.has(t.id) ? { ...t, clips: carveClips(t.clips, rawStart, rawEnd) } : t,
+  );
+}
+
+/**
+ * Windows & splits each take lane's pristine `sourceClips` strictly onto its active `compRanges`
+ * with equal-power boundary crossfades so overlapping full-length takes NEVER double-play.
+ */
+export function buildCompClipsFromLanes(
+  lanes: readonly TakeLane[],
+  existingClips: readonly DAWClip[],
+  crossfadeSec = 0.015,
+): { clips: DAWClip[]; lanes: TakeLane[] } {
+  const nonLaneClips = existingClips.filter((c) => !c.takeLaneId).map((c) => ({ ...c }));
+  const allActiveRanges: Array<{ laneId: string; start: number; end: number }> = [];
+  for (const lane of lanes) {
+    for (const r of lane.compRanges) {
+      const start = Math.max(0, Math.min(r.start, r.end));
+      const end = Math.max(r.start, r.end);
+      if (end - start >= MIN_CLIP_DUR) {
+        allActiveRanges.push({ laneId: lane.id, start, end });
+      }
+    }
+  }
+  const nextLanes: TakeLane[] = [];
+  const compClips: DAWClip[] = [];
+
+  for (const lane of lanes) {
+    const templates: Array<Omit<DAWClip, 'buffer'>> =
+      lane.sourceClips && lane.sourceClips.length > 0
+        ? lane.sourceClips
+        : existingClips
+            .filter((c) => c.takeLaneId === lane.id || lane.clipIds.includes(c.id))
+            .map((c) => ({ ...stripClipBuffer(c), takeLaneId: lane.id, muted: false }));
+
+    const nextLaneClipIds: string[] = [];
+
+    if (lane.compRanges.length === 0) {
+      // Keep sourceClips preserved on the lane; no audible clip emitted onto the active playback lane
+      nextLanes.push({
+        ...lane,
+        clipIds: [],
+        sourceClips: templates,
+      });
+      continue;
+    }
+
+    for (let rIdx = 0; rIdx < lane.compRanges.length; rIdx++) {
+      const range = lane.compRanges[rIdx];
+      const rStart = Math.max(0, Math.min(range.start, range.end));
+      const rEnd = Math.max(range.start, range.end);
+      if (rEnd - rStart < MIN_CLIP_DUR) continue;
+
+      const ADJACENCY_TOL = 0.02;
+      const hasLeftNeighbor = allActiveRanges.some(
+        (other) =>
+          !(other.laneId === lane.id && Math.abs(other.start - rStart) <= EPS && Math.abs(other.end - rEnd) <= EPS) &&
+          Math.abs(other.end - rStart) <= ADJACENCY_TOL,
+      );
+      const hasRightNeighbor = allActiveRanges.some(
+        (other) =>
+          !(other.laneId === lane.id && Math.abs(other.start - rStart) <= EPS && Math.abs(other.end - rEnd) <= EPS) &&
+          Math.abs(other.start - rEnd) <= ADJACENCY_TOL,
+      );
+      const halfXf = Math.max(0, Math.min(0.05, crossfadeSec * 0.5));
+      const winStart = hasLeftNeighbor ? Math.max(0, rStart - halfXf) : rStart;
+      const winEnd = hasRightNeighbor ? rEnd + halfXf : rEnd;
+
+      for (const tpl of templates) {
+        const cStart = Math.max(0, tpl.startTime || 0);
+        const cDur = Math.max(0, tpl.duration || 0);
+        const cEnd = cStart + cDur;
+        const ovStart = Math.max(winStart, cStart);
+        const ovEnd = Math.min(winEnd, cEnd);
+        const ovDur = Number((ovEnd - ovStart).toFixed(4));
+        if (ovDur < MIN_CLIP_DUR) continue;
+
+        const baseOffset = Math.max(0, tpl.offset || 0);
+        const hasWarp = Boolean(tpl.warpMarkers && tpl.warpMarkers.length > 0);
+        const nextOffset = hasWarp
+          ? Number(timelineToSourceSec(tpl, ovStart).toFixed(4))
+          : Number((baseOffset + (ovStart - cStart)).toFixed(4));
+        const fi = hasLeftNeighbor ? Math.min(crossfadeSec, ovDur * 0.45) : (tpl.fadeIn ?? 0);
+        const fo = hasRightNeighbor ? Math.min(crossfadeSec, ovDur * 0.45) : (tpl.fadeOut ?? 0);
+        const fades = clampClipFades(ovDur, fi, fo);
+        const clipId = `${lane.id}__cmp_${rIdx}_${nextLaneClipIds.length}`;
+        nextLaneClipIds.push(clipId);
+        compClips.push({
+          ...tpl,
+          id: clipId,
+          takeLaneId: lane.id,
+          muted: false,
+          startTime: Number(ovStart.toFixed(4)),
+          offset: nextOffset,
+          duration: ovDur,
+          fadeIn: fades.fadeIn,
+          fadeOut: fades.fadeOut,
+          fadeCurve: hasLeftNeighbor || hasRightNeighbor ? 'equalPower' : (tpl.fadeCurve ?? 'equalPower'),
+        });
+      }
+    }
+
+    nextLanes.push({
+      ...lane,
+      clipIds: nextLaneClipIds,
+      sourceClips: templates,
+    });
+  }
+
+  return {
+    clips: [...nonLaneClips, ...compClips].sort((a, b) => a.startTime - b.startTime),
+    lanes: nextLanes,
+  };
 }
 
 /**
