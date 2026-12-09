@@ -1,4 +1,5 @@
 import type { EqBand } from '../types';
+import { colorAlpha, readThemePalette, tokenColor } from '../theme';
 
 export const SPECTRUM_MIN_HZ = 20;
 export const SPECTRUM_MAX_HZ = 20000;
@@ -11,14 +12,71 @@ const GAUSSIAN_5 = [0.06, 0.24, 0.4, 0.24, 0.06] as const;
 export interface SpectrumState {
   peakHold: Float32Array;
   smoothed: Float32Array;
+  tilted?: Float32Array;
+  eqCurve?: Float32Array;
+  eqCurveKey?: string;
 }
 
 export function createSpectrumState(bins = 128): SpectrumState {
   const peakHold = new Float32Array(bins);
   const smoothed = new Float32Array(bins);
+  const tilted = new Float32Array(bins);
   peakHold.fill(-96);
   smoothed.fill(-96);
-  return { peakHold, smoothed };
+  tilted.fill(-96);
+  return { peakHold, smoothed, tilted };
+}
+
+// ResizeObserver-cached CSS dimensions for meter canvases (0 forced synchronous layouts/sec)
+const canvasSizeCache = new WeakMap<HTMLCanvasElement, { w: number; h: number }>();
+let sharedCanvasResizeObserver: ResizeObserver | null = null;
+
+function ensureCanvasResizeObserver(): ResizeObserver | null {
+  if (sharedCanvasResizeObserver) return sharedCanvasResizeObserver;
+  if (typeof ResizeObserver === 'undefined') return null;
+  sharedCanvasResizeObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const el = entry.target as HTMLCanvasElement;
+      const box = Array.isArray(entry.contentBoxSize) ? entry.contentBoxSize[0] : entry.contentBoxSize;
+      const w = box ? box.inlineSize : entry.contentRect.width;
+      const h = box ? box.blockSize : entry.contentRect.height;
+      if (w > 0 && h > 0) {
+        canvasSizeCache.set(el, { w, h });
+      }
+    }
+  });
+  return sharedCanvasResizeObserver;
+}
+
+function getCachedCanvasCssSize(canvas: HTMLCanvasElement, dpr: number): { cssW: number; cssH: number } {
+  let cached = canvasSizeCache.get(canvas);
+  if (!cached) {
+    const observer = ensureCanvasResizeObserver();
+    if (observer) {
+      try {
+        observer.observe(canvas);
+      } catch {}
+    }
+    const w = canvas.clientWidth || canvas.width / dpr;
+    const h = canvas.clientHeight || canvas.height / dpr;
+    if (w > 0 && h > 0) {
+      cached = { w, h };
+      canvasSizeCache.set(canvas, cached);
+    }
+  }
+  return {
+    cssW: Math.max(1, cached?.w || canvas.width / dpr || 1),
+    cssH: Math.max(1, cached?.h || canvas.height / dpr || 1),
+  };
+}
+
+function getEqCurveKey(bands: readonly EqBand[], sampleRate: number, steps: number): string {
+  let key = `${sampleRate}|${steps}`;
+  for (let i = 0; i < bands.length; i++) {
+    const b = bands[i];
+    key += `|${b.enabled ? 1 : 0},${b.type},${b.freq},${b.gainDb},${b.q}`;
+  }
+  return key;
 }
 
 export function freqToX(freqHz: number, width: number): number {
@@ -70,7 +128,15 @@ export function shapeSpectrumBins(
     }
   }
 
-  const tilted = new Float32Array(n);
+  let tilted: Float32Array;
+  if (state) {
+    if (!state.tilted || state.tilted.length !== n) {
+      state.tilted = new Float32Array(n);
+    }
+    tilted = state.tilted;
+  } else {
+    tilted = new Float32Array(n);
+  }
   const tailFloor = lastActiveIdx > 0 ? rawBins[lastActiveIdx] : -90;
 
   for (let i = 0; i < n; i++) {
@@ -168,6 +234,37 @@ export function evaluateBandResponseDb(band: EqBand, freqHz: number, sampleRate 
     a0 = 1 + alpha;
     a1 = -2 * cosW0;
     a2 = 1 - alpha;
+  } else if (band.type === 'notch') {
+    b0 = 1;
+    b1 = -2 * cosW0;
+    b2 = 1;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (band.type === 'bandpass') {
+    // Constant 0 dB peak gain RBJ bandpass
+    b0 = alpha;
+    b1 = 0;
+    b2 = -alpha;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (band.type === 'tilt') {
+    if (Math.abs(band.gainDb) < 1e-4) return 0;
+    // Complementary RBJ lowshelf(-gain/2) + highshelf(+gain/2) pivoting cleanly at f0 (0 dB @ f0)
+    const halfGain = band.gainDb * 0.5;
+    const tiltQ = Math.max(0.35, Math.min(2.0, band.q || 0.5));
+    const lowDb = evaluateBandResponseDb(
+      { ...band, type: 'lowshelf', gainDb: -halfGain, q: tiltQ },
+      freqHz,
+      fs,
+    );
+    const highDb = evaluateBandResponseDb(
+      { ...band, type: 'highshelf', gainDb: halfGain, q: tiltQ },
+      freqHz,
+      fs,
+    );
+    return lowDb + highDb;
   }
 
   const w = (2 * Math.PI * Math.max(10, Math.min(fs * 0.49, freqHz))) / fs;
@@ -227,8 +324,34 @@ export function pointerToEqBand(
   };
 }
 
-const BAND_COLORS = ['#00ff41', '#00ccff', '#ffaa00', '#ff00a0', '#38bdf8', '#c084fc', '#facc15', '#fb7185'] as const;
+const BAND_TOKENS = [
+  '--primary',
+  '--accent',
+  '--amber',
+  '--secondary',
+  '--stem-backing-vocals',
+  '--violet',
+  '--stem-brass',
+  '--stem-strings',
+] as const;
 const FREQ_GRID = [30, 60, 120, 200, 500, 1000, 2500, 5000, 10000, 16000] as const;
+
+function resolveBandColors(palette: ReturnType<typeof readThemePalette>): readonly string[] {
+  const fallbackList = [
+    palette.primary,
+    palette.accent,
+    palette.amber,
+    palette.secondary,
+    palette.accent,
+    palette.violet,
+    palette.amber,
+    palette.danger,
+  ];
+  return BAND_TOKENS.map((tok, idx) => {
+    const resolved = tokenColor(tok);
+    return resolved.startsWith('var(') ? fallbackList[idx] : resolved;
+  });
+}
 
 export interface SpectrumEqRenderOptions {
   fftBins: Float32Array;
@@ -245,46 +368,64 @@ export function renderSpectrumEq(canvas: HTMLCanvasElement, opts: SpectrumEqRend
   if (!ctx) return;
 
   const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
-  const cssW = Math.max(1, canvas.clientWidth || canvas.width / dpr);
-  const cssH = Math.max(1, canvas.clientHeight || canvas.height / dpr);
+  const { cssW, cssH } = getCachedCanvasCssSize(canvas, dpr);
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
   }
 
+  const palette = readThemePalette();
+  const bandColors = resolveBandColors(palette);
+
   ctx.save();
   ctx.scale(dpr, dpr);
-  ctx.fillStyle = '#070a0b';
+  ctx.fillStyle = palette.surface0;
   ctx.fillRect(0, 0, cssW, cssH);
 
   // dB grid lines (+12, +6, 0, -6, -12)
   ctx.font = '10px "Courier New", monospace';
   for (const db of [12, 6, 0, -6, -12]) {
     const y = dbToY(db, cssH);
-    ctx.strokeStyle = db === 0 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.06)';
+    ctx.strokeStyle = db === 0 ? colorAlpha(palette.ink, 0.16) : colorAlpha(palette.ink, 0.06);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(cssW, y);
     ctx.stroke();
     if (!opts.compact) {
-      ctx.fillStyle = 'rgba(212,212,212,0.55)';
+      ctx.fillStyle = colorAlpha(palette.inkDim, 0.55);
       ctx.fillText(db > 0 ? `+${db}` : String(db), 4, Math.max(10, Math.min(cssH - 3, y - 2)));
     }
   }
 
   // Frequency grid lines
+  const narrowTicks = Boolean(opts.compact) && cssW < 150;
+  const showMidHighTick = !opts.compact || cssW >= 180;
+  ctx.font = narrowTicks ? '9px "Courier New", monospace' : '10px "Courier New", monospace';
+  let lastTickRight = -999;
   for (const hz of FREQ_GRID) {
     const x = freqToX(hz, cssW);
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.strokeStyle = colorAlpha(palette.ink, 0.06);
     ctx.beginPath();
     ctx.moveTo(x, 0);
     ctx.lineTo(x, cssH);
     ctx.stroke();
-    if (!opts.compact || hz === 60 || hz === 200 || hz === 1000 || hz === 2500 || hz === 10000) {
+    const isTickTarget =
+      !opts.compact ||
+      hz === 60 ||
+      hz === 200 ||
+      hz === 1000 ||
+      (showMidHighTick && hz === 2500) ||
+      hz === 10000;
+    if (isTickTarget) {
       const label = hz >= 1000 ? `${hz / 1000}k` : String(hz);
-      ctx.fillStyle = 'rgba(180,180,180,0.6)';
-      ctx.fillText(label, Math.max(2, Math.min(cssW - 22, x - 8)), cssH - 4);
+      const textW = ctx.measureText(label).width;
+      const tx = Math.max(2, Math.min(cssW - textW - 2, x - textW * 0.5));
+      if (tx >= lastTickRight + 3) {
+        ctx.fillStyle = colorAlpha(palette.inkSec, 0.65);
+        ctx.fillText(label, tx, cssH - 4);
+        lastTickRight = tx + textW;
+      }
     }
   }
 
@@ -295,8 +436,8 @@ export function renderSpectrumEq(canvas: HTMLCanvasElement, opts: SpectrumEqRend
     const mapSpecY = (db: number) => dbToY(db, cssH, -84, 6);
 
     const grad = ctx.createLinearGradient(0, 0, 0, cssH);
-    grad.addColorStop(0, 'rgba(0, 204, 255, 0.42)');
-    grad.addColorStop(1, 'rgba(0, 204, 255, 0.04)');
+    grad.addColorStop(0, colorAlpha(palette.accent, 0.42));
+    grad.addColorStop(1, colorAlpha(palette.accent, 0.04));
 
     ctx.beginPath();
     ctx.moveTo(0, cssH);
@@ -318,7 +459,7 @@ export function renderSpectrumEq(canvas: HTMLCanvasElement, opts: SpectrumEqRend
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = 'rgba(0, 204, 255, 0.85)';
+    ctx.strokeStyle = colorAlpha(palette.accent, 0.85);
     ctx.lineWidth = 1.25;
     ctx.stroke();
 
@@ -330,24 +471,41 @@ export function renderSpectrumEq(canvas: HTMLCanvasElement, opts: SpectrumEqRend
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = 'rgba(255, 170, 0, 0.55)';
+    ctx.strokeStyle = colorAlpha(palette.amber, 0.55);
     ctx.lineWidth = 1;
     ctx.stroke();
   }
 
-  // Interactive EQ Response Curve
+  // Interactive EQ Response Curve (cached across frames until EQ bands, sampleRate, or width change)
   if (!opts.bypassed && opts.bands.length > 0) {
     const steps = Math.max(64, Math.min(256, Math.round(cssW / 2)));
+    const sr = opts.sampleRate ?? 48000;
+    const curveKey = getEqCurveKey(opts.bands, sr, steps);
+    let curve: Float32Array;
+    if (opts.state && opts.state.eqCurve && opts.state.eqCurveKey === curveKey && opts.state.eqCurve.length === steps + 1) {
+      curve = opts.state.eqCurve;
+    } else {
+      curve =
+        opts.state?.eqCurve && opts.state.eqCurve.length === steps + 1
+          ? opts.state.eqCurve
+          : new Float32Array(steps + 1);
+      for (let s = 0; s <= steps; s++) {
+        const freq = SPECTRUM_MIN_HZ * Math.pow(SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ, s / steps);
+        curve[s] = evaluateEqResponseDb(opts.bands, freq, sr);
+      }
+      if (opts.state) {
+        opts.state.eqCurve = curve;
+        opts.state.eqCurveKey = curveKey;
+      }
+    }
     ctx.beginPath();
     for (let s = 0; s <= steps; s++) {
       const x = (s / steps) * cssW;
-      const freq = xToFreq(x, cssW);
-      const db = evaluateEqResponseDb(opts.bands, freq, opts.sampleRate ?? 48000);
-      const y = dbToY(db, cssH);
+      const y = dbToY(curve[s], cssH);
       if (s === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = '#00ff41';
+    ctx.strokeStyle = palette.primary;
     ctx.lineWidth = 2;
     ctx.stroke();
 
@@ -356,18 +514,18 @@ export function renderSpectrumEq(canvas: HTMLCanvasElement, opts: SpectrumEqRend
       const band = opts.bands[i];
       const bx = freqToX(band.freq, cssW);
       const by = dbToY(band.gainDb, cssH);
-      const color = BAND_COLORS[i % BAND_COLORS.length];
+      const color = bandColors[i % bandColors.length];
       const isSelected = opts.activeBandId === band.id;
 
       ctx.beginPath();
       ctx.arc(bx, by, isSelected ? 7 : 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#070a0b';
+      ctx.fillStyle = palette.surface0;
       ctx.fill();
       ctx.lineWidth = isSelected ? 2.5 : 2;
-      ctx.strokeStyle = band.enabled ? color : '#555555';
+      ctx.strokeStyle = band.enabled ? color : palette.inkMuted;
       ctx.stroke();
 
-      ctx.fillStyle = band.enabled ? color : '#777777';
+      ctx.fillStyle = band.enabled ? color : palette.inkSec;
       ctx.fillText(band.label || String(i + 1), Math.max(4, Math.min(cssW - 28, bx - 10)), Math.max(12, by - 9));
     }
   }
@@ -387,16 +545,18 @@ export function renderStereoBars(canvas: HTMLCanvasElement, opts: StereoBarsOpti
   if (!ctx) return;
 
   const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
-  const cssW = Math.max(1, canvas.clientWidth || canvas.width / dpr);
-  const cssH = Math.max(1, canvas.clientHeight || canvas.height / dpr);
+  const { cssW, cssH } = getCachedCanvasCssSize(canvas, dpr);
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
   }
 
+  const palette = readThemePalette();
+  const inactiveSeg = colorAlpha(palette.ink, 0.06);
+
   ctx.save();
   ctx.scale(dpr, dpr);
-  ctx.fillStyle = '#070a0b';
+  ctx.fillStyle = palette.surface0;
   ctx.fillRect(0, 0, cssW, cssH);
 
   const segs = Math.max(10, opts.segments ?? 24);
@@ -423,12 +583,12 @@ export function renderStereoBars(canvas: HTMLCanvasElement, opts: StereoBarsOpti
       const ratio = s / segs;
       const active = s < activeSegs;
       ctx.fillStyle = !active
-        ? 'rgba(255,255,255,0.06)'
+        ? inactiveSeg
         : ratio > 0.88
-          ? '#ff2a6d'
+          ? palette.danger
           : ratio > 0.7
-            ? '#ffaa00'
-            : '#00ff41';
+            ? palette.amber
+            : palette.primary;
       ctx.fillRect(bx, y, barW, segH);
     }
   }
@@ -439,12 +599,12 @@ export function renderStereoBars(canvas: HTMLCanvasElement, opts: StereoBarsOpti
   const grActive = Math.round(grNorm * segs);
   for (let s = 0; s < segs; s++) {
     const y = pad + s * (segH + 2);
-    ctx.fillStyle = s < grActive ? '#ffaa00' : 'rgba(255,255,255,0.06)';
+    ctx.fillStyle = s < grActive ? palette.amber : inactiveSeg;
     ctx.fillRect(grX, y, barW, segH);
   }
 
   ctx.font = '10px "Courier New", monospace';
-  ctx.fillStyle = '#949494';
+  ctx.fillStyle = palette.inkMuted;
   for (let i = 0; i < 3; i++) {
     ctx.fillText(labels[i], pad + i * (barW + gap) + 1, cssH - 3);
   }
@@ -457,8 +617,7 @@ export function renderPhaseStrip(canvas: HTMLCanvasElement, phase: number): void
   if (!ctx) return;
 
   const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
-  const cssW = Math.max(1, canvas.clientWidth || canvas.width / dpr);
-  const cssH = Math.max(1, canvas.clientHeight || canvas.height / dpr);
+  const { cssW, cssH } = getCachedCanvasCssSize(canvas, dpr);
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
@@ -468,20 +627,238 @@ export function renderPhaseStrip(canvas: HTMLCanvasElement, phase: number): void
   const midX = cssW * 0.5;
   const targetX = ((clamped + 1) * 0.5) * cssW;
 
+  const palette = readThemePalette();
+
   ctx.save();
   ctx.scale(dpr, dpr);
-  ctx.fillStyle = '#0d0d0d';
+  ctx.fillStyle = palette.surface1;
   ctx.fillRect(0, 0, cssW, cssH);
 
   // Center tick
-  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.fillStyle = colorAlpha(palette.ink, 0.25);
   ctx.fillRect(midX - 0.5, 0, 1, cssH);
 
   // Active correlation fill from center
-  ctx.fillStyle = clamped >= 0.25 ? '#00ff41' : clamped >= 0 ? '#ffaa00' : '#ff2a6d';
+  ctx.fillStyle = clamped >= 0.25 ? palette.primary : clamped >= 0 ? palette.amber : palette.danger;
   const left = Math.min(midX, targetX);
   const w = Math.max(2, Math.abs(targetX - midX));
   ctx.fillRect(left, 2, w, Math.max(2, cssH - 4));
+
+  ctx.restore();
+}
+
+export interface GoniometerState {
+  /** Ring buffer of recent stereo XY pairs (length = maxPoints * 2, interleaved [L, R]). */
+  trail: Float32Array;
+  head: number;
+  count: number;
+  smoothedCorrelation: number;
+}
+
+export function createGoniometerState(maxPoints = 192): GoniometerState {
+  const safeMax = Math.max(32, Math.min(1024, Math.round(maxPoints)));
+  return {
+    trail: new Float32Array(safeMax * 2),
+    head: 0,
+    count: 0,
+    smoothedCorrelation: 1,
+  };
+}
+
+export interface GoniometerRenderOptions {
+  /** Interleaved stereo sample pairs [L0, R0, L1, R1, ...] in -1..+1 (e.g. 32 XY pairs from DSP telemetry). */
+  xyPairs?: Float32Array | readonly number[];
+  /** Stereo phase correlation in [-1, +1]. */
+  correlation: number;
+  /** Loudness Range (EBU R128 LRA) in LU (0..20+). */
+  lra: number;
+  /** Optional persistent phosphor trail state across frames. */
+  state?: GoniometerState;
+  /** Optional compact layout flag (auto-detected when canvas width < 140px). */
+  compact?: boolean;
+}
+
+/**
+ * Renders a studio Goniometer XY Lissajous stereo field vectorscope + Stereo Correlation bar (-1..+1)
+ * + EBU R128 Loudness Range (LRA) readout bar with zero forced layout reads.
+ */
+export function renderGoniometer(canvas: HTMLCanvasElement, opts: GoniometerRenderOptions): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+  const { cssW, cssH } = getCachedCanvasCssSize(canvas, dpr);
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+
+  const corr = Math.max(-1, Math.min(1, Number.isFinite(opts.correlation) ? opts.correlation : 0));
+  const lra = Math.max(0, Math.min(30, Number.isFinite(opts.lra) ? opts.lra : 0));
+  const compact = Boolean(opts.compact || cssW < 140 || cssH < 96);
+
+  // Update persistent phosphor trail state when provided
+  const pairs = opts.xyPairs;
+  if (opts.state) {
+    opts.state.smoothedCorrelation =
+      opts.state.count === 0 ? corr : opts.state.smoothedCorrelation * 0.72 + corr * 0.28;
+    if (pairs && pairs.length >= 2) {
+      const cap = opts.state.trail.length >> 1;
+      const incoming = pairs.length >> 1;
+      for (let i = 0; i < incoming; i++) {
+        const l = Number(pairs[i * 2]) || 0;
+        const r = Number(pairs[i * 2 + 1]) || 0;
+        const idx = opts.state.head * 2;
+        opts.state.trail[idx] = Math.max(-1.2, Math.min(1.2, l));
+        opts.state.trail[idx + 1] = Math.max(-1.2, Math.min(1.2, r));
+        opts.state.head = (opts.state.head + 1) % cap;
+        if (opts.state.count < cap) opts.state.count += 1;
+      }
+    }
+  }
+
+  const effCorr = opts.state ? opts.state.smoothedCorrelation : corr;
+  const footerH = compact ? 24 : 30;
+  const pad = 6;
+  const scopeW = Math.max(24, cssW - pad * 2);
+  const scopeH = Math.max(24, cssH - footerH - pad * 2);
+  const cx = pad + scopeW * 0.5;
+  const cy = pad + scopeH * 0.5;
+  const radius = Math.max(10, Math.min(scopeW, scopeH) * 0.46);
+
+  const palette = readThemePalette();
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = palette.surface0;
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  // Polar graticule (outer circle + inner 50% ring + M/S & L/R ±45° guides)
+  ctx.strokeStyle = colorAlpha(palette.ink, 0.1);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = colorAlpha(palette.ink, 0.05);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.5, 0, Math.PI * 2);
+  ctx.moveTo(cx, cy - radius);
+  ctx.lineTo(cx, cy + radius);
+  ctx.moveTo(cx - radius, cy);
+  ctx.lineTo(cx + radius, cy);
+  const diag = radius * Math.SQRT1_2;
+  ctx.moveTo(cx - diag, cy - diag);
+  ctx.lineTo(cx + diag, cy + diag);
+  ctx.moveTo(cx + diag, cy - diag);
+  ctx.lineTo(cx - diag, cy + diag);
+  ctx.stroke();
+
+  // Axis labels (L, R, M, S) with guaranteed non-clipping bounds
+  ctx.font = compact ? '600 8px "Courier New", monospace' : '600 9px "Courier New", monospace';
+  ctx.fillStyle = colorAlpha(palette.inkDim, 0.65);
+  ctx.textAlign = 'center';
+  ctx.fillText('M', cx, Math.max(9, cy - radius - 2));
+  ctx.fillText('L', Math.max(8, cx - diag - 5), Math.max(10, cy - diag + 2));
+  ctx.fillText('R', Math.min(cssW - 8, cx + diag + 5), Math.max(10, cy - diag + 2));
+  if (!compact) {
+    ctx.fillText('S', Math.min(cssW - 8, cx + radius + 7), cy + 3);
+  }
+
+  // Plot rotated 45° Mid/Side Lissajous cloud (X = Side = (R-L)/√2 so Left maps to -X and Right to +X, Y = -Mid = -(L+R)/√2)
+  const plotPointCount = opts.state ? opts.state.count : pairs ? pairs.length >> 1 : 0;
+  if (plotPointCount > 0) {
+    const cap = opts.state ? opts.state.trail.length >> 1 : plotPointCount;
+    const startIdx = opts.state ? (opts.state.head - opts.state.count + cap) % cap : 0;
+
+    // Connected vector trace for crisp shape continuity
+    ctx.beginPath();
+    for (let i = 0; i < plotPointCount; i++) {
+      let l = 0;
+      let r = 0;
+      if (opts.state) {
+        const idx = ((startIdx + i) % cap) * 2;
+        l = opts.state.trail[idx];
+        r = opts.state.trail[idx + 1];
+      } else if (pairs) {
+        l = Number(pairs[i * 2]) || 0;
+        r = Number(pairs[i * 2 + 1]) || 0;
+      }
+      const side = (r - l) * Math.SQRT1_2;
+      const mid = (l + r) * Math.SQRT1_2;
+      const px = cx + Math.max(-1, Math.min(1, side)) * radius;
+      const py = cy - Math.max(-1, Math.min(1, mid)) * radius;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = effCorr < 0 ? colorAlpha(palette.danger, 0.55) : colorAlpha(palette.accent, 0.42);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Phosphor intensity dots (newer points brighter)
+    for (let i = 0; i < plotPointCount; i++) {
+      let l = 0;
+      let r = 0;
+      if (opts.state) {
+        const idx = ((startIdx + i) % cap) * 2;
+        l = opts.state.trail[idx];
+        r = opts.state.trail[idx + 1];
+      } else if (pairs) {
+        l = Number(pairs[i * 2]) || 0;
+        r = Number(pairs[i * 2 + 1]) || 0;
+      }
+      const age = (i + 1) / plotPointCount;
+      const side = (r - l) * Math.SQRT1_2;
+      const mid = (l + r) * Math.SQRT1_2;
+      const px = cx + Math.max(-1, Math.min(1, side)) * radius;
+      const py = cy - Math.max(-1, Math.min(1, mid)) * radius;
+      ctx.fillStyle =
+        effCorr < 0
+          ? colorAlpha(palette.danger, 0.25 + age * 0.7)
+          : colorAlpha(palette.primary, 0.2 + age * 0.78);
+      ctx.fillRect(px - 1, py - 1, 2, 2);
+    }
+  }
+
+  // Footer Row 1: Stereo Correlation Bar (-1 .. 0 .. +1)
+  const corrBarY = cssH - footerH + 2;
+  const corrBarH = compact ? 6 : 8;
+  const corrBarX = pad;
+  const corrBarW = Math.max(20, cssW - pad * 2);
+
+  ctx.fillStyle = palette.surface2;
+  ctx.fillRect(corrBarX, corrBarY, corrBarW, corrBarH);
+  const corrMidX = corrBarX + corrBarW * 0.5;
+  const corrValX = corrBarX + ((effCorr + 1) * 0.5) * corrBarW;
+  ctx.fillStyle = colorAlpha(palette.ink, 0.28);
+  ctx.fillRect(corrMidX - 0.5, corrBarY, 1, corrBarH);
+
+  const corrColor = effCorr >= 0.25 ? palette.primary : effCorr >= 0 ? palette.amber : palette.danger;
+  ctx.fillStyle = corrColor;
+  ctx.fillRect(
+    Math.min(corrMidX, corrValX),
+    corrBarY + 1,
+    Math.max(2, Math.abs(corrValX - corrMidX)),
+    Math.max(2, corrBarH - 2),
+  );
+
+  // Footer Row 2: Correlation numeric (+ LRA badge when canvas is wide enough to avoid text collision)
+  const textY = cssH - 4;
+  ctx.font = compact ? '600 9px "Courier New", monospace' : '600 10px "Courier New", monospace';
+  ctx.fillStyle = corrColor;
+  const corrLabel = `${effCorr >= 0 ? '+' : ''}${effCorr.toFixed(2)}`;
+  if (cssW < 110) {
+    ctx.textAlign = 'center';
+    ctx.fillText(corrLabel, cssW * 0.5, textY);
+  } else {
+    ctx.textAlign = 'left';
+    ctx.fillText(compact ? corrLabel : `CORR ${corrLabel}`, pad, textY);
+
+    const lraText = compact ? `${lra.toFixed(1)}LU` : `LRA ${lra.toFixed(1)}LU`;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = lra > 14 ? palette.amber : palette.accent;
+    ctx.fillText(lraText, cssW - pad, textY);
+  }
 
   ctx.restore();
 }

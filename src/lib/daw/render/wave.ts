@@ -1,7 +1,23 @@
-import type { AutomationLane, SpectralMode } from '../types';
+import type {
+  AutomationLane,
+  ClipGainPoint,
+  FadeCurve,
+  SpectralMode,
+  WarpMarker,
+} from '../types';
+import { evaluateFadeGain } from '../clips';
+import { automationNormToDb } from '../host';
+import { colorAlpha, readThemePalette } from '../theme';
+import {
+  clearSpectrograms,
+  getSpectrogram,
+  renderSpectrogramCanvas2D,
+  requestSpectrogram,
+  type SpectrogramData,
+} from './gl';
 
 export const PYRAMID_LOD_BINS = [64, 256, 1024, 4096] as const;
-export const MAX_PYRAMID_CACHE_ENTRIES = 8;
+export const MAX_PYRAMID_CACHE_ENTRIES = 16;
 
 export interface WaveLod {
   bins: number;
@@ -17,10 +33,29 @@ export interface WavePyramid {
   id: string;
   duration: number;
   stereo: boolean;
+  sampleRate?: number;
+  spectrogram?: SpectrogramData;
   lods: Map<number, WaveLod>;
 }
 
 const pyramidCache = new Map<string, WavePyramid>();
+let activeWebGpuSpectrogramRenderers = 0;
+
+/**
+ * Ref-counted tracker indicating whether at least one live WebGPU compute-STFT
+ * renderer is active, so CPU worker STFT does not eagerly run or clobber GPU storage textures.
+ */
+export function registerWebGpuSpectrogram(active: boolean): void {
+  activeWebGpuSpectrogramRenderers = Math.max(0, activeWebGpuSpectrogramRenderers + (active ? 1 : -1));
+}
+
+export function isWebGpuSpectrogramActive(): boolean {
+  return activeWebGpuSpectrogramRenderers > 0;
+}
+
+export function resetWebGpuSpectrogramState(): void {
+  activeWebGpuSpectrogramRenderers = 0;
+}
 
 function downsampleChannel(samples: Float32Array, bins: number): { mins: Float32Array; maxs: Float32Array; rms: Float32Array } {
   const count = Math.max(1, bins);
@@ -94,11 +129,17 @@ function downsampleFromPeaks(
   return { mins, maxs, rms };
 }
 
+export interface BuildWavePyramidOptions {
+  skipCpuStft?: boolean;
+}
+
 export function buildWavePyramid(
   id: string,
   left: Float32Array,
   right?: Float32Array,
   duration = 0,
+  sampleRate = 48000,
+  opts?: BuildWavePyramidOptions,
 ): WavePyramid {
   const lods = new Map<number, WaveLod>();
   const topBins = PYRAMID_LOD_BINS[PYRAMID_LOD_BINS.length - 1];
@@ -125,12 +166,29 @@ export function buildWavePyramid(
     });
   }
 
+  const existingSpec = getSpectrogram(id);
   const pyramid: WavePyramid = {
     id,
     duration,
     stereo: Boolean(topR),
+    sampleRate,
+    ...(existingSpec ? { spectrogram: existingSpec } : {}),
     lods,
   };
+
+  // Compute log-frequency STFT spectrogram off the main thread only when WebGPU compute STFT is not active
+  const skipCpuStft = opts?.skipCpuStft ?? isWebGpuSpectrogramActive();
+  if (!existingSpec && !skipCpuStft && left.length >= 64) {
+    void requestSpectrogram(id, left, sampleRate, { frames: 256, bins: 128, fftSize: 512, duration })
+      .then((spec) => {
+        if (!isWebGpuSpectrogramActive()) {
+          pyramid.spectrogram = spec;
+        }
+      })
+      .catch((err) => {
+        console.warn('[wave] Spectrogram worker computation failed:', err);
+      });
+  }
 
   pyramidCache.delete(id);
   while (pyramidCache.size >= MAX_PYRAMID_CACHE_ENTRIES) {
@@ -184,6 +242,7 @@ export function getWavePyramidCacheSize(): number {
 
 export function clearWavePyramids(): void {
   pyramidCache.clear();
+  clearSpectrograms();
 }
 
 export function selectWaveLod(pyramid: WavePyramid, pixelWidth: number, visibleFraction = 1): WaveLod {
@@ -206,6 +265,7 @@ export interface CompositeStemLayer {
 
 export interface WaveRenderOptions {
   pyramid?: WavePyramid | null;
+  spectrogram?: SpectrogramData | null;
   compositeStems?: CompositeStemLayer[];
   duration: number;
   viewStart?: number;
@@ -219,6 +279,15 @@ export interface WaveRenderOptions {
   selection?: { start: number; end: number } | null;
   automationLane?: AutomationLane | null;
   showAutomationLabels?: boolean;
+  fadeIn?: number;
+  fadeOut?: number;
+  fadeCurve?: FadeCurve;
+  fadeInShape?: number;
+  fadeInBend?: number;
+  fadeOutShape?: number;
+  fadeOutBend?: number;
+  gainEnvelope?: readonly ClipGainPoint[];
+  warpMarkers?: readonly WarpMarker[];
 }
 
 export function supportsWebGpu(): boolean {
@@ -253,7 +322,7 @@ function drawChannelWave(
   ctx.globalAlpha = alpha;
 
   // Center baseline
-  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.strokeStyle = colorAlpha(readThemePalette().ink, 0.08);
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, midY);
@@ -332,8 +401,9 @@ export function drawAutomationOverlay(
   };
   const timeToX = (t: number) => ((t - viewStart) / span) * width;
 
+  const palette = readThemePalette();
   ctx.save();
-  ctx.strokeStyle = '#ffaa00';
+  ctx.strokeStyle = palette.amber;
   ctx.lineWidth = 2;
   ctx.beginPath();
 
@@ -376,8 +446,8 @@ export function drawAutomationOverlay(
     const x = timeToX(pt.time);
     if (x < -12 || x > width + 12) continue;
     const y = valToY(pt.value);
-    ctx.fillStyle = '#0a0a0a';
-    ctx.strokeStyle = '#ffaa00';
+    ctx.fillStyle = palette.surface0;
+    ctx.strokeStyle = palette.amber;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(x, y, 4, 0, Math.PI * 2);
@@ -385,17 +455,18 @@ export function drawAutomationOverlay(
     ctx.stroke();
 
     if (showLabels) {
-      const db = (pt.value + (lane.trimOffset || 0) - 0.5) * 24;
-      const label = `${db >= 0 ? '+' : ''}${db.toFixed(1)}dB`;
+      const eff = Math.max(0, Math.min(1, pt.value + (lane.trimOffset || 0)));
+      const db = automationNormToDb(eff);
+      const label = Number.isFinite(db) ? `${db >= 0 ? '+' : ''}${db.toFixed(1)}dB` : '-∞dB';
       const tw = ctx.measureText(label).width + 8;
       const lx = Math.max(2, Math.min(width - tw - 2, x - tw * 0.5));
       const ly = Math.max(14, y - 10);
-      ctx.fillStyle = 'rgba(10, 10, 10, 0.85)';
+      ctx.fillStyle = colorAlpha(palette.surface0, 0.85);
       ctx.fillRect(lx, ly - 10, tw, 13);
-      ctx.strokeStyle = 'rgba(255, 170, 0, 0.6)';
+      ctx.strokeStyle = colorAlpha(palette.amber, 0.6);
       ctx.lineWidth = 1;
       ctx.strokeRect(lx, ly - 10, tw, 13);
-      ctx.fillStyle = '#ffd066';
+      ctx.fillStyle = palette.amber;
       ctx.fillText(label, lx + 4, ly);
     }
   }
@@ -432,8 +503,9 @@ export function renderWave(canvas: HTMLCanvasElement, opts: WaveRenderOptions): 
   const endFrac = Math.max(startFrac + 0.0001, Math.min(1, viewEnd / dur));
   const visibleFrac = endFrac - startFrac;
 
-  const primaryColor = opts.color || '#00ff41';
-  const rmsColor = opts.rmsColor || 'rgba(190, 255, 220, 0.72)';
+  const palette = readThemePalette();
+  const primaryColor = opts.color || palette.primary;
+  const rmsColor = opts.rmsColor || colorAlpha(palette.mint, 0.72);
 
   if (opts.compositeStems && opts.compositeStems.length > 0) {
     for (const stem of opts.compositeStems) {
@@ -459,20 +531,27 @@ export function renderWave(canvas: HTMLCanvasElement, opts: WaveRenderOptions): 
     const splitStereo = opts.stereoSplit !== false && Boolean(lod.minsR && lod.maxsR && lod.rmsR);
 
     if (opts.spectralMode === 'spec' || opts.spectralMode === 'blend') {
-      const grad = ctx.createLinearGradient(0, cssH, 0, 0);
-      grad.addColorStop(0, 'rgba(0, 80, 120, 0.25)');
-      grad.addColorStop(0.5, 'rgba(0, 204, 255, 0.22)');
-      grad.addColorStop(1, 'rgba(0, 255, 65, 0.18)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, cssW, cssH);
+      const spec = opts.spectrogram ?? opts.pyramid.spectrogram ?? getSpectrogram(opts.pyramid.id);
+      if (spec) {
+        opts.pyramid.spectrogram = spec;
+        renderSpectrogramCanvas2D(
+          ctx,
+          spec,
+          cssW,
+          cssH,
+          startFrac,
+          endFrac,
+          opts.spectralMode === 'spec' ? 0.96 : 0.72,
+        );
+      }
     }
 
-    const waveAlpha = opts.spectralMode === 'spec' ? 0.35 : 0.92;
-    if (splitStereo) {
+    const waveAlpha = opts.spectralMode === 'spec' ? 0.24 : opts.spectralMode === 'blend' ? 0.78 : 0.92;
+    if (splitStereo && opts.spectralMode !== 'spec') {
       const half = cssH * 0.5;
       drawChannelWave(ctx, lod.minsL, lod.maxsL, lod.rmsL, cssW, 0, half, startFrac, endFrac, primaryColor, rmsColor, waveAlpha);
       drawChannelWave(ctx, lod.minsR!, lod.maxsR!, lod.rmsR!, cssW, half, half, startFrac, endFrac, primaryColor, rmsColor, waveAlpha);
-      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.fillStyle = colorAlpha(palette.ink, 0.45);
       ctx.font = '10px "Courier New", monospace';
       ctx.fillText('L', 6, 12);
       ctx.fillText('R', 6, half + 12);
@@ -481,14 +560,143 @@ export function renderWave(canvas: HTMLCanvasElement, opts: WaveRenderOptions): 
     }
   }
 
+  // Clip Fade-In / Fade-Out curve overlays (with full S-curve shape + bend parity)
+  const spanSec = Math.max(0.001, viewEnd - viewStart);
+  if ((opts.fadeIn && opts.fadeIn > 0.005) || (opts.fadeOut && opts.fadeOut > 0.005)) {
+    const curve = opts.fadeCurve ?? 'equalPower';
+    const fiShape = opts.fadeInShape ?? 0;
+    const fiBend = opts.fadeInBend ?? 0;
+    const foShape = opts.fadeOutShape ?? 0;
+    const foBend = opts.fadeOutBend ?? 0;
+    ctx.save();
+    if (opts.fadeIn && opts.fadeIn > 0.005) {
+      const fiEnd = Math.min(dur, opts.fadeIn);
+      if (fiEnd > viewStart && 0 < viewEnd) {
+        const x0 = ((0 - viewStart) / spanSec) * cssW;
+        const x1 = ((fiEnd - viewStart) / spanSec) * cssW;
+        const steps = Math.max(12, Math.min(48, Math.round(Math.abs(x1 - x0) / 3)));
+        ctx.fillStyle = colorAlpha(palette.surface0, 0.55);
+        ctx.beginPath();
+        ctx.moveTo(x0, 0);
+        for (let i = 0; i <= steps; i++) {
+          const frac = i / steps;
+          const x = x0 + frac * (x1 - x0);
+          const gain = evaluateFadeGain(frac, curve, false, fiShape, fiBend);
+          ctx.lineTo(x, (1 - gain) * cssH);
+        }
+        ctx.lineTo(x1, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = colorAlpha(palette.primary, 0.85);
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (let i = 0; i <= steps; i++) {
+          const frac = i / steps;
+          const x = x0 + frac * (x1 - x0);
+          const gain = evaluateFadeGain(frac, curve, false, fiShape, fiBend);
+          const y = (1 - gain) * cssH;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
+    if (opts.fadeOut && opts.fadeOut > 0.005) {
+      const foStart = Math.max(0, dur - opts.fadeOut);
+      if (dur > viewStart && foStart < viewEnd) {
+        const x0 = ((foStart - viewStart) / spanSec) * cssW;
+        const x1 = ((dur - viewStart) / spanSec) * cssW;
+        const steps = Math.max(12, Math.min(48, Math.round(Math.abs(x1 - x0) / 3)));
+        ctx.fillStyle = colorAlpha(palette.surface0, 0.55);
+        ctx.beginPath();
+        ctx.moveTo(x0, 0);
+        for (let i = 0; i <= steps; i++) {
+          const frac = i / steps;
+          const x = x0 + frac * (x1 - x0);
+          const gain = evaluateFadeGain(frac, curve, true, foShape, foBend);
+          ctx.lineTo(x, (1 - gain) * cssH);
+        }
+        ctx.lineTo(x1, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = colorAlpha(palette.primary, 0.85);
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (let i = 0; i <= steps; i++) {
+          const frac = i / steps;
+          const x = x0 + frac * (x1 - x0);
+          const gain = evaluateFadeGain(frac, curve, true, foShape, foBend);
+          const y = (1 - gain) * cssH;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  // Per-clip Gain Envelope overlay (-24 dB .. +12 dB mapped cleanly over clip height)
+  if (opts.gainEnvelope && opts.gainEnvelope.length > 0) {
+    const pts = [...opts.gainEnvelope].sort((a, b) => a.relSec - b.relSec);
+    ctx.save();
+    ctx.strokeStyle = colorAlpha(palette.accent, 0.9);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    pts.forEach((pt, idx) => {
+      const x = ((pt.relSec - viewStart) / spanSec) * cssW;
+      const normDb = Math.max(0, Math.min(1, (pt.gainDb + 24) / 36));
+      const y = (1 - normDb) * (cssH - 8) + 4;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = palette.accent;
+    for (const pt of pts) {
+      const x = ((pt.relSec - viewStart) / spanSec) * cssW;
+      if (x < -6 || x > cssW + 6) continue;
+      const normDb = Math.max(0, Math.min(1, (pt.gainDb + 24) / 36));
+      const y = (1 - normDb) * (cssH - 8) + 4;
+      ctx.beginPath();
+      ctx.arc(x, y, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Warp marker pins
+  if (opts.warpMarkers && opts.warpMarkers.length > 0) {
+    ctx.save();
+    for (const marker of opts.warpMarkers) {
+      const mx = ((marker.timelineSec - viewStart) / spanSec) * cssW;
+      if (mx < -6 || mx > cssW + 6) continue;
+      ctx.strokeStyle = colorAlpha(palette.amber, 0.75);
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.moveTo(mx, 8);
+      ctx.lineTo(mx, cssH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = palette.amber;
+      ctx.beginPath();
+      ctx.moveTo(mx - 4, 0);
+      ctx.lineTo(mx + 4, 0);
+      ctx.lineTo(mx, 7);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
   // Selection overlay
   if (opts.selection && opts.selection.end > opts.selection.start) {
     const span = Math.max(0.001, viewEnd - viewStart);
     const sx = ((opts.selection.start - viewStart) / span) * cssW;
     const ex = ((opts.selection.end - viewStart) / span) * cssW;
-    ctx.fillStyle = 'rgba(0, 204, 255, 0.14)';
+    ctx.fillStyle = colorAlpha(palette.accent, 0.14);
     ctx.fillRect(sx, 0, Math.max(1, ex - sx), cssH);
-    ctx.strokeStyle = 'rgba(0, 204, 255, 0.8)';
+    ctx.strokeStyle = colorAlpha(palette.accent, 0.8);
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(sx, 0);
@@ -516,7 +724,7 @@ export function renderWave(canvas: HTMLCanvasElement, opts: WaveRenderOptions): 
     const span = Math.max(0.001, viewEnd - viewStart);
     const px = ((opts.playhead - viewStart) / span) * cssW;
     if (px >= 0 && px <= cssW) {
-      ctx.strokeStyle = '#00ff41';
+      ctx.strokeStyle = palette.primary;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(px, 0);
