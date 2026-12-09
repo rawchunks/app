@@ -1049,3 +1049,271 @@ export function matchResultToDevices(result: MatchResult): Device[] {
     },
   ];
 }
+
+// 13-dimensional bounded optimization vector:
+// [0..7] eqBands[0..7].gainDb, [8] comp.thresholdDb, [9] comp.ratio,
+// [10] saturator.drive, [11] limiter.gainDb, [12] stereoWidth
+function paramsToVec(p: MatchChainParams): number[] {
+  return [
+    ...p.eqBands.map((b) => b.gainDb),
+    p.comp.thresholdDb,
+    p.comp.ratio,
+    p.saturator.drive,
+    p.limiter.gainDb,
+    p.stereoWidth,
+  ];
+}
+
+function vecToParams(vec: readonly number[], template: MatchChainParams): MatchChainParams {
+  return clampMatchParams({
+    eqBands: template.eqBands.map((b, i) => ({ ...b, gainDb: vec[i] ?? b.gainDb })),
+    comp: {
+      ...template.comp,
+      thresholdDb: vec[8] ?? template.comp.thresholdDb,
+      ratio: vec[9] ?? template.comp.ratio,
+    },
+    saturator: {
+      ...template.saturator,
+      drive: vec[10] ?? template.saturator.drive,
+    },
+    limiter: {
+      ...template.limiter,
+      gainDb: vec[11] ?? template.limiter.gainDb,
+    },
+    stereoWidth: vec[12] ?? template.stereoWidth,
+  });
+}
+
+function computeResidualDirection(
+  current: MatchMetrics,
+  reference: MatchMetrics,
+): number[] {
+  const dir = new Array<number>(13).fill(0);
+
+  // Relative LTAS residuals projected onto the 8 EQ bands
+  const deltas = LTAS_31_CENTERS_HZ.map((_, i) => (reference.ltas31Db[i] ?? -96) - (current.ltas31Db[i] ?? -96));
+  let midSum = 0;
+  let midCnt = 0;
+  for (let i = 5; i <= 28; i++) {
+    if ((current.ltas31Db[i] ?? -96) > -82 || (reference.ltas31Db[i] ?? -96) > -82) {
+      midSum += deltas[i];
+      midCnt++;
+    }
+  }
+  const meanOff = midCnt > 0 ? midSum / midCnt : 0;
+
+  EQ8_BAND_SPECS.forEach((spec, bIdx) => {
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < LTAS_31_CENTERS_HZ.length; i++) {
+      const fc = LTAS_31_CENTERS_HZ[i];
+      if (fc >= spec.rangeHz[0] && fc <= spec.rangeHz[1]) {
+        sum += deltas[i] - meanOff;
+        count++;
+      }
+    }
+    dir[bIdx] = count > 0 ? clamp(sum / count, -4.0, 4.0) : 0;
+  });
+
+  // Crest residual -> comp threshold & ratio + saturator drive
+  const crestErr = current.crestDb - reference.crestDb; // >0 means too dynamic
+  dir[8] = clamp(-crestErr * 1.1, -6, 6);
+  dir[9] = clamp(crestErr * 0.35, -1.5, 1.5);
+  dir[10] = clamp(crestErr * 0.04, -0.15, 0.15);
+
+  // LUFS residual -> limiter drive gain
+  const lufsErr = reference.lufsI - current.lufsI;
+  dir[11] = clamp(lufsErr * 0.85, -5.0, 5.0);
+
+  // Stereo width residual -> M/S width
+  const widthErr = reference.msWidth - current.msWidth;
+  dir[12] = clamp(widthErr * 0.65, -0.3, 0.3);
+
+  return dir;
+}
+
+/**
+ * Runs the two-stage `$0` Reference-to-DSP-Chain Matcher:
+ * - Stage 1: Analytical seed from 31-band LTAS, BS.1770-4 LUFS, crest, and M/S stereo width.
+ * - Stage 2: Bounded Powell / Nelder-Mead refinement (25–40 bounded evaluations) against the
+ *   supplied `evaluator` (real `engine.wasm` bounce in `worker/bounce.ts` or pure-DSP fallback).
+ */
+export async function runReferenceMatch(params: {
+  userLeft: Float32Array;
+  userRight: Float32Array;
+  refLeft: Float32Array;
+  refRight: Float32Array;
+  sampleRate: number;
+  options?: MatchOptions;
+  evaluator?: ChainEvaluator;
+  backend?: 'wasm' | 'dsp';
+}): Promise<MatchResult> {
+  const t0 = nowMs();
+  const sr = Math.max(8000, Math.round(params.sampleRate) || 48000);
+  const windowSec = params.options?.analysisWindowSec ?? 3.0;
+  const maxEvals = Math.round(clamp(params.options?.maxEvaluations ?? 32, 25, 40));
+
+  const userWin = extractActiveExcerpt(params.userLeft, params.userRight, sr, windowSec);
+  const refWin = extractActiveExcerpt(params.refLeft, params.refRight, sr, windowSec);
+
+  const beforeMetrics = analyzeReferenceMetrics(userWin.left, userWin.right, sr);
+  const refMetrics = analyzeReferenceMetrics(refWin.left, refWin.right, sr);
+  const beforeLoss = computePerceptualLoss(beforeMetrics, refMetrics, undefined, params.options?.weights);
+
+  const evaluator: ChainEvaluator =
+    params.evaluator ??
+    ((cand) => evaluateChainPureDsp(userWin.left, userWin.right, sr, cand).metrics);
+  const backend: 'wasm' | 'dsp' = params.backend ?? (params.evaluator ? 'wasm' : 'dsp');
+
+  const seed = computeAnalyticalSeed(beforeMetrics, refMetrics, params.options);
+
+  let evalCount = 0;
+  let bestParams = seed;
+  let bestMetrics = beforeMetrics;
+  let bestLoss = Number.POSITIVE_INFINITY;
+
+  const evalCandidate = async (
+    cand: MatchChainParams,
+  ): Promise<{ params: MatchChainParams; metrics: MatchMetrics; loss: number }> => {
+    const safe = clampMatchParams(cand);
+    const metrics = await evaluator(safe);
+    const loss = computePerceptualLoss(metrics, refMetrics, safe, params.options?.weights);
+    evalCount += 1;
+    if (loss < bestLoss) {
+      bestLoss = loss;
+      bestParams = safe;
+      bestMetrics = metrics;
+    }
+    return { params: safe, metrics, loss };
+  };
+
+  // Eval 1: Analytical seed
+  let current = await evalCandidate(seed);
+
+  // Stage 2A: Residual-coupled Powell conjugate line search (~12 evals)
+  const powellSteps = [0.65, 0.45, 0.35, 0.25];
+  for (let pass = 0; pass < powellSteps.length && evalCount < maxEvals - 12; pass++) {
+    const dir = computeResidualDirection(bestMetrics, refMetrics);
+    const baseVec = paramsToVec(bestParams);
+    const alpha = powellSteps[pass];
+
+    // Full coupled move
+    const fullVec = baseVec.map((v, i) => v + dir[i] * alpha);
+    const fullEval = await evalCandidate(vecToParams(fullVec, bestParams));
+
+    // Decoupled EQ-only move and Dynamics/Width-only move (Powell block directions)
+    if (evalCount < maxEvals - 10) {
+      const eqOnly = paramsToVec(bestParams).map((v, i) => (i < 8 ? v + dir[i] * alpha : v));
+      await evalCandidate(vecToParams(eqOnly, bestParams));
+    }
+    if (evalCount < maxEvals - 10) {
+      const dynOnly = paramsToVec(bestParams).map((v, i) => (i >= 8 ? v + dir[i] * alpha : v));
+      await evalCandidate(vecToParams(dynOnly, bestParams));
+    }
+
+    // Backtracking half-step if full move overshot
+    if (fullEval.loss >= current.loss && evalCount < maxEvals - 10) {
+      const halfVec = baseVec.map((v, i) => v + dir[i] * (alpha * 0.4));
+      await evalCandidate(vecToParams(halfVec, bestParams));
+    }
+    current = { params: bestParams, metrics: bestMetrics, loss: bestLoss };
+  }
+
+  // Stage 2B: Bounded Nelder-Mead Simplex over top-5 active error dimensions
+  // Dimensions selected dynamically from current residual magnitude
+  const resDir = computeResidualDirection(bestMetrics, refMetrics);
+  const dimScale = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.5, 0.6, 0.08, 1.5, 0.12];
+  const rankedDims = resDir
+    .map((r, idx) => ({ idx, score: Math.abs(r) / Math.max(1e-4, dimScale[idx]) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5)
+    .map((d) => d.idx);
+
+  const subDim = rankedDims.length;
+  interface SimplexVertex {
+    x: number[];
+    loss: number;
+  }
+
+  const bestFullVec = paramsToVec(bestParams);
+  const evalSub = async (x: number[]): Promise<SimplexVertex> => {
+    const full = bestFullVec.slice();
+    for (let j = 0; j < subDim; j++) {
+      full[rankedDims[j]] = x[j];
+    }
+    const res = await evalCandidate(vecToParams(full, bestParams));
+    const snapped = paramsToVec(res.params);
+    return { x: rankedDims.map((d) => snapped[d]), loss: res.loss };
+  };
+
+  const simplex: SimplexVertex[] = [{ x: rankedDims.map((d) => bestFullVec[d]), loss: bestLoss }];
+  for (let j = 0; j < subDim && evalCount < maxEvals; j++) {
+    const dimIdx = rankedDims[j];
+    const x = rankedDims.map((d) => bestFullVec[d]);
+    const sign = resDir[dimIdx] >= 0 ? 1 : -1;
+    x[j] += sign * dimScale[dimIdx] * 0.45;
+    simplex.push(await evalSub(x));
+  }
+
+  while (evalCount < maxEvals && simplex.length >= 3) {
+    simplex.sort((a, b) => a.loss - b.loss);
+    const n = simplex.length;
+    const worst = simplex[n - 1];
+    const secondWorst = simplex[n - 2];
+    const best = simplex[0];
+
+    // Centroid of all vertices except worst
+    const centroid = new Array<number>(subDim).fill(0);
+    for (let i = 0; i < n - 1; i++) {
+      for (let j = 0; j < subDim; j++) centroid[j] += simplex[i].x[j];
+    }
+    for (let j = 0; j < subDim; j++) centroid[j] /= n - 1;
+
+    // Reflection
+    const reflectedX = centroid.map((c, j) => c + 1.0 * (c - worst.x[j]));
+    const reflected = await evalSub(reflectedX);
+
+    if (reflected.loss < best.loss && evalCount < maxEvals) {
+      // Expansion
+      const expandedX = centroid.map((c, j) => c + 2.0 * (reflected.x[j] - c));
+      const expanded = await evalSub(expandedX);
+      simplex[n - 1] = expanded.loss < reflected.loss ? expanded : reflected;
+    } else if (reflected.loss < secondWorst.loss) {
+      simplex[n - 1] = reflected;
+    } else if (evalCount < maxEvals) {
+      // Contraction
+      const contractedX = centroid.map((c, j) => c + 0.5 * (worst.x[j] - c));
+      const contracted = await evalSub(contractedX);
+      if (contracted.loss < worst.loss) {
+        simplex[n - 1] = contracted;
+      } else {
+        // Shrink worst half-way toward best
+        const shrinkX = best.x.map((b, j) => b + 0.5 * (worst.x[j] - b));
+        if (evalCount < maxEvals) {
+          simplex[n - 1] = await evalSub(shrinkX);
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  const abCompensationDb = round2(clamp(beforeMetrics.lufsI - bestMetrics.lufsI, -18, 18));
+  const elapsedMs = Math.max(1, Math.round(nowMs() - t0));
+
+  return {
+    eqBands: bestParams.eqBands,
+    comp: bestParams.comp,
+    saturator: bestParams.saturator,
+    limiter: bestParams.limiter,
+    stereoWidth: bestParams.stereoWidth,
+    abCompensationDb,
+    beforeMetrics,
+    afterMetrics: bestMetrics,
+    beforeLoss,
+    afterLoss: bestLoss,
+    iterations: evalCount,
+    elapsedMs,
+    backend,
+  };
+}
