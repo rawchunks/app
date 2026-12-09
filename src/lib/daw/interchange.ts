@@ -1,16 +1,45 @@
 /**
- * Zero-Handcuff Multi-Format Audio & Project Interchange Exporter
- * Supports:
- *  - WAV 16-bit (TPDF dither), 24-bit PCM, 32-bit IEEE float
- *  - Real lossless LPC+Rice FLAC (`encodeFlacLossless` via Rust `flacenc` WASM)
- *  - Real playable MP3 (`encodeMp3Real` via SIMD LAME WASM)
- *  - DAWproject v0.12 ZIP/XML archive (with IEEE CRC-32)
- *  - Standard MIDI File Format 1 (.mid)
- *  - MusicXML 4.0 (.musicxml)
+ * Zero-Handcuff Multi-Format Audio & Project Interchange (`interchange.ts`)
+ * - WAV 16/24/32f, lossless FLAC, clean-room MP3, and Stems ZIP bundles
+ * - Bidirectional DAWproject v0.12.0 ZIP/XML import & export (DEFLATE method=8 + STORED read, tracks, clips, embedded WAV audio,
+ *   MIDI notes + MPE slide/pitch, 8-band EQ, devices, spatial az/el/dist + orbit keyframes, tempo, markers)
+ * - Upgraded SMF1 `.mid` export & multi-track import (16-voice GM drum map + MPE CC74/bend/pressure)
+ * - Multi-measure MusicXML 4.0 export & import (proper measure bar splits, key/time sigs, chords, rests, barline ties)
+ * - IAMF v2.0.0 / OAR v1.0 Spatial Scene Builder (matching `backend/export/iamf.ts`) & `MediaCapabilities` probe
  */
 
-import { parseStrudelPattern } from './strudel/parse';
-import type { DAWTrack, SongScore } from './types';
+import { resolveLaneToken, tokenColor } from './theme';
+import { encodeWav } from '../audio/decode';
+import { SHARP_NOTES } from '../audio/theory';
+import { GM_DRUM_KIT, parseStrudelPattern, resolveDrumSound } from './strudel/parse';
+import { bytesToBase64, decodeOrb1Chunk, decodeRcstState, base64ToBytes, RCST_CHUNKS } from './wclap';
+import {
+  DEFAULT_FX,
+  createDefaultDevice,
+  type AutomationLane,
+  type DAWClip,
+  type DAWTrack,
+  type Device,
+  type DeviceKind,
+  type EqBand,
+  type OrbitKeyframe,
+  type PianoRollNote,
+  type SongScore,
+  type Spatial,
+} from './types';
+import type { DitherShape } from './encode';
+import type { BounceWorkerResponse, WorkerAdmBwfObject } from './worker/bounce';
+import { callBounceWorker } from './worker/pool';
+
+export { encodeWav, exportWavBlob, type WavBitDepth } from '../audio/decode';
+export {
+  encodeFlacLossless,
+  encodeMp3Real,
+  encodeWavOffThread,
+  encodeWavBlobOffThread,
+  type DitherShape,
+  type FlacEncodeResult,
+} from './encode';
 export { encodeFlacLossless, encodeMp3Real, type FlacEncodeResult } from './encode';
 
 export type WavBitDepth = 16 | 24 | 32;
@@ -92,7 +121,7 @@ export function exportWavBlob(
   return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
 }
 
-// ---------- Pure-TS Uncompressed ZIP Writer (IEEE CRC-32) for DAWproject v0.12 ----------
+// ---------- Pure-TS RFC 1951 DEFLATE ZIP Writer (method=8) & Reader (STORED + DEFLATE, IEEE CRC-32) ----------
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -114,7 +143,215 @@ function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function buildZipArchive(files: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+function reverseBits(val: number, bits: number): number {
+  let out = 0;
+  for (let i = 0; i < bits; i++) {
+    out = (out << 1) | ((val >>> i) & 1);
+  }
+  return out;
+}
+
+const FIXED_LIT_CODE = new Uint16Array(288);
+const FIXED_LIT_BITS = new Uint8Array(288);
+const FIXED_DIST_CODE = new Uint8Array(30);
+for (let s = 0; s <= 143; s++) {
+  FIXED_LIT_CODE[s] = reverseBits(0x30 + s, 8);
+  FIXED_LIT_BITS[s] = 8;
+}
+for (let s = 144; s <= 255; s++) {
+  FIXED_LIT_CODE[s] = reverseBits(0x190 + (s - 144), 9);
+  FIXED_LIT_BITS[s] = 9;
+}
+for (let s = 256; s <= 279; s++) {
+  FIXED_LIT_CODE[s] = reverseBits(s - 256, 7);
+  FIXED_LIT_BITS[s] = 7;
+}
+for (let s = 280; s <= 287; s++) {
+  FIXED_LIT_CODE[s] = reverseBits(0xc0 + (s - 280), 8);
+  FIXED_LIT_BITS[s] = 8;
+}
+for (let d = 0; d < 30; d++) {
+  FIXED_DIST_CODE[d] = reverseBits(d, 5);
+}
+
+const LEN_BASE = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+  35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const LEN_EXTRA = [
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+  3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+  257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+  8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA = [
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+  7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+
+function deflateStoredBlocks(input: Uint8Array): Uint8Array {
+  const n = input.byteLength;
+  if (n === 0) {
+    return new Uint8Array([0x01, 0x00, 0x00, 0xff, 0xff]);
+  }
+  const blockCount = Math.ceil(n / 65535);
+  const out = new Uint8Array(n + blockCount * 5);
+  let inPos = 0;
+  let outPos = 0;
+  while (inPos < n) {
+    const chunkLen = Math.min(65535, n - inPos);
+    const isFinal = inPos + chunkLen >= n ? 1 : 0;
+    const nlen = (~chunkLen) & 0xffff;
+    out[outPos++] = isFinal;
+    out[outPos++] = chunkLen & 0xff;
+    out[outPos++] = (chunkLen >>> 8) & 0xff;
+    out[outPos++] = nlen & 0xff;
+    out[outPos++] = (nlen >>> 8) & 0xff;
+    out.set(input.subarray(inPos, inPos + chunkLen), outPos);
+    inPos += chunkLen;
+    outPos += chunkLen;
+  }
+  return out;
+}
+
+/**
+ * Pure-TypeScript synchronous RFC 1951 raw DEFLATE compressor (LZ77 hash-chain + fixed Huffman codes,
+ * with RFC 1951 stored-block framing when input is incompressible).
+ */
+export function deflateRawBytes(input: Uint8Array): Uint8Array {
+  const n = input.byteLength;
+  if (n === 0) {
+    return new Uint8Array([0x03, 0x00]);
+  }
+  const storedSize = n + Math.ceil(n / 65535) * 5;
+  let out = new Uint8Array(Math.max(64, n + 32));
+  let outPos = 0;
+  let bitBuf = 0;
+  let bitCount = 0;
+
+  const ensureCap = (extra: number) => {
+    if (outPos + extra <= out.byteLength) return;
+    const grown = new Uint8Array(Math.max(out.byteLength * 2, outPos + extra + 64));
+    grown.set(out.subarray(0, outPos));
+    out = grown;
+  };
+  const writeBits = (val: number, bits: number) => {
+    bitBuf |= (val & ((1 << bits) - 1)) << bitCount;
+    bitCount += bits;
+    ensureCap(4);
+    while (bitCount >= 8) {
+      out[outPos++] = bitBuf & 0xff;
+      bitBuf >>>= 8;
+      bitCount -= 8;
+    }
+  };
+
+  // BFINAL=1, BTYPE=01 (fixed Huffman) -> 0b011
+  writeBits(0x03, 3);
+
+  const HASH_BITS = 15;
+  const HASH_SIZE = 1 << HASH_BITS;
+  const HASH_MASK = HASH_SIZE - 1;
+  const WIN_SIZE = 32768;
+  const WIN_MASK = WIN_SIZE - 1;
+  const MAX_CHAIN = 32;
+  const head = new Int32Array(HASH_SIZE).fill(-1);
+  const prev = new Int32Array(WIN_SIZE).fill(-1);
+
+  const hashAt = (idx: number): number =>
+    (((input[idx] << 10) ^ (input[idx + 1] << 5) ^ input[idx + 2]) & HASH_MASK);
+
+  const insertHash = (idx: number): number => {
+    if (idx + 2 >= n) return -1;
+    const h = hashAt(idx);
+    const prevIdx = head[h];
+    prev[idx & WIN_MASK] = prevIdx;
+    head[h] = idx;
+    return prevIdx;
+  };
+
+  let pos = 0;
+  while (pos < n) {
+    let bestLen = 0;
+    let bestDist = 0;
+    const maxLen = Math.min(258, n - pos);
+
+    if (maxLen >= 3) {
+      let cand = insertHash(pos);
+      let chain = 0;
+      const minPos = Math.max(0, pos - WIN_SIZE);
+      while (cand >= minPos && chain < MAX_CHAIN) {
+        if (
+          input[cand + bestLen] === input[pos + bestLen] &&
+          input[cand] === input[pos] &&
+          input[cand + 1] === input[pos + 1] &&
+          input[cand + 2] === input[pos + 2]
+        ) {
+          let len = 3;
+          while (len < maxLen && input[cand + len] === input[pos + len]) {
+            len++;
+          }
+          if (len > bestLen) {
+            bestLen = len;
+            bestDist = pos - cand;
+            if (bestLen >= maxLen) break;
+          }
+        }
+        const nextCand = prev[cand & WIN_MASK];
+        if (nextCand >= cand) break;
+        cand = nextCand;
+        chain++;
+      }
+    }
+
+    if (bestLen >= 3) {
+      let lenIdx = 28;
+      if (bestLen < 258) {
+        lenIdx = 0;
+        while (lenIdx < 27 && LEN_BASE[lenIdx + 1] <= bestLen) lenIdx++;
+      }
+      const lenSym = 257 + lenIdx;
+      writeBits(FIXED_LIT_CODE[lenSym], FIXED_LIT_BITS[lenSym]);
+      if (LEN_EXTRA[lenIdx] > 0) {
+        writeBits(bestLen - LEN_BASE[lenIdx], LEN_EXTRA[lenIdx]);
+      }
+
+      let distIdx = 0;
+      while (distIdx < 29 && DIST_BASE[distIdx + 1] <= bestDist) distIdx++;
+      writeBits(FIXED_DIST_CODE[distIdx], 5);
+      if (DIST_EXTRA[distIdx] > 0) {
+        writeBits(bestDist - DIST_BASE[distIdx], DIST_EXTRA[distIdx]);
+      }
+
+      const end = pos + bestLen;
+      for (let k = pos + 1; k < end; k++) {
+        insertHash(k);
+      }
+      pos = end;
+    } else {
+      const lit = input[pos];
+      writeBits(FIXED_LIT_CODE[lit], FIXED_LIT_BITS[lit]);
+      pos++;
+    }
+  }
+
+  // End-of-block symbol (256)
+  writeBits(FIXED_LIT_CODE[256], FIXED_LIT_BITS[256]);
+  if (bitCount > 0) {
+    ensureCap(1);
+    out[outPos++] = bitBuf & 0xff;
+  }
+
+  if (outPos >= storedSize) {
+    return deflateStoredBlocks(input);
+  }
+  return out.subarray(0, outPos);
+}
+
+function buildZipArchive(files: Array<{ name: string; data: Uint8Array }>): Uint8Array {
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
@@ -123,35 +360,39 @@ export function buildZipArchive(files: Array<{ name: string; data: Uint8Array }>
   for (const file of files) {
     const nameBytes = encoder.encode(file.name);
     const sum = crc32(file.data);
-    const size = file.data.byteLength;
+    const uncompSize = file.data.byteLength;
+    const compressed = deflateRawBytes(file.data);
+    const compSize = compressed.byteLength;
+    const method = 8; // RFC 1951 DEFLATE
 
     const local = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(local.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0, true);
-    lv.setUint16(8, 0, true); // stored
+    lv.setUint16(8, method, true);
     lv.setUint32(14, sum, true);
-    lv.setUint32(18, size, true);
-    lv.setUint32(22, size, true);
+    lv.setUint32(18, compSize, true);
+    lv.setUint32(22, uncompSize, true);
     lv.setUint16(26, nameBytes.length, true);
     local.set(nameBytes, 30);
-    localParts.push(local, file.data);
+    localParts.push(local, compressed);
 
     const central = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(central.buffer);
     cv.setUint32(0, 0x02014b50, true);
     cv.setUint16(4, 20, true);
     cv.setUint16(6, 20, true);
+    cv.setUint16(10, method, true);
     cv.setUint32(16, sum, true);
-    cv.setUint32(20, size, true);
-    cv.setUint32(24, size, true);
+    cv.setUint32(20, compSize, true);
+    cv.setUint32(24, uncompSize, true);
     cv.setUint16(28, nameBytes.length, true);
     cv.setUint32(42, offset, true);
     central.set(nameBytes, 46);
     centralParts.push(central);
 
-    offset += local.byteLength + size;
+    offset += local.byteLength + compSize;
   }
 
   const centralSize = centralParts.reduce((s, c) => s + c.byteLength, 0);
@@ -171,6 +412,119 @@ export function buildZipArchive(files: Array<{ name: string; data: Uint8Array }>
     p += part.byteLength;
   }
   return out;
+}
+
+async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('Compressed archive decompression is unavailable in this environment');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+  const copy = new Uint8Array(compressed.byteLength);
+  copy.set(compressed);
+
+  const writePromise = (async () => {
+    try {
+      await writer.write(copy);
+      await writer.close();
+    } catch (err) {
+      await writer.abort(err).catch((abortErr) => {
+        console.warn('[interchange] inflate writer abort failed:', abortErr);
+      });
+      throw err;
+    }
+  })();
+
+  const readPromise = (async () => {
+    const chunks: Uint8Array[] = [];
+    let totalLen = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        totalLen += value.byteLength;
+      }
+    }
+    const out = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  })();
+
+  const [, out] = await Promise.all([writePromise, readPromise]);
+  return out;
+}
+
+export async function readZipArchive(input: Uint8Array | ArrayBuffer): Promise<Map<string, Uint8Array>> {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder();
+  const files = new Map<string, Uint8Array>();
+
+  // Locate End of Central Directory (0x06054b50)
+  let eocdOffset = -1;
+  const minPos = Math.max(0, bytes.byteLength - 65557);
+  for (let i = bytes.byteLength - 22; i >= minPos; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('Archive is invalid or corrupted');
+  }
+
+  const entryCount = dv.getUint16(eocdOffset + 10, true);
+  const centralOffset = dv.getUint32(eocdOffset + 16, true);
+  let pos = centralOffset;
+
+  for (let idx = 0; idx < entryCount && pos + 46 <= bytes.byteLength; idx++) {
+    if (dv.getUint32(pos, true) !== 0x02014b50) break;
+    const method = dv.getUint16(pos + 10, true);
+    const expectedCrc = dv.getUint32(pos + 16, true);
+    const compSize = dv.getUint32(pos + 20, true);
+    const uncompSize = dv.getUint32(pos + 24, true);
+    const nameLen = dv.getUint16(pos + 28, true);
+    const extraLen = dv.getUint16(pos + 30, true);
+    const commentLen = dv.getUint16(pos + 32, true);
+    const localOffset = dv.getUint32(pos + 42, true);
+    const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (name.endsWith('/')) continue;
+    if (localOffset + 30 > bytes.byteLength) continue;
+    if (dv.getUint32(localOffset, true) !== 0x04034b50) continue;
+    const localNameLen = dv.getUint16(localOffset + 26, true);
+    const localExtraLen = dv.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > bytes.byteLength) {
+      throw new Error(`Archive entry "${name}" is truncated`);
+    }
+
+    let data: Uint8Array;
+    if (method === 0) {
+      data = bytes.slice(dataStart, dataStart + compSize);
+    } else if (method === 8) {
+      data = await inflateRawBytes(bytes.subarray(dataStart, dataStart + compSize));
+    } else {
+      throw new Error(`Unsupported compression method (${method}) for archive entry "${name}"`);
+    }
+
+    if (uncompSize > 0 && data.byteLength !== uncompSize) {
+      throw new Error(`Archive entry "${name}" size mismatch`);
+    }
+    if (crc32(data) !== expectedCrc) {
+      throw new Error(`Archive entry "${name}" failed checksum verification`);
+    }
+    files.set(name, data);
+  }
+
+  return files;
 }
 
 function escapeXml(value: string): string {
