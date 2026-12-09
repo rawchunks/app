@@ -1213,7 +1213,7 @@ export async function importDawProject(
   };
 }
 
-// ---------- Standard MIDI File Format 1 (.mid) Exporter ----------
+// ---------- Standard MIDI File Format 1 (.mid) Exporter & Multi-Track Decoder ----------
 
 function writeVlq(value: number): number[] {
   let v = Math.max(0, Math.floor(value));
@@ -1232,15 +1232,25 @@ const NOTE_NAME_TO_MIDI_BASE: Record<string, number> = {
 };
 
 function pitchStringToMidi(pitch: string): number {
-  const m = pitch.trim().toUpperCase().match(/^([A-G][#B]?)(-?\d)$/);
-  if (!m) return 60;
-  const semi = NOTE_NAME_TO_MIDI_BASE[m[1]] ?? 0;
-  const oct = parseInt(m[2], 10);
+  const s = pitch.trim().toUpperCase();
+  if (s.length < 2) return 60;
+  let end = 1;
+  if (s[1] === '#' || s[1] === 'B') end = 2;
+  const semi = NOTE_NAME_TO_MIDI_BASE[s.slice(0, end)];
+  const oct = parseInt(s.slice(end), 10);
+  if (semi === undefined || !Number.isFinite(oct)) return 60;
   return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
 }
 
-function buildMidiTrackChunk(events: Array<{ tick: number; bytes: number[] }>): Uint8Array {
-  const sorted = [...events].sort((a, b) => a.tick - b.tick);
+function midiToPitchName(midi: number): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(midi)));
+  const pc = clamped % 12;
+  const oct = Math.floor(clamped / 12) - 1;
+  return `${SHARP_NOTES[pc]}${oct}`;
+}
+
+function buildMidiTrackChunk(events: Array<{ tick: number; order?: number; bytes: number[] }>): Uint8Array {
+  const sorted = [...events].sort((a, b) => a.tick - b.tick || (a.order ?? 2) - (b.order ?? 2));
   const body: number[] = [];
   let prevTick = 0;
   for (const ev of sorted) {
@@ -1268,60 +1278,91 @@ export function encodeMidi(
   const denomPow = Math.round(Math.log2(Math.max(1, timeSignature[1] || 4)));
 
   const tempoTrack = buildMidiTrackChunk([
-    { tick: 0, bytes: [0xff, 0x51, 0x03, (usPerBeat >> 16) & 0xff, (usPerBeat >> 8) & 0xff, usPerBeat & 0xff] },
-    { tick: 0, bytes: [0xff, 0x58, 0x04, timeSignature[0] & 0xff, denomPow & 0xff, 24, 8] },
+    { tick: 0, order: 0, bytes: [0xff, 0x51, 0x03, (usPerBeat >> 16) & 0xff, (usPerBeat >> 8) & 0xff, usPerBeat & 0xff] },
+    { tick: 0, order: 0, bytes: [0xff, 0x58, 0x04, timeSignature[0] & 0xff, denomPow & 0xff, 24, 8] },
   ]);
 
   const chunks: Uint8Array[] = [tempoTrack];
-  const DRUM_GM_NOTES = [36, 38, 39, 42, 47];
+  const textEnc = new TextEncoder();
 
   for (const track of tracks) {
-    const events: Array<{ tick: number; bytes: number[] }> = [];
-    if (track.pianoRollNotes?.length) {
-      for (const n of track.pianoRollNotes) {
-        const startTick = Math.round((n.startTime / 4) * ppq);
+    const events: Array<{ tick: number; order?: number; bytes: number[] }> = [];
+    const nameBytes = textEnc.encode(track.name || track.id);
+    events.push({ tick: 0, order: 0, bytes: [0xff, 0x03, ...writeVlq(nameBytes.length), ...nameBytes] });
+
+    const notes = ((track.pianoRollNotes?.length ? track.pianoRollNotes : track.midiNotes) ?? []) as MpeNote[];
+    const voices = track.drumPattern?.length ? track.drumPattern : track.sequencerVoices;
+    const code = (track.strudelCode || track.patternCode || '').trim();
+
+    if (notes.length > 0) {
+      for (const n of notes) {
+        const startTick = Math.max(0, Math.round((n.startTime / 4) * ppq));
         const endTick = Math.max(startTick + 30, Math.round(((n.startTime + n.duration) / 4) * ppq));
         const vel = Math.max(1, Math.min(127, Math.round((n.velocity ?? 0.8) * 127)));
         const midi = Number.isFinite(n.midi) ? n.midi : pitchStringToMidi(n.pitch);
-        events.push({ tick: startTick, bytes: [0x90, midi & 0x7f, vel] });
-        events.push({ tick: endTick, bytes: [0x80, midi & 0x7f, 0] });
+        const ch = (n.channel ?? 0) & 0x0f;
+
+        // Optional MPE expression (pitch bend, CC74 slide, channel pressure) emitted right at onset
+        if (n.pitchBend !== undefined && Number.isFinite(n.pitchBend) && Math.abs(n.pitchBend) > 1e-4) {
+          const norm = Math.max(-1, Math.min(1, n.pitchBend / 48));
+          const bend14 = Math.max(0, Math.min(16383, Math.round((norm + 1) * 8192)));
+          events.push({ tick: startTick, order: 1, bytes: [0xe0 | ch, bend14 & 0x7f, (bend14 >> 7) & 0x7f] });
+        }
+        if (n.slide !== undefined && Number.isFinite(n.slide)) {
+          const ccVal = Math.max(0, Math.min(127, Math.round(n.slide * 127)));
+          events.push({ tick: startTick, order: 1, bytes: [0xb0 | ch, 74, ccVal] });
+        }
+        if (n.pressure !== undefined && Number.isFinite(n.pressure) && n.pressure > 0) {
+          const pVal = Math.max(0, Math.min(127, Math.round(n.pressure * 127)));
+          events.push({ tick: startTick, order: 1, bytes: [0xd0 | ch, pVal] });
+        }
+
+        events.push({ tick: startTick, order: 2, bytes: [0x90 | ch, midi & 0x7f, vel] });
+        events.push({ tick: endTick, order: 1, bytes: [0x80 | ch, midi & 0x7f, 0] });
       }
-    } else if (track.sequencerVoices?.length) {
-      track.sequencerVoices.forEach((voice, vIdx) => {
+    } else if (voices && voices.length > 0) {
+      voices.forEach((voice, vIdx) => {
         if (voice.muted) return;
-        const note = DRUM_GM_NOTES[vIdx % DRUM_GM_NOTES.length];
+        const resolved = resolveDrumSound(voice.name);
+        const note = resolved ? resolved.gmMidi : GM_DRUM_KIT[vIdx % GM_DRUM_KIT.length].gmMidi;
         voice.steps.forEach((active, stepIdx) => {
           if (!active) return;
           const startTick = Math.round((stepIdx / 4) * ppq);
           const vel = Math.max(1, Math.min(127, Math.round((voice.velocity[stepIdx] ?? 0.8) * 127)));
-          events.push({ tick: startTick, bytes: [0x99, note, vel] });
-          events.push({ tick: startTick + Math.round(ppq / 4), bytes: [0x89, note, 0] });
+          events.push({ tick: startTick, order: 2, bytes: [0x99, note, vel] });
+          events.push({ tick: startTick + Math.round(ppq / 4), order: 1, bytes: [0x89, note, 0] });
         });
       });
-    } else if (track.strudelCode?.trim()) {
-      const parsed = parseStrudelPattern(track.strudelCode);
+    } else if (code) {
+      const parsed = parseStrudelPattern(code);
       const barTicks = ppq * (timeSignature[0] || 4);
       parsed.cycles.forEach((cyc, cIdx) => {
         for (const ev of cyc) {
           const startTick = Math.round((cIdx + ev.time) * barTicks);
           const endTick = Math.max(startTick + 30, Math.round((cIdx + ev.time + ev.duration) * barTicks));
           const vel = Math.max(1, Math.min(127, Math.round((ev.gain ?? 0.8) * 127)));
-          const midi = ev.type === 'note' ? pitchStringToMidi(ev.value) : 36;
+          let midi: number;
+          if (ev.type === 'note') {
+            midi = pitchStringToMidi(ev.value);
+          } else {
+            const drum = resolveDrumSound(ev.value);
+            midi = ev.gmMidi ?? drum?.gmMidi ?? 36;
+          }
           const ch = ev.type === 'sound' ? 9 : 0;
-          events.push({ tick: startTick, bytes: [0x90 | ch, midi & 0x7f, vel] });
-          events.push({ tick: endTick, bytes: [0x80 | ch, midi & 0x7f, 0] });
+          events.push({ tick: startTick, order: 2, bytes: [0x90 | ch, midi & 0x7f, vel] });
+          events.push({ tick: endTick, order: 1, bytes: [0x80 | ch, midi & 0x7f, 0] });
         }
       });
     }
 
-    if (events.length > 0) {
+    if (events.length > 1) {
       chunks.push(buildMidiTrackChunk(events));
     }
   }
 
   const header = new Uint8Array(14);
   const hv = new DataView(header.buffer);
-  header.set([0x4d, 0x54, 0x68, 0x64], 0); // 'MThd'
+  header.set([0x4d, 0x54, 0x68, 0x64], 0);
   hv.setUint32(4, 6, false);
   hv.setUint16(8, 1, false); // Format 1
   hv.setUint16(10, chunks.length, false);
@@ -1338,9 +1379,191 @@ export function encodeMidi(
   return out;
 }
 
-export function exportMidiBlob(tracks: DAWTrack[], bpm = 120, timeSignature: [number, number] = [4, 4]): Blob {
+export function exportMidiBlob(
+  tracks: DAWTrack[],
+  bpm = 120,
+  timeSignature: [number, number] = [4, 4],
+): Blob {
   const bytes = encodeMidi(tracks, bpm, timeSignature);
   return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/midi' });
+}
+
+export interface DecodedMidiTrack {
+  name: string;
+  isDrums: boolean;
+  notes: MpeNote[];
+}
+
+export interface DecodedMidiProject {
+  format: number;
+  ticksPerQuarter: number;
+  bpm: number;
+  timeSignature: [number, number];
+  tracks: DecodedMidiTrack[];
+}
+
+/**
+ * Multi-track SMF0 / SMF1 MIDI decoder preserving track names, tempo, time signature,
+ * GM drum channel detection, and MPE per-channel pitch bend / CC74 slide / pressure.
+ */
+export function decodeMidiProject(input: Uint8Array | ArrayBuffer): DecodedMidiProject {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.byteLength < 14) throw new Error('Invalid MIDI file');
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'MThd') {
+    throw new Error('Invalid MIDI file');
+  }
+  const headerLen = dv.getUint32(4, false);
+  const format = dv.getUint16(8, false);
+  const numTracks = dv.getUint16(10, false);
+  const rawDiv = dv.getUint16(12, false);
+  const ticksPerQuarter = (rawDiv & 0x8000) === 0 ? Math.max(1, rawDiv) : 480;
+  const ticksPer16th = ticksPerQuarter / 4;
+
+  let bpm = 120;
+  let timeSignature: [number, number] = [4, 4];
+  const tracks: DecodedMidiTrack[] = [];
+  const textDec = new TextDecoder();
+
+  let cursor = 8 + headerLen;
+  let readTracks = 0;
+
+  while (cursor + 8 <= bytes.byteLength && readTracks < numTracks) {
+    const id = String.fromCharCode(bytes[cursor], bytes[cursor + 1], bytes[cursor + 2], bytes[cursor + 3]);
+    const len = dv.getUint32(cursor + 4, false);
+    const start = cursor + 8;
+    const end = Math.min(bytes.byteLength, start + len);
+    cursor = end;
+    if (id !== 'MTrk') continue;
+    readTracks += 1;
+
+    let pos = start;
+    let absTick = 0;
+    let runningStatus = 0;
+    let trackName = `Track ${readTracks}`;
+    let drumHits = 0;
+    let totalHits = 0;
+
+    const chPitchBend = new Float32Array(16);
+    const chSlide = new Float32Array(16).fill(-1);
+    const chPressure = new Float32Array(16);
+    const active = new Map<
+      number,
+      Array<{ startTick: number; velocity: number; channel: number; pitchBend?: number; slide?: number; pressure?: number }>
+    >();
+    const collected: MpeNote[] = [];
+
+    const readVlq = (): number => {
+      let v = 0;
+      for (let i = 0; i < 4 && pos < end; i++) {
+        const b = bytes[pos++];
+        v = (v << 7) | (b & 0x7f);
+        if ((b & 0x80) === 0) break;
+      }
+      return v;
+    };
+
+    while (pos < end) {
+      absTick += readVlq();
+      if (pos >= end) break;
+      let status = bytes[pos];
+      if ((status & 0x80) !== 0) {
+        pos++;
+        if (status < 0xf0) runningStatus = status;
+      } else {
+        status = runningStatus;
+      }
+
+      if (status === 0xff) {
+        if (pos >= end) break;
+        const metaType = bytes[pos++];
+        const metaLen = readVlq();
+        if (metaType === 0x03 && pos + metaLen <= end) {
+          trackName = textDec.decode(bytes.subarray(pos, pos + metaLen)).trim() || trackName;
+        } else if (metaType === 0x51 && metaLen === 3 && pos + 3 <= end) {
+          const us = (bytes[pos] << 16) | (bytes[pos + 1] << 8) | bytes[pos + 2];
+          if (us > 0) bpm = Math.max(20, Math.min(360, Number((60_000_000 / us).toFixed(2))));
+        } else if (metaType === 0x58 && metaLen >= 2 && pos + 2 <= end) {
+          timeSignature = [bytes[pos], 1 << bytes[pos + 1]];
+        }
+        pos = Math.min(end, pos + metaLen);
+        if (metaType === 0x2f) break;
+        continue;
+      }
+      if (status === 0xf0 || status === 0xf7) {
+        const syxLen = readVlq();
+        pos = Math.min(end, pos + syxLen);
+        continue;
+      }
+
+      const type = status & 0xf0;
+      const ch = status & 0x0f;
+      if (type === 0xc0) {
+        pos = Math.min(end, pos + 1);
+        continue;
+      }
+      if (type === 0xd0) {
+        if (pos < end) chPressure[ch] = bytes[pos++] / 127;
+        continue;
+      }
+      if (pos + 2 > end) break;
+      const d1 = bytes[pos++];
+      const d2 = bytes[pos++];
+
+      if (type === 0xb0 && d1 === 74) {
+        chSlide[ch] = d2 / 127;
+      } else if (type === 0xe0) {
+        const bend14 = ((d2 & 0x7f) << 7) | (d1 & 0x7f);
+        chPitchBend[ch] = ((bend14 - 8192) / 8192) * 48;
+      } else if (type === 0x90 && d2 > 0) {
+        totalHits += 1;
+        if (ch === 9) drumHits += 1;
+        const key = (ch << 8) | (d1 & 0x7f);
+        let stack = active.get(key);
+        if (!stack) {
+          stack = [];
+          active.set(key, stack);
+        }
+        stack.push({
+          startTick: absTick,
+          velocity: d2 / 127,
+          channel: ch,
+          ...(Math.abs(chPitchBend[ch]) > 1e-4 ? { pitchBend: chPitchBend[ch] } : {}),
+          ...(chSlide[ch] >= 0 ? { slide: chSlide[ch] } : {}),
+          ...(chPressure[ch] > 0 ? { pressure: chPressure[ch] } : {}),
+        });
+      } else if (type === 0x80 || (type === 0x90 && d2 === 0)) {
+        const key = (ch << 8) | (d1 & 0x7f);
+        const started = active.get(key)?.shift();
+        if (started) {
+          const midi = d1 & 0x7f;
+          collected.push({
+            id: `mid-${tracks.length}-${collected.length}-${midi}`,
+            pitch: midiToPitchName(midi),
+            midi,
+            startTime: Number((started.startTick / ticksPer16th).toFixed(4)),
+            duration: Math.max(0.0625, Number((Math.max(1, absTick - started.startTick) / ticksPer16th).toFixed(4))),
+            velocity: Number(Math.max(0.01, Math.min(1, started.velocity)).toFixed(4)),
+            channel: started.channel,
+            ...(started.pitchBend !== undefined ? { pitchBend: started.pitchBend } : {}),
+            ...(started.slide !== undefined ? { slide: started.slide } : {}),
+            ...(started.pressure !== undefined ? { pressure: started.pressure } : {}),
+          });
+        }
+      }
+    }
+
+    if (collected.length > 0) {
+      collected.sort((a, b) => a.startTime - b.startTime || a.midi - b.midi);
+      tracks.push({
+        name: trackName,
+        isDrums: totalHits > 0 && drumHits >= totalHits / 2,
+        notes: collected,
+      });
+    }
+  }
+
+  return { format, ticksPerQuarter, bpm, timeSignature, tracks };
 }
 
 // ---------- MusicXML 4.0 (.musicxml) Exporter ----------
