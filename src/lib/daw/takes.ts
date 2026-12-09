@@ -58,13 +58,44 @@ export function layerTrackName(take?: Take | null): string {
     || take?.provenance?.parameters?.submitted?.trackName
     || take?.provenance?.parameters?.resolved?.track_name
     || 'layer';
-  return String(raw).trim().toLowerCase().replace(/\s+/g, '_');
+  const trimmed = String(raw).trim().toLowerCase();
+  let out = '';
+  let prevSpace = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed.charCodeAt(i);
+    const isWs = c === 32 || c === 9 || c === 10 || c === 13;
+    if (isWs) {
+      if (!prevSpace) {
+        out += '_';
+        prevSpace = true;
+      }
+    } else {
+      out += trimmed[i];
+      prevSpace = false;
+    }
+  }
+  return out || 'layer';
 }
 
-export function isFullSongRemixTake(take?: Take | null): boolean {
+const SEPARATOR_MODELS = new Set([
+  'demucs-htdemucs',
+  'hybrid-roformer-htdemucs',
+  'bs-roformer-ep317',
+  '6stem',
+  'drum_kit',
+  'dereverb',
+  'debleed',
+  'duet',
+  'msst-6stem-clean',
+  'msst-drumkit-5piece-clean',
+  'msst-dereverb-clean',
+  'msst-debleed-clean',
+]);
+
+export function isFullSongTake(take?: Take | null): boolean {
   return Boolean(
     take &&
-    take.task === 'remix' &&
+    (take.task === 'remix' || take.task === 'complete') &&
     (take.provenance?.target === 'master' || (take.stem_id && (take.stem_id.startsWith('stem-master') || take.stem_id.startsWith('stm-master')))) &&
     !take.provenance?.region &&
     take.editing_start == null
@@ -76,8 +107,8 @@ export function pending(take: Take): boolean {
     !take.provenance?.mergedInto &&
     take.task !== 'merge' &&
     take.task !== 'text2music' &&
-    take.model !== 'demucs-htdemucs' &&
-    !(take.is_active && (take.provenance?.region || take.editing_start != null || isLayerTake(take) || isFullSongRemixTake(take)))
+    !SEPARATOR_MODELS.has(take.model ?? '') &&
+    !(take.is_active && (take.provenance?.region || take.editing_start != null || isLayerTake(take) || isFullSongTake(take)))
   );
 }
 
@@ -137,7 +168,7 @@ export function masterArrangement(
 }
 
 export function retained<T extends DAWTrack>(tracks: T[], takes: Take[]): T[] {
-  const ids = new Set(takes.filter(t => pending(t) && !isLayerTake(t) && !isFullSongRemixTake(t)).map(take => take.id));
+  const ids = new Set(takes.filter(t => pending(t) && !isLayerTake(t) && !isFullSongTake(t)).map(take => take.id));
   return tracks.filter(track => track.id !== track.activeTakeId || ids.has(track.id));
 }
 

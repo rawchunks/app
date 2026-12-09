@@ -69,11 +69,22 @@ export const QWERTY_PIANO_KEYMAP: { key: string; label: string; semitoneOffset: 
 ];
 
 export const QWERTY_DRUM_KEYMAP: { keys: string[]; label: string; voiceIdx: number }[] = [
-  { keys: ['1', 'q'], label: '1/Q', voiceIdx: 0 }, // KICK
-  { keys: ['2', 'w'], label: '2/W', voiceIdx: 1 }, // SNARE
-  { keys: ['3', 'e'], label: '3/E', voiceIdx: 2 }, // CLAP
-  { keys: ['4', 'r'], label: '4/R', voiceIdx: 3 }, // HI-HAT
-  { keys: ['5', 't'], label: '5/T', voiceIdx: 4 }, // PERC
+  { keys: ['1'], label: '1', voiceIdx: 0 },   // KICK
+  { keys: ['2'], label: '2', voiceIdx: 1 },   // SNARE
+  { keys: ['3'], label: '3', voiceIdx: 2 },   // CLOSED HH
+  { keys: ['4'], label: '4', voiceIdx: 3 },   // OPEN HH
+  { keys: ['q'], label: 'Q', voiceIdx: 4 },   // CLAP
+  { keys: ['w'], label: 'W', voiceIdx: 5 },   // RIM
+  { keys: ['e'], label: 'E', voiceIdx: 6 },   // LOW TOM
+  { keys: ['r'], label: 'R', voiceIdx: 7 },   // MID TOM
+  { keys: ['a'], label: 'A', voiceIdx: 8 },   // HIGH TOM
+  { keys: ['s'], label: 'S', voiceIdx: 9 },   // RIDE
+  { keys: ['d'], label: 'D', voiceIdx: 10 },  // CRASH
+  { keys: ['f'], label: 'F', voiceIdx: 11 },  // COWBELL
+  { keys: ['z'], label: 'Z', voiceIdx: 12 },  // CLAVE
+  { keys: ['x'], label: 'X', voiceIdx: 13 },  // SHAKER
+  { keys: ['c'], label: 'C', voiceIdx: 14 },  // PERC
+  { keys: ['v'], label: 'V', voiceIdx: 15 },  // SUB 808
 ];
 
 export function semitoneOffsetToPitch(baseOctave: number, semitoneOffset: number): string {
