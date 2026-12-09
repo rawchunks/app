@@ -527,42 +527,416 @@ export async function readZipArchive(input: Uint8Array | ArrayBuffer): Promise<M
   return files;
 }
 
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+function sanitizeZipEntryName(raw: string, fallback: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    const ok =
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c === 45 ||
+      c === 95;
+    out += ok ? raw[i].toLowerCase() : '-';
+  }
+  let start = 0;
+  let end = out.length;
+  while (start < end && out.charCodeAt(start) === 45) start += 1;
+  while (end > start && out.charCodeAt(end - 1) === 45) end -= 1;
+  return out.slice(start, end) || fallback;
 }
 
-export function exportDawProjectBlob(project: {
+/**
+ * Bundles rendered stereo stems into an uncompressed ZIP archive ready for download.
+ */
+export function buildStemsZipBlob(
+  stems: ReadonlyArray<{ name: string; wavBytes: Uint8Array }>,
+): Blob {
+  const entries = stems.map((stem, idx) => ({
+    name: `stems/${String(idx + 1).padStart(2, '0')}-${sanitizeZipEntryName(stem.name, `stem-${idx + 1}`)}.wav`,
+    data: stem.wavBytes,
+  }));
+  const zip = buildZipArchive(entries);
+  return new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' });
+}
+
+// ---------- Deterministic XML Escaping & Lightweight DOM Parser (Zero Regex, Works in Node & Browser) ----------
+
+function escapeXml(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === '&') out += '&amp;';
+    else if (ch === '<') out += '&lt;';
+    else if (ch === '>') out += '&gt;';
+    else if (ch === '"') out += '&quot;';
+    else if (ch === "'") out += '&apos;';
+    else out += ch;
+  }
+  return out;
+}
+
+function unescapeXml(value: string): string {
+  let out = '';
+  let i = 0;
+  while (i < value.length) {
+    if (value[i] === '&') {
+      const semi = value.indexOf(';', i + 1);
+      if (semi > i) {
+        const entity = value.slice(i + 1, semi);
+        if (entity === 'amp') out += '&';
+        else if (entity === 'lt') out += '<';
+        else if (entity === 'gt') out += '>';
+        else if (entity === 'quot') out += '"';
+        else if (entity === 'apos') out += "'";
+        else if (entity.startsWith('#x')) {
+          const cp = parseInt(entity.slice(2), 16);
+          out += Number.isFinite(cp) ? String.fromCodePoint(cp) : value.slice(i, semi + 1);
+        } else if (entity.startsWith('#')) {
+          const cp = parseInt(entity.slice(1), 10);
+          out += Number.isFinite(cp) ? String.fromCodePoint(cp) : value.slice(i, semi + 1);
+        } else {
+          out += value.slice(i, semi + 1);
+        }
+        i = semi + 1;
+        continue;
+      }
+    }
+    out += value[i++];
+  }
+  return out;
+}
+
+interface XmlElement {
+  tag: string;
+  attrs: Record<string, string>;
+  children: XmlElement[];
+  text: string;
+}
+
+function parseXmlDocument(xml: string): XmlElement | null {
+  const len = xml.length;
+  let pos = 0;
+  const stack: XmlElement[] = [];
+  let root: XmlElement | null = null;
+
+  const isWs = (ch: string) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+  while (pos < len) {
+    const lt = xml.indexOf('<', pos);
+    if (lt < 0) {
+      if (stack.length > 0) {
+        stack[stack.length - 1].text += unescapeXml(xml.slice(pos));
+      }
+      break;
+    }
+    if (lt > pos && stack.length > 0) {
+      stack[stack.length - 1].text += unescapeXml(xml.slice(pos, lt));
+    }
+    if (xml.startsWith('<!--', lt)) {
+      const endComment = xml.indexOf('-->', lt + 4);
+      pos = endComment >= 0 ? endComment + 3 : len;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const endPi = xml.indexOf('?>', lt + 2);
+      pos = endPi >= 0 ? endPi + 2 : len;
+      continue;
+    }
+    if (xml.startsWith('<![CDATA[', lt)) {
+      const endCdata = xml.indexOf(']]>', lt + 9);
+      const body = endCdata >= 0 ? xml.slice(lt + 9, endCdata) : xml.slice(lt + 9);
+      if (stack.length > 0) stack[stack.length - 1].text += body;
+      pos = endCdata >= 0 ? endCdata + 3 : len;
+      continue;
+    }
+    if (xml.startsWith('<!', lt)) {
+      const endDecl = xml.indexOf('>', lt + 2);
+      pos = endDecl >= 0 ? endDecl + 1 : len;
+      continue;
+    }
+    if (xml[lt + 1] === '/') {
+      const gt = xml.indexOf('>', lt + 2);
+      if (stack.length > 0) stack.pop();
+      pos = gt >= 0 ? gt + 1 : len;
+      continue;
+    }
+
+    // Open tag
+    let p = lt + 1;
+    while (p < len && !isWs(xml[p]) && xml[p] !== '>' && xml[p] !== '/') p++;
+    const tag = xml.slice(lt + 1, p);
+    const attrs: Record<string, string> = {};
+    let selfClosing = false;
+
+    while (p < len) {
+      while (p < len && isWs(xml[p])) p++;
+      if (p >= len) break;
+      if (xml[p] === '/' && xml[p + 1] === '>') {
+        selfClosing = true;
+        p += 2;
+        break;
+      }
+      if (xml[p] === '>') {
+        p += 1;
+        break;
+      }
+      const attrStart = p;
+      while (p < len && !isWs(xml[p]) && xml[p] !== '=' && xml[p] !== '>' && xml[p] !== '/') p++;
+      const attrName = xml.slice(attrStart, p);
+      while (p < len && isWs(xml[p])) p++;
+      let attrVal = '';
+      if (xml[p] === '=') {
+        p++;
+        while (p < len && isWs(xml[p])) p++;
+        const quote = xml[p];
+        if (quote === '"' || quote === "'") {
+          p++;
+          const valStart = p;
+          while (p < len && xml[p] !== quote) p++;
+          attrVal = unescapeXml(xml.slice(valStart, p));
+          if (p < len) p++;
+        } else {
+          const valStart = p;
+          while (p < len && !isWs(xml[p]) && xml[p] !== '>' && xml[p] !== '/') p++;
+          attrVal = unescapeXml(xml.slice(valStart, p));
+        }
+      }
+      if (attrName) attrs[attrName] = attrVal;
+    }
+
+    const node: XmlElement = { tag, attrs, children: [], text: '' };
+    if (stack.length > 0) {
+      stack[stack.length - 1].children.push(node);
+    } else if (!root) {
+      root = node;
+    }
+    if (!selfClosing) {
+      stack.push(node);
+    }
+    pos = p;
+  }
+
+  return root;
+}
+
+function findChild(el: XmlElement | null | undefined, tag: string): XmlElement | undefined {
+  return el?.children.find((c) => c.tag === tag);
+}
+
+function findChildren(el: XmlElement | null | undefined, tag: string): XmlElement[] {
+  return el ? el.children.filter((c) => c.tag === tag) : [];
+}
+
+// ---------- Bidirectional DAWproject v1.0 Import & Export ----------
+
+export interface DawProjectMarker {
+  name: string;
+  time: number;
+  color?: string;
+}
+
+export interface MpeNote extends PianoRollNote {
+  channel?: number;
+  pitchBend?: number;
+  slide?: number;
+  pressure?: number;
+}
+
+export interface DawProjectExportInput {
   title: string;
   bpm: number;
   timeSignature: [number, number];
   duration: number;
   tracks: DAWTrack[];
-}): Blob {
+  markers?: DawProjectMarker[];
+  audioAssets?: Record<string, Uint8Array>;
+}
+
+export interface ImportedDawProject {
+  version: string;
+  title: string;
+  bpm: number;
+  timeSignature: [number, number];
+  duration: number;
+  tracks: DAWTrack[];
+  markers: DawProjectMarker[];
+  audioFiles: Record<string, Uint8Array>;
+}
+
+function audioBufferToWavBytes(buf: AudioBuffer): Uint8Array {
+  const chs: Float32Array[] = [];
+  for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) {
+    chs.push(buf.getChannelData(c));
+  }
+  const wavAb = encodeWav(chs, buf.sampleRate, 24);
+  return new Uint8Array(wavAb);
+}
+
+function serializeEqBandsXml(bands: readonly EqBand[], hpfHz = 0, linearPhase = false): string {
+  const bandLines = bands.map(
+    (b, idx) =>
+      `        <Band index="${idx}" id="${escapeXml(b.id)}" label="${escapeXml(b.label)}" type="${escapeXml(b.type)}" freq="${b.freq.toFixed(2)}" gain="${b.gainDb.toFixed(3)}" q="${b.q.toFixed(3)}" enabled="${Boolean(b.enabled)}" mode="${escapeXml(b.mode ?? 'stereo')}"/>`,
+  );
+  return [
+    `      <Equalizer hpfHz="${hpfHz.toFixed(1)}" linearPhase="${Boolean(linearPhase)}">`,
+    ...bandLines,
+    `      </Equalizer>`,
+  ].join('\n');
+}
+
+function serializeDeviceXml(dev: Device): string {
+  const paramLines = Object.entries(dev.params ?? {}).map(([k, v]) => {
+    if (typeof v === 'boolean') {
+      return `          <BoolParameter id="${escapeXml(k)}" value="${v}"/>`;
+    }
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      return `          <RealParameter id="${escapeXml(k)}" value="${v}"/>`;
+    }
+    return `          <StringParameter id="${escapeXml(k)}" value="${escapeXml(String(v))}"/>`;
+  });
+  const pluginAttr = dev.pluginId ? ` pluginId="${escapeXml(dev.pluginId)}"` : '';
+  const stateAttr = dev.stateBase64 ? ` stateBase64="${escapeXml(dev.stateBase64)}"` : '';
+  const presetAttr = dev.preset ? ` preset="${escapeXml(dev.preset)}"` : '';
+  return [
+    `        <Device id="${escapeXml(dev.id)}" kind="${escapeXml(dev.kind)}" name="${escapeXml(dev.name)}" enabled="${Boolean(dev.enabled)}" bypassed="${Boolean(dev.bypassed)}"${pluginAttr}${presetAttr}${stateAttr}>`,
+    ...paramLines,
+    `        </Device>`,
+  ].join('\n');
+}
+
+function serializeSpatialXml(sp: Spatial): string {
+  const kfLines = (sp.orbitKeyframes ?? []).map(
+    (kf) =>
+      `        <OrbitKeyframe time="${kf.time.toFixed(4)}" azimuth="${kf.azimuth.toFixed(2)}" elevation="${kf.elevation.toFixed(2)}" distance="${kf.distance.toFixed(3)}"/>`,
+  );
+  return [
+    `      <Spatial enabled="${Boolean(sp.enabled)}" mode="${escapeXml(sp.mode)}" binaural="${Boolean(sp.binaural)}" azimuth="${sp.azimuth.toFixed(2)}" elevation="${sp.elevation.toFixed(2)}" distance="${sp.distance.toFixed(3)}" spread="${sp.spread.toFixed(3)}" roomSize="${sp.roomSize.toFixed(3)}" roomPreset="${escapeXml(sp.roomPreset || 'studio')}">`,
+    ...kfLines,
+    `      </Spatial>`,
+  ].join('\n');
+}
+
+/**
+ * Serializes a complete DAWproject v0.12.0 DEFLATE-compressed ZIP archive (with embedded WAV audio
+ * where available, MIDI + MPE notes, 8-band EQ, devices, spatial positioning, tempo/time-sig, and markers).
+ */
+export function exportDawProjectBytes(project: DawProjectExportInput): Uint8Array {
   const enc = new TextEncoder();
-  const metadataXml = `<?xml version="1.0" encoding="UTF-8"?>\n<MetaData>\n  <Title>${escapeXml(project.title || 'Untitled')}</Title>\n  <Application name="Rawchunks" version="1.0"/>\n</MetaData>\n`;
+  const archiveFiles: Array<{ name: string; data: Uint8Array }> = [];
+  const embeddedByUrl = new Map<string, string>();
+  let assetCounter = 0;
+
+  const embedAudioForClip = (clip: DAWClip): { filePath: string; external: boolean } => {
+    const existing = embeddedByUrl.get(clip.url);
+    if (existing) return { filePath: existing, external: false };
+
+    const rawAsset = project.audioAssets?.[clip.url];
+    if (rawAsset && rawAsset.byteLength > 0) {
+      assetCounter += 1;
+      const path = `audio/${String(assetCounter).padStart(2, '0')}-${sanitizeZipEntryName(clip.name || clip.id, `clip-${assetCounter}`)}.wav`;
+      archiveFiles.push({ name: path, data: rawAsset });
+      embeddedByUrl.set(clip.url, path);
+      return { filePath: path, external: false };
+    }
+    if (clip.buffer) {
+      assetCounter += 1;
+      const path = `audio/${String(assetCounter).padStart(2, '0')}-${sanitizeZipEntryName(clip.name || clip.id, `clip-${assetCounter}`)}.wav`;
+      archiveFiles.push({ name: path, data: audioBufferToWavBytes(clip.buffer) });
+      embeddedByUrl.set(clip.url, path);
+      return { filePath: path, external: false };
+    }
+    return { filePath: clip.url, external: true };
+  };
+
+  const metadataXml = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<MetaData>`,
+    `  <Title>${escapeXml(project.title || 'Untitled')}</Title>`,
+    `  <Application name="RawChunks" version="2.2.0"/>`,
+    `</MetaData>`,
+    '',
+  ].join('\n');
 
   const trackXml = project.tracks
     .map((t) => {
-      const contentType = t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel' ? 'notes' : 'audio';
+      const contentType =
+        t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel' ? 'notes' : 'audio';
+      const role = t.id === 'master' ? 'master' : t.id.startsWith('group') ? 'group' : 'regular';
+
       const clipsXml = (t.clips ?? [])
-        .map(
-          (c) =>
-            `      <Clip name="${escapeXml(c.name)}" time="${c.startTime.toFixed(4)}" duration="${c.duration.toFixed(4)}" playStart="${(c.offset || 0).toFixed(4)}"><Audio file="${escapeXml(c.url)}"/></Clip>`,
-        )
+        .map((c) => {
+          const audioRef = embedAudioForClip(c);
+          const fadeInAttr = c.fadeIn ? ` fadeIn="${c.fadeIn.toFixed(4)}"` : '';
+          const fadeOutAttr = c.fadeOut ? ` fadeOut="${c.fadeOut.toFixed(4)}"` : '';
+          const gainAttr = c.gainDb ? ` gainDb="${c.gainDb.toFixed(3)}"` : '';
+          return `      <Clip id="${escapeXml(c.id)}" name="${escapeXml(c.name)}" time="${c.startTime.toFixed(4)}" duration="${c.duration.toFixed(4)}" playStart="${(c.offset || 0).toFixed(4)}"${fadeInAttr}${fadeOutAttr}${gainAttr}><Audio file="${escapeXml(audioRef.filePath)}" external="${audioRef.external}"/></Clip>`;
+        })
         .join('\n');
+
+      const notes = ((t.pianoRollNotes?.length ? t.pianoRollNotes : t.midiNotes) ?? []) as MpeNote[];
+      const notesXml =
+        notes.length > 0
+          ? [
+              `      <Notes>`,
+              ...notes.map((n) => {
+                const chAttr = n.channel !== undefined ? ` channel="${n.channel}"` : '';
+                const pbAttr = n.pitchBend !== undefined ? ` pitchBend="${n.pitchBend.toFixed(4)}"` : '';
+                const slideAttr = n.slide !== undefined ? ` slide="${n.slide.toFixed(4)}"` : '';
+                const pressAttr = n.pressure !== undefined ? ` pressure="${n.pressure.toFixed(4)}"` : '';
+                return `        <Note id="${escapeXml(n.id)}" time="${n.startTime.toFixed(4)}" duration="${n.duration.toFixed(4)}" key="${Math.round(n.midi)}" pitch="${escapeXml(n.pitch)}" vel="${(n.velocity ?? 0.8).toFixed(4)}"${chAttr}${pbAttr}${slideAttr}${pressAttr}/>`;
+              }),
+              `      </Notes>`,
+            ].join('\n')
+          : '';
+
+      const devicesXml =
+        t.devices && t.devices.length > 0
+          ? [`      <Devices>`, ...t.devices.map(serializeDeviceXml), `      </Devices>`].join('\n')
+          : '';
+
+      const eqDev = t.id === 'master' ? (t.devices ?? []).find((d) => d.kind === 'eq') : undefined;
+      const eqXml = eqDev
+        ? (() => {
+            const p = eqDev.params ?? {};
+            const defaultFreqs = [60, 160, 350, 900, 2200, 4800, 8500, 12000];
+            const defaultTypes: EqBand['type'][] = [
+              'lowshelf', 'peaking', 'peaking', 'peaking', 'peaking', 'peaking', 'peaking', 'highshelf',
+            ];
+            const defaultLabels = ['SUB', 'LOW', 'L-MID', 'MID', 'PRES', 'HI', 'BRILL', 'AIR'];
+            const defaultIds = ['sub', 'low', 'lowmid', 'mid', 'pres', 'hi', 'brill', 'air'];
+            const bands: EqBand[] = defaultIds.map((bid, idx) => {
+              const n = idx + 1;
+              return {
+                id: bid,
+                label: defaultLabels[idx],
+                type: (typeof p[`b${n}Type`] === 'string' ? p[`b${n}Type`] : defaultTypes[idx]) as EqBand['type'],
+                freq: typeof p[`b${n}Freq`] === 'number' ? Number(p[`b${n}Freq`]) : defaultFreqs[idx],
+                gainDb: typeof p[`b${n}Gain`] === 'number' ? Number(p[`b${n}Gain`]) : 0,
+                q: typeof p[`b${n}Q`] === 'number' ? Number(p[`b${n}Q`]) : 1.0,
+                enabled: true,
+                mode: (typeof p[`b${n}Mode`] === 'string' ? p[`b${n}Mode`] : 'stereo') as EqBand['mode'],
+              };
+            });
+            return serializeEqBandsXml(bands, typeof p.hpfHz === 'number' ? p.hpfHz : 0, Boolean(p.linearPhase));
+          })()
+        : '';
+
+      const spatialXml = t.spatial ? serializeSpatialXml(t.spatial) : '';
+
       return [
-        `    <Track id="${escapeXml(t.id)}" name="${escapeXml(t.name)}" contentType="${contentType}" color="${escapeXml(t.color)}">`,
-        `      <Channel audioChannels="2" role="${t.id === 'master' ? 'master' : 'regular'}">`,
+        `    <Track id="${escapeXml(t.id)}" name="${escapeXml(t.name)}" type="${escapeXml(t.type)}" contentType="${contentType}" color="${escapeXml(t.color)}">`,
+        `      <Channel audioChannels="2" role="${role}">`,
         `        <Volume value="${(t.volume ?? 1).toFixed(4)}" unit="linear"/>`,
         `        <Pan value="${(t.pan ?? 0).toFixed(4)}" unit="normalized"/>`,
         `        <Mute value="${Boolean(t.muted)}"/>`,
+        `        <Solo value="${Boolean(t.solo)}"/>`,
         `      </Channel>`,
+        eqXml,
+        devicesXml,
+        spatialXml,
         clipsXml,
+        notesXml,
         `    </Track>`,
       ]
         .filter(Boolean)
@@ -570,10 +944,24 @@ export function exportDawProjectBlob(project: {
     })
     .join('\n');
 
+  const markersXml =
+    project.markers && project.markers.length > 0
+      ? [
+          `  <Arrangement duration="${(project.duration || 0).toFixed(4)}">`,
+          `    <Markers>`,
+          ...project.markers.map(
+            (m) =>
+              `      <Marker name="${escapeXml(m.name)}" time="${m.time.toFixed(4)}"${m.color ? ` color="${escapeXml(m.color)}"` : ''}/>`,
+          ),
+          `    </Markers>`,
+          `  </Arrangement>`,
+        ].join('\n')
+      : `  <Arrangement duration="${(project.duration || 0).toFixed(4)}"/>`;
+
   const projectXml = [
     `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<Project version="0.12">`,
-    `  <Application name="Rawchunks" version="1.0"/>`,
+    `<Project version="0.12.0">`,
+    `  <Application name="RawChunks" version="2.2.0"/>`,
     `  <Transport>`,
     `    <Tempo value="${project.bpm.toFixed(2)}" unit="bpm"/>`,
     `    <TimeSignature numerator="${project.timeSignature[0]}" denominator="${project.timeSignature[1]}"/>`,
@@ -581,16 +969,248 @@ export function exportDawProjectBlob(project: {
     `  <Structure>`,
     trackXml,
     `  </Structure>`,
+    markersXml,
     `</Project>`,
     '',
   ].join('\n');
 
-  const zip = buildZipArchive([
+  return buildZipArchive([
     { name: 'metadata.xml', data: enc.encode(metadataXml) },
     { name: 'project.xml', data: enc.encode(projectXml) },
+    ...archiveFiles,
   ]);
+}
 
+export function exportDawProjectBlob(project: DawProjectExportInput): Blob {
+  const zip = exportDawProjectBytes(project);
   return new Blob([zip.buffer as ArrayBuffer], { type: 'application/vnd.bitwig.dawproject+zip' });
+}
+
+/**
+ * Parses a `.dawproject` ZIP archive (DEFLATE or STORED) back into full tracks, clips,
+ * embedded audio bytes, MIDI + MPE notes, 8-band EQ, devices, spatial metadata, tempo/time-sig, and markers.
+ */
+export async function importDawProject(
+  input: Uint8Array | ArrayBuffer | Blob,
+): Promise<ImportedDawProject> {
+  const rawBytes =
+    input instanceof Uint8Array
+      ? input
+      : input instanceof ArrayBuffer
+        ? new Uint8Array(input)
+        : new Uint8Array(await input.arrayBuffer());
+
+  const files = await readZipArchive(rawBytes);
+  const decoder = new TextDecoder();
+  const projectBytes = files.get('project.xml');
+  if (!projectBytes) {
+    throw new Error('Project file is missing project.xml');
+  }
+
+  let title = 'Imported Project';
+  const metaBytes = files.get('metadata.xml');
+  if (metaBytes) {
+    const metaRoot = parseXmlDocument(decoder.decode(metaBytes));
+    const titleEl = findChild(metaRoot, 'Title');
+    if (titleEl?.text.trim()) title = titleEl.text.trim();
+  }
+
+  const root = parseXmlDocument(decoder.decode(projectBytes));
+  if (!root || root.tag !== 'Project') {
+    throw new Error('Invalid project structure');
+  }
+
+  const version = root.attrs.version || '0.12.0';
+  const transportEl = findChild(root, 'Transport');
+  const tempoEl = findChild(transportEl, 'Tempo');
+  const tsigEl = findChild(transportEl, 'TimeSignature');
+  const bpm = Math.max(20, Math.min(360, Number(tempoEl?.attrs.value) || 120));
+  const timeSignature: [number, number] = [
+    Math.max(1, Math.min(16, Math.round(Number(tsigEl?.attrs.numerator) || 4))),
+    Math.max(1, Math.min(16, Math.round(Number(tsigEl?.attrs.denominator) || 4))),
+  ];
+
+  const arrangementEl = findChild(root, 'Arrangement');
+  let duration = Number(arrangementEl?.attrs.duration) || 0;
+  const markers: DawProjectMarker[] = [];
+  const markersEl = findChild(arrangementEl, 'Markers');
+  for (const m of findChildren(markersEl, 'Marker')) {
+    const t = Number(m.attrs.time);
+    if (Number.isFinite(t)) {
+      markers.push({
+        name: m.attrs.name || 'Marker',
+        time: t,
+        ...(m.attrs.color ? { color: m.attrs.color } : {}),
+      });
+    }
+  }
+
+  const audioFiles: Record<string, Uint8Array> = {};
+  for (const [name, data] of files.entries()) {
+    if (name !== 'project.xml' && name !== 'metadata.xml') {
+      audioFiles[name] = data;
+    }
+  }
+
+  const structureEl = findChild(root, 'Structure');
+  const tracks: DAWTrack[] = [];
+
+  for (const trEl of findChildren(structureEl, 'Track')) {
+    const id = trEl.attrs.id || `track-${tracks.length + 1}`;
+    const name = trEl.attrs.name || `Track ${tracks.length + 1}`;
+    const contentType = trEl.attrs.contentType || 'audio';
+    const rawType = trEl.attrs.type;
+    const type: DAWTrack['type'] =
+      rawType === 'stem' ||
+      rawType === 'sample' ||
+      rawType === 'pianoroll' ||
+      rawType === 'sequencer' ||
+      rawType === 'strudel'
+        ? rawType
+        : contentType === 'notes'
+          ? 'pianoroll'
+          : 'stem';
+
+    const chanEl = findChild(trEl, 'Channel');
+    const volume = Number(findChild(chanEl, 'Volume')?.attrs.value ?? 1);
+    const pan = Number(findChild(chanEl, 'Pan')?.attrs.value ?? 0);
+    const muted = findChild(chanEl, 'Mute')?.attrs.value === 'true';
+    const solo = findChild(chanEl, 'Solo')?.attrs.value === 'true';
+
+    const clips: DAWClip[] = [];
+    for (const cEl of findChildren(trEl, 'Clip')) {
+      const audioEl = findChild(cEl, 'Audio');
+      const startTime = Number(cEl.attrs.time) || 0;
+      const clipDur = Number(cEl.attrs.duration) || 0;
+      duration = Math.max(duration, startTime + clipDur);
+      clips.push({
+        id: cEl.attrs.id || `clip-${clips.length + 1}`,
+        name: cEl.attrs.name || 'Clip',
+        url: audioEl?.attrs.file || '',
+        startTime,
+        duration: clipDur,
+        offset: Number(cEl.attrs.playStart) || 0,
+        ...(cEl.attrs.fadeIn ? { fadeIn: Number(cEl.attrs.fadeIn) } : {}),
+        ...(cEl.attrs.fadeOut ? { fadeOut: Number(cEl.attrs.fadeOut) } : {}),
+        ...(cEl.attrs.gainDb ? { gainDb: Number(cEl.attrs.gainDb) } : {}),
+      });
+    }
+
+    const notesEl = findChild(trEl, 'Notes');
+    const pianoRollNotes: MpeNote[] = [];
+    for (const nEl of findChildren(notesEl, 'Note')) {
+      const midi = Math.max(0, Math.min(127, Math.round(Number(nEl.attrs.key) || 60)));
+      const note: MpeNote = {
+        id: nEl.attrs.id || `note-${pianoRollNotes.length + 1}`,
+        pitch: nEl.attrs.pitch || midiToPitchName(midi),
+        midi,
+        startTime: Number(nEl.attrs.time) || 0,
+        duration: Math.max(0.0625, Number(nEl.attrs.duration) || 1),
+        velocity: Math.max(0.01, Math.min(1, Number(nEl.attrs.vel) || 0.8)),
+        ...(nEl.attrs.channel !== undefined ? { channel: Number(nEl.attrs.channel) } : {}),
+        ...(nEl.attrs.pitchBend !== undefined ? { pitchBend: Number(nEl.attrs.pitchBend) } : {}),
+        ...(nEl.attrs.slide !== undefined ? { slide: Number(nEl.attrs.slide) } : {}),
+        ...(nEl.attrs.pressure !== undefined ? { pressure: Number(nEl.attrs.pressure) } : {}),
+      };
+      pianoRollNotes.push(note);
+    }
+
+    const devicesEl = findChild(trEl, 'Devices');
+    const devices: Device[] = [];
+    for (const dEl of findChildren(devicesEl, 'Device')) {
+      const params: Record<string, number | string | boolean> = {};
+      for (const pEl of dEl.children) {
+        const pid = pEl.attrs.id;
+        if (!pid) continue;
+        if (pEl.tag === 'BoolParameter') params[pid] = pEl.attrs.value === 'true';
+        else if (pEl.tag === 'RealParameter') params[pid] = Number(pEl.attrs.value) || 0;
+        else if (pEl.tag === 'StringParameter') params[pid] = pEl.attrs.value ?? '';
+      }
+      devices.push({
+        id: dEl.attrs.id || `dev-${devices.length + 1}`,
+        kind: (dEl.attrs.kind || 'eq') as DeviceKind,
+        name: dEl.attrs.name || 'Device',
+        enabled: dEl.attrs.enabled !== 'false',
+        bypassed: dEl.attrs.bypassed === 'true',
+        ...(dEl.attrs.pluginId ? { pluginId: dEl.attrs.pluginId } : {}),
+        ...(dEl.attrs.preset ? { preset: dEl.attrs.preset } : {}),
+        ...(dEl.attrs.stateBase64 ? { stateBase64: dEl.attrs.stateBase64 } : {}),
+        params,
+      });
+    }
+
+    const eqEl = findChild(trEl, 'Equalizer');
+    if (eqEl && id === 'master' && !devices.some((d) => d.kind === 'eq')) {
+      const eqDevice = createDefaultDevice('eq');
+      eqDevice.name = 'Master EQ';
+      eqDevice.params = {
+        ...eqDevice.params,
+        hpfHz: Number(eqEl.attrs.hpfHz) || 0,
+        linearPhase: eqEl.attrs.linearPhase === 'true',
+      };
+      findChildren(eqEl, 'Band')
+        .slice(0, 8)
+        .forEach((bEl, idx) => {
+          const n = idx + 1;
+          eqDevice.params[`b${n}Type`] = bEl.attrs.type || 'peaking';
+          eqDevice.params[`b${n}Mode`] = bEl.attrs.mode || 'stereo';
+          eqDevice.params[`b${n}Freq`] = Number(bEl.attrs.freq) || 1000;
+          eqDevice.params[`b${n}Gain`] = bEl.attrs.enabled !== 'false' ? Number(bEl.attrs.gain) || 0 : 0;
+          eqDevice.params[`b${n}Q`] = Number(bEl.attrs.q) || 1.0;
+        });
+      devices.unshift(eqDevice);
+    }
+
+    const spEl = findChild(trEl, 'Spatial');
+    let spatial: Spatial | undefined;
+    if (spEl) {
+      const orbitKeyframes: OrbitKeyframe[] = findChildren(spEl, 'OrbitKeyframe').map((kEl) => ({
+        time: Number(kEl.attrs.time) || 0,
+        azimuth: Number(kEl.attrs.azimuth) || 0,
+        elevation: Number(kEl.attrs.elevation) || 0,
+        distance: Number(kEl.attrs.distance) || 1,
+      }));
+      spatial = {
+        enabled: spEl.attrs.enabled === 'true',
+        mode: (spEl.attrs.mode === 'hoa' || spEl.attrs.mode === 'stereo' ? spEl.attrs.mode : 'binaural'),
+        binaural: spEl.attrs.binaural !== 'false',
+        azimuth: Number(spEl.attrs.azimuth) || 0,
+        elevation: Number(spEl.attrs.elevation) || 0,
+        distance: Number(spEl.attrs.distance) || 1,
+        spread: Number(spEl.attrs.spread) || 0,
+        roomSize: Number(spEl.attrs.roomSize) || 0.2,
+        roomPreset: spEl.attrs.roomPreset || 'studio',
+        orbitKeyframes,
+      };
+    }
+
+    tracks.push({
+      id,
+      name,
+      type,
+      color: trEl.attrs.color || tokenColor(resolveLaneToken(name || type)),
+      volume: Number.isFinite(volume) ? volume : 1,
+      pan: Number.isFinite(pan) ? pan : 0,
+      muted,
+      solo,
+      fx: { ...DEFAULT_FX },
+      clips,
+      ...(pianoRollNotes.length > 0 ? { pianoRollNotes } : {}),
+      ...(devices.length > 0 ? { devices } : {}),
+      ...(spatial ? { spatial } : {}),
+    });
+  }
+
+  return {
+    version,
+    title,
+    bpm,
+    timeSignature,
+    duration,
+    tracks,
+    markers,
+    audioFiles,
+  };
 }
 
 // ---------- Standard MIDI File Format 1 (.mid) Exporter ----------
