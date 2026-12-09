@@ -1,5 +1,6 @@
-import { formatTimecode, secondsPerBar } from '../snap';
-import type { ScoreChord, ScoreSection } from '../types';
+import { beatToSeconds, formatTimecode, secondsPerBar, secondsToBeat } from '../snap';
+import { colorAlpha, readThemePalette, type TokenPalette } from '../theme';
+import type { ScoreChord, ScoreSection, TempoNode } from '../types';
 
 export interface RulerTick {
   timeSec: number;
@@ -42,31 +43,44 @@ export interface LayoutRulerPillsOptions {
   compactMode?: boolean;
 }
 
-const SECTION_COLORS: Record<string, string> = {
-  intro: '#00ff41',
-  verse: '#00ff41',
-  pre: '#00ccff',
-  chorus: '#00ccff',
-  bridge: '#a855f7',
-  outro: '#a855f7',
-  solo: '#ffaa00',
-  drop: '#ff00a0',
+type SectionPaletteKey = keyof Pick<TokenPalette, 'primary' | 'accent' | 'violet' | 'amber' | 'secondary'>;
+
+const SECTION_TOKEN_KEYS: Readonly<Record<string, SectionPaletteKey>> = {
+  intro: 'primary',
+  verse: 'primary',
+  pre: 'accent',
+  chorus: 'accent',
+  bridge: 'violet',
+  outro: 'violet',
+  solo: 'amber',
+  drop: 'secondary',
 };
 
 function resolveSectionColor(label: string, explicit?: string): string {
   if (explicit) return explicit;
+  const palette = readThemePalette();
   const low = label.toLowerCase();
-  for (const [key, color] of Object.entries(SECTION_COLORS)) {
-    if (low.includes(key)) return color;
+  for (const [key, paletteKey] of Object.entries(SECTION_TOKEN_KEYS)) {
+    if (low.includes(key)) return palette[paletteKey];
   }
-  return '#00ff41';
+  return palette.primary;
+}
+
+function isDigitsOnly(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
 }
 
 export function abbreviateSectionLabel(label: string): string {
   const clean = label.trim();
   const low = clean.toLowerCase();
-  const verseMatch = low.match(/^verse\s*(\d*)$/);
-  if (verseMatch) return `V${verseMatch[1] || '1'}`;
+  if (low.startsWith('verse')) {
+    const rest = low.slice(5).trim();
+    if (isDigitsOnly(rest)) return `V${rest || '1'}`;
+  }
   if (low.startsWith('pre')) return 'Pre';
   if (low.startsWith('chorus')) return 'Ch';
   if (low.startsWith('bridge')) return 'Br';
@@ -186,11 +200,20 @@ export function computeRulerTicks(opts: {
   bpm: number;
   timeSignature?: [number, number];
   minMajorSpacingPx?: number;
+  tempoMap?: readonly TempoNode[];
 }): RulerTick[] {
   const width = Math.max(1, opts.width);
   const span = Math.max(0.01, opts.viewEnd - opts.viewStart);
-  const barSec = secondsPerBar(opts.bpm, opts.timeSignature ?? [4, 4]);
-  const pxPerBar = (barSec / span) * width;
+  const sig = opts.timeSignature ?? [4, 4];
+  const num = Math.max(1, Math.round(sig[0] || 4));
+  const den = Math.max(1, Math.round(sig[1] || 4));
+  const quarterBeatsPerBar = num * (4 / den);
+  const hasTempoMap = Boolean(opts.tempoMap && opts.tempoMap.length > 0);
+  const barSec = secondsPerBar(opts.bpm, sig);
+  const startBeat = hasTempoMap ? secondsToBeat(opts.viewStart, opts.tempoMap, opts.bpm) : opts.viewStart / (60 / Math.max(20, opts.bpm || 120));
+  const endBeat = hasTempoMap ? secondsToBeat(opts.viewEnd, opts.tempoMap, opts.bpm) : opts.viewEnd / (60 / Math.max(20, opts.bpm || 120));
+  const visibleBars = Math.max(0.001, (endBeat - startBeat) / quarterBeatsPerBar);
+  const pxPerBar = hasTempoMap ? width / visibleBars : (barSec / span) * width;
   const minMajorPx = Math.max(48, opts.minMajorSpacingPx ?? (width <= 420 ? 72 : 96));
 
   const barSteps = [1, 2, 4, 5, 8, 10, 16, 20, 32];
@@ -202,13 +225,15 @@ export function computeRulerTicks(opts: {
     }
   }
 
-  const firstBar = Math.max(0, Math.floor(opts.viewStart / barSec));
+  const firstBar = Math.max(0, Math.floor(startBeat / quarterBeatsPerBar));
   const alignedFirst = Math.floor(firstBar / barStep) * barStep;
-  const lastBar = Math.ceil(opts.viewEnd / barSec) + 1;
+  const lastBar = Math.ceil(endBeat / quarterBeatsPerBar) + 1;
   const ticks: RulerTick[] = [];
 
   for (let b = alignedFirst; b <= lastBar; b += barStep) {
-    const t = b * barSec;
+    const t = hasTempoMap
+      ? beatToSeconds(b * quarterBeatsPerBar, opts.tempoMap, opts.bpm)
+      : b * barSec;
     if (t < opts.viewStart - 0.001 || t > opts.viewEnd + 0.001) continue;
     const x = ((t - opts.viewStart) / span) * width;
     ticks.push({
@@ -230,6 +255,7 @@ export interface RenderRulerOptions {
   viewEnd: number;
   bpm: number;
   timeSignature?: [number, number];
+  tempoMap?: readonly TempoNode[];
   sections?: readonly ScoreSection[];
   chords?: readonly ScoreChord[];
   playhead?: number;
@@ -253,13 +279,15 @@ export function renderRuler(canvas: HTMLCanvasElement, opts: RenderRulerOptions)
   const pillH = Math.max(14, cssH - pillY - 3);
   const span = Math.max(0.01, opts.viewEnd - opts.viewStart);
 
+  const palette = readThemePalette();
+
   ctx.save();
   ctx.scale(dpr, dpr);
-  ctx.fillStyle = '#0a0a0a';
+  ctx.fillStyle = palette.surface0;
   ctx.fillRect(0, 0, cssW, cssH);
 
   // Strip separator
-  ctx.strokeStyle = '#262626';
+  ctx.strokeStyle = palette.border;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, topH);
@@ -270,9 +298,9 @@ export function renderRuler(canvas: HTMLCanvasElement, opts: RenderRulerOptions)
   if (opts.loop?.enabled && opts.loop.end > opts.loop.start) {
     const lx = ((opts.loop.start - opts.viewStart) / span) * cssW;
     const rx = ((opts.loop.end - opts.viewStart) / span) * cssW;
-    ctx.fillStyle = 'rgba(255, 170, 0, 0.18)';
+    ctx.fillStyle = colorAlpha(palette.amber, 0.18);
     ctx.fillRect(lx, 0, Math.max(2, rx - lx), topH);
-    ctx.fillStyle = '#ffaa00';
+    ctx.fillStyle = palette.amber;
     ctx.fillRect(lx, 0, Math.max(2, rx - lx), 2);
   }
 
@@ -283,17 +311,18 @@ export function renderRuler(canvas: HTMLCanvasElement, opts: RenderRulerOptions)
     viewEnd: opts.viewEnd,
     bpm: opts.bpm,
     timeSignature: opts.timeSignature,
+    tempoMap: opts.tempoMap,
   });
   ctx.font = '10px "Courier New", monospace';
   for (const tick of ticks) {
-    ctx.strokeStyle = '#333333';
+    ctx.strokeStyle = palette.borderHi;
     ctx.beginPath();
     ctx.moveTo(tick.x, 0);
     ctx.lineTo(tick.x, topH);
     ctx.stroke();
 
     const label = cssW <= 420 ? tick.timeLabel : `${tick.barLabel} ${tick.timeLabel}`;
-    ctx.fillStyle = '#d4d4d4';
+    ctx.fillStyle = palette.inkDim;
     ctx.fillText(label, Math.min(cssW - 36, tick.x + 4), topH - 6);
   }
 
@@ -306,7 +335,7 @@ export function renderRuler(canvas: HTMLCanvasElement, opts: RenderRulerOptions)
   });
 
   for (const pill of pills) {
-    ctx.fillStyle = 'rgba(18, 24, 22, 0.9)';
+    ctx.fillStyle = colorAlpha(palette.surface2, 0.9);
     ctx.fillRect(pill.x, pillY, pill.width, pillH);
     ctx.strokeStyle = pill.color;
     ctx.lineWidth = 1;
@@ -317,7 +346,7 @@ export function renderRuler(canvas: HTMLCanvasElement, opts: RenderRulerOptions)
 
     if (pill.chordLabel) {
       const cw = ctx.measureText(pill.chordLabel).width;
-      ctx.fillStyle = '#d4d4d4';
+      ctx.fillStyle = palette.inkDim;
       ctx.fillText(pill.chordLabel, pill.x + pill.width - cw - 6, pillY + pillH - 5);
     }
   }
@@ -326,7 +355,7 @@ export function renderRuler(canvas: HTMLCanvasElement, opts: RenderRulerOptions)
   if (opts.playhead !== undefined && Number.isFinite(opts.playhead)) {
     const px = ((opts.playhead - opts.viewStart) / span) * cssW;
     if (px >= 0 && px <= cssW) {
-      ctx.strokeStyle = '#00ff41';
+      ctx.strokeStyle = palette.primary;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(px, 0);
