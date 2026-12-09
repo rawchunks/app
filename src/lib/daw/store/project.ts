@@ -1,12 +1,19 @@
 import type { StateCreator } from 'zustand';
 import { dawEngine } from '../engine';
+import { migrateRetiredTrackDevices, wclapHost } from '../wclap';
 import { getStemColor } from '../palette';
 import { retained } from '../takes';
 import {
   DEFAULT_FX,
+  createDefaultAuxReturns,
   createDefaultBus,
-  createDefaultMasterEq,
+  createDefaultControlRoomState,
+  createDefaultMeterMap,
+  createDefaultModMacros,
+  createDefaultModSources,
   createDefaultSpatial,
+  createDefaultTempoMap,
+  createDefaultVcaGroups,
   extractProvenance,
   type DAWState,
   type DAWTrack,
@@ -46,6 +53,7 @@ export function createProjectSlice(
     initProject: (songId, songTitle, duration, masterUrl, project) => {
       onProjectInit?.();
       watchers.abortAll();
+      wclapHost.destroyAll();
       const dur = duration > 0 ? duration : 60;
       const masterTrack: DAWTrack = {
         id: 'master',
@@ -82,6 +90,16 @@ export function createProjectSlice(
 
       const takesList = project?.takes ?? [];
       const provenance = extractProvenance(takesList);
+      const prevControlRoom = get().controlRoom;
+      const initialControlRoom =
+        project?.session?.controlRoom && typeof project.session.controlRoom === 'object'
+          ? {
+              ...createDefaultControlRoomState(),
+              ...structuredClone(project.session.controlRoom),
+            }
+          : prevControlRoom
+            ? structuredClone(prevControlRoom)
+            : createDefaultControlRoomState();
 
       set({
         songId,
@@ -116,13 +134,36 @@ export function createProjectSlice(
         isAligningLyrics: false,
         activeWorkbenchTab: 'master',
         activeRightTab: 'create',
-        masterEq: createDefaultMasterEq(),
+        tempoMap: createDefaultTempoMap(provenance.bpm ?? 128),
+        meterMap: createDefaultMeterMap([4, 4]),
+        markers: [],
+        vcaGroups: createDefaultVcaGroups(),
+        modMacros: createDefaultModMacros(),
+        modSources: createDefaultModSources(),
+        globalModRoutes: [],
+        controlRoom: initialControlRoom,
+        auxBuses: {},
         matchTargetLufs: -14,
         abCompareOriginal: false,
         songScore: null,
         musicalTypingTarget: null,
         automationVisible: false,
+        stageTool: 'select',
+        autoPassByTrack: {},
         spectralMode: 'wave',
+        spectralViewMode: 'wave',
+        spectralTool: 'box',
+        spectralDeltaAudition: false,
+        spectralBrushSize: 24,
+        spectralGainDb: -18,
+        metronomeEnabled: false,
+        countInBars: 0,
+        mixerRoutingOpen: false,
+        dimSolo: false,
+        monoMaster: false,
+        midiLearnTarget: null,
+        midiMappings: [],
+        auxReturns: createDefaultAuxReturns(),
         modRoutes: [],
         automationLanes: [],
       });
@@ -132,9 +173,17 @@ export function createProjectSlice(
       if (project?.stems.length) get().syncStems(project.stems);
       if (project?.session) {
         const saved = consolidateCanonicalTracks(retained(project.session.tracks, project.takes), true);
+        const restoredControlRoom =
+          project.session.controlRoom && typeof project.session.controlRoom === 'object'
+            ? {
+                ...createDefaultControlRoomState(),
+                ...structuredClone(project.session.controlRoom),
+              }
+            : initialControlRoom;
         set({
           ...project.session,
           tracks: saved,
+          controlRoom: restoredControlRoom,
           selectedTrackId: 'master',
           selection: get().selection,
           operations: project.session.operations.filter(
@@ -142,10 +191,43 @@ export function createProjectSlice(
           ),
         });
         if (project.stems.length) get().syncStems(project.stems);
-        const finalTracks = consolidateCanonicalTracks(get().tracks, true);
-        set({ tracks: finalTracks });
+        const finalTracksRaw = consolidateCanonicalTracks(get().tracks, true);
+        const migratedProject = migrateRetiredTrackDevices(
+          finalTracksRaw,
+          get().auxReturns,
+          get().auxBuses as Record<number, any>,
+        );
+        const finalTracks = migratedProject.tracks;
+        set({
+          tracks: finalTracks,
+          ...(migratedProject.auxReturns ? { auxReturns: migratedProject.auxReturns } : {}),
+          ...(migratedProject.auxBuses ? { auxBuses: migratedProject.auxBuses } : {}),
+        });
+        const restoredState = get();
         for (const track of finalTracks) {
+          const hasSamplerZones = Array.isArray(track.samplerZones) && track.samplerZones.length > 0;
+          if (
+            track.type === 'sequencer' ||
+            track.type === 'pianoroll' ||
+            track.type === 'strudel' ||
+            track.instrumentKind === 'sampler' ||
+            hasSamplerZones
+          ) {
+            dawEngine.scheduleTrack(track);
+          }
           if (track.fx) dawEngine.updateTrackFx(track.id, track.fx);
+          dawEngine.updateTrackDevices(track.id, track.devices ?? []);
+          const trackBlobs =
+            track.clips.find((c) => Array.isArray(c.pitchBlobs) && c.pitchBlobs.length > 0)?.pitchBlobs ??
+            track.pitchBlobs;
+          const pitchDev = (track.devices ?? []).find((d) => d.kind === 'pitch');
+          if (pitchDev && trackBlobs && trackBlobs.length > 0) {
+            void dawEngine
+              .setPitchBlobs(track.id, pitchDev.id, trackBlobs)
+              .catch((err) => console.warn('[project] setPitchBlobs hydrate failed:', err));
+          }
+          if (track.bus) dawEngine.updateTrackBus(track.id, track.bus);
+          if (track.spatial) dawEngine.updateTrackSpatial(track.id, track.spatial);
           if (track.mixer) dawEngine.updateTrackMixer(track.id, track.mixer as any);
           for (const clip of track.clips) {
             if (clip.url) {
@@ -156,8 +238,34 @@ export function createProjectSlice(
             dawEngine.applyTrackSculpt(track.id);
           }
         }
+        if (restoredState.bpm > 0) dawEngine.setBpm(restoredState.bpm);
+        if (restoredState.auxReturns) dawEngine.syncAuxReturns(restoredState.auxReturns);
+        dawEngine.setMetronome(Boolean(restoredState.metronomeEnabled));
+        if (restoredState.monoMaster) {
+          dawEngine.updateTrackBus('master', { mono: true });
+        }
+        for (const track of finalTracks) {
+          dawEngine.clearAutomation(track.id);
+        }
+        for (const lane of restoredState.automationLanes) {
+          dawEngine.setAutomationLane(lane);
+        }
+        dawEngine.syncSectionEdits(restoredState.sectionEdits);
+        dawEngine.syncModRoutes(restoredState.modRoutes, finalTracks);
+        dawEngine.setAbCompare(Boolean(restoredState.abCompareOriginal));
+        if (restoredState.controlRoom) {
+          dawEngine.setMonitorState(restoredState.controlRoom);
+          if (Array.isArray(restoredState.controlRoom.calBands)) {
+            for (const b of restoredState.controlRoom.calBands) {
+              dawEngine.setMonitorCalBand(b.band, b.freq, b.gainDb, b.q);
+            }
+          }
+          dawEngine.setMonitorTalkbackDim(Boolean(restoredState.controlRoom.talkbackDim));
+          dawEngine.setMonitorMute(Boolean(restoredState.controlRoom.muted));
+        }
       }
       get().syncLayerTracks();
+      void wclapHost.hydrateTracks(get().tracks, get().auxReturns, get().auxBuses);
     },
 
     resetDaw: () => {
@@ -165,6 +273,9 @@ export function createProjectSlice(
       history.reset();
       setMusicalTypingTargetGlobal(null);
       dawEngine.resetProject();
+      const preservedControlRoom = get().controlRoom
+        ? structuredClone(get().controlRoom)
+        : createDefaultControlRoomState();
       set({
         songId: '',
         songTitle: '',
@@ -174,13 +285,36 @@ export function createProjectSlice(
         sculptMode: 'granular',
         activeWorkbenchTab: 'master',
         activeRightTab: 'create',
-        masterEq: createDefaultMasterEq(),
+        tempoMap: createDefaultTempoMap(128),
+        meterMap: createDefaultMeterMap([4, 4]),
+        markers: [],
+        vcaGroups: createDefaultVcaGroups(),
+        modMacros: createDefaultModMacros(),
+        modSources: createDefaultModSources(),
+        globalModRoutes: [],
+        controlRoom: preservedControlRoom,
+        auxBuses: {},
         matchTargetLufs: -14,
         abCompareOriginal: false,
         songScore: null,
         musicalTypingTarget: null,
         automationVisible: false,
+        stageTool: 'select',
+        autoPassByTrack: {},
         spectralMode: 'wave',
+        spectralViewMode: 'wave',
+        spectralTool: 'box',
+        spectralDeltaAudition: false,
+        spectralBrushSize: 24,
+        spectralGainDb: -18,
+        metronomeEnabled: false,
+        countInBars: 0,
+        mixerRoutingOpen: false,
+        dimSolo: false,
+        monoMaster: false,
+        midiLearnTarget: null,
+        midiMappings: [],
+        auxReturns: createDefaultAuxReturns(),
         modRoutes: [],
         automationLanes: [],
         isPlaying: false,
