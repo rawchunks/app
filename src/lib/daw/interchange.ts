@@ -2266,3 +2266,440 @@ export async function probeIamfPlaybackSupport(): Promise<IamfPlaybackSupport> {
     playbackMode: supported ? 'native' : 'binaural-fallback',
   };
 }
+
+export interface ProExportOptions {
+  format: 'wav16' | 'wav24' | 'wav32f' | 'flac16' | 'flac24' | 'mp3-192' | 'mp3-320' | 'adm-bwf';
+  ditherBits?: 0 | 16 | 24;
+  ditherShape?: 'tpdf' | 'shaped' | 'none';
+  maxTailSec?: number;
+}
+
+export function proExportFormatToCode(format: ProExportOptions['format']): 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 {
+  switch (format) {
+    case 'wav16':
+      return 0;
+    case 'wav24':
+      return 1;
+    case 'wav32f':
+      return 2;
+    case 'flac16':
+      return 3;
+    case 'flac24':
+      return 4;
+    case 'mp3-192':
+      return 5;
+    case 'mp3-320':
+      return 6;
+    case 'adm-bwf':
+      return 7;
+  }
+}
+
+export interface AdmBwfKeyframe {
+  rtimeSec: number;
+  durationSec: number;
+  azimuth: number;
+  elevation: number;
+  distance: number;
+  gain?: number;
+}
+
+export interface AdmBwfObjectTrack {
+  name: string;
+  pcm: Float32Array;
+  isBed?: boolean;
+  azimuth?: number;
+  elevation?: number;
+  distance?: number;
+  gain?: number;
+  keyframes?: AdmBwfKeyframe[];
+}
+
+export interface AdmBwfExportOptions {
+  title?: string;
+  bpm?: number;
+  originationDate?: string;
+  ditherShape?: DitherShape;
+  objects?: AdmBwfObjectTrack[];
+  customAxml?: string | Uint8Array;
+}
+
+export interface RenderAdmBwfParams {
+  tracks: readonly DAWTrack[];
+  targetIds: string[];
+  startSec: number;
+  endSec: number;
+  sampleRate?: number;
+  title?: string;
+  bpm?: number;
+  originationDate?: string;
+  ditherShape?: DitherShape;
+  maxTailSec?: number;
+  normMode?: 'none' | 'peak' | 'lufs14';
+  targetLufs?: number;
+  ceilingDbTp?: number;
+  automationLanes?: readonly AutomationLane[];
+  renderTrackPcm?: (
+    trackIds: string[],
+    endSec: number,
+    startSec: number,
+    opts?: { sampleRate?: number; maxTailSec?: number; allowSilence?: boolean; bypassSpatial?: boolean },
+  ) => Promise<{ channels: Float32Array[]; sampleRate: number }>;
+}
+
+function getTodayIsoDateUtc(): string {
+  const now = new Date();
+  const y = String(now.getUTCFullYear()).padStart(4, '0');
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(now.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Encodes stereo bed + optional discrete 3D object Float32 PCM buffers and spatial keyframes
+ * into a standards-compliant ITU-R BS.2076 RF64 ADM BWF file (`RF64` + `ds64` + `bext` +
+ * `fmt ` + `data` + `chna` + `axml` + `iXML`) off the main thread.
+ */
+export async function encodeAdmBwfOffThread(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate = 48000,
+  optionsOrAxml?: AdmBwfExportOptions | string | Uint8Array,
+): Promise<Uint8Array> {
+  const lCopy = left.slice();
+  const rCopy = right.slice();
+  const transfers: Transferable[] = [lCopy.buffer, rCopy.buffer];
+
+  let customAxmlInput: string | Uint8Array | undefined;
+  let title: string | undefined;
+  let bpm: number | undefined;
+  let originationDate: string | undefined;
+  let ditherShape: DitherShape | undefined;
+  let workerObjects: WorkerAdmBwfObject[] | undefined;
+
+  if (typeof optionsOrAxml === 'string' || optionsOrAxml instanceof Uint8Array) {
+    customAxmlInput = optionsOrAxml;
+  } else if (optionsOrAxml && typeof optionsOrAxml === 'object') {
+    customAxmlInput = optionsOrAxml.customAxml;
+    title = optionsOrAxml.title;
+    bpm = optionsOrAxml.bpm;
+    originationDate = optionsOrAxml.originationDate;
+    ditherShape = optionsOrAxml.ditherShape;
+    if (Array.isArray(optionsOrAxml.objects) && optionsOrAxml.objects.length > 0) {
+      workerObjects = optionsOrAxml.objects.map((obj) => {
+        const pcmCopy = obj.pcm.slice();
+        transfers.push(pcmCopy.buffer);
+        return {
+          name: obj.name,
+          pcm: pcmCopy,
+          ...(obj.isBed !== undefined ? { isBed: obj.isBed } : {}),
+          ...(obj.azimuth !== undefined ? { azimuth: obj.azimuth } : {}),
+          ...(obj.elevation !== undefined ? { elevation: obj.elevation } : {}),
+          ...(obj.distance !== undefined ? { distance: obj.distance } : {}),
+          ...(obj.gain !== undefined ? { gain: obj.gain } : {}),
+          ...(obj.keyframes && obj.keyframes.length > 0 ? { keyframes: obj.keyframes } : {}),
+        };
+      });
+    }
+  }
+
+  const axmlBytes =
+    typeof customAxmlInput === 'string' && customAxmlInput.length > 0
+      ? new TextEncoder().encode(customAxmlInput)
+      : customAxmlInput instanceof Uint8Array && customAxmlInput.byteLength > 0
+        ? customAxmlInput.slice()
+        : undefined;
+  if (axmlBytes) transfers.push(axmlBytes.buffer);
+
+  const res = await callBounceWorker<
+    Extract<BounceWorkerResponse, { ok: true; kind: 'encodeAdmBwf' }>
+  >(
+    {
+      kind: 'encodeAdmBwf',
+      left: lCopy,
+      right: rCopy,
+      sampleRate: Math.max(8000, Math.round(sampleRate)),
+      ...(title ? { title } : {}),
+      ...(bpm !== undefined ? { bpm } : {}),
+      originationDate: originationDate ?? getTodayIsoDateUtc(),
+      ...(ditherShape ? { ditherShape } : {}),
+      ...(workerObjects ? { objects: workerObjects } : {}),
+      ...(axmlBytes ? { customAxml: axmlBytes } : {}),
+    },
+    transfers,
+  );
+  return res.bytes;
+}
+
+function evalAutomationLaneAt(lane: AutomationLane, timeSec: number): number | null {
+  const pts = lane.points;
+  if (!pts || pts.length === 0) return null;
+  const trim = lane.trimOffset || 0;
+  if (timeSec <= pts[0].time) return pts[0].value + trim;
+  const last = pts[pts.length - 1];
+  if (timeSec >= last.time) return last.value + trim;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (timeSec >= a.time && timeSec <= b.time) {
+      const span = Math.max(1e-6, b.time - a.time);
+      const u = (timeSec - a.time) / span;
+      return a.value + (b.value - a.value) * u + trim;
+    }
+  }
+  return last.value + trim;
+}
+
+function buildAdmTrackKeyframes(
+  track: DAWTrack,
+  startSec: number,
+  durationSec: number,
+  baseAzimuth: number,
+  baseElevation: number,
+  baseDistance: number,
+  baseGain: number,
+  automationLanes: readonly AutomationLane[] | undefined,
+): AdmBwfKeyframe[] {
+  const orbitFrames = extractTrackOrbitKeyframes(track, track.spatial?.spread ?? 0);
+  if (orbitFrames.length > 0) {
+    const sorted = orbitFrames
+      .map((kf) => ({
+        t: Math.max(0, Math.min(durationSec, kf.timeSec - startSec)),
+        azimuth: kf.azimuthDeg,
+        elevation: kf.elevationDeg,
+        distance: kf.distance,
+      }))
+      .sort((a, b) => a.t - b.t);
+    const out: AdmBwfKeyframe[] = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const cur = sorted[i];
+      const nextT = i + 1 < sorted.length ? sorted[i + 1].t : durationSec;
+      out.push({
+        rtimeSec: cur.t,
+        durationSec: Math.max(0.01, nextT - cur.t),
+        azimuth: cur.azimuth,
+        elevation: cur.elevation,
+        distance: cur.distance,
+        gain: baseGain,
+      });
+    }
+    return out;
+  }
+
+  const trackLanes = (automationLanes ?? []).filter((l) => l.trackId === track.id && l.points.length > 0);
+  const findSpatialLane = (axis: 'azimuth' | 'elevation' | 'distance') =>
+    trackLanes.find((l) => {
+      const lower = (l.paramKey ?? l.param).toLowerCase();
+      return lower === axis || lower.endsWith(`:${axis}`) || lower.endsWith(`.${axis}`);
+    });
+  const azLane = findSpatialLane('azimuth');
+  const elLane = findSpatialLane('elevation');
+  const distLane = findSpatialLane('distance');
+
+  if (azLane || elLane || distLane) {
+    const timeSet = new Set<number>([0]);
+    for (const lane of [azLane, elLane, distLane]) {
+      if (!lane) continue;
+      for (const pt of lane.points) {
+        const rel = pt.time - startSec;
+        if (rel >= 0 && rel <= durationSec) timeSet.add(rel);
+      }
+    }
+    const times = Array.from(timeSet).sort((a, b) => a - b);
+    return times.map((t, i) => {
+      const absT = startSec + t;
+      const nextT = i + 1 < times.length ? times[i + 1] : durationSec;
+      const azRaw = azLane ? evalAutomationLaneAt(azLane, absT) : null;
+      const elRaw = elLane ? evalAutomationLaneAt(elLane, absT) : null;
+      const distRaw = distLane ? evalAutomationLaneAt(distLane, absT) : null;
+      return {
+        rtimeSec: t,
+        durationSec: Math.max(0.01, nextT - t),
+        azimuth: azRaw !== null ? Math.max(-180, Math.min(180, -180 + azRaw * 360)) : baseAzimuth,
+        elevation: elRaw !== null ? Math.max(-90, Math.min(90, -90 + elRaw * 180)) : baseElevation,
+        distance: distRaw !== null ? Math.max(0.1, Math.min(10, 0.2 + distRaw * 4.8)) : baseDistance,
+        gain: baseGain,
+      };
+    });
+  }
+
+  return [
+    {
+      rtimeSec: 0,
+      durationSec: Math.max(0.01, durationSec),
+      azimuth: baseAzimuth,
+      elevation: baseElevation,
+      distance: baseDistance,
+      gain: baseGain,
+    },
+  ];
+}
+
+function fitMonoPcm(channels: readonly Float32Array[], targetFrames: number, gainScalar: number): Float32Array {
+  const out = new Float32Array(targetFrames);
+  const srcL = channels[0];
+  const srcR = channels[1] ?? srcL;
+  if (!srcL) return out;
+  const n = Math.min(targetFrames, srcL.length, srcR ? srcR.length : srcL.length);
+  for (let i = 0; i < n; i++) {
+    out[i] = 0.5 * (srcL[i] + srcR[i]) * gainScalar;
+  }
+  return out;
+}
+
+/**
+ * Renders and encodes a full multi-channel ITU-R BS.2076 RF64 ADM BWF master containing:
+ * - Channels 1-2: Stereo Bed (master / non-object bed stems)
+ * - Channels 3..N: Discrete isolated mono 3D objects for every active spatial (or multi-track) lane,
+ *   complete with orbit keyframes, ORB1 state, and spatial automation lanes.
+ */
+export async function renderAdmBwfOffThread(params: RenderAdmBwfParams): Promise<Uint8Array> {
+  const { dawEngine, normalizeBounceAudio } = await import('./engine');
+  const renderFn =
+    params.renderTrackPcm ??
+    ((
+      ids: string[],
+      endSec: number,
+      startSec: number,
+      opts?: { sampleRate?: number; maxTailSec?: number; allowSilence?: boolean; bypassSpatial?: boolean },
+    ) =>
+      dawEngine.renderPcm(ids, endSec, startSec, {
+        sampleRate: opts?.sampleRate ?? params.sampleRate,
+        maxTailSec: opts?.maxTailSec ?? params.maxTailSec,
+        allowSilence: opts?.allowSilence ?? true,
+        ...(opts?.bypassSpatial ? { bypassSpatial: true } : {}),
+      }));
+
+  const targetSet = new Set(params.targetIds);
+  const candidateTracks = params.tracks.filter((t) => {
+    if (t.id === 'master' || t.muted || t.mixer?.muted || t.mounted === false) return false;
+    return targetSet.size === 0 || targetSet.has('master') || targetSet.has(t.id);
+  });
+
+  const isExplicitSpatialObject = (t: DAWTrack): boolean => {
+    if (t.spatial?.enabled && t.spatial.mode !== 'stereo') return true;
+    const hasSpacePlugin = (t.devices ?? []).some(
+      (d) => d.kind === 'wclap' && d.pluginId === 'space.rawchunks.space' && d.enabled && !d.bypassed,
+    );
+    if (hasSpacePlugin) return true;
+    if (Array.isArray(t.spatial?.orbitKeyframes) && t.spatial.orbitKeyframes.length > 0) return true;
+    return Boolean(
+      (params.automationLanes ?? []).some((l) => {
+        if (l.trackId !== t.id || l.points.length === 0) return false;
+        const lower = (l.paramKey ?? l.param).toLowerCase();
+        return lower.includes('azimuth') || lower.includes('elevation') || lower.includes('distance');
+      }),
+    );
+  };
+
+  const explicitSpatialTracks = candidateTracks.filter(isExplicitSpatialObject);
+  // Strictly partition bed vs discrete 3D objects: when no explicit spatial tracks exist,
+  // render a stereo bed-only ADM BWF (`objectTracks = []`) so NO track is ever double-counted (+6 dB)!
+  const objectTracks = explicitSpatialTracks.slice(0, 26);
+  const objectTrackIdSet = new Set(objectTracks.map((t) => t.id));
+  const hasSeparatedStems = candidateTracks.some(
+    (t) => t.type === 'stem' || Boolean(t.stemType),
+  );
+  const excludeMasterFromBed = hasSeparatedStems;
+  const bedTrackIds = params.targetIds.filter(
+    (id) => !objectTrackIdSet.has(id) && !(excludeMasterFromBed && id === 'master'),
+  );
+
+  let bedL: Float32Array;
+  let bedR: Float32Array;
+  let sr = params.sampleRate ?? 48000;
+  let normGainScalar = 1.0;
+
+  if (bedTrackIds.length > 0) {
+    const bedRendered = await renderFn(bedTrackIds, params.endSec, params.startSec, {
+      sampleRate: sr,
+      maxTailSec: params.maxTailSec,
+      allowSilence: true,
+    });
+    sr = bedRendered.sampleRate || sr;
+    const hasExplicitTarget = typeof params.targetLufs === 'number' && Number.isFinite(params.targetLufs);
+    if ((params.normMode && params.normMode !== 'none') || hasExplicitTarget) {
+      const mode = params.normMode && params.normMode !== 'none' ? params.normMode : 'lufs14';
+      const normalized = await normalizeBounceAudio(bedRendered.channels, sr, mode, {
+        ...(hasExplicitTarget ? { targetLufs: params.targetLufs } : {}),
+        ...(typeof params.ceilingDbTp === 'number' && Number.isFinite(params.ceilingDbTp)
+          ? { ceilingDbTp: params.ceilingDbTp }
+          : {}),
+      });
+      bedL = normalized.channels[0] ?? new Float32Array(0);
+      bedR = normalized.channels[1] ?? bedL;
+      normGainScalar = Math.pow(10, normalized.gainDb / 20);
+    } else {
+      bedL = bedRendered.channels[0] ?? new Float32Array(0);
+      bedR = bedRendered.channels[1] ?? bedL;
+    }
+  } else {
+    const fallbackFrames = Math.max(1, Math.round(Math.max(0.01, params.endSec - params.startSec) * sr));
+    bedL = new Float32Array(fallbackFrames);
+    bedR = new Float32Array(fallbackFrames);
+  }
+
+  const targetFrames = Math.max(1, Math.min(bedL.length, bedR.length));
+  const renderedDurationSec = targetFrames / sr;
+
+  const objects: AdmBwfObjectTrack[] = [];
+  for (const track of objectTracks) {
+    const objRendered = await renderFn([track.id], params.endSec, params.startSec, {
+      sampleRate: sr,
+      maxTailSec: params.maxTailSec,
+      allowSilence: true,
+      bypassSpatial: true,
+    });
+    const monoPcm = fitMonoPcm(objRendered.channels, targetFrames, normGainScalar);
+    const orbitDev = (track.devices ?? []).find(
+      (d) => d.kind === 'wclap' && d.pluginId === 'space.rawchunks.space' && d.enabled && !d.bypassed,
+    );
+    const panVal = Math.max(-1, Math.min(1, track.mixer?.pan ?? track.pan ?? 0));
+    const azimuth = track.spatial?.enabled
+      ? track.spatial.azimuth
+      : orbitDev
+        ? Number(orbitDev.params?.['0'] ?? 0)
+        : -panVal * 30;
+    const elevation = track.spatial?.enabled
+      ? track.spatial.elevation
+      : orbitDev
+        ? Number(orbitDev.params?.['1'] ?? 0)
+        : 0;
+    const distance = track.spatial?.enabled
+      ? track.spatial.distance
+      : orbitDev
+        ? Number(orbitDev.params?.['2'] ?? 1)
+        : 1.0;
+    // Track fader volume is already baked into `monoPcm` by `renderFn([track.id])`;
+    // keep ADM block gain at unity (1.0) so downstream renderers never double-apply volume.
+    const gain = 1.0;
+    const keyframes = buildAdmTrackKeyframes(
+      track,
+      params.startSec,
+      renderedDurationSec,
+      azimuth,
+      elevation,
+      distance,
+      gain,
+      params.automationLanes,
+    );
+    objects.push({
+      name: (track.name || track.id).slice(0, 64),
+      pcm: monoPcm,
+      isBed: false,
+      azimuth,
+      elevation,
+      distance,
+      gain,
+      keyframes,
+    });
+  }
+
+  return encodeAdmBwfOffThread(bedL.subarray(0, targetFrames), bedR.subarray(0, targetFrames), sr, {
+    title: params.title,
+    bpm: params.bpm,
+    originationDate: params.originationDate ?? getTodayIsoDateUtc(),
+    ditherShape: params.ditherShape,
+    objects,
+  });
+}
