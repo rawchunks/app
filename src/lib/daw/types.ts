@@ -30,12 +30,262 @@ export interface StemRefreshTask {
   stems?: any[];
 }
 
-export type TrackType = 'stem' | 'sample' | 'sequencer' | 'pianoroll' | 'strudel';
+export type TrackType = 'stem' | 'sample' | 'sequencer' | 'pianoroll' | 'strudel' | 'aux' | 'bus';
+
+export type FadeCurve = 'linear' | 'equalPower' | 'exp' | 'log';
+export type WarpMode = 'elastic' | 'sliced' | 'spectral' | 'granular';
+export type TrackMonitorMode = 'off' | 'in' | 'auto';
+export type AutoMode = 'read' | 'touch' | 'latch' | 'write';
+export type InstrumentKind = 'keys' | 'drums' | 'sampler' | 'pattern' | 'wclap';
+export type SpectralTool = 'box' | 'brush' | 'lasso' | 'comb' | 'heal';
+export type CountInBars = 0 | 1 | 2;
+export type AuxReturnId = 'a' | 'b';
+export type SamplerLoopMode = 'off' | 'forward' | 'pingpong';
+
+export interface WarpMarker {
+  id: string;
+  sourceSec: number;
+  timelineSec: number;
+}
+
+export interface ClipAnchor {
+  position: number;
+  radius: number;
+  gainDb?: number;
+  timeShift?: number;
+  bend?: number;
+  smash?: number;
+  smooth?: number;
+  sharpen?: number;
+}
+
+export interface CompRange {
+  start: number;
+  end: number;
+}
+
+export interface TakeLane {
+  id: string;
+  name: string;
+  clipIds: string[];
+  compRanges: CompRange[];
+  sourceUrl?: string;
+  sourceClips?: Array<Omit<DAWClip, 'buffer'>>;
+}
+
+export interface SamplerZone {
+  id?: string;
+  name?: string;
+  url?: string;
+  clipId?: number;
+  startSample: number;
+  endSample: number;
+  rootNote: number;
+  lowKey: number;
+  highKey: number;
+  lowVel?: number;
+  highVel?: number;
+  gainDb: number;
+  pan: number;
+  loopMode: SamplerLoopMode | boolean;
+  rrGroup?: number;
+  rrIndex?: number;
+}
+
+export interface PitchParams {
+  semitones: number;
+  cents: number;
+  formant: number;
+  stretch: number;
+  scaleLock?: boolean;
+  rootNote?: number;
+  scaleMask?: number;
+  retuneSpeed?: number;
+  formantPreserve?: number;
+  humanize?: number;
+}
+
+export interface ReverbParams {
+  decay: number;
+  predelayMs: number;
+  damping: number;
+  size: number;
+  width: number;
+  wet: number;
+  shimmer: number;
+  irName?: string;
+  irBase64?: string;
+  irChannels?: number;
+  irSampleRate?: number;
+}
+
+export interface MidiDeviceInfo {
+  id: string;
+  name: string;
+}
+
+export interface MidiLearnTarget {
+  trackId: string;
+  deviceId: string;
+  paramKey: string;
+}
+
+export interface MidiMapping {
+  cc: number;
+  channel: number;
+  trackId: string;
+  deviceId: string;
+  paramKey: string;
+  min: number;
+  max: number;
+}
+
+export interface ClipGainPoint {
+  relSec: number;
+  gainDb: number;
+  curve?: number;
+}
+
+export interface Marker {
+  id: string;
+  timeSec: number;
+  label: string;
+  color?: string;
+  custom?: boolean;
+}
+
+export interface TempoNode {
+  beat: number;
+  bpm: number;
+  curve?: number;
+}
+
+export interface MeterNode {
+  bar: number;
+  num: number;
+  den: number;
+}
+
+export interface SendSlot {
+  auxIdx: number;
+  gain: number;
+  pan?: number;
+  tap?: 'pre-fx' | 'pre-fader' | 'post-fader';
+  followPan?: boolean;
+  muted?: boolean;
+}
+
+export interface VcaStrip {
+  index: number;
+  name: string;
+  gain: number;
+  muted: boolean;
+  color?: string;
+}
+
+export type MonitorCheckMode = 'stereo' | 'mono' | 'sides' | 'phone' | 'small' | 'sub';
+
+export interface ControlRoomCalBand {
+  band: number;
+  freq: number;
+  gainDb: number;
+  q: number;
+}
+
+export interface ControlRoomState {
+  refClipId: number;
+  refActive: boolean;
+  refGainDb: number;
+  checkMode: MonitorCheckMode;
+  crossfeed: number;
+  dim: boolean;
+  talkbackDim: boolean;
+  muted: boolean;
+  calId?: string;
+  calBands?: ControlRoomCalBand[];
+  refLabel?: string;
+  refLufsNote?: string;
+}
+
+export function createDefaultControlRoomState(): ControlRoomState {
+  return {
+    refClipId: -1,
+    refActive: false,
+    refGainDb: 0,
+    checkMode: 'stereo',
+    crossfeed: 0,
+    dim: false,
+    talkbackDim: false,
+    muted: false,
+    calId: 'flat',
+    calBands: [
+      { band: 0, freq: 80, gainDb: 0, q: 0.7 },
+      { band: 1, freq: 2500, gainDb: 0, q: 1.0 },
+      { band: 2, freq: 10000, gainDb: 0, q: 0.8 },
+    ],
+    refLabel: '',
+    refLufsNote: '',
+  };
+}
+
+export interface PitchBlob {
+  id: number;
+  startSec: number;
+  endSec: number;
+  origMidi: number;
+  targetMidi: number;
+  driftAmt: number;
+  vibScale: number;
+  formantSt: number;
+  gainDb: number;
+  timeShiftS: number;
+  unpitched: boolean;
+}
+
+export interface ReviewComment {
+  id: string;
+  timeSec: number;
+  trackId?: string | null;
+  author: string;
+  text: string;
+  resolved?: boolean;
+  createdAt: number;
+}
+
+export interface EditGroup {
+  id: string;
+  name: string;
+  trackIds: string[];
+  phaseLocked: boolean;
+  color?: string;
+}
+
+export interface GlobalModSource {
+  id: number;
+  kind: 'lfo' | 'env' | 'snh' | 'macro' | 'mpe' | 'sidechain';
+  p0: number;
+  p1: number;
+  p2: number;
+  p3: number;
+}
+
+export interface GlobalModRoute {
+  id?: string;
+  srcId: number;
+  targetTrackId: string;
+  targetDeviceId: string;
+  targetParam: string | number;
+  depth: number;
+  bipolar?: boolean;
+  deviceName?: string;
+  deviceKind?: DeviceKind;
+}
 
 export interface DAWClip {
   id: string;
   name: string;
   url: string;
+  opfsKey?: string;
   startTime: number;
   duration: number;
   origin?: number;
@@ -44,8 +294,26 @@ export interface DAWClip {
   buffer?: AudioBuffer;
   fadeIn?: number;
   fadeOut?: number;
+  fadeCurve?: FadeCurve;
+  fadeInShape?: number;
+  fadeInBend?: number;
+  fadeOutShape?: number;
+  fadeOutBend?: number;
+  gainDb?: number;
+  pan?: number;
+  gainEnvelope?: ClipGainPoint[];
+  devices?: Device[];
+  reversed?: boolean;
+  warpMode?: WarpMode;
+  warpMarkers?: WarpMarker[];
+  anchors?: ClipAnchor[];
+  pitchBlobs?: PitchBlob[];
+  takeLaneId?: string;
+  muted?: boolean;
   sculpt?: WaveSculptState;
 }
+
+export type AudioClip = DAWClip;
 
 export interface ClipboardSegment {
   sourceTrackId: string;
@@ -63,6 +331,11 @@ export interface SequencerVoice {
   steps: boolean[];
   velocity: number[];
   muted: boolean;
+  volume?: number;
+  voiceId?: number;
+  chokeGroup?: number;
+  rate?: 'half' | 'trip' | '1x' | '2x' | 0.5 | 0.75 | 1 | 2;
+  stepOffsetsMs?: number[];
 }
 
 export interface PianoRollNote {
@@ -72,6 +345,9 @@ export interface PianoRollNote {
   startTime: number;
   duration: number;
   velocity: number;
+  pitchBend?: number;
+  slide?: number;
+  pressure?: number;
 }
 
 export interface DSPFxConfig {
@@ -153,13 +429,52 @@ export type DeviceKind =
   | 'saturator'
   | 'pitch'
   | 'modulator'
-  | 'spatial'
-  | 'synth'
   | 'drums'
   | 'sampler'
   | 'filter'
   | 'wclap'
-  | 'custom';
+  | 'exciter';
+
+export const ORBIT_PLUGIN_ID = 'space.rawchunks.space' as const;
+export const SYNTH_PLUGIN_ID = 'space.rawchunks.synth' as const;
+export const AMP_PLUGIN_ID = 'space.rawchunks.amp' as const;
+export const DENOISE_PLUGIN_ID = 'space.rawchunks.denoise' as const;
+export const SCULPTOR_PLUGIN_ID = 'space.rawchunks.sculptor' as const;
+export const MTRANS_PLUGIN_ID = 'space.rawchunks.mtrans' as const;
+export const VOCODER_PLUGIN_ID = 'space.rawchunks.vocoder' as const;
+export const SPLIT_PLUGIN_ID = 'space.rawchunks.split' as const;
+export const FORMANT_PLUGIN_ID = 'space.rawchunks.formant' as const;
+
+export function isInstrumentPlugin(pluginId?: string | null, category?: string | null): boolean {
+  if (category === 'instrument') return true;
+  if (pluginId === SYNTH_PLUGIN_ID) return true;
+  return false;
+}
+
+const SYNTH_WAVE_CODE_MAP: Readonly<Record<string, number>> = {
+  sine: 0,
+  sin: 0,
+  triangle: 1,
+  tri: 1,
+  saw: 2,
+  sawtooth: 2,
+  supersaw: 2,
+  square: 3,
+  sq: 3,
+  pulse: 3,
+};
+
+export function encodeSynthWave(wave?: string | number | null): number {
+  if (typeof wave === 'number' && Number.isFinite(wave)) {
+    const rounded = Math.round(wave);
+    return rounded >= 0 && rounded <= 3 ? rounded : -1;
+  }
+  if (typeof wave !== 'string') return -1;
+  const key = wave.trim().toLowerCase();
+  return key in SYNTH_WAVE_CODE_MAP ? SYNTH_WAVE_CODE_MAP[key] : -1;
+}
+
+export type DeviceType = DeviceKind;
 
 export interface Device {
   id: string;
@@ -169,6 +484,7 @@ export interface Device {
   bypassed?: boolean;
   preset?: string;
   pluginId?: string;
+  stateBase64?: string;
   source?: string;
   params: Record<string, number | string | boolean>;
 }
@@ -184,6 +500,9 @@ export interface Bus {
   outBus: string;
   sidechainSource: string | null;
   dim: boolean;
+  soloSafe?: boolean;
+  vcaIndex?: number | null;
+  sends?: SendSlot[];
 }
 
 export interface OrbitKeyframe {
@@ -201,8 +520,12 @@ export interface Spatial {
   roomSize: number;
   roomPreset: string;
   spread: number;
-  mode: 'binaural' | 'hoa' | 'stereo';
+  mode: 'binaural' | 'hoa' | 'stereo' | 'object';
   binaural: boolean;
+  hoaOrder?: 1 | 2 | 3;
+  objectMode?: boolean;
+  interp?: 'linear' | 'bezier';
+  orbitHz?: number;
   orbitKeyframes: OrbitKeyframe[];
 }
 
@@ -217,10 +540,27 @@ export interface AutomationLane {
   id: string;
   trackId: string;
   param: string;
-  mode: 'read' | 'write' | 'touch' | 'latch';
+  deviceId?: string;
+  paramKey?: string;
+  mode: AutoMode;
   visible: boolean;
   trimOffset: number;
+  trimDb?: number;
   points: AutomationPoint[];
+}
+
+export interface AuxReturnChannel {
+  gainDb: number;
+  pan: number;
+  mute: boolean;
+  solo: boolean;
+  soloSafe?: boolean;
+  devices: Device[];
+}
+
+export interface AuxReturns {
+  a: AuxReturnChannel;
+  b: AuxReturnChannel;
 }
 
 export interface ModRoute {
@@ -237,28 +577,72 @@ export interface ModRoute {
 export interface EqBand {
   id: string;
   label: string;
-  type: 'lowshelf' | 'peaking' | 'highshelf' | 'highpass' | 'lowpass';
+  type: 'lowshelf' | 'peaking' | 'highshelf' | 'highpass' | 'lowpass' | 'notch' | 'bandpass' | 'tilt';
   freq: number;
   gainDb: number;
   q: number;
   enabled: boolean;
+  mode?: 'stereo' | 'mid' | 'side' | 'left' | 'right';
   dynamic?: number;
+  dynThreshold?: number;
+  dynSidechain?: boolean;
 }
 
-export interface MasterEq {
-  enabled: boolean;
-  linearPhase: boolean;
-  bypassed: boolean;
-  bands: EqBand[];
-  ceilDb: number;
-  driveDb: number;
-  widthPct: number;
-}
-
-export type WorkbenchTab = 'master' | 'fx' | 'instruments' | 'stage';
+export type WorkbenchTab = 'master' | 'eq' | 'bus' | 'fx' | 'instruments' | 'stage' | 'history';
 export type RightTab = 'create' | 'lyrics' | 'assistant';
 export type TypingTarget = 'keys' | 'drums' | null;
 export type SpectralMode = 'wave' | 'spec' | 'blend';
+export type StageTool = 'select' | 'split' | 'warp' | 'slip';
+
+export type WordFxPreset = 'delayThrow' | 'hallTail' | 'deess' | 'formant' | 'gainNudge';
+
+export interface WordFxThrow {
+  id: string;
+  word: string;
+  startSec: number;
+  endSec: number;
+  trackId: string;
+  clipId?: string;
+  preset: WordFxPreset;
+  intensity?: number;
+  tailBeats?: number;
+  createdAt?: number;
+}
+
+export interface MaskingCollision {
+  bandIndex: number;
+  centerHz: number;
+  targetTrackId: string;
+  maskerTrackId: string;
+  maskerTrackName?: string;
+  targetDb: number;
+  maskerDb: number;
+  overlapDb: number;
+  severity: number;
+  suggestedCutDb: number;
+  suggestedQ: number;
+}
+
+export interface MaskingOverlay {
+  targetTrackId: string;
+  maskerTrackIds: string[];
+  collisions: MaskingCollision[];
+  updatedAt: number;
+}
+
+/** Exact 32-band Glasberg & Moore (1990) ERB center frequencies (20 Hz..20 kHz) matching `engine.wasm`. */
+export const ERB_CENTER_HZ: readonly number[] = (() => {
+  const fMin = 20;
+  const fMax = 20000;
+  const erbMin = 21.4 * Math.log10(4.37e-3 * fMin + 1);
+  const erbMax = 21.4 * Math.log10(4.37e-3 * fMax + 1);
+  const out: number[] = [];
+  for (let b = 0; b < 32; b++) {
+    const eMid = erbMin + (erbMax - erbMin) * ((b + 0.5) / 32);
+    out.push(Math.round((Math.pow(10, eMid / 21.4) - 1) / 4.37e-3));
+  }
+  return out;
+})();
 
 export interface ScoreSection {
   id: string;
@@ -326,12 +710,23 @@ export interface Telemetry {
   truePeakRight: number;
   truePeakMax: number;
   phase: number;
+  correlation?: number;
+  xyPairs?: Float32Array;
+  scopeLeft?: Float32Array;
+  scopeRight?: Float32Array;
+  scopeOffset?: number;
   pdcSamples: number;
   pdcMs: number;
   cpuLoad: number;
   fftBins: Float32Array;
   trackMeters: Record<string, TrackTelemetry>;
   timestamp: number;
+}
+
+export interface Freeze {
+  opfsKey?: string;
+  clips: Array<Omit<DAWClip, 'buffer'>>;
+  devices: Device[];
 }
 
 export interface DAWTrack {
@@ -341,6 +736,8 @@ export interface DAWTrack {
   layerName?: string;
   stemType?: string;
   type: TrackType;
+  kind?: 'bus';
+  frozen?: Freeze;
   color: string;
   volume: number;
   pan: number;
@@ -353,8 +750,20 @@ export interface DAWTrack {
   spatial?: Spatial;
   automationLanes?: AutomationLane[];
   modRoutes?: ModRoute[];
+  armed?: boolean;
   recordArmed?: boolean;
+  monitor?: TrackMonitorMode;
+  inputChannel?: 'stereo' | 'left' | 'right';
+  takeLanes?: TakeLane[];
+  takeLanesExpanded?: boolean;
+  autoMode?: AutoMode;
+  instrumentKind?: InstrumentKind;
+  midiNotes?: PianoRollNote[];
+  drumPattern?: SequencerVoice[];
+  samplerZones?: SamplerZone[];
+  patternCode?: string;
   sculpt?: WaveSculptState;
+  pitchBlobs?: PitchBlob[];
   clips: DAWClip[];
   sequencerVoices?: SequencerVoice[];
   pianoRollNotes?: PianoRollNote[];
@@ -438,6 +847,7 @@ export interface ProjectSession {
   originals: { start: number; end: number }[];
   operations: DAWOperation[];
   bpm: number;
+  controlRoom?: ControlRoomState;
 }
 
 export interface HistorySnapshot {
@@ -449,11 +859,25 @@ export interface HistorySnapshot {
   duration: number;
   sectionEdits: SectionEditRegion[];
   serverMasterTakeId?: string | null;
-  masterEq?: MasterEq;
   matchTargetLufs?: number;
   abCompareOriginal?: boolean;
   modRoutes?: ModRoute[];
   automationLanes?: AutomationLane[];
+  auxReturns?: AuxReturns;
+  auxBuses?: Record<number, string>;
+  tempoMap?: TempoNode[];
+  meterMap?: MeterNode[];
+  markers?: Marker[];
+  vcaGroups?: VcaStrip[];
+  modMacros?: [number, number, number, number];
+  modSources?: GlobalModSource[];
+  globalModRoutes?: GlobalModRoute[];
+  midiMappings?: MidiMapping[];
+  metronomeEnabled?: boolean;
+  countInBars?: CountInBars;
+  dimSolo?: boolean;
+  monoMaster?: boolean;
+  controlRoom?: ControlRoomState;
 }
 
 export interface ProjectInput {
@@ -462,6 +886,9 @@ export interface ProjectInput {
   commits: Commit[];
   session?: ProjectSession;
 }
+
+export type AutoPassMode = 'trim' | 'preview' | null;
+export type DawStageTool = 'select' | 'split' | 'warp' | 'slip';
 
 export interface DAWState {
   songId: string;
@@ -530,10 +957,32 @@ export interface DAWState {
   setActiveWorkbenchTab: (tab: WorkbenchTab) => void;
   activeRightTab: RightTab;
   setActiveRightTab: (tab: RightTab) => void;
-  masterEq: MasterEq;
-  updateMasterEq: (partial: Partial<MasterEq>) => void;
-  updateMasterEqBand: (bandId: string, partial: Partial<EqBand>) => void;
-  resetMasterEq: () => void;
+  tempoMap: TempoNode[];
+  setTempoMap: (nodes: TempoNode[]) => void;
+  meterMap: MeterNode[];
+  setMeterMap: (nodes: MeterNode[]) => void;
+  markers: Marker[];
+  setMarkers: (markers: Marker[]) => void;
+  addMarker: (marker: Omit<Marker, 'id'> & { id?: string }) => Marker;
+  removeMarker: (id: string) => void;
+  vcaGroups: VcaStrip[];
+  setVcaGroups: (groups: VcaStrip[]) => void;
+  setVcaGain: (vcaIdx: number, gain: number) => void;
+  setVcaMute: (vcaIdx: number, muted: boolean) => void;
+  modMacros: [number, number, number, number];
+  setModMacro: (idx: number, value: number) => void;
+  modSources: GlobalModSource[];
+  setModSource: (src: GlobalModSource) => void;
+  globalModRoutes: GlobalModRoute[];
+  setGlobalModRoutes: (routes: GlobalModRoute[]) => void;
+  addGlobalModRoute: (route: GlobalModRoute) => GlobalModRoute;
+  clearGlobalModRoutes: (trackId?: string) => void;
+  controlRoom: ControlRoomState;
+  setControlRoom: (patch: Partial<ControlRoomState>) => void;
+  resetControlRoom: () => void;
+  auxBuses: Record<number, string>;
+  setAuxBus: (auxIdx: number, trackId: string | null) => void;
+  ensureDynamicAuxTrack: (auxIdx: number) => DAWTrack;
   matchTargetLufs: number;
   setMatchTargetLufs: (lufs: number) => void;
   abCompareOriginal: boolean;
@@ -545,8 +994,53 @@ export interface DAWState {
   setMusicalTypingTarget: (target: TypingTarget) => void;
   automationVisible: boolean;
   setAutomationVisible: (visible: boolean) => void;
+  stageTool: DawStageTool;
+  setStageTool: (tool: DawStageTool) => void;
+  autoPassByTrack: Record<string, AutoPassMode>;
+  setTrackAutoPassMode: (trackId: string, mode: AutoPassMode) => void;
   spectralMode: SpectralMode;
   setSpectralMode: (mode: SpectralMode) => void;
+  spectralViewMode: SpectralMode;
+  setSpectralViewMode: (mode: SpectralMode) => void;
+  spectralTool: SpectralTool;
+  setSpectralTool: (tool: SpectralTool) => void;
+  spectralDeltaAudition: boolean;
+  setSpectralDeltaAudition: (enabled: boolean) => void;
+  spectralBrushSize: number;
+  setSpectralBrushSize: (size: number) => void;
+  spectralGainDb: number;
+  setSpectralGainDb: (db: number) => void;
+  metronomeEnabled: boolean;
+  setMetronomeEnabled: (enabled: boolean) => void;
+  toggleMetronome: () => void;
+  countInBars: CountInBars;
+  setCountInBars: (bars: CountInBars) => void;
+  mixerRoutingOpen: boolean;
+  setMixerRoutingOpen: (open: boolean) => void;
+  dimSolo: boolean;
+  setDimSolo: (enabled: boolean) => void;
+  toggleDimSolo: () => void;
+  monoMaster: boolean;
+  setMonoMaster: (enabled: boolean) => void;
+  midiConnectedDevices: MidiDeviceInfo[];
+  setMidiConnectedDevices: (devices: MidiDeviceInfo[]) => void;
+  midiLearnTarget: MidiLearnTarget | null;
+  setMidiLearnTarget: (target: MidiLearnTarget | null) => void;
+  midiMappings: MidiMapping[];
+  setMidiMappings: (mappings: MidiMapping[]) => void;
+  upsertMidiMapping: (mapping: MidiMapping) => void;
+  removeMidiMapping: (cc: number, channel: number) => void;
+  auxReturns: AuxReturns;
+  setAuxReturns: (auxReturns: AuxReturns) => void;
+  updateAuxReturn: (auxId: AuxReturnId, partial: Partial<Omit<AuxReturnChannel, 'devices'>>) => void;
+  addAuxReturnDevice: (auxId: AuxReturnId, kind: DeviceKind, preset?: string) => Device;
+  updateAuxReturnDevice: (
+    auxId: AuxReturnId,
+    deviceId: string,
+    partial: Partial<Device> & { params?: Record<string, number | string | boolean> },
+  ) => void;
+  removeAuxReturnDevice: (auxId: AuxReturnId, deviceId: string) => void;
+  reorderAuxReturnDevices: (auxId: AuxReturnId, fromIndex: number, toIndex: number) => void;
   modRoutes: ModRoute[];
   setModRoutes: (routes: ModRoute[]) => void;
   addModRoute: (route: Omit<ModRoute, 'id'> & { id?: string }) => ModRoute;
@@ -558,9 +1052,16 @@ export interface DAWState {
     param: string,
     point: Omit<AutomationPoint, 'id'> & { id?: string },
   ) => void;
+  setAutomationPointCurve: (trackId: string, param: string, pointId: string, curve: number) => void;
   removeAutomationPoint: (trackId: string, param: string, pointId: string) => void;
   setAutomationLaneMode: (trackId: string, param: string, mode: AutomationLane['mode']) => void;
   setAutomationTrim: (trackId: string, param: string, trimOffset: number) => void;
+  trimAutomationLane: (trackId: string, param: string, trimDb: number) => void;
+  captureAutomationSnapshot: (
+    trackId: string,
+    timeSec: number,
+    entries?: Array<{ param: string; value: number; deviceId?: string; paramKey?: string; curve?: number }>,
+  ) => void;
   setTrackDevices: (trackId: string, devices: Device[]) => void;
   addTrackDevice: (trackId: string, kind: DeviceKind, preset?: string) => Device;
   updateTrackDevice: (
@@ -573,6 +1074,17 @@ export interface DAWState {
   updateTrackBus: (trackId: string, partial: Partial<Bus>) => void;
   updateTrackSpatial: (trackId: string, partial: Partial<Spatial>) => void;
   clearAllSolos: () => void;
+  toggleTrackArm: (trackId: string, armed?: boolean) => void;
+  setTrackMonitor: (trackId: string, monitor: TrackMonitorMode) => void;
+  toggleTakeLanes: (trackId: string, expanded?: boolean) => void;
+  promoteTakeLaneCompRange: (
+    trackId: string,
+    laneId: string,
+    range: CompRange,
+    seed?: { lanes?: readonly TakeLane[]; sourceUrls?: Record<string, string> },
+  ) => void;
+  addInstrumentTrack: (kind: InstrumentKind, name?: string) => DAWTrack;
+  setTrackAutoMode: (trackId: string, mode: AutoMode) => void;
 
   // Project & Transport actions
   initProject: (songId: string, songTitle: string, duration: number, masterUrl: string, project?: ProjectInput) => void;
@@ -614,6 +1126,7 @@ export interface DAWState {
   selectLaneVersion: (trackId: string, versionId: string | null) => Promise<void>;
   selectMasterVersion: (versionId: string | null) => Promise<void>;
   addTrack: (type: TrackType, name?: string, options?: { openModal?: boolean }) => DAWTrack;
+  ensureGroupBusTrack: (busId: string) => DAWTrack;
   addSynthVersion: (trackId: string) => SynthTrackVersion | null;
   selectSynthVersion: (trackId: string, versionId: string) => void;
   deleteSynthVersion: (trackId: string, versionId: string) => void;
@@ -637,6 +1150,43 @@ export interface DAWState {
   addClip: (trackId: string, clip: DAWClip) => void;
   updateClip: (trackId: string, clipId: string, partial: Partial<DAWClip>) => void;
   removeClip: (trackId: string, clipId: string) => void;
+  updateClipFades: (
+    trackId: string,
+    clipId: string,
+    fades: {
+      fadeIn?: number;
+      fadeOut?: number;
+      fadeCurve?: FadeCurve;
+      fadeInShape?: number;
+      fadeInBend?: number;
+      fadeOutShape?: number;
+      fadeOutBend?: number;
+    },
+  ) => void;
+  updateClipGainPan: (
+    trackId: string,
+    clipId: string,
+    gainPan: { gainDb?: number; pan?: number } | number,
+    pan?: number,
+  ) => void;
+  splitClipAt: (
+    trackId: string,
+    clipId: string | null,
+    splitTimeSec: number,
+  ) => { leftId: string; rightId: string } | null;
+  slipClipContent: (trackId: string, clipId: string, deltaSec: number, maxSourceDuration?: number) => void;
+  upsertClipWarpMarker: (
+    trackId: string,
+    clipId: string,
+    marker: Omit<WarpMarker, 'id'> & { id?: string },
+  ) => WarpMarker | null;
+  setClipWarpMarkers: (
+    trackId: string,
+    clipId: string,
+    markers: ReadonlyArray<Omit<WarpMarker, 'id'> & { id?: string }>,
+  ) => WarpMarker[];
+  removeClipWarpMarker: (trackId: string, clipId: string, markerId: string) => void;
+  setClipPitchBlobs: (trackId: string, clipId: string, blobs: readonly PitchBlob[]) => void;
 
   // Sequencer actions
   sequencerSteps: Record<string, number>;
@@ -674,7 +1224,7 @@ export interface DAWState {
 
 export const VOLUME_BOUNDS = {
   min: 0,
-  max: 1.3,
+  max: 2.0,
   sectionMax: 2.0,
   step: 0.01,
   default: 1.0,
@@ -725,21 +1275,6 @@ export const DEFAULT_SPATIAL: Spatial = {
   orbitKeyframes: [],
 };
 
-export const DEFAULT_MASTER_EQ: MasterEq = {
-  enabled: true,
-  linearPhase: true,
-  bypassed: false,
-  ceilDb: -1.0,
-  driveDb: 0,
-  widthPct: 100,
-  bands: [
-    { id: 'sub', label: 'SUB', type: 'lowshelf', freq: 60, gainDb: 0, q: 0.7, enabled: true },
-    { id: 'low', label: 'LOW', type: 'peaking', freq: 200, gainDb: 0, q: 1.0, enabled: true },
-    { id: 'pres', label: 'PRES', type: 'peaking', freq: 2500, gainDb: 0, q: 1.1, enabled: true },
-    { id: 'air', label: 'AIR', type: 'highshelf', freq: 10000, gainDb: 0, q: 0.7, enabled: true },
-  ],
-};
-
 export function createDefaultBus(): Bus {
   return { ...DEFAULT_BUS };
 }
@@ -748,101 +1283,342 @@ export function createDefaultSpatial(): Spatial {
   return { ...DEFAULT_SPATIAL, orbitKeyframes: [] };
 }
 
-export function createDefaultMasterEq(): MasterEq {
+export function createDefaultTempoMap(bpm = 128): TempoNode[] {
+  const safe = Math.max(40, Math.min(240, Math.round(Number.isFinite(bpm) && bpm > 0 ? bpm : 128)));
+  return [{ beat: 0, bpm: safe, curve: 0 }];
+}
+
+export function createDefaultMeterMap(sig: [number, number] = [4, 4]): MeterNode[] {
+  return [{ bar: 0, num: sig[0] || 4, den: sig[1] || 4 }];
+}
+
+export function createDefaultVcaGroups(): VcaStrip[] {
+  return [0, 1, 2, 3].map((index) => ({
+    index,
+    name: `VCA ${index + 1}`,
+    gain: 1,
+    muted: false,
+  }));
+}
+
+export function createDefaultModMacros(): [number, number, number, number] {
+  return [0.5, 0.5, 0.5, 0.5];
+}
+
+export function createDefaultModSources(): GlobalModSource[] {
+  return [
+    { id: 4, kind: 'lfo', p0: 1.2, p1: 0, p2: 0, p3: 0 },
+    { id: 5, kind: 'env', p0: 0, p1: 12, p2: 140, p3: 1 },
+    { id: 6, kind: 'snh', p0: 1.2, p1: 0, p2: 0, p3: 0 },
+  ];
+}
+
+export const DEFAULT_AUX_RETURN_CHANNEL: AuxReturnChannel = {
+  gainDb: 0,
+  pan: 0,
+  mute: false,
+  solo: false,
+  devices: [],
+};
+
+export function createDefaultAuxReturns(): AuxReturns {
   return {
-    ...DEFAULT_MASTER_EQ,
-    bands: DEFAULT_MASTER_EQ.bands.map((b) => ({ ...b })),
+    a: { ...DEFAULT_AUX_RETURN_CHANNEL, devices: [] },
+    b: { ...DEFAULT_AUX_RETURN_CHANNEL, devices: [] },
   };
 }
+
+export const DEFAULT_DEVICE_PARAMS: Record<DeviceKind, Record<string, number | string | boolean>> = {
+  sculpt: { crest: 0, texture: 0, drive: 0, fadeIn: 0, fadeOut: 0 },
+  eq: {
+    hpfHz: 0,
+    b1Type: 'lowshelf', b1Mode: 'stereo', b1Freq: 60, b1Gain: 0, b1Q: 0.7,
+    b2Type: 'peaking', b2Mode: 'stereo', b2Freq: 160, b2Gain: 0, b2Q: 1.0,
+    b3Type: 'peaking', b3Mode: 'stereo', b3Freq: 350, b3Gain: 0, b3Q: 1.1,
+    b4Type: 'peaking', b4Mode: 'stereo', b4Freq: 900, b4Gain: 0, b4Q: 1.0,
+    b5Type: 'peaking', b5Mode: 'stereo', b5Freq: 2200, b5Gain: 0, b5Q: 1.1,
+    b6Type: 'peaking', b6Mode: 'stereo', b6Freq: 4800, b6Gain: 0, b6Q: 1.2,
+    b7Type: 'peaking', b7Mode: 'stereo', b7Freq: 8500, b7Gain: 0, b7Q: 0.9,
+    b8Type: 'highshelf', b8Mode: 'stereo', b8Freq: 12000, b8Gain: 0, b8Q: 0.7,
+    linearPhase: false,
+  },
+  comp: {
+    mode: 'vca', threshold: -18, ratio: 3.5, attackMs: 10, releaseMs: 120, knee: 6, makeupDb: 0, mix: 1,
+  },
+  limiter: {
+    ceilingDb: -1.0,
+    driveDb: 0,
+    releaseMs: 120,
+    lookaheadMs: 2.0,
+    targetLufs: 0,
+    ditherBits: 0,
+    clipEnable: false,
+    clipKnee: 0,
+    liftDb: 0,
+    deltaListen: false,
+    osMode: '4x',
+    ditherShape: 'tpdf',
+  },
+  reverb: {
+    decay: 2.2,
+    predelayMs: 18,
+    damping: 0.35,
+    size: 0.65,
+    width: 1.0,
+    modDepth: 0.5,
+    wet: 0.28,
+    shimmer: 0,
+    irName: '',
+    irData: '',
+  },
+  delay: {
+    division: '1/8', timeMs: 350, sync: true, feedback: 0.38, pingPong: true, filterHz: 6500, wet: 0.24,
+  },
+  saturator: {
+    mode: 'tape',
+    drive: 0.25,
+    tone: 0.5,
+    bias: 0,
+    bump: 0.5,
+    flutter: 0.25,
+    folds: 1,
+    subBlend: 0,
+    tiltDb: 0,
+    outputDb: 0,
+    wet: 1.0,
+  },
+  pitch: {
+    semitones: 0,
+    cents: 0,
+    formant: 0,
+    stretch: 1.0,
+    scaleLock: false,
+    rootNote: 0,
+    scaleMask: 0x0fff,
+    retuneSpeed: 0.5,
+    formantPreserve: 0.85,
+    humanize: 0.15,
+  },
+  modulator: {
+    mode: 'chorus', rateHz: 1.5, depth: 0.5, shape: 'sine', sync: true, phase: 0,
+  },
+  drums: {
+    kit: '909', punch: 0.6, tone: 0.5, swing: 0, drive: 0.15,
+  },
+  sampler: {
+    attack: 0.002,
+    decay: 0.1,
+    sustain: 1.0,
+    release: 0.12,
+    cutoff: 20000,
+    resonance: 0.707,
+    gain: 1.0,
+    playbackMode: 'repitch',
+    grainMs: 55,
+    density: 4,
+    jitter: 0.35,
+    detune: 0.12,
+    spread: 0.35,
+  },
+  filter: {
+    cutoff: 4200, resonance: 1.0, mode: 'lowpass', drive: 0, wet: 1.0,
+  },
+  wclap: {
+    mix: 1.0,
+  },
+  exciter: {
+    cutoffHz: 7500,
+    drive: 0.45,
+    airMix: 0.35,
+    sibilanceGuard: 0.7,
+    shelfDb: 1.5,
+    bias: 0.12,
+    wet: 1.0,
+  },
+};
+
+export const DEFAULT_SYNTH_PLUGIN_PARAMS: Readonly<Record<string, number>> = {
+  '0': 0,
+  '1': 0.65,
+  '2': 0.35,
+  '3': 8,
+  '4': 0.25,
+  '5': 0,
+  '6': 0,
+  '7': 4200,
+  '8': 0.2,
+  '9': 0.4,
+  '10': 0.5,
+  '11': 0.008,
+  '12': 0.35,
+  '13': 0.72,
+  '14': 0.28,
+  '15': 0.01,
+  '16': 0.45,
+  '17': 0.3,
+  '18': 0.35,
+  '19': 0.15,
+  '20': 0.25,
+  '21': -3,
+  '22': 2.5,
+  '23': 0,
+  '24': 0,
+  '25': 1,
+  '26': 0,
+  '27': 0,
+};
+
+export const DEFAULT_ORBIT_PLUGIN_PARAMS: Readonly<Record<string, number>> = {
+  '0': 0,
+  '1': 0,
+  '2': 1,
+  '3': 0.25,
+  '4': 0,
+  '5': 0.2,
+  '6': 1,
+  '7': 1,
+};
+
+export const SYNTH_WAVE_PRESETS: Readonly<Record<string, Readonly<Record<string, number>>>> = {
+  rhodes: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 4, '1': 0.35, '2': 0.45, '3': 6, '4': 0.12, '7': 4200, '8': 0.1, '9': 0.3,
+    '11': 0.003, '12': 1.2, '13': 0.28, '14': 0.45, '19': 0.1, '20': 0.42, '21': -2,
+  },
+  tzfm: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 1, '1': 0.38, '2': 0.48, '3': 6, '4': 0.18, '7': 5400, '8': 0.18, '9': 0.4,
+    '11': 0.005, '12': 0.65, '13': 0.52, '14': 0.38, '19': 0.14, '20': 0.3, '21': -3,
+  },
+  wavetable: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 2, '1': 0.45, '2': 0.5, '3': 10, '4': 0.2, '7': 5200, '8': 0.24, '9': 0.45,
+    '11': 0.008, '12': 0.4, '13': 0.72, '14': 0.32, '19': 0.15, '20': 0.32, '21': -3,
+  },
+  sawtooth: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 0, '1': 0.68, '2': 0.35, '3': 8, '4': 0.25, '7': 4200, '8': 0.2, '9': 0.4,
+    '19': 0.18, '20': 0.25, '21': -3,
+  },
+  supersaw: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 3, '1': 0.65, '2': 0.55, '3': 24, '4': 0.2, '7': 6800, '8': 0.15, '9': 0.35,
+    '11': 0.08, '12': 0.6, '13': 0.8, '14': 0.65, '19': 0.15, '20': 0.55, '21': -3,
+  },
+  square: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 0, '1': 0.95, '2': 0.45, '3': 6, '4': 0.3, '7': 4800, '8': 0.3, '9': 0.42,
+    '11': 0.006, '12': 0.3, '13': 0.68, '14': 0.24, '19': 0.25, '20': 0.2, '21': -3,
+  },
+  triangle: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 0, '1': 0.34, '2': 0.25, '3': 4, '4': 0.15, '7': 3200, '8': 0.12, '9': 0.3,
+    '11': 0.006, '12': 0.32, '13': 0.65, '14': 0.28, '19': 0.08, '20': 0.2, '21': -3,
+  },
+  sine: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 0, '1': 0.02, '2': 0.15, '3': 0, '4': 0.55, '7': 1600, '8': 0.05, '9': 0.15,
+    '11': 0.008, '12': 0.35, '13': 0.78, '14': 0.3, '19': 0.05, '20': 0.0, '21': -2,
+  },
+};
+
+export function resolveSynthWaveParams(waveOrPatch?: string): Record<string, number> {
+  const key = (waveOrPatch ?? '').trim().toLowerCase();
+  if (key in SYNTH_WAVE_PRESETS) {
+    return { ...SYNTH_WAVE_PRESETS[key] };
+  }
+  return { ...DEFAULT_SYNTH_PLUGIN_PARAMS };
+}
+
+export function spatialToOrbitParams(spatial: Spatial): Record<string, number> {
+  const clamp = (v: number, lo: number, hi: number) =>
+    Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : lo));
+  return {
+    '0': clamp(spatial.azimuth, -180, 180),
+    '1': clamp(spatial.elevation, -90, 90),
+    '2': clamp(spatial.distance, 0.2, 20),
+    '3': clamp(spatial.spread, 0, 1),
+    '4': clamp(spatial.orbitHz ?? 0, 0, 4),
+    '5': clamp(spatial.roomSize, 0, 1),
+    '6': spatial.mode === 'hoa' ? 0 : 1,
+    '7': spatial.mode === 'stereo' ? 0 : 1,
+  };
+}
+
+export function isSynthPluginDevice(dev?: Pick<Device, 'kind' | 'pluginId'> | null): boolean {
+  return Boolean(dev && dev.kind === 'wclap' && dev.pluginId === SYNTH_PLUGIN_ID);
+}
+
+export function isOrbitPluginDevice(dev?: Pick<Device, 'kind' | 'pluginId'> | null): boolean {
+  return Boolean(dev && dev.kind === 'wclap' && dev.pluginId === ORBIT_PLUGIN_ID);
+}
+
+const DEFAULT_DEVICE_NAMES: Record<DeviceKind, string> = {
+  sculpt: 'Wave Sculpt',
+  eq: '8-Band EQ',
+  comp: 'Dynamics Comp',
+  limiter: 'True-Peak Limiter',
+  reverb: 'Hall Reverb',
+  delay: 'Tempo Delay',
+  saturator: 'Tape Saturator',
+  pitch: 'Pitch & Time',
+  modulator: 'Modulator',
+  drums: 'Drum Synth',
+  sampler: 'Multi-Zone Sampler',
+  filter: 'Multimode Filter',
+  wclap: 'Audio Plugin',
+  exciter: 'Harmonic Exciter',
+};
 
 let deviceSeq = 0;
 
 export function createDefaultDevice(kind: DeviceKind, preset?: string): Device {
   deviceSeq += 1;
   const id = `dev-${kind}-${Date.now().toString(36)}-${deviceSeq}`;
-  const defaults: Record<DeviceKind, { name: string; params: Record<string, number | string | boolean> }> = {
-    sculpt: { name: 'Wave Sculpt', params: { crest: 0, texture: 0, drive: 0, fadeIn: 0, fadeOut: 0 } },
-    eq: {
-      name: '8-Band EQ',
-      params: {
-        hpfHz: 30,
-        b1Freq: 60, b1Gain: 0, b1Q: 0.7,
-        b2Freq: 160, b2Gain: 0, b2Q: 1.0,
-        b3Freq: 350, b3Gain: 0, b3Q: 1.1,
-        b4Freq: 900, b4Gain: 0, b4Q: 1.0,
-        b5Freq: 2200, b5Gain: 0, b5Q: 1.1,
-        b6Freq: 4800, b6Gain: 0, b6Q: 1.2,
-        b7Freq: 8500, b7Gain: 0, b7Q: 0.9,
-        b8Freq: 12000, b8Gain: 0, b8Q: 0.7,
-        linearPhase: false,
-      },
-    },
-    comp: {
-      name: 'Dynamics Comp',
-      params: { mode: 'vca', threshold: -18, ratio: 3.5, attackMs: 10, releaseMs: 120, knee: 6, makeupDb: 0, mix: 1 },
-    },
-    limiter: {
-      name: 'True-Peak Limiter',
-      params: { ceilingDb: -1.0, driveDb: 0, releaseMs: 80, oversample: 4, lufsTarget: -14 },
-    },
-    reverb: {
-      name: 'FDN Reverb',
-      params: { decay: 2.2, predelayMs: 18, damping: 0.35, size: 0.65, width: 1.0, wet: 0.28, shimmer: 0 },
-    },
-    delay: {
-      name: 'Tempo Delay',
-      params: { division: '1/8', timeMs: 350, sync: true, feedback: 0.38, pingPong: true, filterHz: 6500, wet: 0.24 },
-    },
-    saturator: {
-      name: 'Tape Saturator',
-      params: { mode: 'tape', drive: 0.25, tone: 0.5, bias: 0, outputDb: 0, wet: 1.0 },
-    },
-    pitch: {
-      name: 'Pitch & Time',
-      params: { semitones: 0, cents: 0, formant: 0, stretch: 1.0, scaleLock: false },
-    },
-    modulator: {
-      name: 'Modulator',
-      params: { mode: 'lfo', rateHz: 1.5, depth: 0.5, shape: 'sine', sync: true, phase: 0 },
-    },
-    spatial: {
-      name: '3D Spatial',
-      params: { azimuth: 0, elevation: 0, distance: 1.0, roomSize: 0.35, spread: 0.5, binaural: true },
-    },
-    synth: {
-      name: 'Poly Synth',
-      params: { waveform: 'sawtooth', cutoff: 4200, resonance: 1.2, attack: 0.015, decay: 0.2, sustain: 0.6, release: 0.35, unison: 2, detune: 8 },
-    },
-    drums: {
-      name: 'Drum Synth',
-      params: { kit: '909', punch: 0.6, tone: 0.5, swing: 0, drive: 0.15 },
-    },
-    sampler: {
-      name: 'Multi-Zone Sampler',
-      params: { mode: 'multizone', pitch: 0, attack: 0.005, release: 0.25, warp: false, grainSizeMs: 60 },
-    },
-    filter: {
-      name: 'Multimode Filter',
-      params: { cutoff: 4200, resonance: 1.0, mode: 'lowpass', drive: 0, wet: 1.0 },
-    },
-    wclap: {
-      name: 'WebCLAP Plugin',
-      params: { mix: 1.0 },
-    },
-    custom: {
-      name: 'Custom DSP',
-      params: { mix: 1.0, p0: 0.5, p1: 0.5, p2: 0.5, p3: 0.5 },
-    },
-  };
-  const spec = defaults[kind];
   return {
     id,
     kind,
-    name: spec.name,
+    name: DEFAULT_DEVICE_NAMES[kind],
     enabled: true,
     bypassed: false,
     ...(preset ? { preset } : {}),
-    params: { ...spec.params },
+    params: { ...DEFAULT_DEVICE_PARAMS[kind] },
+  };
+}
+
+export function createSynthDevice(patchId = 'rhodes'): Device {
+  deviceSeq += 1;
+  const id = `dev-synth-${Date.now().toString(36)}-${deviceSeq}`;
+  return {
+    id,
+    kind: 'wclap',
+    pluginId: SYNTH_PLUGIN_ID,
+    name: 'Synth',
+    enabled: true,
+    bypassed: false,
+    params: {
+      ...resolveSynthWaveParams(patchId),
+      patchId,
+    },
+  };
+}
+
+export function createOrbitDevice(spatial?: Partial<Spatial>): Device {
+  deviceSeq += 1;
+  const id = `dev-orbit-${Date.now().toString(36)}-${deviceSeq}`;
+  const merged: Spatial = {
+    ...DEFAULT_SPATIAL,
+    ...spatial,
+    orbitKeyframes: spatial?.orbitKeyframes ?? [],
+  };
+  return {
+    id,
+    kind: 'wclap',
+    pluginId: ORBIT_PLUGIN_ID,
+    name: 'Orbit',
+    enabled: true,
+    bypassed: false,
+    params: spatialToOrbitParams(merged),
   };
 }
 
@@ -1046,27 +1822,38 @@ export function isMasterLocallyModified(
   if (isTrackFxModified(master)) return true;
   if (isTrackDevicesModified(master)) return true;
   if (isTrackBusModified(master)) return true;
+  if (master.spatial?.enabled) return true;
   if (isTrackMixerModified(master)) return true;
   return false;
 }
 
 export function isTrackSynthModified(track?: DAWTrack | null): boolean {
   if (!track) return false;
-  if (track.type === 'pianoroll') {
+  if (track.instrumentKind === 'sampler' && (track.samplerZones?.length ?? 0) > 0) {
+    return true;
+  }
+  if (track.type === 'pianoroll' || track.instrumentKind === 'keys') {
     return (
       (track.pianoRollNotes?.length ?? 0) > 0 ||
+      (track.midiNotes?.length ?? 0) > 0 ||
       Boolean(track.versions?.some(synthVersionHasContent))
     );
   }
-  if (track.type === 'sequencer' || (track.type === 'stem' && Boolean(track.versions?.length))) {
+  if (
+    track.type === 'sequencer' ||
+    track.instrumentKind === 'drums' ||
+    (track.type === 'stem' && Boolean(track.versions?.length))
+  ) {
     return (
       Boolean(track.sequencerVoices?.some((v) => v.steps.some(Boolean))) ||
+      Boolean(track.drumPattern?.some((v) => v.steps.some(Boolean))) ||
       Boolean(track.versions?.some(synthVersionHasContent))
     );
   }
-  if (track.type === 'strudel') {
+  if (track.type === 'strudel' || track.instrumentKind === 'pattern') {
     return (
       Boolean(track.strudelCode && track.strudelCode.trim().length > 0) ||
+      Boolean(track.patternCode && track.patternCode.trim().length > 0) ||
       Boolean(track.versions?.some(synthVersionHasContent))
     );
   }
@@ -1090,7 +1877,7 @@ export interface ProvenanceAlignmentLine {
 }
 
 export interface ProvenanceAlignment {
-  source: 'scribe' | 'aligned';
+  source: 'transcribed' | 'aligned';
   updatedAt: string;
   lines: ProvenanceAlignmentLine[];
   words: ProvenanceAlignmentWord[];
@@ -1133,18 +1920,24 @@ export function extractProvenance(takes: readonly Take[]): Provenance {
           typeof l === 'string' && l.trim().length > 0 && l.trim() !== '[Instrumental]',
       );
   const lyrics = rawLyrics ? String(rawLyrics) : undefined;
-  const lyricsAlignment =
+  const rawAlignment =
     takes
       .map(
         (t) =>
           (t.provenance?.parameters as Record<string, unknown> | undefined)?.lyricsAlignment as
-            | ProvenanceAlignment
+            | (Omit<ProvenanceAlignment, 'source'> & { source?: string })
             | undefined,
       )
       .find(
-        (a): a is ProvenanceAlignment =>
+        (a): a is Omit<ProvenanceAlignment, 'source'> & { source?: string } =>
           Boolean(a && Array.isArray(a.lines) && a.lines.some((l) => typeof l?.start === 'number')),
       ) ?? null;
+  const lyricsAlignment: ProvenanceAlignment | null = rawAlignment
+    ? {
+        ...rawAlignment,
+        source: rawAlignment.source === 'aligned' ? 'aligned' : 'transcribed',
+      }
+    : null;
 
   return {
     baseTake,
