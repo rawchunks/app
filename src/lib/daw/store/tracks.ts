@@ -1,34 +1,69 @@
 import type { StateCreator } from 'zustand';
 import { dirtyRange as computeSculptDirtyRange } from '../../audio/sculpt';
 import { dawEngine } from '../engine';
-import { buildPastedLayerClips, carveClips, copyClipsInRange } from '../clips';
+import { dspHost, normalizeDeviceParam, volumeToAutomationNorm } from '../host';
+import { wclapHost } from '../wclap';
+import {
+  buildCompClipsFromLanes,
+  buildPastedLayerClips,
+  carveClips,
+  clampClipFades,
+  copyClipsInRange,
+  pasteClipsAt,
+  promoteCompRangeAcrossLanes,
+  removeWarpMarker,
+  slipClip,
+  splitClipAtTime,
+  stripClipBuffer,
+  upsertWarpMarker,
+} from '../clips';
 import { getStemColor } from '../palette';
 import { isMasterTargetTake } from '../takes';
 import {
   DEFAULT_BUS,
   DEFAULT_FX,
   DEFAULT_SPATIAL,
+  createDefaultAuxReturns,
   createDefaultBus,
   createDefaultDevice,
   createDefaultSpatial,
   createDefaultWaveSculpt,
+  createSynthDevice,
   isDrumStem,
   isIdentityWaveSculpt,
   isTrackSynthModified,
   type AutomationLane,
+  type AuxReturns,
   type DAWState,
   type DAWTrack,
+  type Device,
+  type InstrumentKind,
   type ModRoute,
   type SequencerVoice,
   type SynthTrackVersion,
   type Take,
+  type TrackType,
+  type WarpMarker,
   type WaveSculptState,
 } from '../types';
 import { trimSectionEditsForRange } from './sections';
 import { DEFAULT_SEQUENCER_VOICES } from './synths';
 
-const PASTE_LAYER_COLORS = ['#ff00a0', '#00ccff', '#ffaa00', '#c084fc', '#00ff41'] as const;
+const PASTE_LAYER_COLORS = [
+  'var(--secondary)',
+  'var(--accent)',
+  'var(--warning)',
+  'var(--violet)',
+  'var(--primary)',
+] as const;
+const GROUP_BUS_SPECS: Readonly<Record<string, { id: string; name: string; color: string }>> = {
+  group1: { id: 'group1', name: 'Group 1', color: 'var(--amber)' },
+  group2: { id: 'group2', name: 'Group 2', color: 'var(--violet)' },
+  group3: { id: 'group3', name: 'Group 3', color: 'var(--mint)' },
+  group4: { id: 'group4', name: 'Group 4', color: 'var(--orange)' },
+};
 let pasteLayerSeq = 0;
+let instrumentTrackSeq = 0;
 
 export type InstrumentTrackKind = 'pianoroll' | 'sequencer' | 'strudel' | 'sample';
 
@@ -88,7 +123,7 @@ export function formatLayerDisplayName(layerName: string): string {
 export function consolidateCanonicalTracks(tracks: DAWTrack[], resetSynthMount = false): DAWTrack[] {
   const result: DAWTrack[] = [];
   const drumStemIdx = tracks.findIndex((t) => isDrumStem(t));
-  const seqTracks = tracks.filter((t) => t.type === 'sequencer');
+  const seqTracks = tracks.filter((t) => t.type === 'sequencer' && !t.instrumentKind);
 
   const mergeVersionLists = (
     a: SynthTrackVersion[] | undefined,
@@ -139,6 +174,11 @@ export function consolidateCanonicalTracks(tracks: DAWTrack[], resetSynthMount =
 
   for (let i = 0; i < tracks.length; i++) {
     const t = tracks[i];
+    // Multi-instance instrument tracks created via addInstrumentTrack stay completely independent
+    if (t.instrumentKind) {
+      result.push(t);
+      continue;
+    }
     if (drumStemIdx >= 0 && t.type === 'sequencer') {
       continue;
     }
@@ -277,11 +317,19 @@ export type TracksSlice = Pick<
   | 'clipboard'
   | 'modRoutes'
   | 'automationLanes'
+  | 'auxReturns'
   | 'setSelectedTrackId'
   | 'setTracks'
   | 'addTrack'
+  | 'ensureGroupBusTrack'
+  | 'addInstrumentTrack'
   | 'removeTrack'
   | 'toggleTrackMounted'
+  | 'toggleTrackArm'
+  | 'setTrackMonitor'
+  | 'toggleTakeLanes'
+  | 'promoteTakeLaneCompRange'
+  | 'setTrackAutoMode'
   | 'updateTrackMixer'
   | 'updateTrackFx'
   | 'setTrackDevices'
@@ -292,17 +340,34 @@ export type TracksSlice = Pick<
   | 'updateTrackBus'
   | 'updateTrackSpatial'
   | 'clearAllSolos'
+  | 'setAuxReturns'
+  | 'updateAuxReturn'
+  | 'addAuxReturnDevice'
+  | 'updateAuxReturnDevice'
+  | 'removeAuxReturnDevice'
+  | 'reorderAuxReturnDevices'
   | 'setModRoutes'
   | 'addModRoute'
   | 'removeModRoute'
   | 'upsertAutomationLane'
   | 'setAutomationPoint'
+  | 'setAutomationPointCurve'
   | 'removeAutomationPoint'
   | 'setAutomationLaneMode'
   | 'setAutomationTrim'
+  | 'trimAutomationLane'
+  | 'captureAutomationSnapshot'
   | 'addClip'
   | 'updateClip'
   | 'removeClip'
+  | 'updateClipFades'
+  | 'updateClipGainPan'
+  | 'splitClipAt'
+  | 'slipClipContent'
+  | 'upsertClipWarpMarker'
+  | 'setClipWarpMarkers'
+  | 'removeClipWarpMarker'
+  | 'setClipPitchBlobs'
   | 'updateTrackSculpt'
   | 'updateClipSculpt'
   | 'resetTrackSculpt'
@@ -357,6 +422,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
     clipboard: null,
     modRoutes: [],
     automationLanes: [],
+    auxReturns: createDefaultAuxReturns(),
 
     setSelectedTrackId: (selectedTrackId) => set({ selectedTrackId }),
     setTracks: (tracks) => set({ tracks }),
@@ -379,7 +445,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
 
     cutSelection: (trackId) => carveRange(trackId, true),
 
-    pasteClipboard: (targetTime, _trackId, _overlay = true) => {
+    pasteClipboard: (targetTime, trackId, overlay = true) => {
       const state = get();
       const clipData = state.clipboard;
       if (!clipData || clipData.clips.length === 0) return false;
@@ -394,8 +460,44 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
               ? state.selection.start
               : state.playhead,
       );
-      const pastedClips = buildPastedLayerClips(clipData, pasteAt);
       const pasteEnd = Number((pasteAt + clipData.duration).toFixed(4));
+
+      // Non-overlay splice/replace paste (Cmd+V): replaces [pasteAt, pasteEnd] on the target track
+      if (!overlay) {
+        const targetId = trackId || state.selectedTrackId || clipData.sourceTrackId || 'master';
+        const targetTrack = state.tracks.find((t) => t.id === targetId);
+        if (targetTrack) {
+          const nextClips = pasteClipsAt(targetTrack.clips, clipData, pasteAt, true);
+          const nextDuration = Math.max(state.duration, pasteEnd);
+          const nextSectionEdits =
+            targetId === 'master'
+              ? trimSectionEditsForRange(state.sectionEdits, pasteAt, pasteEnd, nextDuration)
+              : state.sectionEdits;
+
+          state.pushHistory();
+          set((s) => ({
+            tracks: s.tracks.map((t) => (t.id === targetId ? { ...t, clips: nextClips } : t)),
+            duration: nextDuration,
+            sectionEdits: nextSectionEdits,
+            selection: { start: Number(pasteAt.toFixed(3)), end: Number(pasteEnd.toFixed(3)) },
+            playhead: pasteAt,
+            anchor: null,
+          }));
+          const updatedTrack = get().tracks.find((t) => t.id === targetId);
+          if (updatedTrack) {
+            dawEngine.syncTrackClips(updatedTrack);
+          }
+          if (targetId === 'master') {
+            dawEngine.syncOriginals();
+            dawEngine.syncSectionEdits(nextSectionEdits);
+          }
+          dawEngine.seek(pasteAt);
+          return true;
+        }
+      }
+
+      // Overlay paste (Cmd+Shift+V & default): layers pasted segment on a new mounted track without modifying underlying clips
+      const pastedClips = buildPastedLayerClips(clipData, pasteAt);
       const firstClip = pastedClips[0];
       if (!firstClip) return false;
 
@@ -582,6 +684,251 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
       return newTrack;
     },
 
+    addInstrumentTrack: (kind: InstrumentKind, name?: string) => {
+      instrumentTrackSeq += 1;
+      const trackType: TrackType =
+        kind === 'keys'
+          ? 'pianoroll'
+          : kind === 'drums'
+            ? 'sequencer'
+            : kind === 'pattern'
+              ? 'strudel'
+              : 'sample';
+
+      const kindLabelMap: Record<InstrumentKind, string> = {
+        keys: 'Keys',
+        drums: 'Drums',
+        sampler: 'Sampler',
+        pattern: 'Pattern',
+        wclap: 'Plugin',
+      };
+      const existingCount = get().tracks.filter((t) => t.instrumentKind === kind).length;
+      const displayName = name?.trim() || `${kindLabelMap[kind]} ${existingCount + 1}`;
+      const id = `inst-${kind}-${Date.now().toString(36)}-${instrumentTrackSeq}`;
+      const colorKey = kind === 'keys' ? 'pianoroll' : kind === 'drums' ? 'sequencer' : kind === 'pattern' ? 'strudel' : kind;
+
+      const initialDevice =
+        kind === 'keys' || kind === 'pattern'
+          ? createSynthDevice()
+          : createDefaultDevice(
+              kind === 'drums'
+                ? 'drums'
+                : kind === 'sampler'
+                  ? 'sampler'
+                  : 'wclap',
+            );
+      const initialVoices = kind === 'drums' ? structuredClone(DEFAULT_SEQUENCER_VOICES) : undefined;
+      const initialNotes = kind === 'keys' ? [] : undefined;
+      const initialCode = kind === 'pattern' ? '' : undefined;
+
+      const newTrack: DAWTrack = {
+        id,
+        name: displayName,
+        type: trackType,
+        instrumentKind: kind,
+        color: getStemColor(colorKey),
+        volume: 1.0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
+        fx: structuredClone(DEFAULT_FX),
+        devices: [initialDevice],
+        bus: createDefaultBus(),
+        spatial: createDefaultSpatial(),
+        automationLanes: [],
+        modRoutes: [],
+        armed: false,
+        recordArmed: false,
+        monitor: 'off',
+        takeLanes: [],
+        takeLanesExpanded: false,
+        autoMode: 'read',
+        hasOriginalStem: false,
+        mounted: true,
+        isWip: true,
+        clips: [],
+        ...(initialNotes ? { pianoRollNotes: initialNotes, midiNotes: [] } : {}),
+        ...(initialVoices
+          ? { sequencerVoices: initialVoices, drumPattern: structuredClone(initialVoices) }
+          : {}),
+        ...(kind === 'sampler' ? { samplerZones: [] } : {}),
+        ...(initialCode !== undefined ? { strudelCode: initialCode, patternCode: initialCode } : {}),
+      };
+
+      get().pushHistory();
+      set((state) => ({
+        tracks: [...state.tracks, newTrack],
+        selectedTrackId: id,
+      }));
+      dawEngine.updateTrackDevices(id, newTrack.devices ?? []);
+      if (newTrack.bus) dawEngine.updateTrackBus(id, newTrack.bus);
+      if (newTrack.spatial) dawEngine.updateTrackSpatial(id, newTrack.spatial);
+      dawEngine.updateTrackMixer(id, newTrack.mixer as any);
+      if (trackType === 'pianoroll' || trackType === 'sequencer' || trackType === 'strudel') {
+        dawEngine.scheduleTrack(newTrack);
+      }
+      return newTrack;
+    },
+
+    toggleTrackArm: (trackId, armed) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      if (!track) return;
+      const nextArmed = armed !== undefined ? Boolean(armed) : !Boolean(track.armed ?? track.recordArmed);
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                armed: nextArmed,
+                recordArmed: nextArmed,
+              }
+            : t,
+        ),
+      }));
+      dawEngine.setRecordArm(trackId, nextArmed, track.monitor ?? 'auto');
+    },
+
+    setTrackMonitor: (trackId, monitor) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      set((state) => ({
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, monitor } : t)),
+      }));
+      if (track) {
+        dawEngine.setRecordArm(trackId, Boolean(track.armed ?? track.recordArmed), monitor);
+      }
+    },
+
+    toggleTakeLanes: (trackId, expanded) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      if (!track) return;
+      const nextExpanded = expanded !== undefined ? Boolean(expanded) : !Boolean(track.takeLanesExpanded);
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId ? { ...t, takeLanesExpanded: nextExpanded } : t,
+        ),
+      }));
+    },
+
+    promoteTakeLaneCompRange: (trackId, laneId, range, seed) => {
+      const stateBefore = get();
+      const track = stateBefore.tracks.find((t) => t.id === trackId);
+      if (!track) return;
+      if (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.end <= range.start + 0.005) {
+        return;
+      }
+
+      const rawLanes =
+        track.takeLanes && track.takeLanes.length > 0
+          ? track.takeLanes
+          : seed?.lanes && seed.lanes.length > 0
+            ? seed.lanes
+            : [];
+      if (rawLanes.length === 0 || !rawLanes.some((l) => l.id === laneId)) return;
+
+      const safeDur = Math.max(
+        stateBefore.duration || 0,
+        ...track.clips.map((c) => c.startTime + c.duration),
+        range.end,
+      );
+
+      // Ensure every lane has pristine full-length `sourceClips` tagged with `takeLaneId`
+      // (supporting both clip-backed takes AND virtual `vtake-*` takes from TakeCompStrip!)
+      const normalizedLanes = rawLanes.map((lane) => {
+        if (lane.sourceClips && lane.sourceClips.length > 0) {
+          return {
+            ...lane,
+            sourceClips: lane.sourceClips.map((c) => ({ ...c, takeLaneId: lane.id, muted: false })),
+          };
+        }
+        const matchedClips = track.clips
+          .filter((c) => c.takeLaneId === lane.id || lane.clipIds.includes(c.id))
+          .map((c) => ({ ...stripClipBuffer(c), takeLaneId: lane.id, muted: false }));
+        if (matchedClips.length > 0) {
+          return { ...lane, sourceClips: matchedClips };
+        }
+        let resolvedUrl = seed?.sourceUrls?.[lane.id] ?? lane.sourceUrl;
+        if (!resolvedUrl && lane.id.startsWith('vtake-org-')) {
+          resolvedUrl = track.originalUrl ?? track.clips[0]?.url;
+        } else if (!resolvedUrl && lane.id.startsWith('vtake-')) {
+          const takeId = lane.id.slice('vtake-'.length);
+          resolvedUrl = stateBefore.takes.find((tk) => tk.id === takeId)?.url;
+        }
+        if (resolvedUrl) {
+          const baseClip = track.clips[0];
+          const dur = baseClip?.duration && baseClip.duration > 0 ? baseClip.duration : safeDur;
+          return {
+            ...lane,
+            sourceUrl: resolvedUrl,
+            sourceClips: [
+              {
+                id: `${lane.id}__src`,
+                name: lane.name,
+                url: resolvedUrl,
+                startTime: 0,
+                offset: 0,
+                duration: dur,
+                takeLaneId: lane.id,
+                muted: false,
+              },
+            ],
+          };
+        }
+        return { ...lane, sourceClips: [] };
+      });
+
+      const promotedLanes = promoteCompRangeAcrossLanes(normalizedLanes, laneId, range);
+      const hasVirtualOrigin = normalizedLanes.some((l) => l.id.startsWith('vtake-'));
+      const existingBaseClips = hasVirtualOrigin
+        ? track.clips.filter((c) => Boolean(c.takeLaneId))
+        : track.clips;
+      const { clips: nextClips, lanes: finalLanes } = buildCompClipsFromLanes(
+        promotedLanes,
+        existingBaseClips,
+        0.015,
+      );
+
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                takeLanes: finalLanes,
+                clips: nextClips,
+              }
+            : t,
+        ),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+    },
+
+    setTrackAutoMode: (trackId, mode) => {
+      set((state) => {
+        const nextLanes = state.automationLanes.map((l) =>
+          l.trackId === trackId ? { ...l, mode } : l,
+        );
+        return {
+          automationLanes: nextLanes,
+          tracks: state.tracks.map((t) =>
+            t.id === trackId
+              ? {
+                  ...t,
+                  autoMode: mode,
+                  automationLanes: nextLanes.filter((l) => l.trackId === t.id),
+                }
+              : t,
+          ),
+        };
+      });
+      for (const lane of get().automationLanes) {
+        if (lane.trackId === trackId) {
+          dawEngine.setAutomationLane(lane);
+        }
+      }
+    },
+
     toggleTrackMounted: (trackId, explicitMounted) => {
       const track = get().tracks.find((t) => t.id === trackId);
       if (!track) return;
@@ -642,6 +989,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
       if (removed && !take) {
         get().pushHistory();
       }
+      wclapHost.destroyTrack(trackId);
       dawEngine.disposeTrack(trackId);
       set((state) => {
         let nextOriginals = state.originals;
@@ -659,13 +1007,21 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
             );
           }
         }
+        const nextRoutes = state.modRoutes.filter(
+          (r) => r.targetTrackId !== trackId && r.sourceTrackId !== trackId,
+        );
+        const nextAutoLanes = state.automationLanes.filter((l) => l.trackId !== trackId);
         return {
           tracks: state.tracks.filter((t) => t.id !== trackId),
           selectedTrackId: state.selectedTrackId === trackId ? 'master' : state.selectedTrackId,
           legoContextTrackIds: state.legoContextTrackIds.filter((id) => id !== trackId),
           originals: nextOriginals,
+          modRoutes: nextRoutes,
+          automationLanes: nextAutoLanes,
         };
       });
+      dawEngine.clearAutomation(trackId);
+      dawEngine.syncModRoutes(get().modRoutes, get().tracks);
       if (isReplacement) dawEngine.syncOriginals();
     },
 
@@ -750,11 +1106,21 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
     },
 
     setTrackDevices: (trackId, devices) => {
+      const prevTrack = get().tracks.find((t) => t.id === trackId);
       const cloned = structuredClone(devices);
+      const nextIds = new Set(cloned.map((d) => d.id));
+      for (const prev of prevTrack?.devices ?? []) {
+        if (prev.kind === 'wclap' && !nextIds.has(prev.id)) {
+          wclapHost.destroy(prev.id);
+        }
+      }
       set((state) => ({
         tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, devices: cloned } : t)),
       }));
       dawEngine.updateTrackDevices(trackId, cloned);
+      if (get().modRoutes.some((r) => r.targetTrackId === trackId || r.sourceTrackId === trackId)) {
+        dawEngine.syncModRoutes(get().modRoutes, get().tracks);
+      }
     },
 
     addTrackDevice: (trackId, kind, preset) => {
@@ -791,6 +1157,11 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
     },
 
     removeTrackDevice: (trackId, deviceId) => {
+      const prevTrack = get().tracks.find((t) => t.id === trackId);
+      const removedDev = prevTrack?.devices?.find((d) => d.id === deviceId);
+      if (removedDev?.kind === 'wclap') {
+        wclapHost.destroy(deviceId);
+      }
       get().pushHistory();
       set((state) => ({
         tracks: state.tracks.map((t) =>
@@ -798,9 +1169,15 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
             ? { ...t, devices: (t.devices ?? []).filter((d) => d.id !== deviceId) }
             : t,
         ),
+        modRoutes: state.modRoutes.filter(
+          (r) =>
+            !(r.targetTrackId === trackId && r.targetDeviceId === deviceId) &&
+            !(r.sourceTrackId === trackId && r.sourceId === deviceId),
+        ),
       }));
       const target = get().tracks.find((t) => t.id === trackId);
       dawEngine.updateTrackDevices(trackId, target?.devices ?? []);
+      dawEngine.syncModRoutes(get().modRoutes, get().tracks);
     },
 
     reorderTrackDevices: (trackId, fromIndex, toIndex) => {
@@ -824,8 +1201,61 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
       dawEngine.updateTrackDevices(trackId, list);
     },
 
-    updateTrackBus: (trackId, partial) => {
+    ensureGroupBusTrack: (busId) => {
+      const spec = GROUP_BUS_SPECS[busId] ?? {
+        id: busId,
+        name: busId.startsWith('group') ? `Group ${busId.slice(5)}` : busId,
+        color: 'var(--amber)',
+      };
+      const existing = get().tracks.find((t) => t.id === spec.id);
+      if (existing) {
+        if (existing.kind !== 'bus' || existing.type !== 'bus') {
+          set((state) => ({
+            tracks: state.tracks.map((t) =>
+              t.id === spec.id ? { ...t, type: 'bus', kind: 'bus', mounted: true } : t,
+            ),
+          }));
+        }
+        dspHost.getNumericTrackId(spec.id);
+        return get().tracks.find((t) => t.id === spec.id) ?? existing;
+      }
+      const busTrack: DAWTrack = {
+        id: spec.id,
+        name: spec.name,
+        type: 'bus',
+        kind: 'bus',
+        color: spec.color,
+        volume: 1.0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
+        fx: structuredClone(DEFAULT_FX),
+        devices: [],
+        bus: { ...createDefaultBus(), outBus: 'master' },
+        spatial: createDefaultSpatial(),
+        clips: [],
+        mounted: true,
+      };
       set((state) => ({
+        tracks: state.tracks.some((t) => t.id === spec.id) ? state.tracks : [...state.tracks, busTrack],
+      }));
+      dspHost.getNumericTrackId(busTrack.id);
+      dawEngine.updateTrackBus(busTrack.id, busTrack.bus!);
+      dawEngine.updateTrackMixer(busTrack.id, busTrack.mixer!);
+      dawEngine.updateTrackDevices(busTrack.id, busTrack.devices ?? []);
+      return busTrack;
+    },
+
+    updateTrackBus: (trackId, partial) => {
+      const requestedOutBus = partial.outBus;
+      if (requestedOutBus && requestedOutBus in GROUP_BUS_SPECS && requestedOutBus !== trackId) {
+        get().ensureGroupBusTrack(requestedOutBus);
+      }
+      set((state) => ({
+        ...(trackId === 'master' && partial.mono !== undefined
+          ? { monoMaster: Boolean(partial.mono) }
+          : {}),
         tracks: state.tracks.map((t) =>
           t.id === trackId ? { ...t, bus: { ...DEFAULT_BUS, ...t.bus, ...partial } } : t,
         ),
@@ -876,7 +1306,117 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
       }
     },
 
-    setModRoutes: (modRoutes) => set({ modRoutes: structuredClone(modRoutes) }),
+    setAuxReturns: (auxReturns: AuxReturns) => {
+      const cloned = structuredClone(auxReturns);
+      set({ auxReturns: cloned });
+      dawEngine.syncAuxReturns(cloned);
+    },
+
+    updateAuxReturn: (auxId, partial) => {
+      set((state) => ({
+        auxReturns: {
+          ...state.auxReturns,
+          [auxId]: {
+            ...state.auxReturns[auxId],
+            ...partial,
+            ...(partial.gainDb !== undefined
+              ? { gainDb: Math.max(-60, Math.min(12, Number(partial.gainDb.toFixed(2)))) }
+              : {}),
+            ...(partial.pan !== undefined
+              ? { pan: Math.max(-1, Math.min(1, Number(partial.pan.toFixed(3)))) }
+              : {}),
+          },
+        },
+      }));
+      dawEngine.syncAuxReturns(get().auxReturns);
+    },
+
+    addAuxReturnDevice: (auxId, kind, preset) => {
+      const created = createDefaultDevice(kind, preset);
+      get().pushHistory();
+      set((state) => ({
+        auxReturns: {
+          ...state.auxReturns,
+          [auxId]: {
+            ...state.auxReturns[auxId],
+            devices: [...state.auxReturns[auxId].devices, created],
+          },
+        },
+      }));
+      dawEngine.syncAuxReturns(get().auxReturns);
+      return created;
+    },
+
+    updateAuxReturnDevice: (auxId, deviceId, partial) => {
+      set((state) => ({
+        auxReturns: {
+          ...state.auxReturns,
+          [auxId]: {
+            ...state.auxReturns[auxId],
+            devices: state.auxReturns[auxId].devices.map((dev) =>
+              dev.id === deviceId
+                ? {
+                    ...dev,
+                    ...partial,
+                    params: partial.params ? { ...dev.params, ...partial.params } : dev.params,
+                  }
+                : dev,
+            ),
+          },
+        },
+      }));
+      dawEngine.syncAuxReturns(get().auxReturns);
+    },
+
+    removeAuxReturnDevice: (auxId, deviceId) => {
+      const removedDev = get().auxReturns[auxId].devices.find((d) => d.id === deviceId);
+      if (removedDev?.kind === 'wclap') {
+        wclapHost.destroy(deviceId);
+      }
+      get().pushHistory();
+      set((state) => ({
+        auxReturns: {
+          ...state.auxReturns,
+          [auxId]: {
+            ...state.auxReturns[auxId],
+            devices: state.auxReturns[auxId].devices.filter((d) => d.id !== deviceId),
+          },
+        },
+      }));
+      dawEngine.syncAuxReturns(get().auxReturns);
+    },
+
+    reorderAuxReturnDevices: (auxId, fromIndex, toIndex) => {
+      const list = [...get().auxReturns[auxId].devices];
+      if (
+        fromIndex < 0 ||
+        fromIndex >= list.length ||
+        toIndex < 0 ||
+        toIndex >= list.length ||
+        fromIndex === toIndex
+      ) {
+        return;
+      }
+      get().pushHistory();
+      const [moved] = list.splice(fromIndex, 1);
+      list.splice(toIndex, 0, moved);
+      set((state) => ({
+        auxReturns: {
+          ...state.auxReturns,
+          [auxId]: {
+            ...state.auxReturns[auxId],
+            devices: list,
+          },
+        },
+      }));
+      dawEngine.syncAuxReturns(get().auxReturns);
+    },
+
+    setModRoutes: (modRoutes) => {
+      const cloned = structuredClone(modRoutes);
+      set({ modRoutes: cloned });
+      dawEngine.syncModRoutes(cloned, get().tracks);
+    },
 
     addModRoute: (route) => {
       const created: ModRoute = {
@@ -884,11 +1424,13 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
         id: route.id || `mod-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       };
       set((state) => ({ modRoutes: [...state.modRoutes, created] }));
+      dawEngine.syncModRoutes(get().modRoutes, get().tracks);
       return created;
     },
 
     removeModRoute: (routeId) => {
       set((state) => ({ modRoutes: state.modRoutes.filter((r) => r.id !== routeId) }));
+      dawEngine.syncModRoutes(get().modRoutes, get().tracks);
     },
 
     upsertAutomationLane: (lane) => {
@@ -932,11 +1474,28 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
             points: [],
           };
       const idx = baseLane.points.findIndex((p) => p.id === id);
-      const nextPt = { ...point, id };
+      const nextPt = {
+        ...point,
+        id,
+        ...(point.curve !== undefined
+          ? { curve: Math.max(-1, Math.min(1, Number(point.curve.toFixed(4)))) }
+          : {}),
+      };
       if (idx >= 0) baseLane.points[idx] = nextPt;
       else baseLane.points.push(nextPt);
       baseLane.points.sort((a, b) => a.time - b.time);
       get().upsertAutomationLane(baseLane);
+    },
+
+    setAutomationPointCurve: (trackId, param, pointId, curve) => {
+      const existing = get().automationLanes.find((l) => l.trackId === trackId && l.param === param);
+      if (!existing) return;
+      const clampedCurve = Math.max(-1, Math.min(1, Number.isFinite(curve) ? Number(curve.toFixed(4)) : 0));
+      const nextLane: AutomationLane = {
+        ...structuredClone(existing),
+        points: existing.points.map((p) => (p.id === pointId ? { ...p, curve: clampedCurve } : p)),
+      };
+      get().upsertAutomationLane(nextLane);
     },
 
     removeAutomationPoint: (trackId, param, pointId) => {
@@ -958,13 +1517,98 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
     setAutomationTrim: (trackId, param, trimOffset) => {
       const existing = get().automationLanes.find((l) => l.trackId === trackId && l.param === param);
       if (!existing) return;
-      get().upsertAutomationLane({ ...structuredClone(existing), trimOffset });
+      const clampedOffset = Math.max(-1, Math.min(1, Number.isFinite(trimOffset) ? trimOffset : 0));
+      get().upsertAutomationLane({
+        ...structuredClone(existing),
+        trimOffset: clampedOffset,
+        trimDb: Number((clampedOffset * 24).toFixed(2)),
+      });
+    },
+
+    trimAutomationLane: (trackId, param, trimDb) => {
+      const existing = get().automationLanes.find((l) => l.trackId === trackId && l.param === param);
+      if (!existing) return;
+      const clampedDb = Math.max(-24, Math.min(24, Number.isFinite(trimDb) ? Number(trimDb.toFixed(2)) : 0));
+      get().upsertAutomationLane({
+        ...structuredClone(existing),
+        trimDb: clampedDb,
+        trimOffset: Number((clampedDb / 24).toFixed(4)),
+      });
+    },
+
+    captureAutomationSnapshot: (trackId, timeSec, entries) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      if (!track || !Number.isFinite(timeSec)) return;
+      const t = Math.max(0, Number(timeSec.toFixed(4)));
+      const snapshotEntries: Array<{
+        param: string;
+        value: number;
+        deviceId?: string;
+        paramKey?: string;
+        curve?: number;
+      }> =
+        entries && entries.length > 0
+          ? entries
+          : [
+              { param: 'volume', value: volumeToAutomationNorm(track.mixer?.volume ?? track.volume) },
+              { param: 'pan', value: Math.max(0, Math.min(1, ((track.mixer?.pan ?? track.pan) + 1) * 0.5)) },
+              ...(track.devices ?? [])
+                .filter((d: Device) => d.enabled && !d.bypassed)
+                .flatMap((d: Device) =>
+                  Object.entries(d.params)
+                    .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+                    .map(([k, v]) => ({
+                      param: `device:${d.id}:${k}`,
+                      value: normalizeDeviceParam(d.kind, k, Number(v)),
+                      deviceId: d.id,
+                      paramKey: k,
+                    })),
+                ),
+            ];
+      if (snapshotEntries.length === 0) return;
+
+      get().pushHistory();
+      for (const entry of snapshotEntries) {
+        const existing = get().automationLanes.find(
+          (l) => l.trackId === trackId && l.param === entry.param,
+        );
+        const baseLane: AutomationLane = existing
+          ? structuredClone(existing)
+          : {
+              id: `lane-${trackId}-${entry.param}`,
+              trackId,
+              param: entry.param,
+              ...(entry.deviceId ? { deviceId: entry.deviceId } : {}),
+              ...(entry.paramKey ? { paramKey: entry.paramKey } : {}),
+              mode: track.autoMode ?? 'read',
+              visible: true,
+              trimOffset: 0,
+              trimDb: 0,
+              points: [],
+            };
+        if (entry.deviceId) baseLane.deviceId = entry.deviceId;
+        if (entry.paramKey) baseLane.paramKey = entry.paramKey;
+        const pointId = `apt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const nearIdx = baseLane.points.findIndex((p) => Math.abs(p.time - t) < 0.005);
+        const pt = {
+          id: nearIdx >= 0 ? baseLane.points[nearIdx].id : pointId,
+          time: t,
+          value: entry.value,
+          ...(entry.curve !== undefined ? { curve: Math.max(-1, Math.min(1, entry.curve)) } : {}),
+        };
+        if (nearIdx >= 0) baseLane.points[nearIdx] = pt;
+        else baseLane.points.push(pt);
+        baseLane.points.sort((a, b) => a.time - b.time);
+        get().upsertAutomationLane(baseLane);
+      }
     },
 
     addClip: (trackId, clip) => {
       set((state) => ({
         tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, clips: [...t.clips, clip] } : t)),
       }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
     },
 
     updateClip: (trackId, clipId, partial) => {
@@ -975,6 +1619,8 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
             : t,
         ),
       }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
     },
 
     removeClip: (trackId, clipId) => {
@@ -983,6 +1629,246 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
           t.id === trackId ? { ...t, clips: t.clips.filter((c) => c.id !== clipId) } : t,
         ),
       }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+    },
+
+    updateClipFades: (trackId, clipId, fades) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const clip = track?.clips.find((c) => c.id === clipId);
+      if (!track || !clip) return;
+      const clamped = clampClipFades(
+        clip.duration,
+        fades.fadeIn !== undefined ? fades.fadeIn : (clip.fadeIn ?? 0),
+        fades.fadeOut !== undefined ? fades.fadeOut : (clip.fadeOut ?? 0),
+      );
+      const clampShape = (v: number | undefined) =>
+        v !== undefined && Number.isFinite(v) ? Math.max(-1, Math.min(1, Number(v.toFixed(3)))) : undefined;
+      const clampBend = (v: number | undefined) =>
+        v !== undefined && Number.isFinite(v) ? Math.max(0, Math.min(1, Number(v.toFixed(3)))) : undefined;
+      const fiShape = clampShape(fades.fadeInShape);
+      const fiBend = clampBend(fades.fadeInBend);
+      const foShape = clampShape(fades.fadeOutShape);
+      const foBend = clampBend(fades.fadeOutBend);
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId
+                    ? {
+                        ...c,
+                        fadeIn: clamped.fadeIn,
+                        fadeOut: clamped.fadeOut,
+                        ...(fades.fadeCurve ? { fadeCurve: fades.fadeCurve } : {}),
+                        ...(fiShape !== undefined ? { fadeInShape: fiShape } : {}),
+                        ...(fiBend !== undefined ? { fadeInBend: fiBend } : {}),
+                        ...(foShape !== undefined ? { fadeOutShape: foShape } : {}),
+                        ...(foBend !== undefined ? { fadeOutBend: foBend } : {}),
+                      }
+                    : c,
+                ),
+              }
+            : t,
+        ),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+    },
+
+    updateClipGainPan: (trackId, clipId, gainPan, maybePan) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const clip = track?.clips.find((c) => c.id === clipId);
+      if (!track || !clip) return;
+      const rawGainDb = typeof gainPan === 'number' ? gainPan : gainPan.gainDb;
+      const rawPan = typeof gainPan === 'number' ? maybePan : gainPan.pan;
+      const nextGainDb =
+        rawGainDb !== undefined && Number.isFinite(rawGainDb)
+          ? Math.max(-60, Math.min(24, Number(rawGainDb.toFixed(2))))
+          : clip.gainDb;
+      const nextPan =
+        rawPan !== undefined && Number.isFinite(rawPan)
+          ? Math.max(-1, Math.min(1, Number(rawPan.toFixed(3))))
+          : clip.pan;
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId
+                    ? {
+                        ...c,
+                        ...(nextGainDb !== undefined ? { gainDb: nextGainDb } : {}),
+                        ...(nextPan !== undefined ? { pan: nextPan } : {}),
+                      }
+                    : c,
+                ),
+              }
+            : t,
+        ),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+    },
+
+    splitClipAt: (trackId, clipId, splitTimeSec) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      if (!track || track.clips.length === 0) return null;
+      const res = splitClipAtTime(track.clips, clipId || null, splitTimeSec);
+      if (!res) return null;
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) => (t.id === trackId ? { ...t, clips: res.clips } : t)),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+      return { leftId: res.leftId, rightId: res.rightId };
+    },
+
+    slipClipContent: (trackId, clipId, deltaSec, maxSourceDuration) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const clip = track?.clips.find((c) => c.id === clipId);
+      if (!track || !clip || !Number.isFinite(deltaSec) || Math.abs(deltaSec) < 1e-5) return;
+      const slipped = slipClip(clip, deltaSec, maxSourceDuration);
+      if (Math.abs(slipped.offset - clip.offset) < 1e-5) return;
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? { ...t, clips: t.clips.map((c) => (c.id === clipId ? slipped : c)) }
+            : t,
+        ),
+      }));
+      dawEngine.updateClipTransport(trackId, clipId, slipped.startTime, slipped.offset, slipped.duration);
+    },
+
+    upsertClipWarpMarker: (trackId, clipId, marker) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const clip = track?.clips.find((c) => c.id === clipId);
+      if (!track || !clip || !Number.isFinite(marker.sourceSec) || !Number.isFinite(marker.timelineSec)) {
+        return null;
+      }
+      const { markers, created } = upsertWarpMarker(clip.warpMarkers, marker);
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId
+                    ? { ...c, warpMode: c.warpMode ?? 'elastic', warpMarkers: markers }
+                    : c,
+                ),
+              }
+            : t,
+        ),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+      return created as WarpMarker;
+    },
+
+    setClipWarpMarkers: (trackId, clipId, markers) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const clip = track?.clips.find((c) => c.id === clipId);
+      if (!track || !clip) return [];
+      const sanitized: WarpMarker[] = markers
+        .filter((m) => Number.isFinite(m.sourceSec) && Number.isFinite(m.timelineSec))
+        .map((m, idx) => ({
+          id: m.id && m.id.trim().length > 0 ? m.id : `warp-${idx}-${Date.now().toString(36)}`,
+          sourceSec: Math.max(0, m.sourceSec),
+          timelineSec: Math.max(0, m.timelineSec),
+        }))
+        .sort((a, b) => a.timelineSec - b.timelineSec);
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId
+                    ? { ...c, warpMode: c.warpMode ?? 'elastic', warpMarkers: sanitized }
+                    : c,
+                ),
+              }
+            : t,
+        ),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+      return sanitized;
+    },
+
+    removeClipWarpMarker: (trackId, clipId, markerId) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const clip = track?.clips.find((c) => c.id === clipId);
+      if (!track || !clip || !clip.warpMarkers?.some((m) => m.id === markerId)) return;
+      const nextMarkers = removeWarpMarker(clip.warpMarkers, markerId);
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId ? { ...c, warpMarkers: nextMarkers } : c,
+                ),
+              }
+            : t,
+        ),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
+    },
+
+    setClipPitchBlobs: (trackId, clipId, blobs) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      if (!track) return;
+      const cloned = blobs.map((b) => ({ ...b }));
+      get().pushHistory();
+      let pitchDevId = (track.devices ?? []).find((d) => d.kind === 'pitch')?.id;
+      set((state) => ({
+        tracks: state.tracks.map((t) => {
+          if (t.id !== trackId) return t;
+          const nextDevices = [...(t.devices ?? [])];
+          let pIdx = nextDevices.findIndex((d) => d.kind === 'pitch');
+          if (pIdx === -1 && cloned.length > 0) {
+            const created = createDefaultDevice('pitch');
+            created.params = { ...created.params, blobMode: 1 };
+            nextDevices.push(created);
+            pIdx = nextDevices.length - 1;
+            pitchDevId = created.id;
+          } else if (pIdx >= 0) {
+            const cur = nextDevices[pIdx];
+            pitchDevId = cur.id;
+            nextDevices[pIdx] = {
+              ...cur,
+              enabled: true,
+              bypassed: false,
+              params: { ...cur.params, blobMode: cloned.length > 0 ? 1 : 0 },
+            };
+          }
+          return {
+            ...t,
+            pitchBlobs: cloned,
+            devices: nextDevices,
+            clips: t.clips.map((c) => (c.id === clipId ? { ...c, pitchBlobs: cloned } : c)),
+          };
+        }),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) {
+        dawEngine.updateTrackDevices(trackId, updated.devices ?? []);
+        if (pitchDevId) {
+          void dawEngine
+            .setPitchBlobs(trackId, pitchDevId, cloned)
+            .catch((err) => console.warn('[tracks] setPitchBlobs sync failed:', err));
+        }
+      }
     },
 
     updateTrackSculpt: (trackId, sculpt) => {

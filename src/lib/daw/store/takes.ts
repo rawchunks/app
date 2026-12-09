@@ -2,12 +2,13 @@ import type { StateCreator } from 'zustand';
 import { toast } from 'sonner';
 import { extractBipolarPeaksFromUrl, seedResolvedPeaks } from '../../audio/peaks';
 import { dawEngine } from '../engine';
+import { wclapHost } from '../wclap';
 import { getStemColor } from '../palette';
 import {
   clips,
   interval,
   isBase,
-  isFullSongRemixTake,
+  isFullSongTake,
   isLayerTake,
   isMasterTargetTake,
   layerTrackName,
@@ -145,7 +146,15 @@ export function createTakesSlice(
         if ((existing.activeVersionTakeId && existing.activeVersionTakeId !== 'ORG') || existing.activeVersionId) {
           return updatedBase;
         }
-        if (existing.clips[0]?.url === stem.url) {
+        const existingUrl = existing.clips[0]?.url;
+        const editingPrefix = '/api/editing/audio/';
+        const existingProxyIdx = existingUrl ? existingUrl.indexOf(editingPrefix) : -1;
+        const sameAudioResource =
+          existingUrl === stem.url ||
+          (existingProxyIdx !== -1 &&
+            Boolean(stem.url) &&
+            stem.url.endsWith(existingUrl!.slice(existingProxyIdx + editingPrefix.length - 1)));
+        if (sameAudioResource) {
           const syncedClips = existing.clips.map((c, idx) =>
             idx === 0 && c.offset === 0 && Math.abs(c.duration - dur) > 0.5 ? { ...c, duration: dur } : c,
           );
@@ -166,8 +175,10 @@ export function createTakesSlice(
             offset: 0,
           },
         ];
-        if (stem.url) {
-          void extractBipolarPeaksFromUrl(stem.url, 512, 0, dur, 'normal').catch(() => {});
+        if (stem.url && !(stem as any).peaks) {
+          void extractBipolarPeaksFromUrl(stem.url, 512, 0, dur, 'normal').catch((err) =>
+            console.warn('[takes] Stem peak extraction failed:', err),
+          );
         }
         if (!updatedBase.muted || updatedBase.solo) {
           for (const clip of nextClips) {
@@ -276,6 +287,9 @@ export function createTakesSlice(
       });
       get().syncLayerTracks();
     });
+    if (nonMasterStems.length > 0) {
+      void dawEngine.preloadStems();
+    }
   },
 
   syncLayerTracks: (preferredTakeId) => {
@@ -434,7 +448,7 @@ export function createTakesSlice(
     }
 
     const masterRemixTakes = state.takes
-      .filter((t) => pending(t) && isFullSongRemixTake(t))
+      .filter((t) => pending(t) && isFullSongTake(t))
       .sort((a, b) => a.take_number - b.take_number);
     const masterIdx = nextTracks.findIndex((t) => t.id === 'master');
     if (masterIdx >= 0) {
@@ -738,7 +752,7 @@ export function createTakesSlice(
       if (lane) await get().selectLaneVersion(lane.id, take.id);
       return;
     }
-    if (isFullSongRemixTake(take)) {
+    if (isFullSongTake(take)) {
       await get().selectMasterVersion(take.id);
       return;
     }
@@ -833,12 +847,21 @@ export function createTakesSlice(
     const tracks = consolidateCanonicalTracks(merged, true);
     const nextBpm = typeof snapshot.bpm === 'number' && snapshot.bpm > 0 ? snapshot.bpm : get().bpm;
     const restoredSectionEdits = normalizeSectionEdits((snapshot as any).sectionEdits, false);
+    const snapAny = snapshot as Record<string, any>;
+    const restoredAutomationLanes = Array.isArray(snapAny.automationLanes)
+      ? structuredClone(snapAny.automationLanes)
+      : undefined;
+    const restoredModRoutes = Array.isArray(snapAny.modRoutes)
+      ? structuredClone(snapAny.modRoutes)
+      : undefined;
     const applyRestore = () => {
       set({
         tracks,
         originals: Array.isArray(snapshot.originals) ? (snapshot.originals as { start: number; end: number }[]) : [],
         bpm: nextBpm,
         sectionEdits: restoredSectionEdits,
+        ...(restoredAutomationLanes ? { automationLanes: restoredAutomationLanes } : {}),
+        ...(restoredModRoutes ? { modRoutes: restoredModRoutes } : {}),
       });
     };
     if (interactive) {
@@ -846,9 +869,18 @@ export function createTakesSlice(
     } else {
       history.runApplying(applyRestore);
     }
+    const hydratedState = get();
     dawEngine.syncAllTracks(tracks, nextBpm);
+    for (const t of tracks) {
+      dawEngine.clearAutomation(t.id);
+    }
+    for (const lane of hydratedState.automationLanes) {
+      dawEngine.setAutomationLane(lane);
+    }
     dawEngine.syncSectionEdits(restoredSectionEdits);
+    dawEngine.syncModRoutes(hydratedState.modRoutes, tracks);
     dawEngine.applyTrackSculpt('master');
+    void wclapHost.hydrateTracks(tracks, hydratedState.auxReturns, hydratedState.auxBuses);
   },
   });
 }
