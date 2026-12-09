@@ -2,13 +2,21 @@ import type { StateCreator } from 'zustand';
 import { api } from '../../api/client';
 import { clearWip } from '../../storage/project';
 import { dawEngine } from '../engine';
+import { wclapHost } from '../wclap';
 import { stripClipBuffer } from '../clips';
 import { isMasterTargetTake } from '../takes';
+import { dawDoc, hydrateStoreFromLoro, isHydratingFromLoro, roomSync, syncStoreToLoro } from './index';
 import {
   DEFAULT_FX,
+  createDefaultAuxReturns,
   createDefaultBus,
-  createDefaultMasterEq,
+  createDefaultControlRoomState,
+  createDefaultMeterMap,
+  createDefaultModMacros,
+  createDefaultModSources,
   createDefaultSpatial,
+  createDefaultTempoMap,
+  createDefaultVcaGroups,
   createDefaultWaveSculpt,
   mergeIntervals,
   type DAWState,
@@ -42,11 +50,27 @@ export function captureHistorySnapshot(state: DAWState): HistorySnapshot {
     duration: state.duration,
     sectionEdits: structuredClone(state.sectionEdits),
     serverMasterTakeId: getActiveMasterTakeId(state),
-    masterEq: state.masterEq ? structuredClone(state.masterEq) : createDefaultMasterEq(),
     matchTargetLufs: state.matchTargetLufs ?? -14,
     abCompareOriginal: Boolean(state.abCompareOriginal),
     modRoutes: structuredClone(state.modRoutes ?? []),
     automationLanes: structuredClone(state.automationLanes ?? []),
+    auxReturns: state.auxReturns ? structuredClone(state.auxReturns) : createDefaultAuxReturns(),
+    auxBuses: { ...(state.auxBuses ?? {}) },
+    tempoMap: structuredClone(state.tempoMap ?? createDefaultTempoMap(state.bpm)),
+    meterMap: structuredClone(state.meterMap ?? createDefaultMeterMap(state.timeSignature)),
+    markers: structuredClone(state.markers ?? []),
+    vcaGroups: structuredClone(state.vcaGroups ?? createDefaultVcaGroups()),
+    modMacros: [...(state.modMacros ?? createDefaultModMacros())] as [number, number, number, number],
+    modSources: structuredClone(state.modSources ?? createDefaultModSources()),
+    globalModRoutes: structuredClone(state.globalModRoutes ?? []),
+    midiMappings: structuredClone(state.midiMappings ?? []),
+    metronomeEnabled: Boolean(state.metronomeEnabled),
+    countInBars: state.countInBars ?? 0,
+    dimSolo: Boolean(state.dimSolo),
+    monoMaster: Boolean(state.monoMaster),
+    controlRoom: state.controlRoom
+      ? structuredClone(state.controlRoom)
+      : createDefaultControlRoomState(),
   };
 }
 
@@ -170,7 +194,9 @@ function clearBothWipKeys(songId: string): void {
       localStorage.removeItem(`wip:${songId}`);
       localStorage.removeItem(`rawchunks:wip:${songId}`);
     }
-  } catch {}
+  } catch (err) {
+    console.warn('[history] failed to clear localStorage WIP keys:', err);
+  }
 }
 
 export type HistorySlice = Pick<
@@ -192,6 +218,37 @@ export function createHistorySlice(
   return (set, get) => {
     const stepHistory = (direction: 'undo' | 'redo'): boolean => {
       const state = get();
+
+      // Use Loro's peer-scoped UndoManager exclusively whenever connected in a collaborative room
+      // so local undo/redo NEVER falls through to Zustand snapshots or clobbers concurrent remote edits.
+      if (roomSync.getStatus() === 'connected') {
+        if (roomSync.getRole() === 'viewer') return false;
+        const canLoroStep = direction === 'undo' ? dawDoc.canUndo() : dawDoc.canRedo();
+        if (!canLoroStep) return false;
+        const currentSnap = captureHistorySnapshot(state);
+        const stepped = direction === 'undo' ? dawDoc.undo() : dawDoc.redo();
+        if (!stepped) return false;
+        const rawPast =
+          direction === 'undo'
+            ? state.past.slice(0, -1)
+            : [...state.past.slice(-(MAX_HISTORY - 1)), currentSnap];
+        const rawFuture =
+          direction === 'undo'
+            ? [...state.future.slice(-(MAX_HISTORY - 1)), currentSnap]
+            : state.future.slice(0, -1);
+        const nextPast = dawDoc.canUndo() ? (rawPast.length > 0 ? rawPast : [currentSnap]) : [];
+        const nextFuture = dawDoc.canRedo()
+          ? rawFuture.length > 0
+            ? rawFuture
+            : [currentSnap]
+          : [];
+        hydrateStoreFromLoro(dawDoc, {
+          recordHistory: false,
+          historyPatch: { past: nextPast, future: nextFuture },
+        });
+        return true;
+      }
+
       const sourceStack = direction === 'undo' ? state.past : state.future;
       if (sourceStack.length === 0) return false;
 
@@ -236,11 +293,48 @@ export function createHistorySlice(
         );
         const restoredSectionEdits = structuredClone(targetSnap.sectionEdits ?? []);
         const restoredOriginals = mergeIntervals(targetSnap.originals);
-        const restoredMasterEq = targetSnap.masterEq
-          ? structuredClone(targetSnap.masterEq)
-          : createDefaultMasterEq();
         const restoredModRoutes = structuredClone(targetSnap.modRoutes ?? []);
         const restoredAutomationLanes = structuredClone(targetSnap.automationLanes ?? []);
+        const restoredAuxReturns = targetSnap.auxReturns
+          ? structuredClone(targetSnap.auxReturns)
+          : createDefaultAuxReturns();
+        const restoredAuxBuses = targetSnap.auxBuses ? { ...targetSnap.auxBuses } : {};
+        const restoredTempoMap = targetSnap.tempoMap
+          ? structuredClone(targetSnap.tempoMap)
+          : createDefaultTempoMap(targetSnap.bpm);
+        const restoredMeterMap = targetSnap.meterMap
+          ? structuredClone(targetSnap.meterMap)
+          : createDefaultMeterMap(state.timeSignature);
+        const restoredMarkers = targetSnap.markers ? structuredClone(targetSnap.markers) : [];
+        const restoredVcaGroups = targetSnap.vcaGroups
+          ? structuredClone(targetSnap.vcaGroups)
+          : createDefaultVcaGroups();
+        const restoredModMacros = targetSnap.modMacros
+          ? ([...targetSnap.modMacros] as [number, number, number, number])
+          : createDefaultModMacros();
+        const restoredModSources = targetSnap.modSources
+          ? structuredClone(targetSnap.modSources)
+          : createDefaultModSources();
+        const restoredGlobalModRoutes = targetSnap.globalModRoutes
+          ? structuredClone(targetSnap.globalModRoutes)
+          : [];
+        const restoredMidiMappings =
+          targetSnap.midiMappings !== undefined
+            ? structuredClone(targetSnap.midiMappings)
+            : state.midiMappings;
+        const restoredMetronome =
+          targetSnap.metronomeEnabled !== undefined
+            ? Boolean(targetSnap.metronomeEnabled)
+            : state.metronomeEnabled;
+        const restoredCountIn =
+          targetSnap.countInBars !== undefined ? targetSnap.countInBars : state.countInBars;
+        const restoredDimSolo =
+          targetSnap.dimSolo !== undefined ? Boolean(targetSnap.dimSolo) : state.dimSolo;
+        const restoredMonoMaster =
+          targetSnap.monoMaster !== undefined ? Boolean(targetSnap.monoMaster) : state.monoMaster;
+        const restoredControlRoom = targetSnap.controlRoom
+          ? { ...createDefaultControlRoomState(), ...structuredClone(targetSnap.controlRoom) }
+          : state.controlRoom;
 
         set({
           tracks: restoredTracks,
@@ -250,28 +344,58 @@ export function createHistorySlice(
           selection: targetSnap.selection ? { ...targetSnap.selection } : null,
           duration: targetSnap.duration,
           sectionEdits: restoredSectionEdits,
-          masterEq: restoredMasterEq,
           matchTargetLufs: targetSnap.matchTargetLufs ?? -14,
           abCompareOriginal: Boolean(targetSnap.abCompareOriginal),
           modRoutes: restoredModRoutes,
           automationLanes: restoredAutomationLanes,
+          auxReturns: restoredAuxReturns,
+          auxBuses: restoredAuxBuses,
+          tempoMap: restoredTempoMap,
+          meterMap: restoredMeterMap,
+          markers: restoredMarkers,
+          vcaGroups: restoredVcaGroups,
+          modMacros: restoredModMacros,
+          modSources: restoredModSources,
+          globalModRoutes: restoredGlobalModRoutes,
+          midiMappings: restoredMidiMappings,
+          metronomeEnabled: restoredMetronome,
+          countInBars: restoredCountIn,
+          dimSolo: restoredDimSolo,
+          monoMaster: restoredMonoMaster,
+          controlRoom: restoredControlRoom,
           past: nextPast,
           future: nextFuture,
           anchor: null,
         });
 
-        // Unconditionally sync all tracks (including devices === [], bus, spatial) + master EQ + automation
+        // Unconditionally sync all tracks (including master.devices, bus, spatial, pitchBlobs) + auxReturns + automation + modRoutes + A/B + WCLAP + Loro
         dawEngine.syncAllTracks(restoredTracks, targetSnap.bpm);
-        dawEngine.setMasterEq(restoredMasterEq);
+        dawEngine.setTempoMap(restoredTempoMap);
+        dawEngine.setMeterMap(restoredMeterMap);
+        dawEngine.syncVcaGroups(restoredVcaGroups);
+        dawEngine.syncAuxReturns(restoredAuxReturns);
+        dawEngine.syncAuxBuses(restoredAuxBuses);
+        dawEngine.setMetronome(restoredMetronome);
+        dawEngine.setDimSolo(restoredDimSolo);
+        dawEngine.updateTrackBus('master', { mono: restoredMonoMaster });
+        dawEngine.syncGraph();
         dawEngine.syncOriginals();
-        dawEngine.syncSectionEdits(restoredSectionEdits);
         for (const t of restoredTracks) {
           dawEngine.clearAutomation(t.id);
         }
         for (const lane of restoredAutomationLanes) {
           dawEngine.setAutomationLane(lane);
         }
+        dawEngine.syncSectionEdits(restoredSectionEdits);
+        dawEngine.syncModRoutes(restoredModRoutes, restoredTracks);
+        dawEngine.syncGlobalMods(restoredModMacros, restoredModSources, restoredGlobalModRoutes, restoredTracks);
+        dawEngine.setAbCompare(Boolean(targetSnap.abCompareOriginal));
         dawEngine.applyTrackSculpt('master');
+        dawEngine.setMonitorState(restoredControlRoom);
+        void wclapHost.hydrateTracks(restoredTracks, restoredAuxReturns, restoredAuxBuses);
+        if (roomSync.getStatus() !== 'connected' && roomSync.getRole() !== 'viewer') {
+          syncStoreToLoro(direction === 'undo' ? 'local:undo' : 'local:redo', false);
+        }
       });
       return true;
     };
@@ -287,10 +411,13 @@ export function createHistorySlice(
           past: [...state.past.slice(-(MAX_HISTORY - 1)), snap],
           future: [],
         }));
+        if (roomSync.getRole() !== 'viewer') {
+          syncStoreToLoro('local:edit', true);
+        }
       },
 
       recordPassiveHistory: (previous) => {
-        if (runtime.isApplying()) return;
+        if (runtime.isApplying() || isHydratingFromLoro()) return;
         if (runtime.consumeSkipNextPassive()) return;
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const state = get();
@@ -300,6 +427,9 @@ export function createHistorySlice(
             past: [...state.past.slice(-(MAX_HISTORY - 1)), snap],
             future: [],
           });
+          if (roomSync.getRole() !== 'viewer') {
+            syncStoreToLoro('local:passive', true);
+          }
         } else if (state.future.length > 0) {
           set({ future: [] });
         }
@@ -308,6 +438,7 @@ export function createHistorySlice(
 
       clearHistory: () => {
         runtime.reset();
+        dawDoc.clearUndoHistory();
         set({ past: [], future: [] });
       },
 
@@ -324,16 +455,26 @@ export function createHistorySlice(
         if (songId) {
           try {
             await api.fetch(`/api/editing/wip/${encodeURIComponent(songId)}`, { method: 'DELETE' });
-          } catch {}
+          } catch (err) {
+            console.warn('[history] failed to clear remote WIP during revert:', err);
+          }
         }
 
-        const freshMasterEq = createDefaultMasterEq();
         const dur = state.duration > 0 ? state.duration : 60;
 
         runtime.runApplying(() => {
           for (const t of state.tracks) {
             dawEngine.clearAutomation(t.id);
-            if (t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel' || t.id.startsWith('paste-')) {
+            if (
+              t.type === 'pianoroll' ||
+              t.type === 'sequencer' ||
+              t.type === 'strudel' ||
+              t.type === 'aux' ||
+              t.type === 'bus' ||
+              t.kind === 'bus' ||
+              Boolean(t.instrumentKind) ||
+              t.id.startsWith('paste-')
+            ) {
               dawEngine.disposeTrack(t.id);
             }
           }
@@ -344,6 +485,10 @@ export function createHistorySlice(
                 t.type !== 'pianoroll' &&
                 t.type !== 'sequencer' &&
                 t.type !== 'strudel' &&
+                t.type !== 'aux' &&
+                t.type !== 'bus' &&
+                t.kind !== 'bus' &&
+                !t.instrumentKind &&
                 !t.id.startsWith('paste-'),
             )
             .map((t) => {
@@ -383,6 +528,12 @@ export function createHistorySlice(
             });
 
           const cleanTakes = state.takes.filter((tk) => !tk.id.startsWith('paste-'));
+          const freshAux = createDefaultAuxReturns();
+          const freshTempo = createDefaultTempoMap(get().bpm);
+          const freshMeter = createDefaultMeterMap(get().timeSignature);
+          const freshVca = createDefaultVcaGroups();
+          const freshMacros = createDefaultModMacros();
+          const freshSources = createDefaultModSources();
 
           set({
             tracks: cleanTracks,
@@ -391,11 +542,22 @@ export function createHistorySlice(
             selection: null,
             sectionEdits: [],
             originals: [],
-            masterEq: freshMasterEq,
             matchTargetLufs: -14,
             abCompareOriginal: false,
             automationLanes: [],
             modRoutes: [],
+            auxReturns: freshAux,
+            auxBuses: {},
+            tempoMap: freshTempo,
+            meterMap: freshMeter,
+            markers: [],
+            vcaGroups: freshVca,
+            modMacros: freshMacros,
+            modSources: freshSources,
+            globalModRoutes: [],
+            metronomeEnabled: false,
+            dimSolo: false,
+            monoMaster: false,
             past: [],
             future: [],
             clipboard: null,
@@ -403,10 +565,23 @@ export function createHistorySlice(
           });
 
           // Unconditionally sync engine even when devices === []
+          wclapHost.destroyAll();
           dawEngine.syncAllTracks(cleanTracks, get().bpm);
-          dawEngine.setMasterEq(freshMasterEq);
+          dawEngine.setTempoMap(freshTempo);
+          dawEngine.setMeterMap(freshMeter);
+          dawEngine.syncVcaGroups(freshVca);
+          dawEngine.syncAuxReturns(freshAux);
+          dawEngine.syncAuxBuses({});
+          dawEngine.setMetronome(false);
           dawEngine.syncSectionEdits([]);
+          dawEngine.syncModRoutes([], cleanTracks);
+          dawEngine.clearGlobalMods();
+          dawEngine.setAbCompare(false);
+          dawEngine.syncGraph();
           dawEngine.syncOriginals();
+          if (roomSync.getRole() !== 'viewer') {
+            syncStoreToLoro('local:revert', false);
+          }
         });
       },
     };

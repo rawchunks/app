@@ -2,15 +2,20 @@ import type { StateCreator } from 'zustand';
 import { toast } from 'sonner';
 import { api } from '../../api/client';
 import { uploadWav } from '../../api/editing';
+import { keys } from '../../api/keys';
+import { getSongsQueryClient, patchCachedSongRecord } from '../../api/songs';
 import { watch } from '../../api/stream';
 import { extractPeaksFromUrl, readPeaks } from '../../audio/peaks';
 import { openGate } from '../../gate';
+import { readCachedAccount, resolveAccountStorageKey } from '../../storage/account';
+import { readProject, writeProject } from '../../storage/project';
 import { dawEngine } from '../engine';
+import { wclapHost } from '../wclap';
 import {
   clips,
   interval,
   isBase,
-  isFullSongRemixTake,
+  isFullSongTake,
   isLayerTake,
   isMasterTargetTake,
   masterArrangement,
@@ -19,11 +24,15 @@ import {
 } from '../takes';
 import {
   DEFAULT_FX,
+  createDefaultBus,
+  createDefaultSpatial,
   isIdentityWaveSculpt,
   isMasterClipsModified,
   isMasterLocallyModified,
   isRangeCoveredByIntervals,
   isSectionEditModified,
+  isTrackBusModified,
+  isTrackDevicesModified,
   isTrackFxModified,
   isTrackMixerModified,
   subtractInterval,
@@ -93,6 +102,9 @@ function buildResetMasterTrack(
     solo: false,
     mixer: resetMixer,
     fx: resetFx,
+    devices: [],
+    bus: createDefaultBus(),
+    spatial: createDefaultSpatial(),
     sculpt: undefined,
     clips: [
       {
@@ -182,8 +194,12 @@ export function createRemoteSlice(
         }));
 
         if (opts.nextMasterUrl && opts.nextMasterTakeId) {
+          wclapHost.destroyTrack('master');
           dawEngine.syncSectionEdits(opts.sectionEdits);
           dawEngine.updateTrackFx('master', resetFx);
+          dawEngine.updateTrackDevices('master', []);
+          dawEngine.updateTrackBus('master', createDefaultBus());
+          dawEngine.updateTrackSpatial('master', createDefaultSpatial());
           dawEngine.updateTrackMixer('master', resetMixer);
           const updatedMaster = get().tracks.find((t) => t.id === 'master');
           if (updatedMaster) {
@@ -207,6 +223,40 @@ export function createRemoteSlice(
         }
         get().syncStems(opts.stems);
       });
+
+      // Cohesively sync songCache, React Query caches, and persisted localStorage project snapshot
+      const queryClient = getSongsQueryClient();
+      const songUpdates: Record<string, unknown> = {};
+      if (opts.nextMasterUrl) songUpdates.url = opts.nextMasterUrl;
+      if (Number.isFinite(opts.nextDuration) && opts.nextDuration > 0) songUpdates.duration = opts.nextDuration;
+      patchCachedSongRecord(opts.songId, songUpdates, queryClient);
+      if (queryClient) {
+        queryClient.setQueryData(keys.history.song(opts.songId), {
+          takes: opts.takes,
+          commits: opts.commits,
+          stems: opts.stems,
+          ...(Array.isArray(opts.refreshTasks) ? { stemRefreshTasks: opts.refreshTasks } : {}),
+        });
+      }
+      const cachedAcc = readCachedAccount();
+      const storageOwner = resolveAccountStorageKey(cachedAcc?.address || cachedAcc?.svmAddress || 'public') || 'public';
+      const existingProj = readProject(opts.songId, storageOwner);
+      if (existingProj?.song) {
+        writeProject(
+          {
+            ...existingProj,
+            song: {
+              ...existingProj.song,
+              ...(opts.nextMasterUrl ? { url: opts.nextMasterUrl } : {}),
+              ...(Number.isFinite(opts.nextDuration) && opts.nextDuration > 0 ? { duration: opts.nextDuration } : {}),
+            },
+            stems: opts.stems,
+            takes: opts.takes,
+            commits: opts.commits,
+          },
+          storageOwner,
+        );
+      }
 
       if (Array.isArray(opts.refreshTasks) && opts.refreshTasks.length > 0) {
         get().watchStemRefreshTasks(opts.songId, opts.refreshTasks);
@@ -320,6 +370,9 @@ export function createRemoteSlice(
               master.clips.some((c) => !isIdentityWaveSculpt(c.sculpt)) ||
               isMasterClipsModified(master, state.duration) ||
               isTrackFxModified(master) ||
+              isTrackDevicesModified(master) ||
+              isTrackBusModified(master) ||
+              Boolean(master.spatial?.enabled) ||
               isTrackMixerModified(master)),
         );
         const isSingleSectionOnly = !hasWholeMasterEdits && modifiedSections.length === 1;
@@ -599,7 +652,7 @@ export function createRemoteSlice(
       activateTake: async (takeId, action = 'base', fromHistory = false) => {
         const target = get().takes.find((take) => take.id === takeId);
         if (!target) return;
-        if (action === 'merge' && !isLayerTake(target) && !isFullSongRemixTake(target) && isMasterTargetTake(target)) {
+        if (action === 'merge' && !isLayerTake(target) && !isFullSongTake(target) && isMasterTargetTake(target)) {
           return get().mergeTakes([takeId]);
         }
         if ((action === 'base' && isBase(target, get().tracks, get().takes)) || get().pendingTake) return;
@@ -747,7 +800,7 @@ export function createRemoteSlice(
             set((state) => ({ operations: state.operations.filter((item) => item.id !== operation) }));
             if (
               !retry &&
-              (await openGate({ steps: ['login', 'funding'], reason: 'Session budget exhausted', force: true }))
+              (await openGate({ steps: ['login', 'funding'], reason: 'Out of credits. Add credits to continue.', force: true }))
             ) {
               return get().extractCurrentSection(true);
             }
