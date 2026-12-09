@@ -1566,55 +1566,232 @@ export function decodeMidiProject(input: Uint8Array | ArrayBuffer): DecodedMidiP
   return { format, ticksPerQuarter, bpm, timeSignature, tracks };
 }
 
-// ---------- MusicXML 4.0 (.musicxml) Exporter ----------
+// ---------- Multi-Measure MusicXML 4.0 (.musicxml) Exporter & Importer ----------
+
+const KEY_TO_FIFTHS: Record<string, number> = {
+  'C:major': 0, 'G:major': 1, 'D:major': 2, 'A:major': 3, 'E:major': 4, 'B:major': 5, 'F#:major': 6, 'GB:major': -6,
+  'F:major': -1, 'BB:major': -2, 'EB:major': -3, 'AB:major': -4, 'DB:major': -5,
+  'A:minor': 0, 'E:minor': 1, 'B:minor': 2, 'F#:minor': 3, 'C#:minor': 4, 'G#:minor': 5, 'D#:minor': 6,
+  'D:minor': -1, 'G:minor': -2, 'C:minor': -3, 'F:minor': -4, 'BB:minor': -5, 'EB:minor': -6,
+};
+
+function resolveKeySignature(keyScale?: string): { fifths: number; mode: 'major' | 'minor' } {
+  if (!keyScale) return { fifths: 0, mode: 'major' };
+  const s = keyScale.trim();
+  if (!s) return { fifths: 0, mode: 'major' };
+  let rootEnd = 1;
+  if (s.length > 1 && (s[1] === '#' || s[1] === 'b' || s[1] === 'B')) rootEnd = 2;
+  const root = s.slice(0, rootEnd).toUpperCase();
+  const rest = s.slice(rootEnd).toLowerCase();
+  const mode: 'major' | 'minor' = rest.includes('min') ? 'minor' : 'major';
+  const fifths = KEY_TO_FIFTHS[`${root}:${mode}`] ?? 0;
+  return { fifths, mode };
+}
+
+function decomposeDurationDivs(divs: number): Array<{ divs: number; type: string; dotted: boolean }> {
+  const ATOM_TABLE: Array<{ divs: number; type: string; dotted: boolean }> = [
+    { divs: 16, type: 'whole', dotted: false },
+    { divs: 12, type: 'half', dotted: true },
+    { divs: 8, type: 'half', dotted: false },
+    { divs: 6, type: 'quarter', dotted: true },
+    { divs: 4, type: 'quarter', dotted: false },
+    { divs: 3, type: 'eighth', dotted: true },
+    { divs: 2, type: 'eighth', dotted: false },
+    { divs: 1, type: '16th', dotted: false },
+  ];
+  let rem = Math.max(1, Math.round(divs));
+  const out: Array<{ divs: number; type: string; dotted: boolean }> = [];
+  while (rem > 0) {
+    const atom = ATOM_TABLE.find((a) => a.divs <= rem) ?? ATOM_TABLE[ATOM_TABLE.length - 1];
+    out.push(atom);
+    rem -= atom.divs;
+  }
+  return out;
+}
+
+function parsePitchParts(pitch: string, fallbackMidi = 60): { step: string; alter: number; octave: number } {
+  const s = (pitch || midiToPitchName(fallbackMidi)).trim().toUpperCase();
+  const step = s.length > 0 && s[0] >= 'A' && s[0] <= 'G' ? s[0] : 'C';
+  let idx = 1;
+  let alter = 0;
+  if (idx < s.length && s[idx] === '#') {
+    alter = 1;
+    idx += 1;
+  } else if (idx < s.length && s[idx] === 'B') {
+    alter = -1;
+    idx += 1;
+  }
+  const oct = parseInt(s.slice(idx), 10);
+  return { step, alter, octave: Number.isFinite(oct) ? oct : 4 };
+}
+
+interface MeasureNoteSlice {
+  startDiv: number; // relative to measure start [0 .. measureDivs - 1]
+  durDiv: number;
+  step: string;
+  alter: number;
+  octave: number;
+  tieStart: boolean;
+  tieStop: boolean;
+}
 
 export function exportMusicXml(
   tracks: DAWTrack[],
   bpm = 120,
   timeSignature: [number, number] = [4, 4],
-  title = 'Rawchunks Score',
-  _score?: SongScore | null,
+  title = 'RawChunks Score',
+  score?: SongScore | null,
 ): string {
   const divisions = 4; // 16th-note subdivisions per quarter note
-  const noteTracks = tracks.filter((t) => t.pianoRollNotes && t.pianoRollNotes.length > 0);
-  const parts = noteTracks.length > 0 ? noteTracks : [{ id: 'P1', name: 'Lead', pianoRollNotes: [] } as unknown as DAWTrack];
+  const beats = Math.max(1, Math.min(16, Math.round(timeSignature[0] || 4)));
+  const beatType = Math.max(1, Math.min(16, Math.round(timeSignature[1] || 4)));
+  const measureDivs = Math.max(1, Math.round(beats * (4 / beatType) * divisions));
+  const keySig = resolveKeySignature(score?.key);
+
+  const noteTracks = tracks.filter(
+    (t) => (t.pianoRollNotes && t.pianoRollNotes.length > 0) || (t.midiNotes && t.midiNotes.length > 0),
+  );
+  const parts =
+    noteTracks.length > 0
+      ? noteTracks
+      : [{ id: 'P1', name: 'Lead', pianoRollNotes: [] } as unknown as DAWTrack];
+
+  // Determine uniform measure count across all parts
+  let maxEndDiv = measureDivs;
+  for (const part of parts) {
+    for (const n of (part.pianoRollNotes?.length ? part.pianoRollNotes : part.midiNotes) ?? []) {
+      const sDiv = Math.max(0, Math.round(n.startTime));
+      const dDiv = Math.max(1, Math.round(n.duration));
+      maxEndDiv = Math.max(maxEndDiv, sDiv + dDiv);
+    }
+  }
+  const totalMeasures = Math.max(1, Math.ceil(maxEndDiv / measureDivs));
 
   const partListXml = parts
     .map((t, i) => `    <score-part id="P${i + 1}"><part-name>${escapeXml(t.name)}</part-name></score-part>`)
     .join('\n');
 
   const partBodies = parts
-    .map((t, i) => {
-      const notes = [...(t.pianoRollNotes ?? [])].sort((a, b) => a.startTime - b.startTime);
-      const notesXml = notes
-        .map((n) => {
-          const m = n.pitch.toUpperCase().match(/^([A-G])(#|B)?(-?\d)$/);
-          const step = m ? m[1] : 'C';
-          const alter = m?.[2] === '#' ? 1 : m?.[2] === 'B' ? -1 : 0;
-          const octave = m ? parseInt(m[3], 10) : 4;
-          const dur = Math.max(1, Math.round(n.duration));
-          return [
-            `      <note>`,
-            `        <pitch><step>${step}</step>${alter !== 0 ? `<alter>${alter}</alter>` : ''}<octave>${octave}</octave></pitch>`,
-            `        <duration>${dur}</duration>`,
-            `        <type>${dur >= 4 ? 'quarter' : dur >= 2 ? 'eighth' : '16th'}</type>`,
-            `      </note>`,
-          ].join('\n');
-        })
-        .join('\n');
+    .map((t, partIdx) => {
+      // Split every note across measure barlines with exact tieStart / tieStop flags
+      const measures: MeasureNoteSlice[][] = Array.from({ length: totalMeasures }, () => []);
+      const sortedNotes = [...((t.pianoRollNotes?.length ? t.pianoRollNotes : t.midiNotes) ?? [])].sort(
+        (a, b) => a.startTime - b.startTime || a.midi - b.midi,
+      );
 
-      return [
-        `  <part id="P${i + 1}">`,
-        `    <measure number="1">`,
-        `      <attributes>`,
-        `        <divisions>${divisions}</divisions>`,
-        `        <time><beats>${timeSignature[0]}</beats><beat-type>${timeSignature[1]}</beat-type></time>`,
-        `      </attributes>`,
-        `      <direction><sound tempo="${Math.round(bpm)}"/></direction>`,
-        notesXml || `      <note><rest/><duration>${divisions * timeSignature[0]}</duration><type>whole</type></note>`,
-        `    </measure>`,
-        `  </part>`,
-      ].join('\n');
+      for (const n of sortedNotes) {
+        const { step, alter, octave } = parsePitchParts(n.pitch, n.midi);
+        let curStart = Math.max(0, Math.round(n.startTime));
+        let remDur = Math.max(1, Math.round(n.duration));
+        let isContinuation = false;
+
+        while (remDur > 0) {
+          const mIdx = Math.floor(curStart / measureDivs);
+          if (mIdx >= totalMeasures) break;
+          const mRelStart = curStart - mIdx * measureDivs;
+          const spaceInMeasure = measureDivs - mRelStart;
+          const sliceDur = Math.min(remDur, spaceInMeasure);
+          const continuesAcrossBar = remDur > spaceInMeasure;
+
+          // Sub-decompose non-standard durations inside a measure into tied rhythmic atoms
+          const atoms = decomposeDurationDivs(sliceDur);
+          let atomOffset = mRelStart;
+          for (let aIdx = 0; aIdx < atoms.length; aIdx++) {
+            const atom = atoms[aIdx];
+            measures[mIdx].push({
+              startDiv: atomOffset,
+              durDiv: atom.divs,
+              step,
+              alter,
+              octave,
+              tieStop: isContinuation || aIdx > 0,
+              tieStart: continuesAcrossBar || aIdx < atoms.length - 1,
+            });
+            atomOffset += atom.divs;
+          }
+
+          curStart += sliceDur;
+          remDur -= sliceDur;
+          isContinuation = true;
+        }
+      }
+
+      const measureXmls = measures.map((slices, mIdx) => {
+        slices.sort((a, b) => a.startDiv - b.startDiv || a.octave - b.octave);
+        const lines: string[] = [`    <measure number="${mIdx + 1}">`];
+
+        if (mIdx === 0) {
+          lines.push(
+            `      <attributes>`,
+            `        <divisions>${divisions}</divisions>`,
+            `        <key><fifths>${keySig.fifths}</fifths><mode>${keySig.mode}</mode></key>`,
+            `        <time><beats>${beats}</beats><beat-type>${beatType}</beat-type></time>`,
+            `        <clef><sign>G</sign><line>2</line></clef>`,
+            `      </attributes>`,
+            `      <direction placement="above"><sound tempo="${Math.round(bpm)}"/></direction>`,
+          );
+        }
+
+        if (slices.length === 0) {
+          for (const atom of decomposeDurationDivs(measureDivs)) {
+            lines.push(
+              `      <note><rest/><duration>${atom.divs}</duration><type>${atom.type}</type>${atom.dotted ? '<dot/>' : ''}</note>`,
+            );
+          }
+        } else {
+          let cursor = 0;
+          let lastOnset = -1;
+          for (const sl of slices) {
+            const isChord = sl.startDiv === lastOnset;
+            if (!isChord && sl.startDiv > cursor) {
+              for (const restAtom of decomposeDurationDivs(sl.startDiv - cursor)) {
+                lines.push(
+                  `      <note><rest/><duration>${restAtom.divs}</duration><type>${restAtom.type}</type>${restAtom.dotted ? '<dot/>' : ''}</note>`,
+                );
+              }
+              cursor = sl.startDiv;
+            }
+            const atomSpec = decomposeDurationDivs(sl.durDiv)[0];
+            const ties: string[] = [];
+            const notations: string[] = [];
+            if (sl.tieStop) {
+              ties.push(`<tie type="stop"/>`);
+              notations.push(`<tied type="stop"/>`);
+            }
+            if (sl.tieStart) {
+              ties.push(`<tie type="start"/>`);
+              notations.push(`<tied type="start"/>`);
+            }
+            lines.push(
+              `      <note>`,
+              ...(isChord ? [`        <chord/>`] : []),
+              `        <pitch><step>${sl.step}</step>${sl.alter !== 0 ? `<alter>${sl.alter}</alter>` : ''}<octave>${sl.octave}</octave></pitch>`,
+              `        <duration>${sl.durDiv}</duration>`,
+              ...ties.map((tag) => `        ${tag}`),
+              `        <type>${atomSpec.type}</type>`,
+              ...(atomSpec.dotted ? [`        <dot/>`] : []),
+              ...(notations.length > 0 ? [`        <notations>${notations.join('')}</notations>`] : []),
+              `      </note>`,
+            );
+            if (!isChord) {
+              lastOnset = sl.startDiv;
+              cursor = Math.max(cursor, sl.startDiv + sl.durDiv);
+            }
+          }
+          if (cursor < measureDivs) {
+            for (const restAtom of decomposeDurationDivs(measureDivs - cursor)) {
+              lines.push(
+                `      <note><rest/><duration>${restAtom.divs}</duration><type>${restAtom.type}</type>${restAtom.dotted ? '<dot/>' : ''}</note>`,
+              );
+            }
+          }
+        }
+
+        lines.push(`    </measure>`);
+        return lines.join('\n');
+      });
+
+      return [`  <part id="P${partIdx + 1}">`, ...measureXmls, `  </part>`].join('\n');
     })
     .join('\n');
 
@@ -1635,10 +1812,124 @@ export function exportMusicXmlBlob(
   tracks: DAWTrack[],
   bpm = 120,
   timeSignature: [number, number] = [4, 4],
-  title = 'Rawchunks Score',
+  title = 'RawChunks Score',
   score?: SongScore | null,
 ): Blob {
   return new Blob([exportMusicXml(tracks, bpm, timeSignature, title, score)], {
     type: 'application/vnd.recordare.musicxml+xml',
   });
+}
+
+export interface ImportedMusicXml {
+  title: string;
+  bpm: number;
+  timeSignature: [number, number];
+  parts: Array<{ id: string; name: string; notes: PianoRollNote[] }>;
+}
+
+/**
+ * Parses a multi-measure MusicXML 4.0 `<score-partwise>` document back into parts & stitched `PianoRollNote[]`.
+ */
+export function importMusicXml(xml: string): ImportedMusicXml {
+  const root = parseXmlDocument(xml);
+  if (!root || root.tag !== 'score-partwise') {
+    throw new Error('Invalid MusicXML score');
+  }
+
+  const workTitle = findChild(findChild(root, 'work'), 'work-title')?.text.trim() || 'Imported Score';
+  const partNames = new Map<string, string>();
+  const partList = findChild(root, 'part-list');
+  for (const sp of findChildren(partList, 'score-part')) {
+    const id = sp.attrs.id;
+    const name = findChild(sp, 'part-name')?.text.trim() || id;
+    if (id) partNames.set(id, name);
+  }
+
+  let bpm = 120;
+  let timeSignature: [number, number] = [4, 4];
+  const parts: Array<{ id: string; name: string; notes: PianoRollNote[] }> = [];
+
+  for (const partEl of findChildren(root, 'part')) {
+    const partId = partEl.attrs.id || `P${parts.length + 1}`;
+    const partName = partNames.get(partId) || partId;
+    let divisions = 4;
+    let measureOffsetSteps = 0;
+    const notes: PianoRollNote[] = [];
+    const openTies = new Map<number, PianoRollNote>();
+
+    for (const measureEl of findChildren(partEl, 'measure')) {
+      const attrsEl = findChild(measureEl, 'attributes');
+      const divText = findChild(attrsEl, 'divisions')?.text.trim();
+      if (divText && Number(divText) > 0) divisions = Number(divText);
+      const timeEl = findChild(attrsEl, 'time');
+      if (timeEl) {
+        const b = Number(findChild(timeEl, 'beats')?.text.trim());
+        const bt = Number(findChild(timeEl, 'beat-type')?.text.trim());
+        if (b > 0 && bt > 0) timeSignature = [b, bt];
+      }
+      for (const dirEl of findChildren(measureEl, 'direction')) {
+        const soundEl = findChild(dirEl, 'sound');
+        const t = Number(soundEl?.attrs.tempo);
+        if (Number.isFinite(t) && t > 0) bpm = t;
+      }
+
+      const scaleTo16th = 4 / divisions;
+      let cursorSteps = measureOffsetSteps;
+      let lastNoteStart = measureOffsetSteps;
+
+      for (const noteEl of findChildren(measureEl, 'note')) {
+        const durRaw = Number(findChild(noteEl, 'duration')?.text.trim()) || 0;
+        const durSteps = durRaw * scaleTo16th;
+        const isRest = Boolean(findChild(noteEl, 'rest'));
+        const isChord = Boolean(findChild(noteEl, 'chord'));
+
+        if (isRest) {
+          cursorSteps += durSteps;
+          continue;
+        }
+
+        const pitchEl = findChild(noteEl, 'pitch');
+        const step = (findChild(pitchEl, 'step')?.text.trim() || 'C').toUpperCase();
+        const alter = Number(findChild(pitchEl, 'alter')?.text.trim() || 0);
+        const octave = Number(findChild(pitchEl, 'octave')?.text.trim() || 4);
+        const acc = alter > 0 ? '#' : alter < 0 ? 'B' : '';
+        const pitchStr = `${step}${acc}${octave}`;
+        const midi = pitchStringToMidi(pitchStr);
+
+        const tieEls = findChildren(noteEl, 'tie');
+        const tieStart = tieEls.some((te) => te.attrs.type === 'start');
+        const tieStop = tieEls.some((te) => te.attrs.type === 'stop');
+
+        const onset = isChord ? lastNoteStart : cursorSteps;
+        if (!isChord) {
+          lastNoteStart = cursorSteps;
+          cursorSteps += durSteps;
+        }
+
+        if (tieStop && openTies.has(midi)) {
+          const prev = openTies.get(midi)!;
+          prev.duration = Number((prev.duration + durSteps).toFixed(4));
+          if (!tieStart) openTies.delete(midi);
+        } else {
+          const note: PianoRollNote = {
+            id: `mxml-${partId}-${notes.length}`,
+            pitch: midiToPitchName(midi),
+            midi,
+            startTime: Number(onset.toFixed(4)),
+            duration: Math.max(0.0625, Number(durSteps.toFixed(4))),
+            velocity: 0.85,
+          };
+          notes.push(note);
+          if (tieStart) openTies.set(midi, note);
+        }
+      }
+
+      const measureSteps = timeSignature[0] * (4 / timeSignature[1]) * 4;
+      measureOffsetSteps += measureSteps;
+    }
+
+    parts.push({ id: partId, name: partName, notes });
+  }
+
+  return { title: workTitle, bpm, timeSignature, parts };
 }
