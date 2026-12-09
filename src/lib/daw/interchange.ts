@@ -1933,3 +1933,336 @@ export function importMusicXml(xml: string): ImportedMusicXml {
 
   return { title: workTitle, bpm, timeSignature, parts };
 }
+
+// ---------- IAMF v2.0.0 / OAR v1.0 Spatial Scene Builder & Playback Probe ----------
+
+export type IamfProfile = 'Base-Advanced' | 'Advanced-2';
+export type IamfCodec = 'lpcm' | 'flac' | 'opus';
+
+export interface IamfOarKeyframe {
+  timeSec: number;
+  azimuthDeg: number;
+  elevationDeg: number;
+  distance: number;
+  spread: number;
+  interpolation: 'INTER_BEZIER' | 'LINEAR' | 'STEP';
+  controlPointTime: number;
+  controlPointAzimuthDeg?: number;
+  controlPointElevationDeg?: number;
+}
+
+export interface IamfBedSpec {
+  kind: 'stereo' | 'hoa';
+  order?: 1 | 2 | 3;
+  label: string;
+  gainDb: number;
+  audioBase64?: string;
+}
+
+export interface IamfObjectSpec {
+  id: string;
+  name: string;
+  gainDb: number;
+  azimuthDeg: number;
+  elevationDeg: number;
+  distance: number;
+  spread: number;
+  keyframes: IamfOarKeyframe[];
+  audioBase64?: string;
+}
+
+export interface IamfLoudnessSpec {
+  integratedLufs: number;
+  digitalPeakDbfs: number;
+  truePeakDbtp: number;
+}
+
+/**
+ * Matches `backend/export/iamf.ts` `iamfSceneSchema` 1:1.
+ */
+export interface IamfExportScene {
+  title: string;
+  profile: IamfProfile;
+  codec: IamfCodec;
+  sampleRate: 44100 | 48000 | 96000;
+  bitDepth: 16 | 24;
+  durationSec?: number;
+  bed: IamfBedSpec;
+  objects: IamfObjectSpec[];
+  loudness?: IamfLoudnessSpec;
+}
+
+export interface RenderedSpatialStem {
+  wavBytes?: Uint8Array;
+  audioBase64?: string;
+  channels?: number;
+}
+
+export interface BuildIamfSceneOptions {
+  codec?: IamfCodec;
+  profile?: IamfProfile;
+  sampleRate?: 44100 | 48000 | 96000;
+  bitDepth?: 16 | 24;
+  bedKind?: 'stereo' | 'hoa';
+  hoaOrder?: 1 | 2 | 3;
+  loudness?: IamfLoudnessSpec | null;
+}
+
+export interface IamfPlaybackSupport {
+  supported: boolean;
+  smooth: boolean;
+  powerEfficient: boolean;
+  supportedCodecs: IamfCodec[];
+  playbackMode: 'native' | 'binaural-fallback';
+}
+
+function linearGainToDb(vol: number): number {
+  const safe = Math.max(1e-3, Number.isFinite(vol) ? vol : 1);
+  return Math.max(-60, Math.min(12, Number((20 * Math.log10(safe)).toFixed(2))));
+}
+
+function resolveStemBase64(stem?: RenderedSpatialStem): string | undefined {
+  if (!stem) return undefined;
+  if (stem.audioBase64 && stem.audioBase64.length > 0) return stem.audioBase64;
+  if (stem.wavBytes && stem.wavBytes.byteLength > 0) return bytesToBase64(stem.wavBytes);
+  return undefined;
+}
+
+function extractTrackOrbitKeyframes(track: DAWTrack, spread: number): IamfOarKeyframe[] {
+  // 1. Prefer canonical track.spatial.orbitKeyframes
+  if (track.spatial?.orbitKeyframes?.length) {
+    return track.spatial.orbitKeyframes
+      .filter((k) => Number.isFinite(k.time) && k.time >= 0)
+      .sort((a, b) => a.time - b.time)
+      .slice(0, 512)
+      .map((k) => ({
+        timeSec: Math.min(600, Math.max(0, k.time)),
+        azimuthDeg: Math.max(-180, Math.min(180, k.azimuth)),
+        elevationDeg: Math.max(-90, Math.min(90, k.elevation)),
+        distance: Math.max(0.2, Math.min(10, k.distance)),
+        spread: Math.max(0, Math.min(1, spread)),
+        interpolation: 'INTER_BEZIER' as const,
+        controlPointTime: 0.5,
+      }));
+  }
+
+  // 2. Fall back to `"ORB1"` chunk inside mounted `Orbit` (`space.rawchunks.space`) plugin state
+  const orbitDev = track.devices?.find(
+    (d) => d.kind === 'wclap' && d.pluginId === 'space.rawchunks.space' && d.stateBase64,
+  );
+  if (orbitDev?.stateBase64) {
+    try {
+      const decoded = decodeRcstState(base64ToBytes(orbitDev.stateBase64));
+      const orbChunk = decoded?.chunks.find((c) => c.tag === RCST_CHUNKS.ORB1);
+      const kfs = orbChunk ? decodeOrb1Chunk(orbChunk.payload) : null;
+      if (kfs && kfs.length > 0) {
+        return kfs.map((k) => ({
+          timeSec: Math.min(600, Math.max(0, k.timeSec)),
+          azimuthDeg: Math.max(-180, Math.min(180, k.azimuthDeg)),
+          elevationDeg: Math.max(-90, Math.min(90, k.elevationDeg)),
+          distance: Math.max(0.2, Math.min(10, k.distance)),
+          spread: Math.max(0, Math.min(1, spread)),
+          interpolation: 'INTER_BEZIER' as const,
+          controlPointTime: 0.5,
+        }));
+      }
+    } catch (err) {
+      console.warn('[interchange] invalid spatial orbit plugin state chunk:', err);
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Builds a schema-exact IAMF v2.0.0 / OAR v1.0 spatial scene payload matching `backend/export/iamf.ts`
+ * (`iamfSceneSchema`), supporting stereo & 1st–3rd order ACN/SN3D HOA beds, discrete 3D objects
+ * with `INTER_BEZIER` keyframes, automatic `Base-Advanced` (<=18ch) / `Advanced-2` (<=28ch) selection,
+ * and `lpcm` / `flac` / `opus` codecs.
+ */
+export function buildIamfExportScene(
+  state: {
+    title?: string;
+    duration?: number;
+    tracks: readonly DAWTrack[];
+  },
+  renderedStems: Record<string, RenderedSpatialStem> = {},
+  options: BuildIamfSceneOptions = {},
+): IamfExportScene {
+  const codec: IamfCodec = options.codec ?? 'flac';
+  // Backend iamfSceneSchema enforces 48000 Hz for Opus
+  const sampleRate: 44100 | 48000 | 96000 = codec === 'opus' ? 48000 : (options.sampleRate ?? 48000);
+  const bitDepth: 16 | 24 = options.bitDepth ?? 24;
+
+  const hasHoaTrack = state.tracks.some((t) => t.spatial?.enabled && t.spatial.mode === 'hoa');
+  const bedKind: 'stereo' | 'hoa' = options.bedKind ?? (hasHoaTrack ? 'hoa' : 'stereo');
+  const hoaOrder: 1 | 2 | 3 | undefined = bedKind === 'hoa' ? (options.hoaOrder ?? 3) : undefined;
+  const bedChannels = bedKind === 'hoa' ? (hoaOrder! + 1) * (hoaOrder! + 1) : 2;
+  const masterTrack = state.tracks.find((t) => t.id === 'master');
+  const bedAudioBase64 = resolveStemBase64(renderedStems.bed ?? renderedStems.master);
+
+  const bed: IamfBedSpec = {
+    kind: bedKind,
+    ...(hoaOrder !== undefined ? { order: hoaOrder } : {}),
+    label: bedKind === 'hoa' ? `HOA Order ${hoaOrder} Bed` : 'Stereo Bed',
+    gainDb: linearGainToDb(masterTrack?.volume ?? 1),
+    ...(bedAudioBase64 ? { audioBase64: bedAudioBase64 } : {}),
+  };
+
+  const maxTotalCh = options.profile === 'Base-Advanced' ? 18 : 28;
+  const maxObjects = Math.max(0, Math.min(26, maxTotalCh - bedChannels));
+  const objects: IamfObjectSpec[] = [];
+  const seenIds = new Set<string>();
+
+  for (const track of state.tracks) {
+    if (objects.length >= maxObjects) break;
+    if (track.id === 'master' || track.muted) continue;
+
+    const orbitDev = track.devices?.find(
+      (d) => d.kind === 'wclap' && d.pluginId === 'space.rawchunks.space' && d.enabled && !d.bypassed,
+    );
+    const hasSpatialObject = Boolean(
+      (track.spatial?.enabled && track.spatial.mode !== 'stereo') || orbitDev,
+    );
+    if (!hasSpatialObject) continue;
+
+    const rawId = sanitizeZipEntryName(track.id, `obj-${objects.length + 1}`).slice(0, 64);
+    const id = seenIds.has(rawId) ? `${rawId.slice(0, 58)}-${objects.length + 1}` : rawId;
+    seenIds.add(id);
+
+    const azimuthDeg = Math.max(
+      -180,
+      Math.min(
+        180,
+        track.spatial?.enabled
+          ? track.spatial.azimuth
+          : Number(orbitDev?.params?.['0'] ?? 0),
+      ),
+    );
+    const elevationDeg = Math.max(
+      -90,
+      Math.min(
+        90,
+        track.spatial?.enabled
+          ? track.spatial.elevation
+          : Number(orbitDev?.params?.['1'] ?? 0),
+      ),
+    );
+    const distance = Math.max(
+      0.2,
+      Math.min(
+        10,
+        track.spatial?.enabled
+          ? track.spatial.distance
+          : Number(orbitDev?.params?.['2'] ?? 1),
+      ),
+    );
+    const spread = Math.max(
+      0,
+      Math.min(
+        1,
+        track.spatial?.enabled
+          ? track.spatial.spread
+          : Number(orbitDev?.params?.['3'] ?? 0),
+      ),
+    );
+
+    const keyframes = extractTrackOrbitKeyframes(track, spread);
+    const audioBase64 = resolveStemBase64(renderedStems[track.id]);
+
+    objects.push({
+      id,
+      name: (track.name || id).slice(0, 64),
+      gainDb: linearGainToDb(track.volume ?? 1),
+      azimuthDeg,
+      elevationDeg,
+      distance,
+      spread,
+      keyframes,
+      ...(audioBase64 ? { audioBase64 } : {}),
+    });
+  }
+
+  const totalChannels = bedChannels + objects.length;
+  const profile: IamfProfile =
+    options.profile ?? (totalChannels <= 18 ? 'Base-Advanced' : 'Advanced-2');
+
+  const safeDuration =
+    state.duration && Number.isFinite(state.duration) && state.duration > 0
+      ? Math.min(600, state.duration)
+      : undefined;
+
+  return {
+    title: (state.title || 'Spatial Mix').slice(0, 128),
+    profile,
+    codec,
+    sampleRate,
+    bitDepth,
+    ...(safeDuration !== undefined ? { durationSec: safeDuration } : {}),
+    bed,
+    objects,
+    ...(options.loudness ? { loudness: options.loudness } : {}),
+  };
+}
+
+const IAMF_MIME_PROBES: ReadonlyArray<{ codec: IamfCodec; contentType: string }> = [
+  { codec: 'opus', contentType: 'audio/mp4; codecs="iamf.001.001.Opus"' },
+  { codec: 'flac', contentType: 'audio/mp4; codecs="iamf.001.001.fLaC"' },
+  { codec: 'lpcm', contentType: 'audio/mp4; codecs="iamf.001.001.ipcm"' },
+];
+
+/**
+ * Probes native browser IAMF v2.0.0 decoding capability via `navigator.mediaCapabilities.decodingInfo()`.
+ * Cleanly gates native playback vs. client real-time binaural renderer fallback.
+ */
+export async function probeIamfPlaybackSupport(): Promise<IamfPlaybackSupport> {
+  const mc =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { mediaCapabilities?: MediaCapabilities }).mediaCapabilities
+      : undefined;
+
+  if (!mc || typeof mc.decodingInfo !== 'function') {
+    return {
+      supported: false,
+      smooth: false,
+      powerEfficient: false,
+      supportedCodecs: [],
+      playbackMode: 'binaural-fallback',
+    };
+  }
+
+  const supportedCodecs: IamfCodec[] = [];
+  let anySmooth = false;
+  let anyPowerEfficient = false;
+
+  for (const probe of IAMF_MIME_PROBES) {
+    try {
+      const info = await mc.decodingInfo({
+        type: 'file',
+        audio: {
+          contentType: probe.contentType,
+          channels: '2',
+          samplerate: 48000,
+          spatialRendering: true,
+        } as AudioConfiguration,
+      });
+      if (info?.supported) {
+        supportedCodecs.push(probe.codec);
+        if (info.smooth) anySmooth = true;
+        if (info.powerEfficient) anyPowerEfficient = true;
+      }
+    } catch (err) {
+      void err;
+      // Browser rejected IAMF codec string -> treat as unsupported
+    }
+  }
+
+  const supported = supportedCodecs.length > 0;
+  return {
+    supported,
+    smooth: anySmooth,
+    powerEfficient: anyPowerEfficient,
+    supportedCodecs,
+    playbackMode: supported ? 'native' : 'binaural-fallback',
+  };
+}
