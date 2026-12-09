@@ -233,7 +233,7 @@ export function useWaveGestures(options: WaveGestureOptions) {
     [activePeaks],
   );
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+  const handleWheel = (e: WheelEvent) => {
     if (!interactive) return;
     const canvas = canvasRef.current;
     if (!canvas) return;

@@ -26,6 +26,27 @@ export interface HudPosition {
   centerPx: number;
 }
 
+export type HudPlacement = 'below' | 'above' | 'inside-bottom';
+
+export interface NeighborHudInput {
+  startRatio: number;
+  endRatio: number;
+  waveWidth: number;
+  stackHeight: number;
+  laneTop: number;
+  laneBottom: number;
+  hudWidth: number;
+  hudHeight: number;
+  gap?: number;
+  pad?: number;
+  viewport?: Viewport;
+}
+
+export interface NeighborHudPosition extends HudPosition {
+  topPx: number;
+  placement: HudPlacement;
+}
+
 export interface RulerTick {
   sec: number;
   posPct: number;
@@ -158,4 +179,57 @@ export function computeClampedHudPosition(
   const maxLeft = Math.max(pad, safeLaneW - safeHudW - pad);
   const leftPx = Math.max(minLeft, Math.min(maxLeft, centerPx - safeHudW * 0.5));
   return { leftPx, visible, centerPx };
+}
+
+export function computeNeighborHudPosition(input: NeighborHudInput): NeighborHudPosition {
+  const gap = Math.max(0, input.gap ?? 4);
+  const pad = Math.max(0, input.pad ?? 8);
+  const horiz = computeClampedHudPosition(
+    input.startRatio,
+    input.endRatio,
+    input.waveWidth,
+    input.hudWidth,
+    pad,
+    input.viewport,
+  );
+
+  const safeStackH = Math.max(0, input.stackHeight);
+  const safeHudH = Math.max(0, input.hudHeight);
+  if (safeStackH <= 0 || input.laneBottom <= input.laneTop) {
+    return {
+      ...horiz,
+      topPx: Math.max(0, input.laneTop),
+      placement: 'inside-bottom',
+    };
+  }
+
+  const laneTop = Math.max(0, Math.min(safeStackH, input.laneTop));
+  const laneBottom = Math.max(laneTop, Math.min(safeStackH, input.laneBottom));
+  const spaceBelow = safeStackH - laneBottom - gap;
+  const spaceAbove = laneTop - gap;
+
+  if (spaceBelow >= safeHudH + gap) {
+    return {
+      ...horiz,
+      topPx: laneBottom + gap,
+      placement: 'below',
+    };
+  }
+
+  if (spaceAbove >= safeHudH + gap) {
+    return {
+      ...horiz,
+      topPx: laneTop - safeHudH - gap,
+      placement: 'above',
+    };
+  }
+
+  const maxTop = Math.max(laneTop, safeStackH - safeHudH - gap);
+  const minTop = Math.min(maxTop, laneTop + gap);
+  const topPx = Math.max(minTop, Math.min(maxTop, laneBottom - safeHudH - gap));
+  return {
+    ...horiz,
+    topPx,
+    placement: 'inside-bottom',
+  };
 }
