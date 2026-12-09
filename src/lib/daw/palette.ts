@@ -1,7 +1,10 @@
+import { tokenColor } from './theme';
+
 export type TrackRole = 'master' | 'vocals' | 'drums' | 'bass' | 'guitar' | 'keys' | 'other';
 
 export interface StemSpec {
   readonly key: string;
+  readonly token: string;
   readonly color: string;
   readonly code: string;
   readonly label: string;
@@ -14,7 +17,8 @@ export interface StemSpec {
 export const STEMS: readonly StemSpec[] = [
   {
     key: 'backing_vocals',
-    color: '#38bdf8',
+    token: '--stem-backing-vocals',
+    color: 'var(--stem-backing-vocals)',
     code: 'BGV',
     label: 'BACKING VOCALS',
     role: 'vocals',
@@ -24,7 +28,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'vocals',
-    color: '#00f0ff',
+    token: '--stem-vocals',
+    color: 'var(--stem-vocals)',
     code: 'VOC',
     label: 'VOCALS',
     role: 'vocals',
@@ -33,7 +38,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'percussion',
-    color: '#fb923c',
+    token: '--stem-percussion',
+    color: 'var(--stem-percussion)',
     code: 'PER',
     label: 'PERCUSSION',
     role: 'drums',
@@ -42,7 +48,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'drums',
-    color: '#ff5500',
+    token: '--stem-drums',
+    color: 'var(--stem-drums)',
     code: 'DRM',
     label: 'DRUMS',
     role: 'drums',
@@ -51,7 +58,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'bass',
-    color: '#ffb700',
+    token: '--stem-bass',
+    color: 'var(--stem-bass)',
     code: 'BAS',
     label: 'BASS',
     role: 'bass',
@@ -60,7 +68,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'code',
-    color: '#d946ef',
+    token: '--stem-code',
+    color: 'var(--stem-code)',
     code: 'COD',
     label: 'CODE',
     role: 'keys',
@@ -69,7 +78,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'synth',
-    color: '#d946ef',
+    token: '--stem-synth',
+    color: 'var(--stem-synth)',
     code: 'SYN',
     label: 'SYNTH',
     role: 'keys',
@@ -77,17 +87,29 @@ export const STEMS: readonly StemSpec[] = [
     keywords: ['synth', 'pad'],
   },
   {
+    key: 'piano',
+    token: '--stem-piano',
+    color: 'var(--stem-piano)',
+    code: 'PNO',
+    label: 'PIANO',
+    role: 'keys',
+    exact: ['piano', 'grand piano', 'electric piano'],
+    keywords: ['piano'],
+  },
+  {
     key: 'keys',
-    color: '#ec4899',
+    token: '--stem-keys',
+    color: 'var(--stem-keys)',
     code: 'KEY',
     label: 'KEYS',
     role: 'keys',
     exact: ['keyboard', 'keys', 'keys synth', 'pianoroll'],
-    keywords: ['key', 'piano'],
+    keywords: ['key'],
   },
   {
     key: 'guitar',
-    color: '#10b981',
+    token: '--stem-guitar',
+    color: 'var(--stem-guitar)',
     code: 'GTR',
     label: 'GUITAR',
     role: 'guitar',
@@ -96,7 +118,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'strings',
-    color: '#f43f5e',
+    token: '--stem-strings',
+    color: 'var(--stem-strings)',
     code: 'STR',
     label: 'STRINGS',
     role: 'other',
@@ -105,7 +128,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'woodwinds',
-    color: '#2dd4bf',
+    token: '--stem-woodwinds',
+    color: 'var(--stem-woodwinds)',
     code: 'WIN',
     label: 'WOODWINDS',
     role: 'other',
@@ -114,7 +138,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'brass',
-    color: '#facc15',
+    token: '--stem-brass',
+    color: 'var(--stem-brass)',
     code: 'BRS',
     label: 'BRASS',
     role: 'other',
@@ -123,7 +148,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'fx',
-    color: '#818cf8',
+    token: '--stem-fx',
+    color: 'var(--stem-fx)',
     code: 'FX',
     label: 'FX',
     role: 'other',
@@ -132,7 +158,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'sample',
-    color: '#00e676',
+    token: '--stem-sample',
+    color: 'var(--stem-sample)',
     code: 'SMP',
     label: 'SAMPLE',
     role: 'other',
@@ -141,7 +168,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'master',
-    color: '#a855f7',
+    token: '--stem-master',
+    color: 'var(--stem-master)',
     code: 'MST',
     label: 'MASTER',
     role: 'master',
@@ -150,7 +178,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'instrumental',
-    color: '#3b82f6',
+    token: '--stem-instrumental',
+    color: 'var(--stem-instrumental)',
     code: 'INS',
     label: 'INSTRUMENTAL',
     role: 'other',
@@ -159,7 +188,8 @@ export const STEMS: readonly StemSpec[] = [
   },
   {
     key: 'other',
-    color: '#00e676',
+    token: '--stem-other',
+    color: 'var(--stem-other)',
     code: 'OTH',
     label: 'OTHER',
     role: 'other',
@@ -169,29 +199,39 @@ export const STEMS: readonly StemSpec[] = [
 ] as const;
 
 export const STEM_PALETTE = {
-  master: '#a855f7',
-  vocals: '#00f0ff',
-  backing_vocals: '#38bdf8',
-  drums: '#ff5500',
-  percussion: '#fb923c',
-  bass: '#ffb700',
-  synth: '#d946ef',
-  keys: '#ec4899',
-  guitar: '#10b981',
-  strings: '#f43f5e',
-  woodwinds: '#2dd4bf',
-  brass: '#facc15',
-  fx: '#818cf8',
-  other: '#00e676',
-  instrumental: '#3b82f6',
+  master: 'var(--stem-master)',
+  vocals: 'var(--stem-vocals)',
+  backing_vocals: 'var(--stem-backing-vocals)',
+  drums: 'var(--stem-drums)',
+  percussion: 'var(--stem-percussion)',
+  bass: 'var(--stem-bass)',
+  synth: 'var(--stem-synth)',
+  piano: 'var(--stem-piano)',
+  keys: 'var(--stem-keys)',
+  guitar: 'var(--stem-guitar)',
+  strings: 'var(--stem-strings)',
+  woodwinds: 'var(--stem-woodwinds)',
+  brass: 'var(--stem-brass)',
+  fx: 'var(--stem-fx)',
+  other: 'var(--stem-other)',
+  instrumental: 'var(--stem-instrumental)',
 } as const;
 
 export type StemType = keyof typeof STEM_PALETTE;
 
+function isAsciiDigits(text: string): boolean {
+  if (!text) return false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
 function matchSpec(text: string): StemSpec | undefined {
   const normalized = (text || '').trim().toLowerCase();
   if (!normalized) return undefined;
-  const spaced = normalized.replace(/_/g, ' ');
+  const spaced = normalized.split('_').join(' ');
   for (const spec of STEMS) {
     if (spec.exact.includes(normalized) || spec.exact.includes(spaced)) return spec;
   }
@@ -211,7 +251,7 @@ function splitTrackSuffix(raw: string): { base: string; suffix: string | null } 
   const lastSpace = trimmed.lastIndexOf(' ');
   if (lastSpace > 0) {
     const tail = trimmed.slice(lastSpace + 1);
-    if (tail.length > 0 && /^\d+$/.test(tail)) {
+    if (isAsciiDigits(tail)) {
       return { base: trimmed.slice(0, lastSpace).trim().toLowerCase(), suffix: tail };
     }
   }
@@ -219,7 +259,8 @@ function splitTrackSuffix(raw: string): { base: string; suffix: string | null } 
 }
 
 export function getStemColor(name: string): string {
-  return matchSpec(name)?.color ?? STEM_PALETTE.other;
+  const spec = matchSpec(name);
+  return tokenColor(spec?.token ?? '--stem-other');
 }
 
 export function inferTrackRole(name?: string, id?: string): TrackRole {
