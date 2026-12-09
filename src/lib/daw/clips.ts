@@ -1,9 +1,27 @@
-import type { ClipboardSegment, DAWClip, SilenceGap } from './types';
+import type {
+  ClipboardSegment,
+  CompRange,
+  DAWClip,
+  DAWTrack,
+  FadeCurve,
+  SilenceGap,
+  TakeLane,
+  WarpMarker,
+} from './types';
+
+export interface CrossfadeRegion {
+  leftClipId: string;
+  rightClipId: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
 
 const EPS = 0.005;
 const MIN_CLIP_DUR = 0.02;
 
 let clipUidCounter = 0;
+let warpUidCounter = 0;
 
 function nextClipId(baseId: string, tag: string): string {
   clipUidCounter += 1;
@@ -16,7 +34,215 @@ export function stripClipBuffer(clip: DAWClip): Omit<DAWClip, 'buffer'> {
   return {
     ...rest,
     ...(rest.sculpt ? { sculpt: structuredClone(rest.sculpt) } : {}),
+    ...(rest.warpMarkers ? { warpMarkers: rest.warpMarkers.map((m) => ({ ...m })) } : {}),
+    ...(rest.pitchBlobs ? { pitchBlobs: rest.pitchBlobs.map((b) => ({ ...b })) } : {}),
   };
+}
+
+/**
+ * Clamps fadeIn and fadeOut durations so neither is negative and their sum never exceeds clip duration.
+ */
+export function clampClipFades(
+  duration: number,
+  fadeIn = 0,
+  fadeOut = 0,
+): { fadeIn: number; fadeOut: number } {
+  const dur = Math.max(0, Number.isFinite(duration) ? duration : 0);
+  let fi = Math.max(0, Number.isFinite(fadeIn) ? fadeIn : 0);
+  let fo = Math.max(0, Number.isFinite(fadeOut) ? fadeOut : 0);
+  const sum = fi + fo;
+  if (dur > 0 && sum > dur) {
+    const scale = dur / sum;
+    fi *= scale;
+    fo *= scale;
+  } else if (dur <= 0) {
+    fi = 0;
+    fo = 0;
+  }
+  return {
+    fadeIn: Number(fi.toFixed(4)),
+    fadeOut: Number(fo.toFixed(4)),
+  };
+}
+
+/**
+ * Evaluates normalized fade envelope gain in [0, 1] at position t in [0, 1].
+ * Matches Rust `clip.rs` 2-parameter S-curve (`shape ∈ [-1, 1]`, `bend ∈ [0, 1]`):
+ * `tCurved = t^(2^(-shape * 2))`, blended with smoothstep `3t² - 2t³` by `bend`.
+ */
+export function evaluateFadeGain(
+  normPos: number,
+  curve: FadeCurve = 'equalPower',
+  isFadeOut = false,
+  shape = 0,
+  bend = 0,
+): number {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(normPos) ? normPos : 0));
+  const t = isFadeOut ? 1 - clamped : clamped;
+  const safeShape = Number.isFinite(shape) ? Math.max(-1, Math.min(1, shape)) : 0;
+  const safeBend = Number.isFinite(bend) ? Math.max(0, Math.min(1, bend)) : 0;
+
+  if (Math.abs(safeShape) > 1e-6 || safeBend > 1e-6) {
+    const exp = Math.pow(2, -safeShape * 2);
+    const tCurved = t <= 0 ? 0 : t >= 1 ? 1 : Math.pow(t, exp);
+    const smooth = tCurved * tCurved * (3 - 2 * tCurved);
+    const shaped = tCurved * (1 - safeBend) + smooth * safeBend;
+    if (curve === 'equalPower') {
+      return Math.sin(shaped * Math.PI * 0.5);
+    }
+    return shaped;
+  }
+
+  switch (curve) {
+    case 'linear':
+      return t;
+    case 'exp':
+      return t * t;
+    case 'log':
+      return Math.sqrt(t);
+    case 'equalPower':
+    default:
+      return Math.sin(t * Math.PI * 0.5);
+  }
+}
+
+/**
+ * Detects overlapping adjacent clips on the same lane and computes automatic
+ * equal-power crossfade overlap intervals `[startSec, endSec]`.
+ */
+export function computeAutoCrossfades(clips: readonly DAWClip[]): CrossfadeRegion[] {
+  const active = clips
+    .filter((c) => !c.muted && Number.isFinite(c.startTime) && Number.isFinite(c.duration) && c.duration > EPS)
+    .slice()
+    .sort((a, b) => a.startTime - b.startTime || a.duration - b.duration);
+
+  const regions: CrossfadeRegion[] = [];
+  for (let i = 0; i < active.length - 1; i++) {
+    const left = active[i];
+    const right = active[i + 1];
+    const leftEnd = left.startTime + left.duration;
+    const overlapStart = right.startTime;
+    const overlapEnd = Math.min(leftEnd, right.startTime + right.duration);
+    const durationSec = overlapEnd - overlapStart;
+    if (durationSec > EPS) {
+      regions.push({
+        leftClipId: left.id,
+        rightClipId: right.id,
+        startSec: Number(overlapStart.toFixed(4)),
+        endSec: Number(overlapEnd.toFixed(4)),
+        durationSec: Number(durationSec.toFixed(4)),
+      });
+    }
+  }
+  return regions;
+}
+
+function buildSortedWarpPoints(clip: Pick<DAWClip, 'startTime' | 'duration' | 'offset' | 'warpMarkers'>): Array<{
+  sourceSec: number;
+  timelineSec: number;
+}> {
+  const startTimeline = Math.max(0, clip.startTime || 0);
+  const dur = Math.max(0, clip.duration || 0);
+  const endTimeline = startTimeline + dur;
+  const startSource = Math.max(0, clip.offset || 0);
+  const endSource = startSource + dur;
+
+  const raw = (clip.warpMarkers ?? [])
+    .filter((m) => Number.isFinite(m.sourceSec) && Number.isFinite(m.timelineSec))
+    .map((m) => ({
+      sourceSec: Math.max(0, m.sourceSec),
+      timelineSec: Math.max(0, m.timelineSec),
+    }))
+    .sort((a, b) => a.timelineSec - b.timelineSec);
+
+  if (raw.length === 0) {
+    return [
+      { sourceSec: startSource, timelineSec: startTimeline },
+      { sourceSec: endSource, timelineSec: endTimeline },
+    ];
+  }
+
+  const pts = [...raw];
+  if (pts[0].timelineSec > startTimeline + 1e-6) {
+    pts.unshift({ sourceSec: startSource, timelineSec: startTimeline });
+  }
+  if (pts[pts.length - 1].timelineSec < endTimeline - 1e-6) {
+    pts.push({ sourceSec: Math.max(pts[pts.length - 1].sourceSec, endSource), timelineSec: endTimeline });
+  }
+  return pts;
+}
+
+/**
+ * Piecewise-linear mapping from arrangement timeline time (sec) to source audio time (sec)
+ * respecting sorted clip warpMarkers (falls back to identity offset + (t - startTime)).
+ */
+export function timelineToSourceSec(
+  clip: Pick<DAWClip, 'startTime' | 'duration' | 'offset' | 'warpMarkers'>,
+  timelineSec: number,
+): number {
+  const pts = buildSortedWarpPoints(clip);
+  if (timelineSec <= pts[0].timelineSec) {
+    return Math.max(0, pts[0].sourceSec - (pts[0].timelineSec - timelineSec));
+  }
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (timelineSec <= b.timelineSec) {
+      const span = b.timelineSec - a.timelineSec;
+      const frac = span > 1e-9 ? (timelineSec - a.timelineSec) / span : 0;
+      return a.sourceSec + frac * (b.sourceSec - a.sourceSec);
+    }
+  }
+  const last = pts[pts.length - 1];
+  return last.sourceSec + (timelineSec - last.timelineSec);
+}
+
+/**
+ * Inverse piecewise-linear mapping from source audio time (sec) to timeline time (sec).
+ */
+export function sourceToTimelineSec(
+  clip: Pick<DAWClip, 'startTime' | 'duration' | 'offset' | 'warpMarkers'>,
+  sourceSec: number,
+): number {
+  const pts = buildSortedWarpPoints(clip);
+  if (sourceSec <= pts[0].sourceSec) {
+    return Math.max(0, pts[0].timelineSec - (pts[0].sourceSec - sourceSec));
+  }
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (sourceSec <= b.sourceSec) {
+      const span = b.sourceSec - a.sourceSec;
+      const frac = span > 1e-9 ? (sourceSec - a.sourceSec) / span : 0;
+      return a.timelineSec + frac * (b.timelineSec - a.timelineSec);
+    }
+  }
+  const last = pts[pts.length - 1];
+  return last.timelineSec + (sourceSec - last.sourceSec);
+}
+
+export function upsertWarpMarker(
+  markers: readonly WarpMarker[] | undefined,
+  marker: Omit<WarpMarker, 'id'> & { id?: string },
+): { markers: WarpMarker[]; created: WarpMarker } {
+  warpUidCounter += 1;
+  const id = marker.id || `wm-${Date.now().toString(36)}-${warpUidCounter}`;
+  const clean: WarpMarker = {
+    id,
+    sourceSec: Math.max(0, Number(marker.sourceSec.toFixed(4))),
+    timelineSec: Math.max(0, Number(marker.timelineSec.toFixed(4))),
+  };
+  const next = (markers ?? []).filter((m) => m.id !== id).map((m) => ({ ...m }));
+  next.push(clean);
+  next.sort((a, b) => a.timelineSec - b.timelineSec || a.sourceSec - b.sourceSec);
+  return { markers: next, created: clean };
+}
+
+export function removeWarpMarker(
+  markers: readonly WarpMarker[] | undefined,
+  markerId: string,
+): WarpMarker[] {
+  return (markers ?? []).filter((m) => m.id !== markerId).map((m) => ({ ...m }));
 }
 
 /**
