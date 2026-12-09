@@ -1894,3 +1894,155 @@ export async function defaultBounceBranchRenderer(
   const frames = Math.max(1, Math.round(sr * durationSec));
   return { channels: [new Float32Array(frames), new Float32Array(frames)], sampleRate: sr };
 }
+
+export interface PhaseNullMetrics {
+  audioA: Float32Array[];
+  audioB: Float32Array[];
+  deltaNull: Float32Array[];
+  sampleRate: number;
+  rmsDeltaDb: number;
+  peakDeltaDb: number;
+  lufsDelta: number;
+  nullCorrelation: number;
+  audibleDiffSegments: AudibleDiffSegment[];
+}
+
+/**
+ * Computes exact sample-accurate phase-null `deltaNull[ch][i] = audioB[ch][i] - audioA[ch][i]`,
+ * RMS/peak/BS.1770-4 LUFS deltas, null correlation, and contiguous audible-difference segments (`> -60 dBFS`).
+ */
+export function computePhaseNullMetrics(
+  chA: Float32Array[],
+  chB: Float32Array[],
+  sampleRate: number,
+  maxFramesLimit?: number,
+): PhaseNullMetrics {
+  const rawFrames = Math.max(chA[0]?.length ?? 0, chB[0]?.length ?? 0);
+  const frames =
+    maxFramesLimit !== undefined ? Math.min(Math.max(1, maxFramesLimit), rawFrames) : rawFrames;
+
+  const fitStereo = (src: Float32Array[]): Float32Array[] => {
+    const l = new Float32Array(frames);
+    const r = new Float32Array(frames);
+    if (src[0]) l.set(src[0].subarray(0, Math.min(frames, src[0].length)));
+    const srcR = src[1] ?? src[0];
+    if (srcR) r.set(srcR.subarray(0, Math.min(frames, srcR.length)));
+    return [l, r];
+  };
+
+  const audioA = fitStereo(chA);
+  const audioB = fitStereo(chB);
+  const deltaNull = [new Float32Array(frames), new Float32Array(frames)];
+
+  let dotAB = 0;
+  let normA2 = 0;
+  let normB2 = 0;
+  for (let ch = 0; ch < 2; ch++) {
+    const a = audioA[ch];
+    const b = audioB[ch];
+    const d = deltaNull[ch];
+    for (let i = 0; i < frames; i++) {
+      d[i] = b[i] - a[i];
+      dotAB += a[i] * b[i];
+      normA2 += a[i] * a[i];
+      normB2 += b[i] * b[i];
+    }
+  }
+
+  const metricsA = measureRmsAndPeak(audioA);
+  const metricsB = measureRmsAndPeak(audioB);
+  const metricsDelta = measureRmsAndPeak(deltaNull);
+  const lufsA = measureKWeightedLufs(audioA, sampleRate);
+  const lufsB = measureKWeightedLufs(audioB, sampleRate);
+
+  const denom = Math.sqrt(normA2 * normB2);
+  const nullCorrelation =
+    denom > 1e-12
+      ? Math.max(-1, Math.min(1, dotAB / denom))
+      : normA2 <= 1e-12 && normB2 <= 1e-12
+        ? 1
+        : 0;
+
+  const rmsDeltaDb = Number(metricsDelta.rmsDb.toFixed(3));
+  const peakDeltaDb =
+    metricsA.energy <= 1e-12 && metricsB.energy <= 1e-12
+      ? 0
+      : Number((metricsB.peakDb - metricsA.peakDb).toFixed(3));
+  const lufsDelta = Number((lufsB - lufsA).toFixed(3));
+  const audibleDiffSegments = detectAudibleDiffSegments(deltaNull, sampleRate, -60);
+
+  return {
+    audioA,
+    audioB,
+    deltaNull,
+    sampleRate,
+    rmsDeltaDb,
+    peakDeltaDb,
+    lufsDelta,
+    nullCorrelation: Number(nullCorrelation.toFixed(6)),
+    audibleDiffSegments,
+  };
+}
+
+function isRenderedBranchAudio(
+  raw: RenderedBranchAudio | Float32Array[] | AudioBuffer,
+): raw is RenderedBranchAudio {
+  return !Array.isArray(raw) && 'channels' in raw && Array.isArray((raw as RenderedBranchAudio).channels);
+}
+
+function normalizeRenderedBranch(
+  raw: RenderedBranchAudio | Float32Array[] | AudioBuffer,
+  fallbackSr: number,
+): RenderedBranchAudio {
+  if (Array.isArray(raw)) {
+    return { channels: raw, sampleRate: fallbackSr };
+  }
+  if (isRenderedBranchAudio(raw)) {
+    return { channels: raw.channels, sampleRate: raw.sampleRate || fallbackSr };
+  }
+  const buf = raw as AudioBuffer;
+  const l = buf.getChannelData(0);
+  const r = buf.numberOfChannels > 1 ? buf.getChannelData(1) : l;
+  return { channels: [l, r], sampleRate: buf.sampleRate || fallbackSr };
+}
+
+/**
+ * Computes a complete Acoustic Git `A − B` diff:
+ * 1. Computes structured cherry-pickable `hunks` via `computeStateHunks`.
+ * 2. Renders Branch A and Branch B concurrently (`Promise.all`).
+ * 3. Computes sample-accurate phase-null `deltaNull[ch][i] = audioB[ch][i] - audioA[ch][i]`,
+ *    RMS/peak/BS.1770-4 LUFS deltas, null correlation, and contiguous audible-difference segments (`> -60 dBFS`).
+ */
+export async function computeAcousticBranchDiff(
+  options: ComputeAcousticDiffOptions,
+): Promise<AcousticDiffResult> {
+  const {
+    stateA,
+    stateB,
+    branchAId = stateA.branchId ?? 'branch-a',
+    branchBId = stateB.branchId ?? 'branch-b',
+    renderFn = defaultBounceBranchRenderer,
+    sampleRate = 48000,
+    maxSec = 15,
+  } = options;
+
+  const hunks = computeStateHunks(stateA, stateB);
+
+  const [rawA, rawB] = await Promise.all([
+    renderFn(stateA, { sampleRate, maxSec }),
+    renderFn(stateB, { sampleRate, maxSec }),
+  ]);
+
+  const normA = normalizeRenderedBranch(rawA, sampleRate);
+  const normB = normalizeRenderedBranch(rawB, sampleRate);
+  const effSr = normA.sampleRate || normB.sampleRate || sampleRate;
+  const maxFrames = Math.max(1, Math.round(effSr * maxSec));
+  const phaseNull = computePhaseNullMetrics(normA.channels, normB.channels, effSr, maxFrames);
+
+  return {
+    branchAId,
+    branchBId,
+    hunks,
+    ...phaseNull,
+  };
+}
