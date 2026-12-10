@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useGuideOwner } from '../guide/owners';
 import { visibleRect } from '../guide/registry';
 import { useCoarse, useSize } from '../../hooks/use-viewport';
+import { bindWheel } from '../../lib/dom/wheel';
 import { useDawStore } from '../../lib/daw/store';
 import {
   createDefaultWaveSculpt,
@@ -370,6 +371,13 @@ export const Master: React.FC<MasterProps> = ({
     onSimpleSeek: onSeek,
   });
 
+  const handleWheelRef = useRef(handleWheel);
+  handleWheelRef.current = handleWheel;
+  useEffect(() => {
+    if (!interactive) return;
+    return bindWheel(canvasRef.current, (event) => handleWheelRef.current(event));
+  }, [interactive]);
+
   const renderWaveform = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -612,7 +620,6 @@ export const Master: React.FC<MasterProps> = ({
         data-sculpted={hasSculpt ? 'true' : undefined}
         data-sculpt-mode={sculptMode}
         onDoubleClick={handleDoubleClick}
-        onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

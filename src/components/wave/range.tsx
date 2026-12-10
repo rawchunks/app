@@ -1,6 +1,11 @@
 import React, { useRef } from 'react';
 import { computeLayout, type RatioRange, type Viewport } from './geometry';
 
+export interface PanBand {
+  top: number;
+  height: number;
+}
+
 export interface RangeProps {
   selection: RatioRange;
   viewport: Viewport;
@@ -8,6 +13,7 @@ export interface RangeProps {
   isCoarse: boolean;
   containerRef: React.RefObject<HTMLElement | null>;
   className?: string;
+  panBand?: PanBand | null;
   onChange: (next: RatioRange) => void;
   onTap?: (clientX: number, clientY: number) => void;
   minSpan?: number;
@@ -23,6 +29,7 @@ export const Range: React.FC<RangeProps> = ({
   isCoarse,
   containerRef,
   className,
+  panBand = null,
   onChange,
   onTap,
   minSpan = 0.01,
@@ -33,6 +40,7 @@ export const Range: React.FC<RangeProps> = ({
     x: number;
     selection: RatioRange;
     width: number;
+    moved: boolean;
   } | null>(null);
 
   const startPct = (selection.start - viewport.viewOffset) * viewport.zoomFactor * 100;
@@ -41,7 +49,7 @@ export const Range: React.FC<RangeProps> = ({
 
   const clampedStart = Math.max(0, Math.min(100, startPct));
   const clampedEnd = Math.max(clampedStart, Math.min(100, endPct));
-  const handleW = isCoarse ? 34 : 14;
+  const handleW = isCoarse ? 44 : 14;
   const layout =
     laneWidth > 0
       ? computeLayout((clampedStart / 100) * laneWidth, (clampedEnd / 100) * laneWidth, laneWidth, handleW)
@@ -61,6 +69,7 @@ export const Range: React.FC<RangeProps> = ({
       x: event.clientX,
       selection,
       width: Math.max(1, rect.width),
+      moved: false,
     };
   };
 
@@ -68,16 +77,20 @@ export const Range: React.FC<RangeProps> = ({
     const drag = dragRef.current;
     if (!drag) return;
     event.stopPropagation();
+    if (drag.mode === 'pan' && !drag.moved && Math.abs(event.clientX - drag.x) < tapThresholdPx) {
+      return;
+    }
+    drag.moved = true;
     const delta = (event.clientX - drag.x) / Math.max(1, drag.width) / viewport.zoomFactor;
     if (drag.mode === 'start') {
       onChange({
-        start: Math.min(drag.selection.end - minSpan, drag.selection.start + delta),
+        start: Math.max(0, Math.min(drag.selection.end - minSpan, drag.selection.start + delta)),
         end: drag.selection.end,
       });
     } else if (drag.mode === 'end') {
       onChange({
         start: drag.selection.start,
-        end: Math.max(drag.selection.start + minSpan, drag.selection.end + delta),
+        end: Math.min(1, Math.max(drag.selection.start + minSpan, drag.selection.end + delta)),
       });
     } else {
       const span = drag.selection.end - drag.selection.start;
@@ -94,13 +107,27 @@ export const Range: React.FC<RangeProps> = ({
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
     } catch { /* ignore release error */ }
-    if (drag && Math.abs(event.clientX - drag.x) < tapThresholdPx) {
+    if (drag && !drag.moved && Math.abs(event.clientX - drag.x) < tapThresholdPx) {
       onTap?.(event.clientX, event.clientY);
     }
   };
 
+  const hasScopedPanBand = Boolean(panBand && panBand.height > 0);
+  const tintStyle: React.CSSProperties = layout
+    ? {
+        left: `${layout.panLeft}px`,
+        width: `${layout.panWidth}px`,
+      }
+    : ({
+        '--range-left': `${clampedStart}%`,
+        '--range-width': `${clampedEnd - clampedStart}%`,
+      } as React.CSSProperties);
+
   return (
     <div className={className ? `waveform-selection ${className}` : 'waveform-selection'}>
+      {hasScopedPanBand && (
+        <div className="waveform-range-tint" style={tintStyle} aria-hidden="true" />
+      )}
       {(['start', 'end', 'pan'] as const).map((mode) => {
         if (mode === 'start' && (startPct < -2 || startPct > 102)) return null;
         if (mode === 'end' && (endPct < -2 || endPct > 102)) return null;
@@ -121,11 +148,17 @@ export const Range: React.FC<RangeProps> = ({
               : ({
                   left: `${layout.panLeft}px`,
                   width: `${layout.panWidth}px`,
+                  ...(hasScopedPanBand && panBand
+                    ? { top: `${panBand.top}px`, height: `${panBand.height}px` }
+                    : {}),
                 } as React.CSSProperties)
           : mode === 'pan'
             ? ({
                 '--range-left': `${clampedStart}%`,
                 '--range-width': `${clampedEnd - clampedStart}%`,
+                ...(hasScopedPanBand && panBand
+                  ? { top: `${panBand.top}px`, height: `${panBand.height}px` }
+                  : {}),
               } as React.CSSProperties)
             : ({
                 '--range-left': `${mode === 'end' ? clampedEnd : clampedStart}%`,
@@ -135,7 +168,7 @@ export const Range: React.FC<RangeProps> = ({
           <button
             key={mode}
             type="button"
-            className={`waveform-range ${mode}${layout?.flippedOutward && mode !== 'pan' ? ' is-outward' : ''}`}
+            className={`waveform-range ${mode}${mode === 'pan' && hasScopedPanBand ? ' is-band' : ''}${layout?.flippedOutward && mode !== 'pan' ? ' is-outward' : ''}`}
             aria-label={mode === 'pan' ? 'Move selection' : `Selection ${mode}`}
             style={rangeStyle}
             onPointerDown={(event) => handleDown(event, mode)}
