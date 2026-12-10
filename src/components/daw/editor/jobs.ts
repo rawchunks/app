@@ -556,6 +556,242 @@ export function buildPhase6GenerativeFields(
   return out;
 }
 
+export function extractMidiOnsetsFromResult(data: {
+  midiOnsets?: unknown;
+  stems?: Array<Record<string, unknown>>;
+}): DrumMidiOnset[] {
+  if (Array.isArray(data.midiOnsets) && data.midiOnsets.length > 0) {
+    return data.midiOnsets as DrumMidiOnset[];
+  }
+  if (Array.isArray(data.stems)) {
+    for (const stem of data.stems) {
+      const prov = stem?.provenance as Record<string, unknown> | undefined;
+      const params = prov?.parameters as Record<string, unknown> | undefined;
+      if (Array.isArray(params?.midiOnsets) && params.midiOnsets.length > 0) {
+        return params.midiOnsets as DrumMidiOnset[];
+      }
+    }
+  }
+  return [];
+}
+
+export function midiOnsetsToPianoRollNotes(
+  onsets: readonly DrumMidiOnset[],
+  bpm = 120,
+): PianoRollNote[] {
+  const safeBpm = Math.max(30, Math.min(300, Number.isFinite(bpm) ? bpm : 120));
+  const stepsPerSec = (safeBpm / 60) * 4;
+  const notes: PianoRollNote[] = [];
+
+  onsets.forEach((onset, idx) => {
+    const timeSec = Number(onset.time_sec ?? onset.timeSec);
+    if (!Number.isFinite(timeSec) || timeSec < 0) return;
+    const pieceKey = String(onset.piece ?? '').trim().toLowerCase();
+    const rawMidi = Number(onset.midi_note ?? onset.midiNote);
+    const midi = Number.isFinite(rawMidi) && rawMidi >= 0 && rawMidi <= 127
+      ? Math.round(rawMidi)
+      : (DRUM_PIECE_TO_MIDI[pieceKey] ?? 36);
+    const rawVel = Number(onset.velocity);
+    const velocity = Number.isFinite(rawVel)
+      ? Math.max(0.1, Math.min(1, rawVel > 1 ? rawVel / 127 : rawVel))
+      : 0.85;
+    notes.push({
+      id: `drum-onset-${idx + 1}-${midi}`,
+      midi,
+      pitch: midiToPitchName(midi),
+      startTime: Number((timeSec * stepsPerSec).toFixed(3)),
+      duration: 0.25,
+      velocity: Number(velocity.toFixed(2)),
+    });
+  });
+
+  notes.sort((a, b) => a.startTime - b.startTime || a.midi - b.midi);
+  return notes;
+}
+
+export function midiOnsetsToSequencerVoices(
+  onsets: readonly DrumMidiOnset[],
+  bpm = 120,
+): SequencerVoice[] {
+  const safeBpm = Math.max(30, Math.min(300, Number.isFinite(bpm) ? bpm : 120));
+  const stepsPerSec = (safeBpm / 60) * 4;
+  let maxStep = 15;
+  const mapped: Array<{ voiceIdx: number; stepIdx: number; vel: number }> = [];
+
+  for (const onset of onsets) {
+    const timeSec = Number(onset.time_sec ?? onset.timeSec);
+    if (!Number.isFinite(timeSec) || timeSec < 0) continue;
+    const piece = String(onset.piece ?? '').trim().toLowerCase();
+    const midi = Number(onset.midi_note ?? onset.midiNote);
+    let voiceIdx = 0;
+    if (piece.includes('snare') || midi === 38 || midi === 40) voiceIdx = 1;
+    else if (piece.includes('hat') || piece === 'hh' || midi === 42 || midi === 44 || midi === 46) voiceIdx = 2;
+    else if (piece.includes('tom') || (midi >= 41 && midi <= 50 && midi !== 42 && midi !== 44 && midi !== 46 && midi !== 49)) voiceIdx = 3;
+    else if (piece.includes('cym') || piece.includes('crash') || piece.includes('ride') || midi === 49 || midi === 51) voiceIdx = 4;
+
+    const stepIdx = Math.max(0, Math.round(timeSec * stepsPerSec));
+    if (stepIdx > maxStep) maxStep = stepIdx;
+    const rawVel = Number(onset.velocity);
+    const vel = Number.isFinite(rawVel)
+      ? Math.max(0.1, Math.min(1, rawVel > 1 ? rawVel / 127 : rawVel))
+      : 0.85;
+    mapped.push({ voiceIdx, stepIdx, vel });
+  }
+
+  const totalSteps = Math.max(16, Math.ceil((maxStep + 1) / 16) * 16);
+  const voices: SequencerVoice[] = DRUM_KIT_VOICE_NAMES.map((name) => ({
+    name,
+    steps: new Array<boolean>(totalSteps).fill(false),
+    velocity: new Array<number>(totalSteps).fill(0.85),
+    muted: false,
+  }));
+
+  for (const hit of mapped) {
+    voices[hit.voiceIdx].steps[hit.stepIdx] = true;
+    voices[hit.voiceIdx].velocity[hit.stepIdx] = Number(
+      Math.max(voices[hit.voiceIdx].velocity[hit.stepIdx], hit.vel).toFixed(2),
+    );
+  }
+
+  return voices;
+}
+
+/**
+ * Automatically creates or updates a Drum MIDI track populated with returned `drum_kit` `midiOnsets`.
+ */
+export function syncDrumMidiTrackFromOnsets(
+  onsets: readonly DrumMidiOnset[],
+  bpm = 120,
+): DAWTrack | null {
+  if (!Array.isArray(onsets) || onsets.length === 0) return null;
+  const notes = midiOnsetsToPianoRollNotes(onsets, bpm);
+  if (notes.length === 0) return null;
+  const voices = midiOnsetsToSequencerVoices(onsets, bpm);
+
+  const store = useDawStore.getState();
+  let target = store.tracks.find(
+    (t) =>
+      t.id === 'drum-kit-midi' ||
+      (t.instrumentKind === 'drums' && t.name === 'Drum Kit MIDI'),
+  );
+  if (!target) {
+    target = store.addInstrumentTrack('drums', 'Drum Kit MIDI');
+  }
+
+  const targetId = target.id;
+  useDawStore.setState((state) => ({
+    tracks: state.tracks.map((t) =>
+      t.id === targetId
+        ? {
+            ...t,
+            name: 'Drum Kit MIDI',
+            mounted: true,
+            muted: false,
+            mixer: {
+              volume: t.mixer?.volume ?? t.volume ?? 1,
+              pan: t.mixer?.pan ?? t.pan ?? 0,
+              muted: false,
+              solo: t.mixer?.solo ?? t.solo ?? false,
+            },
+            midiNotes: notes,
+            pianoRollNotes: notes,
+            sequencerVoices: voices,
+            drumPattern: voices,
+          }
+        : t,
+    ),
+  }));
+
+  const updated = useDawStore.getState().tracks.find((t) => t.id === targetId) ?? null;
+  if (updated) {
+    dawEngine.scheduleTrack(updated);
+  }
+  return updated;
+}
+
+/**
+ * Mounts all returned takes (`batchSize 1..2`) cleanly into swipe-compable `takeLanes` on the target track.
+ */
+export function mountBatchTakesIntoLanes(
+  returnedTakes: readonly Take[],
+  targetTrackId: string,
+  duration: number,
+  options?: { allowSingle?: boolean },
+): TakeLane[] {
+  if (returnedTakes.length === 0 || (!options?.allowSingle && returnedTakes.length <= 1)) return [];
+  const state = useDawStore.getState();
+  const target = state.tracks.find((t) => t.id === targetTrackId);
+  if (!target) return [];
+
+  const existingLanes = target.takeLanes ?? [];
+  const nextLanes: TakeLane[] = [...existingLanes];
+  const existingClips = [...target.clips];
+  const safeDur = Math.max(1, duration || state.duration || 60);
+  const primaryRange = interval(returnedTakes[0], safeDur);
+
+  // Preserve original clip as Lane 0 when converting a single-take track into take lanes
+  if (nextLanes.length === 0 && target.originalUrl) {
+    const origClipId = target.clips[0]?.id ?? `clip-orig-${target.id}`;
+    const origCompRanges: Array<{ start: number; end: number }> = [];
+    if (primaryRange.start > 0.01) {
+      origCompRanges.push({ start: 0, end: primaryRange.start });
+    }
+    if (primaryRange.end < safeDur - 0.01) {
+      origCompRanges.push({ start: primaryRange.end, end: safeDur });
+    }
+    nextLanes.push({
+      id: `orig-${target.id}`,
+      name: 'Original',
+      clipIds: [origClipId],
+      compRanges: origCompRanges,
+      sourceUrl: target.originalUrl,
+    });
+  }
+
+  const existingTakeCount = nextLanes.filter((l) => l.id.startsWith('take-lane-')).length;
+  returnedTakes.forEach((tk, idx) => {
+    const laneId = `take-lane-${tk.id}`;
+    if (nextLanes.some((l) => l.id === laneId)) return;
+    const takeNum = existingTakeCount + idx + 1;
+    const takeClips: DAWClip[] = buildTakeClips(tk, safeDur).map((c, cIdx) => ({
+      ...c,
+      id: `clip-${tk.id}-${cIdx}`,
+      name: `Take ${takeNum}`,
+      takeLaneId: laneId,
+      muted: idx > 0,
+    }));
+    const range = interval(tk, safeDur);
+    nextLanes.push({
+      id: laneId,
+      name: `Take ${takeNum}`,
+      clipIds: takeClips.map((c) => c.id),
+      compRanges: idx === 0 ? [{ start: range.start, end: range.end }] : [],
+      sourceUrl: tk.url,
+      sourceClips: takeClips.map(({ buffer: _buf, ...rest }) => rest),
+    });
+    for (const c of takeClips) {
+      if (!existingClips.some((ec) => ec.id === c.id)) {
+        existingClips.push(c);
+      }
+    }
+  });
+
+  useDawStore.setState((s) => ({
+    tracks: s.tracks.map((t) =>
+      t.id === targetTrackId
+        ? {
+            ...t,
+            clips: existingClips,
+            takeLanes: nextLanes,
+            takeLanesExpanded: true,
+          }
+        : t,
+    ),
+  }));
+
+  return nextLanes;
+}
+
 export interface LyricsOptions {
   song: Song;
   readAddress?: string | null;
