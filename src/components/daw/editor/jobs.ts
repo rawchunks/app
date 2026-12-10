@@ -1070,10 +1070,12 @@ export interface LyricsOptions {
   song: Song;
   readAddress?: string | null;
   effectiveAddress?: string | null;
+  addressRef?: MutableRefObject<string | null | undefined>;
   scopeRef: MutableRefObject<number>;
 }
 
-export function useLyrics({ song, readAddress, effectiveAddress, scopeRef }: LyricsOptions) {
+export function useLyrics({ song, readAddress, effectiveAddress, addressRef, scopeRef }: LyricsOptions) {
+  const { refreshSession, refreshCredits } = useSession();
   const lyricsPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lyricsReqSeqRef = useRef(0);
 
@@ -1147,7 +1149,8 @@ export function useLyrics({ song, readAddress, effectiveAddress, scopeRef }: Lyr
               isAligningLyrics: false,
             });
           }
-        } catch {
+        } catch (err) {
+          console.warn('[jobs] Failed to poll lyrics state:', err);
           if (seq === lyricsReqSeqRef.current) {
             useDawStore.getState().setLyricsStatus({
               isTranscribingLyrics: false,
@@ -1161,97 +1164,154 @@ export function useLyrics({ song, readAddress, effectiveAddress, scopeRef }: Lyr
   );
 
   const handleExtractLyrics = useCallback(async () => {
-    const addr = effectiveAddress || readAddress;
-    if (!addr) {
-      toast.error('Connect your account to extract lyrics');
-      return;
-    }
-    const store = useDawStore.getState();
-    if (store.isTranscribingLyrics || store.isAligningLyrics) return;
-    stopLyricsPoll();
-    const seq = ++lyricsReqSeqRef.current;
-    store.setLyricsStatus({ isTranscribingLyrics: true });
-    const scope = scopeRef.current;
-
-    try {
-      const data = await syncEditorLyrics(song.id, {
-        userAddress: addr,
-        vocalLanguage: store.vocalLanguage || undefined,
-        mode: 'extract',
-      });
-      if (seq !== lyricsReqSeqRef.current || scope !== scopeRef.current || useDawStore.getState().songId !== song.id) {
-        return;
-      }
-      const nextStore = useDawStore.getState();
-      if (data.alignment && Array.isArray(data.alignment.lines) && data.alignment.lines.length > 0) {
-        nextStore.setLyricsAlignment(data.alignment);
-      }
-      if (typeof data.lyrics === 'string' && data.lyrics.trim()) {
-        nextStore.setLyrics(data.lyrics);
-        nextStore.setLyricsStatus({ hasExistingLyrics: data.lyrics.trim() !== '[Instrumental]' });
-        toast.success('Lyrics extracted & synced to timeline');
-      } else {
-        toast.info('No vocals detected in this track');
-      }
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Could not extract lyrics');
-    } finally {
-      if (seq === lyricsReqSeqRef.current && scope === scopeRef.current) {
-        useDawStore.getState().setLyricsStatus({ isTranscribingLyrics: false });
-      }
-    }
-  }, [effectiveAddress, readAddress, song.id, scopeRef, stopLyricsPoll]);
-
-  const handleAlignLyrics = useCallback(
-    async (customLyrics?: string) => {
-      const addr = effectiveAddress || readAddress;
-      if (!addr) {
-        toast.error('Connect your account to sync lyrics');
-        return;
-      }
+    const run = async (retry: boolean): Promise<void> => {
       const store = useDawStore.getState();
-      const textToAlign = (customLyrics ?? store.lyrics ?? '').trim();
-      if (!textToAlign || textToAlign === '[Instrumental]') {
-        toast.info('Add or extract lyrics first before syncing to timeline');
+      if (store.isTranscribingLyrics || store.isAligningLyrics) return;
+      const existingAddr = addressRef?.current || effectiveAddress || readAddress;
+      if (
+        !retry &&
+        !(await openGate({
+          steps: existingAddr ? ['terms'] : ['login', 'terms'],
+          action: 'studio',
+        }))
+      ) {
         return;
       }
-      if (store.isAligningLyrics || store.isTranscribingLyrics) return;
+      const addr = addressRef?.current || effectiveAddress || readAddress;
+      if (!addr) return;
       stopLyricsPoll();
       const seq = ++lyricsReqSeqRef.current;
-      store.setLyricsStatus({ isAligningLyrics: true });
+      store.setLyricsStatus({ isTranscribingLyrics: true });
       const scope = scopeRef.current;
 
       try {
         const data = await syncEditorLyrics(song.id, {
           userAddress: addr,
           vocalLanguage: store.vocalLanguage || undefined,
-          lyrics: textToAlign,
-          mode: 'align',
+          mode: 'extract',
         });
-        if (
-          seq !== lyricsReqSeqRef.current ||
-          scope !== scopeRef.current ||
-          useDawStore.getState().songId !== song.id
-        ) {
+        if (seq !== lyricsReqSeqRef.current || scope !== scopeRef.current || useDawStore.getState().songId !== song.id) {
           return;
         }
         const nextStore = useDawStore.getState();
         if (data.alignment && Array.isArray(data.alignment.lines) && data.alignment.lines.length > 0) {
           nextStore.setLyricsAlignment(data.alignment);
-          nextStore.setLyrics(textToAlign);
-          toast.success('Lyrics synced with timeline');
-        } else {
-          toast.info('Could not align lyrics to audio');
         }
+        if (typeof data.lyrics === 'string' && data.lyrics.trim()) {
+          nextStore.setLyrics(data.lyrics);
+          nextStore.setLyricsStatus({ hasExistingLyrics: data.lyrics.trim() !== '[Instrumental]' });
+          toast.success('Lyrics extracted & synced to timeline');
+        } else {
+          toast.info('No vocals detected in this track');
+        }
+        void refreshSession();
+        void refreshCredits();
       } catch (err: unknown) {
-        toast.error(err instanceof Error ? err.message : 'Could not sync lyrics to timeline');
+        if (err instanceof UnpaidError) {
+          if (seq === lyricsReqSeqRef.current && scope === scopeRef.current) {
+            useDawStore.getState().setLyricsStatus({ isTranscribingLyrics: false });
+          }
+          if (
+            !retry &&
+            (await openGate({
+              steps: ['terms', 'funding'],
+              action: 'studio',
+              reason: 'Out of credits. Add credits to continue.',
+              force: true,
+            }))
+          ) {
+            return run(true);
+          }
+          return;
+        }
+        toast.error(sanitizeUiError(err, 'Could not extract lyrics'));
       } finally {
         if (seq === lyricsReqSeqRef.current && scope === scopeRef.current) {
-          useDawStore.getState().setLyricsStatus({ isAligningLyrics: false });
+          useDawStore.getState().setLyricsStatus({ isTranscribingLyrics: false });
         }
       }
+    };
+    return run(false);
+  }, [addressRef, effectiveAddress, readAddress, song.id, scopeRef, stopLyricsPoll, refreshSession, refreshCredits]);
+
+  const handleAlignLyrics = useCallback(
+    async (customLyrics?: string) => {
+      const run = async (retry: boolean): Promise<void> => {
+        const store = useDawStore.getState();
+        const textToAlign = (customLyrics ?? store.lyrics ?? '').trim();
+        if (!textToAlign || textToAlign === '[Instrumental]') {
+          toast.info('Add or extract lyrics first before syncing to timeline');
+          return;
+        }
+        if (store.isAligningLyrics || store.isTranscribingLyrics) return;
+        const existingAddr = addressRef?.current || effectiveAddress || readAddress;
+        if (
+          !retry &&
+          !(await openGate({
+            steps: existingAddr ? ['terms'] : ['login', 'terms'],
+            action: 'studio',
+          }))
+        ) {
+          return;
+        }
+        const addr = addressRef?.current || effectiveAddress || readAddress;
+        if (!addr) return;
+        stopLyricsPoll();
+        const seq = ++lyricsReqSeqRef.current;
+        store.setLyricsStatus({ isAligningLyrics: true });
+        const scope = scopeRef.current;
+
+        try {
+          const data = await alignEditorLyrics(song.id, {
+            userAddress: addr,
+            vocalLanguage: store.vocalLanguage || undefined,
+            lyrics: textToAlign,
+          });
+          if (
+            seq !== lyricsReqSeqRef.current ||
+            scope !== scopeRef.current ||
+            useDawStore.getState().songId !== song.id
+          ) {
+            return;
+          }
+          const nextStore = useDawStore.getState();
+          if (data.alignment && Array.isArray(data.alignment.lines) && data.alignment.lines.length > 0) {
+            nextStore.setLyricsAlignment(data.alignment);
+            nextStore.setLyrics(textToAlign);
+            toast.success('Lyrics synced with timeline');
+          } else {
+            toast.info('Could not align lyrics to audio');
+          }
+          void refreshSession();
+          void refreshCredits();
+        } catch (err: unknown) {
+          if (err instanceof UnpaidError) {
+            if (seq === lyricsReqSeqRef.current && scope === scopeRef.current) {
+              useDawStore.getState().setLyricsStatus({ isAligningLyrics: false });
+            }
+            if (
+              !retry &&
+              (await openGate({
+                steps: ['terms', 'funding'],
+                action: 'studio',
+                reason: 'Out of credits. Add credits to continue.',
+                force: true,
+              }))
+            ) {
+              return run(true);
+            }
+            return;
+          }
+          toast.error(sanitizeUiError(err, 'Could not sync lyrics to timeline'));
+        } finally {
+          if (seq === lyricsReqSeqRef.current && scope === scopeRef.current) {
+            useDawStore.getState().setLyricsStatus({ isAligningLyrics: false });
+          }
+        }
+      };
+      return run(false);
     },
-    [effectiveAddress, readAddress, song.id, scopeRef, stopLyricsPoll],
+    [addressRef, effectiveAddress, readAddress, song.id, scopeRef, stopLyricsPoll, refreshSession, refreshCredits],
   );
 
   return {
