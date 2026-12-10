@@ -1257,6 +1257,414 @@ export function buildAssistantPayload(opts?: {
   };
 }
 
+async function measureOfflineSnapshot(): Promise<{
+  master: { lufsI: number; truePeakDbtp: number };
+  tracks: Array<{
+    id: string;
+    name: string;
+    role: string;
+    lufsI: number;
+    peakDbfs: number;
+    rmsDbfs: number;
+    pan: number;
+    volumeDb: number;
+    muted: boolean;
+    solo: boolean;
+  }>;
+} | null> {
+  const state = useDawStore.getState();
+  const masterTrack = state.tracks.find((t) => t.id === 'master') ?? state.tracks[0];
+  const masterClip = masterTrack?.clips[0];
+  const masterBuf =
+    masterTrack && masterClip ? dawEngine.getClipAudioBuffer(masterTrack.id, masterClip.id) : undefined;
+  if (!masterBuf) return null;
+
+  const ch0 = masterBuf.getChannelData(0);
+  const ch1 = masterBuf.numberOfChannels > 1 ? masterBuf.getChannelData(1) : ch0;
+  const masterMeasured = await measureLoudness([ch0, ch1], masterBuf.sampleRate);
+  if (!Number.isFinite(masterMeasured.lufsIntegrated) || masterMeasured.lufsIntegrated <= -69) {
+    return null;
+  }
+
+  const trackSnapshots: Array<{
+    id: string;
+    name: string;
+    role: string;
+    lufsI: number;
+    peakDbfs: number;
+    rmsDbfs: number;
+    pan: number;
+    volumeDb: number;
+    muted: boolean;
+    solo: boolean;
+  }> = [];
+
+  for (const t of state.tracks) {
+    if (t.id === 'master' || t.mounted === false) continue;
+    const clip = t.clips[0];
+    const buf = clip ? dawEngine.getClipAudioBuffer(t.id, clip.id) : undefined;
+    if (!buf) continue;
+    const l = buf.getChannelData(0);
+    const r = buf.numberOfChannels > 1 ? buf.getChannelData(1) : l;
+    const measured = await measureLoudness([l, r], buf.sampleRate);
+    if (!Number.isFinite(measured.lufsIntegrated) || measured.lufsIntegrated <= -69) continue;
+    let sumSq = 0;
+    const stride = Math.max(1, Math.floor(l.length / 48000));
+    let n = 0;
+    for (let i = 0; i < l.length; i += stride) {
+      sumSq += (l[i] * l[i] + r[i] * r[i]) * 0.5;
+      n += 1;
+    }
+    const rmsDb = Math.max(-70, Math.min(6, 20 * Math.log10(Math.max(1e-5, Math.sqrt(sumSq / Math.max(1, n))))));
+    trackSnapshots.push({
+      id: t.id,
+      name: t.name,
+      role: toBackendRole(t),
+      lufsI: Math.max(-70, Math.min(0, Math.round(measured.lufsIntegrated * 10) / 10)),
+      peakDbfs: Math.max(-70, Math.min(12, Math.round(measured.truePeakDbTp * 10) / 10)),
+      rmsDbfs: Math.round(rmsDb * 10) / 10,
+      pan: t.pan ?? 0,
+      volumeDb: linearToDb(t.mixer?.volume ?? t.volume ?? 1),
+      muted: Boolean(t.muted || t.mixer?.muted),
+      solo: Boolean(t.solo || t.mixer?.solo),
+    });
+  }
+
+  return {
+    master: {
+      lufsI: Math.max(-70, Math.min(0, Math.round(masterMeasured.lufsIntegrated * 10) / 10)),
+      truePeakDbtp: Math.max(-70, Math.min(12, Math.round(masterMeasured.truePeakDbTp * 10) / 10)),
+    },
+    tracks: trackSnapshots,
+  };
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Builds an immutable staged "B" `SessionState` incorporating every proposed Copilot edit
+ * (devices, faders, buses, sends, VCAs, tempo, automation, spatial, and control room)
+ * without mutating the live Zustand store.
+ */
+export function buildAuditStateOverride(
+  state: ReturnType<typeof useDawStore.getState>,
+  operations: readonly StagedOp[],
+): SessionState {
+  const computed = computeNextStateForOps(operations, state);
+  const vcaMemberMap = new Map<string, number>();
+  for (const vca of computed.vcaUpdates) {
+    for (const memberId of vca.memberTrackIds ?? []) {
+      vcaMemberMap.set(memberId, vca.vcaIdx);
+    }
+  }
+  const sendsByTrack = new Map<string, SendSlot[]>();
+  const soloSafeByTrack = new Map<string, boolean>();
+  for (const aux of computed.auxUpdates) {
+    if (aux.sendLevel !== undefined) {
+      const prev = sendsByTrack.get(aux.trackId) ?? [];
+      const nextSlot: SendSlot = {
+        auxIdx: aux.auxIdx,
+        gain: aux.sendLevel,
+        tap: aux.preFader ? 'pre-fader' : 'post-fader',
+      };
+      sendsByTrack.set(aux.trackId, [
+        ...prev.filter((s) => s.auxIdx !== aux.auxIdx),
+        nextSlot,
+      ]);
+    }
+    if (aux.soloSafe !== undefined) {
+      soloSafeByTrack.set(aux.trackId, aux.soloSafe);
+    }
+  }
+
+  const baseTracks: DAWTrack[] = [...state.tracks];
+  for (const groupId of computed.materializedGroupIds) {
+    if (!baseTracks.some((t) => t.id === groupId)) {
+      baseTracks.push(createMaterializedGroupBusTrack(groupId));
+    }
+  }
+
+  const nextAuxBuses: Record<number, string> = { ...(state.auxBuses ?? {}) };
+  for (const aux of computed.auxUpdates) {
+    if (aux.auxIdx >= 2) {
+      const existingAuxId = nextAuxBuses[aux.auxIdx] ?? `aux-${aux.auxIdx}`;
+      nextAuxBuses[aux.auxIdx] = existingAuxId;
+      if (!baseTracks.some((t) => t.id === existingAuxId)) {
+        baseTracks.push({
+          id: existingAuxId,
+          name: `Aux ${aux.auxIdx + 1}`,
+          type: 'aux',
+          color: 'var(--cyan)',
+          volume: aux.returnGainDb !== undefined ? dbToLinear(aux.returnGainDb) : 1.0,
+          pan: 0,
+          muted: false,
+          solo: false,
+          mixer: {
+            volume: aux.returnGainDb !== undefined ? dbToLinear(aux.returnGainDb) : 1.0,
+            pan: 0,
+            muted: false,
+            solo: false,
+          },
+          fx: structuredClone(DEFAULT_FX),
+          devices: [],
+          bus: { ...createDefaultBus(), outBus: 'master', soloSafe: aux.soloSafe ?? true },
+          spatial: createDefaultSpatial(),
+          clips: [],
+          mounted: true,
+        });
+      }
+    }
+  }
+
+  const nextTracks: DAWTrack[] = baseTracks.map((t) => {
+    const nextDev = computed.trackDevices.get(t.id);
+    const nextBusRaw = computed.trackBuses.get(t.id);
+    const nextMix = computed.trackMixers.get(t.id);
+    const nextSp = computed.trackSpatials.get(t.id);
+    const vcaIdx = vcaMemberMap.get(t.id);
+    const extraSends = sendsByTrack.get(t.id);
+    const soloSafe = soloSafeByTrack.get(t.id);
+    if (
+      !nextDev &&
+      !nextBusRaw &&
+      !nextMix &&
+      !nextSp &&
+      vcaIdx === undefined &&
+      !extraSends &&
+      soloSafe === undefined
+    ) {
+      return t;
+    }
+    let mergedBus: Bus | undefined = nextBusRaw
+      ? { ...DEFAULT_BUS, ...(t.bus ?? {}), ...nextBusRaw }
+      : t.bus
+        ? { ...DEFAULT_BUS, ...t.bus }
+        : undefined;
+    if (vcaIdx !== undefined || extraSends || soloSafe !== undefined) {
+      const baseBus: Bus = mergedBus ?? { ...DEFAULT_BUS };
+      const existingSends = Array.isArray(baseBus.sends) ? [...baseBus.sends] : [];
+      const mergedSends = extraSends
+        ? [
+            ...existingSends.filter((s) => !extraSends.some((ns) => ns.auxIdx === s.auxIdx)),
+            ...extraSends,
+          ]
+        : existingSends;
+      mergedBus = {
+        ...baseBus,
+        ...(vcaIdx !== undefined ? { vcaIndex: vcaIdx } : {}),
+        ...(soloSafe !== undefined ? { soloSafe } : {}),
+        ...(extraSends ? { sends: mergedSends } : {}),
+      };
+    }
+    return {
+      ...t,
+      ...(nextDev ? { devices: nextDev } : {}),
+      ...(mergedBus ? { bus: mergedBus } : {}),
+      ...(nextMix
+        ? {
+            volume: nextMix.volume,
+            pan: nextMix.pan,
+            muted: nextMix.muted,
+            solo: nextMix.solo,
+            mixer: { ...(t.mixer ?? {}), ...nextMix },
+          }
+        : {}),
+      ...(nextSp ? { spatial: nextSp } : {}),
+    };
+  });
+
+  const nextAuxReturns: AuxReturns = structuredClone(state.auxReturns);
+  for (const aux of computed.auxUpdates) {
+    if (aux.returnId === 'a' || aux.returnId === 'b') {
+      const ch = nextAuxReturns[aux.returnId];
+      if (aux.returnGainDb !== undefined) ch.gainDb = aux.returnGainDb;
+      if (aux.soloSafe !== undefined) ch.soloSafe = aux.soloSafe;
+    }
+  }
+
+  const nextVcaGroups: VcaStrip[] = structuredClone(state.vcaGroups ?? []);
+  for (const vca of computed.vcaUpdates) {
+    const existing = nextVcaGroups.find((g) => g.index === vca.vcaIdx);
+    if (existing) {
+      if (vca.gain !== undefined) existing.gain = vca.gain;
+      if (vca.muted !== undefined) existing.muted = vca.muted;
+    } else {
+      nextVcaGroups.push({
+        index: vca.vcaIdx,
+        name: `VCA ${vca.vcaIdx + 1}`,
+        gain: vca.gain ?? 1,
+        muted: vca.muted ?? false,
+      });
+    }
+  }
+
+  const mergedLanes: AutomationLane[] = [
+    ...state.automationLanes.filter(
+      (existing) =>
+        !computed.automationLanes.some(
+          (nl) => nl.trackId === existing.trackId && nl.param === existing.param,
+        ),
+    ),
+    ...computed.automationLanes,
+  ];
+
+  const nextControlRoom: ControlRoomState | undefined = computed.controlRoom
+    ? { ...state.controlRoom, ...computed.controlRoom }
+    : state.controlRoom;
+
+  return {
+    tracks: nextTracks,
+    takes: state.takes,
+    duration: state.duration,
+    bpm: computed.primaryBpm ?? state.bpm,
+    timeSignature: state.timeSignature,
+    originals: state.originals,
+    sectionEdits: state.sectionEdits,
+    selectedTrackId: state.selectedTrackId,
+    automationLanes: mergedLanes,
+    modRoutes: state.modRoutes,
+    auxReturns: nextAuxReturns,
+    auxBuses: nextAuxBuses,
+    tempoMap: computed.tempoNodes.length > 0 ? computed.tempoNodes : state.tempoMap,
+    meterMap: state.meterMap,
+    markers: state.markers,
+    vcaGroups: nextVcaGroups,
+    modMacros: state.modMacros,
+    modSources: state.modSources,
+    globalModRoutes: state.globalModRoutes,
+    abCompareOriginal: false,
+    metronomeEnabled: false,
+    dimSolo: computed.dimSolo ?? state.dimSolo,
+    monoMaster: computed.monoMaster ?? state.monoMaster,
+    controlRoom: nextControlRoom,
+  };
+}
+
+/**
+ * Renders a short (<= 4 s, <= 3.6 MB) RIFF WAV preview of the staged "B" mix for Stage-2 acoustic audit.
+ */
+export async function renderAuditPreviewWavBase64(
+  planRange?: { startSec: number; endSec: number },
+  operations: readonly StagedOp[] = [],
+): Promise<string | null> {
+  const state = useDawStore.getState();
+  const stateOverride = buildAuditStateOverride(state, operations);
+  const totalDur = Math.max(1, stateOverride.duration || 30);
+  const startSec = clamp(
+    planRange?.startSec ?? state.selection?.start ?? dspHost.getPlayhead() ?? 0,
+    0,
+    Math.max(0, totalDur - 1),
+  );
+  const endSec = clamp(
+    planRange?.endSec ?? state.selection?.end ?? startSec + 4.0,
+    startSec + 0.75,
+    Math.min(totalDur, startSec + 4.5),
+  );
+
+  const hasSeparatedStems = stateOverride.tracks.some(
+    (t) =>
+      t.id !== 'master' &&
+      t.mounted !== false &&
+      !(t.muted || t.mixer?.muted) &&
+      (t.type === 'stem' || Boolean(t.stemType)),
+  );
+
+  const audibleTrackIds = stateOverride.tracks
+    .filter((t) => {
+      if (t.mounted === false || t.muted || t.mixer?.muted) return false;
+      if (t.id === 'master' && hasSeparatedStems) return false;
+      const isInstrumentOrBus =
+        t.type === 'pianoroll' ||
+        t.type === 'sequencer' ||
+        t.type === 'strudel' ||
+        t.type === 'aux' ||
+        t.type === 'bus' ||
+        t.kind === 'bus' ||
+        Boolean(t.instrumentKind) ||
+        (t.samplerZones?.length ?? 0) > 0 ||
+        (t.pianoRollNotes?.length ?? 0) > 0 ||
+        (t.midiNotes?.length ?? 0) > 0 ||
+        (t.sequencerVoices?.length ?? 0) > 0 ||
+        (t.drumPattern?.length ?? 0) > 0 ||
+        Boolean(t.strudelCode || t.patternCode) ||
+        Boolean(
+          t.devices?.some(
+            (d) => d.enabled && !d.bypassed && (d.kind === 'drums' || d.kind === 'sampler' || d.kind === 'wclap'),
+          ),
+        );
+      return t.clips.length > 0 || isInstrumentOrBus;
+    })
+    .map((t) => t.id);
+
+  if (audibleTrackIds.length === 0) return null;
+
+  try {
+    const wavBlob = await dawEngine.render(audibleTrackIds, endSec, false, startSec, {
+      stateOverride,
+    });
+    const bytes = new Uint8Array(await wavBlob.arrayBuffer());
+    if (bytes.byteLength < 44 || bytes.byteLength > MAX_AUDIT_WAV_BYTES) {
+      console.warn(
+        '[assistant] Rendered audit preview out of bounds, skipping acoustic check:',
+        bytes.byteLength,
+      );
+      return null;
+    }
+    return uint8ToBase64(bytes);
+  } catch (err) {
+    console.warn('[assistant] Direct render preview failed, skipping acoustic check:', err);
+    return null;
+  }
+}
+
+/**
+ * Triggers the non-blocking Stage-2 psychoacoustic audit (`POST /api/editor/assistant/audit`).
+ * Included in the Stage-1 turn's credits (consumes single-use `turnId`, zero extra charge).
+ */
+export async function requestAssistantAudit(
+  params: {
+    turnId: string;
+    songId?: string;
+    previewAudioB64: string;
+    plan: StagedPlan;
+    operations: readonly StagedOp[];
+  },
+  signal?: AbortSignal,
+): Promise<AuditResult> {
+  const res = await api.fetch('/api/editor/assistant/audit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      turnId: params.turnId,
+      ...(params.songId ? { songId: params.songId } : {}),
+      previewAudioB64: params.previewAudioB64,
+      plan: {
+        id: params.plan.id,
+        title: params.plan.title.slice(0, 128),
+        summary: params.plan.rationale.slice(0, 1000),
+        rationale: params.plan.rationale.slice(0, 1000),
+        operations: params.operations.slice(0, 16).map(sanitizeOperationForApi),
+      },
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  const data = (await res.json().catch((err) => {
+    console.warn('[assistant] Failed to parse acoustic check response JSON:', err);
+    return {};
+  })) as Partial<AuditResult> & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Acoustic check unavailable');
+  }
+  return data as AuditResult;
+}
+
 function buildTelemetryPayload() {
   const state = useDawStore.getState();
   const tele = dspHost.getTelemetry();
