@@ -428,3 +428,126 @@ export async function executeSpectralSurgery(params: {
     ...(opfsKey ? { opfsKey } : {}),
   };
 }
+
+const warpedClipCache = new Map<string, { url: string; buffer: AudioBuffer; opfsKey?: string }>();
+const MAX_WARPED_CLIP_CACHE = 16;
+
+/**
+ * Builds non-destructive tempo-following `WarpMarker[]` mapping the clip's original source
+ * span from `detectedBpm` to `targetBpm`. Idempotent across repeated auto-warp runs because
+ * the underlying clip source audio (`url`/`buffer`/`opfsKey`) is never overwritten.
+ */
+export function buildAutoWarpMarkers(
+  clip: Pick<DAWClip, 'startTime' | 'offset' | 'duration' | 'warpMarkers'>,
+  sourceDurationSec: number,
+  detectedBpm: number,
+  targetBpm: number,
+  beatsSec: readonly number[] = [],
+): { markers: WarpMarker[]; warpedDurationSec: number; timeRatio: number } {
+  const safeSrcDur = Math.max(0.05, Number.isFinite(sourceDurationSec) ? sourceDurationSec : 0.05);
+  const safeDetected = Number.isFinite(detectedBpm) && detectedBpm > 0 ? detectedBpm : 120;
+  const safeTarget = Number.isFinite(targetBpm) && targetBpm > 0 ? targetBpm : safeDetected;
+  const timeRatio = Math.max(0.25, Math.min(4.0, safeDetected / safeTarget));
+  const clipStart = Number.isFinite(clip.startTime) ? clip.startTime : 0;
+  const clipOffset = Math.max(
+    0,
+    Math.min(safeSrcDur - 0.01, Number.isFinite(clip.offset) ? clip.offset : 0),
+  );
+
+  // Preserve the original source span on repeated runs via the furthest existing marker's sourceSec
+  const existingMaxSource =
+    clip.warpMarkers && clip.warpMarkers.length > 0
+      ? Math.max(...clip.warpMarkers.map((m) => m.sourceSec))
+      : null;
+  const sourceEnd =
+    existingMaxSource !== null && existingMaxSource > clipOffset + 0.01
+      ? Math.min(safeSrcDur, existingMaxSource)
+      : Math.min(safeSrcDur, clipOffset + Math.max(0.05, clip.duration || safeSrcDur - clipOffset));
+  const sourceSpan = Math.max(0.05, sourceEnd - clipOffset);
+  const warpedDurationSec = Number((sourceSpan * timeRatio).toFixed(4));
+
+  const sourcePoints: number[] = [clipOffset];
+  for (const beat of beatsSec) {
+    if (
+      Number.isFinite(beat) &&
+      beat > clipOffset + 0.01 &&
+      beat < sourceEnd - 0.01 &&
+      sourcePoints.length < 63
+    ) {
+      sourcePoints.push(beat);
+    }
+  }
+  sourcePoints.push(sourceEnd);
+
+  const markers: WarpMarker[] = sourcePoints.map((srcSec, idx) => {
+    const localSrc = srcSec - clipOffset;
+    const timelineSec = clipStart + localSrc * timeRatio;
+    return {
+      id: `aw-${idx}-${Math.round(srcSec * 1000)}`,
+      sourceSec: Number(srcSec.toFixed(4)),
+      timelineSec: Number(timelineSec.toFixed(4)),
+    };
+  });
+
+  return { markers, warpedDurationSec, timeRatio };
+}
+
+/**
+ * Renders and caches stretched/warped PCM off-thread (`elastic`, `sliced`, `granular`)
+ * into an immutable derived cache entry without ever overwriting the original clip's
+ * `url`, `buffer`, `opfsKey`, or live resident engine source buffer.
+ */
+export async function renderWarpedClipCache(
+  trackId: string,
+  clip: DAWClip,
+  mode: WarpMode = 'elastic',
+): Promise<{ url: string; buffer: AudioBuffer; opfsKey?: string } | null> {
+  const markers = clip.warpMarkers ?? [];
+  if (markers.length === 0) return null;
+  const buf = await resolveClipAudioBuffer(trackId, clip);
+  if (!buf || buf.length === 0) return null;
+
+  const sourceId = clip.opfsKey || clip.url || clip.id;
+  const sig = `${trackId}:${clip.id}:${sourceId}:${mode}:${markers
+    .map((m) => `${m.timelineSec.toFixed(3)}:${m.sourceSec.toFixed(3)}`)
+    .join(',')}`;
+  const hit = warpedClipCache.get(sig);
+  if (hit) return hit;
+
+  const localMarkers = markers.map((m) => ({
+    id: m.id,
+    sourceSec: Math.max(0, m.sourceSec - (clip.offset || 0)),
+    timelineSec: Math.max(0, m.timelineSec - (clip.startTime || 0)),
+  }));
+
+  const stretched =
+    localMarkers.length >= 1
+      ? await warpAudioBuffer(buf, localMarkers, {
+          mode,
+          targetDurationSec: clip.duration || buf.duration,
+        })
+      : await stretchAudioBuffer(buf, { timeRatio: 1, mode });
+
+  const sr = stretched.sampleRate || buf.sampleRate || 48000;
+  const ch0 = stretched.getChannelData(0);
+  const ch1 = stretched.numberOfChannels > 1 ? stretched.getChannelData(1) : ch0;
+  const wavBlob = dawEngine.encodeWavBlob([ch0, ch1], sr, stretched.length, false);
+  const derivedUrl =
+    typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+      ? URL.createObjectURL(wavBlob)
+      : '';
+  if (derivedUrl) {
+    trackSpectralBlobUrl(derivedUrl);
+  }
+  const opfsKey = await persistWavBlobToOpfs('warp', trackId, clip.id, wavBlob);
+
+  const entry = { url: derivedUrl, buffer: stretched, ...(opfsKey ? { opfsKey } : {}) };
+  warpedClipCache.delete(sig);
+  while (warpedClipCache.size >= MAX_WARPED_CLIP_CACHE) {
+    const oldest = warpedClipCache.keys().next().value;
+    if (oldest !== undefined) warpedClipCache.delete(oldest);
+    else break;
+  }
+  warpedClipCache.set(sig, entry);
+  return entry;
+}
