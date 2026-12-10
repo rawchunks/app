@@ -1333,16 +1333,16 @@ export interface JobsOptions {
   task: Task;
   selectedQuality: string;
   prompt: string;
-  parameters: Record<string, string | number | string[]>;
+  parameters: Record<string, any>;
   stemType: string;
   remixStrength: number;
-  remixMode: 'style' | 'preserve';
+  remixMode: RemixMode;
   editMode: 'conservative' | 'balanced' | 'aggressive';
   editStrength: number;
   instrument: string;
   targetDuration: number;
   selectedTrackId: string;
-  loadSongData: (opts?: { hydrateWip?: boolean }) => Promise<void>;
+  loadSongData: (opts?: { hydrateWip?: boolean; force?: boolean }) => Promise<void>;
   onClearTaskPrompt: (submittedTask: Task) => void;
 }
 
@@ -1368,7 +1368,7 @@ export function useJobs({
   loadSongData,
   onClearTaskPrompt,
 }: JobsOptions) {
-  const { refreshSession, refreshCredits } = useSession();
+  const { refreshSession, refreshCredits, activeSource, credits, creditsEnabled, hasStreamBudget } = useSession();
   const operations = useDawStore((s) => s.operations);
   const activeOps = operations.filter(
     (op) => op.status === 'submitting' || op.status === 'pending' || op.status === 'processing',
@@ -1386,45 +1386,136 @@ export function useJobs({
     streamControllersRef.current.clear();
   }, [pollTimersRef]);
 
+  const handleCancelJob = useCallback(
+    async (taskId?: string) => {
+      const currentOps = useDawStore
+        .getState()
+        .operations.filter(
+          (op) => op.status === 'submitting' || op.status === 'pending' || op.status === 'processing',
+        );
+      const targets = taskId ? currentOps.filter((op) => op.id === taskId) : currentOps;
+      if (targets.length === 0) return;
+
+      const cancelIds = new Set(targets.map((op) => op.id));
+      for (const id of cancelIds) {
+        const timer = pollTimersRef.current.get(id);
+        if (timer) {
+          clearTimeout(timer);
+          pollTimersRef.current.delete(id);
+        }
+        const ctrl = streamControllersRef.current.get(id);
+        if (ctrl) {
+          ctrl.abort();
+          streamControllersRef.current.delete(id);
+        }
+      }
+
+      useDawStore.setState((state) => ({
+        operations: state.operations.filter((item) => !cancelIds.has(item.id)),
+      }));
+      setProgress(undefined);
+
+      await Promise.allSettled(
+        targets
+          .filter((op) => op.status !== 'submitting')
+          .map((op) => editingClient.cancel(op.id)),
+      );
+      toast.info(targets.length > 1 ? 'Cancelled active tasks' : 'Cancelled task');
+    },
+    [pollTimersRef],
+  );
+
   const showResult = useCallback(
-    async (data: { take?: Take; stems?: any[] }) => {
+    async (data: { take?: Take; takes?: Take[]; stems?: any[]; midiOnsets?: DrumMidiOnset[] }) => {
       const store = useDawStore.getState();
-      if (data.take) {
-        const outDur = Number(data.take.provenance?.outputDuration);
-        if (Number.isFinite(outDur) && outDur > store.duration) {
+      const returnedTakes = collectReturnedTakes(data);
+      for (const tk of returnedTakes) {
+        const outDur = Number(tk.provenance?.outputDuration);
+        if (Number.isFinite(outDur) && outDur > useDawStore.getState().duration) {
           store.setDuration(outDur);
         }
-        store.upsertTake(data.take);
+        store.upsertTake(tk);
       }
       if (Array.isArray(data.stems) && data.stems.length > 0) {
         useDawStore.getState().syncStems(data.stems);
       }
-      if (data.take) {
-        if (isFullSongRemixTake(data.take)) {
+      const midiOnsets = extractMidiOnsetsFromResult(data);
+      const drumMidiTrack =
+        midiOnsets.length > 0 ? syncDrumMidiTrackFromOnsets(midiOnsets, useDawStore.getState().bpm || 120) : null;
+
+      const primaryTake = returnedTakes[0];
+      if (primaryTake) {
+        const extraSuffix = returnedTakes.length > 1 ? ` (${returnedTakes.length} takes)` : '';
+        const { isVoiceSwap: isSwap, spacePreset } = extractTakeVoiceSwapMeta(primaryTake);
+        const dur = useDawStore.getState().duration;
+        if (isFullSongTake(primaryTake)) {
           useDawStore.getState().setSelectedTrackId('master');
-          toast.success('Remix ready');
-        } else if (isLayerTake(data.take)) {
-          const layerStemType = layerTrackName(data.take);
+          if (returnedTakes.length > 1) {
+            mountBatchTakesIntoLanes(returnedTakes, 'master', dur);
+          }
+          if (spacePreset) {
+            const st = useDawStore.getState();
+            const targetId = resolveVoiceTargetTrackId(st.tracks, 'master');
+            st.updateTrackSpatial(targetId, SPACE_PRESET_COORDS[spacePreset]);
+          }
+          toast.success(
+            (primaryTake.task === 'complete'
+              ? 'Accompaniment ready'
+              : isSwap
+                ? 'Voice swap ready'
+                : 'Remix ready') + extraSuffix,
+          );
+        } else if (isLayerTake(primaryTake)) {
+          const layerStemType = layerTrackName(primaryTake);
           const laneTrack = useDawStore.getState().tracks.find((t) => t.stemType === layerStemType);
-          useDawStore.getState().setSelectedTrackId(laneTrack?.id ?? 'master');
-          useDawStore.getState().setSelection(interval(data.take, useDawStore.getState().duration));
-          toast.success('Layer ready');
+          const targetLaneId = laneTrack?.id ?? 'master';
+          if (returnedTakes.length > 1) {
+            mountBatchTakesIntoLanes(returnedTakes, targetLaneId, dur);
+          }
+          useDawStore.getState().setSelectedTrackId(targetLaneId);
+          useDawStore.getState().setSelection(interval(primaryTake, dur));
+          toast.success(`Layer ready${extraSuffix}`);
         } else {
           const currentState = useDawStore.getState();
-          const isAlreadyMounted = currentState.tracks.some(
-            (t) => t.id === data.take!.id && t.activeTakeId === data.take!.id,
-          );
-          if (!isAlreadyMounted) {
-            await currentState.toggleTake(data.take.id);
+          const resolvedTargetId = source(primaryTake, currentState.tracks) || 'master';
+          const targetTrack = currentState.tracks.find((t) => t.id === resolvedTargetId);
+          if (targetTrack) {
+            mountBatchTakesIntoLanes(returnedTakes, targetTrack.id, dur, { allowSingle: true });
+            const mountedTrack = useDawStore.getState().tracks.find((t) => t.id === targetTrack.id);
+            if (mountedTrack) {
+              for (const tk of returnedTakes) {
+                const tkClips = mountedTrack.clips.filter((c) => c.takeLaneId === `take-lane-${tk.id}`);
+                for (const clip of tkClips) {
+                  if (clip.url) {
+                    void dawEngine
+                      .loadClip(targetTrack.id, clip.id, clip.url, clip.startTime, clip.offset || 0, clip.duration)
+                      .catch((loadErr) => {
+                        console.warn('[jobs] Failed to preload repainted take clip:', loadErr);
+                      });
+                  }
+                }
+              }
+            }
+            useDawStore.getState().setSelectedTrackId(targetTrack.id);
+          } else {
+            const isAlreadyMounted = currentState.tracks.some(
+              (t) => t.id === primaryTake.id && t.activeTakeId === primaryTake.id,
+            );
+            if (!isAlreadyMounted) {
+              await currentState.toggleTake(primaryTake.id);
+            }
+            mountBatchTakesIntoLanes(returnedTakes, primaryTake.id, dur, { allowSingle: true });
+            useDawStore.getState().setSelectedTrackId(primaryTake.id);
           }
-          useDawStore.getState().setSelectedTrackId(data.take.id);
-          useDawStore.getState().setSelection(interval(data.take, useDawStore.getState().duration));
-          toast.success('Section ready');
+          useDawStore.getState().setSelection(interval(primaryTake, dur));
+          toast.success(returnedTakes.length > 1 ? `${returnedTakes.length} takes ready` : 'Section ready');
         }
+      } else if (drumMidiTrack) {
+        toast.success('Drum Kit Split ready (MIDI hits synced)');
       } else {
         toast.success('Tracks ready');
       }
-      void loadSongData({ hydrateWip: false });
+      void loadSongData({ hydrateWip: false, force: true });
     },
     [loadSongData],
   );
@@ -1484,7 +1575,7 @@ export function useJobs({
           if (scope !== scopeRef.current || controller.signal.aborted) return;
           settled = true;
           streamControllersRef.current.delete(job.taskId);
-          const message = error instanceof Error ? error.message : 'Failed to check audio status';
+          const message = sanitizeUiError(error, 'Failed to check audio status');
           useDawStore.setState((state) => ({
             operations: state.operations.filter((item) => item.id !== job.taskId),
           }));
@@ -1494,8 +1585,12 @@ export function useJobs({
             streamControllersRef.current.delete(job.taskId);
           }
           if (settled) {
-            void refreshSession().catch(() => {});
-            void refreshCredits().catch(() => {});
+            void refreshSession().catch((err) => {
+              console.warn('[jobs] Failed to refresh session after job settle:', err);
+            });
+            void refreshCredits().catch((err) => {
+              console.warn('[jobs] Failed to refresh credits after job settle:', err);
+            });
           }
         }
       })();
@@ -1516,58 +1611,123 @@ export function useJobs({
     }
   }, [song.id, readAddress]);
 
-  const handleIsolateStems = useCallback(async () => {
-    if (isSeparating) return;
-    if (!addressRef.current) {
-      if (!(await openGate({ steps: ['login'] }))) return;
-    }
-    const activeAddress = addressRef.current;
-    if (!activeAddress) return;
-    setProgress(undefined);
-    const operation = crypto.randomUUID();
-    const scope = scopeRef.current;
-    useDawStore.setState((state) => ({
-      operations: [...state.operations, { id: operation, task: 'extract', status: 'submitting', isolate: true }],
-    }));
-
-    try {
-      const res = await isolateStems(song.id, activeAddress, 'all');
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to separate stems');
-      }
-      const data = await res.json();
-      if (scope !== scopeRef.current) return;
-
-      useDawStore.setState((state) => ({
-        operations: state.operations.map((item) =>
-          item.id === operation ? { ...item, id: data.taskId ?? operation, status: data.status } : item,
-        ),
-      }));
-      if (data.status === 'ready') {
-        setProgress(100);
-        if (Array.isArray(data.stems) && data.stems.length > 0) {
-          useDawStore.getState().syncStems(data.stems);
+  const handleIsolateStems = useCallback(
+    async (isolateOpts?: IsolateStemsOptions) => {
+      const run = async (retry: boolean): Promise<void> => {
+        if (!retry && isSeparating) return;
+        const wasLoggedIn = Boolean(addressRef.current);
+        if (
+          !retry &&
+          !(await openGate({
+            steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'],
+            action: 'studio',
+          }))
+        ) {
+          return;
         }
-        void loadSongData();
+        const activeAddress = addressRef.current;
+        if (!activeAddress) return;
+        setProgress(undefined);
+        const operation = crypto.randomUUID();
+        const scope = scopeRef.current;
         useDawStore.setState((state) => ({
-          operations: state.operations.filter((item) => item.id !== (data.taskId ?? operation)),
+          operations: [...state.operations, { id: operation, task: 'extract', status: 'submitting', isolate: true }],
         }));
-        toast.success('Tracks separated');
-        return;
-      }
-      toast.success('Separating tracks...');
-      if (data.taskId) {
-        pollTask({ taskId: data.taskId, task: data.task, stemId: data.stemId }, activeAddress);
-      }
-    } catch (err: unknown) {
-      if (scope !== scopeRef.current) return;
-      useDawStore.setState((state) => ({
-        operations: state.operations.filter((item) => item.id !== operation),
-      }));
-      toast.error(err instanceof Error ? err.message : 'Stem isolation failed');
-    }
-  }, [isSeparating, addressRef, scopeRef, song.id, loadSongData, pollTask]);
+
+        try {
+          const hasPhase6Opts = Boolean(
+            isolateOpts?.separatorMode ||
+              isolateOpts?.mimoPasses !== undefined ||
+              isolateOpts?.srcAudioUrl,
+          );
+          const res = hasPhase6Opts
+            ? await submitEdit(
+                '/api/editing/isolate',
+                buildIsolatePayload(song.id, activeAddress, isolateOpts),
+                activeAddress,
+              )
+            : await isolateStems(song.id, activeAddress, normalizeExtractStemTarget(isolateOpts?.stemType));
+          if (!res.ok) {
+            if (res.status === 402) {
+              useDawStore.setState((state) => ({
+                operations: state.operations.filter((item) => item.id !== operation),
+              }));
+              if (
+                !retry &&
+                (await openGate({
+                  steps: ['terms', 'funding'],
+                  action: 'studio',
+                  reason: 'Out of credits. Add credits to continue.',
+                  force: true,
+                }))
+              ) {
+                return run(true);
+              }
+              return;
+            }
+            const err = await res.json().catch((parseErr) => {
+              console.warn('[jobs] Failed to parse stem separation error JSON:', parseErr);
+              return {};
+            });
+            throw new Error(sanitizeUiError((err as { error?: string }).error, 'Failed to separate stems'));
+          }
+          const data = await res.json();
+          if (scope !== scopeRef.current) return;
+
+          useDawStore.setState((state) => ({
+            operations: state.operations.map((item) =>
+              item.id === operation ? { ...item, id: data.taskId ?? operation, status: data.status } : item,
+            ),
+          }));
+          if (data.status === 'ready') {
+            setProgress(100);
+            if (Array.isArray(data.stems) && data.stems.length > 0) {
+              useDawStore.getState().syncStems(data.stems);
+            }
+            const onsets = extractMidiOnsetsFromResult(data);
+            const drumMidi =
+              onsets.length > 0 ? syncDrumMidiTrackFromOnsets(onsets, useDawStore.getState().bpm || 120) : null;
+            void loadSongData({ force: true });
+            void refreshSession();
+            void refreshCredits();
+            useDawStore.setState((state) => ({
+              operations: state.operations.filter((item) => item.id !== (data.taskId ?? operation)),
+            }));
+            toast.success(
+              drumMidi
+                ? 'Drum Kit Split ready (MIDI hits synced)'
+                : isolateOpts?.separatorMode === '6stem'
+                  ? '6-Stem Split ready'
+                  : isolateOpts?.separatorMode === 'dereverb'
+                    ? 'De-Reverb split ready'
+                    : isolateOpts?.separatorMode === 'debleed'
+                      ? 'De-Bleed split ready'
+                      : 'Tracks separated',
+            );
+            return;
+          }
+          toast.success(
+            isolateOpts?.separatorMode === 'drum_kit'
+              ? 'Splitting drum kit...'
+              : isolateOpts?.separatorMode === '6stem'
+                ? 'Running 6-Stem Split...'
+                : 'Separating tracks...',
+          );
+          if (data.taskId) {
+            pollTask({ taskId: data.taskId, task: data.task, stemId: data.stemId }, activeAddress);
+          }
+        } catch (err: unknown) {
+          if (scope !== scopeRef.current) return;
+          useDawStore.setState((state) => ({
+            operations: state.operations.filter((item) => item.id !== operation),
+          }));
+          toast.error(sanitizeUiError(err, 'Stem isolation failed'));
+        }
+      };
+      return run(false);
+    },
+    [isSeparating, addressRef, scopeRef, song.id, loadSongData, pollTask, refreshSession, refreshCredits],
+  );
 
   const handleApplyEdit = useCallback(
     async (retry = false): Promise<void> => {
@@ -1577,6 +1737,26 @@ export function useJobs({
       }
       const activeAddress = addressRef.current;
       if (!activeAddress) return;
+
+      // Dynamic credit pre-check before uploading composite audio or dispatching multi-take batches
+      const requiredCredits = estimateRequiredCredits(editing, task, parameters, selectedQuality);
+      if (
+        !retry &&
+        creditsEnabled &&
+        activeSource === 'promo' &&
+        !hasStreamBudget &&
+        requiredCredits !== null &&
+        !hasSufficientCreditsForJob(credits?.availableAtomics, requiredCredits)
+      ) {
+        const funded = await openGate({
+          steps: ['terms', 'funding'],
+          action: 'studio',
+          reason: `Requires ${requiredCredits} credits`,
+          force: true,
+        });
+        if (!funded) return;
+        return handleApplyEdit(true);
+      }
 
       setProgress(undefined);
       const submittedTask = task;
@@ -1588,11 +1768,12 @@ export function useJobs({
 
       try {
         const taskConfig = editing?.tasks.find((item) => item.id === task);
-        const resolvedQuality = taskConfig?.modes.length
-          ? taskConfig.modes.includes(selectedQuality)
-            ? selectedQuality
-            : taskConfig.modes[0]
-          : selectedQuality || undefined;
+        const resolvedQuality = resolveJobModelQuality(
+          task,
+          parameters.qualityTier,
+          selectedQuality,
+          taskConfig?.modes,
+        );
 
         if (!editing || (task !== 'extract' && !resolvedQuality)) {
           throw new Error('Music options are unavailable');
@@ -1602,6 +1783,21 @@ export function useJobs({
         const { tracks, takes, duration, bpm, bpmSource, selection, legoContextTrackIds } = st;
         const lyrics = st.lyrics ?? '';
         const vocalLanguage = st.vocalLanguage;
+
+        // Validate ALL inputs BEFORE any composite rendering or upload work
+        const voiceParams = resolveVoiceParams(parameters);
+        const isVoiceSwap = task === 'remix' && remixMode === 'voice';
+        if (task === 'edit' && !selection) throw new Error('Select a section to edit');
+        if (task === 'lego' && !instrument.trim()) throw new Error('Enter the instrument to add');
+        if (task === 'lego' && !prompt.trim()) throw new Error('Describe the new part');
+        if (task === 'complete' && !prompt.trim()) throw new Error('Describe the accompaniment');
+        const swapError = validateVoiceSwapSelection(task, remixMode, voiceParams);
+        if (swapError) {
+          throw new Error(swapError);
+        }
+        if (task === 'remix' && !isVoiceSwap && !prompt.trim()) {
+          throw new Error('Describe the remix style');
+        }
 
         const baseTake = takes.find((t) => t.task === 'text2music') ?? takes.find((t) => t.is_active);
         const seenContext = new Set<string>();
@@ -1636,9 +1832,9 @@ export function useJobs({
           typeof parameters.timeSignature === 'string' && parameters.timeSignature.trim()
             ? parameters.timeSignature.trim()
             : undefined;
-        const baseVoice = (baseTake?.provenance?.parameters as Record<string, any> | undefined)?.voice;
 
         const resolvedStemId = (() => {
+          if (task === 'extract') return undefined;
           const candidate = takes.find((take) => take.id === selectedTrackId);
           const id = candidate ? source(candidate, tracks) : selectedTrackId;
           if (!id) throw new Error('The source lane is unavailable');
@@ -1646,9 +1842,16 @@ export function useJobs({
         })();
 
         let endpoint = '/api/editing/edit';
-        const flowEditNMax = Number(parameters.flowEditNMax);
-        const retakeVariance = Number(parameters.retakeVariance);
-        const batchSize = Number(parameters.batchSize);
+        const attachVoice = taskSupportsVoice(task, instrument) && Boolean(voiceParams.voiceId);
+        const phase6GenFields = buildPhase6GenerativeFields(parameters, {
+          globalCaption,
+          lyrics,
+          legoContextTrackIds,
+          songScoreSections: st.songScore?.sections,
+          tracks,
+          bpm: activeBpm ?? bpm,
+        });
+        const mimoPasses = normalizeMimoPasses(parameters.mimoPasses);
         let payload: Record<string, any> = {
           songId: song.id,
           stemId: resolvedStemId,
@@ -1662,32 +1865,13 @@ export function useJobs({
           ...(typeof parameters.qualityTier === 'string' && parameters.qualityTier
             ? { qualityTier: parameters.qualityTier }
             : {}),
-          ...(typeof parameters.separatorModel === 'string' && parameters.separatorModel
-            ? { separatorModel: parameters.separatorModel }
-            : {}),
           ...(typeof parameters.separatorMode === 'string' && parameters.separatorMode
             ? { separatorMode: parameters.separatorMode }
             : {}),
-          ...(Number.isFinite(batchSize) && batchSize >= 1 && batchSize <= 4
-            ? { batchSize: Math.round(batchSize) }
-            : {}),
-          ...(Number.isFinite(flowEditNMax) && flowEditNMax > 0
-            ? { flowEditMorph: true, flowEditNMax }
-            : {}),
-          ...(Number.isFinite(retakeVariance) && retakeVariance >= 0
-            ? { retakeVariance }
-            : {}),
-          ...(baseVoice?.voiceId
-            ? {
-                voiceId: baseVoice.voiceId,
-                voiceMode: baseVoice.voiceMode,
-                voiceCoverStrength: baseVoice.voiceCoverStrength,
-                refAudioUrl: baseVoice.refAudioUrl,
-              }
-            : {}),
-          ...Object.fromEntries(
-            Object.entries(parameters).filter(([key]) => editing.parameters[key]?.tasks?.includes(task)),
-          ),
+          ...(mimoPasses !== undefined ? { mimoPasses } : {}),
+          ...phase6GenFields,
+          ...filterEditingParameters(parameters, editing.parameters, task),
+          ...(attachVoice ? buildVoiceSwapPayload(voiceParams, isVoiceSwap) : {}),
         };
         if (typeof payload.trackClasses === 'string') {
           payload.trackClasses = payload.trackClasses
@@ -1696,7 +1880,6 @@ export function useJobs({
             .filter(Boolean);
         }
 
-        if (task === 'edit' && !selection) throw new Error('Select a section to edit');
         const selectedTake = takes.find((take) => take.id === selectedTrackId);
         const sourceRegion = selection && selectedTake ? sourceInterval(selectedTake, tracks, selection) : selection;
         const start = sourceRegion?.start;
@@ -1706,7 +1889,9 @@ export function useJobs({
           .filter(
             (t) =>
               t.id === t.activeTakeId &&
+              !t.id.startsWith('paste-') &&
               !t.muted &&
+              !t.mixer?.muted &&
               takes.some(
                 (tk) =>
                   tk.id === t.id &&
@@ -1716,19 +1901,58 @@ export function useJobs({
           )
           .map((t) => t.id);
 
-        if (selectedTake && task !== 'lego') {
+        const localPasteIds = tracks
+          .filter(
+            (t) =>
+              t.id.startsWith('paste-') &&
+              t.mounted !== false &&
+              !t.muted &&
+              !t.mixer?.muted &&
+              t.clips.length > 0,
+          )
+          .map((t) => t.id);
+
+        const mountedOverlaySet = new Set(mountedOverlayIds);
+        const localInstrumentIds = tracks
+          .filter(
+            (t) =>
+              t.id !== 'master' &&
+              !t.id.startsWith('paste-') &&
+              !mountedOverlaySet.has(t.id) &&
+              t.mounted !== false &&
+              !t.muted &&
+              !t.mixer?.muted &&
+              ((t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel')
+                ? isTrackSynthModified(t)
+                : t.type === 'sample' && !t.activeTakeId && t.clips.length > 0),
+          )
+          .map((t) => t.id);
+
+        const localAudioDirty = hasUnmergedLocalAudioEdits(st, mountedOverlayIds);
+        const needsComposite =
+          mountedOverlayIds.length > 0 ||
+          localPasteIds.length > 0 ||
+          localInstrumentIds.length > 0 ||
+          st.originals.length > 0 ||
+          localAudioDirty;
+
+        if (selectedTake && task !== 'lego' && task !== 'extract') {
           payload.sourceTakeId = selectedTake.id;
           payload.srcAudioUrl = selectedTake.url;
-        } else if (!payload.stemId && task !== 'lego' && (mountedOverlayIds.length > 0 || st.originals.length > 0)) {
-          try {
-            const compositeAudio = await dawEngine.render(['master', ...mountedOverlayIds], duration, true);
-            const upload = await uploadWav(song.id, compositeAudio, 'master-composite.wav');
-            const uploaded = await upload.json();
-            if (upload.ok && uploaded.url) {
-              payload.srcAudioUrl = uploaded.url;
-            }
-          } catch (err) {
-            throw new Error(err instanceof Error ? err.message : 'Failed to render track audio');
+        } else if (!payload.stemId && task !== 'lego' && needsComposite) {
+          if (!localAudioDirty) {
+            const mutedRanges = mergeIntervals(st.originals);
+            payload.composition = {
+              ...(mountedOverlayIds.length > 0 ? { overlayTakeIds: mountedOverlayIds } : {}),
+              ...(mutedRanges.length > 0 ? { mutedRanges } : {}),
+            };
+          } else {
+            payload.srcAudioUrl = await renderAndUploadLosslessFlac(
+              song.id,
+              ['master', ...mountedOverlayIds, ...localPasteIds, ...localInstrumentIds],
+              duration,
+              'master-composite.flac',
+            );
           }
         }
 
@@ -1746,24 +1970,27 @@ export function useJobs({
               typeof parameters.editCrossfadeSec === 'number' ? parameters.editCrossfadeSec : undefined,
           };
         } else if (task === 'lego') {
-          if (!instrument.trim()) throw new Error('Enter the instrument to add');
-          if (!prompt.trim()) throw new Error('Describe the new part');
           const replacementOverlayIds = mountedOverlayIds.filter((id) => {
             const tk = takes.find((t) => t.id === id);
             return tk && tk.task !== 'lego';
           });
-          const effectiveLegoIds = legoContextTrackIds.includes('master')
-            ? Array.from(new Set([...legoContextTrackIds, ...replacementOverlayIds]))
-            : legoContextTrackIds;
+          const activeContextIds =
+            Array.isArray(parameters.legoContextTrackIds) && parameters.legoContextTrackIds.length > 0
+              ? parameters.legoContextTrackIds.map((id: unknown) => String(id).trim()).filter(Boolean)
+              : legoContextTrackIds;
+          const effectiveLegoIds = activeContextIds.includes('master')
+            ? Array.from(new Set([...activeContextIds, ...replacementOverlayIds]))
+            : activeContextIds;
           const useDefaultMaster =
             effectiveLegoIds.length === 1 && effectiveLegoIds[0] === 'master' && st.originals.length === 0;
           let legoSrcUrl: string | undefined;
           if (!useDefaultMaster) {
-            const audio = await dawEngine.render(effectiveLegoIds, duration, true);
-            const upload = await uploadWav(song.id, audio, 'reference.wav');
-            const uploaded = await upload.json();
-            if (!upload.ok || !uploaded.url) throw new Error(uploaded.error || 'Could not save reference audio');
-            legoSrcUrl = uploaded.url;
+            legoSrcUrl = await renderAndUploadLosslessFlac(
+              song.id,
+              effectiveLegoIds,
+              duration,
+              'reference.flac',
+            );
           }
           const isVocalInstrument = instrument.trim() === 'vocals' || instrument.trim() === 'backing_vocals';
           endpoint = '/api/editing/layer';
@@ -1779,11 +2006,12 @@ export function useJobs({
             start,
             end,
             audioDuration: duration,
-            legoContextTrackIds,
+            legoContextTrackIds: activeContextIds,
           };
         } else if (task === 'complete') {
-          if (!prompt.trim()) throw new Error('Describe the accompaniment');
           const defaultCompleteClasses = editing.completePresets?.[0]?.trackClasses;
+          const sourceDuration = typeof song.duration === 'number' && song.duration > 0 ? song.duration : 0;
+          const isExplicitlyExtended = Boolean(sourceDuration > 0 && duration > sourceDuration + 0.5);
           endpoint = '/api/editing/accompany';
           payload = {
             ...payload,
@@ -1793,9 +2021,7 @@ export function useJobs({
               Array.isArray(payload.trackClasses) && payload.trackClasses.length > 0
                 ? payload.trackClasses
                 : defaultCompleteClasses,
-            start,
-            end,
-            audioDuration: duration,
+            ...(isExplicitlyExtended ? { audioDuration: duration } : {}),
           };
         } else if (task === 'extend') {
           endpoint = '/api/editing/extend';
@@ -1808,11 +2034,10 @@ export function useJobs({
             audioDuration: targetDuration,
           };
         } else if (task === 'remix') {
-          if (!prompt.trim()) throw new Error('Describe the remix style');
           endpoint = '/api/editing/remix';
           payload = {
             ...payload,
-            prompt: prompt.trim(),
+            prompt: isVoiceSwap ? (prompt.trim() || undefined) : prompt.trim(),
             lyrics: lyrics.trim() ? lyrics : undefined,
             start,
             end,
@@ -1820,12 +2045,22 @@ export function useJobs({
             remixMode,
           };
         } else if (task === 'extract') {
-          const normalizedStem = (stemType && stemType !== 'all' ? stemType : 'vocals').trim().toLowerCase();
-          endpoint = '/api/editing/extract';
+          const normalizedStem = normalizeExtractStemTarget(stemType);
+          const resolvedSeparatorMode = resolveExtractSeparatorMode(parameters, editing);
+          const isPhase6Mode =
+            resolvedSeparatorMode === '6stem' ||
+            resolvedSeparatorMode === 'drum_kit' ||
+            resolvedSeparatorMode === 'dereverb' ||
+            resolvedSeparatorMode === 'debleed';
+          endpoint = isPhase6Mode ? '/api/editing/isolate' : '/api/editing/extract';
           payload = {
             ...payload,
+            stemId: undefined,
             task: 'extract',
             trackName: normalizedStem,
+            stemType: normalizedStem,
+            separatorMode: resolvedSeparatorMode,
+            ...(mimoPasses !== undefined ? { mimoPasses } : {}),
             start,
             end,
           };
@@ -1837,13 +2072,24 @@ export function useJobs({
             useDawStore.setState((state) => ({
               operations: state.operations.filter((item) => item.id !== operation),
             }));
-            if (!retry && (await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' }))) {
+            if (
+              !retry &&
+              (await openGate({
+                steps: ['terms', 'funding'],
+                action: 'studio',
+                reason: 'Out of credits. Add credits to continue.',
+                force: true,
+              }))
+            ) {
               return handleApplyEdit(true);
             }
             return;
           }
-          const err = await res.json();
-          throw new Error(err.error || `Could not start ${taskLabel(task)}`);
+          const err = await res.json().catch((parseErr) => {
+            console.warn('[jobs] Failed to parse edit submission error JSON:', parseErr);
+            return {};
+          });
+          throw new Error(sanitizeUiError((err as { error?: string }).error, `Could not start ${taskLabel(task)}`));
         }
 
         const data = await res.json();
@@ -1859,6 +2105,8 @@ export function useJobs({
         if (data.status === 'ready') {
           setProgress(100);
           await showResult(data);
+          void refreshSession();
+          void refreshCredits();
           useDawStore.setState((state) => ({
             operations: state.operations.filter((item) => item.id !== (data.taskId ?? operation)),
           }));
@@ -1875,7 +2123,7 @@ export function useJobs({
         useDawStore.setState((state) => ({
           operations: state.operations.filter((item) => item.id !== operation),
         }));
-        toast.error(err instanceof Error ? err.message : 'Failed to process audio');
+        toast.error(sanitizeUiError(err, 'Failed to process audio'));
       }
     },
     [
@@ -1895,9 +2143,14 @@ export function useJobs({
       targetDuration,
       selectedTrackId,
       song,
+      activeSource,
+      credits,
+      creditsEnabled,
       onClearTaskPrompt,
       showResult,
       pollTask,
+      refreshSession,
+      refreshCredits,
     ],
   );
 
@@ -1908,6 +2161,7 @@ export function useJobs({
     setProgress,
     handleIsolateStems,
     handleApplyEdit,
+    handleCancelJob,
     abortAllStreams,
   };
 }
@@ -1972,14 +2226,17 @@ export function useOriginalityCheck(song: Song) {
       setIsRenderingCheckAudio(true);
       try {
         const compositeAudio = await dawEngine.render(renderIds, renderDuration, true);
-        const upload = await uploadWav(song.id, compositeAudio, 'arrangement-check.wav');
-        const uploaded = await upload.json().catch(() => null);
+        const upload = await uploadWav(song.id, compositeAudio, 'arrangement-check.wav', 'check');
+        const uploaded = await upload.json().catch((parseErr) => {
+          console.warn('[jobs] Failed to parse arrangement check upload JSON:', parseErr);
+          return null;
+        });
         if (!upload.ok || !uploaded?.url) {
           throw new Error(uploaded?.error || 'Could not upload rendered arrangement');
         }
         return await checkState.run({ songId: song.id, scope, sourceUrl: uploaded.url });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : 'Could not prepare arrangement for check');
+        toast.error(sanitizeUiError(err, 'Could not prepare arrangement for check'));
         return null;
       } finally {
         setIsRenderingCheckAudio(false);
