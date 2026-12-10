@@ -967,6 +967,296 @@ export function applyCompanionActions(
   };
 }
 
+/**
+ * Strips UI-only staging fields so an operation strictly conforms to the backend turn/audit schema.
+ */
+export function sanitizeOperationForApi(op: StagedOp): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    op: op.op,
+    ...(op.label ? { label: op.label.slice(0, 64) } : {}),
+    ...(op.summary ? { summary: op.summary.slice(0, 200) } : {}),
+  };
+
+  if (op.op === 'add_device') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      device: op.device || 'eq',
+      ...(typeof op.slot === 'number' ? { slot: clamp(Math.round(op.slot), 0, 16) } : {}),
+      ...(op.preset ? { preset: op.preset.slice(0, 64) } : {}),
+      ...(op.params ? { params: op.params } : {}),
+    };
+  }
+  if (op.op === 'set_device_param') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      ...(op.deviceId ? { deviceId: op.deviceId } : {}),
+      device: op.device || 'eq',
+      ...(op.params ? { params: op.params } : {}),
+      ...(op.bands?.length ? { bands: op.bands.slice(0, 8) } : {}),
+    };
+  }
+  if (op.op === 'set_mixer') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      ...(typeof op.volumeDb === 'number' ? { volumeDb: clamp(op.volumeDb, -60, 12) } : {}),
+      ...(typeof op.trimDb === 'number' ? { trimDb: clamp(op.trimDb, -24, 24) } : {}),
+      ...(typeof op.pan === 'number' ? { pan: clamp(op.pan, -1, 1) } : {}),
+      ...(typeof op.width === 'number' ? { width: clamp(op.width, 0, 2) } : {}),
+      ...(typeof op.hpfHz === 'number' ? { hpfHz: clamp(op.hpfHz, 20, 500) } : {}),
+      ...(typeof op.mute === 'boolean' ? { mute: op.mute } : {}),
+      ...(typeof op.solo === 'boolean' ? { solo: op.solo } : {}),
+      ...(typeof op.polarity === 'boolean' ? { polarity: op.polarity } : {}),
+      ...(typeof op.mono === 'boolean' ? { mono: op.mono } : {}),
+      ...(typeof op.sendA === 'number' ? { sendA: clamp(op.sendA, 0, 1) } : {}),
+      ...(typeof op.sendB === 'number' ? { sendB: clamp(op.sendB, 0, 1) } : {}),
+      ...(op.sidechainSource !== undefined ? { sidechainSource: op.sidechainSource } : {}),
+    };
+  }
+  if (op.op === 'set_bus_routing') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      ...(op.groupId !== undefined
+        ? { groupId: op.groupId && VALID_GROUP_BUSES.has(op.groupId) ? op.groupId : null }
+        : {}),
+      ...(typeof op.sendA === 'number' ? { sendA: clamp(op.sendA, 0, 1) } : {}),
+      ...(typeof op.sendB === 'number' ? { sendB: clamp(op.sendB, 0, 1) } : {}),
+      ...(op.sidechainSource !== undefined ? { sidechainSource: op.sidechainSource } : {}),
+    };
+  }
+  if (op.op === 'set_wclap_device') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      pluginId: op.pluginId || '',
+      ...(typeof op.slot === 'number' ? { slot: clamp(Math.round(op.slot), 0, 16) } : {}),
+      ...(typeof op.bypass === 'boolean' ? { bypass: op.bypass } : {}),
+      ...(op.params ? { params: op.params } : {}),
+    };
+  }
+  if (op.op === 'set_wclap_param') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      pluginId: op.pluginId || '',
+      ...(op.deviceId ? { deviceId: op.deviceId } : {}),
+      params: op.params ?? {},
+    };
+  }
+  if (op.op === 'set_tempo_map') {
+    return {
+      ...base,
+      points: (op.points ?? []).slice(0, 64),
+    };
+  }
+  if (op.op === 'set_vca') {
+    return {
+      ...base,
+      vcaId: op.vcaId || 'vca-1',
+      ...(op.name ? { name: op.name.slice(0, 64) } : {}),
+      ...(typeof op.gainDb === 'number' ? { gainDb: clamp(op.gainDb, -60, 12) } : {}),
+      ...(typeof op.mute === 'boolean' ? { mute: op.mute } : {}),
+      ...(typeof op.solo === 'boolean' ? { solo: op.solo } : {}),
+      ...(op.memberTrackIds?.length ? { memberTrackIds: op.memberTrackIds.slice(0, 32) } : {}),
+    };
+  }
+  if (op.op === 'set_aux_bus') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      auxId: op.auxId || 'aux-1',
+      ...(typeof op.sendLevel === 'number' ? { sendLevel: clamp(op.sendLevel, 0, 1) } : {}),
+      ...(typeof op.preFader === 'boolean' ? { preFader: op.preFader } : {}),
+      ...(typeof op.soloSafe === 'boolean' ? { soloSafe: op.soloSafe } : {}),
+      ...(typeof op.returnGainDb === 'number' ? { returnGainDb: clamp(op.returnGainDb, -60, 12) } : {}),
+    };
+  }
+  if (op.op === 'set_control_room') {
+    return {
+      ...base,
+      ...(typeof op.monitorLevelDb === 'number' ? { monitorLevelDb: clamp(op.monitorLevelDb, -60, 6) } : {}),
+      ...(typeof op.dimEnabled === 'boolean' ? { dimEnabled: op.dimEnabled } : {}),
+      ...(typeof op.dimDb === 'number' ? { dimDb: clamp(op.dimDb, -30, -3) } : {}),
+      ...(typeof op.monoCheck === 'boolean' ? { monoCheck: op.monoCheck } : {}),
+      ...(op.refSource ? { refSource: op.refSource } : {}),
+      ...(op.calibrationProfile ? { calibrationProfile: op.calibrationProfile } : {}),
+    };
+  }
+  if (op.op === 'add_automation') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      parameter: op.parameter || 'volume',
+      mode: op.mode === 'absolute' ? 'absolute' : 'trim',
+      points: (op.points ?? []).slice(0, 64),
+    };
+  }
+  if (op.op === 'set_spatial') {
+    return {
+      ...base,
+      trackId: op.trackId || 'master',
+      ...(typeof op.azimuthDeg === 'number' ? { azimuthDeg: clamp(op.azimuthDeg, -180, 180) } : {}),
+      ...(typeof op.elevationDeg === 'number' ? { elevationDeg: clamp(op.elevationDeg, -90, 90) } : {}),
+      ...(typeof op.distance === 'number' ? { distance: clamp(op.distance, 0.2, 10) } : {}),
+      ...(typeof op.spread === 'number' ? { spread: clamp(op.spread, 0, 1) } : {}),
+      ...(typeof op.roomSize === 'number' ? { roomSize: clamp(op.roomSize, 0, 1) } : {}),
+      ...(typeof op.binaural === 'boolean' ? { binaural: op.binaural } : {}),
+    };
+  }
+  if (op.op === 'set_master_eq') {
+    return {
+      ...base,
+      ...(typeof op.linearPhase === 'boolean' ? { linearPhase: op.linearPhase } : {}),
+      bands: (op.bands ?? []).slice(0, 8),
+    };
+  }
+  return {
+    ...base,
+    targetLufs: clamp(op.targetLufs ?? -14, -26, -6),
+    ceilingDbtp: clamp(op.ceilingDbtp ?? -1.0, -3, -0.1),
+    ...(typeof op.makeupGainDb === 'number' ? { makeupGainDb: clamp(op.makeupGainDb, -18, 18) } : {}),
+    autoLevelPreview: op.autoLevelPreview !== false,
+  };
+}
+
+/**
+ * Builds the Stage-1 `POST /api/editor/assistant` payload with live track/bus/32-band masking telemetry,
+ * active branch context, and stateful prior applied turns (max 8).
+ */
+export function buildAssistantPayload(opts?: {
+  branchId?: string;
+  priorTurns?: readonly PriorTurnRecord[];
+}) {
+  const state = useDawStore.getState();
+  const tele = dspHost.getTelemetry();
+  const erbAll = dspHost.getAllTrackErbMasking();
+
+  const spectrum = Array.from(tele.fftBins, (v) =>
+    Number.isFinite(v) ? Math.max(-120, Math.min(24, Math.round(v * 10) / 10)) : -96,
+  );
+  const hasLiveMaster = Number.isFinite(tele.lufsIntegrated) && tele.lufsIntegrated > -69;
+  const master = hasLiveMaster
+    ? {
+        lufsI: Math.max(-70, Math.min(0, Math.round(tele.lufsIntegrated * 10) / 10)),
+        ...(Number.isFinite(tele.lufsShortTerm) && tele.lufsShortTerm > -69
+          ? { lufsS: Math.max(-70, Math.min(0, Math.round(tele.lufsShortTerm * 10) / 10)) }
+          : {}),
+        ...(Number.isFinite(tele.lufsMomentary) && tele.lufsMomentary > -69
+          ? { lufsM: Math.max(-70, Math.min(0, Math.round(tele.lufsMomentary * 10) / 10)) }
+          : {}),
+        ...(Number.isFinite(tele.lra) && tele.lra >= 0 ? { lra: Math.min(30, Math.round(tele.lra * 10) / 10) } : {}),
+        ...(Number.isFinite(tele.truePeakMax) && tele.truePeakMax > -70
+          ? { truePeakDbtp: Math.max(-70, Math.min(12, Math.round(tele.truePeakMax * 10) / 10)) }
+          : {}),
+        correlation: Math.max(-1, Math.min(1, Math.round((tele.phase || 0) * 100) / 100)),
+        width: clamp(state.tracks.find((t) => t.id === 'master')?.bus?.width ?? 1, 0, 2),
+        ...(spectrum.length >= 8 ? { spectrum: spectrum.slice(0, 512) } : {}),
+      }
+    : null;
+
+  const trackTelemetry = state.tracks
+    .filter((t) => t.id !== 'master' && t.mounted !== false)
+    .flatMap((t) => {
+      const m = tele.trackMeters[t.id];
+      const erb32 = erbAll[t.id];
+      const hasErb = Boolean(erb32 && erb32.length >= 8 && erb32.some((v) => Number.isFinite(v) && v > -90));
+      const hasMeter = Boolean(
+        m &&
+          Number.isFinite(m.peakDb) &&
+          m.peakDb > -70 &&
+          Number.isFinite(m.rmsDb) &&
+          m.rmsDb > -70,
+      );
+      if (!hasMeter && !hasErb) return [];
+
+      const erbSpectrum = hasErb
+        ? Array.from(erb32!, (v) => (Number.isFinite(v) ? Math.round(clamp(v, -120, 24) * 10) / 10 : -96))
+        : undefined;
+      const erbBands = hasErb ? downsample32To8Bands(erb32!) : undefined;
+      const derivedRms = erbBands
+        ? Math.round((erbBands.reduce((s, v) => s + v, 0) / erbBands.length) * 10) / 10
+        : -24;
+      const rmsDb = hasMeter ? clamp(m!.rmsDb, -70, 6) : clamp(derivedRms, -70, 6);
+      const peakDb = hasMeter ? clamp(m!.peakDb, -70, 12) : clamp(rmsDb + 6, -70, 12);
+
+      return [
+        {
+          id: t.id,
+          name: t.name,
+          role: toBackendRole(t),
+          lufsI: clamp(rmsDb, -70, 0),
+          peakDbfs: peakDb,
+          rmsDbfs: rmsDb,
+          pan: t.pan ?? 0,
+          volumeDb: linearToDb(t.mixer?.volume ?? t.volume ?? 1),
+          muted: Boolean(t.muted || t.mixer?.muted),
+          solo: Boolean(t.solo || t.mixer?.solo),
+          ...(erbBands ? { bands: erbBands } : {}),
+          ...(erbSpectrum ? { spectrum: erbSpectrum } : {}),
+        },
+      ];
+    });
+
+  const sessionTracks = state.tracks.map((t) => ({
+    id: t.id,
+    name: t.name,
+    type: t.type,
+    role: toBackendRole(t),
+    volumeDb: linearToDb(t.mixer?.volume ?? t.volume ?? 1),
+    pan: t.pan ?? 0,
+    ...(t.bus
+      ? {
+          width: clamp(t.bus.width, 0, 2),
+          trimDb: clamp(t.bus.trimDb, -24, 24),
+          hpfHz: clamp(t.bus.hpfHz || 20, 20, 500),
+        }
+      : {}),
+    muted: Boolean(t.muted || t.mixer?.muted),
+    solo: Boolean(t.solo || t.mixer?.solo),
+    devices: filterAssistantDevices(t.devices).map((d) => ({
+      id: d.id,
+      device: serializeDeviceKind(d),
+      enabled: d.enabled && !d.bypassed,
+      preset: d.preset,
+      params: d.params,
+    })),
+  }));
+
+  const activeDevices = state.tracks.flatMap((t) =>
+    filterAssistantDevices(t.devices).map((d) => ({
+      id: d.id,
+      trackId: t.id,
+      device: serializeDeviceKind(d),
+      enabled: d.enabled && !d.bypassed,
+      preset: d.preset,
+      params: d.params,
+    })),
+  );
+
+  const trimmedPrior = (opts?.priorTurns ?? []).slice(-MAX_PRIOR_TURNS);
+  const cleanBranch = opts?.branchId?.trim();
+
+  return {
+    songId: state.songId || undefined,
+    ...(cleanBranch ? { branchId: cleanBranch } : {}),
+    bpm: state.bpm || 120,
+    keyScale: state.keyScale || undefined,
+    timeSignature: `${state.timeSignature[0]}/${state.timeSignature[1]}`,
+    playhead: dspHost.getPlayhead() || state.playhead || 0,
+    selection: state.selection
+      ? { start: state.selection.start, end: state.selection.end, trackId: state.selectedTrackId }
+      : undefined,
+    targetLufs: state.matchTargetLufs ?? -14,
+    tracks: sessionTracks,
+    activeDevices,
+    ...(trimmedPrior.length > 0 ? { priorTurns: trimmedPrior } : {}),
+    ...(master ? { meterSnapshot: { master, tracks: trackTelemetry } } : {}),
+  };
+}
+
 function buildTelemetryPayload() {
   const state = useDawStore.getState();
   const tele = dspHost.getTelemetry();
