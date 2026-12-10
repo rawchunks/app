@@ -1264,6 +1264,7 @@ export interface ClipDragBarProps {
   clip: DAWClip;
   liveStart: number;
   totalDuration: number;
+  zoomFactor?: number;
   color: string;
   ariaLabel: string;
   inLane?: boolean;
@@ -1276,6 +1277,7 @@ export const ClipDragBar: React.FC<ClipDragBarProps> = ({
   clip,
   liveStart,
   totalDuration,
+  zoomFactor = 1,
   color,
   ariaLabel,
   inLane = false,
@@ -1316,7 +1318,9 @@ export const ClipDragBar: React.FC<ClipDragBarProps> = ({
         if (e.button !== 0) return;
         e.stopPropagation();
         const laneW =
-          e.currentTarget.closest('.board-track-lane')?.getBoundingClientRect().width || 300;
+          e.currentTarget
+            .closest('.c1-lane-wave-area, .board-track-lane')
+            ?.getBoundingClientRect().width || 300;
         dragRef.current = {
           originStart: clip.startTime,
           startX: e.clientX,
@@ -1325,7 +1329,13 @@ export const ClipDragBar: React.FC<ClipDragBarProps> = ({
           currentStart: clip.startTime,
           moved: false,
         };
-        e.currentTarget.setPointerCapture(e.pointerId);
+        if (typeof e.currentTarget.setPointerCapture === 'function') {
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch (err) {
+            console.warn('[board/overlays] clip drag bar pointer capture skipped', err);
+          }
+        }
       }}
       onPointerMove={(e) => {
         const st = dragRef.current;
@@ -1333,9 +1343,10 @@ export const ClipDragBar: React.FC<ClipDragBarProps> = ({
         const dx = e.clientX - st.startX;
         if (!st.moved && Math.abs(dx) < 3) return;
         st.moved = true;
+        const zoom = Math.max(1, zoomFactor || 1);
         const nextStart = Math.max(
           0,
-          Number((st.originStart + (dx / st.width) * st.baseDuration).toFixed(3)),
+          Number((st.originStart + (dx / st.width / zoom) * st.baseDuration).toFixed(3)),
         );
         st.currentStart = nextStart;
         onDragChange({ trackId, clipId: clip.id, startTime: nextStart });
@@ -1344,14 +1355,46 @@ export const ClipDragBar: React.FC<ClipDragBarProps> = ({
         const st = dragRef.current;
         dragRef.current = null;
         onDragChange(null);
+        if (typeof e.currentTarget.hasPointerCapture === 'function') {
+          try {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch (err) {
+            console.warn('[board/overlays] clip drag bar pointer release skipped', err);
+          }
+        }
         if (st && st.moved) {
           e.stopPropagation();
+          const deltaSec = st.currentStart - st.originStart;
           moveClip(trackId, clip.id, st.currentStart);
+          const lockedIds = getPhaseLockedGroupIds();
+          if (lockedIds.includes(trackId) && Math.abs(deltaSec) > 0.0005) {
+            const allTracks = useDawStore.getState().tracks;
+            for (const peerId of lockedIds) {
+              if (peerId === trackId) continue;
+              const peer = allTracks.find((t) => t.id === peerId);
+              if (!peer) continue;
+              for (const peerClip of peer.clips) {
+                const shifted = Math.max(0, Number((peerClip.startTime + deltaSec).toFixed(3)));
+                moveClip(peerId, peerClip.id, shifted);
+              }
+            }
+          }
         }
       }}
-      onPointerCancel={() => {
+      onPointerCancel={(e) => {
         dragRef.current = null;
         onDragChange(null);
+        if (typeof e.currentTarget.hasPointerCapture === 'function') {
+          try {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch (err) {
+            console.warn('[board/overlays] clip drag bar cancel release skipped', err);
+          }
+        }
       }}
     >
       <GripHorizontal size={10} />
@@ -1366,6 +1409,7 @@ export interface ClipDragBarsProps {
   clips: readonly DAWClip[] | undefined;
   duration: number;
   totalDuration: number;
+  zoomFactor?: number;
   clipDrag: ClipDragState | null;
   onClipDragChange: (drag: ClipDragState | null) => void;
 }
@@ -1374,6 +1418,7 @@ export const ClipDragBars: React.FC<ClipDragBarsProps> = ({
   clips,
   duration,
   totalDuration,
+  zoomFactor = 1,
   clipDrag,
   onClipDragChange,
 }) => {
@@ -1393,7 +1438,8 @@ export const ClipDragBars: React.FC<ClipDragBarsProps> = ({
           clip={clip}
           liveStart={clip.startTime}
           totalDuration={totalDuration}
-          color="#00f0ff"
+          zoomFactor={zoomFactor}
+          color="var(--accent)"
           ariaLabel={`Drag section ${idx + 1} (${mmss(clip.startTime)} – ${mmss(clip.startTime + clip.duration)})`}
           isDragging={clipDrag?.trackId === 'master' && clipDrag.clipId === clip.id}
           onDragChange={onClipDragChange}
@@ -1481,51 +1527,70 @@ export interface SegmentHudProps {
   totalDuration: number;
   laneWidth: number;
   laneViewport: Viewport;
+  neighborLayout?: NeighborLayout;
   laneKind: 'master' | 'stem';
+  isSpectral?: boolean;
   onEditSection?: () => void;
+  onCaptureVoice?: () => void;
 }
 
 export const SegmentHud: React.FC<SegmentHudProps> = ({
   totalDuration,
   laneWidth,
   laneViewport,
+  neighborLayout,
   laneKind,
+  isSpectral = false,
   onEditSection,
+  onCaptureVoice,
 }) => {
   const selection = useDawStore((s) => s.selection);
   const setSelection = useDawStore((s) => s.setSelection);
   const extractCurrentSection = useDawStore((s) => s.extractCurrentSection);
   const hudRef = useRef<HTMLDivElement | null>(null);
-  const { width: segmentHudWidth } = useSize(hudRef);
+  const { width: segmentHudWidth, height: segmentHudHeight } = useSize(hudRef);
 
   if (!selection || selection.end <= selection.start) return null;
 
   const safeDur = Math.max(totalDuration, 1);
   const hudPad = laneWidth > 0 && laneWidth <= 640 ? 4 : 8;
-  const fallbackHudWidth = laneWidth > 0 && laneWidth <= 420 ? 208 : 240;
-  const hudPos = computeClampedHudPosition(
-    selection.start / safeDur,
-    selection.end / safeDur,
-    laneWidth,
-    segmentHudWidth || fallbackHudWidth,
-    hudPad,
-    laneViewport,
-  );
+  const fallbackHudWidth = laneWidth > 0 && laneWidth <= 480 ? 156 : 240;
+  const effectiveHudWidth = segmentHudWidth || fallbackHudWidth;
+  const hudPos = computeNeighborHudPosition({
+    startRatio: selection.start / safeDur,
+    endRatio: selection.end / safeDur,
+    waveWidth: laneWidth,
+    stackHeight: neighborLayout?.stackHeight ?? 0,
+    laneTop: neighborLayout?.laneTop ?? 0,
+    laneBottom: neighborLayout?.laneBottom ?? 0,
+    hudWidth: effectiveHudWidth,
+    hudHeight: segmentHudHeight || 30,
+    gap: 4,
+    pad: hudPad,
+    viewport: laneViewport,
+  });
   if (laneWidth > 0 && !hudPos.visible) return null;
+
+  const spectralLeftGutter = isSpectral ? 34 : hudPad;
+  const clampedLeftPx =
+    isSpectral && laneWidth > 0
+      ? Math.max(
+          spectralLeftGutter,
+          Math.min(Math.max(spectralLeftGutter, laneWidth - effectiveHudWidth - 4), hudPos.leftPx),
+        )
+      : hudPos.leftPx;
 
   return (
     <div
       ref={hudRef}
       data-guide="board.selection-actions"
       data-lane={laneKind}
+      data-placement={hudPos.placement}
       className="board-segment-hud"
-      style={{ left: `${hudPos.leftPx}px` }}
+      style={{ left: `${clampedLeftPx}px`, top: `${hudPos.topPx}px` }}
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <span className="board-segment-hud-range">
-        {mmss(selection.start)} – {mmss(selection.end)}
-      </span>
       <Tooltip
         title="Audition Section"
         description="Play only the selected time range once"
@@ -1540,13 +1605,12 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
             void dawEngine.audition
               .auditionSelection(selection.start, selection.end, st.selectedTrackId || 'master', false)
               .catch((error) =>
-                toast.error(error instanceof Error ? error.message : 'Could not play the section'),
+                toast.error(sanitizeUiError(error, 'Could not play the section')),
               );
           }}
         >
-          <Play size={11} />
-          <span className="board-segment-hud-label c1-desktop-only">AUDITION</span>
-          <span className="board-segment-hud-label c1-mobile-only">PLAY</span>
+          <Play size={12} />
+          <span className="board-segment-hud-label">AUDITION</span>
         </button>
       </Tooltip>
       <Tooltip title="Extract Section" description="Extract selected section as a new take">
@@ -1558,15 +1622,31 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
             void extractCurrentSection();
           }}
         >
-          <Scissors size={11} />
+          <Scissors size={12} />
           <span className="board-segment-hud-label">EXTRACT</span>
         </button>
       </Tooltip>
+      {onCaptureVoice && (
+        <Tooltip
+          title="Save Voice"
+          description="Save this vocal to your library"
+        >
+          <button
+            type="button"
+            className="board-segment-hud-btn"
+            aria-label="Save Voice"
+            onClick={onCaptureVoice}
+          >
+            <Mic2 size={12} />
+            <span className="board-segment-hud-label">VOICE</span>
+          </button>
+        </Tooltip>
+      )}
       {onEditSection && (
         <Tooltip
           title="Edit Section"
           description="Focus AI Studio on this selected section"
-          shortcut="R"
+          shortcut="Shift+R"
         >
           <button
             type="button"
@@ -1574,7 +1654,7 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
             aria-label="Edit Section"
             onClick={onEditSection}
           >
-            <Sparkles size={11} />
+            <Sparkles size={12} />
             <span className="board-segment-hud-label">EDIT</span>
           </button>
         </Tooltip>
@@ -1586,9 +1666,384 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
           aria-label="Clear selection"
           onClick={() => setSelection(null)}
         >
-          <X size={11} />
+          <X size={12} />
         </button>
       </Tooltip>
+    </div>
+  );
+};
+
+/* ============================================================================
+   BOARD AUTOMATION OVERLAY CONTROLS (Modes R/T/L/W/TR/PR, Paged Target Picker & Trim Drag)
+   ============================================================================ */
+
+export interface AutomationTargetOption {
+  param: string;
+  label: string;
+  shortLabel: string;
+  deviceId?: string;
+  paramKey?: string;
+  autoMountKind?: DeviceKind;
+  isDb?: boolean;
+}
+
+const AUTO_MODES: ReadonlyArray<{ id: AutoMode; short: string; label: string; desc: string }> = [
+  { id: 'read', short: 'R', label: 'READ', desc: 'Follow recorded automation curve' },
+  { id: 'touch', short: 'T', label: 'TOUCH', desc: 'Record while touching fader, then return to curve' },
+  { id: 'latch', short: 'L', label: 'LATCH', desc: 'Hold last written value after releasing fader' },
+  { id: 'write', short: 'W', label: 'WRITE', desc: 'Overwrite curve continuously during playback' },
+];
+
+const AUTO_PASS_MODES: ReadonlyArray<{
+  id: 'trim' | 'preview';
+  short: string;
+  label: string;
+  pillTone: string;
+  desc: string;
+}> = [
+  {
+    id: 'trim',
+    short: 'TR',
+    label: 'TRIM',
+    pillTone: 'is-touch',
+    desc: 'Apply relative fader offsets across the automation curve',
+  },
+  {
+    id: 'preview',
+    short: 'PR',
+    label: 'PREVIEW',
+    pillTone: 'is-latch',
+    desc: 'Audition live changes without writing until Capture',
+  },
+];
+
+const AUTO_TARGETS_PER_PAGE = 6;
+
+function formatParamDisplay(key: string): string {
+  const words: string[] = [];
+  let current = '';
+  for (let i = 0; i < key.length; i++) {
+    const ch = key[i];
+    if (ch === '_' || ch === '-' || ch === ' ') {
+      if (current) {
+        words.push(current);
+        current = '';
+      }
+      continue;
+    }
+    const prev = i > 0 ? key[i - 1] : '';
+    const isUpper = ch >= 'A' && ch <= 'Z';
+    const prevLower = prev >= 'a' && prev <= 'z';
+    if (isUpper && prevLower && current) {
+      words.push(current);
+      current = ch;
+    } else {
+      current += ch;
+    }
+  }
+  if (current) words.push(current);
+  return words
+    .map((w) => (w.length > 0 ? w[0].toUpperCase() + w.slice(1) : ''))
+    .join(' ');
+}
+
+export function buildTrackAutomationTargets(track: DAWTrack | undefined): AutomationTargetOption[] {
+  const base: AutomationTargetOption[] = [
+    { param: 'volume', label: 'Volume', shortLabel: 'VOL', isDb: true },
+    { param: 'pan', label: 'Pan', shortLabel: 'PAN' },
+    { param: 'width', label: 'Stereo Width', shortLabel: 'WIDTH' },
+    { param: 'trimDb', label: 'Input Trim', shortLabel: 'TRIM', isDb: true },
+    { param: 'hpfHz', label: 'High-Pass Filter', shortLabel: 'HPF' },
+    { param: 'sendA', label: 'Send A', shortLabel: 'SND A' },
+    { param: 'sendB', label: 'Send B', shortLabel: 'SND B' },
+  ];
+
+  const devices = track?.devices ?? [];
+  const hasSpatialDevice = devices.some(
+    (d) => d.kind === 'wclap' && d.pluginId === 'space.rawchunks.space',
+  );
+  const hasExciterDevice = devices.some((d) => d.kind === 'exciter');
+
+  if (!hasSpatialDevice) {
+    base.push(
+      { param: 'spatial:azimuth', label: '3D Spatial · Azimuth', shortLabel: '3D:AZI', paramKey: 'azimuth' },
+      { param: 'spatial:elevation', label: '3D Spatial · Elevation', shortLabel: '3D:ELV', paramKey: 'elevation' },
+      { param: 'spatial:distance', label: '3D Spatial · Distance', shortLabel: '3D:DST', paramKey: 'distance' },
+      { param: 'spatial:spread', label: '3D Spatial · Spread', shortLabel: '3D:SPR', paramKey: 'spread' },
+    );
+  }
+
+  for (const dev of devices) {
+    const devShort = dev.name.split(' ').join('').slice(0, 4).toUpperCase();
+    for (const [key, val] of Object.entries(dev.params ?? {})) {
+      if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+      const keyShort = key.slice(0, 5).toUpperCase();
+      base.push({
+        param: `device:${dev.id}:${key}`,
+        label: `${dev.name} · ${formatParamDisplay(key)}`,
+        shortLabel: `${devShort}:${keyShort}`,
+        deviceId: dev.id,
+        paramKey: key,
+      });
+    }
+  }
+
+  if (!hasExciterDevice) {
+    base.push(
+      {
+        param: 'exciter:drive',
+        label: 'Harmonic Exciter · Drive',
+        shortLabel: 'EXC:DRIV',
+        paramKey: 'drive',
+        autoMountKind: 'exciter',
+      },
+      {
+        param: 'exciter:airMix',
+        label: 'Harmonic Exciter · Air Mix',
+        shortLabel: 'EXC:AIR',
+        paramKey: 'airMix',
+        autoMountKind: 'exciter',
+      },
+      {
+        param: 'exciter:cutoffHz',
+        label: 'Harmonic Exciter · Cutoff Hz',
+        shortLabel: 'EXC:FREQ',
+        paramKey: 'cutoffHz',
+        autoMountKind: 'exciter',
+      },
+      {
+        param: 'exciter:sibilanceGuard',
+        label: 'Harmonic Exciter · Sibilance Guard',
+        shortLabel: 'EXC:SIB',
+        paramKey: 'sibilanceGuard',
+        autoMountKind: 'exciter',
+      },
+    );
+  }
+
+  return base;
+}
+
+export interface AutomationControlsProps {
+  trackId: string;
+  track: DAWTrack | undefined;
+  lane: AutomationLane | null;
+  activeParam: string;
+  onSelectTarget: (target: AutomationTargetOption) => void;
+  trailingAction?: React.ReactNode;
+}
+
+export const AutomationControls: React.FC<AutomationControlsProps> = ({
+  trackId,
+  track,
+  lane,
+  activeParam,
+  onSelectTarget,
+  trailingAction,
+}) => {
+  const setTrackAutoMode = useDawStore((s) => s.setTrackAutoMode);
+  const trimAutomationLane = useDawStore((s) => s.trimAutomationLane);
+  const passMode = useTrackAutoPassMode(trackId);
+  const [isTargetOpen, setIsTargetOpen] = useState(false);
+  const [targetPage, setTargetPage] = useState(0);
+  const targetBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const targets = useMemo(() => buildTrackAutomationTargets(track), [track]);
+  const activeTarget = targets.find((t) => t.param === activeParam) ?? targets[0];
+  const currentMode: AutoMode = track?.autoMode ?? lane?.mode ?? 'read';
+  const totalTargetPages = Math.max(1, Math.ceil(targets.length / AUTO_TARGETS_PER_PAGE));
+  const safeTargetPage = Math.min(targetPage, totalTargetPages - 1);
+  const visibleTargets = targets.slice(
+    safeTargetPage * AUTO_TARGETS_PER_PAGE,
+    (safeTargetPage + 1) * AUTO_TARGETS_PER_PAGE,
+  );
+
+  const trimDb = Number.isFinite(lane?.trimDb)
+    ? Number(lane!.trimDb)
+    : Number(((lane?.trimOffset ?? 0) * 24).toFixed(1));
+
+  const trimLabel = activeTarget.isDb
+    ? `${trimDb >= 0 ? '+' : ''}${trimDb.toFixed(1)}dB`
+    : `${trimDb >= 0 ? '+' : ''}${Math.round((trimDb / 24) * 100)}%`;
+
+  const startTrimDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const startY = e.clientY;
+    const originDb = trimDb;
+
+    const onMove = (ev: PointerEvent) => {
+      const dy = startY - ev.clientY;
+      const nextDb = Math.max(-24, Math.min(24, Number((originDb + dy * 0.25).toFixed(1))));
+      trimAutomationLane(trackId, activeTarget.param, nextDb);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  return (
+    <div className="c1-auto-controls" onClick={(e) => e.stopPropagation()}>
+      <div className="c1-auto-row-top">
+        <Tooltip
+          title={`Automation Target: ${activeTarget.label}`}
+          description="Pick Volume, Pan, Width, Input Trim, HPF, Sends, 3D Spatial, Exciter, or any device parameter"
+        >
+          <button
+            ref={targetBtnRef}
+            type="button"
+            className="c1-btn c1-btn-xs c1-btn-amber c1-auto-target-btn"
+            aria-haspopup="menu"
+            aria-expanded={isTargetOpen}
+            aria-label={`Automation target ${activeTarget.label}`}
+            onClick={() => {
+              setIsTargetOpen((prev) => {
+                const nextOpen = !prev;
+                if (nextOpen) {
+                  const idx = targets.findIndex((t) => t.param === activeTarget.param);
+                  if (idx >= 0) setTargetPage(Math.floor(idx / AUTO_TARGETS_PER_PAGE));
+                }
+                return nextOpen;
+              });
+            }}
+          >
+            <span className="c1-auto-target-lbl">{activeTarget.shortLabel}</span>
+            <ChevronDown size={9} />
+          </button>
+        </Tooltip>
+
+        <Popover
+          open={isTargetOpen}
+          onClose={() => setIsTargetOpen(false)}
+          anchorRef={targetBtnRef}
+          placement="bottom"
+          align="start"
+          className="c1-hdr-menu c1-auto-target-menu"
+          role="menu"
+          ariaLabel="Automation target parameter"
+        >
+          {visibleTargets.map((opt) => (
+            <button
+              key={opt.param}
+              type="button"
+              role="menuitemradio"
+              aria-checked={opt.param === activeTarget.param}
+              className={`c1-hdr-menu-item ${opt.param === activeTarget.param ? 'active' : ''}`}
+              onClick={() => {
+                onSelectTarget(opt);
+                setIsTargetOpen(false);
+              }}
+            >
+              <span>{opt.label}</span>
+            </button>
+          ))}
+          {totalTargetPages > 1 && (
+            <div className="c1-auto-target-pager">
+              <button
+                type="button"
+                className="c1-btn c1-btn-xs"
+                disabled={safeTargetPage <= 0}
+                aria-label="Previous automation targets"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTargetPage((p) => Math.max(0, p - 1));
+                }}
+              >
+                <ChevronLeft size={10} />
+              </button>
+              <span>
+                {safeTargetPage + 1}/{totalTargetPages}
+              </span>
+              <button
+                type="button"
+                className="c1-btn c1-btn-xs"
+                disabled={safeTargetPage >= totalTargetPages - 1}
+                aria-label="Next automation targets"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTargetPage((p) => Math.min(totalTargetPages - 1, p + 1));
+                }}
+              >
+                <ChevronRight size={10} />
+              </button>
+            </div>
+          )}
+        </Popover>
+
+        <Tooltip
+          title={`Automation Trim (${trimLabel})`}
+          description="Drag up or down to offset the entire curve · Double-click to reset"
+        >
+          <button
+            type="button"
+            className={`c1-btn c1-btn-xs c1-auto-trim-btn ${Math.abs(trimDb) >= 0.1 ? 'c1-btn-cyan' : ''}`}
+            aria-label={`Trim automation lane (${trimLabel})`}
+            onPointerDown={startTrimDrag}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              trimAutomationLane(trackId, activeTarget.param, 0);
+            }}
+          >
+            <span>TRIM {trimLabel}</span>
+          </button>
+        </Tooltip>
+      </div>
+
+      <div className="c1-auto-row-bot">
+        <div
+          className="c1-auto-mode-pills"
+          role="group"
+          aria-label="Automation mode"
+          style={{ gridTemplateColumns: 'repeat(6, minmax(0, 1fr))' }}
+        >
+          {AUTO_MODES.map((m) => {
+            const active = currentMode === m.id && passMode === null;
+            return (
+              <Tooltip key={m.id} title={`Automation ${m.label}`} description={m.desc}>
+                <button
+                  type="button"
+                  className={`c1-auto-pill is-${m.id} ${active ? 'active' : ''}`}
+                  title={`${m.label} — ${m.desc}`}
+                  aria-pressed={active}
+                  aria-label={`Automation ${m.label} mode`}
+                  onClick={() => {
+                    setTrackAutoPassMode(trackId, null);
+                    setTrackAutoMode(trackId, m.id);
+                  }}
+                >
+                  <span>{m.short}</span>
+                </button>
+              </Tooltip>
+            );
+          })}
+          {AUTO_PASS_MODES.map((pm) => {
+            const active = passMode === pm.id;
+            return (
+              <Tooltip key={pm.id} title={`Automation ${pm.label}`} description={pm.desc}>
+                <button
+                  type="button"
+                  className={`c1-auto-pill ${pm.pillTone} ${active ? 'active' : ''}`}
+                  title={`${pm.label} — ${pm.desc}`}
+                  aria-pressed={active}
+                  aria-label={`Automation ${pm.label} mode`}
+                  onClick={() => setTrackAutoPassMode(trackId, active ? null : pm.id)}
+                >
+                  <span>{pm.short}</span>
+                </button>
+              </Tooltip>
+            );
+          })}
+        </div>
+        {trailingAction}
+      </div>
     </div>
   );
 };
