@@ -487,14 +487,6 @@ function stripNonAlphanumeric(input: string): string {
   return out;
 }
 
-function mapEqBandType(type?: StagedBand['type']): EqBand['type'] {
-  if (type === 'lowshelf') return 'lowshelf';
-  if (type === 'highshelf') return 'highshelf';
-  if (type === 'hpf') return 'highpass';
-  if (type === 'lpf') return 'lowpass';
-  return 'peaking';
-}
-
 function encodeBandParams(bands: StagedBand[]): Record<string, number | string | boolean> {
   const out: Record<string, number | string | boolean> = {};
   bands.slice(0, 8).forEach((b, idx) => {
@@ -1665,97 +1657,6 @@ export async function requestAssistantAudit(
   return data as AuditResult;
 }
 
-function buildTelemetryPayload() {
-  const state = useDawStore.getState();
-  const tele = dspHost.getTelemetry();
-  const spectrum = Array.from(tele.fftBins, (v) =>
-    Number.isFinite(v) ? Math.max(-120, Math.min(24, Math.round(v * 10) / 10)) : -96,
-  );
-  const measuredLufs = Number.isFinite(tele.lufsIntegrated) && tele.lufsIntegrated > -69
-    ? Math.max(-70, Math.min(0, Math.round(tele.lufsIntegrated * 10) / 10))
-    : state.matchTargetLufs;
-  const master = {
-    lufsI: measuredLufs,
-    ...(Number.isFinite(tele.lufsShortTerm) && tele.lufsShortTerm > -69
-      ? { lufsS: Math.max(-70, Math.min(0, Math.round(tele.lufsShortTerm * 10) / 10)) }
-      : {}),
-    ...(Number.isFinite(tele.lufsMomentary) && tele.lufsMomentary > -69
-      ? { lufsM: Math.max(-70, Math.min(0, Math.round(tele.lufsMomentary * 10) / 10)) }
-      : {}),
-    ...(Number.isFinite(tele.lra) && tele.lra >= 0 ? { lra: Math.min(30, Math.round(tele.lra * 10) / 10) } : {}),
-    ...(Number.isFinite(tele.truePeakMax) && tele.truePeakMax > -70
-      ? { truePeakDbtp: Math.max(-70, Math.min(12, Math.round(tele.truePeakMax * 10) / 10)) }
-      : {}),
-    correlation: Math.max(-1, Math.min(1, Math.round((tele.phase || 0) * 100) / 100)),
-    ...(spectrum.length >= 8 ? { spectrum: spectrum.slice(0, 512) } : {}),
-  };
-
-  const trackTelemetry = state.tracks
-    .filter((t) => t.id !== 'master' && t.mounted !== false)
-    .map((t) => {
-      const m = tele.trackMeters[t.id];
-      const peakDb = m && Number.isFinite(m.peakDb) && m.peakDb > -70 ? Math.max(-70, Math.min(12, m.peakDb)) : -18;
-      const rmsDb = m && Number.isFinite(m.rmsDb) && m.rmsDb > -70 ? Math.max(-70, Math.min(6, m.rmsDb)) : -22;
-      return {
-        id: t.id,
-        name: t.name,
-        role: toBackendRole(t),
-        lufsI: Math.max(-70, Math.min(0, rmsDb)),
-        peakDbfs: peakDb,
-        rmsDbfs: rmsDb,
-        pan: t.pan ?? 0,
-        volumeDb: linearToDb(t.mixer?.volume ?? t.volume ?? 1),
-        muted: Boolean(t.muted || t.mixer?.muted),
-        solo: Boolean(t.solo || t.mixer?.solo),
-      };
-    });
-
-  const studioTracks = state.tracks.map((t) => ({
-    id: t.id,
-    name: t.name,
-    type: t.type,
-    role: toBackendRole(t),
-    volumeDb: linearToDb(t.mixer?.volume ?? t.volume ?? 1),
-    pan: t.pan ?? 0,
-    ...(t.bus ? { width: t.bus.width, trimDb: t.bus.trimDb, hpfHz: Math.max(20, Math.min(500, t.bus.hpfHz || 20)) } : {}),
-    muted: Boolean(t.muted || t.mixer?.muted),
-    solo: Boolean(t.solo || t.mixer?.solo),
-    devices: (t.devices ?? []).map((d) => ({
-      id: d.id,
-      device: d.kind,
-      enabled: d.enabled && !d.bypassed,
-      preset: d.preset,
-      params: d.params,
-    })),
-  }));
-
-  const activeDevices = state.tracks.flatMap((t) =>
-    (t.devices ?? []).map((d) => ({
-      id: d.id,
-      trackId: t.id,
-      device: d.kind,
-      enabled: d.enabled && !d.bypassed,
-      preset: d.preset,
-      params: d.params,
-    })),
-  );
-
-  return {
-    songId: state.songId || undefined,
-    bpm: state.bpm || 120,
-    keyScale: state.keyScale || undefined,
-    timeSignature: `${state.timeSignature[0]}/${state.timeSignature[1]}`,
-    playhead: dspHost.getPlayhead() || state.playhead || 0,
-    selection: state.selection
-      ? { start: state.selection.start, end: state.selection.end, trackId: state.selectedTrackId }
-      : undefined,
-    targetLufs: state.matchTargetLufs ?? -14,
-    tracks: studioTracks,
-    activeDevices,
-    meterSnapshot: { master, tracks: trackTelemetry },
-  };
-}
-
 function resolveOpAccent(op: StagedOp, tracks: readonly DAWTrack[]): string {
   if (op.op === 'add_automation') return 'var(--amber)';
   if (op.op === 'set_master_eq' || op.op === 'match_lufs' || op.trackId === 'master') {
@@ -2380,26 +2281,117 @@ export function applyStagedOpsToStore(
   return computed;
 }
 
-export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
+function buildPhaseNullSnapshots(
+  state: ReturnType<typeof useDawStore.getState>,
+  computed: ReturnType<typeof computeNextStateForOps>,
+): { stateA: BranchStateSnapshot; stateB: BranchStateSnapshot } {
+  const baseTracks = state.tracks;
+  const candidateBTracks: DAWTrack[] = [...baseTracks];
+  for (const groupId of computed.materializedGroupIds) {
+    if (!candidateBTracks.some((t) => t.id === groupId)) {
+      candidateBTracks.push(createMaterializedGroupBusTrack(groupId));
+    }
+  }
+  const nextTracks: DAWTrack[] = candidateBTracks.map((t) => {
+    const nextDev = computed.trackDevices.get(t.id);
+    const nextBus = computed.trackBuses.get(t.id);
+    const nextMix = computed.trackMixers.get(t.id);
+    const nextSp = computed.trackSpatials.get(t.id);
+    if (!nextDev && !nextBus && !nextMix && !nextSp) return t;
+    return {
+      ...t,
+      ...(nextDev ? { devices: nextDev } : {}),
+      ...(nextBus ? { bus: nextBus } : {}),
+      ...(nextMix
+        ? {
+            volume: nextMix.volume,
+            pan: nextMix.pan,
+            muted: nextMix.muted,
+            solo: nextMix.solo,
+            mixer: { ...(t.mixer ?? {}), ...nextMix },
+          }
+        : {}),
+      ...(nextSp ? { spatial: nextSp } : {}),
+    };
+  });
+
+  const mergedLanes: AutomationLane[] = [
+    ...state.automationLanes.filter(
+      (existing) =>
+        !computed.automationLanes.some(
+          (nl) => nl.trackId === existing.trackId && nl.param === existing.param,
+        ),
+    ),
+    ...computed.automationLanes,
+  ];
+
+  return {
+    stateA: {
+      songId: state.songId,
+      songTitle: state.songTitle,
+      bpm: state.bpm,
+      timeSignature: state.timeSignature,
+      duration: state.duration,
+      tracks: baseTracks,
+      automationLanes: state.automationLanes,
+      auxReturns: state.auxReturns,
+    },
+    stateB: {
+      songId: state.songId,
+      songTitle: state.songTitle,
+      bpm: state.bpm,
+      timeSignature: state.timeSignature,
+      duration: state.duration,
+      tracks: nextTracks,
+      automationLanes: mergedLanes,
+      auxReturns: state.auxReturns,
+    },
+  };
+}
+
+export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, onPrepareEdit }) => {
+  const { refreshSession, refreshCredits } = useSession();
   const isMobile = useMobile();
   const { height: windowH } = useViewport();
+  const songId = useDawStore((s) => s.songId);
   const tracks = useDawStore((s) => s.tracks);
   const matchTargetLufs = useDawStore((s) => s.matchTargetLufs);
-  const ceilDb = useDawStore((s) => s.masterEq.ceilDb);
+  const setMatchTargetLufs = useDawStore((s) => s.setMatchTargetLufs);
+  const ceilDb = useDawStore((s) => {
+    const raw = getMasterLimiterDevice(s.tracks)?.params?.ceilingDb;
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : -1.0;
+  });
 
   const [input, setInput] = useState('');
   const [userPrompt, setUserPrompt] = useState<string | null>(null);
   const [plan, setPlan] = useState<StagedPlan | null>(null);
+  const [selectedOpIndices, setSelectedOpIndices] = useState<Set<number>>(new Set());
   const [applied, setApplied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusStep, setStatusStep] = useState<string>('');
   const [errorText, setErrorText] = useState<string | null>(null);
-  const [previewSide, setPreviewSide] = useState<'A' | 'B'>('A');
+  const [previewSide, setPreviewSide] = useState<PreviewSide>('A');
   const [opsPage, setOpsPage] = useState(0);
-  const [quickPrompts, setQuickPrompts] = useState<QuickPrompt[]>([]);
-  const [opsPerPage, setOpsPerPage] = useState<number>(2);
+  const [quickPrompts, setQuickPrompts] = useState<QuickPrompt[]>(() => normalizeQuickPrompts([]));
+  const [opsPerPage, setOpsPerPage] = useState<number>(3);
+  const [priorTurns, setPriorTurns] = useState<PriorTurnRecord[]>([]);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditResult, setAuditResult] = useState<AuditResult | null>(null);
+  const [maskingHint, setMaskingHint] = useState<string>('Clear');
+  const [deltaRendering, setDeltaRendering] = useState(false);
+  const [voiceActive, setVoiceActive] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const auditAbortRef = useRef<AbortController | null>(null);
+  const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const voiceCaptureRef = useRef<{
+    unsubscribe: () => void;
+    chunks: Float32Array[];
+    startedAt: number;
+    timerId: number | null;
+  } | null>(null);
+  const voiceReplyAudioRef = useRef<HTMLAudioElement | null>(null);
+  const deltaReqSeqRef = useRef<number>(0);
   const previewSnapshotRef = useRef<PreviewSnapshot | null>(null);
   const diffListRef = useRef<HTMLDivElement | null>(null);
   const { height: diffListH } = useSize(diffListRef);
@@ -2413,6 +2405,13 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
   const meterFillRRef = useRef<HTMLSpanElement | null>(null);
 
   const isIdle = !plan && !busy && !errorText;
+
+  // Reset stateful priorTurns when opening a different song
+  useEffect(() => {
+    setPriorTurns([]);
+    setAuditResult(null);
+    setAuditBusy(false);
+  }, [songId]);
 
   const trackCounts = useMemo(() => {
     const stems = tracks.filter((t) => t.id !== 'master' && t.mounted !== false);
@@ -2453,35 +2452,41 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
           headroomRef.current.classList.toggle('is-hot', deltaLu < -1.0);
           headroomRef.current.classList.toggle('is-live', Math.abs(deltaLu) <= 1.0);
         } else {
-          headroomRef.current.textContent = `${matchTargetLufs.toFixed(0)} LUFS · ${ceilDb.toFixed(1)} dBTP`;
+          headroomRef.current.textContent = `Ceil ${ceilDb.toFixed(1)} dBTP`;
           headroomRef.current.classList.remove('is-hot', 'is-live');
         }
       }
       if (idleLufsPillRef.current) {
-        idleLufsPillRef.current.textContent = hasInt
-          ? `${tele.lufsIntegrated.toFixed(1)} / ${matchTargetLufs.toFixed(0)} LUFS`
-          : `${matchTargetLufs.toFixed(0)} LUFS`;
+        idleLufsPillRef.current.textContent = `${matchTargetLufs.toFixed(0)} LUFS`;
       }
       if (meterFillLRef.current) {
-        const clampedL = Math.max(0, Math.min(1, Number.isFinite(tele.leftPeak) ? tele.leftPeak : 0));
+        const rawL = Number.isFinite(tele.leftPeak) ? tele.leftPeak : 0;
+        const clampedL = tele.playing && rawL > 0.008 ? Math.max(0, Math.min(1, rawL)) : 0;
         meterFillLRef.current.style.transform = `scaleX(${clampedL.toFixed(3)})`;
+        meterFillLRef.current.style.opacity = clampedL > 0 ? '1' : '0';
       }
       if (meterFillRRef.current) {
-        const clampedR = Math.max(0, Math.min(1, Number.isFinite(tele.rightPeak) ? tele.rightPeak : 0));
+        const rawR = Number.isFinite(tele.rightPeak) ? tele.rightPeak : 0;
+        const clampedR = tele.playing && rawR > 0.008 ? Math.max(0, Math.min(1, rawR)) : 0;
         meterFillRRef.current.style.transform = `scaleX(${clampedR.toFixed(3)})`;
+        meterFillRRef.current.style.opacity = clampedR > 0 ? '1' : '0';
       }
+
+      const collision = summarizeLiveMasking(useDawStore.getState().tracks, dspHost.getAllTrackErbMasking());
+      const nextHint = collision ? collision.label : 'Clear';
+      setMaskingHint((prev) => (prev === nextHint ? prev : nextHint));
     },
     [matchTargetLufs, ceilDb],
   );
 
-  // Zero-re-render real-time telemetry subscription for Acoustic Telemetry Snapshot & live LUFS badge
+  // Real-time telemetry subscription (active on both Desktop and Mobile)
   useEffect(() => {
     if (!isIdle) return;
     applyTelemetryDom(dspHost.getTelemetry());
     return dspHost.subscribeTelemetry(applyTelemetryDom);
   }, [isIdle, applyTelemetryDom]);
 
-  // Measure available staged-diff list height dynamically so opsPerPage never clips on any viewport
+  // Dynamically measure staged-diff list height so pagination keeps zero internal scrolling
   useLayoutEffect(() => {
     const el = diffListRef.current;
     if (!el || typeof window === 'undefined') return;
@@ -2498,10 +2503,11 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
           : el.clientHeight;
     if (availH <= 0) return;
     const rowNode = el.querySelector<HTMLElement>('.diff-row');
-    const rowH = rowNode && rowNode.getBoundingClientRect().height > 0 ? rowNode.getBoundingClientRect().height : 42;
+    const fallbackRowH = isMobile ? 48 : 38;
+    const rowH = rowNode && rowNode.getBoundingClientRect().height > 0 ? rowNode.getBoundingClientRect().height : fallbackRowH;
     const next = Math.max(1, Math.floor((availH + gapPx) / (rowH + gapPx)));
     setOpsPerPage((prev) => (prev === next ? prev : next));
-  }, [diffListH, windowH, plan?.operations.length]);
+  }, [diffListH, windowH, plan?.operations.length, isMobile]);
 
   const activeRoles = useMemo(() => {
     const set = new Set<string>();
@@ -2514,7 +2520,7 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
 
   const rolesKey = activeRoles.join(',');
 
-  // Dynamically load contextual producer prompts from /api/studio/prompts
+  // Dynamically load contextual producer prompts from /api/editor/prompts
   useEffect(() => {
     const controller = new AbortController();
     const tele = dspHost.getTelemetry();
@@ -2523,68 +2529,61 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
         ? tele.lufsIntegrated
         : undefined;
 
-    studioClient
+    assistantClient
       .prompts(activeRoles, measured, controller.signal)
       .then((res) => {
         const raw = (res as { prompts?: unknown[] })?.prompts;
         if (!Array.isArray(raw)) return;
-        const normalized: QuickPrompt[] = raw
-          .map((item, idx) => {
-            if (typeof item === 'string') {
-              return { id: `qp-${idx}`, label: item, prompt: item };
-            }
-            if (item && typeof item === 'object') {
-              const obj = item as Record<string, unknown>;
-              const label = String(obj.label ?? obj.prompt ?? '').trim();
-              const promptText = String(obj.prompt ?? obj.label ?? '').trim();
-              if (!label) return null;
-              return { id: String(obj.id ?? `qp-${idx}`), label, prompt: promptText };
-            }
-            return null;
-          })
-          .filter((item): item is QuickPrompt => Boolean(item))
-          .slice(0, 4);
-        if (normalized.length > 0) setQuickPrompts(normalized);
+        setQuickPrompts(normalizeQuickPrompts(raw));
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          console.warn('[assistant] Could not refresh contextual prompts:', err);
+        }
+      });
 
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rolesKey]);
 
   const restorePreviewAudio = useCallback(() => {
+    deltaReqSeqRef.current += 1;
+    setDeltaRendering(false);
+    dawEngine.stopAuditionBuffer();
     const snap = previewSnapshotRef.current;
-    if (!snap) return;
-    for (const [trackId, ts] of snap.tracks.entries()) {
-      dawEngine.updateTrackDevices(trackId, ts.devices);
-      dawEngine.updateTrackBus(trackId, ts.bus);
-      dawEngine.updateTrackMixer(trackId, {
-        volume: ts.volume,
-        pan: ts.pan,
-        muted: ts.muted,
-        solo: ts.solo,
-      });
-      dawEngine.updateTrackSpatial(trackId, ts.spatial);
-      for (const param of ts.automationParams) {
-        const origLane = snap.existingLanes.find((l) => l.trackId === trackId && l.param === param);
-        if (origLane) dawEngine.setAutomationLane(origLane);
-        else dawEngine.clearAutomation(trackId, param);
-      }
+    if (!snap) {
+      setPreviewSide('A');
+      return;
     }
-    dawEngine.setMasterEq(snap.masterEq);
+    restorePreviewAudioSnapshot(snap);
     previewSnapshotRef.current = null;
     setPreviewSide('A');
   }, []);
 
-  // Ensure temporary preview state is restored cleanly on unmount
+  const stopVoiceCaptureSilently = useCallback(() => {
+    const active = voiceCaptureRef.current;
+    if (active) {
+      voiceCaptureRef.current = null;
+      if (active.timerId !== null) window.clearTimeout(active.timerId);
+      active.unsubscribe();
+      dspHost.setCaptureActive(false);
+    }
+    if (voiceReplyAudioRef.current) {
+      voiceReplyAudioRef.current.pause();
+      voiceReplyAudioRef.current = null;
+    }
+    setVoiceActive(false);
+  }, []);
+
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      auditAbortRef.current?.abort();
+      stopVoiceCaptureSilently();
       restorePreviewAudio();
     };
-  }, [restorePreviewAudio]);
+  }, [restorePreviewAudio, stopVoiceCaptureSilently]);
 
-  // Report live loudness-match status to right dock switcher badge
   useEffect(() => {
     onStatusChange?.({
       matched: Boolean(plan),
@@ -2595,18 +2594,83 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
   }, [onStatusChange, plan, previewSide, busy]);
 
   const applyPreviewAudio = useCallback(
-    (targetPlan: StagedPlan) => {
+    (targetPlan: StagedPlan, indices?: ReadonlySet<number>, deltaMode = false) => {
       restorePreviewAudio();
       const state = useDawStore.getState();
-      const computed = computeNextStateForOps(targetPlan.operations, state);
+      const chosenOps = indices
+        ? targetPlan.operations.filter((_, i) => indices.has(i))
+        : targetPlan.operations;
+      if (chosenOps.length === 0) {
+        setPreviewSide('A');
+        return;
+      }
 
-      // Snapshot every affected track (plus master for loudness-matched compensationDb)
+      const computed = computeNextStateForOps(chosenOps, state);
+
+      if (deltaMode) {
+        // True B − A acoustic phase-null delta audition across ALL EQ, comp, reverb, delay, volume, pan, spatial & master edits
+        const reqSeq = ++deltaReqSeqRef.current;
+        const totalDur = Math.max(1, state.duration || 30);
+        const nowPlayhead = dspHost.getPlayhead() || state.playhead || 0;
+        const start = clamp(
+          targetPlan.range?.startSec ?? state.selection?.start ?? nowPlayhead,
+          0,
+          Math.max(0, totalDur - 0.5),
+        );
+        const end = clamp(
+          targetPlan.range?.endSec ?? state.selection?.end ?? start + 6.0,
+          start + 0.5,
+          Math.min(totalDur, start + 12.0),
+        );
+        const { stateA, stateB } = buildPhaseNullSnapshots(state, computed);
+
+        setPreviewSide('delta');
+        setDeltaRendering(true);
+
+        void (async () => {
+          try {
+            const deltaRes = await dawEngine.renderPhaseNullDelta(
+              stateA,
+              stateB,
+              { start, end },
+              { maxSec: Math.max(1, end - start) },
+            );
+            if (deltaReqSeqRef.current !== reqSeq) return;
+            if (useDawStore.getState().isPlaying) {
+              dawEngine.pauseTransport();
+            }
+            await dawEngine.auditionBuffer(deltaRes.deltaNull, deltaRes.sampleRate);
+          } catch (err) {
+            if (deltaReqSeqRef.current !== reqSeq) return;
+            toast.error(sanitizeUiError(err, 'Phase-null delta audition failed'));
+            setPreviewSide('A');
+          } finally {
+            if (deltaReqSeqRef.current === reqSeq) {
+              setDeltaRendering(false);
+            }
+          }
+        })();
+        return;
+      }
+
       const affectedIds = new Set<string>(['master']);
       for (const id of computed.trackDevices.keys()) affectedIds.add(id);
       for (const id of computed.trackBuses.keys()) affectedIds.add(id);
       for (const id of computed.trackMixers.keys()) affectedIds.add(id);
       for (const id of computed.trackSpatials.keys()) affectedIds.add(id);
       for (const lane of computed.automationLanes) affectedIds.add(lane.trackId);
+      for (const vca of computed.vcaUpdates) {
+        for (const memberId of vca.memberTrackIds ?? []) affectedIds.add(memberId);
+      }
+      for (const aux of computed.auxUpdates) affectedIds.add(aux.trackId);
+
+      const touchedAuxByTrack = new Map<string, Set<number>>();
+      for (const aux of computed.auxUpdates) {
+        if (aux.sendLevel === undefined) continue;
+        const set = touchedAuxByTrack.get(aux.trackId) ?? new Set<number>();
+        set.add(aux.auxIdx);
+        touchedAuxByTrack.set(aux.trackId, set);
+      }
 
       const snapTracks = new Map<string, TrackSnapshot>();
       for (const id of affectedIds) {
@@ -2619,7 +2683,11 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
           muted: Boolean(t.mixer?.muted ?? t.muted),
           solo: Boolean(t.mixer?.solo ?? t.solo),
           devices: structuredClone(t.devices ?? []),
-          bus: { ...DEFAULT_BUS, ...(t.bus ?? {}) },
+          bus: {
+            ...DEFAULT_BUS,
+            ...(t.bus ?? {}),
+            ...(t.bus?.sends ? { sends: structuredClone(t.bus.sends) } : {}),
+          },
           spatial: {
             ...DEFAULT_SPATIAL,
             ...(t.spatial ?? {}),
@@ -2628,19 +2696,24 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
           automationParams: computed.automationLanes
             .filter((l) => l.trackId === id)
             .map((l) => l.param),
+          touchedAuxIndices: Array.from(touchedAuxByTrack.get(id) ?? []),
         });
       }
 
       previewSnapshotRef.current = {
         tracks: snapTracks,
-        masterEq: {
-          ...state.masterEq,
-          bands: state.masterEq.bands.map((b) => ({ ...b })),
-        },
         existingLanes: structuredClone(state.automationLanes),
+        bpm: state.bpm,
+        tempoMap: structuredClone(state.tempoMap ?? []),
+        vcaGroups: structuredClone(state.vcaGroups ?? []),
+        touchedVcaIndices: Array.from(new Set(computed.vcaUpdates.map((v) => v.vcaIdx))),
+        dimSolo: state.dimSolo,
+        monoMaster: state.monoMaster,
+        auxReturns: structuredClone(state.auxReturns),
+        auxBuses: { ...(state.auxBuses ?? {}) },
+        controlRoom: structuredClone(state.controlRoom),
       };
 
-      // Apply staged DSP graph live to dawEngine without mutating store history
       for (const [id, devices] of computed.trackDevices.entries()) {
         dawEngine.updateTrackDevices(id, devices);
       }
@@ -2653,11 +2726,47 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
       for (const lane of computed.automationLanes) {
         dawEngine.setAutomationLane(lane);
       }
-      if (computed.masterEq) {
-        dawEngine.setMasterEq(computed.masterEq);
+      if (computed.tempoNodes.length > 0) {
+        dawEngine.setTempoMap(computed.tempoNodes);
+        if (computed.primaryBpm !== null) {
+          dawEngine.setBpm(computed.primaryBpm);
+        }
+      }
+      for (const vca of computed.vcaUpdates) {
+        if (vca.gain !== undefined) dawEngine.setVcaGain(vca.vcaIdx, vca.gain);
+        if (vca.muted !== undefined) dawEngine.setVcaMute(vca.vcaIdx, vca.muted);
+        for (const memberId of vca.memberTrackIds ?? []) {
+          dawEngine.setTrackVca(memberId, vca.vcaIdx);
+        }
+      }
+      let auxReturnsChanged = false;
+      const previewAuxReturns: AuxReturns = structuredClone(state.auxReturns);
+      for (const aux of computed.auxUpdates) {
+        if (aux.sendLevel !== undefined) {
+          dawEngine.setTrackSend(aux.trackId, {
+            auxIdx: aux.auxIdx,
+            gain: aux.sendLevel,
+            tap: aux.preFader ? 'pre-fader' : 'post-fader',
+          });
+        }
+        if (aux.soloSafe !== undefined) {
+          dawEngine.setTrackSoloSafe(aux.trackId, aux.soloSafe);
+        }
+        if (aux.returnId && (aux.returnGainDb !== undefined || aux.soloSafe !== undefined)) {
+          const ch = previewAuxReturns[aux.returnId];
+          if (aux.returnGainDb !== undefined) ch.gainDb = aux.returnGainDb;
+          if (aux.soloSafe !== undefined) ch.soloSafe = aux.soloSafe;
+          auxReturnsChanged = true;
+        }
+      }
+      if (auxReturnsChanged) {
+        dawEngine.syncAuxReturns(previewAuxReturns);
+      }
+      if (computed.controlRoom) {
+        dawEngine.setMonitorState(computed.controlRoom);
       }
 
-      // Apply loudness-matched compensationDb on master bus so A/B compares at Δ 0.0 LUFS
+      // Loudness-matched compensationDb on master bus so A/B compares at Δ 0.0 LUFS
       const compDb = targetPlan.loudnessMatch.compensationDb || 0;
       const masterBus = computed.trackBuses.get('master') ?? {
         ...DEFAULT_BUS,
@@ -2668,7 +2777,7 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
       }
       dawEngine.updateTrackBus('master', {
         ...masterBus,
-        trimDb: Math.max(-24, Math.min(24, masterBus.trimDb + compDb)),
+        trimDb: clamp(masterBus.trimDb + compDb, -24, 24),
       });
 
       setPreviewSide('B');
@@ -2676,63 +2785,107 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
     [restorePreviewAudio],
   );
 
-  const handleToggleAB = () => {
+  const runStage2Audit = useCallback(
+    (turnId: string, stagedPlan: StagedPlan, targetSongId?: string) => {
+      auditAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      auditAbortRef.current = ctrl;
+      setAuditBusy(true);
+      setAuditResult(null);
+
+      void (async () => {
+        try {
+          const wavB64 = await renderAuditPreviewWavBase64(stagedPlan.range, stagedPlan.operations);
+          if (ctrl.signal.aborted || !wavB64) {
+            setAuditBusy(false);
+            return;
+          }
+          const audited = await requestAssistantAudit(
+            {
+              turnId,
+              songId: targetSongId,
+              previewAudioB64: wavB64,
+              plan: stagedPlan,
+              operations: stagedPlan.operations,
+            },
+            ctrl.signal,
+          );
+          if (!ctrl.signal.aborted) {
+            setAuditResult(audited);
+          }
+        } catch (err) {
+          if (!ctrl.signal.aborted) {
+            console.warn('[assistant] Non-blocking acoustic check skipped:', err);
+          }
+        } finally {
+          if (auditAbortRef.current === ctrl) {
+            auditAbortRef.current = null;
+          }
+          if (!ctrl.signal.aborted) {
+            setAuditBusy(false);
+          }
+        }
+      })();
+    },
+    [],
+  );
+
+  const handleSelectAuditionMode = (mode: PreviewSide) => {
     if (!plan) return;
-    if (previewSide === 'B') {
+    if (mode === 'A') {
       restorePreviewAudio();
-    } else {
-      applyPreviewAudio(plan);
+      return;
     }
+    applyPreviewAudio(plan, selectedOpIndices, mode === 'delta');
+  };
+
+  const handleToggleOpSelection = (opIndex: number) => {
+    if (!plan || applied) return;
+    setSelectedOpIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(opIndex)) next.delete(opIndex);
+      else next.add(opIndex);
+      if (previewSide === 'B' || previewSide === 'delta') {
+        applyPreviewAudio(plan, next, previewSide === 'delta');
+      }
+      return next;
+    });
   };
 
   const handleApplyPlan = () => {
     if (!plan || applied) return;
-    // Restore clean pre-preview engine state before committing so Undo snapshot is exact
+    const chosenOps = plan.operations.filter((_, idx) => selectedOpIndices.has(idx));
+    if (chosenOps.length === 0) return;
+
     restorePreviewAudio();
+    applyStagedOpsToStore(chosenOps, useDawStore.getState());
 
-    const store = useDawStore.getState();
-    const computed = computeNextStateForOps(plan.operations, store);
-
-    store.pushHistory();
-
-    for (const [id, devices] of computed.trackDevices.entries()) {
-      store.setTrackDevices(id, devices);
-    }
-    for (const [id, bus] of computed.trackBuses.entries()) {
-      store.updateTrackBus(id, bus);
-    }
-    for (const [id, mixer] of computed.trackMixers.entries()) {
-      store.updateTrackMixer(id, mixer);
-    }
-    for (const [id, spatial] of computed.trackSpatials.entries()) {
-      store.updateTrackSpatial(id, spatial);
-    }
-    for (const lane of computed.automationLanes) {
-      store.upsertAutomationLane(lane);
-    }
-    if (computed.masterEq) {
-      store.updateMasterEq(computed.masterEq);
-    }
-    if (computed.matchTargetLufs !== null) {
-      store.setMatchTargetLufs(computed.matchTargetLufs);
-      void dawEngine.matchLufs(computed.matchTargetLufs);
-    }
+    const recordedTurn: PriorTurnRecord = {
+      prompt: (userPrompt || plan.title || 'Mix adjustment').slice(0, 1000),
+      appliedOps: chosenOps.slice(0, 16).map(sanitizeOperationForApi),
+    };
+    setPriorTurns((prev) => [...prev, recordedTurn].slice(-MAX_PRIOR_TURNS));
 
     setApplied(true);
-    toast.success(`Applied ${plan.operations.length} mix edit${plan.operations.length === 1 ? '' : 's'}`);
+    toast.success(`Applied ${chosenOps.length} mix diff${chosenOps.length === 1 ? '' : 's'}`);
   };
 
   const handleDismissPlan = () => {
+    auditAbortRef.current?.abort();
     restorePreviewAudio();
     setPlan(null);
+    setSelectedOpIndices(new Set());
     setUserPrompt(null);
     setApplied(false);
+    setAuditBusy(false);
+    setAuditResult(null);
     setErrorText(null);
     setOpsPage(0);
   };
 
   const handleScanMix = async () => {
     if (busy) return;
+    auditAbortRef.current?.abort();
     restorePreviewAudio();
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -2741,18 +2894,26 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
     setBusy(true);
     setErrorText(null);
     setApplied(false);
+    setAuditBusy(false);
+    setAuditResult(null);
     setOpsPage(0);
-    setUserPrompt('Run objective masking, headroom & loudness analysis.');
-    setStatusStep('Measuring spectral masking & headroom...');
+    setUserPrompt('Run masking, headroom & loudness scan.');
+    setStatusStep('Measuring balance, masking & headroom...');
 
     try {
-      const payload = buildTelemetryPayload();
+      const payload = buildAssistantPayload({ branchId, priorTurns });
+      const snapshot = payload.meterSnapshot ?? (await measureOfflineSnapshot());
+      if (controller.signal.aborted) return;
+      if (!snapshot) {
+        setErrorText('Play the track briefly so live loudness and balance can be measured.');
+        return;
+      }
       const report = (await mixClient.analyze(
         {
           songId: payload.songId,
           targetLufs: payload.targetLufs,
-          master: payload.meterSnapshot.master,
-          tracks: payload.meterSnapshot.tracks,
+          master: snapshot.master,
+          tracks: snapshot.tracks,
         },
         controller.signal,
       )) as Record<string, any>;
@@ -2767,22 +2928,24 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
         rationale:
           typeof report?.summary === 'string' && report.summary.trim()
             ? report.summary.trim()
-            : `Measured ${payload.meterSnapshot.master.lufsI.toFixed(1)} LUFS against ${payload.targetLufs.toFixed(1)} LUFS target.`,
+            : `Measured ${snapshot.master.lufsI.toFixed(1)} LUFS against ${payload.targetLufs.toFixed(1)} LUFS target.`,
         loudnessMatch: {
           targetLufs: typeof lm.targetLufs === 'number' ? lm.targetLufs : payload.targetLufs,
-          measuredLufs: typeof lm.measuredLufs === 'number' ? lm.measuredLufs : payload.meterSnapshot.master.lufsI,
+          measuredLufs: typeof lm.measuredLufs === 'number' ? lm.measuredLufs : snapshot.master.lufsI,
           compensationDb: typeof lm.abCompensationDb === 'number' ? lm.abCompensationDb : 0,
           deltaLufs: typeof lm.deltaLufs === 'number' ? lm.deltaLufs : 0,
         },
         operations: stagedOps,
       };
+      const allIdx = new Set(stagedOps.map((_, i) => i));
       setPlan(nextPlan);
+      setSelectedOpIndices(allIdx);
       if (stagedOps.length > 0) {
-        applyPreviewAudio(nextPlan);
+        applyPreviewAudio(nextPlan, allIdx, false);
       }
     } catch (err: unknown) {
       if (controller.signal.aborted) return;
-      setErrorText(err instanceof Error ? err.message : 'Mix analysis failed');
+      setErrorText(sanitizeUiError(err, 'Mix analysis failed'));
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
       setBusy(false);
@@ -2794,80 +2957,231 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
     const trimmed = (promptText ?? input).trim();
     if (!trimmed || busy) return;
 
+    const run = async (retry: boolean): Promise<void> => {
+      if (
+        !retry &&
+        !(await openGate({
+          steps: ['login', 'terms', 'funding'],
+          action: 'studio',
+        }))
+      ) {
+        return;
+      }
+
+      auditAbortRef.current?.abort();
+      restorePreviewAudio();
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setInput('');
+      setUserPrompt(trimmed);
+      setBusy(true);
+      setErrorText(null);
+      setApplied(false);
+      setAuditBusy(false);
+      setAuditResult(null);
+      setOpsPage(0);
+      setStatusStep('Analyzing session balance...');
+
+      const streamedOps: StagedOp[] = [];
+      let resolvedPlan: StagedPlan | null = null;
+      let capturedTurnId: string | undefined;
+      let streamError: string | null = null;
+
+      try {
+        const payload = buildAssistantPayload({ branchId, priorTurns });
+        const result = await assistantClient.turn(
+          {
+            ...(payload as Record<string, unknown>),
+            prompt: trimmed,
+            stream: true,
+          } as any,
+          {
+            signal: controller.signal,
+            onEvent: (ev) => {
+              const type = String(ev.type || '');
+              if (type === 'status' && typeof ev.step === 'string') {
+                setStatusStep(ev.step);
+              } else if (type === 'operation' && ev.operation && typeof ev.operation === 'object') {
+                streamedOps.push(ev.operation as StagedOp);
+              } else if ((type === 'plan' || type === 'done') && ev.plan && typeof ev.plan === 'object') {
+                resolvedPlan = ev.plan as StagedPlan;
+                if (type === 'done' && typeof ev.turnId === 'string' && ev.turnId.trim()) {
+                  capturedTurnId = ev.turnId.trim();
+                }
+              } else if (type === 'error' && typeof ev.message === 'string') {
+                streamError = ev.message;
+              }
+            },
+          },
+        );
+
+        if (controller.signal.aborted) return;
+        if (streamError) throw new Error(streamError);
+
+        if (!capturedTurnId && typeof (result as Record<string, unknown>)?.turnId === 'string') {
+          capturedTurnId = String((result as Record<string, unknown>).turnId).trim() || undefined;
+        }
+
+        const finalPlan: StagedPlan | null =
+          resolvedPlan ??
+          ((result as Record<string, unknown>)?.plan as StagedPlan | undefined) ??
+          (streamedOps.length > 0
+            ? {
+                id: `turn_${Date.now().toString(36)}`,
+                title: 'STAGED MIX EDITS',
+                rationale: String(
+                  (result as Record<string, unknown>)?.summary ||
+                    'Staged edits ready for loudness-matched audition.',
+                ),
+                loudnessMatch: {
+                  targetLufs: matchTargetLufs,
+                  measuredLufs: null,
+                  compensationDb: 0,
+                  deltaLufs: 0,
+                },
+                operations: streamedOps,
+              }
+            : null);
+
+        if (!finalPlan) {
+          throw new Error('No mix edits returned for that request.');
+        }
+
+        const allIdx = new Set(finalPlan.operations.map((_, i) => i));
+        setPlan(finalPlan);
+        setSelectedOpIndices(allIdx);
+        if (finalPlan.operations.length > 0) {
+          applyPreviewAudio(finalPlan, allIdx, false);
+          if (capturedTurnId) {
+            runStage2Audit(capturedTurnId, finalPlan, payload.songId);
+          }
+        }
+        void refreshSession();
+        void refreshCredits();
+      } catch (err: unknown) {
+        if (controller.signal.aborted) return;
+        if (err instanceof UnpaidError) {
+          if (abortRef.current === controller) abortRef.current = null;
+          setBusy(false);
+          setStatusStep('');
+          if (
+            !retry &&
+            (await openGate({
+              steps: ['terms', 'funding'],
+              action: 'studio',
+              reason: 'Out of credits. Add credits to continue.',
+              force: true,
+            }))
+          ) {
+            return run(true);
+          }
+          setInput(trimmed);
+          setUserPrompt(null);
+          return;
+        }
+        setErrorText(sanitizeUiError(err, 'Mix assistant request failed'));
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setBusy(false);
+        setStatusStep('');
+      }
+    };
+
+    return run(false);
+  };
+
+  const handleMatchReferenceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || busy) return;
+
+    auditAbortRef.current?.abort();
     restorePreviewAudio();
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
-    setInput('');
-    setUserPrompt(trimmed);
     setBusy(true);
     setErrorText(null);
     setApplied(false);
+    setAuditBusy(false);
+    setAuditResult(null);
     setOpsPage(0);
-    setStatusStep('Analyzing session telemetry...');
-
-    const streamedOps: StagedOp[] = [];
-    let resolvedPlan: StagedPlan | null = null;
-    let streamError: string | null = null;
+    setUserPrompt(`Match reference: ${file.name}`);
+    setStatusStep('Analyzing reference tone, loudness & stereo width locally...');
 
     try {
-      const payload = buildTelemetryPayload();
-      const result = await studioClient.turn(
-        {
-          ...(payload as Record<string, unknown>),
-          prompt: trimmed,
-          stream: true,
-        } as any,
-        {
-          signal: controller.signal,
-          onEvent: (ev) => {
-            const type = String(ev.type || '');
-            if (type === 'status' && typeof ev.step === 'string') {
-              setStatusStep(ev.step);
-            } else if (type === 'operation' && ev.operation && typeof ev.operation === 'object') {
-              streamedOps.push(ev.operation as StagedOp);
-            } else if ((type === 'plan' || type === 'done') && ev.plan && typeof ev.plan === 'object') {
-              resolvedPlan = ev.plan as StagedPlan;
-            } else if (type === 'error' && typeof ev.message === 'string') {
-              streamError = ev.message;
-            }
-          },
-        },
-      );
-
+      const refBuf = await decodeAudioBuffer(await file.arrayBuffer());
       if (controller.signal.aborted) return;
-      if (streamError) throw new Error(streamError);
 
-      const finalPlan: StagedPlan | null =
-        resolvedPlan ??
-        ((result as Record<string, unknown>)?.plan as StagedPlan | undefined) ??
-        (streamedOps.length > 0
-          ? {
-              id: `turn_${Date.now().toString(36)}`,
-              title: 'STAGED MIX EDITS',
-              rationale: String((result as Record<string, unknown>)?.summary || 'Staged edits ready for loudness-matched audition.'),
-              loudnessMatch: {
-                targetLufs: matchTargetLufs,
-                measuredLufs: null,
-                compensationDb: 0,
-                deltaLufs: 0,
-              },
-              operations: streamedOps,
+      const state = useDawStore.getState();
+      const totalDur = Math.max(1, state.duration || 30);
+      const startSec = clamp(state.selection?.start ?? 0, 0, Math.max(0, totalDur - 1));
+      const endSec = clamp(state.selection?.end ?? Math.min(totalDur, startSec + 16), startSec + 1, totalDur);
+      const audibleTrackIds = state.tracks
+        .filter((t) => t.mounted !== false && !(t.muted || t.mixer?.muted) && t.clips.length > 0)
+        .map((t) => t.id);
+
+      let userLeft: Float32Array | null = null;
+      let userRight: Float32Array | null = null;
+      let sampleRate = refBuf.sampleRate || 48000;
+
+      if (audibleTrackIds.length > 0) {
+        try {
+          const wavBlob = await dawEngine.render(audibleTrackIds, endSec, false, startSec);
+          const parsed = parseWav(await wavBlob.arrayBuffer(), { strict: false });
+          if (parsed && parsed.totalFrames > 0) {
+            sampleRate = parsed.sampleRate;
+            userLeft = new Float32Array(parsed.totalFrames);
+            userRight = new Float32Array(parsed.totalFrames);
+            for (let i = 0; i < parsed.totalFrames; i++) {
+              userLeft[i] = parsed.readSample(i, 0);
+              userRight[i] = parsed.readSample(i, parsed.channels > 1 ? 1 : 0);
             }
-          : null);
-
-      if (!finalPlan) {
-        throw new Error('No mix edits returned for that request.');
+          }
+        } catch (renderErr) {
+          console.warn('[assistant] Master bounce unavailable for reference match, using clip buffer:', renderErr);
+        }
       }
 
-      setPlan(finalPlan);
-      if (finalPlan.operations.length > 0) {
-        applyPreviewAudio(finalPlan);
+      if (!userLeft || !userRight) {
+        const master = state.tracks.find((t) => t.id === 'master') ?? state.tracks[0];
+        const clip = master?.clips[0];
+        const masterBuf = master && clip ? dawEngine.getClipAudioBuffer(master.id, clip.id) : undefined;
+        if (!masterBuf || masterBuf.length === 0) {
+          throw new Error('Load or play audio in the timeline before matching a reference track.');
+        }
+        sampleRate = masterBuf.sampleRate || 48000;
+        userLeft = masterBuf.getChannelData(0);
+        userRight = masterBuf.numberOfChannels > 1 ? masterBuf.getChannelData(1) : userLeft;
       }
-    } catch (err: unknown) {
+
+      const refLeft = refBuf.getChannelData(0);
+      const refRight = refBuf.numberOfChannels > 1 ? refBuf.getChannelData(1) : refLeft;
+      const result = await runReferenceMatchOffThread({
+        userLeft,
+        userRight,
+        refLeft,
+        refRight,
+        sampleRate,
+      });
       if (controller.signal.aborted) return;
-      setErrorText(err instanceof Error ? err.message : 'Mix assistant request failed');
+
+      const staged = matchResultToStagedPlan(result, file.name);
+      const allIdx = new Set(staged.operations.map((_, i) => i));
+      setPlan(staged);
+      setSelectedOpIndices(allIdx);
+      setOpsPage(0);
+      if (staged.operations.length > 0) {
+        applyPreviewAudio(staged, allIdx, false);
+      }
+      toast.success('Reference match staged locally ($0)');
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setErrorText(sanitizeUiError(err, 'Reference match failed'));
+      }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
       setBusy(false);
@@ -2875,17 +3189,206 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
     }
   };
 
+  const handleVoiceTurn = async (
+    params: { audioBytes?: Uint8Array; prompt?: string; sessionDurationSec: number },
+    retry = false,
+  ): Promise<void> => {
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+
+    setBusy(true);
+    setErrorText(null);
+    setApplied(false);
+    setAuditBusy(false);
+    setAuditResult(null);
+    setStatusStep('Running Talk Assistant turn...');
+
+    try {
+      const state = useDawStore.getState();
+      const targetSongId = state.songId || songId || 'session';
+      const liveRes = await runCompanionTurn(
+        {
+          songId: targetSongId,
+          ...(params.audioBytes
+            ? { audioBase64: uint8ToBase64(params.audioBytes), mimeType: 'audio/wav' }
+            : {}),
+          ...(params.prompt?.trim() ? { prompt: params.prompt.trim() } : {}),
+          sessionDurationSec: Math.max(1, Math.min(180, Math.round(params.sessionDurationSec))),
+          selectedTrackId: state.selectedTrackId,
+          playheadSec: dspHost.getPlayhead() || state.playhead || 0,
+          selection: state.selection,
+          snapshot: buildAssistantPayload({ branchId, priorTurns }),
+        },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+
+      const actions = Array.isArray(liveRes.actions) ? liveRes.actions : [];
+      const dispatched = applyCompanionActions(actions, { onPrepareEdit });
+
+      if (dispatched.stagedOps.length > 0) {
+        const nextPlan: StagedPlan = {
+          id: `voice-companion-${Date.now()}`,
+          title: dispatched.stageTitle || 'TALK ASSISTANT',
+          rationale:
+            dispatched.stageRationale ||
+            liveRes.reply ||
+            'Staged talk assistant adjustments on preview branch.',
+          loudnessMatch: {
+            targetLufs: dispatched.targetLufs ?? matchTargetLufs,
+            measuredLufs: null,
+            compensationDb: dispatched.compensationDb,
+            deltaLufs: 0,
+          },
+          operations: dispatched.stagedOps,
+        };
+        const allIdx = new Set(dispatched.stagedOps.map((_, i) => i));
+        setPlan(nextPlan);
+        setSelectedOpIndices(allIdx);
+        setOpsPage(0);
+        applyPreviewAudio(nextPlan, allIdx, false);
+      } else if (dispatched.preparedEdit) {
+        const pe = dispatched.preparedEdit;
+        toast.success(
+          `Prepared ${pe.task.toUpperCase()} (${formatShortTime(pe.startSec)}–${formatShortTime(pe.endSec)}) · ${pe.estimatedCredits} CR — review & confirm in Deck`,
+        );
+      } else if (liveRes.reply) {
+        toast.success(liveRes.reply);
+      }
+
+      if (liveRes.audioBase64) {
+        const mime = liveRes.mimeType || 'audio/wav';
+        const replyAudio = new Audio(`data:${mime};base64,${liveRes.audioBase64}`);
+        voiceReplyAudioRef.current = replyAudio;
+        void replyAudio.play().catch((playErr) => {
+          console.warn('[assistant] Could not auto-play voice companion reply audio:', playErr);
+        });
+      }
+
+      void refreshSession();
+      void refreshCredits();
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof UnpaidError && !retry) {
+        setBusy(false);
+        setStatusStep('');
+        if (
+          await openGate({
+            steps: ['terms', 'funding'],
+            action: 'studio',
+            reason: 'Out of credits. Add credits to continue.',
+            force: true,
+          })
+        ) {
+          return handleVoiceTurn(params, true);
+        }
+        return;
+      }
+      setErrorText(sanitizeUiError(err, 'Talk Assistant turn failed'));
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      setBusy(false);
+      setStatusStep('');
+    }
+  };
+
+  const finishVoiceCapture = useCallback(async () => {
+    const active = voiceCaptureRef.current;
+    if (!active) {
+      setVoiceActive(false);
+      return;
+    }
+    voiceCaptureRef.current = null;
+    if (active.timerId !== null) window.clearTimeout(active.timerId);
+    active.unsubscribe();
+    dspHost.setCaptureActive(false);
+    setVoiceActive(false);
+
+    if (active.chunks.length === 0) {
+      toast.info('No microphone audio captured.');
+      return;
+    }
+    const elapsedSec = Math.max(1, (Date.now() - active.startedAt) / 1000);
+    const sourceRate = dspHost.sampleRate || 48000;
+    const mono16k = resampleMono(active.chunks, sourceRate, 16000);
+    if (mono16k.length === 0) return;
+    const wavBytes = encodeWav([mono16k], 16000, 16, { dither: false });
+    await handleVoiceTurn({ audioBytes: wavBytes, sessionDurationSec: elapsedSec }, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [branchId, matchTargetLufs, onPrepareEdit, priorTurns, songId]);
+
+  const handleToggleVoiceCompanion = async () => {
+    if (busy) return;
+    if (voiceActive) {
+      await finishVoiceCapture();
+      return;
+    }
+    if (!(await openGate({ steps: ['login', 'terms', 'funding'], action: 'studio' }))) {
+      toast.info('Sign in with microphone access to use Talk Assistant.');
+      return;
+    }
+    try {
+      await dspHost.init();
+      const connected = await dspHost.ensureMicInputConnected();
+      if (!connected) {
+        toast.error('Microphone access is required for Talk Assistant.');
+        return;
+      }
+      const chunks: Float32Array[] = [];
+      const unsubscribe = dspHost.subscribeCaptureChunks((left, right) => {
+        if (left.length === 0) return;
+        const mono = new Float32Array(left.length);
+        const hasRight = right.length === left.length;
+        for (let i = 0; i < left.length; i++) {
+          mono[i] = hasRight ? (left[i] + right[i]) * 0.5 : left[i];
+        }
+        chunks.push(mono);
+      });
+      const timerId = window.setTimeout(() => {
+        void finishVoiceCapture();
+      }, 20_000);
+      voiceCaptureRef.current = {
+        unsubscribe,
+        chunks,
+        startedAt: Date.now(),
+        timerId,
+      };
+      dspHost.setCaptureActive(true);
+      setVoiceActive(true);
+    } catch (err) {
+      console.warn('[assistant] Could not start Voice Companion capture:', err);
+      toast.error('Could not start Talk Assistant microphone capture.');
+    }
+  };
+
+  const selectedCount = plan
+    ? plan.operations.reduce((cnt, _, idx) => cnt + (selectedOpIndices.has(idx) ? 1 : 0), 0)
+    : 0;
   const totalOpPages = plan ? Math.max(1, Math.ceil(plan.operations.length / opsPerPage)) : 1;
   const safeOpPage = Math.max(0, Math.min(totalOpPages - 1, opsPage));
   const visibleOps = plan
-    ? plan.operations.slice(safeOpPage * opsPerPage, (safeOpPage + 1) * opsPerPage)
+    ? plan.operations
+        .map((op, origIdx) => ({ op, origIdx }))
+        .slice(safeOpPage * opsPerPage, (safeOpPage + 1) * opsPerPage)
     : [];
+
+  const flaggedPills = useMemo(() => {
+    if (!auditResult || auditResult.passed) return [];
+    return AUDIT_CHECK_PILLS.filter((pill) => auditResult.checks[pill.key]?.detected);
+  }, [auditResult]);
 
   return (
     <div className={`asst-panel ${isIdle ? 'is-idle' : 'has-active-card'}`}>
+      <input
+        ref={refFileInputRef}
+        type="file"
+        accept="audio/*"
+        hidden
+        aria-label="Choose reference audio track"
+        onChange={(e) => void handleMatchReferenceFile(e)}
+      />
       <div className="asst-feed">
-        {userPrompt && !isMobile && <div className="msg-user">{userPrompt}</div>}
-
         {busy && (
           <div className="msg-asst-card is-loading">
             <div className="asst-card-head">
@@ -2893,13 +3396,15 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
                 <Loader2 size={12} className="toolbox-spin-icon" />
                 <span>STAGING PLAN</span>
               </span>
-              <button
-                type="button"
-                className="deck-btn-xs"
-                onClick={() => abortRef.current?.abort()}
-              >
-                STOP
-              </button>
+              <Tooltip title="Stop analysis" description="Cancel the current mix assistant request">
+                <button
+                  type="button"
+                  className="asst-dismiss-btn"
+                  onClick={() => abortRef.current?.abort()}
+                >
+                  STOP
+                </button>
+              </Tooltip>
             </div>
             <div className="asst-diag">{statusStep || 'Analyzing mix...'}</div>
           </div>
@@ -2909,9 +3414,16 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
           <div className="msg-asst-card is-error" role="alert">
             <div className="asst-card-head">
               <span className="asst-card-title">ASSISTANT</span>
-              <button type="button" className="deck-btn-xs" onClick={handleDismissPlan} aria-label="Dismiss error">
-                <X size={12} />
-              </button>
+              <Tooltip title="Dismiss error" description="Clear this status message">
+                <button
+                  type="button"
+                  className="asst-dismiss-btn"
+                  onClick={handleDismissPlan}
+                  aria-label="Dismiss error"
+                >
+                  <X size={12} />
+                </button>
+              </Tooltip>
             </div>
             <div className="asst-diag">{errorText}</div>
           </div>
@@ -2919,37 +3431,93 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
 
         {plan && !busy && (
           <div className="msg-asst-card">
+            {/* Top Audition Switcher (A · Orig | B · Diff | Δ · Null) + Live Acoustic Check Badge */}
             <div className="asst-card-head">
-              <span className="asst-card-title">
-                ◈ {plan.title} · {plan.operations.length} EDIT{plan.operations.length === 1 ? '' : 'S'}
-              </span>
+              <div
+                className="asst-audit-row"
+                role="group"
+                aria-label="Loudness-matched audition mode"
+              >
+                {(
+                  [
+                    { id: 'A' as const, label: 'A · Orig' },
+                    { id: 'B' as const, label: 'B · Diff' },
+                    { id: 'delta' as const, label: 'Δ · Null' },
+                  ] as const
+                ).map((mode) => {
+                  const active = previewSide === mode.id;
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      aria-pressed={active}
+                      disabled={applied}
+                      className={`asst-delta-toggle ${active ? 'active' : ''}`}
+                      onClick={() => handleSelectAuditionMode(mode.id)}
+                    >
+                      {mode.id === 'delta' && deltaRendering ? 'Δ · …' : mode.label}
+                    </button>
+                  );
+                })}
+              </div>
+
               <div className="asst-card-head-right">
+                {auditBusy && (
+                  <span className="asst-audit-pill" role="status">
+                    <Loader2 size={10} className="toolbox-spin-icon" />
+                    <span>Acoustic Check...</span>
+                  </span>
+                )}
+                {!auditBusy && auditResult && auditResult.passed && (
+                  <span
+                    className="asst-range-pill"
+                    role="status"
+                    data-testid="acoustic-check-badge"
+                  >
+                    <Check size={10} />
+                    <span>Acoustic Check Passed ({auditResult.mixTranslationScore}/100)</span>
+                  </span>
+                )}
+                {!auditBusy && auditResult && !auditResult.passed && (
+                  <span
+                    className="asst-audit-pill is-warn"
+                    role="status"
+                    data-testid="acoustic-check-badge"
+                  >
+                    <AlertTriangle size={10} />
+                    <span>Check ({auditResult.mixTranslationScore}/100)</span>
+                  </span>
+                )}
                 {totalOpPages > 1 && (
                   <div className="asst-ops-pager">
-                    <button
-                      type="button"
-                      className="lyrics-pager-btn"
-                      disabled={safeOpPage <= 0}
-                      onClick={() => setOpsPage((p) => Math.max(0, p - 1))}
-                      aria-label="Previous staged edits"
-                    >
-                      ‹
-                    </button>
+                    <Tooltip title="Previous staged edits">
+                      <button
+                        type="button"
+                        className="asst-dismiss-btn"
+                        disabled={safeOpPage <= 0}
+                        onClick={() => setOpsPage((p) => Math.max(0, p - 1))}
+                        aria-label="Previous staged edits"
+                      >
+                        ‹
+                      </button>
+                    </Tooltip>
                     <span>
                       {safeOpPage + 1}/{totalOpPages}
                     </span>
-                    <button
-                      type="button"
-                      className="lyrics-pager-btn"
-                      disabled={safeOpPage >= totalOpPages - 1}
-                      onClick={() => setOpsPage((p) => Math.min(totalOpPages - 1, p + 1))}
-                      aria-label="Next staged edits"
-                    >
-                      ›
-                    </button>
+                    <Tooltip title="Next staged edits">
+                      <button
+                        type="button"
+                        className="asst-dismiss-btn"
+                        disabled={safeOpPage >= totalOpPages - 1}
+                        onClick={() => setOpsPage((p) => Math.min(totalOpPages - 1, p + 1))}
+                        aria-label="Next staged edits"
+                      >
+                        ›
+                      </button>
+                    </Tooltip>
                   </div>
                 )}
-                {plan.range && (
+                {!auditBusy && !auditResult && plan.range && (
                   <span className="asst-range-pill">
                     {formatShortTime(plan.range.startSec)} – {formatShortTime(plan.range.endSec)}
                   </span>
@@ -2957,51 +3525,106 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
               </div>
             </div>
 
-            {!isMobile && <div className="asst-diag">{plan.rationale}</div>}
+            {/* Diagnosis / Rationale — Always visible on BOTH Desktop & Mobile */}
+            <div className="asst-diag" data-testid="assistant-diagnosis">
+              <strong>Diagnosis: </strong>
+              {plan.rationale}
+            </div>
 
+            {/* Stage-2 Flagged Issue Pills with 1-Click Refine Prompt */}
+            {!auditBusy && auditResult && !auditResult.passed && (
+              <div className="asst-audit-row">
+                {flaggedPills.map((pill) => (
+                  <Tooltip key={pill.key} title={`Fix ${pill.label}`} description={pill.refinePrompt}>
+                    <button
+                      type="button"
+                      className="asst-audit-pill is-warn"
+                      data-audit-pill={pill.key}
+                      onClick={() => void handleSubmitPrompt(pill.refinePrompt)}
+                    >
+                      {pill.label} · Refine
+                    </button>
+                  </Tooltip>
+                ))}
+                {flaggedPills.length === 0 && auditResult.refinementSuggested && (
+                  <button
+                    type="button"
+                    className="asst-audit-pill is-warn"
+                    data-audit-pill="refine"
+                    onClick={() => void handleSubmitPrompt(auditResult.refinementSuggested!)}
+                  >
+                    Refine Balance
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Cherry-Pickable Stock-Knob Diff Rows */}
             {visibleOps.length > 0 && (
               <div ref={diffListRef} className="diff-list">
-                {visibleOps.map((op, idx) => {
+                {visibleOps.map(({ op, origIdx }) => {
                   const rowColor = resolveOpAccent(op, tracks);
+                  const checked = selectedOpIndices.has(origIdx);
+                  const trackObj = op.trackId ? tracks.find((t) => t.id === op.trackId) : undefined;
+                  const trackCode = shortTrackCode(
+                    trackObj ?? (op.trackId ? { id: op.trackId, name: op.trackId } : undefined),
+                  );
                   return (
-                    <div
-                      key={`${op.op}-${op.trackId ?? 'm'}-${safeOpPage * opsPerPage + idx}`}
+                    <label
+                      key={`${op.op}-${op.trackId ?? 'm'}-${origIdx}`}
                       className="diff-row"
                       style={{ '--row-col': rowColor } as React.CSSProperties}
                     >
                       <div className="diff-top">
-                        <span className="diff-label">{op.label}</span>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={applied}
+                          aria-label={`Include ${op.label}`}
+                          onChange={() => handleToggleOpSelection(origIdx)}
+                        />
+                        <span className="diff-label">
+                          [{trackCode}] {op.label}
+                        </span>
                         <span className={`diff-state ${applied ? 'is-applied' : ''}`}>
-                          {applied ? 'APPLIED' : 'STAGED'}
+                          {applied ? 'APPLIED' : op.summary}
                         </span>
                       </div>
-                      <div className="diff-val">{op.summary}</div>
-                    </div>
+                    </label>
                   );
                 })}
               </div>
             )}
 
+            {/* Discard / Apply Bar */}
             <div className="ab-card-bar">
+              <Tooltip title="Discard staged plan" description="Revert preview and close staged edits">
+                <button
+                  type="button"
+                  className="asst-dismiss-btn"
+                  onClick={handleDismissPlan}
+                  aria-label="Discard staged edits"
+                >
+                  <span>Discard</span>
+                </button>
+              </Tooltip>
               {plan.operations.length > 0 && !applied && (
-                <>
-                  <button
-                    type="button"
-                    className={`asst-ab-btn ${previewSide === 'B' ? 'is-b' : ''}`}
-                    onClick={handleToggleAB}
-                  >
-                    <SlidersHorizontal size={12} />
-                    <span>A/B PREVIEW · {previewSide}</span>
-                  </button>
+                <Tooltip
+                  title="Apply selected diffs"
+                  description="Commit checked mix adjustments to your project"
+                >
                   <button
                     type="button"
                     className="asst-apply-btn"
+                    disabled={selectedCount === 0}
                     onClick={handleApplyPlan}
                   >
                     <Check size={12} />
-                    <span>APPLY</span>
+                    <span>
+                      Apply {selectedCount} Diff{selectedCount === 1 ? '' : 's'}
+                    </span>
                   </button>
-                </>
+                </Tooltip>
               )}
               {applied && (
                 <span className="asst-applied-badge">
@@ -3009,14 +3632,6 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
                   <span>APPLIED</span>
                 </span>
               )}
-              <button
-                type="button"
-                className="asst-dismiss-btn"
-                onClick={handleDismissPlan}
-                aria-label="Dismiss staged edits"
-              >
-                <X size={12} />
-              </button>
             </div>
           </div>
         )}
@@ -3024,76 +3639,144 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
         {isIdle && (
           <>
             <div className="asst-idle-bar">
-              <button
-                type="button"
-                className="asst-scan-btn"
-                onClick={() => void handleScanMix()}
+              <Tooltip
+                title="Scan mix"
+                description="Analyze live loudness, dynamics, and spectral balance to propose fixes"
               >
-                <Radar size={13} />
-                <span>SCAN MIX</span>
-              </button>
-              <span ref={idleLufsPillRef} className="asst-target-pill">
-                {matchTargetLufs.toFixed(0)} LUFS
-              </span>
+                <button
+                  type="button"
+                  className="asst-scan-btn"
+                  onClick={() => void handleScanMix()}
+                >
+                  <Radar size={13} />
+                  <span>SCAN</span>
+                </button>
+              </Tooltip>
+              <Tooltip
+                title="Match Reference ($0 local)"
+                description="Match tonal balance, dynamics, and stereo width to a local reference audio file"
+              >
+                <button
+                  type="button"
+                  className="asst-scan-btn"
+                  onClick={() => refFileInputRef.current?.click()}
+                >
+                  <AudioLines size={13} />
+                  <span>MATCH REF</span>
+                </button>
+              </Tooltip>
+              <Tooltip
+                title={voiceActive ? 'Stop Talk Assistant' : 'Talk Assistant'}
+                description="Speak mix or transport instructions directly into the mix assistant"
+              >
+                <button
+                  type="button"
+                  className={`asst-delta-toggle ${voiceActive ? 'active' : ''}`}
+                  aria-pressed={voiceActive}
+                  onClick={() => void handleToggleVoiceCompanion()}
+                >
+                  {voiceActive ? <MicOff size={13} /> : <Mic size={13} />}
+                  <span>{voiceActive ? 'STOP' : 'TALK'}</span>
+                </button>
+              </Tooltip>
+              <Tooltip
+                title="Target loudness"
+                description="Click to cycle loudness target (-14 / -11 / -9 / -23 LUFS)"
+              >
+                <button
+                  type="button"
+                  className="asst-target-pill is-interactive"
+                  aria-label={`Target loudness ${matchTargetLufs.toFixed(0)} LUFS`}
+                  onClick={() => {
+                    const idx = LOUDNESS_TARGET_PRESETS.findIndex((v) => Math.abs(v - matchTargetLufs) < 0.5);
+                    const next = LOUDNESS_TARGET_PRESETS[(idx + 1) % LOUDNESS_TARGET_PRESETS.length];
+                    setMatchTargetLufs(next);
+                  }}
+                >
+                  <span ref={idleLufsPillRef}>{matchTargetLufs.toFixed(0)} LUFS</span>
+                </button>
+              </Tooltip>
             </div>
 
-            {!isMobile && (
-              <div className="asst-telemetry-card" aria-label="Live acoustic telemetry">
-                <div className="asst-tele-row-3">
+            {/* Live Acoustic Telemetry Snapshot — Full Parity on Desktop AND Mobile */}
+            <div
+              className="asst-telemetry-card"
+              aria-label="Live acoustic telemetry"
+              data-testid="assistant-telemetry"
+            >
+              <div className="asst-tele-row-3">
+                <Tooltip title="Integrated Loudness" description="Average perceived loudness over playback (LUFS)">
                   <div className="asst-tele-cell">
                     <span className="asst-tele-lbl">INT LUFS</span>
                     <span ref={intLufsRef} className="asst-tele-val">— LUFS</span>
                   </div>
+                </Tooltip>
+                <Tooltip title="Short-Term Loudness" description="3-second rolling loudness window (LUFS)">
                   <div className="asst-tele-cell">
                     <span className="asst-tele-lbl">SHORT</span>
                     <span ref={shortLufsRef} className="asst-tele-val">— LUFS</span>
                   </div>
+                </Tooltip>
+                <Tooltip title="True Peak" description="Inter-sample peak level against limiter ceiling (dBTP)">
                   <div className="asst-tele-cell">
                     <span className="asst-tele-lbl">TRUE PEAK</span>
                     <span ref={truePeakRef} className="asst-tele-val">— dBTP</span>
                   </div>
-                </div>
-                <div className="asst-tele-row-2">
+                </Tooltip>
+              </div>
+              <div className="asst-tele-row-2">
+                <Tooltip title="Active Tracks & Masking" description="Unmuted stems feeding the mix bus and live masking status">
                   <div className="asst-tele-cell">
-                    <span className="asst-tele-lbl">ACTIVE TRACKS</span>
-                    <span className="asst-tele-val is-accent">{trackCounts.label}</span>
-                  </div>
-                  <div className="asst-tele-cell">
-                    <span className="asst-tele-lbl">TARGET HEADROOM</span>
-                    <span ref={headroomRef} className="asst-tele-val">
-                      {matchTargetLufs.toFixed(0)} LUFS · {ceilDb.toFixed(1)} dBTP
+                    <span className="asst-tele-lbl">TRACKS · MASK</span>
+                    <span className="asst-tele-val is-accent">
+                      {trackCounts.label} · {maskingHint}
                     </span>
                   </div>
-                </div>
-                <div className="asst-tele-meter" aria-hidden="true">
+                </Tooltip>
+                <Tooltip title="Limiter Headroom" description="Live target delta and master true-peak ceiling">
+                  <div className="asst-tele-cell">
+                    <span className="asst-tele-lbl">HEADROOM</span>
+                    <span ref={headroomRef} className="asst-tele-val">
+                      Ceil {ceilDb.toFixed(1)} dBTP
+                    </span>
+                  </div>
+                </Tooltip>
+              </div>
+              <div className="asst-tele-meter" aria-hidden="true">
+                <div className="asst-tele-meter-ch">
+                  <span className="asst-tele-meter-lbl">L</span>
                   <span className="asst-tele-meter-track">
                     <span ref={meterFillLRef} className="asst-tele-meter-fill" />
                   </span>
+                </div>
+                <div className="asst-tele-meter-ch">
+                  <span className="asst-tele-meter-lbl">R</span>
                   <span className="asst-tele-meter-track">
                     <span ref={meterFillRRef} className="asst-tele-meter-fill" />
                   </span>
                 </div>
               </div>
-            )}
+            </div>
           </>
         )}
       </div>
 
-      {/* Live Contextual Producer Prompts from /api/studio/prompts ONLY */}
+      {/* Live Contextual Producer Prompts from /api/editor/prompts */}
       {!plan && !busy && quickPrompts.length > 0 && (
         <div className="asst-quick-block">
           <div className="quick-prompts-grid">
-            {quickPrompts.map((qp) => (
-              <button
-                key={qp.id}
-                type="button"
-                className="qp-btn"
-                disabled={busy}
-                onClick={() => void handleSubmitPrompt(qp.prompt)}
-              >
-                <span className="qp-label">{qp.label}</span>
-                <span className="qp-arrow" aria-hidden="true">→</span>
-              </button>
+            {quickPrompts.slice(0, isMobile && windowH > 0 && windowH < 740 ? 2 : 4).map((qp) => (
+              <Tooltip key={qp.id} title={qp.label} description={qp.prompt}>
+                <button
+                  type="button"
+                  className="qp-btn"
+                  disabled={busy}
+                  onClick={() => void handleSubmitPrompt(qp.prompt)}
+                >
+                  <span className="qp-label">{qp.label}</span>
+                  <span className="qp-arrow" aria-hidden="true">→</span>
+                </button>
+              </Tooltip>
             ))}
           </div>
         </div>
@@ -3110,20 +3793,22 @@ export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
         <input
           type="text"
           className="asst-input"
-          aria-label="Ask mix assistant"
-          placeholder="Ask mix assistant..."
+          aria-label="Refine mix"
+          placeholder={isMobile ? 'Describe mix change...' : 'Describe mix change (e.g. tighter bass)...'}
           value={input}
           disabled={busy}
           onChange={(e) => setInput(e.target.value)}
         />
-        <button
-          type="submit"
-          className="asst-send-btn"
-          disabled={busy || !input.trim()}
-        >
-          <ArrowRight size={13} />
-          <span>SEND</span>
-        </button>
+        <Tooltip title="Send mix prompt" description="Stage loudness-matched EQ, dynamics, or balance edits">
+          <button
+            type="submit"
+            className="asst-send-btn"
+            disabled={busy || !input.trim()}
+          >
+            <ArrowRight size={13} />
+            <span>SEND</span>
+          </button>
+        </Tooltip>
       </form>
     </div>
   );
