@@ -1,38 +1,99 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Check, Loader2, Radar, SlidersHorizontal, X } from 'lucide-react';
+import { AlertTriangle, ArrowRight, AudioLines, Check, Loader2, Mic, MicOff, Radar, X } from 'lucide-react';
 import { toast } from 'sonner';
+import {
+  ensureMasterChainDevices,
+  getMasterLimiterDevice,
+  insertBeforeMasterLimiter,
+} from '@/components/daw/toolbox/chain';
+import { Tooltip } from '@/components/ui/tooltip';
+import { useSession } from '@/hooks/use-session';
+import type { QualityTier } from '@/hooks/use-options';
 import { useMobile, useSize, useViewport } from '@/hooks/use-viewport';
-import { mixClient, studioClient } from '@/lib/daw/client';
+import { api } from '@/lib/api/client';
+import { sanitizeUiError } from '@/lib/api/errors';
+import { UnpaidError } from '@/lib/api/stream';
+import { decodeAudioBuffer, encodeWav, parseWav, resampleMono } from '@/lib/audio/decode';
+import { assistantClient, mixClient, runCompanionTurn } from '@/lib/daw/client';
+import { openGate } from '@/lib/gate';
 import { dawEngine } from '@/lib/daw/engine';
-import { dspHost } from '@/lib/daw/host';
+import type { SessionState } from '@/lib/daw/engine/context';
+import { measureLoudness, runReferenceMatchOffThread } from '@/lib/daw/engine/render';
+import type { BranchStateSnapshot } from '@/lib/daw/doc/diff';
+import { automationValueToNorm, dspHost } from '@/lib/daw/host';
+import type { MatchResult } from '@/lib/daw/match';
 import { getStemColor, inferTrackRole } from '@/lib/daw/palette';
 import { useDawStore } from '@/lib/daw/store';
 import {
   DEFAULT_BUS,
+  DEFAULT_FX,
   DEFAULT_SPATIAL,
+  ERB_CENTER_HZ,
+  createDefaultBus,
   createDefaultDevice,
+  createDefaultSpatial,
   type AutomationLane,
+  type AuxReturnId,
+  type AuxReturns,
   type Bus,
+  type ControlRoomState,
   type DAWTrack,
   type Device,
   type DeviceKind,
-  type EqBand,
-  type MasterEq,
+  type SendSlot,
   type Spatial,
   type Telemetry,
+  type TempoNode,
+  type VcaStrip,
 } from '@/lib/daw/types';
+import { wclapHost } from '@/lib/daw/wclap';
 import { duration as formatShortTime } from '@/lib/format';
+import { collapseWhitespace } from '@/lib/lyrics/blocks';
+
+export type PreviewSide = 'A' | 'B' | 'delta';
 
 export interface AssistantStatus {
   matched: boolean;
   deltaLufs: number;
-  previewSide: 'A' | 'B' | null;
+  previewSide: PreviewSide | null;
   busy: boolean;
 }
 
-export interface AssistantProps {
-  onStatusChange?: (status: AssistantStatus) => void;
+export interface PreparedEdit {
+  task: 'edit' | 'layer' | 'extend' | 'accompany' | 'remix' | 'extract' | 'isolate';
+  startSec: number;
+  endSec: number;
+  prompt: string;
+  trackName?: string;
+  trackId?: string;
+  qualityTier: QualityTier;
+  estimatedCredits: number;
+  priceUsd: number;
+  requiresConfirmation: true;
 }
+
+export interface AssistantProps {
+  branchId?: string;
+  onStatusChange?: (status: AssistantStatus) => void;
+  onPrepareEdit?: (draft: PreparedEdit) => void;
+}
+
+export type AssistantDeviceKind =
+  | 'eq'
+  | 'comp'
+  | 'limiter'
+  | 'reverb'
+  | 'delay'
+  | 'saturator'
+  | 'exciter'
+  | 'pitch'
+  | 'modulator'
+  | 'spatial'
+  | 'sculpt'
+  | 'filter'
+  | 'clipper';
+
+export type GroupBusId = 'group1' | 'group2' | 'group3' | 'group4';
 
 interface QuickPrompt {
   id: string;
@@ -40,30 +101,40 @@ interface QuickPrompt {
   prompt: string;
 }
 
-interface StagedBand {
+export interface StagedBand {
   index?: number;
   id?: string;
   freqHz: number;
   gainDb: number;
   q?: number;
   type?: 'bell' | 'lowshelf' | 'highshelf' | 'hpf' | 'lpf' | 'notch';
+  channel?: 'stereo' | 'mid' | 'side';
   dynamicDb?: number;
   sidechainTrackId?: string;
   enabled?: boolean;
 }
 
-interface StagedOp {
+export interface StagedOp {
   op:
     | 'add_device'
     | 'set_device_param'
     | 'set_mixer'
+    | 'set_bus_routing'
+    | 'set_wclap_device'
+    | 'set_wclap_param'
+    | 'set_tempo_map'
+    | 'set_vca'
+    | 'set_aux_bus'
+    | 'set_control_room'
     | 'add_automation'
     | 'set_spatial'
     | 'set_master_eq'
     | 'match_lufs';
   trackId?: string;
   deviceId?: string;
-  device?: DeviceKind;
+  device?: AssistantDeviceKind;
+  pluginId?: string;
+  bypass?: boolean;
   slot?: number;
   preset?: string;
   params?: Record<string, number | string | boolean>;
@@ -78,27 +149,53 @@ interface StagedOp {
   solo?: boolean;
   polarity?: boolean;
   mono?: boolean;
+  groupId?: GroupBusId | null;
   sendA?: number;
   sendB?: number;
   sidechainSource?: string | null;
+  vcaId?: string;
+  name?: string;
+  gainDb?: number;
+  memberTrackIds?: string[];
+  auxId?: string;
+  sendLevel?: number;
+  preFader?: boolean;
+  soloSafe?: boolean;
+  returnGainDb?: number;
+  monitorLevelDb?: number;
+  dimEnabled?: boolean;
+  dimDb?: number;
+  monoCheck?: boolean;
+  refSource?: 'mix' | 'refA' | 'refB' | 'delta';
+  calibrationProfile?: 'flat' | 'studio-monitors' | 'headphones-open' | 'headphones-closed' | 'car' | 'phone';
   parameter?: string;
   mode?: 'absolute' | 'trim';
-  points?: Array<{ timeSec: number; value: number; curve?: string }>;
+  points?: Array<{
+    timeSec: number;
+    value?: number;
+    bpm?: number;
+    meterNumerator?: number;
+    meterDenominator?: 2 | 4 | 8 | 16;
+    curve?: 'linear' | 'smooth' | 'exp' | 'step';
+    rampSec?: number;
+  }>;
   azimuthDeg?: number;
   elevationDeg?: number;
   distance?: number;
   spread?: number;
   roomSize?: number;
   binaural?: boolean;
+  presetTarget?: 'STR' | 'CLB' | 'BRC' | 'CUSTOM';
   targetLufs?: number;
   ceilingDbtp?: number;
   makeupGainDb?: number;
+  autoLevelPreview?: boolean;
   label: string;
   summary: string;
   staged?: boolean;
 }
 
-interface StagedPlan {
+export interface StagedPlan {
   id: string;
   title: string;
   rationale: string;
@@ -112,7 +209,32 @@ interface StagedPlan {
   operations: StagedOp[];
 }
 
-interface TrackSnapshot {
+export interface PriorTurnRecord {
+  prompt: string;
+  appliedOps: Array<Record<string, unknown>>;
+}
+
+export interface AuditCheckScore {
+  detected: boolean;
+  probability: number;
+  confidence: number;
+}
+
+export interface AuditResult {
+  turnId?: string;
+  passed: boolean;
+  mixTranslationScore: number;
+  checks: {
+    pumping: AuditCheckScore;
+    sibilance_harshness: AuditCheckScore;
+    phase_comb: AuditCheckScore;
+    headroom_clip: AuditCheckScore;
+  };
+  refinementSuggested: string | null;
+  latencyMs: number;
+}
+
+export interface TrackSnapshot {
   id: string;
   volume: number;
   pan: number;
@@ -122,15 +244,215 @@ interface TrackSnapshot {
   bus: Bus;
   spatial: Spatial;
   automationParams: string[];
+  touchedAuxIndices: number[];
 }
 
-interface PreviewSnapshot {
+export interface PreviewSnapshot {
   tracks: Map<string, TrackSnapshot>;
-  masterEq: MasterEq;
   existingLanes: AutomationLane[];
+  bpm: number;
+  tempoMap: TempoNode[];
+  vcaGroups: VcaStrip[];
+  touchedVcaIndices: number[];
+  dimSolo: boolean;
+  monoMaster: boolean;
+  auxReturns: AuxReturns;
+  auxBuses: Record<number, string>;
+  controlRoom: ControlRoomState;
 }
 
+export interface AuditIssuePill {
+  key: keyof AuditResult['checks'];
+  label: string;
+  refinePrompt: string;
+}
+
+export const AUDIT_CHECK_PILLS: readonly AuditIssuePill[] = [
+  {
+    key: 'pumping',
+    label: 'Pumping',
+    refinePrompt: 'Ease bus compression ratio and lengthen release time to stop gain pumping.',
+  },
+  {
+    key: 'sibilance_harshness',
+    label: 'Harshness',
+    refinePrompt: 'Add a focused dynamic cut between 5.5 and 8 kHz to smooth vocal sibilance and harshness.',
+  },
+  {
+    key: 'phase_comb',
+    label: 'Phase',
+    refinePrompt: 'Tighten stereo width and check bus polarity to clear comb filtering and phase issues.',
+  },
+  {
+    key: 'headroom_clip',
+    label: 'Headroom',
+    refinePrompt: 'Lower makeup gain and limiter drive to restore clean true-peak headroom.',
+  },
+] as const;
+
+const MAX_PRIOR_TURNS = 8;
+const MAX_AUDIT_WAV_BYTES = 3_600_000;
 const VALID_ROLES = new Set(['vocals', 'drums', 'bass', 'keys', 'guitar', 'synth', 'fx', 'other']);
+const VALID_GROUP_BUSES = new Set<string>(['group1', 'group2', 'group3', 'group4']);
+const GROUP_BUS_META: Readonly<Record<GroupBusId, { name: string; color: string }>> = {
+  group1: { name: 'Group 1', color: 'var(--amber)' },
+  group2: { name: 'Group 2', color: 'var(--violet)' },
+  group3: { name: 'Group 3', color: 'var(--mint)' },
+  group4: { name: 'Group 4', color: 'var(--orange)' },
+};
+
+function createMaterializedGroupBusTrack(groupId: GroupBusId): DAWTrack {
+  const meta = GROUP_BUS_META[groupId];
+  return {
+    id: groupId,
+    name: meta.name,
+    type: 'bus',
+    kind: 'bus',
+    color: meta.color,
+    volume: 1.0,
+    pan: 0,
+    muted: false,
+    solo: false,
+    mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
+    fx: structuredClone(DEFAULT_FX),
+    devices: [],
+    bus: { ...createDefaultBus(), outBus: 'master' },
+    spatial: createDefaultSpatial(),
+    clips: [],
+    mounted: true,
+  };
+}
+const LOUDNESS_TARGET_PRESETS = [-14, -11, -9, -23] as const;
+
+const COMPACT_PROMPT_LABELS: Readonly<Record<string, string>> = {
+  'deess-vocal': 'De-ess vocals',
+  'glue-drums-bass': 'Tighten low end',
+  'widen-keys': 'Widen chorus',
+  'verify-master': 'Balance loudness',
+};
+
+const FALLBACK_QUICK_PROMPTS: readonly QuickPrompt[] = [
+  {
+    id: 'deess-vocal',
+    label: 'De-ess vocals',
+    prompt: 'Tame vocal sibilance between 5.5–8 kHz while preserving air above 10 kHz.',
+  },
+  {
+    id: 'glue-drums-bass',
+    label: 'Tighten low end',
+    prompt: 'Clear low-end overlap between kick and bass and add cohesive bus compression without losing punch.',
+  },
+  {
+    id: 'widen-keys',
+    label: 'Widen chorus',
+    prompt: 'Widen stereo width on melodic layers while keeping frequencies below 120 Hz mono-safe.',
+  },
+  {
+    id: 'punch-drums',
+    label: 'Punch up drums',
+    prompt: 'Add crisp drum bus transient punch and gentle glue compression without pumping.',
+  },
+  {
+    id: 'verify-master',
+    label: 'Balance loudness',
+    prompt: 'Verify true-peak headroom and calibrate a clean, balanced master for the active loudness target.',
+  },
+];
+
+/**
+ * Guarantees a balanced 4-chip 2×2 grid with concise, non-clipping musician labels on mobile & desktop.
+ */
+export function normalizeQuickPrompts(raw: readonly unknown[]): QuickPrompt[] {
+  const out: QuickPrompt[] = [];
+  const seen = new Set<string>();
+
+  const compactLabel = (id: string, label: string): string => {
+    const mapped = COMPACT_PROMPT_LABELS[id];
+    if (mapped) return mapped;
+    const clean = collapseWhitespace(label);
+    if (clean.length <= 20) return clean;
+    const words = clean.split(' ');
+    let acc = '';
+    for (const w of words) {
+      const next = acc ? `${acc} ${w}` : w;
+      if (next.length > 20) break;
+      acc = next;
+    }
+    return acc || clean.slice(0, 20);
+  };
+
+  for (let idx = 0; idx < raw.length && out.length < 4; idx++) {
+    const item = raw[idx];
+    let id = `qp-${idx}`;
+    let label = '';
+    let promptText = '';
+    if (typeof item === 'string') {
+      label = item.trim();
+      promptText = label;
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>;
+      id = String(obj.id ?? `qp-${idx}`);
+      label = String(obj.label ?? obj.prompt ?? '').trim();
+      promptText = String(obj.prompt ?? obj.label ?? '').trim();
+    }
+    if (!label || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label: compactLabel(id, label), prompt: promptText || label });
+  }
+
+  for (const preset of FALLBACK_QUICK_PROMPTS) {
+    if (out.length >= 4) break;
+    if (seen.has(preset.id)) continue;
+    seen.add(preset.id);
+    out.push(preset);
+  }
+
+  return out.slice(0, 4);
+}
+
+export const STOCK_DEVICES = new Set<string>([
+  'eq',
+  'comp',
+  'limiter',
+  'reverb',
+  'delay',
+  'saturator',
+  'exciter',
+  'pitch',
+  'modulator',
+  'sculpt',
+  'filter',
+  'clipper',
+]);
+
+const CANONICAL_BAND_RANGES: readonly (readonly [number, number])[] = [
+  [20, 70],
+  [70, 170],
+  [170, 420],
+  [420, 1000],
+  [1000, 2400],
+  [2400, 5500],
+  [5500, 10500],
+  [10500, 20000],
+];
+
+export function filterAssistantDevices(devices: readonly Device[] | undefined): Device[] {
+  if (!Array.isArray(devices) || devices.length === 0) return [];
+  return devices.filter((d) => STOCK_DEVICES.has(d.kind));
+}
+
+function isClipperDevice(d: Device): boolean {
+  if ((d.kind as string) === 'clipper') return true;
+  if (d.kind !== 'limiter') return false;
+  const clipKnee = Number(d.params?.clipKnee ?? 0);
+  const liftDb = Number(d.params?.liftDb ?? 0);
+  return clipKnee > 0.01 || liftDb > 0.05 || d.name.toLowerCase().includes('clip');
+}
+
+function serializeDeviceKind(d: Device): AssistantDeviceKind {
+  if (isClipperDevice(d)) return 'clipper';
+  return d.kind as AssistantDeviceKind;
+}
 
 function toBackendRole(track: DAWTrack): string {
   const role = inferTrackRole(track.stemType || track.name, track.id);
@@ -147,6 +469,22 @@ function linearToDb(vol: number): number {
 
 function dbToLinear(db: number): number {
   return Math.max(0, Math.min(1.5, Math.pow(10, db / 20)));
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function stripNonAlphanumeric(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+      out += input[i];
+    }
+  }
+  return out;
 }
 
 function mapEqBandType(type?: StagedBand['type']): EqBand['type'] {
@@ -166,8 +504,467 @@ function encodeBandParams(bands: StagedBand[]): Record<string, number | string |
     out[`b${slot}Gain`] = b.gainDb;
     if (typeof b.q === 'number') out[`b${slot}Q`] = b.q;
     if (b.type) out[`b${slot}Type`] = b.type === 'hpf' ? 'highpass' : b.type === 'lpf' ? 'lowpass' : b.type;
+    if (b.channel) out[`b${slot}Mode`] = b.channel;
+    if (typeof b.dynamicDb === 'number') out[`b${slot}DynRange`] = b.dynamicDb;
+    if (b.sidechainTrackId) out[`b${slot}DynSidechain`] = true;
   });
   return out;
+}
+
+/**
+ * Downsamples a 32-band per-track masking spectrum onto the 8 canonical studio EQ bands.
+ */
+function downsample32To8Bands(erb32: Float32Array): number[] {
+  return CANONICAL_BAND_RANGES.map(([lo, hi]) => {
+    let power = 0;
+    let count = 0;
+    for (let i = 0; i < Math.min(erb32.length, ERB_CENTER_HZ.length); i++) {
+      const hz = ERB_CENTER_HZ[i];
+      if (hz >= lo && hz <= hi) {
+        const db = clamp(erb32[i], -96, 12);
+        power += Math.pow(10, db / 10);
+        count++;
+      }
+    }
+    const mean = count > 0 ? power / count : 1e-9;
+    return Math.round(clamp(10 * Math.log10(Math.max(mean, 1e-10)), -96, 12) * 10) / 10;
+  });
+}
+
+/**
+ * Summarizes the top active cross-track frequency collision from live 32-band track meters.
+ */
+export function summarizeLiveMasking(
+  tracks: readonly DAWTrack[],
+  erbMap: Readonly<Record<string, Float32Array>>,
+): { label: string; freqHz: number; overlapDb: number } | null {
+  const active = tracks.filter(
+    (t) => t.id !== 'master' && t.mounted !== false && !(t.muted || t.mixer?.muted) && erbMap[t.id],
+  );
+  if (active.length < 2) return null;
+
+  let best: { a: string; b: string; freqHz: number; overlapDb: number } | null = null;
+  for (let i = 0; i < active.length; i++) {
+    const tA = active[i];
+    const eA = erbMap[tA.id];
+    for (let j = i + 1; j < active.length; j++) {
+      const tB = active[j];
+      const eB = erbMap[tB.id];
+      const len = Math.min(eA.length, eB.length, ERB_CENTER_HZ.length);
+      for (let b = 4; b < len - 2; b++) {
+        const aDb = eA[b];
+        const bDb = eB[b];
+        if (aDb < -42 || bDb < -42) continue;
+        const delta = Math.abs(aDb - bDb);
+        if (delta > 6) continue;
+        const overlap = Math.min(aDb, bDb) + 42 - delta * 0.6;
+        if (overlap > 6 && (!best || overlap > best.overlapDb)) {
+          best = {
+            a: shortTrackCode(tA),
+            b: shortTrackCode(tB),
+            freqHz: ERB_CENTER_HZ[b],
+            overlapDb: Math.round(overlap * 10) / 10,
+          };
+        }
+      }
+    }
+  }
+  if (!best) return null;
+  const freqLabel = best.freqHz >= 1000 ? `${(best.freqHz / 1000).toFixed(1)}k` : `${best.freqHz} Hz`;
+  return {
+    label: `${best.a}/${best.b} @ ${freqLabel}`,
+    freqHz: best.freqHz,
+    overlapDb: best.overlapDb,
+  };
+}
+
+function shortTrackCode(track?: Pick<DAWTrack, 'id' | 'name' | 'stemType'>): string {
+  if (!track || track.id === 'master') return 'MST';
+  const key = (track.stemType || track.name || track.id).toLowerCase();
+  if (key.includes('voc')) return 'VOC';
+  if (key.includes('drum') || key.includes('kick') || key.includes('snare')) return 'DRM';
+  if (key.includes('bass')) return 'BAS';
+  if (key.includes('syn') || key.includes('lead') || key.includes('pad')) return 'SYN';
+  if (key.includes('gui')) return 'GTR';
+  if (key.includes('key') || key.includes('pia')) return 'KEY';
+  return stripNonAlphanumeric(track.name || track.id).slice(0, 3).toUpperCase() || 'TRK';
+}
+
+/**
+ * Converts a local `$0` reference-match result into editable stock-knob staged operations
+ * targeting the canonical Master Bus chain (`eq`, `comp`, `saturator`, `limiter`, and stereo width).
+ */
+export function matchResultToStagedPlan(result: MatchResult, referenceName: string): StagedPlan {
+  const ops: StagedOp[] = [];
+  const activeEq = result.eqBands.filter((b) => b.enabled && Math.abs(b.gainDb) >= 0.15);
+  if (activeEq.length > 0) {
+    const peakBand = activeEq.reduce((best, b) => (Math.abs(b.gainDb) > Math.abs(best.gainDb) ? b : best));
+    const peakSign = peakBand.gainDb >= 0 ? '+' : '';
+    ops.push({
+      op: 'set_device_param',
+      trackId: 'master',
+      device: 'eq',
+      bands: result.eqBands.map((b, idx) => ({
+        index: idx,
+        id: b.id,
+        freqHz: b.freq,
+        gainDb: b.gainDb,
+        q: b.q,
+        type: b.type === 'lowshelf' ? 'lowshelf' : b.type === 'highshelf' ? 'highshelf' : 'bell',
+        enabled: b.enabled,
+      })),
+      label: 'Tonal Match EQ',
+      summary: `${activeEq.length} bands · ${peakBand.label} ${peakSign}${peakBand.gainDb.toFixed(1)} dB`,
+      staged: true,
+    });
+  }
+
+  ops.push({
+    op: 'set_device_param',
+    trackId: 'master',
+    device: 'comp',
+    params: {
+      thresholdDb: result.comp.thresholdDb,
+      ratio: result.comp.ratio,
+      attackMs: result.comp.attackMs,
+      releaseMs: result.comp.releaseMs,
+      kneeDb: result.comp.kneeDb,
+      makeupDb: result.comp.makeupDb,
+      mix: result.comp.mix,
+    },
+    label: 'Dynamics Match Comp',
+    summary: `${result.comp.ratio.toFixed(1)}:1 · Thr ${result.comp.thresholdDb.toFixed(1)} dB`,
+    staged: true,
+  });
+
+  if (result.saturator.drive > 0.02 && result.saturator.mix > 0.02) {
+    ops.push({
+      op: 'set_device_param',
+      trackId: 'master',
+      device: 'saturator',
+      params: {
+        drive: result.saturator.drive,
+        mix: result.saturator.mix,
+        tone: result.saturator.tone,
+        mode: result.saturator.mode,
+      },
+      label: 'Harmonic Match Sat',
+      summary: `${result.saturator.mode.toUpperCase()} · Drive ${Math.round(result.saturator.drive * 100)}%`,
+      staged: true,
+    });
+  }
+
+  ops.push({
+    op: 'set_device_param',
+    trackId: 'master',
+    device: 'limiter',
+    params: {
+      ceilingDb: result.limiter.ceilingDb,
+      driveDb: result.limiter.gainDb,
+      liftDb: result.limiter.liftDb,
+      releaseMs: result.limiter.releaseMs,
+      clipKnee: result.limiter.clipKnee,
+    },
+    label: 'Loudness Limiter',
+    summary: `Ceil ${result.limiter.ceilingDb.toFixed(1)} dBTP · +${result.limiter.gainDb.toFixed(1)} dB`,
+    staged: true,
+  });
+
+  if (Math.abs(result.stereoWidth - 1) > 0.03) {
+    ops.push({
+      op: 'set_mixer',
+      trackId: 'master',
+      width: result.stereoWidth,
+      label: 'Stereo Width',
+      summary: `Width ${Math.round(result.stereoWidth * 100)}%`,
+      staged: true,
+    });
+  }
+
+  const cleanRef = referenceName.trim() || 'Reference';
+  return {
+    id: `match-ref-${Date.now()}`,
+    title: 'REFERENCE MATCH',
+    rationale: `Matched "${cleanRef}" tonal balance, dynamics (${result.afterMetrics.lufsI.toFixed(1)} LUFS, ${result.afterMetrics.truePeakDbtp.toFixed(1)} dBTP), and stereo width locally.`,
+    loudnessMatch: {
+      targetLufs: result.afterMetrics.lufsI,
+      measuredLufs: result.beforeMetrics.lufsI,
+      compensationDb: result.abCompensationDb,
+      deltaLufs: 0,
+    },
+    operations: ops,
+  };
+}
+
+const VALID_COMPANION_OPS = new Set<string>([
+  'add_device',
+  'set_device_param',
+  'set_mixer',
+  'set_bus_routing',
+  'set_wclap_device',
+  'set_wclap_param',
+  'set_tempo_map',
+  'set_vca',
+  'set_aux_bus',
+  'set_control_room',
+  'add_automation',
+  'set_spatial',
+  'set_master_eq',
+  'match_lufs',
+]);
+
+function parseTrailingIndex(raw: string | undefined, maxIndex: number): number {
+  if (!raw) return 0;
+  let digits = '';
+  for (let i = raw.length - 1; i >= 0; i--) {
+    const code = raw.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      digits = raw[i] + digits;
+    } else if (digits.length > 0) {
+      break;
+    }
+  }
+  if (digits.length > 0) {
+    const parsed = Number.parseInt(digits, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(maxIndex, parsed - 1);
+    }
+  }
+  return 0;
+}
+
+function resolveAuxTarget(auxId: string | undefined): { auxIdx: number; returnId: AuxReturnId | null } {
+  const clean = (auxId ?? '').trim().toLowerCase();
+  if (clean === 'a' || clean === 'auxa' || clean === 'aux-a' || clean === 'aux-1' || clean === 'aux1') {
+    return { auxIdx: 0, returnId: 'a' };
+  }
+  if (clean === 'b' || clean === 'auxb' || clean === 'aux-b' || clean === 'aux-2' || clean === 'aux2') {
+    return { auxIdx: 1, returnId: 'b' };
+  }
+  const idx = parseTrailingIndex(clean, 15);
+  return { auxIdx: idx, returnId: idx === 0 ? 'a' : idx === 1 ? 'b' : null };
+}
+
+/**
+ * Maps companion / voice actions onto staged preview operations across all 14 operationSchema ops.
+ */
+export function liveActionsToStagedOps(actions: readonly Record<string, unknown>[]): StagedOp[] {
+  const ops: StagedOp[] = [];
+  for (const action of actions) {
+    const type = String(action.type ?? '');
+    if ((type === 'stage_graph' || type === 'stage_mix_branch') && Array.isArray(action.operations)) {
+      for (const rawOp of action.operations) {
+        if (rawOp && typeof rawOp === 'object') {
+          const rec = rawOp as Record<string, unknown>;
+          const opName = String(rec.op ?? '');
+          if (!VALID_COMPANION_OPS.has(opName)) continue;
+          ops.push({
+            ...(rec as unknown as StagedOp),
+            label: typeof rec.label === 'string' && rec.label ? rec.label : opName.toUpperCase(),
+            summary: typeof rec.summary === 'string' && rec.summary ? rec.summary : opName,
+            staged: true,
+          });
+        }
+      }
+      continue;
+    }
+    if (type === 'set_track_state') {
+      const trackId = typeof action.trackId === 'string' && action.trackId ? action.trackId : 'master';
+      const parts: string[] = [];
+      if (typeof action.volumeDb === 'number') parts.push(`${action.volumeDb >= 0 ? '+' : ''}${action.volumeDb.toFixed(1)} dB`);
+      if (typeof action.pan === 'number') parts.push(`Pan ${Math.round(action.pan * 100)}`);
+      if (typeof action.mute === 'boolean') parts.push(action.mute ? 'Mute' : 'Unmute');
+      if (typeof action.solo === 'boolean') parts.push(action.solo ? 'Solo' : 'Unsolo');
+      ops.push({
+        op: 'set_mixer',
+        trackId,
+        ...(typeof action.volumeDb === 'number' ? { volumeDb: action.volumeDb } : {}),
+        ...(typeof action.pan === 'number' ? { pan: action.pan } : {}),
+        ...(typeof action.mute === 'boolean' ? { mute: action.mute } : {}),
+        ...(typeof action.solo === 'boolean' ? { solo: action.solo } : {}),
+        label: 'Track Balance',
+        summary: parts.join(' · ') || 'Updated mixer',
+        staged: true,
+      });
+      continue;
+    }
+    if (type === 'adjust_device_param') {
+      const trackId = typeof action.trackId === 'string' && action.trackId ? action.trackId : 'master';
+      const rawDev = String(action.device ?? 'eq').toLowerCase();
+      const device = (STOCK_DEVICES.has(rawDev) ? rawDev : 'eq') as AssistantDeviceKind;
+      const params =
+        action.params && typeof action.params === 'object'
+          ? (action.params as Record<string, number | string | boolean>)
+          : undefined;
+      ops.push({
+        op: 'set_device_param',
+        trackId,
+        device,
+        ...(params ? { params } : {}),
+        label: `${device.toUpperCase()} Adjust`,
+        summary: params ? Object.keys(params).slice(0, 2).join(', ') : 'Adjusted parameter',
+        staged: true,
+      });
+    }
+  }
+  return ops;
+}
+
+export interface CompanionDispatchResult {
+  stagedOps: StagedOp[];
+  stageTitle?: string;
+  stageRationale?: string;
+  compensationDb: number;
+  targetLufs?: number;
+  preparedEdit: PreparedEdit | null;
+  transportExecuted: number;
+}
+
+/**
+ * Executes live companion actions (`transport` incl. `select_range`, `stage_graph`, and `prepare_edit`)
+ * directly against `dawEngine`, `useDawStore`, and the AI Deck prefill hook.
+ */
+export function applyCompanionActions(
+  actions: readonly Record<string, unknown>[],
+  opts?: { onPrepareEdit?: (draft: PreparedEdit) => void },
+): CompanionDispatchResult {
+  const state = useDawStore.getState();
+  let transportExecuted = 0;
+  let preparedEdit: PreparedEdit | null = null;
+  let stageTitle: string | undefined;
+  let stageRationale: string | undefined;
+  let compensationDb = 0;
+  let targetLufs: number | undefined;
+
+  for (const act of actions) {
+    const type = String(act.type ?? '');
+
+    if (type === 'transport' || type === 'transport_control') {
+      const cmd = String(act.command ?? '').toLowerCase();
+      const startSec =
+        typeof act.startSec === 'number'
+          ? act.startSec
+          : typeof act.loopStartSec === 'number'
+            ? act.loopStartSec
+            : undefined;
+      const endSec =
+        typeof act.endSec === 'number'
+          ? act.endSec
+          : typeof act.loopEndSec === 'number'
+            ? act.loopEndSec
+            : undefined;
+
+      if (cmd === 'play') {
+        void dawEngine.startTransport();
+        transportExecuted += 1;
+      } else if (cmd === 'pause') {
+        dawEngine.pauseTransport();
+        transportExecuted += 1;
+      } else if (cmd === 'stop') {
+        dawEngine.stopTransport();
+        state.setPlayhead(0, true);
+        transportExecuted += 1;
+      } else if (cmd === 'seek' && typeof act.positionSec === 'number') {
+        dawEngine.seek(act.positionSec);
+        state.setPlayhead(act.positionSec, true);
+        transportExecuted += 1;
+      } else if (cmd === 'loop' && startSec !== undefined && endSec !== undefined && endSec > startSec) {
+        state.setSelection({ start: startSec, end: endSec });
+        state.setLoopRange(startSec, endSec);
+        if (!state.loop) state.setLoop(true);
+        transportExecuted += 1;
+      } else if (cmd === 'select_range' && startSec !== undefined && endSec !== undefined && endSec > startSec) {
+        state.setSelection({ start: startSec, end: endSec });
+        if (typeof act.trackId === 'string' && act.trackId) {
+          state.setSelectedTrackId(act.trackId);
+        }
+        transportExecuted += 1;
+      }
+      continue;
+    }
+
+    if (type === 'stage_graph') {
+      if (typeof act.title === 'string' && act.title.trim()) stageTitle = act.title.trim();
+      if (typeof act.rationale === 'string' && act.rationale.trim()) stageRationale = act.rationale.trim();
+      if (typeof act.compensationDb === 'number' && Number.isFinite(act.compensationDb)) {
+        compensationDb = act.compensationDb;
+      }
+      if (typeof act.targetLufs === 'number' && Number.isFinite(act.targetLufs)) {
+        targetLufs = act.targetLufs;
+      }
+      continue;
+    }
+
+    if (type === 'prepare_edit') {
+      const startSec = typeof act.startSec === 'number' && Number.isFinite(act.startSec) ? Math.max(0, act.startSec) : 0;
+      const endSec =
+        typeof act.endSec === 'number' && Number.isFinite(act.endSec) && act.endSec > startSec
+          ? act.endSec
+          : startSec + 15;
+      const rawTask = String(act.task ?? 'edit').toLowerCase();
+      const task: PreparedEdit['task'] =
+        rawTask === 'layer' ||
+        rawTask === 'extend' ||
+        rawTask === 'accompany' ||
+        rawTask === 'remix' ||
+        rawTask === 'extract' ||
+        rawTask === 'isolate'
+          ? rawTask
+          : 'edit';
+      const rawTier = String(act.qualityTier ?? 'balanced').toLowerCase();
+      const qualityTier: PreparedEdit['qualityTier'] =
+        rawTier === 'master' ? 'master' : rawTier === 'fast' ? 'fast' : 'balanced';
+
+      const trackName = typeof act.trackName === 'string' && act.trackName.trim() ? act.trackName.trim() : undefined;
+      const explicitTrackId = typeof act.trackId === 'string' && act.trackId.trim() ? act.trackId.trim() : undefined;
+      const matchedTrack =
+        explicitTrackId
+          ? state.tracks.find((t) => t.id === explicitTrackId)
+          : trackName
+            ? state.tracks.find((t) => t.name.toLowerCase() === trackName.toLowerCase())
+            : undefined;
+
+      const defaultCredits = qualityTier === 'master' ? 4 : qualityTier === 'balanced' ? 3 : 2;
+      const draft: PreparedEdit = {
+        task,
+        startSec,
+        endSec,
+        prompt: typeof act.prompt === 'string' ? act.prompt.trim() : '',
+        ...(trackName ? { trackName } : {}),
+        ...(matchedTrack ? { trackId: matchedTrack.id } : explicitTrackId ? { trackId: explicitTrackId } : {}),
+        qualityTier,
+        estimatedCredits:
+          typeof act.estimatedCredits === 'number' && Number.isFinite(act.estimatedCredits)
+            ? act.estimatedCredits
+            : defaultCredits,
+        priceUsd:
+          typeof act.priceUsd === 'number' && Number.isFinite(act.priceUsd)
+            ? act.priceUsd
+            : defaultCredits * 0.01,
+        requiresConfirmation: true,
+      };
+      preparedEdit = draft;
+
+      state.setSelection({ start: draft.startSec, end: draft.endSec });
+      if (draft.trackId) {
+        state.setSelectedTrackId(draft.trackId);
+      }
+      opts?.onPrepareEdit?.(draft);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('daw:prepare-edit', { detail: draft }));
+      }
+    }
+  }
+
+  return {
+    stagedOps: liveActionsToStagedOps(actions),
+    ...(stageTitle ? { stageTitle } : {}),
+    ...(stageRationale ? { stageRationale } : {}),
+    compensationDb,
+    ...(targetLufs !== undefined ? { targetLufs } : {}),
+    preparedEdit,
+    transportExecuted,
+  };
 }
 
 function buildTelemetryPayload() {
