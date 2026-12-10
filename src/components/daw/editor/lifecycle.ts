@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   type Dispatch,
   type MutableRefObject,
@@ -10,29 +9,213 @@ import {
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
+import { sanitizeUiError } from '@/lib/api/errors';
 import { draftCanLeave, prepareViews, useGuideOwner } from '@/components/guide/owners';
 import type { ManualToolTab } from '@/components/daw/toolbox/toolbox';
 import type { Options } from '@/hooks/use-options';
 import { api } from '@/lib/api/client';
 import { fetchWip, saveWip } from '@/lib/api/editing';
+import { keys } from '@/lib/api/keys';
 import { fetchSongScore } from '@/lib/daw/client';
-import { useDawStore } from '@/lib/daw/store';
+import { isApplyingHistory, isHydratingFromLoro, useDawStore } from '@/lib/daw/store';
 import { dawEngine } from '@/lib/daw/engine';
+import { volumeToAutomationNorm } from '@/lib/daw/host';
+import { midiHost } from '@/lib/daw/midi';
 import { dispatchDawShortcut } from '@/lib/daw/shortcuts';
+import { getPhaseLockedGroupIds } from '@/components/daw/clip/stage';
+import { secondsPerBar } from '@/lib/daw/snap';
 import { interval } from '@/lib/daw/takes';
-import type { Take, TrackType } from '@/lib/daw/types';
+import type { DAWTrack, Take, TrackType } from '@/lib/daw/types';
+import type { LyricsAlignment } from '@/lib/lyrics/api';
 import type { Song, Task } from '@/lib/schema';
-import { readProject, readWip, writeProject, writeWip } from '@/lib/storage/project';
+import { clearWip, readProject, readWip, writeProject, writeWip } from '@/lib/storage/project';
 import {
   clearEditorSelection,
+  clearWorkstationSong,
   readEditorSelection,
   readWorkstationSong,
   writeWorkstationSong,
 } from '@/lib/storage/account';
 
+const deletedSongIds = new Set<string>();
+
+class SongNotFoundError extends Error {
+  readonly status = 404;
+  constructor(message = 'Song not found') {
+    super(message);
+    this.name = 'SongNotFoundError';
+  }
+}
+
+export function isDeletedSong(songId: string): boolean {
+  return Boolean(songId && deletedSongIds.has(songId));
+}
+
+export function clearDeletedSongMarker(songId?: string): void {
+  if (songId) deletedSongIds.delete(songId);
+  else deletedSongIds.clear();
+}
+
+export function purgeDeletedSongCache(songId: string): void {
+  if (!songId) return;
+  deletedSongIds.add(songId);
+  clearWip(songId);
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const suffix = `:${songId}`;
+      const staleKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('project:') && key.endsWith(suffix)) {
+          staleKeys.push(key);
+        }
+      }
+      for (const key of staleKeys) {
+        localStorage.removeItem(key);
+      }
+
+      const rawWorkstation = localStorage.getItem('workstation:editing');
+      if (rawWorkstation) {
+        let matches = rawWorkstation === songId;
+        if (!matches) {
+          try {
+            const parsed = JSON.parse(rawWorkstation) as { id?: string } | null;
+            matches = parsed?.id === songId;
+          } catch (err) {
+            console.warn('[lifecycle] Invalid workstation cache JSON:', err);
+          }
+        }
+        if (matches) localStorage.removeItem('workstation:editing');
+      }
+    } catch (err) {
+      console.warn('[lifecycle] Could not purge deleted song cache:', err);
+    }
+  }
+
+  if (readWorkstationSong('editing')?.id === songId) {
+    clearWorkstationSong('editing');
+  }
+  if (readWorkstationSong('video')?.id === songId) {
+    clearWorkstationSong('video');
+  }
+  if (readEditorSelection()?.songId === songId) {
+    clearEditorSelection();
+  }
+}
+
+export function resolveEditorTabQuery(raw: string | null | undefined): ManualToolTab | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase();
+  if (key === 'pattern' || key === 'code') return 'strudel';
+  if (
+    key === 'mixer' ||
+    key === 'keys' ||
+    key === 'drums' ||
+    key === 'sample' ||
+    key === 'dsp' ||
+    key === 'history' ||
+    key === 'clips' ||
+    key === 'spatial'
+  ) {
+    return key as ManualToolTab;
+  }
+  return null;
+}
+
+export function formatEditorTabQuery(tab: ManualToolTab): string {
+  return tab === 'strudel' ? 'pattern' : tab;
+}
+
+function hasValidLyricsAlignment(candidate: unknown): candidate is LyricsAlignment {
+  return Boolean(
+    candidate &&
+      typeof candidate === 'object' &&
+      Array.isArray((candidate as LyricsAlignment).lines) &&
+      (candidate as LyricsAlignment).lines.some((line) => typeof line?.start === 'number'),
+  );
+}
+
+function prioritizeHistoryTakes(takes: readonly Take[]): Take[] {
+  const seen = new Set<string>();
+  const ordered: Take[] = [];
+  for (const group of [
+    takes.filter((t) => t.is_active),
+    takes.filter((t) => t.task === 'text2music'),
+    takes.filter((t) => t.task === 'extract'),
+    takes,
+  ]) {
+    for (const take of group) {
+      if (!seen.has(take.id)) {
+        seen.add(take.id);
+        ordered.push(take);
+      }
+    }
+  }
+  return ordered;
+}
+
+function selectInitialAlignment(
+  takes: readonly Take[],
+  stems: readonly any[] | undefined,
+  songUrl?: string | null,
+): { alignment: LyricsAlignment | null; source: 'vocals' | 'master' | null } {
+  const ordered = prioritizeHistoryTakes(takes);
+  const vocalsStemUrl =
+    Array.isArray(stems)
+      ? (stems.find(
+          (s: any) => String(s?.name || s?.stem_type || '').toLowerCase() === 'vocals' && s?.url,
+        )?.url ?? null)
+      : null;
+  const activeMasterUrl =
+    ordered.find((t) => t.is_active && (!t.stem_id || t.provenance?.target === 'master'))?.url ??
+    songUrl ??
+    null;
+
+  const entries: Array<{
+    alignment: LyricsAlignment;
+    source: 'vocals' | 'master' | null;
+    audioUrl: string | null;
+  }> = [];
+
+  for (const take of ordered) {
+    const params = take.provenance?.parameters as Record<string, any> | undefined;
+    const candidate = params?.lyricsAlignment;
+    if (!hasValidLyricsAlignment(candidate)) continue;
+    const src =
+      params?.lyricsAlignmentSource === 'vocals' || params?.lyricsAlignmentSource === 'master'
+        ? params.lyricsAlignmentSource
+        : null;
+    const audioUrl =
+      typeof params?.lyricsAlignmentAudioUrl === 'string' && params.lyricsAlignmentAudioUrl
+        ? params.lyricsAlignmentAudioUrl
+        : null;
+    entries.push({ alignment: candidate, source: src, audioUrl });
+  }
+
+  if (entries.length === 0) return { alignment: null, source: null };
+
+  // 1. Exact vocals stem audio URL match
+  if (vocalsStemUrl) {
+    const exactVocals = entries.find((e) => e.audioUrl === vocalsStemUrl);
+    if (exactVocals) return { alignment: exactVocals.alignment, source: exactVocals.source ?? 'vocals' };
+  }
+  // 2. Isolated vocals alignment (e.g. cached vocals-align asset)
+  const isolatedVocals = entries.find((e) => e.source === 'vocals');
+  if (isolatedVocals) return { alignment: isolatedVocals.alignment, source: 'vocals' };
+  // 3. Exact current master URL match
+  if (activeMasterUrl) {
+    const exactMaster = entries.find((e) => e.audioUrl === activeMasterUrl);
+    if (exactMaster) return { alignment: exactMaster.alignment, source: exactMaster.source ?? 'master' };
+  }
+  // 4. Highest-priority take with valid alignment
+  return { alignment: entries[0].alignment, source: entries[0].source };
+}
+
 export interface HydrateOptions {
   song: Song;
   readAddress?: string | null;
+  accountId?: string | null;
   scopeRef: MutableRefObject<number>;
   sessionRef: MutableRefObject<boolean>;
   wipHydratedRef: MutableRefObject<boolean>;
@@ -47,6 +230,7 @@ export interface HydrateOptions {
 export function useHydrate({
   song,
   readAddress,
+  accountId,
   scopeRef,
   sessionRef,
   wipHydratedRef,
@@ -90,15 +274,41 @@ export function useHydrate({
     [song.duration, setSelection, setPlayhead, pendingSelectionRef],
   );
 
+  const evictDeletedSong = useCallback(
+    (targetId: string) => {
+      purgeDeletedSongCache(targetId);
+      wipHydratedRef.current = false;
+      lastWipRef.current = null;
+      for (const timer of pollTimersRef.current.values()) clearTimeout(timer);
+      pollTimersRef.current.clear();
+      void queryClient.cancelQueries({ queryKey: ['check', targetId] });
+      queryClient.removeQueries({ queryKey: ['check', targetId] });
+      queryClient.removeQueries({ queryKey: keys.history.song(targetId) });
+      queryClient.removeQueries({ queryKey: ['songs', 'score', targetId] });
+    },
+    [queryClient, wipHydratedRef, lastWipRef, pollTimersRef],
+  );
+
   const loadSongData = useCallback(
-    async ({ hydrateWip = true } = {}) => {
-      const effectiveAddress = readAddress || song.creator || '';
-      const storageAddress = readAddress || song.creator || 'public';
+    async ({ hydrateWip = true, force = false } = {}) => {
+      if (deletedSongIds.has(song.id)) return;
+      const effectiveAddress = readAddress || '';
+      const storageAddress = accountId || readAddress || 'public';
       const scope = scopeRef.current;
 
-      const fetchAndHydrateRemoteWip = async () => {
+      if (!effectiveAddress) {
+        wipHydratedRef.current = true;
+        applyPendingSelection(true);
+        return;
+      }
+
+      const fetchAndHydrateRemoteWip = async (): Promise<boolean> => {
         try {
-          const wipRes = await fetchWip(song.id, effectiveAddress || undefined);
+          const wipRes = await fetchWip(song.id, effectiveAddress);
+          if (wipRes.status === 404) {
+            evictDeletedSong(song.id);
+            return false;
+          }
           if (wipRes.ok) {
             const wipData = await wipRes.json();
             if (wipData?.wip && scope === scopeRef.current && useDawStore.getState().songId === song.id) {
@@ -111,22 +321,39 @@ export function useHydrate({
               }
             }
           }
-        } catch {
-          // Non-fatal remote WIP sync error
+        } catch (err) {
+          console.warn('[lifecycle] Non-fatal remote WIP sync error:', err);
         }
+        return true;
       };
+
+      // Prefetch editor lyrics in parallel with /history whenever local cache lacks valid alignment
+      const preStore = useDawStore.getState();
+      const prefetchedLyrics = Boolean(
+        song.url &&
+          !hasValidLyricsAlignment(preStore.lyricsAlignment) &&
+          preStore.lyrics?.trim() !== '[Instrumental]',
+      );
+      if (prefetchedLyrics) {
+        onPollLyrics(song.id);
+      }
 
       try {
         const history = await queryClient.fetchQuery({
-          queryKey: ['history', song.id, effectiveAddress || 'public'],
-          staleTime: 0,
+          queryKey: keys.history.song(song.id),
+          staleTime: force ? 0 : 15_000,
           queryFn: async () => {
             const response = await api.fetch(
               `/api/editing/history/${song.id}`,
               effectiveAddress ? { userAddress: effectiveAddress } : {},
             );
+            if (response.status === 404) {
+              evictDeletedSong(song.id);
+              throw new SongNotFoundError('Song not found');
+            }
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || 'Could not load song history');
+            deletedSongIds.delete(song.id);
             return result;
           },
         });
@@ -142,18 +369,14 @@ export function useHydrate({
           history.takes.find((t: Take) => t.is_active && t.lyrics && t.lyrics !== '[Instrumental]')?.lyrics ??
           history.takes.find((t: Take) => t.task === 'text2music' && t.lyrics && t.lyrics !== '[Instrumental]')?.lyrics ??
           history.takes.find((t: Take) => t.task === 'extract' && t.lyrics && t.lyrics !== '[Instrumental]')?.lyrics;
-        const initialAlignment =
-          history.takes
-            .map((t: Take) => (t.provenance?.parameters as Record<string, any> | undefined)?.lyricsAlignment)
-            .find((a: any) => a && Array.isArray(a.lines) && a.lines.some((l: any) => typeof l?.start === 'number')) ??
-          null;
-        const alignmentSource =
-          history.takes
-            .map((t: Take) => (t.provenance?.parameters as Record<string, any> | undefined)?.lyricsAlignmentSource)
-            .find((s: any) => s === 'vocals' || s === 'master') ?? null;
+        const { alignment: initialAlignment, source: alignmentSource } = selectInitialAlignment(
+          history.takes,
+          history.stems,
+          song.url,
+        );
 
         const store = useDawStore.getState();
-        if (initialAlignment) {
+        if (initialAlignment && (force || !hasValidLyricsAlignment(store.lyricsAlignment))) {
           store.setLyricsAlignment(initialAlignment);
         }
 
@@ -178,10 +401,15 @@ export function useHydrate({
             store.setLyrics(initialLyrics);
           }
           store.setLyricsStatus({ hasExistingLyrics: true, isTranscribingLyrics: false });
-          if ((!initialAlignment || shouldUpgradeToVocalsAlignment) && hasPlayableAudio && !isInstrumentalSong) {
+          if (
+            (!initialAlignment || shouldUpgradeToVocalsAlignment) &&
+            !prefetchedLyrics &&
+            hasPlayableAudio &&
+            !isInstrumentalSong
+          ) {
             onPollLyrics(song.id);
           }
-        } else if (hasPlayableAudio && !isInstrumentalSong) {
+        } else if (!prefetchedLyrics && hasPlayableAudio && !isInstrumentalSong) {
           onPollLyrics(song.id);
         }
 
@@ -242,7 +470,10 @@ export function useHydrate({
         if (hydrateWip && lastWipRef.current) {
           useDawStore.getState().hydrateWipSnapshot(lastWipRef.current);
         }
-        if (hydrateWip) await fetchAndHydrateRemoteWip();
+        if (hydrateWip) {
+          const wipOk = await fetchAndHydrateRemoteWip();
+          if (!wipOk || deletedSongIds.has(song.id)) return;
+        }
         if (wasPlayingBeforeRestore && !useDawStore.getState().isPlaying) {
           useDawStore.getState().setPlaying(true);
         }
@@ -268,8 +499,16 @@ export function useHydrate({
           },
           storageAddress,
         );
-      } catch {
-        if (hydrateWip) await fetchAndHydrateRemoteWip();
+      } catch (err) {
+        if (err instanceof SongNotFoundError || deletedSongIds.has(song.id)) {
+          evictDeletedSong(song.id);
+          return;
+        }
+        console.warn('[lifecycle] Failed to load song history:', err);
+        if (hydrateWip) {
+          const wipOk = await fetchAndHydrateRemoteWip();
+          if (!wipOk || deletedSongIds.has(song.id)) return;
+        }
         wipHydratedRef.current = true;
         applyPendingSelection(true);
       }
@@ -279,6 +518,7 @@ export function useHydrate({
       song.creator,
       song.url,
       readAddress,
+      accountId,
       scopeRef,
       sessionRef,
       wipHydratedRef,
@@ -288,6 +528,7 @@ export function useHydrate({
       syncStems,
       restoreSession,
       queryClient,
+      evictDeletedSong,
       onPollLyrics,
       onHydrateParameters,
       applyPendingSelection,
@@ -309,6 +550,7 @@ export function useHydrate({
 
     const initialDur = typeof song.duration === 'number' && song.duration > 0 ? song.duration : 60;
     const cached =
+      (accountId ? readProject(song.id, accountId) : null) ??
       (readAddress ? readProject(song.id, readAddress) : null) ??
       (song.creator ? readProject(song.id, song.creator) : null) ??
       readProject(song.id, 'public');
@@ -323,8 +565,8 @@ export function useHydrate({
         lastWipRef.current = parsedLocalWip;
         useDawStore.getState().hydrateWipSnapshot(parsedLocalWip);
       }
-    } catch {
-      // Non-fatal local WIP error
+    } catch (err) {
+      console.warn('[lifecycle] Non-fatal local WIP hydration error:', err);
     }
 
     if (isNewSong) {
@@ -354,6 +596,7 @@ export function useHydrate({
     song.family,
     song.basis,
     readAddress,
+    accountId,
     initProject,
     applyPendingSelection,
     sessionRef,
@@ -377,16 +620,22 @@ export function useHydrate({
     });
   }, [setPlayhead]);
 
-  // Fetch structured SongScore (sections, chords, beats, time signature) on mount / song change
+  // Fetch structured SongScore (sections, chords, beats, time signature) via React Query cache
   useEffect(() => {
-    if (!song.id) return;
-    const ctrl = new AbortController();
+    if (!song.id || !readAddress || deletedSongIds.has(song.id)) return;
+    let cancelled = false;
     const targetSongId = song.id;
+    const targetUrl = song.url;
     const scope = scopeRef.current;
 
-    void fetchSongScore(targetSongId, ctrl.signal)
+    void queryClient
+      .fetchQuery({
+        queryKey: keys.songs.score(targetSongId, targetUrl),
+        staleTime: 300_000,
+        queryFn: ({ signal }) => fetchSongScore(targetSongId, signal),
+      })
       .then((score) => {
-        if (ctrl.signal.aborted || scope !== scopeRef.current) return;
+        if (cancelled || scope !== scopeRef.current) return;
         const st = useDawStore.getState();
         if (st.songId !== targetSongId) return;
         st.setSongScore(score);
@@ -406,14 +655,14 @@ export function useHydrate({
           useDawStore.setState({ keyScale: score.key });
         }
       })
-      .catch(() => {
-        // Non-fatal: song may not have completed musical analysis yet
+      .catch((err) => {
+        console.warn('[lifecycle] Song score unavailable:', err);
       });
 
     return () => {
-      ctrl.abort();
+      cancelled = true;
     };
-  }, [song.id, scopeRef]);
+  }, [song.id, song.url, readAddress, scopeRef, queryClient]);
 
   useEffect(() => {
     return () => {
@@ -434,28 +683,39 @@ export function useHydrate({
 export interface AutosaveOptions {
   song: Song;
   readAddress?: string | null;
+  accountId?: string | null;
   wipHydratedRef: MutableRefObject<boolean>;
   lastWipRef: MutableRefObject<Record<string, unknown> | null>;
 }
 
-export function useAutosave({ song, readAddress, wipHydratedRef, lastWipRef }: AutosaveOptions) {
+export function useAutosave({
+  song,
+  readAddress,
+  accountId,
+  wipHydratedRef,
+  lastWipRef,
+}: AutosaveOptions) {
   const songRef = useRef(song);
   songRef.current = song;
 
   useEffect(() => {
     const songId = song.id;
     const songCreator = song.creator;
-    const storageAddress = readAddress || songCreator || 'public';
+    const storageAddress = accountId || readAddress || 'public';
     let saveTimer: ReturnType<typeof setTimeout> | null = null;
+    let historyTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingHistoryBase: ReturnType<typeof useDawStore.getState> | null = null;
+    let dirty = false;
 
     const persistLocalAndRemote = (
       state: ReturnType<typeof useDawStore.getState>,
       syncRemote = true,
       keepalive = false,
     ) => {
-      if (!wipHydratedRef.current || state.songId !== songId) return;
+      if (!wipHydratedRef.current || state.songId !== songId || deletedSongIds.has(songId)) return;
       const latestSong = songRef.current;
       const cached =
+        (accountId ? readProject(songId, accountId) : null) ??
         (readAddress ? readProject(songId, readAddress) : null) ??
         (songCreator ? readProject(songId, songCreator) : null) ??
         readProject(songId, 'public');
@@ -478,6 +738,7 @@ export function useAutosave({ song, readAddress, wipHydratedRef, lastWipRef }: A
             originals: state.originals,
             operations: state.operations,
             bpm: state.bpm,
+            controlRoom: state.controlRoom,
           },
         },
         storageAddress,
@@ -495,64 +756,142 @@ export function useAutosave({ song, readAddress, wipHydratedRef, lastWipRef }: A
       lastWipRef.current = wipSnapshot;
       writeWip(songId, wipSnapshot);
 
-      if (syncRemote) {
+      if (syncRemote && readAddress) {
         const body = {
           ...wipSnapshot,
-          userAddress: storageAddress,
+          userAddress: readAddress,
           wip: wipSnapshot,
         };
         const req = keepalive
           ? api.fetch(`/api/editing/wip/${encodeURIComponent(songId)}`, {
               method: 'PUT',
-              ...(readAddress ? { userAddress: readAddress } : {}),
+              userAddress: readAddress,
               keepalive: true,
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(body),
             })
-          : saveWip(songId, body, readAddress || undefined);
-        void req.catch(() => {});
+          : saveWip(songId, body, readAddress);
+        void req
+          .then((res) => {
+            if (res.status === 404) {
+              purgeDeletedSongCache(songId);
+              wipHydratedRef.current = false;
+              lastWipRef.current = null;
+            }
+          })
+          .catch((err) => {
+            console.warn('[lifecycle] Remote WIP autosave failed:', err);
+          });
       }
+    };
+
+    const opsStatusSignature = (ops: ReturnType<typeof useDawStore.getState>['operations']): string =>
+      ops.map((op) => `${op.id}:${op.status}`).join('|');
+
+    const cancelPendingPassiveHistory = () => {
+      if (historyTimer) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+      }
+      pendingHistoryBase = null;
     };
 
     const unsub = useDawStore.subscribe((state, previous) => {
       if (!wipHydratedRef.current || state.songId !== songId) return;
       if (
+        isHydratingFromLoro() ||
+        isApplyingHistory() ||
+        state.past !== previous.past ||
+        state.future !== previous.future
+      ) {
+        cancelPendingPassiveHistory();
+      } else if (
         state.tracks !== previous.tracks ||
         state.bpm !== previous.bpm ||
         state.originals !== previous.originals ||
         state.sectionEdits !== previous.sectionEdits ||
-        state.masterEq !== previous.masterEq ||
         state.automationLanes !== previous.automationLanes ||
-        state.modRoutes !== previous.modRoutes
+        state.modRoutes !== previous.modRoutes ||
+        state.auxReturns !== previous.auxReturns ||
+        state.auxBuses !== previous.auxBuses ||
+        state.tempoMap !== previous.tempoMap ||
+        state.meterMap !== previous.meterMap ||
+        state.markers !== previous.markers ||
+        state.vcaGroups !== previous.vcaGroups ||
+        state.modMacros !== previous.modMacros ||
+        state.modSources !== previous.modSources ||
+        state.globalModRoutes !== previous.globalModRoutes ||
+        state.midiMappings !== previous.midiMappings ||
+        state.metronomeEnabled !== previous.metronomeEnabled ||
+        state.countInBars !== previous.countInBars ||
+        state.dimSolo !== previous.dimSolo ||
+        state.monoMaster !== previous.monoMaster ||
+        state.controlRoom !== previous.controlRoom
       ) {
-        useDawStore.getState().recordPassiveHistory(previous);
+        if (!pendingHistoryBase) pendingHistoryBase = previous;
+        if (historyTimer) clearTimeout(historyTimer);
+        historyTimer = setTimeout(() => {
+          const base = pendingHistoryBase;
+          pendingHistoryBase = null;
+          historyTimer = null;
+          if (
+            base &&
+            wipHydratedRef.current &&
+            !isHydratingFromLoro() &&
+            !isApplyingHistory() &&
+            useDawStore.getState().songId === songId
+          ) {
+            useDawStore.getState().recordPassiveHistory(base);
+          }
+        }, 220);
       }
+      const opsChanged =
+        state.operations !== previous.operations &&
+        opsStatusSignature(state.operations) !== opsStatusSignature(previous.operations);
       if (
         state.tracks !== previous.tracks ||
         state.takes !== previous.takes ||
         state.commits !== previous.commits ||
-        state.operations !== previous.operations ||
+        opsChanged ||
         state.originals !== previous.originals ||
         state.bpm !== previous.bpm ||
         state.sectionEdits !== previous.sectionEdits ||
-        state.masterEq !== previous.masterEq ||
         state.automationLanes !== previous.automationLanes ||
-        state.modRoutes !== previous.modRoutes
+        state.modRoutes !== previous.modRoutes ||
+        state.auxReturns !== previous.auxReturns ||
+        state.auxBuses !== previous.auxBuses ||
+        state.tempoMap !== previous.tempoMap ||
+        state.meterMap !== previous.meterMap ||
+        state.markers !== previous.markers ||
+        state.vcaGroups !== previous.vcaGroups ||
+        state.modMacros !== previous.modMacros ||
+        state.modSources !== previous.modSources ||
+        state.globalModRoutes !== previous.globalModRoutes ||
+        state.midiMappings !== previous.midiMappings ||
+        state.metronomeEnabled !== previous.metronomeEnabled ||
+        state.countInBars !== previous.countInBars ||
+        state.dimSolo !== previous.dimSolo ||
+        state.monoMaster !== previous.monoMaster ||
+        state.controlRoom !== previous.controlRoom
       ) {
+        dirty = true;
         if (saveTimer) clearTimeout(saveTimer);
         saveTimer = setTimeout(() => {
           saveTimer = null;
-          persistLocalAndRemote(useDawStore.getState(), true, false);
+          dirty = false;
+          persistLocalAndRemote(useDawStore.getState(), Boolean(readAddress), false);
         }, 500);
       }
     });
 
     const handleFlush = () => {
+      if (!dirty) return;
       if (saveTimer) {
         clearTimeout(saveTimer);
         saveTimer = null;
       }
-      persistLocalAndRemote(useDawStore.getState(), true, true);
+      dirty = false;
+      persistLocalAndRemote(useDawStore.getState(), Boolean(readAddress), true);
     };
     window.addEventListener('pagehide', handleFlush);
     window.addEventListener('beforeunload', handleFlush);
@@ -560,63 +899,108 @@ export function useAutosave({ song, readAddress, wipHydratedRef, lastWipRef }: A
     return () => {
       window.removeEventListener('pagehide', handleFlush);
       window.removeEventListener('beforeunload', handleFlush);
+      if (historyTimer) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+      }
+      pendingHistoryBase = null;
       if (saveTimer) {
         clearTimeout(saveTimer);
         saveTimer = null;
-        persistLocalAndRemote(useDawStore.getState(), true, true);
+        if (dirty) {
+          dirty = false;
+          persistLocalAndRemote(useDawStore.getState(), Boolean(readAddress), true);
+        }
       }
       unsub();
     };
-  }, [song.id, song.creator, readAddress, wipHydratedRef, lastWipRef]);
+  }, [song.id, song.creator, readAddress, accountId, wipHydratedRef, lastWipRef]);
 }
 
 export function useSchedule() {
-  const tracks = useDawStore((s) => s.tracks);
-  const lastScheduledSynthRef = useRef<Map<string, string>>(new Map());
-
-  const synthScheduleSignature = useMemo(
-    () =>
-      tracks
-        .filter((t) => t.type === 'pianoroll' || t.type === 'sequencer' || t.type === 'strudel')
-        .map((t) =>
-          JSON.stringify({
-            id: t.id,
-            type: t.type,
-            mounted: t.mounted,
-            muted: t.mixer?.muted ?? t.muted,
-            solo: t.mixer?.solo ?? t.solo,
-            activeVersionId: t.activeVersionId,
-            notes: t.pianoRollNotes,
-            voices: t.sequencerVoices,
-            code: t.strudelCode,
-          }),
-        )
-        .join('|'),
-    [tracks],
-  );
-
   useEffect(() => {
-    const currentMap = new Map<string, string>();
-    for (const track of useDawStore.getState().tracks) {
-      if (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel') {
-        const trackSig = JSON.stringify({
+    type SynthSnap = {
+      type: DAWTrack['type'];
+      instrumentKind: DAWTrack['instrumentKind'];
+      mounted: boolean | undefined;
+      muted: boolean | undefined;
+      solo: boolean | undefined;
+      activeVersionId: string | undefined;
+      notes: DAWTrack['pianoRollNotes'];
+      midiNotes: DAWTrack['midiNotes'];
+      voices: DAWTrack['sequencerVoices'];
+      drumPattern: DAWTrack['drumPattern'];
+      code: DAWTrack['strudelCode'];
+      patternCode: DAWTrack['patternCode'];
+      samplerZones: DAWTrack['samplerZones'];
+      devices: DAWTrack['devices'];
+    };
+    const lastScheduled = new Map<string, SynthSnap>();
+
+    const syncSynthTracks = (tracks: readonly DAWTrack[]) => {
+      const seenIds = new Set<string>();
+      for (const track of tracks) {
+        if (
+          track.type !== 'pianoroll' &&
+          track.type !== 'sequencer' &&
+          track.type !== 'strudel' &&
+          !track.instrumentKind
+        ) {
+          continue;
+        }
+        seenIds.add(track.id);
+        const muted = track.mixer?.muted ?? track.muted;
+        const solo = track.mixer?.solo ?? track.solo;
+        const prev = lastScheduled.get(track.id);
+        if (
+          prev &&
+          prev.type === track.type &&
+          prev.instrumentKind === track.instrumentKind &&
+          prev.mounted === track.mounted &&
+          prev.muted === muted &&
+          prev.solo === solo &&
+          prev.activeVersionId === track.activeVersionId &&
+          prev.notes === track.pianoRollNotes &&
+          prev.midiNotes === track.midiNotes &&
+          prev.voices === track.sequencerVoices &&
+          prev.drumPattern === track.drumPattern &&
+          prev.code === track.strudelCode &&
+          prev.patternCode === track.patternCode &&
+          prev.samplerZones === track.samplerZones &&
+          prev.devices === track.devices
+        ) {
+          continue;
+        }
+        lastScheduled.set(track.id, {
           type: track.type,
+          instrumentKind: track.instrumentKind,
           mounted: track.mounted,
-          muted: track.mixer?.muted ?? track.muted,
-          solo: track.mixer?.solo ?? track.solo,
+          muted,
+          solo,
           activeVersionId: track.activeVersionId,
           notes: track.pianoRollNotes,
+          midiNotes: track.midiNotes,
           voices: track.sequencerVoices,
+          drumPattern: track.drumPattern,
           code: track.strudelCode,
+          patternCode: track.patternCode,
+          samplerZones: track.samplerZones,
+          devices: track.devices,
         });
-        currentMap.set(track.id, trackSig);
-        if (lastScheduledSynthRef.current.get(track.id) !== trackSig) {
-          dawEngine.scheduleTrack(track);
-        }
+        dawEngine.scheduleTrack(track);
       }
-    }
-    lastScheduledSynthRef.current = currentMap;
-  }, [synthScheduleSignature]);
+      for (const id of lastScheduled.keys()) {
+        if (!seenIds.has(id)) lastScheduled.delete(id);
+      }
+    };
+
+    syncSynthTracks(useDawStore.getState().tracks);
+    return useDawStore.subscribe((state, prev) => {
+      if (state.tracks !== prev.tracks) {
+        syncSynthTracks(state.tracks);
+      }
+    });
+  }, []);
 }
 
 export interface ShortcutsOptions {
@@ -626,7 +1010,7 @@ export interface ShortcutsOptions {
   onRedo: () => void;
   onCut: () => void;
   onCopy: () => void;
-  onPaste: () => void;
+  onPaste: (overlay?: boolean) => void;
   onDelete: () => void;
   onOpenCommit: () => void;
   onTogglePlay: () => void;
@@ -635,7 +1019,10 @@ export interface ShortcutsOptions {
   onReturnToZero: () => void;
   onEditSection: () => void;
   onToggleHelp: () => void;
+  onTogglePalette?: () => void;
 }
+
+const EFFECTS_GUIDE_STEPS: ReadonlySet<string> = new Set(['X1', 'X2', 'X3', 'X4', 'X5']);
 
 export function useShortcuts(options: ShortcutsOptions) {
   const optionsRef = useRef(options);
@@ -645,6 +1032,22 @@ export function useShortcuts(options: ShortcutsOptions) {
     const handleKeyDown = (e: KeyboardEvent) => {
       const opts = optionsRef.current;
       const st = useDawStore.getState();
+
+      // Cmd/Ctrl+K: Toggle centered Command Palette
+      if (
+        !e.defaultPrevented &&
+        !e.isComposing &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key.toLowerCase() === 'k' || e.code === 'KeyK')
+      ) {
+        if (opts.onTogglePalette) {
+          e.preventDefault();
+          opts.onTogglePalette();
+          return;
+        }
+      }
 
       dispatchDawShortcut(e, {
         onUndo: opts.onUndo,
@@ -662,11 +1065,104 @@ export function useShortcuts(options: ShortcutsOptions) {
         onAuditionSelection: opts.onAuditionSelection,
         onToggleLoop: opts.onToggleLoop,
         onReturnToZero: opts.onReturnToZero,
+        onToggleMetronome: () => {
+          st.toggleMetronome();
+          const enabled = useDawStore.getState().metronomeEnabled;
+          toast.message(enabled ? 'Metronome Click On' : 'Metronome Click Off');
+        },
+        onToggleRecord: () => {
+          if (dawEngine.isRecording()) {
+            void dawEngine.stopRecording().catch((err: unknown) => {
+              toast.error(sanitizeUiError(err, 'Could not stop recording'));
+            });
+          } else {
+            const armed = st.tracks.filter((t) => t.id !== 'master' && Boolean(t.armed ?? t.recordArmed));
+            if (armed.length === 0) {
+              const targetId =
+                opts.selectedTrackId && opts.selectedTrackId !== 'master'
+                  ? opts.selectedTrackId
+                  : st.tracks.find((t) => t.id !== 'master')?.id;
+              if (targetId) {
+                st.toggleTrackArm(targetId, true);
+              }
+            }
+            void dawEngine.startRecording({ countInBars: st.countInBars }).catch((err: unknown) => {
+              toast.error(sanitizeUiError(err, 'Could not start recording'));
+            });
+          }
+        },
+        onSplitClip: () => {
+          const targetId = opts.selectedTrackId || st.selectedTrackId || 'master';
+          const track = st.tracks.find((t) => t.id === targetId);
+          const tSec = Number((dawEngine.getCurrentTime() || st.playhead || 0).toFixed(3));
+          const clip = track?.clips.find((c) => tSec > c.startTime + 0.04 && tSec < c.startTime + c.duration - 0.04);
+          if (track && clip) {
+            const splitRes = st.splitClipAt(track.id, clip.id, tSec);
+            if (splitRes) {
+              const lockedIds = getPhaseLockedGroupIds();
+              let groupSplits = 0;
+              if (lockedIds.includes(track.id)) {
+                for (const peerId of lockedIds) {
+                  if (peerId === track.id) continue;
+                  if (st.splitClipAt(peerId, null, tSec)) {
+                    groupSplits += 1;
+                  }
+                }
+              }
+              toast.success(
+                groupSplits > 0
+                  ? `Phase-locked split (${groupSplits + 1} tracks) at ${tSec.toFixed(1)}s`
+                  : `Split ${track.name} at ${tSec.toFixed(1)}s`,
+              );
+            }
+          } else {
+            toast.info('Place playhead inside a clip to split');
+          }
+        },
+        onToggleAutomation: () => {
+          const next = !st.automationVisible;
+          st.setAutomationVisible(next);
+          if (next) {
+            st.setStageTool('select');
+            const targetId = opts.selectedTrackId || st.selectedTrackId || 'master';
+            const exists = st.automationLanes.some(
+              (l) => l.trackId === targetId && l.param === 'volume',
+            );
+            if (!exists) {
+              const track = st.tracks.find((t) => t.id === targetId);
+              const totalDur = st.duration > 0 ? st.duration : opts.songDuration || 60;
+              const initNorm = Number(
+                volumeToAutomationNorm(track?.mixer?.volume ?? track?.volume ?? 1).toFixed(3),
+              );
+              st.upsertAutomationLane({
+                id: `auto-${targetId}-volume`,
+                trackId: targetId,
+                param: 'volume',
+                mode: track?.autoMode ?? 'read',
+                visible: true,
+                trimOffset: 0,
+                trimDb: 0,
+                points: [
+                  { id: 'pt-start', time: 0, value: initNorm },
+                  { id: 'pt-end', time: Number(totalDur.toFixed(2)), value: initNorm },
+                ],
+              });
+            }
+          }
+        },
+        onCaptureAutomation: () => {
+          const targetId = opts.selectedTrackId || st.selectedTrackId || 'master';
+          const tSec = Number((dawEngine.getCurrentTime() || st.playhead || 0).toFixed(3));
+          st.captureAutomationSnapshot(targetId, tSec);
+          const trackName = st.tracks.find((t) => t.id === targetId)?.name ?? 'Track';
+          toast.success(`Captured ${trackName} automation at ${tSec.toFixed(1)}s`);
+        },
         onNudgePlayhead: (dir, coarse) => {
           const activeBpm = st.bpm > 0 ? st.bpm : 120;
           const totalDur = st.duration > 0 ? st.duration : opts.songDuration || 60;
           const beatSec = 60 / activeBpm;
-          const step = coarse ? beatSec * 4 : beatSec;
+          const barSec = secondsPerBar(activeBpm, st.timeSignature);
+          const step = coarse ? barSec : beatSec;
           const next = Math.max(0, Math.min(totalDur, st.playhead + dir * step));
           dawEngine.seek(next);
           st.setPlayhead(next, true);
@@ -676,7 +1172,8 @@ export function useShortcuts(options: ShortcutsOptions) {
           const activeBpm = st.bpm > 0 ? st.bpm : 120;
           const totalDur = st.duration > 0 ? st.duration : opts.songDuration || 60;
           const beatSec = 60 / activeBpm;
-          const step = coarse ? beatSec * 4 : beatSec;
+          const barSec = secondsPerBar(activeBpm, st.timeSignature);
+          const step = coarse ? barSec : beatSec;
           const span = Math.max(0.5, st.selection.end - st.selection.start);
           const nextStart = Math.max(
             0,
@@ -706,6 +1203,24 @@ export function useShortcuts(options: ShortcutsOptions) {
         },
         onEditSection: opts.onEditSection,
         onClearSelection: () => st.setSelection(null),
+        onExitTool: () => {
+          let exited = false;
+          if (midiHost.getLearnTarget()) {
+            midiHost.cancelLearn();
+            exited = true;
+          }
+          if (st.stageTool !== 'select') {
+            st.setStageTool('select');
+            exited = true;
+          }
+          if (st.spectralViewMode !== 'wave' || st.spectralMode !== 'wave' || st.spectralDeltaAudition) {
+            dawEngine.stopAuditionBuffer();
+            st.setSpectralDeltaAudition(false);
+            st.setSpectralViewMode('wave');
+            exited = true;
+          }
+          return exited;
+        },
         onToggleHelp: opts.onToggleHelp,
         hasSelection: () => {
           const sel = useDawStore.getState().selection;
@@ -808,39 +1323,10 @@ export function useCommands({
       return;
     }
     try {
-      const selId = state.selectedTrackId;
       const sel =
         state.selection && state.selection.end > state.selection.start + 0.05
           ? state.selection
           : null;
-      const isLaneSelected = Boolean(
-        selId &&
-          selId !== 'master' &&
-          state.tracks.some((t) => t.id === selId && !t.activeTakeId),
-      );
-
-      if (isLaneSelected && selId) {
-        if (sel) {
-          const cur = dawEngine.getCurrentTime();
-          const insideSelection = cur >= sel.start - 0.05 && cur < sel.end - 0.1;
-          if (!insideSelection) {
-            setPlayhead(sel.start, true);
-          }
-          if (state.loop) {
-            dawEngine.setLoop(true, sel.start, sel.end);
-          }
-          await dawEngine.audition.auditionSelection(
-            sel.start,
-            sel.end,
-            selId,
-            state.loop,
-            true,
-          );
-        } else {
-          dawEngine.auditionTrack(selId);
-        }
-        return;
-      }
 
       if (sel) {
         const cur = dawEngine.getCurrentTime();
@@ -851,6 +1337,7 @@ export function useCommands({
         if (state.loop) {
           dawEngine.setLoop(true, sel.start, sel.end);
         }
+        dawEngine.clearAuditionFilter();
         await dawEngine.audition.auditionSelection(
           sel.start,
           sel.end,
@@ -865,7 +1352,7 @@ export function useCommands({
       await dawEngine.startTransport(false);
     } catch (error) {
       setPlaying(false);
-      toast.error(error instanceof Error ? error.message : 'Could not play the arrangement');
+      toast.error(sanitizeUiError(error, 'Could not play the arrangement'));
     }
   }, [setPlaying, setPlayhead]);
 
@@ -896,7 +1383,7 @@ export function useCommands({
     if (sel && sel.end > sel.start + 0.05) {
       void dawEngine.audition
         .auditionSelection(sel.start, sel.end, st.selectedTrackId || 'master', false)
-        .catch((error) => toast.error(error instanceof Error ? error.message : 'Could not play the section'));
+        .catch((error) => toast.error(sanitizeUiError(error, 'Could not play the section')));
     }
   }, []);
 
@@ -914,28 +1401,63 @@ export function useCommands({
     }
   }, [setTask, setMobileFocus, promptInputRef]);
 
+  const handleCreateInstrumentTrack = useCallback(
+    (kind: 'keys' | 'drums' | 'pattern' | 'sampler', name?: string) => {
+      const store = useDawStore.getState();
+      const created = store.addInstrumentTrack(kind, name);
+      setSelectedTrackId(created.id);
+      if (kind === 'keys') setActiveTool('keys');
+      else if (kind === 'drums') setActiveTool('drums');
+      else if (kind === 'pattern') setActiveTool('strudel');
+      else setActiveTool('sample');
+      store.setActiveWorkbenchTab('instruments');
+      setMobileFocus('toolbox');
+      return created;
+    },
+    [setSelectedTrackId, setActiveTool, setMobileFocus],
+  );
+
   const handleAddTrack = useCallback(
-    (type: TrackType) => {
+    (type: TrackType, options?: { createNew?: boolean; name?: string }) => {
       const store = useDawStore.getState();
       if (type === 'pianoroll' || type === 'sequencer' || type === 'strudel') {
-        const existing = store.tracks.find((t) => t.type === type);
+        const kind =
+          type === 'pianoroll' ? 'keys' : type === 'sequencer' ? 'drums' : 'pattern';
+        if (options?.createNew) {
+          handleCreateInstrumentTrack(kind, options.name);
+          return;
+        }
+        const matchesType = (t: DAWTrack) => t.type === type || t.instrumentKind === kind;
+        const currentSelected = store.tracks.find(
+          (t) => t.id === store.selectedTrackId && matchesType(t),
+        );
+        const existing = currentSelected ?? store.tracks.find(matchesType);
         if (existing) setSelectedTrackId(existing.id);
         if (type === 'pianoroll') setActiveTool('keys');
-        if (type === 'sequencer') setActiveTool('drums');
-        if (type === 'strudel') setActiveTool('strudel');
+        else if (type === 'sequencer') setActiveTool('drums');
+        else setActiveTool('strudel');
         store.setActiveWorkbenchTab('instruments');
       } else if (type === 'sample') {
-        const existing = store.tracks.find((t) => t.type === 'sample' && !t.activeTakeId);
+        if (options?.createNew) {
+          handleCreateInstrumentTrack('sampler', options.name);
+          return;
+        }
+        const matchesSample = (t: DAWTrack) =>
+          (t.type === 'sample' || t.instrumentKind === 'sampler') && !t.activeTakeId;
+        const currentSelected = store.tracks.find(
+          (t) => t.id === store.selectedTrackId && matchesSample(t),
+        );
+        const existing = currentSelected ?? store.tracks.find(matchesSample);
         if (existing) setSelectedTrackId(existing.id);
         setActiveTool('sample');
         store.setActiveWorkbenchTab('instruments');
       } else {
-        const created = addTrack(type);
+        const created = addTrack(type, options?.name);
         setSelectedTrackId(created.id);
       }
       setMobileFocus('toolbox');
     },
-    [addTrack, setSelectedTrackId, setActiveTool, setMobileFocus],
+    [addTrack, handleCreateInstrumentTrack, setSelectedTrackId, setActiveTool, setMobileFocus],
   );
 
   const handleSelectTrack = useCallback(
@@ -974,6 +1496,7 @@ export function useCommands({
     handleAuditionSelection,
     handleEditSection,
     handleAddTrack,
+    handleCreateInstrumentTrack,
     handleSelectTrack,
   };
 }
@@ -1025,7 +1548,7 @@ export function useEditorGuide({
       ['keys', 'drums', 'code', 'sample', 'fx', 'mixer'].includes(step.owner),
     prepare: ({ step, bind }) => {
       const patch: Partial<typeof guideView> = {};
-      const effectsStep = /^X[1-5]$/.test(step.id);
+      const effectsStep = EFFECTS_GUIDE_STEPS.has(step.id);
       const entryView = effectsStep
         ? {
             ...guideView,
@@ -1078,7 +1601,7 @@ export function useEditorGuide({
         ...result,
         canLeave: () => draftCanLeave('commit'),
         leave: (next) => {
-          if (effectsStep && next && /^X[1-5]$/.test(next.id)) return;
+          if (effectsStep && next && EFFECTS_GUIDE_STEPS.has(next.id)) return;
           if (draftCanLeave('commit')) result.leave?.();
         },
       };
