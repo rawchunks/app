@@ -1,27 +1,560 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
+import { api } from '@/lib/api/client';
+import { sanitizeUiError } from '@/lib/api/errors';
 import { isolateStems, submitEdit, uploadWav } from '@/lib/api/editing';
-import { watch } from '@/lib/api/stream';
+import { UnpaidError, watch } from '@/lib/api/stream';
+import { parseWav } from '@/lib/audio/decode';
+import { SHARP_NOTES } from '@/lib/audio/theory';
 import { openGate } from '@/lib/gate';
-import { fetchEditorLyrics, syncEditorLyrics } from '@/lib/lyrics/api';
+import { alignEditorLyrics, fetchEditorLyrics, syncEditorLyrics } from '@/lib/lyrics/api';
 import { collapseWhitespace } from '@/lib/lyrics/blocks';
+import { encodeFlacLossless } from '@/lib/daw/encode';
+import { editingClient } from '@/lib/daw/client';
 import { dawEngine } from '@/lib/daw/engine';
 import { useDawStore, isMasterLocallyModified } from '@/lib/daw/store';
 import {
+  clips as buildTakeClips,
   interval,
-  isFullSongRemixTake,
+  isFullSongTake,
   isLayerTake,
   layerTrackName,
   source,
   sourceInterval,
   taskLabel,
 } from '@/lib/daw/takes';
-import type { Take } from '@/lib/daw/types';
+import {
+  isMasterClipsModified,
+  isSectionEditMixerModified,
+  isTrackSynthModified,
+  mergeIntervals,
+  type DAWClip,
+  type DAWState,
+  type DAWTrack,
+  type PianoRollNote,
+  type SequencerVoice,
+  type Take,
+  type TakeLane,
+} from '@/lib/daw/types';
 import type { Options } from '@/hooks/use-options';
 import { useCheck } from '@/hooks/use-check';
 import { useSession } from '@/hooks/use-session';
-import type { Scope, Song, Task } from '@/lib/schema';
+import type { RemixMode, Scope, Song, SpacePreset, Task } from '@/lib/schema';
+import {
+  SPACE_PRESET_COORDS,
+  resolveVoiceParams,
+  resolveVoiceTargetTrackId,
+  taskSupportsVoice,
+  type ResolvedVoiceParams,
+} from '../deck/params';
+
+export type Phase6SeparatorMode =
+  | 'pro-vocals'
+  | 'hybrid'
+  | 'standard'
+  | '6stem'
+  | 'drum_kit'
+  | 'dereverb'
+  | 'debleed';
+
+export const PHASE6_SEPARATOR_STEMS: Readonly<Record<'6stem' | 'drum_kit' | 'dereverb' | 'debleed', readonly string[]>> = {
+  '6stem': ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'],
+  drum_kit: ['kick', 'snare', 'toms', 'hihat', 'cymbals', 'room_residual'],
+  dereverb: ['dry', 'reverb'],
+  debleed: ['clean', 'bleed'],
+} as const;
+
+export interface IsolateStemsOptions {
+  stemType?: string;
+  separatorMode?: Phase6SeparatorMode;
+  mimoPasses?: 1 | 2 | 3;
+  srcAudioUrl?: string;
+}
+
+export interface SectionLayoutInput {
+  label: string;
+  startBar: number;
+  endBar: number;
+  chords?: string[];
+  activeTracks?: string[];
+  startSec?: number;
+  endSec?: number;
+}
+
+export interface DrumMidiOnset {
+  time_sec?: number;
+  timeSec?: number;
+  velocity?: number;
+  piece?: string;
+  midi_note?: number;
+  midiNote?: number;
+  beat_phase?: number;
+  beatPhase?: number;
+}
+
+export interface IamfOarKeyframeInput {
+  timeSec: number;
+  azimuthDeg: number;
+  elevationDeg: number;
+  distance?: number;
+  spread?: number;
+  interpolation?: 'INTER_BEZIER' | 'LINEAR' | 'STEP';
+  controlPointTime?: number;
+  controlPointAzimuthDeg?: number;
+  controlPointElevationDeg?: number;
+}
+
+export interface IamfBedInput {
+  kind?: 'stereo' | 'hoa';
+  order?: 1 | 2 | 3;
+  label?: string;
+  gainDb?: number;
+  audioUrl?: string;
+  audioBase64?: string;
+}
+
+export interface IamfObjectInput {
+  id: string;
+  name: string;
+  gainDb?: number;
+  azimuthDeg?: number;
+  elevationDeg?: number;
+  distance?: number;
+  spread?: number;
+  keyframes?: IamfOarKeyframeInput[];
+  audioUrl?: string;
+  audioBase64?: string;
+}
+
+export interface IamfLoudnessInput {
+  integratedLufs?: number;
+  digitalPeakDbfs?: number;
+  truePeakDbtp?: number;
+}
+
+export interface IamfExportSceneInput {
+  title?: string;
+  profile?: 'Base-Advanced' | 'Advanced-2';
+  codec?: 'lpcm' | 'flac' | 'opus';
+  sampleRate?: 44100 | 48000 | 96000;
+  bitDepth?: 16 | 24;
+  durationSec?: number;
+  bed?: IamfBedInput;
+  objects?: IamfObjectInput[];
+  loudness?: IamfLoudnessInput;
+}
+
+export interface IamfExportResponse {
+  url: string;
+  format: string;
+  profile: 'Base-Advanced' | 'Advanced-2';
+  codec: 'lpcm' | 'flac' | 'opus';
+  channels: number;
+  objectCount: number;
+  bytes: number;
+  durationSec: number;
+  sha256: string;
+  c2paSigned: boolean;
+}
+
+export type ProvenanceDisclosureFormat = 'json' | 'xml';
+
+export interface ProvenanceDisclosure {
+  schema: string;
+  ernVersion: string;
+  c2paSpecVersion: string;
+  generatedAt: string;
+  songId: string;
+  title: string;
+  creator: string;
+  branch: { id: string; name: string } | null;
+  snapshot: { id: string; merkleRoot: string; provenance: string; createdAt: string } | null;
+  classification: 'human' | 'composite' | 'ai';
+  c2paDigitalSourceType: string;
+  aiDisclosure: {
+    containsAi: boolean;
+    vocals: 'human' | 'ai-assisted' | 'ai-generated' | 'none';
+    instrumentation: 'human' | 'ai-assisted' | 'ai-generated' | 'none';
+    composition: 'human' | 'ai-assisted' | 'ai-generated' | 'none';
+    postProduction: 'human' | 'ai-assisted' | 'ai-generated' | 'none';
+  };
+  ingredients: Array<{
+    id: string;
+    title: string;
+    role: 'vocals' | 'instrumentation' | 'composition' | 'postProduction';
+    kind: string;
+    origin: 'human' | 'composite' | 'ai';
+    digitalSourceType: string;
+    blobHash?: string | null;
+    format?: string;
+    watermarkCode?: number | null;
+    model?: string | null;
+  }>;
+  softBinding: { algorithm: string; boundStemCount: number } | null;
+}
+
+const ATOMICS_PER_CREDIT = 10_000n;
+const DRUM_PIECE_TO_MIDI: Readonly<Record<string, number>> = {
+  kick: 36,
+  bd: 36,
+  snare: 38,
+  sd: 38,
+  hihat: 42,
+  'hi-hat': 42,
+  hat: 42,
+  hh: 42,
+  toms: 45,
+  tom: 45,
+  cymbals: 49,
+  cymbal: 49,
+  crash: 49,
+  ride: 51,
+};
+
+const DRUM_KIT_VOICE_NAMES = ['KICK', 'SNARE', 'HI-HAT', 'TOMS', 'CYMBALS'] as const;
+
+function midiToPitchName(midi: number): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(midi)));
+  const pc = ((clamped % 12) + 12) % 12;
+  const oct = Math.floor(clamped / 12) - 1;
+  return `${SHARP_NOTES[pc]}${oct}`;
+}
+
+export function normalizeMimoPasses(raw: unknown): 1 | 2 | 3 | undefined {
+  const n = Number(raw);
+  if (n === 1) return 1;
+  if (n === 2) return 2;
+  if (n === 3) return 3;
+  return undefined;
+}
+
+export function buildVoiceSwapPayload(
+  voiceParams: ResolvedVoiceParams,
+  isVoiceSwap: boolean,
+): Record<string, unknown> {
+  return {
+    voiceId: voiceParams.voiceId,
+    voiceMode: voiceParams.voiceMode,
+    voiceCoverStrength: voiceParams.resemblance,
+    voiceBlend: voiceParams.blend,
+    voicePitch: voiceParams.pitch,
+    voiceHarmony: voiceParams.harmony,
+    ...(isVoiceSwap
+      ? {
+          voiceSpace: voiceParams.space,
+          vibratoRate: voiceParams.vibratoRate,
+          vibratoDepth: voiceParams.vibratoDepth,
+          fryCorrection: voiceParams.fryCorrection,
+        }
+      : {
+          ...(voiceParams.vibratoRate > 0 ? { vibratoRate: voiceParams.vibratoRate } : {}),
+          ...(voiceParams.vibratoDepth > 0 ? { vibratoDepth: voiceParams.vibratoDepth } : {}),
+          ...(voiceParams.fryCorrection > 0 ? { fryCorrection: voiceParams.fryCorrection } : {}),
+        }),
+  };
+}
+
+export interface GuideEvent {
+  pitch: number;
+  startSec: number;
+  endSec: number;
+  velocity: number;
+  channel: number;
+  trackRole?: string;
+}
+
+export function encodeMidiGuideTrack(
+  track: DAWTrack,
+  bpm = 120,
+): {
+  midiEvents: GuideEvent[];
+} | null {
+  const safeBpm = Math.max(30, Math.min(300, Number.isFinite(bpm) ? bpm : 120));
+  const stepsPerSec = (safeBpm / 60) * 4;
+  const events: GuideEvent[] = [];
+  const rawRole = String(track.name || track.instrumentKind || track.type || '').trim().slice(0, 64);
+  const trackRole = rawRole.length > 0 ? rawRole : undefined;
+
+  const pianoNotes =
+    Array.isArray(track.midiNotes) && track.midiNotes.length > 0
+      ? track.midiNotes
+      : Array.isArray(track.pianoRollNotes) && track.pianoRollNotes.length > 0
+        ? track.pianoRollNotes
+        : [];
+
+  for (const n of pianoNotes) {
+    const pitch = Math.max(0, Math.min(127, Math.round(Number(n.midi))));
+    const startSec = Number(Math.max(0, Number(n.startTime) / stepsPerSec).toFixed(3));
+    const durationSec = Math.max(0.05, Number(n.duration || 0.25) / stepsPerSec);
+    const rawEndSec = Number((startSec + durationSec).toFixed(3));
+    const endSec = rawEndSec > startSec ? rawEndSec : Number((startSec + 0.05).toFixed(3));
+    const rawVel = Number(n.velocity ?? 0.85);
+    const velocity = Math.max(1, Math.min(127, Math.round(Math.max(0.01, Math.min(1, rawVel)) * 127)));
+    if (!Number.isFinite(pitch) || !Number.isFinite(startSec) || !Number.isFinite(endSec)) continue;
+    events.push({
+      pitch,
+      startSec,
+      endSec,
+      velocity,
+      channel: 0,
+      ...(trackRole ? { trackRole } : {}),
+    });
+  }
+
+  if (events.length === 0 && Array.isArray(track.sequencerVoices)) {
+    for (const voice of track.sequencerVoices) {
+      if (voice.muted) continue;
+      const key = String(voice.name || '').trim().toLowerCase();
+      const pitch = DRUM_PIECE_TO_MIDI[key] ?? 36;
+      voice.steps.forEach((active, stepIdx) => {
+        if (!active) return;
+        const rawVel = Number(voice.velocity?.[stepIdx] ?? 0.85);
+        const velocity = Math.max(1, Math.min(127, Math.round(Math.max(0.01, Math.min(1, rawVel)) * 127)));
+        const startSec = Number((stepIdx / stepsPerSec).toFixed(3));
+        const rawEndSec = Number(((stepIdx + 1) / stepsPerSec).toFixed(3));
+        const endSec = rawEndSec > startSec ? rawEndSec : Number((startSec + 0.05).toFixed(3));
+        events.push({
+          pitch,
+          startSec,
+          endSec,
+          velocity,
+          channel: 0,
+          ...(trackRole ? { trackRole } : {}),
+        });
+      });
+    }
+  }
+
+  if (events.length === 0) return null;
+  events.sort((a, b) => a.startSec - b.startSec || a.pitch - b.pitch);
+  return { midiEvents: events.slice(0, 2048) };
+}
+
+export function normalizeSectionsLayout(raw: unknown): SectionLayoutInput[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: SectionLayoutInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const label = String(rec.label ?? '').trim().slice(0, 64);
+    const startBar = Number(rec.startBar);
+    const endBar = Number(rec.endBar);
+    if (!label || !Number.isFinite(startBar) || !Number.isFinite(endBar) || startBar < 0 || !(endBar > startBar)) {
+      continue;
+    }
+    const chords = Array.isArray(rec.chords)
+      ? rec.chords
+          .map((c) => String(c ?? '').trim().slice(0, 32))
+          .filter(Boolean)
+          .slice(0, 64)
+      : undefined;
+    const activeTracks = Array.isArray(rec.activeTracks)
+      ? rec.activeTracks
+          .map((t) => String(t ?? '').trim().slice(0, 64))
+          .filter(Boolean)
+          .slice(0, 32)
+      : undefined;
+    const startSec = Number(rec.startSec);
+    const endSec = Number(rec.endSec);
+    out.push({
+      label,
+      startBar,
+      endBar,
+      ...(chords && chords.length > 0 ? { chords } : {}),
+      ...(activeTracks && activeTracks.length > 0 ? { activeTracks } : {}),
+      ...(Number.isFinite(startSec) && startSec >= 0 ? { startSec } : {}),
+      ...(Number.isFinite(endSec) && endSec >= 0 ? { endSec } : {}),
+    });
+    if (out.length >= 64) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function estimateRequiredCredits(
+  editing: Options['editing'] | undefined,
+  task: Task,
+  parameters: Record<string, unknown>,
+  selectedQuality: string,
+): number | null {
+  if (!editing) return null;
+  const taskOpt = editing.tasks?.find((t) => t.id === task);
+  if (task === 'extract') {
+    const mode = typeof parameters.separatorMode === 'string' ? parameters.separatorMode.trim().toLowerCase() : '';
+    const isSixStemOrKit = !mode || mode === '6stem' || mode === 'drum_kit';
+    if (isSixStemOrKit) {
+      return typeof taskOpt?.credits === 'number' && taskOpt.credits > 0 ? taskOpt.credits : null;
+    }
+    const standardIsolateCredits =
+      editing.tiers?.fast?.credits ??
+      editing.tasks?.find((t) => t.id === 'edit')?.credits ??
+      taskOpt?.credits;
+    return typeof standardIsolateCredits === 'number' && standardIsolateCredits > 0
+      ? standardIsolateCredits
+      : null;
+  }
+  const tierRaw = typeof parameters.qualityTier === 'string' ? parameters.qualityTier.trim().toLowerCase() : '';
+  const tierCredits =
+    tierRaw === 'fast' || tierRaw === 'balanced' || tierRaw === 'master'
+      ? editing.tiers?.[tierRaw]?.credits
+      : undefined;
+  const modeOpt =
+    editing.qualities?.find((q) => q.id === selectedQuality) ??
+    editing.modes?.find((m) => m.id === selectedQuality);
+  const unitCredits =
+    typeof tierCredits === 'number' && tierCredits > 0
+      ? tierCredits
+      : typeof taskOpt?.credits === 'number' && taskOpt.credits > 0
+        ? taskOpt.credits
+        : typeof modeOpt?.credits === 'number' && modeOpt.credits > 0
+          ? modeOpt.credits
+          : null;
+  if (unitCredits === null) return null;
+  const rawBatch = Number(parameters.batchSize);
+  const mult = Number.isFinite(rawBatch) ? Math.max(1, Math.min(2, Math.round(rawBatch))) : 1;
+  return unitCredits * mult;
+}
+
+export function hasSufficientCreditsForJob(
+  availableAtomics: string | undefined,
+  requiredCredits: number | null,
+): boolean {
+  if (requiredCredits === null || requiredCredits <= 0) return true;
+  try {
+    const avail = BigInt(availableAtomics || '0');
+    const needed = BigInt(Math.ceil(requiredCredits)) * ATOMICS_PER_CREDIT;
+    return avail >= needed;
+  } catch (err) {
+    console.warn('[jobs] Invalid credit atomics balance:', err);
+    return true;
+  }
+}
+
+export function buildIsolatePayload(
+  songId: string,
+  userAddress: string,
+  options?: IsolateStemsOptions,
+): Record<string, unknown> {
+  const stemType = normalizeExtractStemTarget(options?.stemType);
+  const mimoPasses = normalizeMimoPasses(options?.mimoPasses);
+  return {
+    songId,
+    userAddress,
+    stemType,
+    ...(options?.separatorMode ? { separatorMode: options.separatorMode } : {}),
+    ...(mimoPasses !== undefined ? { mimoPasses } : {}),
+    ...(options?.srcAudioUrl ? { srcAudioUrl: options.srcAudioUrl } : {}),
+  };
+}
+
+export function buildPhase6GenerativeFields(
+  parameters: Record<string, unknown>,
+  ctx?: {
+    globalCaption?: string;
+    lyrics?: string;
+    legoContextTrackIds?: readonly string[];
+    songScoreSections?: readonly { id: string; label: string; startSec: number; endSec: number }[];
+    tracks?: readonly DAWTrack[];
+    bpm?: number;
+  },
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+
+  const rawSeed = parameters.seed;
+  if (rawSeed !== undefined && rawSeed !== null && rawSeed !== '') {
+    const seedNum = Number(rawSeed);
+    if (Number.isFinite(seedNum) && seedNum >= 0 && seedNum <= Number.MAX_SAFE_INTEGER) {
+      out.seed = Math.floor(seedNum);
+    }
+  }
+
+  const batchRaw = Number(parameters.batchSize);
+  if (Number.isFinite(batchRaw) && batchRaw >= 1) {
+    out.batchSize = Math.max(1, Math.min(2, Math.round(batchRaw)));
+  }
+
+  const flowNMin = Number(parameters.flowEditNMin);
+  const flowNMax = Number(parameters.flowEditNMax);
+  const flowNAvg = Number(parameters.flowEditNAvg);
+  const flowEnabled =
+    parameters.flowEditMorph === true ||
+    parameters.flowEditMorph === 1 ||
+    parameters.flowEditMorph === 'true' ||
+    (Number.isFinite(flowNMax) && flowNMax > 0);
+  if (flowEnabled) {
+    out.flowEditMorph = true;
+    const srcCaption =
+      typeof parameters.flowEditSourceCaption === 'string' && parameters.flowEditSourceCaption.trim()
+        ? parameters.flowEditSourceCaption.trim()
+        : ctx?.globalCaption?.trim() || undefined;
+    const srcLyrics =
+      typeof parameters.flowEditSourceLyrics === 'string' && parameters.flowEditSourceLyrics.trim()
+        ? parameters.flowEditSourceLyrics.trim()
+        : ctx?.lyrics?.trim() || undefined;
+    if (srcCaption) out.flowEditSourceCaption = srcCaption;
+    if (srcLyrics) out.flowEditSourceLyrics = srcLyrics;
+    if (Number.isFinite(flowNMin) && flowNMin >= 0 && flowNMin <= 1) out.flowEditNMin = flowNMin;
+    if (Number.isFinite(flowNMax) && flowNMax >= 0 && flowNMax <= 1) out.flowEditNMax = flowNMax;
+    if (Number.isFinite(flowNAvg) && flowNAvg >= 1 && flowNAvg <= 16) out.flowEditNAvg = Math.round(flowNAvg);
+  }
+
+  const retakeVar = Number(parameters.retakeVariance);
+  if (Number.isFinite(retakeVar) && retakeVar >= 0 && retakeVar <= 1) {
+    out.retakeVariance = retakeVar;
+  }
+
+  if (typeof parameters.sourceRepaintLatents === 'string') {
+    const rawLatents = parameters.sourceRepaintLatents.trim();
+    if (rawLatents.startsWith('https://') || rawLatents.startsWith('http://')) {
+      out.sourceRepaintLatents = rawLatents;
+    }
+  }
+
+  if (typeof parameters.audioCodeString === 'string' && parameters.audioCodeString.trim()) {
+    out.audioCodeString = parameters.audioCodeString.trim().slice(0, 65_536);
+  } else if (typeof parameters.midiGuideTrackId === 'string' && parameters.midiGuideTrackId.trim() && ctx?.tracks?.length) {
+    const guideTrack = ctx.tracks.find((t) => t.id === parameters.midiGuideTrackId);
+    if (guideTrack) {
+      const encoded = encodeMidiGuideTrack(guideTrack, ctx.bpm || 120);
+      if (encoded) {
+        out.midiEvents = encoded.midiEvents;
+      }
+    }
+  }
+
+  const useScoreSectionsFlag =
+    parameters.useScoreSections === true ||
+    parameters.useScoreSections === 1 ||
+    parameters.useScoreSections === 'true' ||
+    parameters.useScoreSections === '1';
+  const explicitSections = normalizeSectionsLayout(parameters.sections);
+  if (explicitSections) {
+    out.sections = explicitSections;
+  } else if (useScoreSectionsFlag && ctx?.songScoreSections?.length) {
+    const barSec = (60 / Math.max(30, ctx.bpm || 120)) * 4;
+    const derived = normalizeSectionsLayout(
+      ctx.songScoreSections.map((sec) => ({
+        label: sec.label,
+        startBar: Number((sec.startSec / barSec).toFixed(2)),
+        endBar: Number(Math.max(sec.startSec / barSec + 0.25, sec.endSec / barSec).toFixed(2)),
+        startSec: sec.startSec,
+        endSec: sec.endSec,
+      })),
+    );
+    if (derived) out.sections = derived;
+  }
+
+  const paramContextIds = Array.isArray(parameters.legoContextTrackIds)
+    ? parameters.legoContextTrackIds.map((id) => String(id).trim()).filter(Boolean)
+    : undefined;
+  if (paramContextIds && paramContextIds.length > 0) {
+    out.legoContextTrackIds = paramContextIds;
+  } else if (ctx?.legoContextTrackIds && ctx.legoContextTrackIds.length > 0) {
+    out.legoContextTrackIds = [...ctx.legoContextTrackIds];
+  }
+
+  return out;
+}
 
 export interface LyricsOptions {
   song: Song;
