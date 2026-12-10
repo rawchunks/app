@@ -1,18 +1,11 @@
 import { useCallback, useMemo } from 'react';
 import { useDawStore } from '@/lib/daw/store';
-import {
-  findSectionEditForRegion,
-  type DAWTrack,
-  type SectionEditRegion,
-} from '@/lib/daw/types';
+import type { DAWTrack } from '@/lib/daw/types';
 
 export interface TargetTrackState {
   track: DAWTrack | undefined;
   channels: DAWTrack[];
   isMaster: boolean;
-  selection: { start: number; end: number } | null;
-  isSectionMode: boolean;
-  activeSectionEdit: SectionEditRegion | null;
   cycleTargetTrack: () => void;
   canCycle: boolean;
 }
@@ -21,8 +14,6 @@ export function useTargetTrack(explicitTrack?: DAWTrack): TargetTrackState {
   const tracks = useDawStore((s) => s.tracks);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
-  const selection = useDawStore((s) => s.selection);
-  const sectionEdits = useDawStore((s) => s.sectionEdits);
 
   const channels = useMemo(() => {
     const master = tracks.find((t) => t.id === 'master');
@@ -39,11 +30,6 @@ export function useTargetTrack(explicitTrack?: DAWTrack): TargetTrackState {
   );
 
   const isMaster = Boolean(track && track.id === 'master');
-  const isSectionMode = Boolean(isMaster && selection);
-  const activeSectionEdit = useMemo(
-    () => (isSectionMode ? findSectionEditForRegion(sectionEdits, selection) : null),
-    [isSectionMode, sectionEdits, selection],
-  );
 
   const cycleTargetTrack = useCallback(() => {
     if (!track || channels.length <= 1) return;
@@ -56,9 +42,6 @@ export function useTargetTrack(explicitTrack?: DAWTrack): TargetTrackState {
     track,
     channels,
     isMaster,
-    selection,
-    isSectionMode,
-    activeSectionEdit,
     cycleTargetTrack,
     canCycle: channels.length > 1,
   };
