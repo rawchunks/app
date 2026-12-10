@@ -1757,7 +1757,7 @@ function buildTelemetryPayload() {
 }
 
 function resolveOpAccent(op: StagedOp, tracks: readonly DAWTrack[]): string {
-  if (op.op === 'add_automation') return 'var(--warning)';
+  if (op.op === 'add_automation') return 'var(--amber)';
   if (op.op === 'set_master_eq' || op.op === 'match_lufs' || op.trackId === 'master') {
     return 'var(--primary)';
   }
@@ -1767,7 +1767,44 @@ function resolveOpAccent(op: StagedOp, tracks: readonly DAWTrack[]): string {
   return 'var(--accent)';
 }
 
-function computeNextStateForOps(
+function createAssistantDevice(kind: AssistantDeviceKind, preset?: string): Device {
+  if (kind === 'clipper') {
+    const base = createDefaultDevice('limiter', preset);
+    return {
+      ...base,
+      name: 'Punch+Clip',
+      params: {
+        ...base.params,
+        ceilingDb: -0.8,
+        driveDb: 2.0,
+        clipKnee: 0.42,
+        liftDb: 1.5,
+        mix: 1.0,
+        deltaListen: false,
+      },
+    };
+  }
+  return createDefaultDevice(kind as DeviceKind, preset);
+}
+
+export interface VcaUpdate {
+  vcaIdx: number;
+  gain?: number;
+  muted?: boolean;
+  memberTrackIds?: string[];
+}
+
+export interface AuxUpdate {
+  trackId: string;
+  auxIdx: number;
+  returnId: AuxReturnId | null;
+  sendLevel?: number;
+  preFader?: boolean;
+  soloSafe?: boolean;
+  returnGainDb?: number;
+}
+
+export function computeNextStateForOps(
   operations: readonly StagedOp[],
   state: ReturnType<typeof useDawStore.getState>,
 ): {
@@ -1776,18 +1813,45 @@ function computeNextStateForOps(
   trackMixers: Map<string, { volume: number; pan: number; muted: boolean; solo: boolean }>;
   trackSpatials: Map<string, Spatial>;
   automationLanes: AutomationLane[];
-  masterEq: MasterEq | null;
   matchTargetLufs: number | null;
+  tempoNodes: TempoNode[];
+  primaryBpm: number | null;
+  vcaUpdates: VcaUpdate[];
+  auxUpdates: AuxUpdate[];
+  controlRoom: Partial<ControlRoomState> | null;
+  dimSolo: boolean | null;
+  monoMaster: boolean | null;
+  hasWclapUpdates: boolean;
+  materializedGroupIds: GroupBusId[];
 } {
   const trackDevices = new Map<string, Device[]>();
   const trackBuses = new Map<string, Bus>();
   const trackMixers = new Map<string, { volume: number; pan: number; muted: boolean; solo: boolean }>();
   const trackSpatials = new Map<string, Spatial>();
   const automationLanes: AutomationLane[] = [];
-  let masterEq: MasterEq | null = null;
+  const tempoNodes: TempoNode[] = [];
+  const vcaUpdates: VcaUpdate[] = [];
+  const auxUpdates: AuxUpdate[] = [];
+  const materializedGroupIds = new Set<GroupBusId>();
   let matchTargetLufs: number | null = null;
+  let primaryBpm: number | null = null;
+  let controlRoom: Partial<ControlRoomState> | null = null;
+  let dimSolo: boolean | null = null;
+  let monoMaster: boolean | null = null;
+  let hasWclapUpdates = false;
 
-  const getTrack = (id?: string) => state.tracks.find((t) => t.id === (id || 'master')) ?? state.tracks[0];
+  const markGroupIfMissing = (id: string) => {
+    if (VALID_GROUP_BUSES.has(id) && !state.tracks.some((t) => t.id === id)) {
+      materializedGroupIds.add(id as GroupBusId);
+    }
+  };
+
+  const getTrack = (id?: string) => {
+    const key = id || 'master';
+    const found = state.tracks.find((t) => t.id === key);
+    if (found) return found;
+    return key === 'master' ? state.tracks[0] : undefined;
+  };
   const getDevices = (trackId: string): Device[] => {
     const existing = trackDevices.get(trackId);
     if (existing) return existing;
@@ -1795,6 +1859,12 @@ function computeNextStateForOps(
     const cloned = structuredClone(t?.devices ?? []);
     trackDevices.set(trackId, cloned);
     return cloned;
+  };
+  const ensureMasterChain = () => {
+    const current = getDevices('master');
+    const chain = ensureMasterChainDevices(current);
+    trackDevices.set('master', chain.devices);
+    return chain;
   };
   const getBus = (trackId: string): Bus => {
     const existing = trackBuses.get(trackId);
@@ -1832,27 +1902,66 @@ function computeNextStateForOps(
 
   for (const op of operations) {
     const targetId = op.trackId || 'master';
+    markGroupIfMissing(targetId);
 
     if (op.op === 'add_device' && op.device) {
-      const list = getDevices(targetId);
-      const created = createDefaultDevice(op.device, op.preset);
+      const created = createAssistantDevice(op.device, op.preset);
       if (op.params) created.params = { ...created.params, ...op.params };
-      if (typeof op.slot === 'number' && op.slot >= 0 && op.slot <= list.length) {
-        list.splice(op.slot, 0, created);
+      if (targetId === 'master') {
+        const chain = ensureMasterChain();
+        if (op.device === 'clipper') {
+          chain.limiter.enabled = true;
+          chain.limiter.bypassed = false;
+          chain.limiter.name = created.name;
+          chain.limiter.params = { ...chain.limiter.params, ...created.params };
+        } else if (op.device === 'limiter') {
+          chain.limiter.enabled = true;
+          chain.limiter.bypassed = false;
+          chain.limiter.params = { ...chain.limiter.params, ...created.params };
+        } else {
+          trackDevices.set('master', insertBeforeMasterLimiter(chain.devices, created));
+        }
       } else {
-        list.push(created);
+        const list = getDevices(targetId);
+        if (typeof op.slot === 'number' && op.slot >= 0 && op.slot <= list.length) {
+          list.splice(op.slot, 0, created);
+        } else {
+          list.push(created);
+        }
       }
       continue;
     }
 
     if (op.op === 'set_device_param' && op.device) {
-      const list = getDevices(targetId);
-      let dev =
-        (op.deviceId ? list.find((d) => d.id === op.deviceId) : undefined) ??
-        list.find((d) => d.kind === op.device);
-      if (!dev) {
-        dev = createDefaultDevice(op.device, op.preset);
-        list.push(dev);
+      let dev: Device | undefined;
+      if (targetId === 'master') {
+        const chain = ensureMasterChain();
+        if (op.device === 'eq') {
+          dev = chain.eq;
+        } else if (op.device === 'limiter' || op.device === 'clipper') {
+          dev = chain.limiter;
+        } else {
+          const lookupKind = op.device as DeviceKind;
+          dev =
+            (op.deviceId ? chain.devices.find((d) => d.id === op.deviceId) : undefined) ??
+            chain.devices.find((d) => d.kind === lookupKind);
+          if (!dev) {
+            dev = createAssistantDevice(op.device, op.preset);
+            trackDevices.set('master', insertBeforeMasterLimiter(chain.devices, dev));
+          }
+        }
+      } else {
+        const list = getDevices(targetId);
+        const lookupKind: DeviceKind = op.device === 'clipper' ? 'limiter' : (op.device as DeviceKind);
+        dev =
+          (op.deviceId ? list.find((d) => d.id === op.deviceId) : undefined) ??
+          (op.device === 'clipper'
+            ? list.find((d) => isClipperDevice(d))
+            : list.find((d) => d.kind === lookupKind));
+        if (!dev) {
+          dev = createAssistantDevice(op.device, op.preset);
+          list.push(dev);
+        }
       }
       dev.enabled = true;
       dev.bypassed = false;
@@ -1874,17 +1983,178 @@ function computeNextStateForOps(
       const mixer = getMixer(targetId);
       const bus = getBus(targetId);
       if (typeof op.volumeDb === 'number') mixer.volume = dbToLinear(op.volumeDb);
-      if (typeof op.pan === 'number') mixer.pan = Math.max(-1, Math.min(1, op.pan));
+      if (typeof op.pan === 'number') mixer.pan = clamp(op.pan, -1, 1);
       if (typeof op.mute === 'boolean') mixer.muted = op.mute;
       if (typeof op.solo === 'boolean') mixer.solo = op.solo;
-      if (typeof op.trimDb === 'number') bus.trimDb = op.trimDb;
-      if (typeof op.hpfHz === 'number') bus.hpfHz = op.hpfHz;
-      if (typeof op.width === 'number') bus.width = op.width;
+      if (typeof op.trimDb === 'number') bus.trimDb = clamp(op.trimDb, -24, 24);
+      if (typeof op.hpfHz === 'number') bus.hpfHz = clamp(op.hpfHz, 20, 500);
+      if (typeof op.width === 'number') bus.width = clamp(op.width, 0, 2);
       if (typeof op.polarity === 'boolean') bus.polarity = op.polarity;
       if (typeof op.mono === 'boolean') bus.mono = op.mono;
-      if (typeof op.sendA === 'number') bus.sendA = op.sendA;
-      if (typeof op.sendB === 'number') bus.sendB = op.sendB;
+      if (typeof op.sendA === 'number') bus.sendA = clamp(op.sendA, 0, 1);
+      if (typeof op.sendB === 'number') bus.sendB = clamp(op.sendB, 0, 1);
       if (op.sidechainSource !== undefined) bus.sidechainSource = op.sidechainSource;
+      continue;
+    }
+
+    if (op.op === 'set_bus_routing') {
+      const bus = getBus(targetId);
+      if (op.groupId !== undefined) {
+        const nextOutBus = op.groupId && VALID_GROUP_BUSES.has(op.groupId) ? op.groupId : 'master';
+        bus.outBus = nextOutBus;
+        if (nextOutBus !== 'master') {
+          markGroupIfMissing(nextOutBus);
+        }
+      }
+      if (typeof op.sendA === 'number') bus.sendA = clamp(op.sendA, 0, 1);
+      if (typeof op.sendB === 'number') bus.sendB = clamp(op.sendB, 0, 1);
+      if (op.sidechainSource !== undefined) bus.sidechainSource = op.sidechainSource;
+      continue;
+    }
+
+    if (op.op === 'set_wclap_device' && op.pluginId) {
+      hasWclapUpdates = true;
+      const list = targetId === 'master' ? ensureMasterChain().devices : getDevices(targetId);
+      let dev = list.find((d) => d.kind === 'wclap' && d.pluginId === op.pluginId);
+      if (!dev) {
+        const shortName = op.pluginId.includes('.')
+          ? op.pluginId.slice(op.pluginId.lastIndexOf('.') + 1)
+          : op.pluginId;
+        dev = {
+          ...createDefaultDevice('wclap'),
+          name: shortName.slice(0, 1).toUpperCase() + shortName.slice(1),
+          pluginId: op.pluginId,
+        };
+        if (targetId === 'master') {
+          trackDevices.set('master', insertBeforeMasterLimiter(list, dev));
+        } else if (typeof op.slot === 'number' && op.slot >= 0 && op.slot <= list.length) {
+          list.splice(op.slot, 0, dev);
+        } else {
+          list.push(dev);
+        }
+      }
+      dev.enabled = op.bypass !== true;
+      dev.bypassed = op.bypass === true;
+      if (op.params) {
+        dev.params = { ...dev.params, ...op.params };
+      }
+      continue;
+    }
+
+    if (op.op === 'set_wclap_param' && op.pluginId) {
+      hasWclapUpdates = true;
+      const list = targetId === 'master' ? ensureMasterChain().devices : getDevices(targetId);
+      let dev =
+        (op.deviceId ? list.find((d) => d.id === op.deviceId) : undefined) ??
+        list.find((d) => d.kind === 'wclap' && d.pluginId === op.pluginId);
+      if (!dev) {
+        const shortName = op.pluginId.includes('.')
+          ? op.pluginId.slice(op.pluginId.lastIndexOf('.') + 1)
+          : op.pluginId;
+        dev = {
+          ...createDefaultDevice('wclap'),
+          name: shortName.slice(0, 1).toUpperCase() + shortName.slice(1),
+          pluginId: op.pluginId,
+        };
+        if (targetId === 'master') {
+          trackDevices.set('master', insertBeforeMasterLimiter(list, dev));
+        } else {
+          list.push(dev);
+        }
+      }
+      dev.enabled = true;
+      dev.bypassed = false;
+      if (op.params) {
+        dev.params = { ...dev.params, ...op.params };
+      }
+      continue;
+    }
+
+    if (op.op === 'set_tempo_map' && op.points?.length) {
+      const refBpm = state.bpm > 0 ? state.bpm : 120;
+      for (const pt of op.points) {
+        if (typeof pt.bpm !== 'number' || !Number.isFinite(pt.bpm)) continue;
+        const safeBpm = clamp(pt.bpm, 30, 300);
+        if (primaryBpm === null) primaryBpm = safeBpm;
+        tempoNodes.push({
+          beat: Math.max(0, (pt.timeSec * refBpm) / 60),
+          bpm: safeBpm,
+          curve: pt.curve === 'linear' ? 1 : 0,
+        });
+      }
+      continue;
+    }
+
+    if (op.op === 'set_vca') {
+      const vcaIdx = parseTrailingIndex(op.vcaId, 15);
+      const gain = typeof op.gainDb === 'number' ? dbToLinear(op.gainDb) : undefined;
+      vcaUpdates.push({
+        vcaIdx,
+        ...(gain !== undefined ? { gain } : {}),
+        ...(typeof op.mute === 'boolean' ? { muted: op.mute } : {}),
+        ...(op.memberTrackIds?.length ? { memberTrackIds: op.memberTrackIds } : {}),
+      });
+      if (op.memberTrackIds?.length) {
+        for (const memberId of op.memberTrackIds) {
+          const bus = getBus(memberId);
+          bus.vcaIndex = vcaIdx;
+        }
+      }
+      continue;
+    }
+
+    if (op.op === 'set_aux_bus') {
+      const { auxIdx, returnId } = resolveAuxTarget(op.auxId);
+      const bus = getBus(targetId);
+      if (typeof op.sendLevel === 'number') {
+        const lvl = clamp(op.sendLevel, 0, 1);
+        if (returnId === 'a') bus.sendA = lvl;
+        else if (returnId === 'b') bus.sendB = lvl;
+        const existingSends = Array.isArray(bus.sends) ? [...bus.sends] : [];
+        const slotIdx = existingSends.findIndex((s) => s.auxIdx === auxIdx);
+        const nextSlot = {
+          auxIdx,
+          gain: lvl,
+          tap: (op.preFader ? 'pre-fader' : 'post-fader') as 'pre-fader' | 'post-fader',
+        };
+        if (slotIdx >= 0) existingSends[slotIdx] = { ...existingSends[slotIdx], ...nextSlot };
+        else existingSends.push(nextSlot);
+        bus.sends = existingSends;
+      }
+      if (typeof op.soloSafe === 'boolean') {
+        bus.soloSafe = op.soloSafe;
+      }
+      auxUpdates.push({
+        trackId: targetId,
+        auxIdx,
+        returnId,
+        ...(typeof op.sendLevel === 'number' ? { sendLevel: clamp(op.sendLevel, 0, 1) } : {}),
+        ...(typeof op.preFader === 'boolean' ? { preFader: op.preFader } : {}),
+        ...(typeof op.soloSafe === 'boolean' ? { soloSafe: op.soloSafe } : {}),
+        ...(typeof op.returnGainDb === 'number' ? { returnGainDb: clamp(op.returnGainDb, -60, 12) } : {}),
+      });
+      continue;
+    }
+
+    if (op.op === 'set_control_room') {
+      const nextMonitor: Partial<ControlRoomState> = { ...(controlRoom ?? {}) };
+      if (typeof op.dimEnabled === 'boolean') {
+        nextMonitor.dim = op.dimEnabled;
+        dimSolo = op.dimEnabled;
+      }
+      if (typeof op.monoCheck === 'boolean') {
+        nextMonitor.checkMode = op.monoCheck ? 'mono' : 'stereo';
+        monoMaster = op.monoCheck;
+      } else if (op.calibrationProfile === 'phone') {
+        nextMonitor.checkMode = 'phone';
+      }
+      if (op.refSource) {
+        nextMonitor.refActive = op.refSource === 'refA' || op.refSource === 'refB';
+      }
+      if (typeof op.monitorLevelDb === 'number') {
+        nextMonitor.refGainDb = clamp(op.monitorLevelDb, -60, 6);
+      }
+      controlRoom = nextMonitor;
       continue;
     }
 
@@ -1899,7 +2169,7 @@ function computeNextStateForOps(
         points: op.points.map((p, idx) => ({
           id: `pt-${targetId}-${op.parameter}-${idx}`,
           time: p.timeSec,
-          value: p.value,
+          value: automationValueToNorm(op.parameter!, typeof p.value === 'number' ? p.value : 0, op.mode),
         })),
       });
       continue;
@@ -1918,47 +2188,31 @@ function computeNextStateForOps(
     }
 
     if (op.op === 'set_master_eq' && op.bands?.length) {
-      const base: MasterEq = masterEq ?? {
-        ...state.masterEq,
-        bands: state.masterEq.bands.map((b) => ({ ...b })),
+      const chain = ensureMasterChain();
+      chain.eq.enabled = true;
+      chain.eq.bypassed = false;
+      chain.eq.params = {
+        ...chain.eq.params,
+        ...(typeof op.linearPhase === 'boolean' ? { linearPhase: op.linearPhase } : {}),
+        ...encodeBandParams(op.bands),
       };
-      base.enabled = true;
-      base.bypassed = false;
-      if (typeof op.linearPhase === 'boolean') base.linearPhase = op.linearPhase;
-      for (const band of op.bands) {
-        const idx = typeof band.index === 'number' ? band.index : -1;
-        const matched =
-          (band.id ? base.bands.find((b) => b.id === band.id) : undefined) ??
-          (idx >= 0 && idx < base.bands.length ? base.bands[idx] : undefined) ??
-          base.bands.reduce((best, curr) =>
-            Math.abs(Math.log2(curr.freq / band.freqHz)) < Math.abs(Math.log2(best.freq / band.freqHz))
-              ? curr
-              : best,
-          );
-        if (matched) {
-          matched.freq = band.freqHz;
-          matched.gainDb = band.gainDb;
-          if (typeof band.q === 'number') matched.q = band.q;
-          if (band.type) matched.type = mapEqBandType(band.type);
-          matched.enabled = band.enabled !== false;
-        }
-      }
-      masterEq = base;
       continue;
     }
 
     if (op.op === 'match_lufs' && typeof op.targetLufs === 'number') {
       matchTargetLufs = op.targetLufs;
-      const base: MasterEq = masterEq ?? {
-        ...state.masterEq,
-        bands: state.masterEq.bands.map((b) => ({ ...b })),
+      const chain = ensureMasterChain();
+      chain.limiter.enabled = true;
+      chain.limiter.bypassed = false;
+      chain.limiter.params = {
+        ...chain.limiter.params,
+        targetLufs: op.targetLufs,
+        ...(typeof op.ceilingDbtp === 'number' ? { ceilingDb: op.ceilingDbtp } : {}),
       };
-      if (typeof op.ceilingDbtp === 'number') base.ceilDb = op.ceilingDbtp;
       if (typeof op.makeupGainDb === 'number') {
         const bus = getBus('master');
-        bus.trimDb = Math.max(-18, Math.min(18, bus.trimDb + op.makeupGainDb));
+        bus.trimDb = clamp(bus.trimDb + op.makeupGainDb, -18, 18);
       }
-      masterEq = base;
     }
   }
 
@@ -1968,9 +2222,162 @@ function computeNextStateForOps(
     trackMixers,
     trackSpatials,
     automationLanes,
-    masterEq,
     matchTargetLufs,
+    tempoNodes,
+    primaryBpm,
+    vcaUpdates,
+    auxUpdates,
+    controlRoom,
+    dimSolo,
+    monoMaster,
+    hasWclapUpdates,
+    materializedGroupIds: Array.from(materializedGroupIds),
   };
+}
+
+export function restorePreviewAudioSnapshot(snap: PreviewSnapshot): void {
+  for (const [trackId, ts] of snap.tracks.entries()) {
+    dawEngine.updateTrackDevices(trackId, ts.devices);
+    dawEngine.updateTrackBus(trackId, ts.bus);
+    dawEngine.setTrackVca(trackId, ts.bus.vcaIndex ?? null);
+    dawEngine.setTrackSoloSafe(trackId, Boolean(ts.bus.soloSafe));
+    for (const auxIdx of ts.touchedAuxIndices) {
+      const origSlot = ts.bus.sends?.find((s) => s.auxIdx === auxIdx);
+      dawEngine.setTrackSend(
+        trackId,
+        origSlot ?? { auxIdx, gain: 0, tap: 'post-fader' },
+      );
+    }
+    dawEngine.updateTrackMixer(trackId, {
+      volume: ts.volume,
+      pan: ts.pan,
+      muted: ts.muted,
+      solo: ts.solo,
+    });
+    dawEngine.updateTrackSpatial(trackId, ts.spatial);
+    for (const param of ts.automationParams) {
+      const origLane = snap.existingLanes.find((l) => l.trackId === trackId && l.param === param);
+      if (origLane) dawEngine.setAutomationLane(origLane);
+      else dawEngine.clearAutomation(trackId, param);
+    }
+  }
+  dawEngine.setTempoMap(snap.tempoMap);
+  dawEngine.setBpm(snap.bpm);
+  const existingVcaIndices = new Set(snap.vcaGroups.map((g) => g.index));
+  for (const idx of snap.touchedVcaIndices) {
+    if (!existingVcaIndices.has(idx)) {
+      dawEngine.setVcaGain(idx, 1);
+      dawEngine.setVcaMute(idx, false);
+    }
+  }
+  dawEngine.syncVcaGroups(snap.vcaGroups);
+  dawEngine.syncAuxReturns(snap.auxReturns);
+  dawEngine.syncAuxBuses(snap.auxBuses);
+  dawEngine.setMonitorState(snap.controlRoom);
+  dawEngine.setMonitorMute(Boolean(snap.controlRoom.muted));
+  dawEngine.setMonitorTalkbackDim(Boolean(snap.controlRoom.talkbackDim));
+}
+
+export function applyStagedOpsToStore(
+  chosenOps: readonly StagedOp[],
+  store: ReturnType<typeof useDawStore.getState> = useDawStore.getState(),
+): ReturnType<typeof computeNextStateForOps> {
+  const computed = computeNextStateForOps(chosenOps, store);
+
+  store.pushHistory();
+
+  for (const groupId of computed.materializedGroupIds) {
+    store.ensureGroupBusTrack(groupId);
+  }
+  for (const aux of computed.auxUpdates) {
+    if (aux.auxIdx >= 2) {
+      store.ensureDynamicAuxTrack(aux.auxIdx);
+    }
+  }
+
+  for (const [id, devices] of computed.trackDevices.entries()) {
+    store.setTrackDevices(id, devices);
+  }
+  for (const [id, bus] of computed.trackBuses.entries()) {
+    store.updateTrackBus(id, bus);
+  }
+  for (const [id, mixer] of computed.trackMixers.entries()) {
+    store.updateTrackMixer(id, mixer);
+  }
+  for (const [id, spatial] of computed.trackSpatials.entries()) {
+    store.updateTrackSpatial(id, spatial);
+  }
+  for (const lane of computed.automationLanes) {
+    store.upsertAutomationLane(lane);
+  }
+  if (computed.matchTargetLufs !== null) {
+    store.setMatchTargetLufs(computed.matchTargetLufs);
+    void dawEngine.matchLufs(computed.matchTargetLufs);
+  }
+  if (computed.tempoNodes.length > 0) {
+    store.setTempoMap(computed.tempoNodes);
+    if (computed.primaryBpm !== null && useDawStore.getState().bpm !== computed.primaryBpm) {
+      store.setBpm(computed.primaryBpm, 'user');
+    }
+  }
+  if (computed.vcaUpdates.length > 0) {
+    const mergedVcaGroups: VcaStrip[] = structuredClone(useDawStore.getState().vcaGroups ?? []);
+    for (const vca of computed.vcaUpdates) {
+      const existing = mergedVcaGroups.find((g) => g.index === vca.vcaIdx);
+      if (existing) {
+        if (vca.gain !== undefined) existing.gain = vca.gain;
+        if (vca.muted !== undefined) existing.muted = vca.muted;
+      } else {
+        mergedVcaGroups.push({
+          index: vca.vcaIdx,
+          name: `VCA ${vca.vcaIdx + 1}`,
+          gain: vca.gain ?? 1,
+          muted: vca.muted ?? false,
+        });
+      }
+      for (const memberId of vca.memberTrackIds ?? []) {
+        dawEngine.setTrackVca(memberId, vca.vcaIdx);
+      }
+    }
+    store.setVcaGroups(mergedVcaGroups);
+  }
+  for (const aux of computed.auxUpdates) {
+    if (aux.sendLevel !== undefined) {
+      dawEngine.setTrackSend(aux.trackId, {
+        auxIdx: aux.auxIdx,
+        gain: aux.sendLevel,
+        tap: aux.preFader ? 'pre-fader' : 'post-fader',
+      });
+    }
+    if (aux.soloSafe !== undefined) {
+      dawEngine.setTrackSoloSafe(aux.trackId, aux.soloSafe);
+    }
+    if (aux.returnId && (aux.returnGainDb !== undefined || aux.soloSafe !== undefined)) {
+      store.updateAuxReturn(aux.returnId, {
+        ...(aux.returnGainDb !== undefined ? { gainDb: aux.returnGainDb } : {}),
+        ...(aux.soloSafe !== undefined ? { soloSafe: aux.soloSafe } : {}),
+      });
+    } else if (aux.auxIdx >= 2 && (aux.returnGainDb !== undefined || aux.soloSafe !== undefined)) {
+      const auxTrack = store.ensureDynamicAuxTrack(aux.auxIdx);
+      if (aux.returnGainDb !== undefined) {
+        store.updateTrackMixer(auxTrack.id, { volume: dbToLinear(aux.returnGainDb) });
+      }
+      if (aux.soloSafe !== undefined) {
+        store.updateTrackBus(auxTrack.id, { soloSafe: aux.soloSafe });
+      }
+    }
+  }
+  if (computed.controlRoom) {
+    store.setControlRoom(computed.controlRoom);
+    if (computed.dimSolo !== null) store.setDimSolo(computed.dimSolo);
+    if (computed.monoMaster !== null) store.setMonoMaster(computed.monoMaster);
+  }
+  if (computed.hasWclapUpdates) {
+    const updated = useDawStore.getState();
+    void wclapHost.hydrateTracks(updated.tracks, updated.auxReturns, updated.auxBuses);
+  }
+
+  return computed;
 }
 
 export const Assistant: React.FC<AssistantProps> = ({ onStatusChange }) => {
