@@ -1,8 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   GripHorizontal,
+  Mic2,
   Play,
   Scissors,
   Sparkles,
@@ -11,22 +14,42 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { sanitizeUiError } from '@/lib/api/errors';
+import { colorAlpha, readPluginPalette, tokenColor } from '@/components/daw/theme';
 import { Popover } from '@/components/ui/popover';
 import { Tooltip } from '@/components/ui/tooltip';
-import { computeClampedHudPosition, type Viewport } from '@/components/wave/geometry';
+import { computeNeighborHudPosition, type Viewport } from '@/components/wave/geometry';
 import { Master } from '@/components/wave/master';
 import { useSize } from '@/hooks/use-viewport';
+import {
+  extractBipolarPeaksFromBuffer,
+  extractBipolarPeaksFromUrl,
+  readPeaks,
+  type BipolarPeaks,
+} from '@/lib/audio/peaks';
 import { dawEngine } from '@/lib/daw/engine';
+import {
+  automationValueToNorm,
+  getDeviceParamRange,
+  volumeToAutomationNorm,
+} from '@/lib/daw/host';
+import { formatTimecode, snapSeconds } from '@/lib/daw/snap';
 import { useDawStore } from '@/lib/daw/store';
 import { interval, preview, taskLabel, type MasterSegment } from '@/lib/daw/takes';
 import {
+  VOLUME_BOUNDS,
   isRangeCoveredByIntervals,
+  type AutoMode,
+  type AutomationLane,
+  type CompRange,
   type DAWClip,
   type DAWTrack,
+  type DeviceKind,
   type Take,
+  type TakeLane,
 } from '@/lib/daw/types';
 import { mmss } from '@/lib/format';
-import { Clip } from '../clip/clip';
+import { getPhaseLockedGroupIds } from '../clip/stage';
 
 export interface ExtractedTakeDrag {
   id: string;
@@ -39,11 +62,108 @@ export interface ClipDragState {
   startTime: number;
 }
 
+export interface NeighborLayout {
+  stackHeight: number;
+  laneTop: number;
+  laneBottom: number;
+}
+
 export interface ExtractedTakeInterval {
   start: number;
   end: number;
   overlayTrack: DAWTrack | undefined;
   clip: DAWClip | undefined;
+}
+
+export type AutoPassMode = 'trim' | 'preview' | null;
+
+export function getTrackAutoPassMode(trackId: string): AutoPassMode {
+  return useDawStore.getState().autoPassByTrack[trackId] ?? null;
+}
+
+export function setTrackAutoPassMode(trackId: string, mode: AutoPassMode): void {
+  useDawStore.getState().setTrackAutoPassMode(trackId, mode);
+}
+
+export function useTrackAutoPassMode(trackId: string): AutoPassMode {
+  return useDawStore((s) => s.autoPassByTrack[trackId] ?? null);
+}
+
+export function linearToLogSlider(linear: number): number {
+  if (!(linear > 0.0005)) return 0;
+  const db = 20 * Math.log10(linear);
+  if (db <= -60) return 0;
+  if (db >= 6) return 1;
+  if (db >= 0) return 0.75 + (db / 6) * 0.25;
+  return 0.75 * Math.pow((db + 60) / 60, 1.35);
+}
+
+export function logSliderToLinear(pos: number): number {
+  const clamped = Math.max(0, Math.min(1, pos));
+  if (clamped <= 0.002) return 0;
+  const db =
+    clamped >= 0.75
+      ? ((clamped - 0.75) / 0.25) * 6
+      : -60 + 60 * Math.pow(clamped / 0.75, 1 / 1.35);
+  return Math.max(0, Math.min(VOLUME_BOUNDS.max, Math.pow(10, db / 20)));
+}
+
+export function readTrackParamNorm(track: DAWTrack, targetParam: string): number {
+  if (targetParam === 'volume') {
+    return volumeToAutomationNorm(track.mixer?.volume ?? track.volume ?? 1);
+  }
+  if (targetParam === 'pan') {
+    return automationValueToNorm('pan', track.mixer?.pan ?? track.pan ?? 0);
+  }
+  if (targetParam === 'width') {
+    return automationValueToNorm('width', track.bus?.width ?? 1);
+  }
+  if (targetParam === 'trimDb') {
+    return automationValueToNorm('trimDb', track.bus?.trimDb ?? 0);
+  }
+  if (targetParam === 'hpfHz') {
+    return automationValueToNorm('hpfHz', track.bus?.hpfHz ?? 0);
+  }
+  if (targetParam === 'sendA') {
+    return automationValueToNorm('sendA', track.bus?.sendA ?? 0);
+  }
+  if (targetParam === 'sendB') {
+    return automationValueToNorm('sendB', track.bus?.sendB ?? 0);
+  }
+  if (targetParam.startsWith('spatial:')) {
+    const key = targetParam.slice('spatial:'.length);
+    const sp = track.spatial;
+    const raw =
+      key === 'azimuth'
+        ? (sp?.azimuth ?? 0)
+        : key === 'elevation'
+          ? (sp?.elevation ?? 0)
+          : key === 'distance'
+            ? (sp?.distance ?? 1)
+            : key === 'roomSize'
+              ? (sp?.roomSize ?? 0.35)
+              : (sp?.spread ?? 0.5);
+    const range = getDeviceParamRange('spatial', key);
+    if (range && range.max > range.min) {
+      return Math.max(0, Math.min(1, (raw - range.min) / (range.max - range.min)));
+    }
+    return 0.5;
+  }
+  if (targetParam.startsWith('device:')) {
+    const parts = targetParam.split(':');
+    const devId = parts[1] ?? '';
+    const paramKey = parts.slice(2).join(':');
+    const dev = track.devices?.find((d) => d.id === devId);
+    const rawVal = dev?.params?.[paramKey];
+    if (dev && typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+      const range = getDeviceParamRange(dev.kind, paramKey);
+      if (range && range.max > range.min) {
+        return Math.max(0, Math.min(1, (rawVal - range.min) / (range.max - range.min)));
+      }
+      return Math.max(0, Math.min(1, rawVal));
+    }
+  }
+  return volumeToAutomationNorm(track.mixer?.volume ?? track.volume ?? 1);
 }
 
 export function getExtractedTakeInterval(
@@ -64,7 +184,10 @@ export function getExtractedTakeInterval(
     return { start, end, overlayTrack, clip };
   }
   const range = interval(take, totalDuration || 60);
-  return { start: range.start, end: range.end, overlayTrack: undefined, clip: undefined };
+  const shift = drag?.id === take.id ? drag.shift : 0;
+  const start = Math.max(0, range.start + shift);
+  const end = start + Math.max(0.5, range.end - range.start);
+  return { start, end, overlayTrack: undefined, clip: undefined };
 }
 
 export function clearNonMasterSolos(): void {
@@ -75,6 +198,58 @@ export function clearNonMasterSolos(): void {
     }
   });
 }
+
+const SELECTOR_WAVE_BINS = 256;
+
+const SelectorMiniWave: React.FC<{ clip: DAWClip; color: string }> = ({ clip, color }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const { width: cssW, height: cssH } = useSize(containerRef);
+  const [peaks, setPeaks] = useState<BipolarPeaks | null>(() =>
+    clip.url ? readPeaks(clip.url, SELECTOR_WAVE_BINS, clip.offset, clip.duration) : null,
+  );
+
+  useEffect(() => {
+    let active = true;
+    setPeaks(clip.url ? readPeaks(clip.url, SELECTOR_WAVE_BINS, clip.offset, clip.duration) : null);
+    if (!clip.url) return;
+    void extractBipolarPeaksFromUrl(clip.url, SELECTOR_WAVE_BINS, clip.offset, clip.duration, 'low')
+      .then((res) => {
+        if (active && res) setPeaks(res);
+      })
+      .catch((err) => {
+        console.warn('[board/overlays] selector mini-wave peak load failed', err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [clip.url, clip.offset, clip.duration]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || cssW <= 0 || cssH <= 0) return;
+    const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const w = Math.floor(cssW);
+    const h = Math.floor(cssH);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (!peaks || peaks.bins === 0) return;
+    const palette = readPluginPalette();
+    drawMiniWaveEnvelope(ctx, peaks, 0, w, h, 0, 1, color, colorAlpha(palette.ink, 0.72), 0.9);
+  }, [peaks, cssW, cssH, color]);
+
+  return (
+    <div ref={containerRef} className="c1-comp-wave-wrap" aria-hidden="true">
+      <canvas ref={canvasRef} className="c1-comp-wave-canvas" data-peaks={peaks?.bins ?? 0} />
+    </div>
+  );
+};
 
 export function useBackgroundRangeDrag(
   totalDuration: number,
@@ -162,8 +337,19 @@ export const MasterDents: React.FC<MasterDentsProps> = ({
   isMasterFocused,
   onFocusDent,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const { width: measuredWidth } = useSize(containerRef);
+
   if (allExtractedTakes.length === 0) return null;
   const safeDur = Math.max(totalDuration, 1);
+  const laneWidth =
+    measuredWidth > 0
+      ? measuredWidth
+      : typeof window !== 'undefined'
+        ? Math.max(120, window.innerWidth - 104)
+        : 600;
+  const minClusterPct = Math.max(3.4, (42 / Math.max(120, laneWidth)) * 100);
+
   const sortedDents = allExtractedTakes
     .map((take) => {
       const { start, end, overlayTrack } = getExtractedTakeInterval(
@@ -172,41 +358,68 @@ export const MasterDents: React.FC<MasterDentsProps> = ({
         totalDuration,
         drag,
       );
-      const leftPct = Math.max(0, Math.min(99, (start / safeDur) * 100));
+      const leftPct = Math.max(0.5, Math.min(98.5, (start / safeDur) * 100));
       const widthPct = Math.max(0.8, Math.min(100 - leftPct, ((end - start) / safeDur) * 100));
       return { take, start, end, overlayTrack, leftPct, widthPct };
     })
     .sort((a, b) => a.leftPct - b.leftPct || a.take.take_number - b.take.take_number);
-  const seenLeftPcts: number[] = [];
+
+  // Cluster co-located pins based on actual lane pixel width into non-overlapping cycleable pills (#13+2)
+  type DentItem = (typeof sortedDents)[number];
+  const clusters: Array<{ anchor: DentItem; items: DentItem[] }> = [];
+  for (const item of sortedDents) {
+    const last = clusters[clusters.length - 1];
+    if (last && Math.abs(item.leftPct - last.anchor.leftPct) < minClusterPct) {
+      last.items.push(item);
+    } else {
+      clusters.push({ anchor: item, items: [item] });
+    }
+  }
 
   return (
     <div
+      ref={containerRef}
       className={`board-sc-dents is-${variant}`}
       aria-label="Extracted take markers"
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      {sortedDents.map(({ take, start, end, overlayTrack, leftPct, widthPct }, orderIdx) => {
-        const stackIdx = seenLeftPcts.filter((p) => Math.abs(p - leftPct) < 2.2).length;
-        seenLeftPcts.push(leftPct);
-        const isTakeColored = Boolean(overlayTrack && !overlayTrack.muted);
-        const isSelectedDent = activeExtractedTakeId === take.id && isMasterFocused;
-        const dentColor = overlayTrack?.color || (isTakeColored ? '#00ff41' : '#00f0ff');
+      {clusters.map((cluster, orderIdx) => {
+        const selectedIdx = cluster.items.findIndex((it) => it.take.id === activeExtractedTakeId);
+        const primary = selectedIdx >= 0 ? cluster.items[selectedIdx] : cluster.anchor;
+        const { take, start, end, overlayTrack, widthPct } = primary;
+        const pinLeftPct = cluster.anchor.leftPct;
+        const isTakeColored = cluster.items.some((it) => Boolean(it.overlayTrack && !it.overlayTrack.muted));
+        const isSelectedDent = selectedIdx >= 0 && isMasterFocused;
+        const isRightEdge = pinLeftPct > 91;
+        const extraCount = cluster.items.length - 1;
+        const dentColor =
+          overlayTrack?.color || (isTakeColored ? 'var(--primary)' : 'var(--accent)');
+        const badgeText =
+          extraCount > 0 ? `#${take.take_number}+${extraCount}` : `#${take.take_number}`;
         return (
           <Tooltip
-            key={`dent-${variant}-${take.id}`}
-            title={`${taskLabel(take.task)} #${take.take_number}`}
-            description={`[${mmss(start)} ➔ ${mmss(end)}] • Click to select on Master`}
+            key={`dent-${variant}-${cluster.anchor.take.id}`}
+            title={
+              extraCount > 0
+                ? `${cluster.items.length} Takes (${cluster.items.map((i) => `#${i.take.take_number}`).join(', ')})`
+                : `${taskLabel(take.task)} #${take.take_number}`
+            }
+            description={
+              extraCount > 0
+                ? `[${mmss(start)} ➔ ${mmss(end)}] • Click to cycle takes at this position`
+                : `[${mmss(start)} ➔ ${mmss(end)}] • Click to select on Master`
+            }
           >
             <button
               type="button"
-              className={`board-sc-dent ${isTakeColored ? 'is-colored' : 'is-uncolored'} ${isSelectedDent ? 'is-selected' : ''}`}
+              className={`board-sc-dent ${isTakeColored ? 'is-colored' : 'is-uncolored'} ${isSelectedDent ? 'is-selected' : ''} ${isRightEdge ? 'is-right-edge' : ''}`}
               style={
                 {
-                  '--dent-left': `${leftPct}%`,
+                  '--dent-left': `${pinLeftPct}%`,
                   '--dent-width': `${widthPct}%`,
                   '--dent-color': dentColor,
-                  '--dent-stack-idx': stackIdx,
+                  '--dent-stack-idx': 0,
                   '--dent-order-idx': orderIdx,
                 } as React.CSSProperties
               }
@@ -218,10 +431,14 @@ export const MasterDents: React.FC<MasterDentsProps> = ({
               aria-pressed={isSelectedDent}
               onClick={(e) => {
                 e.stopPropagation();
-                onFocusDent(take, overlayTrack);
+                const nextItem =
+                  selectedIdx >= 0 && cluster.items.length > 1
+                    ? cluster.items[(selectedIdx + 1) % cluster.items.length]
+                    : primary;
+                onFocusDent(nextItem.take, nextItem.overlayTrack);
               }}
             >
-              <span className="board-sc-dent-head">#{take.take_number}</span>
+              <span className="board-sc-dent-head">{badgeText}</span>
               <span className="board-sc-dent-stem" />
             </button>
           </Tooltip>
@@ -316,7 +533,7 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
     void dawEngine
       .auditionLayer(finalLayers, start, end)
       .catch((error) =>
-        toast.error(error instanceof Error ? error.message : 'Could not play the section'),
+        toast.error(sanitizeUiError(error, 'Could not play the section')),
       );
   };
 
@@ -479,7 +696,7 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
             }
             onClick={(e) => void handlePlay(e)}
           >
-            {isPlayingTarget ? <Square size={10} /> : <Play size={10} />}
+            {isPlayingTarget ? <Square size={12} /> : <Play size={12} />}
           </button>
         </Tooltip>
 
@@ -520,7 +737,7 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
                 <button
                   type="button"
                   className={`board-sc-choice-btn tk ${isChoiceActive ? 'active' : ''} ${
-                    isHud && !isCurrentChoice && allExtractedTakes.length > 2
+                    isHud && !isCurrentChoice && (overlappingTakes.length > 2 || allExtractedTakes.length > 2)
                       ? 'board-sc-choice-extra'
                       : ''
                   }`.trim()}
@@ -528,7 +745,7 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
                   aria-pressed={isChoiceActive}
                   onClick={(e) => void handleToggleTakeChoice(choiceTake, choiceOverlay, e)}
                 >
-                  TK#{choiceTake.take_number}
+                  <span className="board-tk-prefix">TK</span>#{choiceTake.take_number}
                 </button>
               </Tooltip>
             );
@@ -551,20 +768,26 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
             </Tooltip>
           )}
 
-          {isHud && allExtractedTakes.length > 2 && (
+          {isHud && (overlappingTakes.length > 2 || allExtractedTakes.length > 2) && (
             <>
-              <button
-                ref={takesSheetBtnRef}
-                type="button"
-                className="board-sc-choice-btn board-sc-takes-sheet-trigger"
-                aria-label={`Switch extracted take (${allExtractedTakes.length} takes)`}
-                aria-expanded={isTakesSheetOpen}
-                aria-haspopup="menu"
-                onClick={() => setIsTakesSheetOpen((prev) => !prev)}
+              <Tooltip
+                title="Extracted Takes"
+                description={`Choose from ${allExtractedTakes.length} extracted takes`}
               >
-                <span>TAKES ({allExtractedTakes.length})</span>
-                <ChevronDown size={11} />
-              </button>
+                <button
+                  ref={takesSheetBtnRef}
+                  type="button"
+                  className="board-sc-choice-btn board-sc-takes-sheet-trigger"
+                  aria-label={`Switch extracted take (${allExtractedTakes.length} takes)`}
+                  aria-expanded={isTakesSheetOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setIsTakesSheetOpen((prev) => !prev)}
+                >
+                  <span className="board-takes-lbl-full">TAKES ({allExtractedTakes.length})</span>
+                  <span className="board-takes-lbl-short">{allExtractedTakes.length}</span>
+                  <ChevronDown size={11} />
+                </button>
+              </Tooltip>
               <Popover
                 open={isTakesSheetOpen}
                 onClose={() => setIsTakesSheetOpen(false)}
@@ -634,7 +857,7 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
           disabled={Boolean(pendingTake)}
           onClick={(e) => void handleMerge(e)}
         >
-          <Check size={isHud ? 11 : 10} />
+          <Check size={isHud ? 12 : 10} />
         </button>
       </Tooltip>
 
@@ -656,7 +879,7 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
             void deleteTake(take.id);
           }}
         >
-          <Trash2 size={isHud ? 11 : 10} />
+          <Trash2 size={isHud ? 12 : 10} />
         </button>
       </Tooltip>
 
@@ -668,7 +891,7 @@ export const TakeActions: React.FC<TakeActionsProps> = ({
             aria-label={`Clear Take #${take.take_number} controls`}
             onClick={onDismiss}
           >
-            <X size={11} />
+            <X size={12} />
           </button>
         </Tooltip>
       )}
@@ -684,6 +907,7 @@ export interface ExtractedSelectorProps {
   totalDuration: number;
   laneWidth: number;
   laneViewport: Viewport;
+  neighborLayout?: NeighborLayout;
   drag: ExtractedTakeDrag | null;
   onDragChange: (drag: ExtractedTakeDrag | null) => void;
   isMasterPlaying: boolean;
@@ -699,6 +923,7 @@ const ExtractedSelectorHud: React.FC<{
   totalDuration: number;
   laneWidth: number;
   laneViewport: Viewport;
+  neighborLayout?: NeighborLayout;
   drag: ExtractedTakeDrag | null;
   startRatio: number;
   endRatio: number;
@@ -714,6 +939,7 @@ const ExtractedSelectorHud: React.FC<{
   totalDuration,
   laneWidth,
   laneViewport,
+  neighborLayout,
   drag,
   startRatio,
   endRatio,
@@ -725,17 +951,23 @@ const ExtractedSelectorHud: React.FC<{
 }) => {
   const setSelection = useDawStore((s) => s.setSelection);
   const hudRef = useRef<HTMLDivElement | null>(null);
-  const { width: selectorHudWidth } = useSize(hudRef);
+  const { width: selectorHudWidth, height: selectorHudHeight } = useSize(hudRef);
 
   const hudPad = laneWidth > 0 && laneWidth <= 640 ? 4 : 8;
-  const hudPos = computeClampedHudPosition(
+  const fallbackHudWidth = laneWidth > 0 && laneWidth <= 480 ? 188 : 240;
+  const hudPos = computeNeighborHudPosition({
     startRatio,
     endRatio,
-    laneWidth,
-    selectorHudWidth || 220,
-    hudPad,
-    laneViewport,
-  );
+    waveWidth: laneWidth,
+    stackHeight: neighborLayout?.stackHeight ?? 0,
+    laneTop: neighborLayout?.laneTop ?? 0,
+    laneBottom: neighborLayout?.laneBottom ?? 0,
+    hudWidth: selectorHudWidth || fallbackHudWidth,
+    hudHeight: selectorHudHeight || 30,
+    gap: 4,
+    pad: hudPad,
+    viewport: laneViewport,
+  });
   if (laneWidth > 0 && !hudPos.visible) return null;
 
   return (
@@ -743,9 +975,11 @@ const ExtractedSelectorHud: React.FC<{
       ref={hudRef}
       className="board-sc-selector-hud"
       data-multi-takes={allExtractedTakes.length > 2 ? 'true' : undefined}
+      data-placement={hudPos.placement}
       style={
         {
           left: `${hudPos.leftPx}px`,
+          top: `${hudPos.topPx}px`,
           '--track-color': selectorColor,
         } as React.CSSProperties
       }
@@ -781,6 +1015,7 @@ export const ExtractedSelector: React.FC<ExtractedSelectorProps> = ({
   totalDuration,
   laneWidth,
   laneViewport,
+  neighborLayout,
   drag,
   onDragChange,
   isMasterPlaying,
@@ -804,6 +1039,7 @@ export const ExtractedSelector: React.FC<ExtractedSelectorProps> = ({
     minimum: number;
     maximum: number;
     current: number;
+    wasUnmounted: boolean;
   } | null>(null);
   const didDragRef = useRef(false);
 
@@ -820,7 +1056,8 @@ export const ExtractedSelector: React.FC<ExtractedSelectorProps> = ({
   const endRatio = end / safeDur;
   const isTakeColored = Boolean(overlayTrack && !overlayTrack.muted);
   const originalEnabled = !isRangeCoveredByIntervals(originals, start, end);
-  const selectorColor = overlayTrack?.color || (isTakeColored ? '#00ff41' : '#00f0ff');
+  const selectorColor =
+    overlayTrack?.color || tokenColor(isTakeColored ? '--primary' : '--accent');
 
   if (part === 'hud') {
     return (
@@ -831,6 +1068,7 @@ export const ExtractedSelector: React.FC<ExtractedSelectorProps> = ({
         totalDuration={totalDuration}
         laneWidth={laneWidth}
         laneViewport={laneViewport}
+        neighborLayout={neighborLayout}
         drag={drag}
         startRatio={startRatio}
         endRatio={endRatio}
@@ -891,15 +1129,22 @@ export const ExtractedSelector: React.FC<ExtractedSelectorProps> = ({
         aria-label={`Region selector for Take #${activeExtractedTake.take_number}`}
         aria-pressed={isTakeColored}
         onPointerDown={(event) => {
-          if (event.button !== 0 || pendingTake || !overlayTrack || !clip) return;
+          if (event.button !== 0 || pendingTake) return;
           event.stopPropagation();
           didDragRef.current = false;
           const width =
-            event.currentTarget.closest('.board-track-lane')?.getBoundingClientRect().width || 300;
-          const origins = overlayTrack.clips.map((partClip) => partClip.origin ?? partClip.startTime);
-          const curShift = clip.startTime - (clip.origin ?? clip.startTime);
+            event.currentTarget
+              .closest('.c1-lane-wave-area, .board-track-lane')
+              ?.getBoundingClientRect().width ||
+            laneWidth ||
+            300;
+          const origins =
+            overlayTrack && overlayTrack.clips.length > 0
+              ? overlayTrack.clips.map((partClip) => partClip.origin ?? partClip.startTime)
+              : [start];
+          const curShift = clip ? clip.startTime - (clip.origin ?? clip.startTime) : 0;
           draggingRef.current = {
-            id: overlayTrack.id,
+            id: activeExtractedTake.id,
             x: event.clientX,
             shift: curShift,
             width,
@@ -907,43 +1152,73 @@ export const ExtractedSelector: React.FC<ExtractedSelectorProps> = ({
             minimum: -Math.min(...origins),
             maximum: Math.max(totalDuration, 300),
             current: curShift,
+            wasUnmounted: !overlayTrack,
           };
-          event.currentTarget.setPointerCapture(event.pointerId);
+          if (typeof event.currentTarget.setPointerCapture === 'function') {
+            try {
+              event.currentTarget.setPointerCapture(event.pointerId);
+            } catch (err) {
+              console.warn('[board/overlays] take region pointer capture skipped', err);
+            }
+          }
         }}
         onPointerMove={(event) => {
-          if (!overlayTrack) return;
           const state = draggingRef.current;
           if (
             !state ||
-            state.id !== overlayTrack.id ||
+            state.id !== activeExtractedTake.id ||
             (Math.abs(event.clientX - state.x) < 3 && !didDragRef.current)
           ) {
             return;
           }
           didDragRef.current = true;
+          const zoom = Math.max(1, laneViewport.zoomFactor || 1);
           state.current = Math.max(
             state.minimum,
             Math.min(
               state.maximum,
-              state.shift + ((event.clientX - state.x) / state.width) * state.baseDuration,
+              state.shift + ((event.clientX - state.x) / state.width / zoom) * state.baseDuration,
             ),
           );
           onDragChange({ id: state.id, shift: state.current });
         }}
         onPointerUp={(event) => {
-          if (!overlayTrack) return;
           const state = draggingRef.current;
           draggingRef.current = null;
           onDragChange(null);
+          if (typeof event.currentTarget.hasPointerCapture === 'function') {
+            try {
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                event.currentTarget.releasePointerCapture(event.pointerId);
+              }
+            } catch (err) {
+              console.warn('[board/overlays] take region pointer release skipped', err);
+            }
+          }
           if (didDragRef.current && state) {
             event.stopPropagation();
-            void moveTake(overlayTrack.id, state.current);
+            const targetId = state.id;
+            const targetShift = state.current;
+            if (state.wasUnmounted) {
+              void toggleTake(targetId).then(() => moveTake(targetId, targetShift));
+            } else {
+              void moveTake(targetId, targetShift);
+            }
             onSelectMaster();
           }
         }}
-        onPointerCancel={() => {
+        onPointerCancel={(event) => {
           draggingRef.current = null;
           onDragChange(null);
+          if (typeof event.currentTarget.hasPointerCapture === 'function') {
+            try {
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                event.currentTarget.releasePointerCapture(event.pointerId);
+              }
+            } catch (err) {
+              console.warn('[board/overlays] take region cancel release skipped', err);
+            }
+          }
         }}
         onClick={(event) => {
           event.stopPropagation();
@@ -973,7 +1248,7 @@ export const ExtractedSelector: React.FC<ExtractedSelectorProps> = ({
       >
         {selectorClip && (
           <div className="board-overlay-wave">
-            <Clip clip={selectorClip} color={selectorColor} />
+            <SelectorMiniWave clip={selectorClip} color={selectorColor} />
           </div>
         )}
         <span className="board-sc-selector-badge">
