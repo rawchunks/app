@@ -81,7 +81,7 @@ export const PromptModal: React.FC<PromptProps> = ({
       guideAnchor="ai.prompt-dialog"
       isOpen={isOpen}
       onClose={onClose}
-      title={`AI STUDIO PROMPT // ${taskLabel(task).toUpperCase()}`}
+      title={`Prompt · ${taskLabel(task)}`}
       size="md"
     >
       <div className="toolbox-prompt-editor-modal">
