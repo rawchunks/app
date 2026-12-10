@@ -976,3 +976,685 @@ export function drawClipGainEnvelope(
   });
   ctx.restore();
 }
+
+export interface MasterCompositeLayer {
+  track: DAWTrack;
+  clip: DAWClip;
+  pyramid: WavePyramid;
+  color: string;
+}
+
+export interface MasterBaseLayer {
+  clip: DAWClip;
+  pyramid: WavePyramid;
+}
+
+/**
+ * Draws a jewel-toned proportional multi-stem composite waveform on the Master stage
+ * so each active stem (Vocals Cyan, Drums Orange, Bass Amber, Synth Violet, Guitar/Other Emerald)
+ * renders its real spectral/amplitude share instead of flattening Master to monochrome.
+ * When Master itself is unmuted and carries full-mix audio, uncovered timeline slices
+ * (e.g. when isolated stems are muted or shorter than the song) retain Master's base envelope.
+ */
+export function drawMasterCompositeLayers(params: {
+  ctx: CanvasRenderingContext2D;
+  layers: readonly MasterCompositeLayer[];
+  cssW: number;
+  cssH: number;
+  viewStart: number;
+  viewEnd: number;
+  selectedTrackId?: string;
+  baseLayers?: readonly MasterBaseLayer[];
+  baseColor?: string;
+  baseRmsColor?: string;
+  masterVolume?: number;
+}): void {
+  const {
+    ctx,
+    layers,
+    cssW,
+    cssH,
+    viewStart,
+    viewEnd,
+    selectedTrackId,
+    baseLayers,
+    baseColor,
+    baseRmsColor,
+    masterVolume = 1,
+  } = params;
+  if (layers.length === 0 || cssW <= 0 || cssH <= 0) return;
+
+  const palette = readPluginPalette();
+  const span = Math.max(0.001, viewEnd - viewStart);
+  const midY = cssH * 0.5;
+  const maxHalfH = Math.max(4, midY - 2);
+  const cols = Math.max(1, Math.min(Math.round(cssW), 1600));
+  const stepX = cssW / cols;
+
+  const anySolo = layers.some((l) => Boolean(l.track.mixer?.solo ?? l.track.solo));
+  const audible = layers.filter((l) => {
+    const muted = Boolean(l.track.mixer?.muted ?? l.track.muted);
+    const solo = Boolean(l.track.mixer?.solo ?? l.track.solo);
+    return !muted && (!anySolo || solo);
+  });
+  const activeLayers = audible.length > 0 ? audible : layers;
+  const layerCount = activeLayers.length;
+
+  const isStemFocused = Boolean(
+    selectedTrackId &&
+      selectedTrackId !== 'master' &&
+      activeLayers.some((l) => l.track.id === selectedTrackId),
+  );
+
+  // Sample per-column positive amplitude & RMS for each active stem
+  const layerPeaks: Float32Array[] = [];
+  const layerRms: Float32Array[] = [];
+  const colTotalPeak = new Float32Array(cols);
+  const colTotalRms = new Float32Array(cols);
+
+  for (let li = 0; li < layerCount; li++) {
+    const { track, clip, pyramid } = activeLayers[li];
+    const cStart = Math.max(0, clip.startTime || 0);
+    const cDur = Math.max(0.01, clip.duration || pyramid.duration || span);
+    const cEnd = cStart + cDur;
+    const pyrDur = Math.max(0.01, pyramid.duration || cDur);
+    const vol = Math.max(0, Math.min(2, track.mixer?.volume ?? track.volume ?? 1));
+    const clipGain = Math.pow(10, (Number.isFinite(clip.gainDb) ? Number(clip.gainDb) : 0) / 20);
+    const weight = vol * clipGain * (audible.length === 0 ? 0.3 : 1);
+
+    const visFrac = Math.max(0.0005, Math.min(1, span / pyrDur));
+    const lod = selectWaveLod(pyramid, cols, visFrac);
+    const bins = lod.bins;
+    const peaksArr = new Float32Array(cols);
+    const rmsArr = new Float32Array(cols);
+
+    if (bins > 0 && weight > 0.001) {
+      const isClipScoped = Math.abs(pyrDur - cDur) < Math.max(0.25, cDur * 0.05) && (clip.offset || 0) <= 0.01;
+      const baseOffset = isClipScoped ? 0 : Math.max(0, clip.offset || 0);
+      for (let x = 0; x < cols; x++) {
+        const t = viewStart + ((x + 0.5) / cols) * span;
+        if (t < cStart || t > cEnd) continue;
+        const frac = (baseOffset + (t - cStart)) / pyrDur;
+        if (frac < 0 || frac > 1) continue;
+        const idx = Math.max(0, Math.min(bins - 1, Math.floor(frac * bins)));
+        const maxL = Math.abs(lod.maxsL[idx] || 0);
+        const minL = Math.abs(lod.minsL[idx] || 0);
+        const maxR = lod.maxsR ? Math.abs(lod.maxsR[idx] || 0) : maxL;
+        const minR = lod.minsR ? Math.abs(lod.minsR[idx] || 0) : minL;
+        const pk = Math.min(1.5, Math.max(maxL, minL, maxR, minR) * weight);
+        const rmL = Math.abs(lod.rmsL[idx] || 0);
+        const rmR = lod.rmsR ? Math.abs(lod.rmsR[idx] || 0) : rmL;
+        const rm = Math.min(pk, Math.max(rmL, rmR) * weight);
+        peaksArr[x] = pk;
+        rmsArr[x] = rm;
+        colTotalPeak[x] += pk;
+        colTotalRms[x] += rm;
+      }
+    }
+
+    layerPeaks.push(peaksArr);
+    layerRms.push(rmsArr);
+  }
+
+  let globalMaxPeak = 0.01;
+  for (let x = 0; x < cols; x++) {
+    if (colTotalPeak[x] > globalMaxPeak) globalMaxPeak = colTotalPeak[x];
+  }
+  const normScale = maxHalfH / Math.max(0.35, globalMaxPeak * 1.06);
+
+  // Sample Master's own full-mix audio pyramid when unmuted so uncovered spans never black out
+  const hasBaseAudio = Boolean(baseLayers && baseLayers.length > 0 && masterVolume > 0.001);
+  let masterPeakArr: Float32Array | null = null;
+  let masterRmsArr: Float32Array | null = null;
+  let masterNormScale = 0;
+  let uncoveredCols = 0;
+  const hasMutedStems = audible.length < layers.length;
+
+  if (hasBaseAudio && baseLayers) {
+    masterPeakArr = new Float32Array(cols);
+    masterRmsArr = new Float32Array(cols);
+    const vol = Math.max(0, Math.min(2, masterVolume));
+    for (const base of baseLayers) {
+      const { clip, pyramid } = base;
+      const cStart = Math.max(0, clip.startTime || 0);
+      const cDur = Math.max(0.01, clip.duration || pyramid.duration || span);
+      const cEnd = cStart + cDur;
+      const pyrDur = Math.max(0.01, pyramid.duration || cDur);
+      const clipGain = Math.pow(10, (Number.isFinite(clip.gainDb) ? Number(clip.gainDb) : 0) / 20);
+      const weight = vol * clipGain;
+      const visFrac = Math.max(0.0005, Math.min(1, span / pyrDur));
+      const lod = selectWaveLod(pyramid, cols, visFrac);
+      const bins = lod.bins;
+      if (bins <= 0 || weight <= 0.001) continue;
+      const isClipScoped = Math.abs(pyrDur - cDur) < Math.max(0.25, cDur * 0.05) && (clip.offset || 0) <= 0.01;
+      const baseOffset = isClipScoped ? 0 : Math.max(0, clip.offset || 0);
+      for (let x = 0; x < cols; x++) {
+        const t = viewStart + ((x + 0.5) / cols) * span;
+        if (t < cStart || t > cEnd) continue;
+        const frac = (baseOffset + (t - cStart)) / pyrDur;
+        if (frac < 0 || frac > 1) continue;
+        const idx = Math.max(0, Math.min(bins - 1, Math.floor(frac * bins)));
+        const maxL = Math.abs(lod.maxsL[idx] || 0);
+        const minL = Math.abs(lod.minsL[idx] || 0);
+        const maxR = lod.maxsR ? Math.abs(lod.maxsR[idx] || 0) : maxL;
+        const minR = lod.minsR ? Math.abs(lod.minsR[idx] || 0) : minL;
+        const pk = Math.min(1.5, Math.max(maxL, minL, maxR, minR) * weight);
+        const rmL = Math.abs(lod.rmsL[idx] || 0);
+        const rmR = lod.rmsR ? Math.abs(lod.rmsR[idx] || 0) : rmL;
+        const rm = Math.min(pk, Math.max(rmL, rmR) * weight);
+        if (pk > masterPeakArr[x]) masterPeakArr[x] = pk;
+        if (rm > masterRmsArr[x]) masterRmsArr[x] = rm;
+      }
+    }
+    let masterMaxPeak = 0.01;
+    for (let x = 0; x < cols; x++) {
+      if (masterPeakArr[x] > masterMaxPeak) masterMaxPeak = masterPeakArr[x];
+      if (colTotalPeak[x] < 0.002 && masterPeakArr[x] >= 0.002) uncoveredCols++;
+    }
+    masterNormScale = maxHalfH / Math.max(0.35, masterMaxPeak * 1.06);
+  }
+
+  ctx.save();
+
+  // Subtle center horizon line
+  ctx.strokeStyle = colorAlpha(palette.ink, 0.14);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, midY);
+  ctx.lineTo(cssW, midY);
+  ctx.stroke();
+
+  const barW = Math.max(1, stepX + 0.35);
+
+  // Paint Master full-mix base envelope across uncovered slices (and softly underneath when stems are muted)
+  if (masterPeakArr && masterRmsArr && masterNormScale > 0) {
+    const resolvedBase = baseColor || palette.primary;
+    const resolvedRms = baseRmsColor || resolvedBase;
+    const showUnderlayOnCovered = hasMutedStems || uncoveredCols > cols * 0.1;
+
+    const fullOuter = colorAlpha(resolvedBase, 0.56);
+    const fullInner = colorAlpha(resolvedRms, 0.88);
+    const softOuter = colorAlpha(resolvedBase, 0.24);
+    const softInner = colorAlpha(resolvedRms, 0.34);
+
+    for (let x = 0; x < cols; x++) {
+      const mPk = masterPeakArr[x];
+      if (mPk <= 0.0005) continue;
+      const isCovered = colTotalPeak[x] >= 0.002;
+      if (isCovered && !showUnderlayOnCovered) continue;
+      const px = x * stepX;
+      const hPk = mPk * masterNormScale;
+      if (hPk >= 0.35) {
+        ctx.fillStyle = isCovered ? softOuter : fullOuter;
+        ctx.fillRect(px, midY - hPk, barW, hPk * 2);
+      }
+      const hRm = masterRmsArr[x] * masterNormScale * 0.72;
+      if (hRm >= 0.35) {
+        ctx.fillStyle = isCovered ? softInner : fullInner;
+        ctx.fillRect(px, midY - hRm, barW, hRm * 2);
+      }
+    }
+  }
+
+  // Draw proportional stacked bands symmetrically above and below center
+  const basePeakH = new Float32Array(cols);
+  const baseRmsH = new Float32Array(cols);
+
+  for (let li = 0; li < layerCount; li++) {
+    const layer = activeLayers[li];
+    const isThisFocused = isStemFocused && layer.track.id === selectedTrackId;
+    const pkArr = layerPeaks[li];
+    const rmArr = layerRms[li];
+
+    const outerAlpha = isStemFocused ? (isThisFocused ? 0.92 : 0.34) : 0.62;
+    const innerAlpha = isStemFocused ? (isThisFocused ? 1.0 : 0.44) : 0.88;
+    const outerFill = colorAlpha(layer.color, outerAlpha);
+    const innerFill = colorAlpha(layer.color, innerAlpha);
+
+    ctx.fillStyle = outerFill;
+    for (let x = 0; x < cols; x++) {
+      const h = pkArr[x] * normScale;
+      if (h < 0.35) continue;
+      const yOff = basePeakH[x];
+      const px = x * stepX;
+      ctx.fillRect(px, midY - yOff - h, barW, h);
+      ctx.fillRect(px, midY + yOff, barW, h);
+      basePeakH[x] = yOff + h;
+    }
+
+    ctx.fillStyle = innerFill;
+    for (let x = 0; x < cols; x++) {
+      const h = rmArr[x] * normScale * 0.72;
+      if (h < 0.35) continue;
+      const yOff = baseRmsH[x];
+      const px = x * stepX;
+      ctx.fillRect(px, midY - yOff - h, barW, h);
+      ctx.fillRect(px, midY + yOff, barW, h);
+      baseRmsH[x] = yOff + h;
+    }
+  }
+
+  ctx.restore();
+}
+
+export function drawPositionedClip(params: {
+  ctx: CanvasRenderingContext2D;
+  clip: DAWClip;
+  pyramid: WavePyramid | null;
+  cssW: number;
+  cssH: number;
+  viewStart: number;
+  viewEnd: number;
+  color: string;
+  rmsColor: string;
+  stereoSplit: boolean;
+  spectralMode: SpectralMode;
+  drawWaveContent: boolean;
+  isMultiClip: boolean;
+  isHovered: boolean;
+  slipDeltaSec?: number;
+  activeMarkerId?: string | null;
+  activeFadeSide?: 'in' | 'out' | null;
+  activeGainEnvIndex?: number | null;
+}): void {
+  const {
+    ctx,
+    clip,
+    pyramid,
+    cssW,
+    cssH,
+    viewStart,
+    viewEnd,
+    color,
+    rmsColor,
+    stereoSplit,
+    spectralMode,
+    drawWaveContent,
+    isMultiClip,
+    isHovered,
+    slipDeltaSec = 0,
+    activeMarkerId = null,
+    activeFadeSide = null,
+    activeGainEnvIndex = null,
+  } = params;
+
+  const span = Math.max(0.001, viewEnd - viewStart);
+  const cStart = Math.max(0, clip.startTime || 0);
+  const cDur = Math.max(0.01, clip.duration || 0.01);
+  const cEnd = cStart + cDur;
+  if (cEnd <= viewStart || cStart >= viewEnd) return;
+
+  const palette = readPluginPalette();
+  const rawX0 = ((cStart - viewStart) / span) * cssW;
+  const rawX1 = ((cEnd - viewStart) / span) * cssW;
+  const x0 = Math.max(0, rawX0);
+  const x1 = Math.min(cssW, rawX1);
+  const drawW = Math.max(1, x1 - x0);
+
+  const visStartInClip = Math.max(0, viewStart - cStart);
+  const visEndInClip = Math.min(cDur, viewEnd - cStart);
+
+  const gainDb = Number.isFinite(clip.gainDb) ? Number(clip.gainDb) : 0;
+  const gainLinear = Math.pow(10, gainDb / 20);
+  const clipAlpha = clip.muted ? 0.35 : 1;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x0, 0, drawW, cssH);
+  ctx.clip();
+
+  if (drawWaveContent) {
+    if (isMultiClip) {
+      ctx.fillStyle = isHovered ? colorAlpha(palette.surface2, 0.92) : colorAlpha(palette.surface1, 0.85);
+      ctx.fillRect(x0, 0, drawW, cssH);
+    }
+
+    if (pyramid) {
+      const pyrDur = pyramid.duration > 0 ? pyramid.duration : cDur;
+      const isClipScopedPyr = Math.abs(pyrDur - cDur) < Math.max(0.25, cDur * 0.05) && (clip.offset || 0) <= 0.01;
+      const effOffset = isClipScopedPyr ? Math.max(0, slipDeltaSec) : Math.max(0, (clip.offset || 0) + slipDeltaSec);
+      const startFrac = Math.max(0, Math.min(0.999, (effOffset + visStartInClip) / Math.max(0.01, pyrDur)));
+      const endFrac = Math.max(startFrac + 0.0005, Math.min(1, (effOffset + visEndInClip) / Math.max(0.01, pyrDur)));
+      const visFrac = endFrac - startFrac;
+
+      if (spectralMode === 'spec' || spectralMode === 'blend') {
+        const spec =
+          pyramid.spectrogram ??
+          getSpectrogram(clipSpectrogramKey(clip)) ??
+          getSpectrogram(pyramid.id);
+        if (spec) {
+          pyramid.spectrogram = spec;
+          ctx.save();
+          ctx.translate(x0, 0);
+          renderSpectrogramCanvas2D(
+            ctx,
+            spec,
+            drawW,
+            cssH,
+            startFrac,
+            endFrac,
+            (spectralMode === 'spec' ? 0.96 : 0.72) * clipAlpha,
+          );
+          ctx.restore();
+        }
+      }
+
+      const lod = selectWaveLod(pyramid, drawW, visFrac);
+      const hasStereoR = Boolean(lod.minsR && lod.maxsR && lod.rmsR);
+      const splitStereo = stereoSplit && cssH >= 132 && hasStereoR && spectralMode !== 'spec';
+      const waveAlpha = (spectralMode === 'spec' ? 0.24 : spectralMode === 'blend' ? 0.78 : 0.92) * clipAlpha;
+      const centerLine = colorAlpha(palette.ink, 0.08);
+
+      if (splitStereo) {
+        const half = cssH * 0.5;
+        drawChannelSegment(ctx, lod.minsL, lod.maxsL, lod.rmsL, x0, drawW, 0, half, startFrac, endFrac, color, rmsColor, gainLinear, waveAlpha, centerLine);
+        drawChannelSegment(ctx, lod.minsR!, lod.maxsR!, lod.rmsR!, x0, drawW, half, half, startFrac, endFrac, color, rmsColor, gainLinear, waveAlpha, centerLine);
+        ctx.strokeStyle = colorAlpha(palette.ink, 0.06);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x0, half);
+        ctx.lineTo(x0 + drawW, half);
+        ctx.stroke();
+        if (x0 < 24) {
+          ctx.fillStyle = colorAlpha(palette.ink, 0.45);
+          ctx.font = '10px "Courier New", monospace';
+          ctx.fillText('L', x0 + 6, 12);
+          ctx.fillText('R', x0 + 6, half + 12);
+        }
+      } else {
+        drawChannelSegment(
+          ctx,
+          lod.minsL,
+          lod.maxsL,
+          lod.rmsL,
+          x0,
+          drawW,
+          0,
+          cssH,
+          startFrac,
+          endFrac,
+          color,
+          rmsColor,
+          gainLinear,
+          waveAlpha,
+          centerLine,
+          hasStereoR ? lod.minsR : undefined,
+          hasStereoR ? lod.maxsR : undefined,
+          hasStereoR ? lod.rmsR : undefined,
+        );
+      }
+    }
+  }
+
+  // Logarithmic frequency Y-axis (20k..20 Hz) whenever spectrogram is visible
+  if (spectralMode !== 'wave' && x0 <= 2) {
+    drawSpectralFreqAxis(ctx, cssW, cssH);
+  }
+
+  // Single-source S-curve Fade-In / Fade-Out curves
+  drawClipSCurveFades(ctx, clip, cssW, cssH, viewStart, viewEnd, activeFadeSide);
+
+  // Multi-point Pre-FX Clip Gain Envelope (or subtle unity/gain line when no envelope points exist)
+  if (clip.gainEnvelope && clip.gainEnvelope.length > 0 && cssH >= 28 && drawW >= 24) {
+    drawClipGainEnvelope(ctx, clip, clip.gainEnvelope, cssW, cssH, viewStart, viewEnd, activeGainEnvIndex);
+  } else if ((isHovered || Math.abs(gainDb) >= 0.1) && cssH >= 34 && drawW >= 32) {
+    const gainY = clipGainDbToY(gainDb, cssH);
+    ctx.strokeStyle = Math.abs(gainDb) >= 0.1 ? colorAlpha(palette.accent, 0.72) : colorAlpha(palette.ink, 0.28);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x0 + 2, gainY);
+    ctx.lineTo(x1 - 2, gainY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Warp marker pins on this clip
+  if (clip.warpMarkers && clip.warpMarkers.length > 0) {
+    drawClipWarpPins(ctx, clip.warpMarkers, cssW, cssH, viewStart, viewEnd, activeMarkerId);
+  }
+
+  // Multi-clip boundary frame & name badge
+  if (isMultiClip) {
+    ctx.strokeStyle = isHovered ? color : colorAlpha(palette.ink, 0.22);
+    ctx.lineWidth = isHovered ? 1.5 : 1;
+    ctx.strokeRect(x0 + 0.5, 0.5, Math.max(1, drawW - 1), Math.max(1, cssH - 1));
+
+    if (drawW >= 54 && cssH >= 32) {
+      ctx.fillStyle = colorAlpha(palette.surface0, 0.78);
+      const badgeText =
+        Math.abs(slipDeltaSec) > 0.005
+          ? `SLIP ${slipDeltaSec > 0 ? '+' : ''}${slipDeltaSec.toFixed(2)}s`
+          : Math.abs(gainDb) >= 0.1
+            ? `${clip.name} · ${formatClipGainDb(gainDb)}`
+            : clip.name;
+      ctx.font = 'bold 10px "Courier New", monospace';
+      const maxChars = Math.max(4, Math.floor((drawW - 28) / 6.2));
+      const trimmed = badgeText.length > maxChars ? `${badgeText.slice(0, maxChars - 1)}…` : badgeText;
+      const bw = Math.min(drawW - 16, ctx.measureText(trimmed).width + 8);
+      ctx.fillRect(x0 + 12, 2, bw, 13);
+      ctx.fillStyle = isHovered ? color : palette.inkDim;
+      ctx.fillText(trimmed, x0 + 16, 11.5);
+    }
+  } else if (Math.abs(slipDeltaSec) > 0.005) {
+    ctx.fillStyle = colorAlpha(palette.surface0, 0.88);
+    ctx.font = 'bold 10px "Courier New", monospace';
+    const label = `SLIP ${slipDeltaSec > 0 ? '+' : ''}${slipDeltaSec.toFixed(2)}s`;
+    const bw = ctx.measureText(label).width + 10;
+    ctx.fillRect(x0 + 14, 4, bw, 14);
+    ctx.fillStyle = palette.accent;
+    ctx.fillText(label, x0 + 19, 14);
+  }
+
+  ctx.restore();
+}
+
+export function drawClipWarpPins(
+  ctx: CanvasRenderingContext2D,
+  markers: readonly WarpMarker[],
+  cssW: number,
+  cssH: number,
+  viewStart: number,
+  viewEnd: number,
+  activeMarkerId: string | null,
+): void {
+  const palette = readPluginPalette();
+  const span = Math.max(0.001, viewEnd - viewStart);
+  ctx.save();
+  for (const marker of markers) {
+    const mx = ((marker.timelineSec - viewStart) / span) * cssW;
+    if (mx < -8 || mx > cssW + 8) continue;
+    const isActive = marker.id === activeMarkerId;
+    ctx.strokeStyle = isActive ? palette.accent : colorAlpha(palette.amber, 0.85);
+    ctx.lineWidth = isActive ? 1.5 : 1;
+    ctx.setLineDash([3, 2]);
+    ctx.beginPath();
+    ctx.moveTo(mx, 9);
+    ctx.lineTo(mx, cssH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = isActive ? palette.accent : palette.amber;
+    ctx.beginPath();
+    ctx.moveTo(mx - 5, 0);
+    ctx.lineTo(mx + 5, 0);
+    ctx.lineTo(mx, 9);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+export function drawSpectralOverlay(
+  ctx: CanvasRenderingContext2D,
+  draft: SpectralDraft,
+  cssW: number,
+  cssH: number,
+  viewStart: number,
+  viewEnd: number,
+): void {
+  const palette = readPluginPalette();
+  const span = Math.max(0.001, viewEnd - viewStart);
+  const secToX = (sec: number) => ((sec - viewStart) / span) * cssW;
+
+  ctx.save();
+
+  if ((draft.tool === 'box' || draft.tool === 'heal') && draft.box) {
+    const x0 = secToX(draft.box.startSec);
+    const x1 = secToX(draft.box.endSec);
+    const y0 = hzToYRatio(draft.box.highHz) * cssH;
+    const y1 = hzToYRatio(draft.box.lowHz) * cssH;
+    const isHeal = draft.tool === 'heal';
+    ctx.fillStyle = isHeal ? colorAlpha(palette.emerald, 0.2) : colorAlpha(palette.accent, 0.18);
+    ctx.fillRect(x0, y0, Math.max(2, x1 - x0), Math.max(4, y1 - y0));
+    ctx.strokeStyle = isHeal ? palette.emerald : palette.accent;
+    ctx.lineWidth = 1.5;
+    if (isHeal) ctx.setLineDash([4, 3]);
+    ctx.strokeRect(x0, y0, Math.max(2, x1 - x0), Math.max(4, y1 - y0));
+    ctx.setLineDash([]);
+  } else if (draft.tool === 'brush' && draft.brushStrokes && draft.brushStrokes.length > 0) {
+    ctx.fillStyle = colorAlpha(palette.secondary, 0.28);
+    ctx.strokeStyle = colorAlpha(palette.accent, 0.72);
+    ctx.lineWidth = 1;
+    for (const s of draft.brushStrokes) {
+      const cx = secToX(s.timeSec);
+      const cy = hzToYRatio(s.freqHz) * cssH;
+      const rx = Math.max(4, (s.radiusSec / span) * cssW);
+      const ry = Math.max(
+        4,
+        Math.abs(hzToYRatio(Math.max(SPEC_MIN_HZ, s.freqHz - s.radiusHz)) - hzToYRatio(Math.min(SPEC_MAX_HZ, s.freqHz + s.radiusHz))) *
+          cssH *
+          0.5,
+      );
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  } else if (draft.tool === 'lasso' && draft.lassoPoints && draft.lassoPoints.length >= 2) {
+    ctx.beginPath();
+    draft.lassoPoints.forEach((pt, i) => {
+      const x = secToX(pt.timeSec);
+      const y = hzToYRatio(pt.freqHz) * cssH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    if (draft.lassoPoints.length >= 3) {
+      ctx.closePath();
+      ctx.fillStyle = colorAlpha(palette.secondary, 0.22);
+      ctx.fill();
+    }
+    ctx.strokeStyle = palette.secondary;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  } else if (draft.tool === 'comb' && draft.comb) {
+    const x0 = secToX(draft.comb.startSec);
+    const x1 = secToX(draft.comb.endSec);
+    const w = Math.max(4, x1 - x0);
+    ctx.fillStyle = colorAlpha(palette.amber, 0.08);
+    ctx.fillRect(x0, 0, w, cssH);
+    ctx.strokeStyle = colorAlpha(palette.amber, 0.45);
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x0, 0, w, cssH);
+
+    const harmonics = Math.max(1, Math.min(12, draft.comb.harmonics || 8));
+    for (let h = 1; h <= harmonics; h++) {
+      const freq = draft.comb.fundamentalHz * h;
+      if (freq > SPEC_MAX_HZ) break;
+      const y = hzToYRatio(freq) * cssH;
+      ctx.strokeStyle = h === 1 ? palette.amber : colorAlpha(palette.amber, 0.72);
+      ctx.lineWidth = h === 1 ? 2 : 1.25;
+      ctx.beginPath();
+      ctx.moveTo(x0, y);
+      ctx.lineTo(x1, y);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+export interface BezierMidpointHandle {
+  pointId: string;
+  x: number;
+  y: number;
+  y0: number;
+  y1: number;
+  curve: number;
+}
+
+export function computeBezierMidpointHandles(
+  lane: AutomationLane,
+  cssW: number,
+  cssH: number,
+  viewStart: number,
+  viewEnd: number,
+): BezierMidpointHandle[] {
+  const pts = [...lane.points].sort((a, b) => a.time - b.time);
+  if (pts.length < 2 || cssW <= 0 || cssH <= 0) return [];
+  const span = Math.max(0.001, viewEnd - viewStart);
+  const trim = lane.trimOffset || 0;
+  const valToY = (v: number) => {
+    const eff = Math.max(0, Math.min(1, v + trim));
+    return cssH - 10 - eff * (cssH - 20);
+  };
+  const timeToX = (t: number) => ((t - viewStart) / span) * cssW;
+
+  const handles: BezierMidpointHandle[] = [];
+  for (let i = 1; i < pts.length; i++) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const x0 = timeToX(prev.time);
+    const x1 = timeToX(curr.time);
+    if (x1 - x0 < 18) continue;
+    const y0 = valToY(prev.value);
+    const y1 = valToY(curr.value);
+    const curve = prev.curve ?? 0;
+    const midX = (x0 + x1) * 0.5;
+    if (midX < -6 || midX > cssW + 6) continue;
+    const midY = (y0 + y1) * 0.5 - curve * (cssH * 0.125);
+    handles.push({ pointId: prev.id, x: midX, y: midY, y0, y1, curve });
+  }
+  return handles;
+}
+
+export function drawBezierMidpointHandles(
+  ctx: CanvasRenderingContext2D,
+  lane: AutomationLane,
+  cssW: number,
+  cssH: number,
+  viewStart: number,
+  viewEnd: number,
+  activePointId: string | null,
+): void {
+  const handles = computeBezierMidpointHandles(lane, cssW, cssH, viewStart, viewEnd);
+  if (handles.length === 0) return;
+  const palette = readPluginPalette();
+  ctx.save();
+  for (const h of handles) {
+    const isActive = h.pointId === activePointId;
+    const r = isActive ? 5 : 4;
+    ctx.fillStyle = isActive ? palette.accent : palette.surface1;
+    ctx.strokeStyle = isActive ? palette.accent : Math.abs(h.curve) > 0.02 ? palette.primary : palette.amber;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(h.x, h.y - r);
+    ctx.lineTo(h.x + r, h.y);
+    ctx.lineTo(h.x, h.y + r);
+    ctx.lineTo(h.x - r, h.y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+let phaseLockedGroupTrackIds: string[] = [];
+
+export function setPhaseLockedGroupIds(ids: readonly string[]): void {
+  phaseLockedGroupTrackIds = [...ids];
+}
+
+export function getPhaseLockedGroupIds(): readonly string[] {
+  return phaseLockedGroupTrackIds;
+}
