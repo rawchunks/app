@@ -1,53 +1,120 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Code2, Cpu, Play, RotateCcw, Sparkles, Upload } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bookmark,
+  ChevronLeft,
+  ChevronRight,
+  Cpu,
+  Radio,
+  RotateCcw,
+  Sparkles,
+  Upload,
+  X,
+} from 'lucide-react';
 import { toast } from 'sonner';
+import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
 import { dawEngine } from '@/lib/daw/engine';
-import { dspHost } from '@/lib/daw/host';
+import {
+  dspHost,
+  encodeIrFloat32Base64,
+  getDeviceParamRange,
+  normalizeDeviceParam,
+} from '@/lib/daw/host';
+import { midiHost } from '@/lib/daw/midi';
+import { decodeAudioFile } from '@/lib/audio/peaks';
 import {
   DEFAULT_BUS,
-  DEFAULT_SPATIAL,
   DEFAULT_WAVE_SCULPT,
-  createDefaultWaveSculpt,
+  ERB_CENTER_HZ,
   isIdentityWaveSculpt,
   type DAWTrack,
   type Device,
   type DeviceKind,
   type EqBand,
+  type MaskingCollision,
+  type MidiMapping,
+  type WaveSculptState,
 } from '@/lib/daw/types';
 import {
   fetchPluginShelf,
   inspectLocalWclapFile,
   wclapHost,
+  type OrbitTrajectoryKeyframe,
   type PluginManifest,
+  type PluginParamSpec,
 } from '@/lib/daw/wclap';
-import {
-  DSL_TEMPLATES,
-  compileCustomDsp,
-  parseDslParams,
-  type DslLanguage,
-} from '@/lib/daw/dsl';
+import { mountPluginWebview, type PluginWebviewBridge } from '@/lib/daw/plugins';
+import { analyzeReferenceMetrics, LTAS_31_CENTERS_HZ } from '@/lib/daw/match';
 import { formatTrackBadgeCode } from '@/lib/daw/palette';
+import { useMobile } from '@/hooks/use-viewport';
+import { colorAlpha, readPluginPalette } from '@/components/daw/theme';
+import { Tooltip } from '@/components/ui/tooltip';
+import { ensureMasterChainDevices, getMasterEqDevice } from './chain';
 import { SculptScope, SpectrumEqCanvas } from './master';
 
 export interface DeviceEditorProps {
   track: DAWTrack;
   device: Device;
+  midiLearnMode?: boolean;
   onUpdateParams: (patch: Record<string, number | string | boolean>) => void;
-  onUpdateDevice: (partial: Partial<Device> & { params?: Record<string, number | string | boolean> }) => void;
+  onUpdateDevice: (
+    partial: Partial<Device> & {
+      params?: Record<string, number | string | boolean>;
+      stateBase64?: string;
+    },
+  ) => void;
   onOpenStage?: () => void;
 }
 
-const EQ8_DEFAULTS: ReadonlyArray<{ idx: number; freq: number; type: EqBand['type']; q: number }> = [
-  { idx: 1, freq: 60, type: 'lowshelf', q: 0.7 },
-  { idx: 2, freq: 160, type: 'peaking', q: 1.0 },
-  { idx: 3, freq: 350, type: 'peaking', q: 1.1 },
-  { idx: 4, freq: 900, type: 'peaking', q: 1.0 },
-  { idx: 5, freq: 2200, type: 'peaking', q: 1.1 },
-  { idx: 6, freq: 4800, type: 'peaking', q: 1.2 },
-  { idx: 7, freq: 8500, type: 'peaking', q: 0.9 },
-  { idx: 8, freq: 12000, type: 'highshelf', q: 0.7 },
+const EQ8_DEFAULTS: ReadonlyArray<{ idx: number; id: string; label: string; freq: number; type: EqBand['type']; q: number }> = [
+  { idx: 1, id: 'sub', label: 'SUB', freq: 60, type: 'lowshelf', q: 0.7 },
+  { idx: 2, id: 'low', label: 'LOW', freq: 160, type: 'peaking', q: 1.0 },
+  { idx: 3, id: 'lowmid', label: 'L-MID', freq: 350, type: 'peaking', q: 1.1 },
+  { idx: 4, id: 'mid', label: 'MID', freq: 900, type: 'peaking', q: 1.0 },
+  { idx: 5, id: 'pres', label: 'PRES', freq: 2200, type: 'peaking', q: 1.1 },
+  { idx: 6, id: 'hi', label: 'HI', freq: 4800, type: 'peaking', q: 1.2 },
+  { idx: 7, id: 'brill', label: 'BRILL', freq: 8500, type: 'peaking', q: 0.9 },
+  { idx: 8, id: 'air', label: 'AIR', freq: 12000, type: 'highshelf', q: 0.7 },
 ];
+
+function isAllDigits(raw: string): boolean {
+  if (!raw) return false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+function parseBandIndex(bandId: string, fallback: number): number {
+  const match = EQ8_DEFAULTS.find((d) => d.id === bandId);
+  if (match) return match.idx;
+  let digits = '';
+  for (let i = 0; i < bandId.length; i++) {
+    const c = bandId.charCodeAt(i);
+    if (c >= 48 && c <= 57) digits += bandId[i];
+  }
+  const n = Number(digits);
+  return Number.isFinite(n) && n >= 1 && n <= 8 ? n : fallback;
+}
+
+function replaceCaseInsensitive(source: string, search: string, replacement: string): string {
+  const lowerSrc = source.toLowerCase();
+  const lowerSearch = search.toLowerCase();
+  if (!lowerSearch) return source;
+  let out = '';
+  let cursor = 0;
+  while (cursor < source.length) {
+    const idx = lowerSrc.indexOf(lowerSearch, cursor);
+    if (idx < 0) {
+      out += source.slice(cursor);
+      break;
+    }
+    out += source.slice(cursor, idx) + replacement;
+    cursor = idx + search.length;
+  }
+  return out;
+}
 
 const EQ8_PRESETS: Record<string, { label: string; hpfHz: number; gains: number[] }> = {
   airyLead: { label: 'AIRY LEAD', hpfHz: 95, gains: [-2.0, -0.8, -2.4, -0.4, 0.8, 2.2, -0.6, 2.8] },
@@ -62,6 +129,15 @@ const SCULPT_PRESETS = [
   { id: 'warm', label: 'WARM', crest: 0.18, texture: 0.12, drive: 0.08 },
   { id: 'grit', label: 'GRIT', crest: 0.3, texture: -0.15, drive: 0.45 },
   { id: 'flat', label: 'FLAT', crest: 0, texture: 0, drive: 0 },
+] as const;
+
+const ROOT_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
+
+const VOCAL_TUNE_SCALES = [
+  { id: 'chromatic', label: 'Chromatic', mask: 0x0fff },
+  { id: 'major', label: 'Major', mask: 0x0ab5 },
+  { id: 'minor', label: 'Minor', mask: 0x05ad },
+  { id: 'pentatonic', label: 'Pentatonic', mask: 0x04a9 },
 ] as const;
 
 function numParam(params: Device['params'], key: string, fallback: number): number {
@@ -86,16 +162,106 @@ function boolParam(params: Device['params'], key: string, fallback: boolean): bo
   return fallback;
 }
 
+const EQ_BAND_MODES = [
+  { id: 'stereo', label: 'ST', desc: 'Process stereo L/R equally' },
+  { id: 'mid', label: 'MID', desc: 'Process center (Mid) signal only' },
+  { id: 'side', label: 'SIDE', desc: 'Process stereo width (Side) signal only' },
+  { id: 'left', label: 'L', desc: 'Process left channel only' },
+  { id: 'right', label: 'R', desc: 'Process right channel only' },
+] as const;
+
+export const EQ_BAND_TYPES: ReadonlyArray<{ id: EqBand['type']; label: string }> = [
+  { id: 'peaking', label: 'Bell' },
+  { id: 'lowshelf', label: 'Low Shelf' },
+  { id: 'highshelf', label: 'High Shelf' },
+  { id: 'highpass', label: 'High-Pass' },
+  { id: 'lowpass', label: 'Low-Pass' },
+  { id: 'notch', label: 'Notch' },
+  { id: 'bandpass', label: 'Band-Pass' },
+  { id: 'tilt', label: 'Tilt' },
+];
+
+function hzToLogNorm(hz: number, minHz: number, maxHz: number): number {
+  const lo = Math.max(1, minHz);
+  const hi = Math.max(lo + 1, maxHz);
+  const clamped = Math.max(lo, Math.min(hi, hz));
+  return Math.log(clamped / lo) / Math.log(hi / lo);
+}
+
+function logNormToHz(norm: number, minHz: number, maxHz: number): number {
+  const lo = Math.max(1, minHz);
+  const hi = Math.max(lo + 1, maxHz);
+  const t = Math.max(0, Math.min(1, norm));
+  const raw = lo * Math.pow(hi / lo, t);
+  if (raw >= 1000) return Math.round(raw / 10) * 10;
+  if (raw >= 200) return Math.round(raw / 5) * 5;
+  return Math.round(raw);
+}
+
+function formatFreqHz(hz: number): string {
+  return hz >= 1000 ? `${(hz / 1000).toFixed(hz >= 10000 ? 1 : 2)}kHz` : `${Math.round(hz)}Hz`;
+}
+
+function parseEqBandType(raw: unknown, fallback: EqBand['type']): EqBand['type'] {
+  if (typeof raw === 'string') {
+    const v = raw.trim().toLowerCase();
+    if (
+      v === 'lowshelf' ||
+      v === 'peaking' ||
+      v === 'highshelf' ||
+      v === 'highpass' ||
+      v === 'lowpass' ||
+      v === 'notch' ||
+      v === 'bandpass' ||
+      v === 'tilt'
+    ) {
+      return v;
+    }
+    if (v === 'bell') return 'peaking';
+    if (v === 'hp' || v === 'hpf') return 'highpass';
+    if (v === 'lp' || v === 'lpf') return 'lowpass';
+    if (v === 'bp') return 'bandpass';
+  }
+  return fallback;
+}
+
+export function buildEqTypePatch(params: Device['params']): Record<string, string> {
+  const patch: Record<string, string> = {};
+  for (const d of EQ8_DEFAULTS) {
+    patch[`b${d.idx}Type`] = parseEqBandType(params[`b${d.idx}Type`], d.type);
+  }
+  return patch;
+}
+
 function extractEq8Bands(params: Device['params']): EqBand[] {
   return EQ8_DEFAULTS.map((d) => ({
     id: `b${d.idx}`,
     label: String(d.idx),
-    type: d.type,
+    type: parseEqBandType(params[`b${d.idx}Type`], d.type),
     freq: numParam(params, `b${d.idx}Freq`, d.freq),
     gainDb: numParam(params, `b${d.idx}Gain`, 0),
     q: numParam(params, `b${d.idx}Q`, d.q),
     enabled: boolParam(params, `b${d.idx}Enabled`, true),
   }));
+}
+
+function readSavedPluginPreset(pluginId: string): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    return localStorage.getItem(`studio:plugin-preset:${pluginId}`);
+  } catch (err) {
+    console.warn('[devices] failed to read saved plugin preset:', err);
+    return null;
+  }
+}
+
+function writeSavedPluginPreset(pluginId: string, stateBase64: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`studio:plugin-preset:${pluginId}`, stateBase64);
+  } catch (err) {
+    console.warn('[devices] failed to save plugin preset:', err);
+  }
 }
 
 interface ParamSliderProps {
@@ -106,8 +272,13 @@ interface ParamSliderProps {
   step?: number;
   defaultValue?: number;
   color?: string;
+  logScale?: boolean;
   format?: (val: number) => string;
   onChange: (val: number) => void;
+  trackId?: string;
+  deviceId?: string;
+  paramKey?: string;
+  midiLearnMode?: boolean;
 }
 
 const ParamSlider: React.FC<ParamSliderProps> = ({
@@ -117,33 +288,229 @@ const ParamSlider: React.FC<ParamSliderProps> = ({
   max,
   step = 0.01,
   defaultValue,
-  color = '#00ff41',
+  color = 'var(--mint)',
+  logScale = false,
   format,
   onChange,
+  trackId,
+  deviceId,
+  paramKey,
+  midiLearnMode = false,
 }) => {
+  const midiLearnTarget = useDawStore((s) => s.midiLearnTarget);
+  const setMidiLearnTarget = useDawStore((s) => s.setMidiLearnTarget);
+  const midiMappings = useDawStore((s) => s.midiMappings);
+  const upsertMidiMapping = useDawStore((s) => s.upsertMidiMapping);
+  const removeMidiMapping = useDawStore((s) => s.removeMidiMapping);
+  const isPlaying = useDawStore((s) => s.isPlaying);
+  const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
+  const trackAutoMode = useDawStore((s) =>
+    trackId ? (s.tracks.find((t) => t.id === trackId)?.autoMode ?? 'read') : 'read',
+  );
+  const trackDeviceKind = useDawStore((s) =>
+    trackId && deviceId
+      ? s.tracks.find((t) => t.id === trackId)?.devices?.find((d) => d.id === deviceId)?.kind
+      : undefined,
+  );
+
+  const useLog = logScale && min > 0 && max > min;
   const span = Math.max(1e-6, max - min);
-  const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100));
+  const pct = useLog
+    ? Math.max(0, Math.min(100, hzToLogNorm(value, min, max) * 100))
+    : Math.max(0, Math.min(100, ((value - min) / span) * 100));
   const text = format ? format(value) : String(Number(value.toFixed(2)));
+
+  const canLearn = Boolean(trackId && deviceId && paramKey);
+  const autoParamKey = trackId && deviceId && paramKey ? `device:${deviceId}:${paramKey}` : null;
+  const autoTouchRef = useRef<{ baselineRaw: number; baselineNorm: number; lastNorm: number } | null>(null);
+  const autoLatchRef = useRef<number | null>(null);
+
+  const toAutoNorm = useCallback(
+    (rawVal: number): number => {
+      if (trackDeviceKind && paramKey && getDeviceParamRange(trackDeviceKind, paramKey)) {
+        return normalizeDeviceParam(trackDeviceKind, paramKey, rawVal);
+      }
+      return Math.max(0, Math.min(1, (rawVal - min) / span));
+    },
+    [trackDeviceKind, paramKey, min, span],
+  );
+
+  const writeDeviceAutoPoint = useCallback(
+    (norm: number) => {
+      if (!trackId || !autoParamKey) return;
+      const tSec = Number((dspHost.getPlayhead() || useDawStore.getState().playhead || 0).toFixed(3));
+      setAutomationPoint(trackId, autoParamKey, {
+        time: tSec,
+        value: Number(Math.max(0, Math.min(1, norm)).toFixed(3)),
+      });
+    },
+    [trackId, autoParamKey, setAutomationPoint],
+  );
+
+  useEffect(() => {
+    if (!isPlaying || !trackId || !autoParamKey || (trackAutoMode !== 'latch' && trackAutoMode !== 'write')) {
+      autoLatchRef.current = null;
+      return;
+    }
+    const interval = window.setInterval(() => {
+      const state = useDawStore.getState();
+      if (!state.isPlaying) return;
+      if (trackAutoMode === 'latch') {
+        if (autoLatchRef.current !== null) writeDeviceAutoPoint(autoLatchRef.current);
+        return;
+      }
+      const curDev = state.tracks.find((t) => t.id === trackId)?.devices?.find((d) => d.id === deviceId);
+      const rawCur = curDev && paramKey ? curDev.params?.[paramKey] : undefined;
+      if (typeof rawCur === 'number' && Number.isFinite(rawCur)) {
+        writeDeviceAutoPoint(toAutoNorm(rawCur));
+      }
+    }, 90);
+    return () => window.clearInterval(interval);
+  }, [isPlaying, trackId, deviceId, paramKey, autoParamKey, trackAutoMode, writeDeviceAutoPoint, toAutoNorm]);
+
+  const handleAutoPointerDown = () => {
+    if (!trackId || !autoParamKey || trackAutoMode === 'read') return;
+    const baseNorm = toAutoNorm(value);
+    autoTouchRef.current = { baselineRaw: value, baselineNorm: baseNorm, lastNorm: baseNorm };
+    writeDeviceAutoPoint(baseNorm);
+  };
+
+  const handleAutoPointerEnd = () => {
+    const touch = autoTouchRef.current;
+    autoTouchRef.current = null;
+    if (!touch || !trackId || !autoParamKey || trackAutoMode === 'read') return;
+    if (trackAutoMode === 'touch') {
+      const tSec = Number(((dspHost.getPlayhead() || useDawStore.getState().playhead || 0) + 0.08).toFixed(3));
+      setAutomationPoint(trackId, autoParamKey, {
+        time: tSec,
+        value: Number(touch.baselineNorm.toFixed(3)),
+      });
+      onChange(touch.baselineRaw);
+    } else if (trackAutoMode === 'latch') {
+      autoLatchRef.current = touch.lastNorm;
+    }
+  };
+
+  const emitChange = (nextVal: number) => {
+    onChange(nextVal);
+    if (!trackId || !autoParamKey || trackAutoMode === 'read') return;
+    const norm = toAutoNorm(nextVal);
+    if (autoTouchRef.current) autoTouchRef.current.lastNorm = norm;
+    writeDeviceAutoPoint(norm);
+    if (trackAutoMode === 'latch') autoLatchRef.current = norm;
+  };
+  const isLearningThis = Boolean(
+    canLearn &&
+    midiLearnTarget &&
+    midiLearnTarget.trackId === trackId &&
+    midiLearnTarget.deviceId === deviceId &&
+    midiLearnTarget.paramKey === paramKey,
+  );
+  const existingMap: MidiMapping | undefined = useMemo(() => {
+    if (!canLearn) return undefined;
+    return midiMappings.find(
+      (m) => m.trackId === trackId && m.deviceId === deviceId && m.paramKey === paramKey,
+    );
+  }, [canLearn, midiMappings, trackId, deviceId, paramKey]);
+
+  const handleToggleLearn = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!trackId || !deviceId || !paramKey) return;
+    if (isLearningThis) {
+      const cancelFn = (midiHost as unknown as { cancelLearn?: () => void }).cancelLearn;
+      cancelFn?.call(midiHost);
+      setMidiLearnTarget(null);
+      return;
+    }
+    void midiHost.init().catch((err) => console.warn('[devices] MIDI learn init failed:', err));
+    const target = { trackId, deviceId, paramKey };
+    setMidiLearnTarget(target);
+    const startFn = (
+      midiHost as unknown as {
+        startLearn?: (
+          t: { trackId: string; deviceId: string; paramKey: string },
+          opts?: { min?: number; max?: number; onMapped?: (m: MidiMapping) => void },
+        ) => void;
+      }
+    ).startLearn;
+    startFn?.call(midiHost, target, {
+      min,
+      max,
+      onMapped: (mapping) => {
+        upsertMidiMapping(mapping);
+        toast.success(`Mapped CC ${mapping.cc} to ${label}`);
+      },
+    });
+    toast.info(`Move a MIDI knob or fader to map ${label}`);
+  };
+
   return (
-    <div className="wb-param-slider" style={{ '--band-color': color } as React.CSSProperties}>
-      <div className="wb-param-slider-head">
-        <span className="wb-param-slider-lbl">{label}</span>
-        <span className="wb-param-slider-val">{text}</span>
+    <Tooltip
+      title={label}
+      description={defaultValue !== undefined ? 'Drag to adjust · Double-click to reset' : 'Drag to adjust'}
+    >
+      <div
+        className={`wb-param-slider ${isLearningThis ? 'is-midi-learning' : ''}`}
+        style={{ '--band-color': color } as React.CSSProperties}
+      >
+        <div className="wb-param-slider-head">
+          <span className="wb-param-slider-lbl">{label}</span>
+          <div className="wb-param-head-right">
+            {canLearn && existingMap && (
+              <Tooltip
+                title={`MIDI CC ${existingMap.cc} (Ch ${existingMap.channel + 1})`}
+                description="Click to unmap this hardware MIDI control"
+              >
+                <button
+                  type="button"
+                  className="wb-midi-cc-badge"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeMidiMapping(existingMap.cc, existingMap.channel);
+                  }}
+                >
+                  CC{existingMap.cc}
+                </button>
+              </Tooltip>
+            )}
+            {canLearn && (midiLearnMode || isLearningThis) && (
+              <Tooltip
+                title={isLearningThis ? 'Cancel MIDI Learn' : `MIDI Learn ${label}`}
+                description={isLearningThis ? 'Click to stop listening for MIDI CC' : 'Click then turn a hardware MIDI control'}
+              >
+                <button
+                  type="button"
+                  className={`wb-midi-learn-pill ${isLearningThis ? 'is-armed' : ''}`}
+                  onClick={handleToggleLearn}
+                >
+                  {isLearningThis ? 'WAIT' : 'MIDI'}
+                </button>
+              </Tooltip>
+            )}
+            <span className="wb-param-slider-val">{text}</span>
+          </div>
+        </div>
+        <div className="wb-color-slider is-sq">
+          <div className="wb-color-slider-fill" style={{ width: `${pct}%` }} />
+          <input
+            type="range"
+            aria-label={label}
+            min={useLog ? 0 : min}
+            max={useLog ? 1000 : max}
+            step={useLog ? 1 : step}
+            value={useLog ? Math.round(hzToLogNorm(value, min, max) * 1000) : value}
+            onPointerDown={handleAutoPointerDown}
+            onPointerUp={handleAutoPointerEnd}
+            onPointerCancel={handleAutoPointerEnd}
+            onChange={(e) => {
+              const raw = parseFloat(e.target.value);
+              emitChange(useLog ? logNormToHz(raw / 1000, min, max) : raw);
+            }}
+            onDoubleClick={defaultValue !== undefined ? () => emitChange(defaultValue) : undefined}
+          />
+        </div>
       </div>
-      <div className="wb-color-slider is-sq">
-        <div className="wb-color-slider-fill" style={{ width: `${pct}%` }} />
-        <input
-          type="range"
-          aria-label={label}
-          min={min}
-          max={max}
-          step={step}
-          value={value}
-          onChange={(e) => onChange(parseFloat(e.target.value))}
-          onDoubleClick={defaultValue !== undefined ? () => onChange(defaultValue) : undefined}
-        />
-      </div>
-    </div>
+    </Tooltip>
   );
 };
 
@@ -156,29 +523,53 @@ const CompTransferCanvas: React.FC<{ threshold: number; ratio: number; knee: num
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    let cachedDpr =
+      typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+    let cachedW = Math.max(80, canvas.clientWidth || 140);
+    let cachedH = Math.max(70, canvas.clientHeight || 110);
+
+    const syncBacking = () => {
+      const targetW = Math.round(cachedW * cachedDpr);
+      const targetH = Math.round(cachedH * cachedDpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    };
+
+    const updateMetrics = (entry?: ResizeObserverEntry) => {
+      cachedDpr =
+        typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+      const nextW = entry ? entry.contentRect.width : canvas.clientWidth;
+      const nextH = entry ? entry.contentRect.height : canvas.clientHeight;
+      cachedW = Math.max(80, nextW || 140);
+      cachedH = Math.max(70, nextH || 110);
+      syncBacking();
+    };
+
+    syncBacking();
+
     const draw = () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-      const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
-      const w = Math.max(80, canvas.clientWidth || 140);
-      const h = Math.max(70, canvas.clientHeight || 110);
-      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-        canvas.width = Math.round(w * dpr);
-        canvas.height = Math.round(h * dpr);
-      }
+      const dpr = cachedDpr;
+      const w = cachedW;
+      const h = cachedH;
 
       const frame = dspHost.getTelemetry();
       const grDb = Math.abs(frame.trackMeters[trackId]?.grDb ?? frame.gainReductionDb ?? 0);
 
+      const pal = readPluginPalette();
       ctx.save();
       ctx.scale(dpr, dpr);
-      ctx.fillStyle = '#04070a';
+      ctx.fillStyle = pal.surface0;
       ctx.fillRect(0, 0, w, h);
 
       const graphW = w - 22;
-      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.strokeStyle = colorAlpha(pal.ink, 0.08);
       ctx.lineWidth = 1;
       for (const frac of [0.25, 0.5, 0.75]) {
         ctx.beginPath();
@@ -191,8 +582,7 @@ const CompTransferCanvas: React.FC<{ threshold: number; ratio: number; knee: num
         ctx.stroke();
       }
 
-      // Unity 1:1 line
-      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+      ctx.strokeStyle = colorAlpha(pal.ink, 0.16);
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(0, h);
@@ -200,7 +590,6 @@ const CompTransferCanvas: React.FC<{ threshold: number; ratio: number; knee: num
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Transfer curve
       ctx.beginPath();
       for (let px = 0; px <= graphW; px += 2) {
         const inDb = -60 + (px / graphW) * 60;
@@ -216,31 +605,41 @@ const CompTransferCanvas: React.FC<{ threshold: number; ratio: number; knee: num
         if (px === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
-      ctx.strokeStyle = '#00ccff';
+      ctx.strokeStyle = pal.accent;
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      // Threshold point
       const tx = ((threshold + 60) / 60) * graphW;
       const ty = h - ((threshold + 60) / 60) * h;
       ctx.beginPath();
       ctx.arc(tx, ty, 4, 0, Math.PI * 2);
-      ctx.fillStyle = '#00ff41';
+      ctx.fillStyle = pal.primary;
       ctx.fill();
 
-      // Live GR bar on right
       const barX = graphW + 6;
       const barW = 10;
-      ctx.fillStyle = '#111a1e';
+      ctx.fillStyle = pal.surface2;
       ctx.fillRect(barX, 4, barW, h - 8);
       const grH = Math.min(h - 8, (grDb / 18) * (h - 8));
-      ctx.fillStyle = '#ffb700';
+      ctx.fillStyle = pal.amber;
       ctx.fillRect(barX, 4, barW, grH);
       ctx.restore();
     };
 
     draw();
-    return dspHost.subscribeTelemetry(draw);
+    const unsub = dspHost.subscribeTelemetry(draw);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver((entries) => {
+        updateMetrics(entries[0]);
+        draw();
+      });
+      observer.observe(canvas);
+    }
+    return () => {
+      unsub();
+      observer?.disconnect();
+    };
   }, [threshold, ratio, knee, trackId]);
 
   return <canvas ref={canvasRef} className="wb-device-scope-canvas" aria-label="Compressor transfer curve and gain reduction" />;
@@ -264,12 +663,13 @@ const SaturatorCurveCanvas: React.FC<{ drive: number; mode: string; bias: number
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
 
+    const pal = readPluginPalette();
     ctx.save();
     ctx.scale(dpr, dpr);
-    ctx.fillStyle = '#04070a';
+    ctx.fillStyle = pal.surface0;
     ctx.fillRect(0, 0, w, h);
 
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeStyle = colorAlpha(pal.ink, 0.12);
     ctx.beginPath();
     ctx.moveTo(0, h / 2);
     ctx.lineTo(w, h / 2);
@@ -285,11 +685,14 @@ const SaturatorCurveCanvas: React.FC<{ drive: number; mode: string; bias: number
       let y = biased;
       if (mode === 'fold') {
         y = Math.sin(biased * k * 1.4);
-      } else if (mode === 'bitcrush') {
-        const steps = Math.max(2, Math.round(16 - drive * 13));
-        y = Math.round(biased * steps) / steps;
+      } else if (mode === 'hard') {
+        y = Math.max(-0.85, Math.min(0.85, biased * (1 + drive * 3))) / 0.85;
+      } else if (mode === 'diode') {
+        y = biased >= 0 ? Math.tanh(biased * k * 1.45) : Math.tanh(biased * k * 0.55);
       } else if (mode === 'tube') {
         y = biased >= 0 ? Math.tanh(biased * k * 1.2) : Math.tanh(biased * k * 0.85);
+      } else if (mode === 'soft') {
+        y = (2 / Math.PI) * Math.atan(biased * k * 0.85);
       } else {
         y = Math.tanh(biased * k) / Math.tanh(Math.max(0.5, k));
       }
@@ -297,13 +700,372 @@ const SaturatorCurveCanvas: React.FC<{ drive: number; mode: string; bias: number
       if (px === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
-    ctx.strokeStyle = '#ff00a0';
+    ctx.strokeStyle = pal.secondary;
     ctx.lineWidth = 2;
     ctx.stroke();
     ctx.restore();
   }, [drive, mode, bias]);
 
   return <canvas ref={canvasRef} className="wb-device-scope-canvas" aria-label="Saturator waveshaper curve" />;
+};
+
+const PluginReadoutChip: React.FC<{ instanceId: string; param: PluginParamSpec }> = ({
+  instanceId,
+  param,
+}) => {
+  const valRef = useRef<HTMLSpanElement | null>(null);
+  const key = param.key ?? String(param.id);
+
+  useEffect(() => {
+    const sync = () => {
+      if (!valRef.current) return;
+      const inst = wclapHost.getInstance(instanceId);
+      const raw = inst?.params.get(key) ?? param.defaultValue ?? param.default ?? 0;
+      const formatted =
+        param.unit === 'Hz'
+          ? raw > 1 ? `${raw.toFixed(1)} Hz` : '—'
+          : param.unit === 'ct'
+            ? `${raw >= 0 ? '+' : ''}${raw.toFixed(1)} ct`
+            : param.unit === 'ms'
+              ? `${raw.toFixed(2)} ms`
+              : param.unit === 'dB'
+                ? `${raw > 0 ? '+' : ''}${raw.toFixed(1)} dB`
+                : param.min < 0 && param.max <= 1
+                  ? `${raw >= 0 ? '+' : ''}${raw.toFixed(2)}`
+                  : `${Math.round(raw * 100)}%`;
+      valRef.current.textContent = formatted;
+    };
+    sync();
+    const unsubInst = wclapHost.subscribeInstanceTelemetry(instanceId, sync);
+    const unsubHost = dspHost.subscribeTelemetry(sync);
+    return () => {
+      unsubInst();
+      unsubHost();
+    };
+  }, [instanceId, key, param.default, param.defaultValue, param.max, param.min, param.unit]);
+
+  return (
+    <div className="wb-plugin-readout">
+      <span className="wb-plugin-readout-k">{param.name.toUpperCase()}</span>
+      <span ref={valRef} className="wb-plugin-readout-v is-cyan">—</span>
+    </div>
+  );
+};
+
+const PLUGIN_USER_SUMMARIES: Record<string, string> = {
+  'space.rawchunks.amp': 'Guitar & bass amp with tone stack & speaker cabinet voicings',
+  'space.rawchunks.denoise': 'Adaptive vocal noise reduction, voice focus & room de-reverb',
+  'space.rawchunks.sculptor': 'Dynamic multi-band tone balancer with tilt & sidechain carve',
+  'space.rawchunks.deess': 'Lookahead split/wide vocal de-esser with sidechain & listen',
+  'space.rawchunks.align': 'Dynamic vocal timing alignment & multi-track pocket tightening',
+  'space.rawchunks.phase': 'Sub-sample phase alignment, all-pass rotation & auto-lock correlation',
+  'space.rawchunks.tuner': 'Real-time pitch tuner with mute toggle & smooth strobe readout',
+  'space.rawchunks.space': '3D spatial dome & orbit panner with spatial room reflections',
+  'space.rawchunks.synth': '64-voice polyphonic MPE synth with VA, TZFM, wavetable, SuperSaw & Warm Rhodes FM',
+  'space.rawchunks.mtrans': '3-band transient shaper with low/mid/high punch, sustain, speed & delta listen',
+  'space.rawchunks.vocoder': '24-band live vocoder with formant shift, carrier ADSR & sidechain',
+  'space.rawchunks.split': '3-band crossover, Mid-Side & parallel splitter with per-band gain, width & drive',
+  'space.rawchunks.formant': 'Vocal-tract formant sculptor for throat shift, gender, breath, presence & delta',
+};
+
+const SHELF_BASE_CATEGORIES = ['all', 'effect', 'instrument'] as const;
+
+function sanitizePluginCopy(raw: string): string {
+  let out = raw;
+  out = replaceCaseInsensitive(out, 'DeepFilterNet3_ll', 'Hybrid Studio');
+  out = replaceCaseInsensitive(out, 'DeepFilterNet3', 'Hybrid Studio');
+  out = replaceCaseInsensitive(out, 'DeepFilterNet', 'Hybrid Studio');
+  out = replaceCaseInsensitive(out, 'HOA 3rd-order', '3D dome');
+  out = replaceCaseInsensitive(out, 'HOA 3rd', '3D Dome');
+  out = replaceCaseInsensitive(out, 'HOA3', '3D Dome');
+  out = replaceCaseInsensitive(out, '3D binaural', '3D spatial');
+  out = replaceCaseInsensitive(out, 'binaural', '3D spatial');
+  out = replaceCaseInsensitive(out, 'Load Cab IR', 'Load Cab');
+  out = replaceCaseInsensitive(out, 'Cab IR', 'Cab Tone');
+  out = replaceCaseInsensitive(out, 'User IR', 'Custom Cab');
+  if (out.includes('HOA')) {
+    out = out.split('HOA').join('3D Dome');
+  }
+  return out;
+}
+
+export interface PluginShelfBrowserProps {
+  compact?: boolean;
+  loadingPluginId?: string | null;
+  onSelectPlugin: (manifest: PluginManifest) => void | Promise<void>;
+}
+
+function formatPluginLatencyMs(samples?: number): string {
+  if (typeof samples !== 'number' || samples <= 0) return '0ms';
+  const ms = samples / 48;
+  return `${Number.isInteger(ms) ? ms : ms.toFixed(1)}ms`;
+}
+
+function formatShelfCategoryLabel(cat: string, totalCount: number): string {
+  const key = cat.toLowerCase();
+  if (key === 'all') return `ALL (${totalCount})`;
+  if (key === 'effect') return 'FX';
+  if (key === 'instrument') return 'INST';
+  if (key === 'dynamics') return 'DYN';
+  if (key === 'modulation') return 'MOD';
+  if (key === 'restoration') return 'RESTORE';
+  if (key === 'utility') return 'UTIL';
+  return cat.toUpperCase();
+}
+
+export const PluginShelfBrowser: React.FC<PluginShelfBrowserProps> = ({
+  compact = false,
+  loadingPluginId = null,
+  onSelectPlugin,
+}) => {
+  const [shelf, setShelf] = useState<PluginManifest[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [category, setCategory] = useState<string>('all');
+  const [page, setPage] = useState(0);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    compact || (typeof window !== 'undefined' ? window.innerWidth <= 640 : false),
+  );
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (compact) {
+      setIsCompactViewport(true);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 640px)');
+    const sync = () => setIsCompactViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, [compact]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    fetchPluginShelf()
+      .then((list) => {
+        if (cancelled) return;
+        setShelf(list);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(sanitizeUiError(err, 'Could not load plugin catalog'));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const categories = useMemo(() => {
+    const present = new Set<string>();
+    for (const p of shelf) {
+      if (p.category) present.add(p.category);
+    }
+    const ordered: string[] = ['all'];
+    for (const base of SHELF_BASE_CATEGORIES) {
+      if (base !== 'all' && present.has(base)) ordered.push(base);
+    }
+    for (const cat of present) {
+      if (!ordered.includes(cat)) ordered.push(cat);
+    }
+    return ordered;
+  }, [shelf]);
+
+  const filtered = useMemo(
+    () => (category === 'all' ? shelf : shelf.filter((p) => p.category === category)),
+    [shelf, category],
+  );
+
+  const perPage = 4;
+  const pageCount = Math.max(1, Math.ceil(filtered.length / perPage));
+  const safePage = Math.max(0, Math.min(page, pageCount - 1));
+  const pageStart = safePage * perPage;
+  const visiblePlugins = filtered.slice(pageStart, pageStart + perPage);
+  const rangeLabel =
+    filtered.length > 0
+      ? `${pageStart + 1}–${Math.min(filtered.length, pageStart + perPage)} / ${filtered.length}`
+      : '0 / 0';
+
+  const handleImportFile = async (file: File) => {
+    try {
+      const localManifest = await inspectLocalWclapFile(file);
+      await onSelectPlugin(localManifest);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Invalid plugin file'));
+    }
+  };
+
+  return (
+    <div
+      className={`wb-dev-body wb-wclap-hub ${isDragOver ? 'is-drop-active' : ''}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragOver(true);
+      }}
+      onDragLeave={() => setIsDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragOver(false);
+        const file = e.dataTransfer.files?.[0];
+        if (file) void handleImportFile(file);
+      }}
+    >
+      <div className={`wb-dev-subbar ${isCompactViewport ? 'wb-dev-subbar-nowrap' : ''}`}>
+        {isCompactViewport ? (
+          <select
+            className="wb-mini-select wb-shelf-m-select"
+            aria-label="Filter plugin category"
+            value={category}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              setPage(0);
+            }}
+          >
+            {categories.map((cat) => (
+              <option key={cat} value={cat}>
+                {formatShelfCategoryLabel(cat, shelf.length)}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <div className="wb-shelf-cat-bar" role="tablist" aria-label="Plugin categories">
+            {categories.map((cat) => (
+              <Tooltip
+                key={cat}
+                title={`Filter: ${cat === 'all' ? 'All Plugins' : cat.toUpperCase()}`}
+                description={cat === 'all' ? `Show all ${shelf.length} studio plugins` : `Show ${cat} plugins`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={category === cat}
+                  className={`wb-preset-pill ${category === cat ? 'active' : ''}`}
+                  onClick={() => {
+                    setCategory(cat);
+                    setPage(0);
+                  }}
+                >
+                  {formatShelfCategoryLabel(cat, shelf.length)}
+                </button>
+              </Tooltip>
+            ))}
+          </div>
+        )}
+        <div className="wb-shelf-pager">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".wasm,.wclap"
+            className="wb-hidden-input"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (file) void handleImportFile(file);
+            }}
+          />
+          {pageCount > 1 && (
+            <div className="wb-pager-inline">
+              <Tooltip title="Previous Plugins Page">
+                <button
+                  type="button"
+                  className="wb-chain-page-btn"
+                  disabled={safePage <= 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  aria-label="Previous plugins page"
+                >
+                  <ChevronLeft size={10} />
+                </button>
+              </Tooltip>
+              <span className="wb-pager-txt">{rangeLabel}</span>
+              <Tooltip title="Next Plugins Page">
+                <button
+                  type="button"
+                  className="wb-chain-page-btn"
+                  disabled={safePage >= pageCount - 1}
+                  onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+                  aria-label="Next plugins page"
+                >
+                  <ChevronRight size={10} />
+                </button>
+              </Tooltip>
+            </div>
+          )}
+          {isCompactViewport && (
+            <button
+              type="button"
+              className="wb-btn-xs is-cyan"
+              aria-label="Import local plugin"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload size={11} />
+              <span>DROP</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="wb-dev-empty">Loading studio plugins...</div>
+      ) : error ? (
+        <div className="wb-dev-empty is-err">{error}</div>
+      ) : (
+        <div className="wb-wclap-grid">
+          {visiblePlugins.map((plugin) => {
+            const latencyMs = formatPluginLatencyMs(plugin.latencySamples);
+            const cleanSummary = sanitizePluginCopy(PLUGIN_USER_SUMMARIES[plugin.id] ?? plugin.summary);
+            return (
+              <Tooltip key={plugin.id} title={`Load ${plugin.name}`} description={cleanSummary} className="wb-tip">
+                <button
+                  type="button"
+                  className="wb-wclap-card"
+                  disabled={loadingPluginId !== null}
+                  onClick={() => void onSelectPlugin(plugin)}
+                >
+                  <div className="wb-wclap-card-head">
+                    <span className="wb-wclap-name">
+                      {loadingPluginId === plugin.id ? 'LOADING...' : plugin.name}
+                    </span>
+                    <span className="wb-wclap-cat">
+                      {formatShelfCategoryLabel(plugin.category, shelf.length)}
+                      <span className="wb-wclap-cat-lat"> · {latencyMs}</span>
+                    </span>
+                  </div>
+                  <span className="wb-wclap-desc">{cleanSummary}</span>
+                </button>
+              </Tooltip>
+            );
+          })}
+        </div>
+      )}
+
+      {!isCompactViewport && (
+        <div className="wb-shelf-footer">
+          <span>
+            {filtered.length} {filtered.length === 1 ? 'plugin' : 'plugins'} · Drop local plugin file to load
+          </span>
+          <Tooltip
+            title="Drop or Import Plugin"
+            description="Drop a local studio plugin file anywhere here or click to browse"
+          >
+            <button
+              type="button"
+              className="wb-btn-xs is-cyan"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload size={11} />
+              <span>+ DROP PLUGIN</span>
+            </button>
+          </Tooltip>
+        </div>
+      )}
+    </div>
+  );
 };
 
 const WclapHubEditor: React.FC<DeviceEditorProps> = ({
