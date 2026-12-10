@@ -551,3 +551,428 @@ export async function renderWarpedClipCache(
   warpedClipCache.set(sig, entry);
   return entry;
 }
+
+function drawChannelSegment(
+  ctx: CanvasRenderingContext2D,
+  mins: Float32Array,
+  maxs: Float32Array,
+  rms: Float32Array,
+  x0: number,
+  width: number,
+  topY: number,
+  height: number,
+  startFrac: number,
+  endFrac: number,
+  color: string,
+  rmsColor: string,
+  gainLinear: number,
+  alpha: number,
+  centerLineColor: string,
+  minsR?: Float32Array,
+  maxsR?: Float32Array,
+  rmsR?: Float32Array,
+): void {
+  const totalBins = mins.length;
+  if (totalBins === 0 || width <= 0 || height <= 0) return;
+
+  const midY = topY + height * 0.5;
+  const halfH = height * 0.47;
+  const startBin = Math.max(0, Math.floor(startFrac * totalBins));
+  const endBin = Math.min(totalBins, Math.ceil(endFrac * totalBins));
+  const visibleBins = Math.max(1, endBin - startBin);
+  const cols = Math.min(Math.max(2, Math.ceil(width)), visibleBins);
+  const mergeStereo = Boolean(minsR && maxsR && rmsR && minsR.length === totalBins);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  ctx.strokeStyle = centerLineColor;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x0, midY);
+  ctx.lineTo(x0 + width, midY);
+  ctx.stroke();
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let c = 0; c < cols; c++) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * width;
+    const b0 = startBin + Math.floor((c * visibleBins) / cols);
+    const b1 = Math.max(b0 + 1, startBin + Math.floor(((c + 1) * visibleBins) / cols));
+    let mx = 0;
+    for (let b = b0; b < b1 && b < totalBins; b++) {
+      if (maxs[b] > mx) mx = maxs[b];
+      if (mergeStereo && maxsR![b] > mx) mx = maxsR![b];
+    }
+    const y = midY - Math.min(1, mx * gainLinear) * halfH;
+    if (c === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  for (let c = cols - 1; c >= 0; c--) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * width;
+    const b0 = startBin + Math.floor((c * visibleBins) / cols);
+    const b1 = Math.max(b0 + 1, startBin + Math.floor(((c + 1) * visibleBins) / cols));
+    let mn = 0;
+    for (let b = b0; b < b1 && b < totalBins; b++) {
+      if (mins[b] < mn) mn = mins[b];
+      if (mergeStereo && minsR![b] < mn) mn = minsR![b];
+    }
+    const y = midY - Math.max(-1, mn * gainLinear) * halfH;
+    ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = rmsColor;
+  ctx.beginPath();
+  for (let c = 0; c < cols; c++) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * width;
+    const b0 = startBin + Math.floor((c * visibleBins) / cols);
+    const idx = Math.min(totalBins - 1, b0);
+    const r = mergeStereo ? Math.max(rms[idx] || 0, rmsR![idx] || 0) : rms[idx] || 0;
+    const y = midY - Math.min(1, r * gainLinear) * halfH * 0.85;
+    if (c === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  for (let c = cols - 1; c >= 0; c--) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * width;
+    const b0 = startBin + Math.floor((c * visibleBins) / cols);
+    const idx = Math.min(totalBins - 1, b0);
+    const r = mergeStereo ? Math.max(rms[idx] || 0, rmsR![idx] || 0) : rms[idx] || 0;
+    const y = midY + Math.min(1, r * gainLinear) * halfH * 0.85;
+    ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+const SPECTRAL_AXIS_TICKS_FULL: ReadonlyArray<{ hz: number; label: string }> = [
+  { hz: 20000, label: '20k' },
+  { hz: 8000, label: '8k' },
+  { hz: 3000, label: '3k' },
+  { hz: 1000, label: '1k' },
+  { hz: 300, label: '300' },
+  { hz: 100, label: '100' },
+  { hz: 20, label: '20' },
+];
+
+const SPECTRAL_AXIS_TICKS_COMPACT: ReadonlyArray<{ hz: number; label: string }> = [
+  { hz: 20000, label: '20k' },
+  { hz: 8000, label: '8k' },
+  { hz: 3000, label: '3k' },
+  { hz: 1000, label: '1k' },
+  { hz: 200, label: '200' },
+  { hz: 40, label: '40' },
+];
+
+function drawSpectralFreqAxis(
+  ctx: CanvasRenderingContext2D,
+  cssW: number,
+  cssH: number,
+): void {
+  if (cssH < 88 || cssW < 80) return;
+  const palette = readPluginPalette();
+  const ticks = cssH >= 150 ? SPECTRAL_AXIS_TICKS_FULL : SPECTRAL_AXIS_TICKS_COMPACT;
+  const stripW = 34;
+
+  ctx.save();
+  ctx.fillStyle = colorAlpha(palette.surface0, 0.72);
+  ctx.fillRect(0, 0, stripW, cssH);
+
+  ctx.strokeStyle = colorAlpha(palette.ink, 0.08);
+  ctx.lineWidth = 1;
+  ctx.font = '700 10px "Courier New", monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+
+  for (const tick of ticks) {
+    const rawY = hzToYRatio(tick.hz) * cssH;
+    const y = Math.max(9, Math.min(cssH - 9, rawY));
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath();
+    ctx.moveTo(stripW, y);
+    ctx.lineTo(cssW, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = tick.hz === 3000 ? colorAlpha(palette.amber, 0.92) : colorAlpha(palette.inkDim, 0.85);
+    ctx.fillText(tick.label, stripW - 5, y);
+  }
+  ctx.restore();
+}
+
+export function drawClipSCurveFades(
+  ctx: CanvasRenderingContext2D,
+  clip: DAWClip,
+  cssW: number,
+  cssH: number,
+  viewStart: number,
+  viewEnd: number,
+  activeSide: 'in' | 'out' | null,
+): void {
+  const fadeIn = Math.max(0, clip.fadeIn ?? 0);
+  const fadeOut = Math.max(0, clip.fadeOut ?? 0);
+  if (fadeIn <= 0.005 && fadeOut <= 0.005) return;
+
+  const span = Math.max(0.001, viewEnd - viewStart);
+  const cStart = Math.max(0, clip.startTime || 0);
+  const cDur = Math.max(0.01, clip.duration || 0.01);
+  const cEnd = cStart + cDur;
+  if (cEnd <= viewStart || cStart >= viewEnd) return;
+
+  const x0 = Math.max(0, ((cStart - viewStart) / span) * cssW);
+  const x1 = Math.min(cssW, ((cEnd - viewStart) / span) * cssW);
+  if (x1 <= x0 + 0.5) return;
+
+  const palette = readPluginPalette();
+  const shadeFill = colorAlpha(palette.surface0, 0.56);
+  const curve: FadeCurve = clip.fadeCurve ?? 'equalPower';
+  const inShape = clip.fadeInShape ?? 0;
+  const inBend = clip.fadeInBend ?? 0;
+  const outShape = clip.fadeOutShape ?? 0;
+  const outBend = clip.fadeOutBend ?? 0;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x0, 0, x1 - x0, cssH);
+  ctx.clip();
+
+  if (fadeIn > 0.005) {
+    const fx0 = ((cStart - viewStart) / span) * cssW;
+    const fx1 = ((Math.min(cEnd, cStart + fadeIn) - viewStart) / span) * cssW;
+    const fw = fx1 - fx0;
+    if (fw > 0.5) {
+      const steps = Math.max(16, Math.min(64, Math.round(fw / 2.5)));
+      ctx.fillStyle = shadeFill;
+      ctx.beginPath();
+      ctx.moveTo(fx0, 0);
+      for (let i = 0; i <= steps; i++) {
+        const frac = i / steps;
+        const gx = fx0 + frac * fw;
+        const gain = evaluateFadeGain(frac, curve, false, inShape, inBend);
+        ctx.lineTo(gx, (1 - gain) * cssH);
+      }
+      ctx.lineTo(fx1, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = activeSide === 'in' ? palette.accent : colorAlpha(palette.primary, 0.92);
+      ctx.lineWidth = activeSide === 'in' ? 2 : 1.6;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const frac = i / steps;
+        const gx = fx0 + frac * fw;
+        const gain = evaluateFadeGain(frac, curve, false, inShape, inBend);
+        const gy = (1 - gain) * cssH;
+        if (i === 0) ctx.moveTo(gx, gy);
+        else ctx.lineTo(gx, gy);
+      }
+      ctx.stroke();
+
+      if (fw >= 22 && inBend > 0.02) {
+        const midX = fx0 + fw * 0.5;
+        const midGain = evaluateFadeGain(0.5, curve, false, inShape, inBend);
+        ctx.fillStyle = colorAlpha(palette.accent, 0.35);
+        ctx.beginPath();
+        ctx.arc(midX, (1 - midGain) * cssH, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  if (fadeOut > 0.005) {
+    const fx0 = ((Math.max(cStart, cEnd - fadeOut) - viewStart) / span) * cssW;
+    const fx1 = ((cEnd - viewStart) / span) * cssW;
+    const fw = fx1 - fx0;
+    if (fw > 0.5) {
+      const steps = Math.max(16, Math.min(64, Math.round(fw / 2.5)));
+      ctx.fillStyle = shadeFill;
+      ctx.beginPath();
+      ctx.moveTo(fx0, 0);
+      for (let i = 0; i <= steps; i++) {
+        const frac = i / steps;
+        const gx = fx0 + frac * fw;
+        const gain = evaluateFadeGain(frac, curve, true, outShape, outBend);
+        ctx.lineTo(gx, (1 - gain) * cssH);
+      }
+      ctx.lineTo(fx1, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = activeSide === 'out' ? palette.accent : colorAlpha(palette.primary, 0.92);
+      ctx.lineWidth = activeSide === 'out' ? 2 : 1.6;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const frac = i / steps;
+        const gx = fx0 + frac * fw;
+        const gain = evaluateFadeGain(frac, curve, true, outShape, outBend);
+        const gy = (1 - gain) * cssH;
+        if (i === 0) ctx.moveTo(gx, gy);
+        else ctx.lineTo(gx, gy);
+      }
+      ctx.stroke();
+
+      if (fw >= 22 && outBend > 0.02) {
+        const midX = fx0 + fw * 0.5;
+        const midGain = evaluateFadeGain(0.5, curve, true, outShape, outBend);
+        ctx.fillStyle = colorAlpha(palette.accent, 0.35);
+        ctx.beginPath();
+        ctx.arc(midX, (1 - midGain) * cssH, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+export function drawAutoCrossfades(
+  ctx: CanvasRenderingContext2D,
+  clips: readonly DAWClip[],
+  cssW: number,
+  cssH: number,
+  viewStart: number,
+  viewEnd: number,
+): void {
+  if (clips.length < 2) return;
+  const regions = computeAutoCrossfades(clips);
+  if (regions.length === 0) return;
+
+  const palette = readPluginPalette();
+  const span = Math.max(0.001, viewEnd - viewStart);
+  const byId = new Map(clips.map((c) => [c.id, c]));
+
+  ctx.save();
+  for (const xf of regions) {
+    if (xf.endSec <= viewStart || xf.startSec >= viewEnd) continue;
+    const x0 = ((xf.startSec - viewStart) / span) * cssW;
+    const x1 = ((xf.endSec - viewStart) / span) * cssW;
+    const w = x1 - x0;
+    if (w < 2) continue;
+
+    const leftClip = byId.get(xf.leftClipId);
+    const rightClip = byId.get(xf.rightClipId);
+    const outCurve: FadeCurve = leftClip?.fadeCurve ?? 'equalPower';
+    const inCurve: FadeCurve = rightClip?.fadeCurve ?? 'equalPower';
+    const outShape = leftClip?.fadeOutShape ?? 0;
+    const outBend = leftClip?.fadeOutBend ?? 0;
+    const inShape = rightClip?.fadeInShape ?? 0;
+    const inBend = rightClip?.fadeInBend ?? 0;
+
+    ctx.fillStyle = colorAlpha(palette.amber, 0.14);
+    ctx.fillRect(x0, 0, w, cssH);
+
+    ctx.strokeStyle = colorAlpha(palette.amber, 0.42);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 2]);
+    ctx.beginPath();
+    ctx.moveTo(x0, 0);
+    ctx.lineTo(x0, cssH);
+    ctx.moveTo(x1, 0);
+    ctx.lineTo(x1, cssH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const steps = Math.max(14, Math.min(48, Math.round(w / 2.5)));
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    ctx.strokeStyle = palette.amber;
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const x = x0 + t * w;
+      const gOut = evaluateFadeGain(t, outCurve, true, outShape, outBend);
+      const y = (1 - gOut) * cssH;
+      if (s === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = palette.accent;
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const x = x0 + t * w;
+      const gIn = evaluateFadeGain(t, inCurve, false, inShape, inBend);
+      const y = (1 - gIn) * cssH;
+      if (s === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    const midX = x0 + w * 0.5;
+    const midG =
+      (evaluateFadeGain(0.5, outCurve, true, outShape, outBend) +
+        evaluateFadeGain(0.5, inCurve, false, inShape, inBend)) *
+      0.5;
+    ctx.fillStyle = palette.ink;
+    ctx.beginPath();
+    ctx.arc(midX, (1 - midG) * cssH, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (w >= 38 && cssH >= 28) {
+      const label = `X ${xf.durationSec.toFixed(2)}s`;
+      ctx.font = 'bold 9px "Courier New", monospace';
+      const tw = ctx.measureText(label).width;
+      const bx = midX - (tw + 8) * 0.5;
+      ctx.fillStyle = colorAlpha(palette.surface0, 0.86);
+      ctx.fillRect(bx, 2, tw + 8, 12);
+      ctx.fillStyle = palette.amber;
+      ctx.fillText(label, bx + 4, 10.5);
+    }
+  }
+  ctx.restore();
+}
+
+export function drawClipGainEnvelope(
+  ctx: CanvasRenderingContext2D,
+  clip: DAWClip,
+  points: readonly ClipGainPoint[],
+  cssW: number,
+  cssH: number,
+  viewStart: number,
+  viewEnd: number,
+  activePointIndex: number | null = null,
+): void {
+  if (points.length === 0 || cssW <= 0 || cssH <= 0) return;
+  const palette = readPluginPalette();
+  const span = Math.max(0.001, viewEnd - viewStart);
+  const cStart = Math.max(0, clip.startTime || 0);
+  const sorted = [...points].sort((a, b) => a.relSec - b.relSec);
+
+  ctx.save();
+  ctx.strokeStyle = colorAlpha(palette.accent, 0.9);
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  sorted.forEach((pt, idx) => {
+    const x = ((cStart + pt.relSec - viewStart) / span) * cssW;
+    const y = clipGainDbToY(pt.gainDb, cssH);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  sorted.forEach((pt, idx) => {
+    const x = ((cStart + pt.relSec - viewStart) / span) * cssW;
+    if (x < -6 || x > cssW + 6) return;
+    const y = clipGainDbToY(pt.gainDb, cssH);
+    const isActive = activePointIndex === idx;
+    ctx.fillStyle = isActive ? palette.primary : palette.accent;
+    ctx.strokeStyle = palette.surface0;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(x, y, isActive ? 4.8 : 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  });
+  ctx.restore();
+}
