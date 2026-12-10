@@ -792,6 +792,280 @@ export function mountBatchTakesIntoLanes(
   return nextLanes;
 }
 
+/**
+ * Exports a spatial audio scene (`POST /api/editing/export/iamf`).
+ */
+export async function requestIamfExport(
+  songId: string,
+  scene: IamfExportSceneInput = {},
+  signal?: AbortSignal,
+): Promise<IamfExportResponse> {
+  const res = await api.fetch('/api/editing/export/iamf', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ songId, ...scene }),
+    ...(signal ? { signal } : {}),
+  });
+  const data = (await res.json().catch((err) => {
+    console.warn('[jobs] Failed to parse spatial export response JSON:', err);
+    return {};
+  })) as Partial<IamfExportResponse> & { error?: string };
+  if (!res.ok || !data.url) {
+    throw new Error(sanitizeUiError(data.error, 'Spatial Audio export failed'));
+  }
+  return data as IamfExportResponse;
+}
+
+/**
+ * Fetches the Provenance Certificate disclosure for a song (`GET /api/editing/dag/:songId/disclosure`).
+ */
+export async function fetchProvenanceDisclosure(
+  songId: string,
+  format: 'json',
+  options?: { branchId?: string; signal?: AbortSignal },
+): Promise<ProvenanceDisclosure>;
+export async function fetchProvenanceDisclosure(
+  songId: string,
+  format: 'xml',
+  options?: { branchId?: string; signal?: AbortSignal },
+): Promise<string>;
+export async function fetchProvenanceDisclosure(
+  songId: string,
+  format?: ProvenanceDisclosureFormat,
+  options?: { branchId?: string; signal?: AbortSignal },
+): Promise<ProvenanceDisclosure | string>;
+export async function fetchProvenanceDisclosure(
+  songId: string,
+  format: ProvenanceDisclosureFormat = 'json',
+  options?: { branchId?: string; signal?: AbortSignal },
+): Promise<ProvenanceDisclosure | string> {
+  const params = new URLSearchParams({ format });
+  if (options?.branchId?.trim()) {
+    params.set('branchId', options.branchId.trim());
+  }
+  const res = await api.fetch(
+    `/api/editing/dag/${encodeURIComponent(songId)}/disclosure?${params.toString()}`,
+    {
+      method: 'GET',
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch((parseErr) => {
+      console.warn('[jobs] Failed to parse provenance error JSON:', parseErr);
+      return {};
+    })) as { error?: string };
+    throw new Error(sanitizeUiError(err.error, 'Provenance certificate unavailable'));
+  }
+  if (format === 'xml') {
+    return res.text();
+  }
+  return (await res.json()) as ProvenanceDisclosure;
+}
+
+export function resolveCaptureStemId(
+  selectedTrackId: string,
+  tracks: DAWTrack[],
+  takes: Take[],
+): string | undefined {
+  const candidate = takes.find((take) => take.id === selectedTrackId);
+  const resolvedId = candidate ? source(candidate, tracks) : selectedTrackId;
+  if (!resolvedId || resolvedId === 'master' || resolvedId.startsWith('paste-')) {
+    return undefined;
+  }
+  const track = tracks.find((t) => t.id === resolvedId);
+  if (track && track.type !== 'stem') {
+    return undefined;
+  }
+  return resolvedId;
+}
+
+export function filterEditingParameters(
+  parameters: Record<string, unknown>,
+  editingParameters: Options['editing']['parameters'] | undefined,
+  task: Task,
+): Record<string, unknown> {
+  if (!editingParameters) return {};
+  return Object.fromEntries(
+    Object.entries(parameters).filter(
+      ([key]) => !key.startsWith('voice') && editingParameters[key]?.tasks?.includes(task),
+    ),
+  );
+}
+
+export function extractTakeVoiceSwapMeta(take: Pick<Take, 'provenance'>): {
+  isVoiceSwap: boolean;
+  spacePreset: SpacePreset | null;
+} {
+  const prov = take.provenance as Record<string, unknown> | undefined;
+  const params =
+    prov?.parameters && typeof prov.parameters === 'object'
+      ? (prov.parameters as Record<string, unknown>)
+      : undefined;
+  const resolved =
+    params?.resolved && typeof params.resolved === 'object'
+      ? (params.resolved as Record<string, unknown>)
+      : undefined;
+
+  const isVoiceSwap =
+    resolved?.remixMode === 'voice' ||
+    params?.remixMode === 'voice' ||
+    prov?.remixMode === 'voice';
+
+  const rawSpace = resolved?.space ?? params?.voiceSpace ?? prov?.voiceSpace;
+  const spacePreset: SpacePreset | null =
+    rawSpace === 'front' || rawSpace === 'wide' || rawSpace === 'close' ? rawSpace : null;
+
+  return { isVoiceSwap, spacePreset };
+}
+
+export function validateVoiceSwapSelection(
+  task: Task,
+  remixMode: RemixMode,
+  voiceParams: Pick<ReturnType<typeof resolveVoiceParams>, 'voiceId' | 'voiceMode'>,
+): string | null {
+  if (task !== 'remix' || remixMode !== 'voice') return null;
+  if (!voiceParams.voiceId) return 'Select a voice profile first';
+  if (voiceParams.voiceMode !== 'instant' && voiceParams.voiceMode !== 'trained') {
+    return 'Select an instant or trained voice mode';
+  }
+  return null;
+}
+
+export function normalizeExtractStemTarget(stemType: string | undefined): string {
+  const clean = (stemType ?? '').trim().toLowerCase();
+  return clean || 'all';
+}
+
+export function resolveExtractSeparatorMode(
+  parameters: Record<string, unknown>,
+  editing?: Options['editing'],
+): string {
+  if (typeof parameters.separatorMode === 'string' && parameters.separatorMode.trim()) {
+    return parameters.separatorMode.trim();
+  }
+  return editing?.separatorModes?.[0]?.id ?? 'pro-vocals';
+}
+
+export function resolveJobModelQuality(
+  task: Task,
+  qualityTierRaw: unknown,
+  selectedQuality: string,
+  allowedModes?: readonly string[],
+): string | undefined {
+  const tier = typeof qualityTierRaw === 'string' ? qualityTierRaw.trim().toLowerCase() : '';
+  const supportsFastModes = task === 'edit' || task === 'extend' || task === 'remix';
+  const tierMode =
+    tier === 'fast'
+      ? supportsFastModes
+        ? 'turbo'
+        : 'base'
+      : tier === 'balanced'
+        ? 'base'
+        : tier === 'master'
+          ? supportsFastModes
+            ? 'sft'
+            : 'base'
+          : undefined;
+  const preferred = tierMode ?? selectedQuality;
+  if (allowedModes && allowedModes.length > 0) {
+    if (preferred && allowedModes.includes(preferred)) return preferred;
+    if (selectedQuality && allowedModes.includes(selectedQuality)) return selectedQuality;
+    return allowedModes[0];
+  }
+  return preferred || undefined;
+}
+
+export function collectReturnedTakes(data: { take?: Take; takes?: Take[] }): Take[] {
+  const out: Take[] = [];
+  const seen = new Set<string>();
+  const add = (tk: Take | undefined) => {
+    if (!tk || typeof tk.id !== 'string' || !tk.id || seen.has(tk.id)) return;
+    seen.add(tk.id);
+    out.push(tk);
+  };
+  add(data.take);
+  if (Array.isArray(data.takes)) {
+    for (const tk of data.takes) add(tk);
+  }
+  return out;
+}
+
+export function hasUnmergedLocalAudioEdits(
+  st: Pick<DAWState, 'tracks' | 'sectionEdits' | 'duration'>,
+  mountedOverlayIds: readonly string[],
+): boolean {
+  const master = st.tracks.find((t) => t.id === 'master');
+  if (master && (master.clips.length > 0 || Boolean(master.originalUrl)) && isMasterClipsModified(master, st.duration)) {
+    return true;
+  }
+  if (st.sectionEdits.some((e) => isSectionEditMixerModified(e))) {
+    return true;
+  }
+  const overlaySet = new Set(mountedOverlayIds);
+  for (const track of st.tracks) {
+    if (track.id === 'master') continue;
+    if (track.mounted === false || track.muted || track.mixer?.muted) continue;
+    if (track.id.startsWith('paste-') && track.clips.length > 0) {
+      return true;
+    }
+    if (overlaySet.has(track.id)) {
+      const shifted = track.clips.some(
+        (c) => typeof c.origin === 'number' && Math.abs(c.startTime - c.origin) > 0.02,
+      );
+      if (shifted) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      (track.type === 'pianoroll' || track.type === 'sequencer' || track.type === 'strudel') &&
+      isTrackSynthModified(track)
+    ) {
+      return true;
+    }
+    if (track.type === 'sample' && !track.activeTakeId && track.clips.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function renderAndUploadLosslessFlac(
+  songId: string,
+  trackIds: string[],
+  duration: number,
+  filename: string,
+  purpose?: 'check' | 'render',
+  dry = true,
+): Promise<string> {
+  const renderedWav = await dawEngine.render(trackIds, duration, true, 0, { dry });
+  const ab = await renderedWav.arrayBuffer();
+  const parsed = parseWav(ab, { strict: false });
+  if (!parsed || parsed.totalFrames <= 0) {
+    throw new Error('Could not decode rendered track audio');
+  }
+  const chCount = Math.min(2, Math.max(1, parsed.channels));
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < chCount; c++) {
+    const arr = new Float32Array(parsed.totalFrames);
+    for (let i = 0; i < parsed.totalFrames; i++) {
+      arr[i] = parsed.readSample(i, c);
+    }
+    channels.push(arr);
+  }
+  const flac = await encodeFlacLossless(channels, parsed.sampleRate, 16);
+  const upload = await uploadWav(songId, flac.blob, filename, purpose);
+  const uploaded = await upload.json().catch((parseErr) => {
+    console.warn('[jobs] Failed to parse FLAC upload response JSON:', parseErr);
+    return null;
+  });
+  if (!upload.ok || !uploaded?.url) {
+    throw new Error(sanitizeUiError(uploaded?.error, 'Could not save reference audio'));
+  }
+  return String(uploaded.url);
+}
+
 export interface LyricsOptions {
   song: Song;
   readAddress?: string | null;
