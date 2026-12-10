@@ -251,71 +251,6 @@ const SelectorMiniWave: React.FC<{ clip: DAWClip; color: string }> = ({ clip, co
   );
 };
 
-export function useBackgroundRangeDrag(
-  totalDuration: number,
-  onClearActiveExtracted: () => void,
-) {
-  const setSelection = useDawStore((s) => s.setSelection);
-  const dragRef = useRef<{
-    originSec: number;
-    startClientX: number;
-    width: number;
-    rowDur: number;
-    moved: boolean;
-  } | null>(null);
-
-  return (e: React.PointerEvent<HTMLElement>) => {
-    if (e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (
-      target?.closest(
-        'button, input, a, .board-segment-hud, .waveform-selection, .board-clip-container, .stem-clip-waveform-container, .waveform-box, .board-embedded-horizon, .clip-sculpt-toolbar, .waveform-mode-toolbar, .board-overlay',
-      )
-    ) {
-      return;
-    }
-    const laneEl = e.currentTarget;
-    const rect = laneEl.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const safeDur = Math.max(totalDuration, 1);
-    const originRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const originSec = originRatio * safeDur;
-    dragRef.current = {
-      originSec,
-      startClientX: e.clientX,
-      width: rect.width,
-      rowDur: safeDur,
-      moved: false,
-    };
-    const onMove = (ev: PointerEvent) => {
-      const st = dragRef.current;
-      if (!st) return;
-      if (!st.moved && Math.abs(ev.clientX - st.startClientX) < 5) return;
-      st.moved = true;
-      const curRatio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, st.width)));
-      const curSec = curRatio * st.rowDur;
-      const start = Math.max(0, Math.min(st.originSec, curSec));
-      const end = Math.min(st.rowDur, Math.max(st.originSec, curSec));
-      if (end - start >= 0.25) {
-        onClearActiveExtracted();
-        setSelection({
-          start: Number(start.toFixed(2)),
-          end: Number(end.toFixed(2)),
-        });
-      }
-    };
-    const onUp = () => {
-      dragRef.current = null;
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-  };
-}
-
 export interface MasterDentsProps {
   variant: 'horizon' | 'stage';
   allExtractedTakes: readonly Take[];
@@ -2044,6 +1979,671 @@ export const AutomationControls: React.FC<AutomationControlsProps> = ({
         </div>
         {trailingAction}
       </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+   1-CLICK INLINE TAKE SWIPE-COMPING STRIP (Real Cached Mini-Waveforms, Zero Scroll)
+   ============================================================================ */
+
+const MAX_COMP_LANES_PER_PAGE = 3;
+const COMP_MINI_WAVE_BINS = 256;
+const takeBufferPeakCache = new WeakMap<AudioBuffer, BipolarPeaks>();
+
+function readBufferMiniPeaks(buf: AudioBuffer): BipolarPeaks {
+  const cached = takeBufferPeakCache.get(buf);
+  if (cached) return cached;
+  const computed = extractBipolarPeaksFromBuffer(buf, COMP_MINI_WAVE_BINS);
+  takeBufferPeakCache.set(buf, computed);
+  return computed;
+}
+
+interface TakeWaveSegment {
+  id: string;
+  url: string;
+  startTime: number;
+  duration: number;
+  offset: number;
+  buffer?: AudioBuffer;
+}
+
+function drawMiniWaveEnvelope(
+  ctx: CanvasRenderingContext2D,
+  peaks: BipolarPeaks,
+  x0: number,
+  drawW: number,
+  h: number,
+  startFrac: number,
+  endFrac: number,
+  fillStyle: string,
+  rmsFillStyle: string,
+  alpha: number,
+): void {
+  const totalBins = peaks.bins;
+  if (totalBins <= 0 || drawW <= 0 || h <= 0) return;
+  const startBin = Math.max(0, Math.floor(startFrac * totalBins));
+  const endBin = Math.min(totalBins, Math.ceil(endFrac * totalBins));
+  const visBins = Math.max(1, endBin - startBin);
+  const cols = Math.min(Math.max(2, Math.ceil(drawW)), visBins);
+  const midY = h * 0.5;
+  const halfH = Math.max(3, h * 0.43);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = fillStyle;
+  ctx.beginPath();
+  for (let c = 0; c < cols; c++) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * drawW;
+    const b0 = startBin + Math.floor((c * visBins) / cols);
+    const b1 = Math.max(b0 + 1, startBin + Math.floor(((c + 1) * visBins) / cols));
+    let mx = 0;
+    for (let b = b0; b < b1 && b < totalBins; b++) {
+      if (peaks.maxs[b] > mx) mx = peaks.maxs[b];
+    }
+    const y = midY - Math.min(1, mx) * halfH;
+    if (c === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  for (let c = cols - 1; c >= 0; c--) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * drawW;
+    const b0 = startBin + Math.floor((c * visBins) / cols);
+    const b1 = Math.max(b0 + 1, startBin + Math.floor(((c + 1) * visBins) / cols));
+    let mn = 0;
+    for (let b = b0; b < b1 && b < totalBins; b++) {
+      if (peaks.mins[b] < mn) mn = peaks.mins[b];
+    }
+    const y = midY - Math.max(-1, mn) * halfH;
+    ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = rmsFillStyle;
+  ctx.beginPath();
+  for (let c = 0; c < cols; c++) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * drawW;
+    const b0 = startBin + Math.floor((c * visBins) / cols);
+    const r = peaks.rms[Math.min(totalBins - 1, b0)] || 0;
+    const y = midY - Math.min(1, r) * halfH * 0.78;
+    if (c === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  for (let c = cols - 1; c >= 0; c--) {
+    const x = x0 + (c / Math.max(1, cols - 1)) * drawW;
+    const b0 = startBin + Math.floor((c * visBins) / cols);
+    const r = peaks.rms[Math.min(totalBins - 1, b0)] || 0;
+    const y = midY + Math.min(1, r) * halfH * 0.78;
+    ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+interface CachedMiniPeaks {
+  peaks: BipolarPeaks;
+  sliced: boolean;
+}
+
+const TakeMiniWave: React.FC<{
+  trackId: string;
+  segments: readonly TakeWaveSegment[];
+  compRanges: readonly CompRange[];
+  draft: { startSec: number; endSec: number } | null;
+  viewStart: number;
+  viewEnd: number;
+  laneColor: string;
+}> = ({ trackId, segments, compRanges, draft, viewStart, viewEnd, laneColor }) => {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const { width: cssW, height: cssH } = useSize(wrapRef);
+  const [peaksByKey, setPeaksByKey] = useState<Record<string, CachedMiniPeaks>>({});
+
+  const segSig = useMemo(
+    () =>
+      segments
+        .map((s) => `${s.id}|${s.url}|${s.offset.toFixed(2)}|${s.duration.toFixed(2)}`)
+        .join(';'),
+    [segments],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const nextSync: Record<string, CachedMiniPeaks> = {};
+    const pendingUrls: Array<{ key: string; seg: TakeWaveSegment }> = [];
+
+    for (const seg of segments) {
+      const key = `${seg.id}:${seg.url}:${seg.offset.toFixed(2)}:${seg.duration.toFixed(2)}`;
+      const resident = seg.buffer ?? dawEngine.getClipAudioBuffer(trackId, seg.id);
+      if (resident && resident.length > 0) {
+        nextSync[key] = { peaks: readBufferMiniPeaks(resident), sliced: false };
+        continue;
+      }
+      if (seg.url) {
+        const cached = readPeaks(seg.url, COMP_MINI_WAVE_BINS, seg.offset, seg.duration);
+        if (cached) {
+          nextSync[key] = { peaks: cached, sliced: true };
+        } else {
+          pendingUrls.push({ key, seg });
+        }
+      }
+    }
+
+    if (Object.keys(nextSync).length > 0) {
+      setPeaksByKey((prev) => ({ ...prev, ...nextSync }));
+    }
+
+    for (const { key, seg } of pendingUrls) {
+      void extractBipolarPeaksFromUrl(seg.url, COMP_MINI_WAVE_BINS, seg.offset, seg.duration, 'low')
+        .then((peaks) => {
+          if (cancelled || !peaks || peaks.bins <= 0) return;
+          setPeaksByKey((prev) =>
+            prev[key]?.peaks === peaks ? prev : { ...prev, [key]: { peaks, sliced: true } },
+          );
+        })
+        .catch((err) => {
+          console.warn('[board/overlays] take mini-wave peak load failed', err);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [trackId, segSig, segments]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || cssW <= 0 || cssH <= 0) return;
+
+    const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const palette = readPluginPalette();
+    const span = Math.max(0.01, viewEnd - viewStart);
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    ctx.strokeStyle = colorAlpha(palette.ink, 0.08);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, cssH * 0.5);
+    ctx.lineTo(cssW, cssH * 0.5);
+    ctx.stroke();
+
+    const paintAllSegments = (fill: string, rmsFill: string, alpha: number) => {
+      for (const seg of segments) {
+        const sStart = Math.max(0, seg.startTime);
+        const sDur = Math.max(0.01, seg.duration);
+        const sEnd = sStart + sDur;
+        if (sEnd <= viewStart || sStart >= viewEnd) continue;
+
+        const key = `${seg.id}:${seg.url}:${seg.offset.toFixed(2)}:${seg.duration.toFixed(2)}`;
+        let entry: CachedMiniPeaks | null = peaksByKey[key] ?? null;
+        if (!entry) {
+          const resident = seg.buffer ?? dawEngine.getClipAudioBuffer(trackId, seg.id);
+          if (resident && resident.length > 0) {
+            entry = { peaks: readBufferMiniPeaks(resident), sliced: false };
+          } else if (seg.url) {
+            const syncPeaks = readPeaks(seg.url, COMP_MINI_WAVE_BINS, seg.offset, seg.duration);
+            if (syncPeaks) entry = { peaks: syncPeaks, sliced: true };
+          }
+        }
+
+        const rawX0 = ((sStart - viewStart) / span) * cssW;
+        const rawX1 = ((sEnd - viewStart) / span) * cssW;
+        const x0 = Math.max(0, rawX0);
+        const x1 = Math.min(cssW, rawX1);
+        const drawW = x1 - x0;
+        if (drawW < 1) continue;
+
+        if (!entry || entry.peaks.bins <= 0) {
+          ctx.save();
+          ctx.globalAlpha = alpha * 0.45;
+          ctx.fillStyle = fill;
+          ctx.fillRect(x0, cssH * 0.5 - 1.5, drawW, 3);
+          ctx.restore();
+          continue;
+        }
+
+        const visStartInSeg = Math.max(0, viewStart - sStart);
+        const visEndInSeg = Math.min(sDur, viewEnd - sStart);
+        const baseDur = entry.sliced ? sDur : Math.max(0.01, entry.peaks.duration || sDur);
+        const baseOffset = entry.sliced ? 0 : Math.max(0, seg.offset || 0);
+        const startFrac = Math.max(0, Math.min(0.999, (baseOffset + visStartInSeg) / baseDur));
+        const endFrac = Math.max(
+          startFrac + 0.0005,
+          Math.min(1, (baseOffset + visEndInSeg) / baseDur),
+        );
+        drawMiniWaveEnvelope(ctx, entry.peaks, x0, drawW, cssH, startFrac, endFrac, fill, rmsFill, alpha);
+      }
+    };
+
+    paintAllSegments(laneColor, colorAlpha(palette.inkDim, 0.45), 0.3);
+
+    for (const r of compRanges) {
+      if (r.end <= viewStart || r.start >= viewEnd) continue;
+      const rx0 = Math.max(0, ((r.start - viewStart) / span) * cssW);
+      const rx1 = Math.min(cssW, ((r.end - viewStart) / span) * cssW);
+      if (rx1 - rx0 < 1) continue;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(rx0, 0, rx1 - rx0, cssH);
+      ctx.clip();
+      paintAllSegments(laneColor, colorAlpha(palette.ink, 0.85), 0.94);
+      ctx.restore();
+    }
+
+    if (draft && draft.endSec > draft.startSec) {
+      const dx0 = Math.max(0, ((draft.startSec - viewStart) / span) * cssW);
+      const dx1 = Math.min(cssW, ((draft.endSec - viewStart) / span) * cssW);
+      if (dx1 - dx0 >= 1) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(dx0, 0, dx1 - dx0, cssH);
+        ctx.clip();
+        paintAllSegments(palette.amber, colorAlpha(palette.ink, 0.9), 0.96);
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }, [trackId, segments, peaksByKey, compRanges, draft, viewStart, viewEnd, laneColor, cssW, cssH]);
+
+  return (
+    <div ref={wrapRef} className="c1-comp-wave-wrap" aria-hidden="true">
+      <canvas ref={canvasRef} className="c1-comp-wave-canvas" />
+    </div>
+  );
+};
+
+export interface TakeCompStripProps {
+  track: DAWTrack;
+  layerTakes: readonly Take[];
+  totalDuration: number;
+  viewStart: number;
+  viewEnd: number;
+  laneColor: string;
+}
+
+export const TakeCompStrip: React.FC<TakeCompStripProps> = ({
+  track,
+  layerTakes,
+  totalDuration,
+  viewStart,
+  viewEnd,
+  laneColor,
+}) => {
+  const bpm = useDawStore((s) => s.bpm);
+  const timeSignature = useDawStore((s) => s.timeSignature);
+  const snapToGrid = useDawStore((s) => s.snapToGrid);
+  const gridSnap = useDawStore((s) => s.gridSnap);
+  const promoteTakeLaneCompRange = useDawStore((s) => s.promoteTakeLaneCompRange);
+
+  const [page, setPage] = useState(0);
+  const [swipeDraft, setSwipeDraft] = useState<{
+    laneId: string;
+    startSec: number;
+    endSec: number;
+  } | null>(null);
+
+  const safeDur = Math.max(totalDuration, 1);
+  const span = Math.max(0.01, viewEnd - viewStart);
+
+  const resolvedLanes = useMemo<TakeLane[]>(() => {
+    if (track.takeLanes && track.takeLanes.length > 0) {
+      return track.takeLanes;
+    }
+    if (layerTakes.length > 0) {
+      const orgUrl =
+        track.originalUrl ||
+        track.clips.find((c) => !c.takeLaneId)?.url ||
+        track.clips[0]?.url ||
+        '';
+      const orgLaneId = `vtake-org-${track.id}`;
+      const isOriginalActive =
+        !track.activeVersionTakeId ||
+        track.activeVersionTakeId === 'ORG' ||
+        track.activeVersionTakeId === 'MST';
+      const orgBaseClips: Array<Omit<DAWClip, 'buffer'>> =
+        track.clips.length > 0 && isOriginalActive
+          ? track.clips.map(({ buffer: _buf, ...rest }) => ({ ...rest, takeLaneId: orgLaneId }))
+          : orgUrl
+            ? [
+                {
+                  id: `clip-org-${track.id}`,
+                  name: track.name,
+                  url: orgUrl,
+                  startTime: 0,
+                  duration: safeDur,
+                  offset: 0,
+                  takeLaneId: orgLaneId,
+                },
+              ]
+            : [];
+      return [
+        {
+          id: orgLaneId,
+          name: 'Orig · Live Take',
+          clipIds: orgBaseClips.map((c) => c.id),
+          compRanges: isOriginalActive ? [{ start: 0, end: safeDur }] : [],
+          ...(orgUrl ? { sourceUrl: orgUrl } : {}),
+          ...(orgBaseClips.length > 0 ? { sourceClips: orgBaseClips } : {}),
+        },
+        ...layerTakes.map((tk, idx) => {
+          const laneId = `vtake-${tk.id}`;
+          const r = interval(tk, safeDur);
+          const p = preview(tk);
+          const start = Math.max(0, r.start);
+          const dur = Math.max(0.1, r.end - r.start);
+          const srcClip: Omit<DAWClip, 'buffer'> | null = tk.url
+            ? {
+                id: tk.id,
+                name: `Take #${tk.take_number}`,
+                url: tk.url,
+                startTime: start,
+                duration: dur,
+                offset: p.start,
+                takeLaneId: laneId,
+              }
+            : null;
+          return {
+            id: laneId,
+            name: `T${idx + 1} · ${taskLabel(tk.task)}`,
+            clipIds: [tk.id],
+            compRanges: track.activeVersionTakeId === tk.id ? [{ start, end: start + dur }] : [],
+            ...(tk.url ? { sourceUrl: tk.url } : {}),
+            ...(srcClip ? { sourceClips: [srcClip] } : {}),
+          };
+        }),
+      ];
+    }
+    return [];
+  }, [
+    track.takeLanes,
+    track.id,
+    track.name,
+    track.originalUrl,
+    track.clips,
+    track.activeVersionTakeId,
+    layerTakes,
+    safeDur,
+  ]);
+
+  const { segmentsByLaneId, sourceUrls } = useMemo(() => {
+    const segMap: Record<string, TakeWaveSegment[]> = {};
+    const urls: Record<string, string> = {};
+    const clipsById = new Map(track.clips.map((c) => [c.id, c]));
+    const bufferByUrl = new Map<string, AudioBuffer>();
+    for (const c of track.clips) {
+      const resident = c.buffer ?? dawEngine.getClipAudioBuffer(track.id, c.id);
+      if (resident && resident.length > 0 && c.url && !bufferByUrl.has(c.url)) {
+        bufferByUrl.set(c.url, resident);
+      }
+    }
+
+    for (const lane of resolvedLanes) {
+      const segs: TakeWaveSegment[] = [];
+      if (lane.sourceClips && lane.sourceClips.length > 0) {
+        for (const sc of lane.sourceClips) {
+          const live = clipsById.get(sc.id);
+          const url = sc.url || live?.url || lane.sourceUrl || '';
+          segs.push({
+            id: sc.id,
+            url,
+            startTime: sc.startTime || 0,
+            duration: Math.max(0.01, sc.duration || safeDur),
+            offset: sc.offset || 0,
+            buffer: live?.buffer ?? (url ? bufferByUrl.get(url) : undefined),
+          });
+          if (!urls[lane.id] && url) urls[lane.id] = url;
+        }
+      } else {
+        const laneClips = track.clips.filter(
+          (c) => c.takeLaneId === lane.id || lane.clipIds.includes(c.id),
+        );
+        if (laneClips.length > 0) {
+          for (const lc of laneClips) {
+            segs.push({
+              id: lc.id,
+              url: lc.url || lane.sourceUrl || '',
+              startTime: lc.startTime || 0,
+              duration: Math.max(0.01, lc.duration || safeDur),
+              offset: lc.offset || 0,
+              buffer: lc.buffer,
+            });
+            if (!urls[lane.id] && lc.url) urls[lane.id] = lc.url;
+          }
+        } else if (lane.sourceUrl) {
+          segs.push({
+            id: lane.clipIds[0] || lane.id,
+            url: lane.sourceUrl,
+            startTime: 0,
+            duration: safeDur,
+            offset: 0,
+          });
+          urls[lane.id] = lane.sourceUrl;
+        }
+      }
+
+      if (!urls[lane.id] && lane.sourceUrl) {
+        urls[lane.id] = lane.sourceUrl;
+      }
+      segMap[lane.id] = segs;
+    }
+
+    return { segmentsByLaneId: segMap, sourceUrls: urls };
+  }, [resolvedLanes, track.clips, track.id, safeDur]);
+
+  if (resolvedLanes.length === 0) return null;
+
+  const totalPages = Math.max(1, Math.ceil(resolvedLanes.length / MAX_COMP_LANES_PER_PAGE));
+  const effectivePage = Math.min(page, totalPages - 1);
+  const visibleLanes = resolvedLanes.slice(
+    effectivePage * MAX_COMP_LANES_PER_PAGE,
+    (effectivePage + 1) * MAX_COMP_LANES_PER_PAGE,
+  );
+
+  const laneNaturalSpan = (lane: TakeLane): CompRange => {
+    const segs = segmentsByLaneId[lane.id] ?? [];
+    if (segs.length === 0) return { start: 0, end: safeDur };
+    const start = Math.max(0, Math.min(...segs.map((s) => s.startTime)));
+    const end = Math.min(safeDur, Math.max(...segs.map((s) => s.startTime + s.duration)));
+    return end > start + 0.05 ? { start, end } : { start: 0, end: safeDur };
+  };
+
+  const commitCompRange = (lane: TakeLane, range: CompRange) => {
+    promoteTakeLaneCompRange(track.id, lane.id, range, {
+      lanes: resolvedLanes,
+      sourceUrls,
+    });
+  };
+
+  const handleStartSwipe = (
+    e: React.PointerEvent<HTMLDivElement>,
+    lane: TakeLane,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const el = e.currentTarget;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+
+    const clientToSec = (clientX: number) => {
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const raw = Math.max(0, Math.min(safeDur, viewStart + ratio * span));
+      return snapToGrid
+        ? snapSeconds(raw, bpm, gridSnap, { enabled: true, timeSignature })
+        : Number(raw.toFixed(2));
+    };
+
+    const originSec = clientToSec(e.clientX);
+    let moved = false;
+    let curStart = originSec;
+    let curEnd = originSec;
+
+    const onMove = (ev: PointerEvent) => {
+      const sec = clientToSec(ev.clientX);
+      if (!moved && Math.abs(ev.clientX - e.clientX) < 4) return;
+      moved = true;
+      curStart = Math.min(originSec, sec);
+      curEnd = Math.max(originSec, sec);
+      if (curEnd > curStart + 0.05) {
+        setSwipeDraft({ laneId: lane.id, startSec: curStart, endSec: curEnd });
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      setSwipeDraft(null);
+      if (moved && curEnd > curStart + 0.05) {
+        commitCompRange(lane, { start: curStart, end: curEnd });
+        toast.success(
+          `Comped ${lane.name} (${formatTimecode(curStart, false)}–${formatTimecode(curEnd, false)})`,
+        );
+      } else {
+        const full = laneNaturalSpan(lane);
+        commitCompRange(lane, full);
+        toast.success(`Active take: ${lane.name}`);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  return (
+    <div
+      className="c1-comp-drawer"
+      aria-label={`${track.name} take comping lanes`}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {visibleLanes.map((lane) => {
+        const hasComp = lane.compRanges.length > 0;
+        const laneDraft = swipeDraft?.laneId === lane.id ? swipeDraft : null;
+        const laneSegments = segmentsByLaneId[lane.id] ?? [];
+        return (
+          <div key={lane.id} className={`c1-comp-row ${hasComp ? 'is-active' : ''}`}>
+            <div className="c1-comp-hdr">
+              <span className="c1-comp-name" title={lane.name}>
+                {hasComp && <span className="c1-comp-active-dot" aria-hidden="true" />}
+                {lane.name}
+              </span>
+              <Tooltip
+                title={`Promote ${lane.name}`}
+                description="Use this full take across the arrangement"
+              >
+                <button
+                  type="button"
+                  className={`c1-btn c1-btn-xs ${hasComp ? 'c1-btn-green' : ''}`}
+                  aria-label={`Promote full ${lane.name}`}
+                  aria-pressed={hasComp}
+                  onClick={() => {
+                    commitCompRange(lane, laneNaturalSpan(lane));
+                  }}
+                >
+                  {hasComp
+                    ? lane.compRanges.length > 1
+                      ? `${lane.compRanges.length} COMP`
+                      : 'ACTIVE'
+                    : 'USE'}
+                </button>
+              </Tooltip>
+            </div>
+
+            <div
+              className="c1-comp-strip"
+              role="region"
+              aria-label={`Swipe across ${lane.name} to comp`}
+              onPointerDown={(e) => handleStartSwipe(e, lane)}
+            >
+              <TakeMiniWave
+                trackId={track.id}
+                segments={laneSegments}
+                compRanges={lane.compRanges}
+                draft={laneDraft}
+                viewStart={viewStart}
+                viewEnd={viewEnd}
+                laneColor={laneColor}
+              />
+              {lane.compRanges.map((r, rIdx) => {
+                const leftPct = Math.max(0, Math.min(100, ((r.start - viewStart) / span) * 100));
+                const rightPct = Math.max(0, Math.min(100, ((r.end - viewStart) / span) * 100));
+                const widthPct = Math.max(0, rightPct - leftPct);
+                if (widthPct <= 0.2) return null;
+                return (
+                  <div
+                    key={`${lane.id}-comp-${rIdx}`}
+                    className="c1-comp-range-active"
+                    style={{
+                      left: `${leftPct}%`,
+                      width: `${widthPct}%`,
+                      '--lane-color': laneColor,
+                    } as React.CSSProperties}
+                  >
+                    <span className="c1-comp-xfade is-left" aria-hidden="true" />
+                    <span className="c1-comp-xfade is-right" aria-hidden="true" />
+                  </div>
+                );
+              })}
+              {laneDraft && (
+                <div
+                  className="c1-comp-range-draft"
+                  style={{
+                    left: `${Math.max(0, Math.min(100, ((laneDraft.startSec - viewStart) / span) * 100))}%`,
+                    width: `${Math.max(0.5, Math.min(100, ((laneDraft.endSec - laneDraft.startSec) / span) * 100))}%`,
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        );
+      })}
+
+      {totalPages > 1 && (
+        <div className="c1-comp-pager">
+          <span className="c1-comp-pager-hint">Drag across any take lane to swipe-comp phrases</span>
+          <div className="c1-bank-pager">
+            <Tooltip title="Previous Takes" description="Show previous takes">
+              <button
+                type="button"
+                className="c1-btn c1-btn-xs"
+                disabled={effectivePage <= 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                aria-label="Previous takes page"
+              >
+                <ChevronLeft size={10} />
+              </button>
+            </Tooltip>
+            <span className="c1-bank-label">
+              {effectivePage + 1}/{totalPages}
+            </span>
+            <Tooltip title="Next Takes" description="Show next takes">
+              <button
+                type="button"
+                className="c1-btn c1-btn-xs"
+                disabled={effectivePage >= totalPages - 1}
+                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                aria-label="Next takes page"
+              >
+                <ChevronRight size={10} />
+              </button>
+            </Tooltip>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
