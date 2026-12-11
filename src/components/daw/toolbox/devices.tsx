@@ -1071,40 +1071,55 @@ export const PluginShelfBrowser: React.FC<PluginShelfBrowserProps> = ({
 const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   track,
   device,
+  midiLearnMode = false,
   onUpdateDevice,
   onUpdateParams,
+  onOpenStage,
 }) => {
-  const [shelf, setShelf] = useState<PluginManifest[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [category, setCategory] = useState<string>('all');
-  const [page, setPage] = useState(0);
+  const [shelfCount, setShelfCount] = useState<number>(0);
   const [activeManifest, setActiveManifest] = useState<PluginManifest | null>(null);
-  const [latencySamples, setLatencySamples] = useState<number>(0);
   const [loadingPluginId, setLoadingPluginId] = useState<string | null>(null);
+  const [paramPage, setParamPage] = useState(0);
+  const [splitSection, setSplitSection] = useState<'xover' | 'low' | 'mid' | 'high'>('xover');
+  const [phaseLockedMs, setPhaseLockedMs] = useState<number | null>(null);
+  const [presetBusy, setPresetBusy] = useState(false);
+  const [assetBusy, setAssetBusy] = useState(false);
+  const [hasSavedPreset, setHasSavedPreset] = useState(false);
+  const [useWebviewUi, setUseWebviewUi] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
+  );
   const uiCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const webviewHostRef = useRef<HTMLDivElement | null>(null);
+  const webviewBridgeRef = useRef<PluginWebviewBridge | null>(null);
+  const ampModelInputRef = useRef<HTMLInputElement | null>(null);
+  const cabIrInputRef = useRef<HTMLInputElement | null>(null);
+  const refCurveInputRef = useRef<HTMLInputElement | null>(null);
+  const orbitPathInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 640px)');
+    const sync = () => setIsCompactViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    fetchPluginShelf('/dsp/shelf.json')
+    fetchPluginShelf()
       .then((list) => {
         if (cancelled) return;
-        setShelf(list);
+        setShelfCount(list.length);
         if (device.pluginId) {
           const existingInst = wclapHost.getInstance(device.id);
           const found = existingInst?.manifest ?? list.find((p) => p.id === device.pluginId) ?? null;
           setActiveManifest(found);
-          setLatencySamples(existingInst?.latencySamples ?? 0);
         }
-        setError(null);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Could not load plugin catalog');
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        console.warn('[devices] plugin shelf prefetch failed:', err);
       });
     return () => {
       cancelled = true;
@@ -1112,40 +1127,113 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   }, [device.id, device.pluginId]);
 
   useEffect(() => {
-    const canvas = uiCanvasRef.current;
-    if (!activeManifest || !canvas) return;
-    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-    return wclapHost.mountUiCanvas(device.id, canvas, dpr);
-  }, [activeManifest, device.id]);
+    setParamPage(0);
+  }, [activeManifest?.id, device.id]);
 
-  const categories = useMemo(() => {
-    const set = new Set<string>(['all']);
-    for (const p of shelf) set.add(p.category);
-    return Array.from(set);
-  }, [shelf]);
+  useEffect(() => {
+    if (!activeManifest) {
+      setHasSavedPreset(false);
+      return;
+    }
+    setHasSavedPreset(Boolean(device.stateBase64 || readSavedPluginPreset(activeManifest.id)));
+  }, [activeManifest, device]);
 
-  const filtered = useMemo(
-    () => (category === 'all' ? shelf : shelf.filter((p) => p.category === category)),
-    [shelf, category],
+  const hasCustomWebview = Boolean(
+    activeManifest &&
+    (activeManifest.uiMode === 'webview' || activeManifest.webviewHtml || activeManifest.uiUrl),
   );
 
-  const perPage = 6;
-  const pageCount = Math.max(1, Math.ceil(filtered.length / perPage));
-  const safePage = Math.max(0, Math.min(page, pageCount - 1));
-  const visiblePlugins = filtered.slice(safePage * perPage, (safePage + 1) * perPage);
+  useEffect(() => {
+    setUseWebviewUi(Boolean(activeManifest?.uiMode === 'webview' && (activeManifest.webviewHtml || activeManifest.uiUrl)));
+  }, [activeManifest?.id, activeManifest?.uiMode, activeManifest?.webviewHtml, activeManifest?.uiUrl]);
+
+  useEffect(() => {
+    if (!activeManifest) return;
+    if (useWebviewUi && hasCustomWebview && webviewHostRef.current) {
+      const initParams: Record<string, number> = {};
+      for (const spec of activeManifest.params) {
+        if (spec.readonly) continue;
+        const k = spec.key ?? String(spec.id);
+        initParams[k] = numParam(device.params, k, spec.defaultValue ?? spec.default ?? spec.min);
+      }
+      const bridge = mountPluginWebview({
+        container: webviewHostRef.current,
+        instanceId: device.id,
+        title: activeManifest.name,
+        html: activeManifest.webviewHtml,
+        url: activeManifest.uiUrl,
+        initialParams: initParams,
+        width: 380,
+        height: 86,
+        onParamChange: (paramKey, value) => {
+          wclapHost.setParam(device.id, paramKey, value);
+          onUpdateParams({ [paramKey]: value });
+        },
+      });
+      webviewBridgeRef.current = bridge;
+      const unsub = wclapHost.subscribeInstanceTelemetry(device.id, (snap) => {
+        bridge.postTelemetry({
+          inPeak: snap.inPeak,
+          outPeak: snap.outPeak,
+          grDb: snap.grDb,
+          bypassed: Boolean(device.bypassed),
+        });
+      });
+      return () => {
+        unsub();
+        bridge.dispose();
+        webviewBridgeRef.current = null;
+      };
+    }
+    const canvas = uiCanvasRef.current;
+    if (!canvas) return;
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    return wclapHost.mountUiCanvas(device.id, canvas, dpr);
+  }, [activeManifest, device.id, useWebviewUi, hasCustomWebview]);
+
+  const formatSteppedLabel = (rawLabel: string, allLabels?: string[]): { short: string; full: string } => {
+    const clean = sanitizePluginCopy(rawLabel);
+    if (clean === '3D Dome' || rawLabel.toUpperCase().startsWith('HOA')) {
+      return { short: '3D Dome', full: '3D Dome' };
+    }
+    const parts = clean.split(' ').filter(Boolean);
+    if (parts.length <= 1) return { short: clean, full: clean };
+    const first = parts[0];
+    const hasCollision =
+      Array.isArray(allLabels) &&
+      allLabels.filter((l) => sanitizePluginCopy(l).split(' ')[0] === first).length > 1;
+    if (hasCollision) {
+      const rest = parts.slice(1).join(' ');
+      return { short: rest || clean, full: clean };
+    }
+    if ((allLabels?.length ?? 0) <= 2 && clean.length <= 10) {
+      return { short: clean, full: clean };
+    }
+    return { short: first, full: clean };
+  };
+
+  const formatPluginParamValue = (p: PluginParamSpec, v: number): string => {
+    if (p.unit === 'Hz' && v >= 1000) {
+      return `${(v / 1000).toFixed(v >= 10000 ? 1 : 2)} kHz`;
+    }
+    const isIntStep = typeof p.step === 'number' && p.step >= 1 && Number.isInteger(p.step);
+    const numStr = isIntStep ? String(Math.round(v)) : v.toFixed(2);
+    return `${numStr}${p.unit ? ` ${p.unit}` : ''}`;
+  };
 
   const handleLoadPlugin = async (manifest: PluginManifest) => {
     setLoadingPluginId(manifest.id);
     try {
-      await dawEngine.init().catch(() => {});
+      await dawEngine.init().catch((err) => console.warn('[devices] plugin load engine init failed:', err));
       const inst = await wclapHost.instantiate(manifest, track.id, device.id);
       const nextParams: Record<string, number> = {};
       for (const p of inst.manifest.params) {
+        if (p.readonly) continue;
         const key = p.key ?? String(p.id);
         nextParams[key] = inst.params.get(key) ?? p.defaultValue ?? p.default ?? p.min;
       }
       setActiveManifest(inst.manifest);
-      setLatencySamples(inst.latencySamples);
+      setParamPage(0);
       onUpdateDevice({
         pluginId: inst.manifest.id,
         name: inst.manifest.name,
@@ -1153,64 +1241,633 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
         bypassed: false,
         params: nextParams,
       });
-      toast.success(
-        inst.latencySamples > 0
-          ? `Loaded ${inst.manifest.name} (${inst.latencySamples} smp PDC)`
-          : `Loaded ${inst.manifest.name}`,
-      );
+      toast.success(`Loaded ${inst.manifest.name}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to instantiate plugin');
+      toast.error(sanitizeUiError(err, 'Failed to load plugin'));
     } finally {
       setLoadingPluginId(null);
     }
   };
 
-  const handleUploadWclap = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const handleSavePreset = async () => {
+    if (!activeManifest || presetBusy) return;
+    setPresetBusy(true);
     try {
-      const localManifest = await inspectLocalWclapFile(file);
-      await handleLoadPlugin(localManifest);
+      const stateBase64 = await wclapHost.saveStateBase64(device.id);
+      if (!stateBase64) {
+        toast.info('Start playback once to capture a plugin preset');
+        return;
+      }
+      writeSavedPluginPreset(activeManifest.id, stateBase64);
+      onUpdateDevice({ stateBase64, preset: `${activeManifest.name} User` });
+      setHasSavedPreset(true);
+      toast.success(`Saved ${activeManifest.name} preset`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Invalid .wclap WASM binary');
+      toast.error(sanitizeUiError(err, 'Could not save plugin preset'));
+    } finally {
+      setPresetBusy(false);
     }
   };
 
+  const handleRestorePreset = async () => {
+    if (!activeManifest || presetBusy) return;
+    const saved = readSavedPluginPreset(activeManifest.id) || device.stateBase64;
+    if (!saved) {
+      toast.info('Save a preset first before restoring');
+      return;
+    }
+    setPresetBusy(true);
+    try {
+      const restored = await wclapHost.loadStateBase64(device.id, saved);
+      if (!restored) {
+        toast.error('Could not restore saved preset');
+        return;
+      }
+      onUpdateDevice({ stateBase64: saved });
+      onUpdateParams(restored);
+      toast.success(`Restored ${activeManifest.name} preset`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not restore preset'));
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const handleLoadAmpModel = async (file: File) => {
+    if (!activeManifest || assetBusy) return;
+    setAssetBusy(true);
+    try {
+      const content = file.name.toLowerCase().endsWith('.json') || file.name.toLowerCase().endsWith('.nam')
+        ? await file.text()
+        : new Uint8Array(await file.arrayBuffer());
+      const nextState = await wclapHost.loadNamCapture(device.id, content);
+      if (nextState) {
+        writeSavedPluginPreset(activeManifest.id, nextState);
+        onUpdateDevice({ stateBase64: nextState, preset: file.name.slice(0, 18) });
+        setHasSavedPreset(true);
+      }
+      wclapHost.setParam(device.id, 'model', 3);
+      onUpdateParams({ model: 3 });
+      toast.success(`Loaded Amp Model: ${file.name}`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not load amp model file'));
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
+  const handleLoadCabIrFile = async (file: File) => {
+    if (!activeManifest || assetBusy) return;
+    setAssetBusy(true);
+    try {
+      const decoded = await decodeAudioFile(file);
+      const ch0 = decoded.getChannelData(0);
+      const maxTaps = Math.min(ch0.length, 4096);
+      const taps = new Float32Array(maxTaps);
+      taps.set(ch0.subarray(0, maxTaps));
+      const nextState = await wclapHost.loadCabIr(device.id, taps);
+      if (nextState) {
+        writeSavedPluginPreset(activeManifest.id, nextState);
+        onUpdateDevice({ stateBase64: nextState });
+        setHasSavedPreset(true);
+      }
+      toast.success(`Loaded Cab Tone: ${file.name}`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not decode cabinet impulse file'));
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
+  const handleCaptureLiveReferenceCurve = async () => {
+    if (!activeManifest || assetBusy) return;
+    setAssetBusy(true);
+    try {
+      const liveErb = dspHost.getTrackErbMasking(track.id);
+      const curve = new Float32Array(ERB_CENTER_HZ.length);
+      if (liveErb && liveErb.length >= ERB_CENTER_HZ.length) {
+        curve.set(liveErb.subarray(0, ERB_CENTER_HZ.length));
+      } else {
+        // Pink-tilted neutral studio reference target if playback is stopped
+        for (let i = 0; i < ERB_CENTER_HZ.length; i++) {
+          curve[i] = Number((-14 - (i / Math.max(1, ERB_CENTER_HZ.length - 1)) * 12).toFixed(2));
+        }
+      }
+      const nextState = await wclapHost.setBalanceReferenceCurve(device.id, curve);
+      if (nextState) {
+        writeSavedPluginPreset(activeManifest.id, nextState);
+        onUpdateDevice({ stateBase64: nextState });
+        setHasSavedPreset(true);
+      }
+      toast.success('Captured Reference Curve into Balance');
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not capture reference curve'));
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
+  const handleLoadReferenceCurveFile = async (file: File) => {
+    if (!activeManifest || assetBusy) return;
+    setAssetBusy(true);
+    try {
+      const decoded = await decodeAudioFile(file);
+      const left = decoded.getChannelData(0);
+      const right = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : left;
+      const metrics = analyzeReferenceMetrics(left, right, decoded.sampleRate || 48000);
+      // Resample 31-band LTAS onto the 32 ERB center frequencies
+      const erbCurve = new Float32Array(ERB_CENTER_HZ.length);
+      for (let i = 0; i < ERB_CENTER_HZ.length; i++) {
+        const hz = ERB_CENTER_HZ[i];
+        let bestIdx = 0;
+        let bestDiff = Infinity;
+        for (let j = 0; j < LTAS_31_CENTERS_HZ.length; j++) {
+          const d = Math.abs(Math.log2(hz / LTAS_31_CENTERS_HZ[j]));
+          if (d < bestDiff) {
+            bestDiff = d;
+            bestIdx = j;
+          }
+        }
+        erbCurve[i] = metrics.ltas31Db[bestIdx] ?? -24;
+      }
+      const nextState = await wclapHost.setBalanceReferenceCurve(device.id, erbCurve);
+      if (nextState) {
+        writeSavedPluginPreset(activeManifest.id, nextState);
+        onUpdateDevice({ stateBase64: nextState, preset: `REF ${file.name.slice(0, 14)}` });
+        setHasSavedPreset(true);
+      }
+      toast.success(`Loaded Reference Curve from ${file.name}`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not analyze reference audio'));
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
+  const applyOrbitPreset = async (preset: 'orbit' | 'figure8' | 'arc') => {
+    if (!activeManifest || assetBusy) return;
+    setAssetBusy(true);
+    try {
+      const keyframes: OrbitTrajectoryKeyframe[] =
+        preset === 'orbit'
+          ? [
+            { timeSec: 0, azimuthDeg: 0, elevationDeg: 10, distance: 1.0 },
+            { timeSec: 2, azimuthDeg: 90, elevationDeg: 22, distance: 1.15 },
+            { timeSec: 4, azimuthDeg: 180, elevationDeg: 14, distance: 1.35 },
+            { timeSec: 6, azimuthDeg: -90, elevationDeg: 22, distance: 1.15 },
+            { timeSec: 8, azimuthDeg: 0, elevationDeg: 10, distance: 1.0 },
+          ]
+          : preset === 'figure8'
+            ? [
+              { timeSec: 0, azimuthDeg: -55, elevationDeg: 15, distance: 1.0 },
+              { timeSec: 2, azimuthDeg: 55, elevationDeg: 30, distance: 1.4 },
+              { timeSec: 4, azimuthDeg: 55, elevationDeg: -5, distance: 1.0 },
+              { timeSec: 6, azimuthDeg: -55, elevationDeg: 25, distance: 1.35 },
+              { timeSec: 8, azimuthDeg: -55, elevationDeg: 15, distance: 1.0 },
+            ]
+            : [
+              { timeSec: 0, azimuthDeg: -65, elevationDeg: 8, distance: 0.9 },
+              { timeSec: 4, azimuthDeg: 65, elevationDeg: 18, distance: 0.9 },
+              { timeSec: 8, azimuthDeg: -65, elevationDeg: 8, distance: 0.9 },
+            ];
+      const nextState = await wclapHost.setOrbitKeyframes(device.id, keyframes);
+      if (nextState) {
+        writeSavedPluginPreset(activeManifest.id, nextState);
+        onUpdateDevice({ stateBase64: nextState });
+        setHasSavedPreset(true);
+      }
+      toast.success(`Loaded ${preset === 'figure8' ? 'Figure-8' : preset === 'arc' ? 'Front Arc' : '3D Orbit'} path`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not load orbit path'));
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
+  const handleLoadOrbitPathFile = async (file: File) => {
+    if (!activeManifest || assetBusy) return;
+    setAssetBusy(true);
+    try {
+      const parsed = JSON.parse(await file.text()) as OrbitTrajectoryKeyframe[] | { keyframes?: OrbitTrajectoryKeyframe[] };
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.keyframes) ? parsed.keyframes : [];
+      if (list.length === 0) {
+        toast.info('Orbit path JSON contains no keyframes');
+        return;
+      }
+      const nextState = await wclapHost.setOrbitKeyframes(device.id, list);
+      if (nextState) {
+        writeSavedPluginPreset(activeManifest.id, nextState);
+        onUpdateDevice({ stateBase64: nextState });
+        setHasSavedPreset(true);
+      }
+      toast.success(`Loaded ${list.length} orbit keyframes from ${file.name}`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Invalid orbit path JSON'));
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    const isPhase =
+      activeManifest?.uiKind === 'phase' || activeManifest?.id === 'space.rawchunks.phase';
+    if (!isPhase) {
+      setPhaseLockedMs(null);
+      return;
+    }
+    const syncPhase = () => {
+      const inst = wclapHost.getInstance(device.id);
+      const locked = inst?.params.get('7');
+      if (typeof locked === 'number' && Number.isFinite(locked)) {
+        setPhaseLockedMs(Math.max(0, Math.min(5.33, locked)));
+      }
+    };
+    syncPhase();
+    return wclapHost.subscribeInstanceTelemetry(device.id, syncPhase);
+  }, [activeManifest?.id, activeManifest?.uiKind, device.id]);
+
+  useEffect(() => {
+    setSplitSection('xover');
+  }, [activeManifest?.id, device.id]);
+
   if (activeManifest) {
+    const uiKind = activeManifest.uiKind ?? '';
+    const isAmp = uiKind === 'amp' || activeManifest.id === 'space.rawchunks.amp';
+    const isBalance = uiKind === 'sculptor' || activeManifest.id === 'space.rawchunks.sculptor';
+    const isVocoder = uiKind === 'vocoder' || activeManifest.id === 'space.rawchunks.vocoder';
+    const isPhase = uiKind === 'phase' || activeManifest.id === 'space.rawchunks.phase';
+    const isSplit = uiKind === 'split' || activeManifest.id === 'space.rawchunks.split';
+    const isOrbit = uiKind === 'space' || activeManifest.id === 'space.rawchunks.space';
+    const allWritableParams = activeManifest.params.filter((p) => !p.readonly);
+    const splitSectionIds: Record<'xover' | 'low' | 'mid' | 'high', readonly number[]> = {
+      xover: [0, 1, 2, 18, 19],
+      low: [3, 4, 5, 6, 7],
+      mid: [8, 9, 10, 11, 12],
+      high: [13, 14, 15, 16, 17],
+    };
+    const writableParams = isSplit
+      ? allWritableParams.filter((p) => splitSectionIds[splitSection].includes(p.id))
+      : allWritableParams;
+    const readonlyParams = activeManifest.params.filter(
+      (p) =>
+        p.readonly &&
+        !(isBalance && p.id >= 100 && p.id <= 131) &&
+        !(isVocoder && p.id >= 100 && p.id <= 123),
+    );
+    const phaseAutoLockOn = isPhase && numParam(device.params, '3', 0) >= 0.5;
+    const paramsPerPage = isCompactViewport ? 4 : 8;
+    const paramPageCount = Math.max(1, Math.ceil(writableParams.length / paramsPerPage));
+    const safeParamPage = Math.max(0, Math.min(paramPage, paramPageCount - 1));
+    const visibleWritableParams = writableParams.slice(
+      safeParamPage * paramsPerPage,
+      (safeParamPage + 1) * paramsPerPage,
+    );
+
     return (
       <div className="wb-dev-body wb-wclap-active">
-        <div className="wb-dev-subbar">
+        <div className="wb-dev-subbar wb-dev-subbar-nowrap">
           <div className="wb-dev-subbar-left">
             <Cpu size={12} className="is-cyan" />
             <strong>{activeManifest.name}</strong>
-            <span className="wb-muted-tag">{activeManifest.vendor}</span>
-            <span className="wb-muted-tag">CLAP 1.2</span>
-            {latencySamples > 0 && (
-              <span className="wb-muted-tag is-cyan">{latencySamples} SMP PDC</span>
+            {typeof activeManifest.latencySamples === 'number' && (
+              <span className="wb-chain-latency">
+                {formatPluginLatencyMs(activeManifest.latencySamples)}
+              </span>
+            )}
+            {paramPageCount > 1 && (
+              <div className="wb-pager-inline wb-param-bank-pager" role="group" aria-label="Plugin parameter banks">
+                <Tooltip title="Previous Parameter Bank">
+                  <button
+                    type="button"
+                    className="wb-chain-page-btn"
+                    disabled={safeParamPage <= 0}
+                    aria-label="Previous parameter bank"
+                    onClick={() => setParamPage((p) => Math.max(0, p - 1))}
+                  >
+                    <ChevronLeft size={10} />
+                  </button>
+                </Tooltip>
+                <span className="wb-pager-txt">
+                  {safeParamPage + 1}/{paramPageCount}
+                </span>
+                <Tooltip title="Next Parameter Bank">
+                  <button
+                    type="button"
+                    className="wb-chain-page-btn"
+                    disabled={safeParamPage >= paramPageCount - 1}
+                    aria-label="Next parameter bank"
+                    onClick={() => setParamPage((p) => Math.min(paramPageCount - 1, p + 1))}
+                  >
+                    <ChevronRight size={10} />
+                  </button>
+                </Tooltip>
+              </div>
             )}
           </div>
-          <button
-            type="button"
-            className="wb-btn-xs"
-            onClick={() => setActiveManifest(null)}
-          >
-            BROWSE SHELF ({shelf.length})
-          </button>
+          <div className="wb-pill-strip">
+            {isSplit && (
+              <div className="wb-pill-strip" role="tablist" aria-label="Split bands">
+                {(['xover', 'low', 'mid', 'high'] as const).map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    role="tab"
+                    aria-selected={splitSection === sec}
+                    className={`wb-preset-pill ${splitSection === sec ? 'active' : ''}`}
+                    onClick={() => {
+                      setSplitSection(sec);
+                      setParamPage(0);
+                    }}
+                  >
+                    {sec.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            )}
+            {isPhase && phaseAutoLockOn && phaseLockedMs !== null && (
+              <Tooltip
+                title="Apply Auto-Lock Delay"
+                description="Copy the live auto-locked alignment delay into the manual Delay control and release Auto-Lock"
+              >
+                <button
+                  type="button"
+                  className="wb-btn-xs is-cyan"
+                  onClick={() => {
+                    const clamped = Math.max(0, Math.min(5.33, Number(phaseLockedMs.toFixed(3))));
+                    wclapHost.setParam(device.id, '0', clamped);
+                    wclapHost.setParam(device.id, '3', 0);
+                    onUpdateParams({ '0': clamped, '3': 0 });
+                  }}
+                >
+                  SYNC {phaseLockedMs.toFixed(2)}ms
+                </button>
+              </Tooltip>
+            )}
+            {isAmp && (
+              <>
+                <input
+                  ref={ampModelInputRef}
+                  type="file"
+                  accept=".nam,.json"
+                  className="wb-hidden-input"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleLoadAmpModel(f);
+                  }}
+                />
+                <input
+                  ref={cabIrInputRef}
+                  type="file"
+                  accept=".wav,audio/wav,audio/*"
+                  className="wb-hidden-input"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleLoadCabIrFile(f);
+                  }}
+                />
+                <Tooltip title="Load Amp Model" description="Import a custom amp capture profile">
+                  <button
+                    type="button"
+                    className="wb-btn-xs is-amber"
+                    disabled={assetBusy}
+                    onClick={() => ampModelInputRef.current?.click()}
+                  >
+                    <Upload size={10} />
+                    <span>{isCompactViewport ? 'AMP' : 'AMP MODEL'}</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Load Cab" description="Import a custom speaker cabinet tone (.wav)">
+                  <button
+                    type="button"
+                    className="wb-btn-xs is-cyan"
+                    disabled={assetBusy}
+                    onClick={() => cabIrInputRef.current?.click()}
+                  >
+                    <Upload size={10} />
+                    <span>{isCompactViewport ? 'CAB' : 'CAB TONE'}</span>
+                  </button>
+                </Tooltip>
+              </>
+            )}
+            {isBalance && (
+              <>
+                <input
+                  ref={refCurveInputRef}
+                  type="file"
+                  accept="audio/*"
+                  className="wb-hidden-input"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleLoadReferenceCurveFile(f);
+                  }}
+                />
+                <Tooltip title="Capture Reference Curve" description="Snapshot the current 32-band tonal balance curve">
+                  <button
+                    type="button"
+                    className="wb-btn-xs is-amber"
+                    disabled={assetBusy}
+                    onClick={() => void handleCaptureLiveReferenceCurve()}
+                  >
+                    <Sparkles size={10} />
+                    <span>{isCompactViewport ? 'CAPTURE' : 'CAPTURE REF'}</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Load Reference Curve" description="Import an audio track as a tonal reference curve">
+                  <button
+                    type="button"
+                    className="wb-btn-xs is-cyan"
+                    disabled={assetBusy}
+                    onClick={() => refCurveInputRef.current?.click()}
+                  >
+                    <Upload size={10} />
+                    <span>{isCompactViewport ? 'CURVE' : 'REF CURVE'}</span>
+                  </button>
+                </Tooltip>
+              </>
+            )}
+            {isOrbit && (
+              <>
+                <input
+                  ref={orbitPathInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="wb-hidden-input"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleLoadOrbitPathFile(f);
+                  }}
+                />
+                <Tooltip title="Apply 3D Orbit Trajectory" description="Load a smooth 3D orbital motion path">
+                  <button
+                    type="button"
+                    className="wb-btn-xs is-amber"
+                    disabled={assetBusy}
+                    onClick={() => void applyOrbitPreset('orbit')}
+                  >
+                    <span>{isCompactViewport ? 'ORBIT' : '3D ORBIT'}</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Apply Figure-8 Path" description="Load a figure-8 3D motion path">
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    disabled={assetBusy}
+                    onClick={() => void applyOrbitPreset('figure8')}
+                  >
+                    <span>FIG-8</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Load Orbit Path" description="Import a custom JSON 3D trajectory keyframe file">
+                  <button
+                    type="button"
+                    className="wb-btn-xs is-cyan"
+                    disabled={assetBusy}
+                    onClick={() => orbitPathInputRef.current?.click()}
+                  >
+                    <Upload size={10} />
+                    <span>{isCompactViewport ? 'PATH' : 'ORBIT PATH'}</span>
+                  </button>
+                </Tooltip>
+                {onOpenStage && (
+                  <Tooltip title="Open 3D Stage" description="Switch to the interactive 3D hemisphere stage view">
+                    <button type="button" className="wb-btn-xs is-cyan" onClick={onOpenStage}>
+                      <Sparkles size={10} />
+                      <span>{isCompactViewport ? '3D' : '3D STAGE'}</span>
+                    </button>
+                  </Tooltip>
+                )}
+              </>
+            )}
+            {hasCustomWebview && (
+              <Tooltip title="Toggle Custom Plugin View" description="Switch between built-in live visualizer and sandboxed plugin view">
+                <button
+                  type="button"
+                  className={`wb-btn-xs ${useWebviewUi ? 'is-green' : ''}`}
+                  aria-pressed={useWebviewUi}
+                  onClick={() => setUseWebviewUi((v) => !v)}
+                >
+                  {useWebviewUi ? 'SCOPE' : 'VIEW'}
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip title="Save Plugin Preset" description="Snapshot current plugin settings for instant recall">
+              <button
+                type="button"
+                className="wb-btn-xs is-green"
+                disabled={presetBusy}
+                onClick={() => void handleSavePreset()}
+              >
+                <Bookmark size={10} />
+                <span>SAVE</span>
+              </button>
+            </Tooltip>
+            <Tooltip title="Restore Plugin Preset" description="Reload the last saved preset for this plugin">
+              <button
+                type="button"
+                className="wb-btn-xs is-cyan"
+                disabled={presetBusy || !hasSavedPreset}
+                onClick={() => void handleRestorePreset()}
+              >
+                <RotateCcw size={10} />
+                <span>RESTORE</span>
+              </button>
+            </Tooltip>
+            <Tooltip title="Browse Plugin Shelf" description="Switch to another audio plugin from the studio plugin shelf">
+              <button
+                type="button"
+                className="wb-btn-xs"
+                onClick={() => setActiveManifest(null)}
+              >
+                {shelfCount > 0 ? `SHELF (${shelfCount})` : 'SHELF'}
+              </button>
+            </Tooltip>
+          </div>
         </div>
 
-        <canvas
-          key={`${device.id}-${activeManifest.id}`}
-          ref={uiCanvasRef}
-          className="wb-wclap-ui-canvas"
-          width={380}
-          height={86}
-        />
+        {useWebviewUi && hasCustomWebview ? (
+          <div ref={webviewHostRef} className="wb-wclap-webview-host" />
+        ) : (
+          <canvas
+            key={`${device.id}-${activeManifest.id}`}
+            ref={uiCanvasRef}
+            className="wb-wclap-ui-canvas"
+            width={380}
+            height={86}
+          />
+        )}
+
+        {readonlyParams.length > 0 && (
+          <div className="wb-plugin-readout-row">
+            {readonlyParams.map((rp) => (
+              <PluginReadoutChip key={rp.key ?? rp.id} instanceId={device.id} param={rp} />
+            ))}
+          </div>
+        )}
 
         <div className="wb-param-grid-4">
-          {activeManifest.params.map((p) => {
+          {visibleWritableParams.map((p) => {
             const key = p.key ?? String(p.id);
             const cur = numParam(device.params, key, p.defaultValue ?? p.default ?? p.min);
+            if (p.stepped && Array.isArray(p.labels) && p.labels.length > 0) {
+              const activeIdx = Math.max(0, Math.min(p.labels.length - 1, Math.round(cur)));
+              const mappedLabels = p.labels.map((lbl) => formatSteppedLabel(lbl, p.labels));
+              const pillChars = mappedLabels.reduce((sum, item) => sum + item.short.length, 0);
+              const maxShortLen = mappedLabels.reduce((mx, item) => Math.max(mx, item.short.length), 0);
+              const needsSelect =
+                p.labels.length >= 5 ||
+                (p.labels.length >= 3 && (pillChars > 19 || maxShortLen > 8));
+              if (needsSelect) {
+                return (
+                  <div key={key} className="wb-param-stepped">
+                    <span className="wb-param-slider-lbl">{p.name.toUpperCase()}</span>
+                    <select
+                      className="wb-mini-select wb-stepped-select"
+                      aria-label={p.name}
+                      value={activeIdx}
+                      onChange={(e) => {
+                        const nextIdx = Number(e.target.value);
+                        wclapHost.setParam(device.id, key, nextIdx);
+                        onUpdateParams({ [key]: nextIdx });
+                      }}
+                    >
+                      {mappedLabels.map((mapped, idx) => (
+                        <option key={p.labels?.[idx] ?? idx} value={idx}>
+                          {mapped.full}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              }
+              return (
+                <div key={key} className="wb-param-stepped">
+                  <span className="wb-param-slider-lbl">{p.name.toUpperCase()}</span>
+                  <div className="wb-stepped-pills">
+                    {mappedLabels.map((mapped, idx) => {
+                      const lbl = p.labels?.[idx] ?? String(idx);
+                      return (
+                        <Tooltip key={lbl} title={`${p.name}: ${mapped.full}`}>
+                          <button
+                            type="button"
+                            className={`wb-preset-pill ${activeIdx === idx ? 'active' : ''}`}
+                            onClick={() => {
+                              wclapHost.setParam(device.id, key, idx);
+                              onUpdateParams({ [key]: idx });
+                            }}
+                          >
+                            {mapped.short}
+                          </button>
+                        </Tooltip>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            }
             return (
               <ParamSlider
                 key={key}
@@ -1220,8 +1877,12 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
                 max={p.max}
                 step={p.step ?? (p.max - p.min) / 100}
                 defaultValue={p.defaultValue ?? p.default ?? p.min}
-                color="#00ccff"
-                format={(v) => `${p.step === 1 ? Math.round(v) : v.toFixed(2)}${p.unit ? ` ${p.unit}` : ''}`}
+                color="var(--accent)"
+                trackId={track.id}
+                deviceId={device.id}
+                paramKey={key}
+                midiLearnMode={midiLearnMode}
+                format={(v) => formatPluginParamValue(p, v)}
                 onChange={(val) => {
                   wclapHost.setParam(device.id, key, val);
                   onUpdateParams({ [key]: val });
@@ -1235,92 +1896,11 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   }
 
   return (
-    <div className="wb-dev-body wb-wclap-hub">
-      <div className="wb-dev-subbar">
-        <div className="wb-pill-strip">
-          {categories.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              className={`wb-preset-pill ${category === cat ? 'active' : ''}`}
-              onClick={() => {
-                setCategory(cat);
-                setPage(0);
-              }}
-            >
-              {cat.toUpperCase()}
-            </button>
-          ))}
-        </div>
-        <div className="wb-pill-strip">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".wasm,.wclap"
-            style={{ display: 'none' }}
-            onChange={(e) => void handleUploadWclap(e)}
-          />
-          <button
-            type="button"
-            className="wb-btn-xs is-cyan"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Upload size={11} />
-            <span>LOAD .WCLAP</span>
-          </button>
-          {pageCount > 1 && (
-            <div className="wb-pager-inline">
-              <button
-                type="button"
-                className="wb-btn-xs"
-                disabled={safePage <= 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                aria-label="Previous plugins page"
-              >
-                <ChevronLeft size={10} />
-              </button>
-              <span className="wb-pager-txt">{safePage + 1}/{pageCount}</span>
-              <button
-                type="button"
-                className="wb-btn-xs"
-                disabled={safePage >= pageCount - 1}
-                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-                aria-label="Next plugins page"
-              >
-                <ChevronRight size={10} />
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {loading ? (
-        <div className="wb-dev-empty">Loading CLAP plugins...</div>
-      ) : error ? (
-        <div className="wb-dev-empty is-err">{error}</div>
-      ) : (
-        <div className="wb-wclap-grid">
-          {visiblePlugins.map((plugin) => (
-            <button
-              key={plugin.id}
-              type="button"
-              className="wb-wclap-card"
-              disabled={loadingPluginId !== null}
-              onClick={() => void handleLoadPlugin(plugin)}
-            >
-              <div className="wb-wclap-card-head">
-                <span className="wb-wclap-name">
-                  {loadingPluginId === plugin.id ? 'LOADING...' : plugin.name}
-                </span>
-                <span className="wb-wclap-cat">{plugin.category.toUpperCase()}</span>
-              </div>
-              <span className="wb-wclap-vendor">{plugin.vendor} · {plugin.license}</span>
-              <span className="wb-wclap-desc">{plugin.summary}</span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+    <PluginShelfBrowser
+      compact={isCompactViewport}
+      loadingPluginId={loadingPluginId}
+      onSelectPlugin={handleLoadPlugin}
+    />
   );
 };
 
