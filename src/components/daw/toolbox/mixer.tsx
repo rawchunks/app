@@ -1220,6 +1220,7 @@ interface ChannelStripProps {
   mobile: boolean;
   onSelect: () => void;
   onOpenFx: () => void;
+  onOpenDetail?: () => void;
 }
 
 const ChannelStrip: React.FC<ChannelStripProps> = ({
@@ -1228,45 +1229,147 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   mobile,
   onSelect,
   onOpenFx,
+  onOpenDetail,
 }) => {
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
-  const masterEq = useDawStore((s) => s.masterEq);
-  const updateMasterEq = useDawStore((s) => s.updateMasterEq);
+  const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
+  const isPlaying = useDawStore((s) => s.isPlaying);
   const pushHistory = useDawStore((s) => s.pushHistory);
 
   const railRef = useRef<HTMLDivElement | null>(null);
+  const touchStateRef = useRef<{
+    param: 'volume' | 'pan';
+    baselineNorm: number;
+    baselineRaw: number;
+    lastNorm: number;
+  } | null>(null);
+  const latchValueRef = useRef<{ param: 'volume' | 'pan'; norm: number } | null>(null);
   const isMaster = track.id === 'master';
-  const color = isMaster ? '#4ef5b8' : track.color || getStemColor(track.name);
+  const color = isMaster ? 'var(--mint)' : track.color || getStemColor(track.name);
   const code = formatTrackBadgeCode(track);
   const vol = track.mixer?.volume ?? track.volume ?? VOLUME_BOUNDS.default;
   const pan = track.mixer?.pan ?? track.pan ?? 0;
   const muted = Boolean(track.mixer?.muted ?? track.muted);
   const solo = Boolean(track.mixer?.solo ?? track.solo);
   const bus = track.bus ?? DEFAULT_BUS;
+  const masterWidthPct = Math.round((bus.width ?? 1) * 100);
+  const autoMode = track.autoMode ?? 'read';
   const fxCount = countActiveFx(track);
-  const volPct = Math.max(0, Math.min(100, (vol / VOLUME_BOUNDS.max) * 100));
-  const panPct = Math.max(0, Math.min(100, ((pan + 1) / 2) * 100));
+  const faderNorm = volumeToFaderNorm(vol);
+  const volPct = Math.max(0, Math.min(100, faderNorm * 100));
+
+  const currentAutoTime = () =>
+    Number((dspHost.getPlayhead() || useDawStore.getState().playhead || 0).toFixed(3));
+
+  const writeAutoPoint = (param: 'volume' | 'pan', norm: number) => {
+    setAutomationPoint(track.id, param, {
+      time: currentAutoTime(),
+      value: Number(Math.max(0, Math.min(1, norm)).toFixed(3)),
+    });
+  };
+
+  useEffect(() => {
+    if (!isPlaying || (autoMode !== 'latch' && autoMode !== 'write')) {
+      latchValueRef.current = null;
+      return;
+    }
+    const interval = window.setInterval(() => {
+      const state = useDawStore.getState();
+      if (!state.isPlaying) return;
+      const cur = state.tracks.find((t) => t.id === track.id);
+      if (!cur) return;
+      if (autoMode === 'latch') {
+        const latched = latchValueRef.current;
+        if (latched) writeAutoPoint(latched.param, latched.norm);
+        return;
+      }
+      writeAutoPoint('volume', volumeToAutomationNorm(cur.mixer?.volume ?? cur.volume ?? 1));
+    }, 90);
+    return () => window.clearInterval(interval);
+  }, [isPlaying, autoMode, track.id]);
+
+  const startAutoGesture = (param: 'volume' | 'pan', baselineRaw: number) => {
+    const baselineNorm =
+      param === 'volume'
+        ? volumeToAutomationNorm(baselineRaw)
+        : automationValueToNorm('pan', baselineRaw);
+    touchStateRef.current = { param, baselineNorm, baselineRaw, lastNorm: baselineNorm };
+    if (autoMode !== 'read') {
+      writeAutoPoint(param, baselineNorm);
+    }
+  };
+
+  const endAutoGesture = () => {
+    const touch = touchStateRef.current;
+    touchStateRef.current = null;
+    if (!touch || autoMode === 'read') return;
+    if (autoMode === 'touch') {
+      const tSec = Number((currentAutoTime() + 0.08).toFixed(3));
+      setAutomationPoint(track.id, touch.param, {
+        time: tSec,
+        value: Number(touch.baselineNorm.toFixed(3)),
+      });
+      if (touch.param === 'volume') {
+        updateTrackMixer(track.id, { volume: touch.baselineRaw });
+      } else {
+        updateTrackMixer(track.id, { pan: touch.baselineRaw });
+      }
+    } else if (autoMode === 'latch') {
+      latchValueRef.current = { param: touch.param, norm: touch.lastNorm };
+    }
+  };
+
+  const applyVolumeChange = (nextVol: number) => {
+    updateTrackMixer(track.id, { volume: nextVol });
+    const norm = volumeToAutomationNorm(nextVol);
+    if (touchStateRef.current?.param === 'volume') {
+      touchStateRef.current.lastNorm = norm;
+    }
+    if (autoMode !== 'read') {
+      writeAutoPoint('volume', norm);
+      if (autoMode === 'latch') latchValueRef.current = { param: 'volume', norm };
+    }
+  };
+
+  const applyPanChange = (nextPan: number) => {
+    updateTrackMixer(track.id, { pan: nextPan });
+    const norm = automationValueToNorm('pan', nextPan);
+    if (touchStateRef.current?.param === 'pan') {
+      touchStateRef.current.lastNorm = norm;
+    }
+    if (autoMode !== 'read') {
+      writeAutoPoint('pan', norm);
+      if (autoMode === 'latch') latchValueRef.current = { param: 'pan', norm };
+    }
+  };
 
   const updateFaderFromClientY = (clientY: number) => {
     const rail = railRef.current;
     if (!rail) return;
     const rect = rail.getBoundingClientRect();
-    const norm = 1 - Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
-    const nextVol = Number((norm * VOLUME_BOUNDS.max).toFixed(2));
-    updateTrackMixer(track.id, { volume: nextVol });
+    const capInset = Math.min(4, rect.height * 0.1);
+    const travel = Math.max(1, rect.height - capInset * 2);
+    const norm = 1 - Math.max(0, Math.min(1, (clientY - (rect.top + capInset)) / travel));
+    const nextVol = faderNormToVolume(norm);
+    applyVolumeChange(nextVol);
   };
 
   const handleFaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     onSelect();
     pushHistory();
+    startAutoGesture('volume', vol);
     updateFaderFromClientY(e.clientY);
   };
 
   const handleFaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
     updateFaderFromClientY(e.clientY);
+  };
+
+  const handleFaderPointerUp = () => {
+    endAutoGesture();
   };
 
   const handleCycleHpf = () => {
@@ -1280,11 +1383,23 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   if (mobile) {
     return (
       <div
-        className={`wb-m-ch ${isMaster ? 'is-mst' : ''} ${isSelected ? 'is-selected' : ''}`}
+        className={`wb-m-ch ${isMaster ? 'is-mst' : ''} ${isSelected ? 'is-selected' : ''} ${muted ? 'is-muted' : ''} ${solo ? 'is-solo' : ''}`}
         style={{ '--ch-color': color } as React.CSSProperties}
+        data-guide={isSelected ? 'mixer.level-pan' : undefined}
         onClick={onSelect}
       >
-        <span className="wb-m-ch-code">{code}</span>
+        <button
+          type="button"
+          className="wb-m-ch-code-btn"
+          aria-label={`${track.name} channel settings`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect();
+            onOpenDetail?.();
+          }}
+        >
+          <span className="wb-m-ch-code">{code}</span>
+        </button>
 
         <div className="wb-m-fader-row">
           <div
@@ -1292,24 +1407,31 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
             className="wb-vfader"
             onPointerDown={handleFaderPointerDown}
             onPointerMove={handleFaderPointerMove}
-            onDoubleClick={() => updateTrackMixer(track.id, { volume: VOLUME_BOUNDS.default })}
+            onPointerUp={handleFaderPointerUp}
+            onPointerCancel={handleFaderPointerUp}
+            onDoubleClick={() => applyVolumeChange(VOLUME_BOUNDS.default)}
           >
             <div className="wb-vfader-rail">
+              <span className="wb-vfader-unity" />
               <div className="wb-vfader-fill" style={{ height: `${volPct}%` }} />
               <div className="wb-vfader-cap" style={{ bottom: `${volPct}%` }} />
             </div>
             <input
               type="range"
+              data-guide={isSelected ? 'mixer.reset-control' : undefined}
               className="wb-sr-range"
               aria-label={`${track.name} volume`}
-              min={VOLUME_BOUNDS.min}
-              max={VOLUME_BOUNDS.max}
-              step={VOLUME_BOUNDS.step}
-              value={vol}
-              onChange={(e) => updateTrackMixer(track.id, { volume: parseFloat(e.target.value) })}
+              min={0}
+              max={1}
+              step={0.005}
+              value={faderNorm}
+              onPointerDown={() => startAutoGesture('volume', vol)}
+              onPointerUp={endAutoGesture}
+              onPointerCancel={endAutoGesture}
+              onChange={(e) => applyVolumeChange(faderNormToVolume(parseFloat(e.target.value)))}
             />
           </div>
-          <ChannelMeterCanvas trackId={track.id} stereo={false} segments={16} />
+          <ChannelMeterCanvas trackId={track.id} stereo segments={16} />
         </div>
 
         <span className={`wb-m-ch-db ${vol > 1.01 ? 'is-hot' : ''}`}>{dbLabel}</span>
@@ -1319,8 +1441,10 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
             type="button"
             className={`wb-msr-btn ${muted ? 'm-on' : ''}`}
             aria-pressed={muted}
+            aria-label={`Mute ${track.name}`}
             onClick={(e) => {
               e.stopPropagation();
+              onSelect();
               updateTrackMixer(track.id, { muted: !muted });
             }}
           >
@@ -1331,8 +1455,10 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
               type="button"
               className={`wb-msr-btn ${bus.polarity ? 's-on' : ''}`}
               aria-pressed={bus.polarity}
+              aria-label="Invert master polarity"
               onClick={(e) => {
                 e.stopPropagation();
+                onSelect();
                 updateTrackBus(track.id, { polarity: !bus.polarity });
               }}
             >
@@ -1343,8 +1469,10 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
               type="button"
               className={`wb-msr-btn ${solo ? 's-on' : ''}`}
               aria-pressed={solo}
+              aria-label={`Solo ${track.name}`}
               onClick={(e) => {
                 e.stopPropagation();
+                onSelect();
                 updateTrackMixer(track.id, { solo: !solo });
               }}
             >
@@ -1364,81 +1492,104 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
       onClick={onSelect}
     >
       <div className="wb-ch-head">
-        <button type="button" className="wb-stem-badge" onClick={onSelect}>
-          {code}
-        </button>
+        <Tooltip title={`Select ${track.name}`} description="Focus channel in the board and FX chain">
+          <button type="button" className="wb-stem-badge" onClick={onSelect}>
+            {code}
+          </button>
+        </Tooltip>
         <span className={`wb-ch-pan-lbl ${isMaster ? 'is-green' : ''}`}>
           {isMaster ? 'MAIN' : formatPan(pan)}
         </span>
       </div>
 
+      {/* Pan & HPF remain visible even when ROUTING is open */}
       <div className="wb-ch-sub-ctrl">
         {isMaster ? (
           <div className="wb-ch-mini-row">
             <span>WIDTH</span>
-            <button
-              type="button"
-              className="wb-ch-mini-val is-cyan"
-              data-guide={isSelected ? 'mixer.tone' : undefined}
-              onClick={(e) => {
-                e.stopPropagation();
-                const next = masterEq.widthPct >= 140 ? 100 : masterEq.widthPct + 10;
-                updateMasterEq({ widthPct: next });
-              }}
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                updateMasterEq({ widthPct: 100 });
-              }}
+            <Tooltip
+              title="Master Stereo Width"
+              description="Click to step stereo width · Double-click for 100%"
             >
-              {Math.round(masterEq.widthPct)}%
-            </button>
+              <button
+                type="button"
+                className="wb-ch-mini-val is-cyan"
+                data-guide={isSelected ? 'mixer.tone' : undefined}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const next = masterWidthPct >= 140 ? 100 : masterWidthPct + 10;
+                  updateTrackBus('master', { width: next / 100 });
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  updateTrackBus('master', { width: 1 });
+                }}
+              >
+                {masterWidthPct}%
+              </button>
+            </Tooltip>
           </div>
         ) : (
           <div className="wb-ch-mini-row">
             <span>HPF</span>
-            <button
-              type="button"
-              className={`wb-ch-mini-val ${bus.hpfHz > 0 ? 'is-active' : ''}`}
-              data-guide={isSelected ? 'mixer.tone' : undefined}
-              onClick={(e) => {
-                e.stopPropagation();
-                handleCycleHpf();
-              }}
+            <Tooltip
+              title="High-Pass Filter"
+              description="Click to cycle low-cut frequency and clear low-end rumble"
             >
-              {bus.hpfHz > 0 ? `${Math.round(bus.hpfHz)}Hz` : 'OFF'}
-            </button>
+              <button
+                type="button"
+                className={`wb-ch-mini-val ${bus.hpfHz > 0 ? 'is-active' : ''}`}
+                data-guide={isSelected ? 'mixer.tone' : undefined}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCycleHpf();
+                }}
+              >
+                {bus.hpfHz > 0 ? `${Math.round(bus.hpfHz)}Hz` : 'OFF'}
+              </button>
+            </Tooltip>
           </div>
         )}
 
-        <div
-          className="wb-color-slider is-slim"
-          style={{ '--band-color': color } as React.CSSProperties}
-          onPointerDown={onSelect}
+        <Tooltip
+          title={isMaster ? 'Master Stereo Width' : `${track.name} Pan`}
+          description={
+            isMaster
+              ? 'Drag to narrow or widen stereo image · Double-click for 100%'
+              : 'Drag left or right in the stereo field · Double-click to center'
+          }
         >
           <div
-            className="wb-color-slider-thumb-dot"
-            style={{ left: `${isMaster ? (masterEq.widthPct / 200) * 100 : panPct}%` }}
-          />
-          <input
-            type="range"
-            aria-label={isMaster ? 'Master stereo width' : `${track.name} pan`}
-            min={isMaster ? 0 : -1}
-            max={isMaster ? 200 : 1}
-            step={isMaster ? 2 : 0.02}
-            value={isMaster ? masterEq.widthPct : pan}
-            onChange={(e) => {
-              const v = parseFloat(e.target.value);
-              if (isMaster) updateMasterEq({ widthPct: v });
-              else updateTrackMixer(track.id, { pan: v });
-            }}
-            onDoubleClick={() => {
-              if (isMaster) updateMasterEq({ widthPct: 100 });
-              else updateTrackMixer(track.id, { pan: 0 });
-            }}
-          />
-        </div>
+            className="wb-color-slider is-slim"
+            style={{ '--band-color': color } as React.CSSProperties}
+            onPointerDown={onSelect}
+          >
+            <input
+              type="range"
+              aria-label={isMaster ? 'Master stereo width' : `${track.name} pan`}
+              min={isMaster ? 0 : -1}
+              max={isMaster ? 200 : 1}
+              step={isMaster ? 2 : 0.02}
+              value={isMaster ? masterWidthPct : pan}
+              onPointerDown={() => {
+                if (!isMaster) startAutoGesture('pan', pan);
+              }}
+              onPointerUp={endAutoGesture}
+              onPointerCancel={endAutoGesture}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                if (isMaster) updateTrackBus('master', { width: v / 100 });
+                else applyPanChange(v);
+              }}
+              onDoubleClick={() => {
+                if (isMaster) updateTrackBus('master', { width: 1 });
+                else applyPanChange(0);
+              }}
+            />
+          </div>
+        </Tooltip>
 
-        <Tooltip title={`Open ${track.name} FX Chain`}>
+        <Tooltip title={`Open ${track.name} FX Chain`} description="Inspect and add track audio effects">
           <button
             type="button"
             className={`wb-ch-fx-pill ${fxCount > 0 ? 'has-fx' : ''}`}
@@ -1454,94 +1605,122 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
       </div>
 
       <div className="wb-ch-fader-stage">
-        <div
-          ref={railRef}
-          className="wb-vfader"
-          title="Drag fader · Double-click for 0.0 dB"
-          onPointerDown={handleFaderPointerDown}
-          onPointerMove={handleFaderPointerMove}
-          onDoubleClick={() => updateTrackMixer(track.id, { volume: VOLUME_BOUNDS.default })}
+        <Tooltip
+          title={`${track.name} Fader`}
+          description="Adjust channel level (-∞ to +6 dB) · Double-click for 0.0 dB"
         >
-          <div className="wb-vfader-rail">
-            <div className="wb-vfader-fill" style={{ height: `${volPct}%` }} />
-            <div className="wb-vfader-cap" style={{ bottom: `${volPct}%` }} />
+          <div
+            ref={railRef}
+            className="wb-vfader"
+            onPointerDown={handleFaderPointerDown}
+            onPointerMove={handleFaderPointerMove}
+            onPointerUp={handleFaderPointerUp}
+            onPointerCancel={handleFaderPointerUp}
+            onDoubleClick={() => applyVolumeChange(VOLUME_BOUNDS.default)}
+          >
+            <div className="wb-vfader-rail">
+              <span className="wb-vfader-unity" />
+              <span className="wb-vfader-tick is-m12" />
+              <span className="wb-vfader-tick is-m24" />
+              <div className="wb-vfader-fill" style={{ height: `${volPct}%` }} />
+              <div className="wb-vfader-cap" style={{ bottom: `${volPct}%` }} />
+            </div>
+            <input
+              type="range"
+              data-guide={isSelected ? 'mixer.reset-control' : undefined}
+              className="wb-sr-range"
+              aria-label={`${track.name} volume`}
+              min={0}
+              max={1}
+              step={0.005}
+              value={faderNorm}
+              onPointerDown={() => startAutoGesture('volume', vol)}
+              onPointerUp={endAutoGesture}
+              onPointerCancel={endAutoGesture}
+              onChange={(e) => applyVolumeChange(faderNormToVolume(parseFloat(e.target.value)))}
+              onDoubleClick={() => applyVolumeChange(VOLUME_BOUNDS.default)}
+            />
           </div>
-          <input
-            type="range"
-            data-guide={isSelected ? 'mixer.reset-control' : undefined}
-            className="wb-sr-range"
-            aria-label={`${track.name} volume`}
-            min={VOLUME_BOUNDS.min}
-            max={VOLUME_BOUNDS.max}
-            step={VOLUME_BOUNDS.step}
-            value={vol}
-            onChange={(e) => updateTrackMixer(track.id, { volume: parseFloat(e.target.value) })}
-            onDoubleClick={() => updateTrackMixer(track.id, { volume: VOLUME_BOUNDS.default })}
-          />
-        </div>
+        </Tooltip>
 
         <ChannelMeterCanvas trackId={track.id} stereo segments={22} />
       </div>
 
-      <div
-        className={`wb-ch-db-val ${vol > 1.01 ? 'is-green' : isMaster ? 'is-mint' : ''}`}
-        onDoubleClick={() => updateTrackMixer(track.id, { volume: VOLUME_BOUNDS.default })}
-      >
-        {dbLabel} dB
-      </div>
+      <Tooltip title="Channel Level" description="Double-click to reset to 0.0 dB">
+        <div
+          className={`wb-ch-db-val ${vol > 1.01 ? 'is-green' : isMaster ? 'is-mint' : ''}`}
+          onDoubleClick={() => updateTrackMixer(track.id, { volume: VOLUME_BOUNDS.default })}
+        >
+          {dbLabel} dB
+        </div>
+      </Tooltip>
 
       <div className={`wb-ch-msr-foot ${isMaster ? 'is-two' : ''}`}>
-        <button
-          type="button"
-          className={`wb-msr-btn ${muted ? 'm-on' : ''}`}
-          aria-pressed={muted}
-          aria-label={`Mute ${track.name}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            updateTrackMixer(track.id, { muted: !muted });
-          }}
-        >
-          M
-        </button>
-        {isMaster ? (
+        <Tooltip title={muted ? `Unmute ${track.name}` : `Mute ${track.name}`}>
           <button
             type="button"
-            className={`wb-msr-btn ${bus.dim ? 'm-on' : ''}`}
-            aria-pressed={bus.dim}
-            aria-label="Dim Master (-12 dB)"
+            className={`wb-msr-btn ${muted ? 'm-on' : ''}`}
+            aria-pressed={muted}
+            aria-label={`Mute ${track.name}`}
             onClick={(e) => {
               e.stopPropagation();
-              updateTrackBus('master', { dim: !bus.dim });
+              updateTrackMixer(track.id, { muted: !muted });
             }}
           >
-            DIM
+            M
           </button>
+        </Tooltip>
+        {isMaster ? (
+          <Tooltip
+            title={bus.dim ? 'Disable Dim' : 'Dim Master (-12 dB)'}
+            description="Temporarily lower monitoring output by 12 dB"
+          >
+            <button
+              type="button"
+              className={`wb-msr-btn ${bus.dim ? 'm-on' : ''}`}
+              aria-pressed={bus.dim}
+              aria-label="Dim Master (-12 dB)"
+              onClick={(e) => {
+                e.stopPropagation();
+                updateTrackBus('master', { dim: !bus.dim });
+              }}
+            >
+              DIM
+            </button>
+          </Tooltip>
         ) : (
           <>
-            <button
-              type="button"
-              className={`wb-msr-btn ${solo ? 's-on' : ''}`}
-              aria-pressed={solo}
-              aria-label={`Solo ${track.name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                updateTrackMixer(track.id, { solo: !solo });
-              }}
+            <Tooltip title={solo ? `Unsolo ${track.name}` : `Solo ${track.name}`}>
+              <button
+                type="button"
+                className={`wb-msr-btn ${solo ? 's-on' : ''}`}
+                aria-pressed={solo}
+                aria-label={`Solo ${track.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateTrackMixer(track.id, { solo: !solo });
+                }}
+              >
+                S
+              </button>
+            </Tooltip>
+            <Tooltip
+              title={bus.polarity ? 'Normal Polarity' : 'Invert Polarity (Ø)'}
+              description="Flip channel phase by 180°"
             >
-              S
-            </button>
-            <button
-              type="button"
-              className={`wb-msr-btn ${bus.polarity ? 'r-on' : ''}`}
-              aria-pressed={bus.polarity}
-              aria-label={`Invert phase ${track.name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                updateTrackBus(track.id, { polarity: !bus.polarity });
-              }}
-            >
-              Ø
-            </button>
+              <button
+                type="button"
+                className={`wb-msr-btn ${bus.polarity ? 'r-on' : ''}`}
+                aria-pressed={bus.polarity}
+                aria-label={`Invert phase ${track.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateTrackBus(track.id, { polarity: !bus.polarity });
+                }}
+              >
+                Ø
+              </button>
+            </Tooltip>
           </>
         )}
       </div>
@@ -1549,11 +1728,21 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   );
 };
 
-export const Mixer: React.FC<MixerProps> = ({ onOpenTrackFx, onSelectTrack, mobile = false }) => {
+export const Mixer: React.FC<MixerProps> = ({
+  onOpenTrackFx,
+  onSelectTrack,
+  mobile = false,
+}) => {
   const songId = useDawStore((s) => s.songId);
   const tracks = useDawStore((s) => s.tracks);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
+  const mixerRoutingOpen = useDawStore((s) => s.mixerRoutingOpen);
+  const setMixerRoutingOpen = useDawStore((s) => s.setMixerRoutingOpen);
+  const dimSolo = useDawStore((s) => s.dimSolo);
+  const setDimSolo = useDawStore((s) => s.setDimSolo);
+  const updateTrackBus = useDawStore((s) => s.updateTrackBus);
+  const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
 
   const selectChannel = (trackId: string) => {
     setSelectedTrackId(trackId);
@@ -1561,12 +1750,19 @@ export const Mixer: React.FC<MixerProps> = ({ onOpenTrackFx, onSelectTrack, mobi
   };
 
   const [bankPage, setBankPage] = useState(0);
+  const [inspectAuxId, setInspectAuxId] = useState<AuxReturnId | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
 
   const { nonMaster, master } = useMemo(() => {
     const mst = tracks.find((t) => t.id === 'master');
     const others = tracks.filter((t) => t.id !== 'master' && t.mounted !== false);
     return { nonMaster: others, master: mst };
   }, [tracks]);
+
+  const hasAnySolo = useMemo(
+    () => nonMaster.some((t) => Boolean(t.mixer?.solo ?? t.solo)),
+    [nonMaster],
+  );
 
   const pageSlots = master ? 4 : 5;
   const pageCount = Math.max(1, Math.ceil(nonMaster.length / pageSlots));
@@ -1577,6 +1773,14 @@ export const Mixer: React.FC<MixerProps> = ({ onOpenTrackFx, onSelectTrack, mobi
   }, [nonMaster, master, safePage, pageSlots]);
 
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) ?? visibleChannels[0];
+  const selectedBus = selectedTrack?.bus ?? DEFAULT_BUS;
+  const selectedPan = selectedTrack?.mixer?.pan ?? selectedTrack?.pan ?? 0;
+
+  const handleToggleDimSolo = () => {
+    const next = !dimSolo;
+    setDimSolo(next);
+    dawEngine.setDimSolo(next);
+  };
 
   useGuideOwner({
     id: 'mixer',
@@ -1595,33 +1799,48 @@ export const Mixer: React.FC<MixerProps> = ({ onOpenTrackFx, onSelectTrack, mobi
   if (visibleChannels.length === 0) return null;
 
   if (mobile) {
+    const mobileScCandidates = tracks.filter((t) => t.id !== selectedTrack?.id && t.id !== 'master');
+    const selectedFxCount = selectedTrack ? countActiveFx(selectedTrack) : 0;
+    const selectedIsMaster = selectedTrack?.id === 'master';
+    const showChannelSheet = (mobileDetailOpen || mixerRoutingOpen) && Boolean(selectedTrack);
+    const closeChannelSheet = () => {
+      setMobileDetailOpen(false);
+      if (mixerRoutingOpen) setMixerRoutingOpen(false);
+    };
+    const cycleSelectedHpf = () => {
+      if (!selectedTrack) return;
+      const idx = HPF_STEPS.findIndex((hz) => hz >= (selectedBus.hpfHz || 0));
+      updateTrackBus(selectedTrack.id, { hpfHz: HPF_STEPS[(idx + 1) % HPF_STEPS.length] });
+    };
+
     return (
       <div className="wb-mobile-mixer">
         {pageCount > 1 && (
-          <div className="wb-bank-bar">
+          <div className="wb-bank-bar is-mobile wb-m-pager-slim">
             <button
               type="button"
               className="wb-btn-xs"
               disabled={safePage <= 0}
               onClick={() => setBankPage((p) => Math.max(0, p - 1))}
-              aria-label="Previous mixer bank"
+              aria-label="Previous channel bank"
             >
               <ChevronLeft size={10} />
             </button>
             <span className="wb-bank-label">
-              CH {safePage * pageSlots + 1}–{Math.min(nonMaster.length, (safePage + 1) * pageSlots)} + MST
+              BANK {safePage + 1}/{pageCount}
             </span>
             <button
               type="button"
               className="wb-btn-xs"
               disabled={safePage >= pageCount - 1}
               onClick={() => setBankPage((p) => Math.min(pageCount - 1, p + 1))}
-              aria-label="Next mixer bank"
+              aria-label="Next channel bank"
             >
               <ChevronRight size={10} />
             </button>
           </div>
         )}
+
         <div
           className="wb-m-faders-grid"
           style={{ gridTemplateColumns: `repeat(${visibleChannels.length}, minmax(0, 1fr))` }}
@@ -1633,41 +1852,182 @@ export const Mixer: React.FC<MixerProps> = ({ onOpenTrackFx, onSelectTrack, mobi
               isSelected={ch.id === (selectedTrack?.id ?? 'master')}
               mobile
               onSelect={() => selectChannel(ch.id)}
+              onOpenDetail={() => setMobileDetailOpen(true)}
               onOpenFx={() => onOpenTrackFx?.(ch.id)}
             />
           ))}
         </div>
+
+        {/* Progressive-Discovery Channel Strip, Routing & Aux FX Sheet (tapped via channel code or ⋯) */}
+        {selectedTrack && (
+          <Modal
+            isOpen={showChannelSheet}
+            onClose={closeChannelSheet}
+            title={`${formatTrackBadgeCode(selectedTrack)} · ${selectedTrack.name.toUpperCase()}`}
+            size="sm"
+          >
+            <div className="wb-m-channel-sheet">
+              <div className="wb-m-sheet-row">
+                <label className="wb-m-sheet-slider">
+                  <span>PAN {formatPan(selectedPan)}</span>
+                  <input
+                    type="range"
+                    aria-label={`${selectedTrack.name} pan`}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    value={selectedPan}
+                    onChange={(e) => updateTrackMixer(selectedTrack.id, { pan: parseFloat(e.target.value) })}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className={`wb-btn-xs ${selectedBus.hpfHz > 0 ? 'is-cyan' : ''}`}
+                  data-guide="mixer.tone"
+                  onClick={cycleSelectedHpf}
+                >
+                  HPF {selectedBus.hpfHz > 0 ? `${Math.round(selectedBus.hpfHz)}Hz` : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  className={`wb-btn-xs ${selectedFxCount > 0 ? 'is-green' : ''}`}
+                  onClick={() => {
+                    closeChannelSheet();
+                    onOpenTrackFx?.(selectedTrack.id);
+                  }}
+                >
+                  {selectedFxCount > 0 ? `${selectedFxCount} FX` : '+ FX'}
+                </button>
+              </div>
+
+              <div className="wb-m-sheet-row">
+                {!selectedIsMaster && (
+                  <>
+                    <select
+                      className="wb-route-select"
+                      aria-label={`${selectedTrack.name} output bus`}
+                      value={selectedBus.outBus || 'master'}
+                      onChange={(e) => updateTrackBus(selectedTrack.id, { outBus: e.target.value })}
+                    >
+                      {OUT_BUS_OPTIONS.filter((opt) => opt.id !== selectedTrack.id).map((opt) => (
+                        <option key={opt.id} value={opt.id}>{opt.label}</option>
+                      ))}
+                    </select>
+                    <select
+                      className="wb-route-select"
+                      aria-label={`${selectedTrack.name} sidechain key`}
+                      value={selectedBus.sidechainSource ?? ''}
+                      onChange={(e) => updateTrackBus(selectedTrack.id, { sidechainSource: e.target.value || null })}
+                    >
+                      <option value="">SC: OFF</option>
+                      {mobileScCandidates.map((c) => (
+                        <option key={c.id} value={c.id}>SC: {formatTrackBadgeCode(c)}</option>
+                      ))}
+                    </select>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className={`wb-msr-btn ${selectedBus.polarity ? 'r-on' : ''}`}
+                  aria-label="Invert polarity"
+                  onClick={() => updateTrackBus(selectedTrack.id, { polarity: !selectedBus.polarity })}
+                >
+                  Ø
+                </button>
+                <button
+                  type="button"
+                  className={`wb-msr-btn ${selectedBus.mono ? 's-on' : ''}`}
+                  aria-label="Mono sum"
+                  onClick={() => updateTrackBus(selectedTrack.id, { mono: !selectedBus.mono })}
+                >
+                  Σ
+                </button>
+                <button
+                  type="button"
+                  className={`wb-btn-xs ${dimSolo ? (hasAnySolo ? 'is-amber' : 'is-cyan') : ''}`}
+                  aria-pressed={dimSolo}
+                  onClick={handleToggleDimSolo}
+                >
+                  DIM SOLO
+                </button>
+              </div>
+
+              <div className="wb-m-sheet-row">
+                <label className="wb-m-sheet-slider">
+                  <span>SEND A {Math.round(selectedBus.sendA * 100)}%</span>
+                  <input
+                    type="range"
+                    aria-label="Send A"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={selectedBus.sendA}
+                    onChange={(e) => updateTrackBus(selectedTrack.id, { sendA: parseFloat(e.target.value) })}
+                  />
+                </label>
+                <label className="wb-m-sheet-slider">
+                  <span>SEND B {Math.round(selectedBus.sendB * 100)}%</span>
+                  <input
+                    type="range"
+                    aria-label="Send B"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={selectedBus.sendB}
+                    onChange={(e) => updateTrackBus(selectedTrack.id, { sendB: parseFloat(e.target.value) })}
+                  />
+                </label>
+              </div>
+
+              <div className="wb-aux-dock is-mobile">
+                <AuxReturnMiniStrip
+                  auxId="a"
+                  compact
+                  inspecting={inspectAuxId === 'a'}
+                  onToggleInspect={() => setInspectAuxId((cur) => (cur === 'a' ? null : 'a'))}
+                />
+                <AuxReturnMiniStrip
+                  auxId="b"
+                  compact
+                  inspecting={inspectAuxId === 'b'}
+                  onToggleInspect={() => setInspectAuxId((cur) => (cur === 'b' ? null : 'b'))}
+                />
+              </div>
+            </div>
+          </Modal>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="wb-mix-master-split">
+    <div className={`wb-mix-master-split ${mixerRoutingOpen ? 'is-routing-open' : ''}`}>
       <div className="wb-console-col">
         {pageCount > 1 && (
           <div className="wb-bank-bar">
-            <button
-              type="button"
-              className="wb-btn-xs"
-              disabled={safePage <= 0}
-              onClick={() => setBankPage((p) => Math.max(0, p - 1))}
-              aria-label="Previous channel bank"
-            >
-              <ChevronLeft size={10} />
-            </button>
-            <span className="wb-bank-label">
-              BANK {safePage + 1}/{pageCount} · {safePage * pageSlots + 1}–
-              {Math.min(nonMaster.length, (safePage + 1) * pageSlots)} + MST
-            </span>
-            <button
-              type="button"
-              className="wb-btn-xs"
-              disabled={safePage >= pageCount - 1}
-              onClick={() => setBankPage((p) => Math.min(pageCount - 1, p + 1))}
-              aria-label="Next channel bank"
-            >
-              <ChevronRight size={10} />
-            </button>
+            <div className="wb-pager-inline">
+              <button
+                type="button"
+                className="wb-btn-xs"
+                disabled={safePage <= 0}
+                onClick={() => setBankPage((p) => Math.max(0, p - 1))}
+                aria-label="Previous channel bank"
+              >
+                <ChevronLeft size={10} />
+              </button>
+              <span className="wb-bank-label">
+                {safePage + 1}/{pageCount}
+              </span>
+              <button
+                type="button"
+                className="wb-btn-xs"
+                disabled={safePage >= pageCount - 1}
+                onClick={() => setBankPage((p) => Math.min(pageCount - 1, p + 1))}
+                aria-label="Next channel bank"
+              >
+                <ChevronRight size={10} />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1688,7 +2048,19 @@ export const Mixer: React.FC<MixerProps> = ({ onOpenTrackFx, onSelectTrack, mobi
         </div>
       </div>
 
-      <CompactMaster />
+      {mixerRoutingOpen ? (
+        <RoutingMatrixPane
+          channels={visibleChannels.filter((c) => c.id !== 'master')}
+          allTracks={tracks}
+          selectedTrack={selectedTrack}
+          inspectAuxId={inspectAuxId}
+          onToggleInspectAux={(id) => setInspectAuxId((cur) => (cur === id ? null : id))}
+          onSelectChannel={selectChannel}
+          onOpenFx={(trackId) => onOpenTrackFx?.(trackId)}
+        />
+      ) : (
+        <CompactMaster />
+      )}
     </div>
   );
 };
