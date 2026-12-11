@@ -1,4 +1,6 @@
+import { useContext, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { IdentityContext } from '../contexts/identity';
 import { api } from '../lib/api/client';
 import { keys } from '../lib/api/keys';
 import { canonical } from '../lib/address';
@@ -11,12 +13,19 @@ export function useCreatorEarnings(
   _networkFilter?: NetworkFilter,
   enabled = true,
 ) {
+  const identity = useContext(IdentityContext);
   const addr = canonical(creatorAddress);
   const cacheKey = addr ? `earnings:${addr}` : '';
-  const cached = cacheKey ? readTimed<CreatorEarningsResponse>(cacheKey) : null;
+  const cached = useMemo(
+    () => (cacheKey ? readTimed<CreatorEarningsResponse>(cacheKey) : null),
+    [cacheKey],
+  );
+  const waitForReconnect = Boolean(
+    identity?.isReconnecting && addr && !api.getSignedSessionToken(addr),
+  );
   return useQuery({
     queryKey: keys.earnings.creator(addr),
-    enabled: Boolean(addr && enabled),
+    enabled: Boolean(addr && enabled) && !waitForReconnect,
     initialData: () => cached?.data,
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<CreatorEarningsResponse> => {

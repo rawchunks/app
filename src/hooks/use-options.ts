@@ -1,7 +1,8 @@
+import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../lib/api/client';
 import { readTimed, writeTimed } from '../lib/storage/quota';
-import type { Scope, Task } from '../lib/schema';
+import type { RemixMode, Scope, SpacePreset, Task } from '../lib/schema';
 
 export interface Choice {
   id: string;
@@ -9,6 +10,18 @@ export interface Choice {
   credits?: number;
   eta?: string;
   description?: string;
+  model?: string;
+}
+export type QualityTier = 'fast' | 'balanced' | 'master';
+export interface QualityTierOption {
+  id: QualityTier;
+  label: string;
+  desc: string;
+}
+export interface SeparatorModeOption {
+  id: 'pro-vocals' | 'hybrid' | 'standard' | '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+  label: string;
+  desc: string;
 }
 export interface TagItem {
   id: string;
@@ -59,7 +72,7 @@ export interface RemixPreset {
   desc: string;
 }
 export interface RemixModeOption {
-  id: 'style' | 'preserve';
+  id: RemixMode;
   label: string;
   desc: string;
 }
@@ -78,18 +91,67 @@ export interface SculptModeOption {
 }
 export interface Parameter {
   label: string;
-  type: 'number' | 'select' | 'text' | 'multiselect';
+  type: 'number' | 'select' | 'text' | 'multiselect' | 'boolean';
   min?: number;
   max?: number;
   step?: number;
+  default?: number | boolean | string;
+  auto?: boolean;
   options?: Choice[];
   tasks?: Task[];
+}
+export interface VoiceRangeParameter {
+  label: string;
+  type: 'number';
+  min: number;
+  max: number;
+  step: number;
+  default: number;
+  auto?: boolean;
+}
+export interface VoiceOptions {
+  minActiveSec: number;
+  maxAttempts: number;
+  challengeTtlSec: number;
+  policyVersion: string;
+  modes?: Choice[];
+  instant?: {
+    credits: number;
+    minSec: number;
+    maxSec: number;
+    maxBytesMb: number;
+  };
+  train?: {
+    credits: number;
+    minSec: number;
+    recommendedSec: number;
+    maxSec: number;
+    maxClips: number;
+    maxBytesMb: number;
+  };
+  parameters?: {
+    resemblance?: VoiceRangeParameter;
+    pitch?: VoiceRangeParameter;
+    harmony?: { label: string; type: 'boolean'; default: boolean };
+    blend?: VoiceRangeParameter;
+    vibratoRate?: VoiceRangeParameter;
+    vibratoDepth?: VoiceRangeParameter;
+    fryRepair?: VoiceRangeParameter;
+    spacePresets?: Array<{ id: SpacePreset; label: string }>;
+  };
 }
 export interface Options {
   generation: {
     variations?: number;
     modes: Choice[];
     languages: Choice[];
+    limits?: {
+      genres: number;
+      production: number;
+      mood: number;
+      vocal: number;
+      voiceNameMax: number;
+    };
     genres?: TagCategory[];
     production?: TagCategory[];
     styles?: TagCategory[];
@@ -103,16 +165,21 @@ export interface Options {
     timeSignatures?: TimeSignatureOption[];
     tempoPresets?: TempoPresetOption[];
     durationPresets?: DurationPresetOption[];
-    duration: { min: number; max: number };
+    duration: { min: number; max: number; default?: number };
     parameters: Record<string, Parameter>;
   };
   editing: {
     modes: Choice[];
     tasks: (Choice & { modes: string[]; description: string })[];
+    tiers?: Partial<Record<QualityTier, { model: string; steps: number; credits: number }>>;
     editModes: Choice[];
     stems: Choice[];
     tracks?: Choice[];
     qualities?: Choice[];
+    qualityTiers?: QualityTierOption[];
+    separatorModes?: SeparatorModeOption[];
+    takes?: { min: number; max: number; default: number };
+    extendDeltas?: number[];
     editPresets?: EditPreset[];
     remixPresets?: RemixPreset[];
     remixModes?: RemixModeOption[];
@@ -136,20 +203,30 @@ export interface Options {
       match: number;
     };
   };
+  voices?: VoiceOptions;
+  samples?: {
+    minScanSec: number;
+    tileTargetSec: number;
+    thresholds: {
+      caution: number;
+      match: number;
+    };
+  };
 }
 
 export function useOptions() {
+  const cached = useMemo(() => readTimed<Options>('music:options'), []);
   return useQuery({
     queryKey: ['music-options'],
-    initialData: () => readTimed<Options>('music:options')?.data,
-    initialDataUpdatedAt: 0,
-    queryFn: async (): Promise<Options> => {
-      const response = await api.fetch('/api/options', { cache: 'no-store' });
+    initialData: () => cached?.data,
+    initialDataUpdatedAt: cached?.updatedAt ?? 0,
+    queryFn: async ({ signal }): Promise<Options> => {
+      const response = await api.fetch('/api/options', { signal });
       if (!response.ok) throw new Error('AI options are unavailable, try again in a minute.');
       const data = (await response.json()) as Options;
       writeTimed('music:options', data);
       return data;
     },
-    staleTime: 60_000,
+    staleTime: 5 * 60_000,
   });
 }

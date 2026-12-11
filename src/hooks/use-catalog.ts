@@ -11,7 +11,7 @@ import {
   songInAlbum,
   updateAlbumApi,
 } from './use-albums';
-import { deleteSong } from '@/lib/api/songs';
+import { deleteSong, loadDownloadableAudio } from '@/lib/api/songs';
 import { inferAudioExtension } from '@/lib/audio/media';
 import { store } from '@/lib/store';
 import type { Album, Song } from '@/lib/schema';
@@ -62,14 +62,12 @@ export function useCatalog({
     }
     setDownloadingId(song.id);
     try {
-      const res = await fetch(song.url);
-      if (!res.ok) throw new Error('Could not download the audio');
-      const blob = await res.blob();
-      const ext = inferAudioExtension(res.headers.get('content-type') || blob.type, song.url);
+      const { blob, contentType } = await loadDownloadableAudio(song.url, activeAddress ?? undefined);
+      const ext = inferAudioExtension(contentType || blob.type, song.url);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `${song.title.replace(/\s+/g, '_').toLowerCase()}.${ext}`;
+      anchor.download = `${song.title.trim().split(' ').filter(Boolean).join('_').toLowerCase()}.${ext}`;
       if (downloadRef.current) {
         downloadRef.current.link.remove();
         URL.revokeObjectURL(downloadRef.current.url);
@@ -84,7 +82,7 @@ export function useCatalog({
     } finally {
       setDownloadingId(null);
     }
-  }, [downloadingId]);
+  }, [activeAddress, downloadingId]);
 
   const removeTrack = useCallback(async (songId: string): Promise<boolean> => {
     try {
