@@ -1011,14 +1011,43 @@ const CautionGate: React.FC<CautionGateProps> = ({
   );
 };
 
-export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = true, inline = false }) => {
+export const Sampler: React.FC<SamplerProps> = ({
+  track: propTrack,
+  onImportComplete,
+  onCaptureVoice,
+  active = true,
+  inline = false,
+}) => {
   const songId = useDawStore((s) => s.songId);
   const tracks = useDawStore((s) => s.tracks);
+  const selectedTrackId = useDawStore((s) => s.selectedTrackId);
+  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const addTrack = useDawStore((s) => s.addTrack);
+  const addInstrumentTrack = useDawStore((s) => s.addInstrumentTrack);
   const addClip = useDawStore((s) => s.addClip);
   const addTrackDevice = useDawStore((s) => s.addTrackDevice);
   const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
   const isPlaying = useDawStore((s) => s.isPlaying);
+
+  const boundSamplerTrack = useMemo(() => {
+    if (propTrack && (propTrack.instrumentKind === 'sampler' || propTrack.type === 'sample')) {
+      return propTrack;
+    }
+    const sel = tracks.find((t) => t.id === selectedTrackId);
+    if (sel && (sel.instrumentKind === 'sampler' || sel.type === 'sample')) {
+      return sel;
+    }
+    return (
+      tracks.find(
+        (t) =>
+          t.instrumentKind === 'sampler' ||
+          (t.devices ?? []).some((d) => d.kind === 'sampler') ||
+          (t.samplerZones && t.samplerZones.length > 0),
+      ) ??
+      tracks.find((t) => t.type === 'sample') ??
+      null
+    );
+  }, [propTrack, tracks, selectedTrackId]);
 
   const theme = useMemo(() => readTheme(), []);
   const isMobile = useMobile();
@@ -1027,15 +1056,26 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
   const [fileName, setFileName] = useState<string>('');
   const [fileUrl, setFileUrl] = useState<string>('');
+  const [sampleOpfsKey, setSampleOpfsKey] = useState<string>('');
   const [peaks, setPeaks] = useState<number[]>([]);
   const [numSlices, setNumSlices] = useState<number>(8);
+  const [zones, setZones] = useState<ExtendedSamplerZone[]>([]);
   const [slicePage, setSlicePage] = useState<number>(0);
+  const [chopPage, setChopPage] = useState<number>(0);
   const [activeSlice, setActiveSlice] = useState<number | null>(null);
+  const [draggingBoundary, setDraggingBoundary] = useState<number | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [importing, setImporting] = useState(false);
   const [choppingTrackId, setChoppingTrackId] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  useModalTabSwitch('sampler', setIsModalOpen);
+  const [sourceKind, setSourceKind] = useState<Provenance>('upload');
+  const [sourceClipUrl, setSourceClipUrl] = useState<string | null>(null);
+  const [gate, setGate] = useState<Gate>({ status: 'idle' });
+  const [reportOpen, setReportOpen] = useState(false);
+  const [engineMode, setEngineMode] = useState<SamplerEngineMode>('repitch');
+  const [waveSize, setWaveSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
   // ADSR envelope state
   const [attack, setAttack] = useState<number>(0.005);
@@ -1043,29 +1083,566 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
   const [sustain, setSustain] = useState<number>(0.8);
   const [release, setRelease] = useState<number>(0.25);
 
+  // Granular synthesis state (params 8..12)
+  const [grainMs, setGrainMs] = useState<number>(60);
+  const [density, setDensity] = useState<number>(8);
+  const [jitter, setJitter] = useState<number>(0.15);
+  const [detune, setDetune] = useState<number>(5);
+  const [spread, setSpread] = useState<number>(0.35);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const sfzInputRef = useRef<HTMLInputElement | null>(null);
+  const captureUnsubRef = useRef<(() => void) | null>(null);
+  const captureLeftRef = useRef<Float32Array[]>([]);
+  const captureRightRef = useRef<Float32Array[]>([]);
+  const captureFramesRef = useRef<number>(0);
+  const captureSampleRateRef = useRef<number>(48000);
+  const isRecordingRef = useRef<boolean>(false);
   const waveBoxRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const modalCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ownsObjectUrlRef = useRef<boolean>(false);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const dragBoundaryRef = useRef<{ idx: number; moved: boolean } | null>(null);
+  const hydratedSigRef = useRef<string>('');
+  const manualResetTrackRef = useRef<string | null>(null);
+  const gateHeldRef = useRef<boolean>(false);
+  const activePreviewRef = useRef<{
+    trackId: string;
+    midi: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const previewSeqRef = useRef<number>(0);
+  const prevBoundTrackIdRef = useRef<string | null>(boundSamplerTrack?.id ?? null);
+  const audioBufferRef = useRef<AudioBuffer | null>(audioBuffer);
+  audioBufferRef.current = audioBuffer;
+  const fileUrlRef = useRef<string>(fileUrl);
+  fileUrlRef.current = fileUrl;
+  const zonesRef = useRef<ExtendedSamplerZone[]>(zones);
+  zonesRef.current = zones;
 
-  const waveSize = useSize(waveBoxRef);
+  const cancelScan = useCallback(() => {
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+      scanAbortRef.current = null;
+    }
+  }, []);
 
-  const choppableTracks = useMemo(
-    () => tracks.filter((t) => t.clips.some((c) => Boolean(c.url))).slice(0, 6),
-    [tracks],
+  const stopSamplerPreview = useCallback(() => {
+    previewSeqRef.current += 1;
+    const activePrev = activePreviewRef.current;
+    activePreviewRef.current = null;
+    if (activePrev) {
+      if (activePrev.timer !== null) clearTimeout(activePrev.timer);
+      if (typeof dspHost?.releaseSamplerNote === 'function') {
+        try {
+          dspHost.releaseSamplerNote(activePrev.trackId, activePrev.midi);
+        } catch (err) {
+          console.warn('[Sampler] releaseSamplerNote failed during stop:', err);
+        }
+      }
+    }
+    setPreviewing(false);
+  }, []);
+
+  useEffect(
+    () => () => {
+      cancelScan();
+      stopSamplerPreview();
+      if (isRecordingRef.current) {
+        isRecordingRef.current = false;
+        try {
+          dspHost.setCaptureActive(false);
+        } catch (err) {
+          console.warn('[Sampler] setCaptureActive(false) failed during unmount:', err);
+        }
+      }
+      captureUnsubRef.current?.();
+      captureUnsubRef.current = null;
+    },
+    [cancelScan, stopSamplerPreview],
   );
 
+  // Persist zones to bound sampler track, upload sample PCM, and push multi-layer velocity zones
+  const syncZonesToTrack = useCallback(
+    (
+      trackId: string,
+      nextZones: ExtendedSamplerZone[],
+      deviceId?: string,
+      bufferOverride?: AudioBuffer | null,
+      urlOverride?: string,
+    ) => {
+      const buf = bufferOverride !== undefined ? bufferOverride : audioBufferRef.current;
+      const url = urlOverride ?? fileUrlRef.current;
+      let resolvedClipId = nextZones.find((z) => typeof z.clipId === 'number' && z.clipId > 0)?.clipId ?? 0;
+
+      if (buf && typeof dspHost?.uploadClip === 'function') {
+        try {
+          const meta = dspHost.uploadClip(`sampler:${trackId}`, url || `sampler:${trackId}`, buf);
+          if (meta.clipId > 0) {
+            resolvedClipId = meta.clipId;
+          }
+        } catch (err) {
+          console.warn('[Sampler] uploadClip deferred until engine init:', err);
+        }
+      }
+
+      const zonesWithClip: ExtendedSamplerZone[] = nextZones.map((z) => ({
+        ...z,
+        ...(resolvedClipId > 0 ? { clipId: resolvedClipId } : {}),
+      }));
+
+      useDawStore.setState((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId ? { ...t, samplerZones: zonesWithClip } : t,
+        ),
+      }));
+
+      const sr = Math.max(1, buf?.sampleRate || dspHost.sampleRate || 48000);
+      const { configs: zoneConfigs, fullVelPingPongIndices } = buildSamplerZoneConfigs(
+        trackId,
+        zonesWithClip,
+        resolvedClipId,
+        sr,
+        buf,
+      );
+
+      if (typeof dspHost?.setSamplerZones === 'function') {
+        try {
+          dspHost.setSamplerZones(trackId, zoneConfigs);
+        } catch (err) {
+          console.warn('[Sampler] setSamplerZones deferred until engine init:', err);
+        }
+      }
+
+      if (typeof dspHost?.setSamplerZone === 'function') {
+        for (const idx of fullVelPingPongIndices) {
+          const zone = zonesWithClip[idx];
+          if (!zone) continue;
+          try {
+            dspHost.setSamplerZone(trackId, idx, zone, deviceId);
+          } catch (err) {
+            console.warn('[Sampler] setSamplerZone deferred until engine init:', err);
+          }
+        }
+      }
+      if (typeof dawEngine?.setSamplerZoneRoundRobin === 'function') {
+        zonesWithClip.forEach((zone, idx) => {
+          try {
+            dawEngine.setSamplerZoneRoundRobin(
+              trackId,
+              deviceId ?? '__inst_sampler__',
+              idx,
+              Math.max(0, Math.min(8, Math.round(zone.rrGroup ?? 0))),
+              Math.max(0, Math.min(7, Math.round(zone.rrIndex ?? 0))),
+            );
+          } catch (err) {
+            console.warn('[Sampler] setSamplerZoneRoundRobin deferred until engine init:', err);
+          }
+        });
+      }
+    },
+    [],
+  );
+
+  // Sync ADSR edits to the active bound sampler track device if one exists
+  const updateAdsr = useCallback(
+    (key: 'attack' | 'decay' | 'sustain' | 'release', value: number) => {
+      if (key === 'attack') setAttack(value);
+      if (key === 'decay') setDecay(value);
+      if (key === 'sustain') setSustain(value);
+      if (key === 'release') setRelease(value);
+
+      if (boundSamplerTrack) {
+        const samplerDev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        if (samplerDev) {
+          updateTrackDevice(boundSamplerTrack.id, samplerDev.id, {
+            params: { [key]: value },
+          });
+        }
+      }
+    },
+    [boundSamplerTrack, updateTrackDevice],
+  );
+
+  // Sync pitch/time playback engine mode (Repitch / Sliced / Elastic / Granular) to sampler device
+  const updateEngineMode = useCallback(
+    (mode: SamplerEngineMode) => {
+      setEngineMode(mode);
+      if (boundSamplerTrack) {
+        const samplerDev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        if (samplerDev) {
+          updateTrackDevice(boundSamplerTrack.id, samplerDev.id, {
+            params: { playbackMode: mode },
+          });
+        }
+      }
+    },
+    [boundSamplerTrack, updateTrackDevice],
+  );
+
+  // Sync Granular synthesis parameters (params 8..12) to sampler device
+  const updateGranularParam = useCallback(
+    (key: 'grainMs' | 'density' | 'jitter' | 'detune' | 'spread', value: number) => {
+      if (key === 'grainMs') setGrainMs(value);
+      if (key === 'density') setDensity(value);
+      if (key === 'jitter') setJitter(value);
+      if (key === 'detune') setDetune(value);
+      if (key === 'spread') setSpread(value);
+      if (boundSamplerTrack) {
+        const samplerDev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        if (samplerDev) {
+          updateTrackDevice(boundSamplerTrack.id, samplerDev.id, {
+            params: { [key]: value },
+          });
+        }
+      }
+    },
+    [boundSamplerTrack, updateTrackDevice],
+  );
+
+  const handleSfzImport = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const totalSamples = audioBufferRef.current?.length ?? 48000;
+        const parsed = parseSfzZones(text, totalSamples, fileUrlRef.current || undefined);
+        if (parsed.length === 0) {
+          toast.info('No <region> entries found in SFZ file');
+          return;
+        }
+        setZones(parsed);
+        setActiveSlice(0);
+        setSlicePage(0);
+        if (boundSamplerTrack) {
+          const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+          syncZonesToTrack(boundSamplerTrack.id, parsed, dev?.id);
+        }
+        toast.success(`Imported ${parsed.length} SFZ zone${parsed.length === 1 ? '' : 's'} from ${file.name}`);
+      } catch (err) {
+        console.warn('[Sampler] SFZ import failed:', err);
+        toast.error('Failed to parse SFZ zone map');
+      }
+    },
+    [boundSamplerTrack, syncZonesToTrack],
+  );
+
+  // Auto-hydrate PCM waveform & zones on mount, modal reopen, or track switch
+  const boundSamplerDev = useMemo(
+    () => (boundSamplerTrack?.devices ?? []).find((d) => d.kind === 'sampler') ?? null,
+    [boundSamplerTrack],
+  );
+  const boundFirstClip = useMemo(
+    () => boundSamplerTrack?.clips.find((c) => Boolean(c.buffer || c.url)) ?? boundSamplerTrack?.clips[0] ?? null,
+    [boundSamplerTrack],
+  );
+  const boundDevSampleUrl =
+    typeof boundSamplerDev?.params?.sampleUrl === 'string'
+      ? boundSamplerDev.params.sampleUrl.trim()
+      : '';
+  const boundDevOpfsKey =
+    typeof boundSamplerDev?.params?.sampleOpfsKey === 'string'
+      ? boundSamplerDev.params.sampleOpfsKey.trim()
+      : '';
+  const boundDevSampleName =
+    typeof boundSamplerDev?.params?.sampleName === 'string'
+      ? boundSamplerDev.params.sampleName.trim()
+      : '';
+
+  useEffect(() => {
+    const nextId = boundSamplerTrack?.id ?? null;
+    if (prevBoundTrackIdRef.current === nextId) return;
+    prevBoundTrackIdRef.current = nextId;
+    stopSamplerPreview();
+    if (!boundSamplerTrack) return;
+    const zoneUrl =
+      boundSamplerTrack.samplerZones?.find((z) => typeof z.url === 'string' && z.url.trim())?.url?.trim() ?? '';
+    const hasCandidate = Boolean(
+      boundFirstClip?.buffer || boundFirstClip?.id || boundDevSampleUrl || boundFirstClip?.url || zoneUrl || boundDevOpfsKey,
+    );
+    if (!hasCandidate) {
+      hydratedSigRef.current = '';
+      manualResetTrackRef.current = null;
+      setAudioBuffer(null);
+      setFileName('');
+      setFileUrl('');
+      setSampleOpfsKey('');
+      setPeaks([]);
+      setZones([]);
+      setActiveSlice(null);
+      setGate({ status: 'idle' });
+    }
+  }, [boundSamplerTrack, boundFirstClip, boundDevSampleUrl, boundDevOpfsKey, stopSamplerPreview]);
+
+  useEffect(() => {
+    if (!boundSamplerTrack) return;
+    if (manualResetTrackRef.current && manualResetTrackRef.current !== boundSamplerTrack.id) {
+      manualResetTrackRef.current = null;
+    }
+    if (manualResetTrackRef.current === boundSamplerTrack.id) return;
+
+    const zoneUrl =
+      boundSamplerTrack.samplerZones?.find((z) => typeof z.url === 'string' && z.url.trim())?.url?.trim() ?? '';
+    const candidateUrl = boundDevSampleUrl || boundFirstClip?.url || zoneUrl || '';
+    const hasCandidate = Boolean(
+      boundFirstClip?.buffer || boundFirstClip?.id || candidateUrl || boundDevOpfsKey,
+    );
+    if (!hasCandidate) return;
+
+    const sig = `${boundSamplerTrack.id}|${boundFirstClip?.id ?? ''}|${candidateUrl}|${boundDevOpfsKey}`;
+    if (hydratedSigRef.current === sig && audioBufferRef.current) return;
+
+    let cancelled = false;
+    const opfsCandidates = [
+      boundDevOpfsKey,
+      boundFirstClip?.id ? `sampler:${boundFirstClip.id}` : '',
+      boundFirstClip?.id ? `rec:${boundFirstClip.id}` : '',
+      `sampler:${boundSamplerTrack.id}`,
+    ].filter(Boolean);
+
+    void (async () => {
+      let decoded: AudioBuffer | null = boundFirstClip?.buffer ?? null;
+      if (!decoded && boundFirstClip && typeof dawEngine.getClipAudioBuffer === 'function') {
+        decoded = dawEngine.getClipAudioBuffer(boundSamplerTrack.id, boundFirstClip.id) ?? null;
+      }
+      if (!decoded && candidateUrl) {
+        decoded = getCachedDecodedAudioBuffer(candidateUrl);
+      }
+
+      let resolvedUrl = candidateUrl;
+      let resolvedOpfsKey = boundDevOpfsKey;
+      let ownsNewUrl = false;
+
+      if (!decoded) {
+        for (const key of opfsCandidates) {
+          try {
+            const stored = await opfsStore.get(key);
+            if (cancelled) return;
+            if (stored.bytes && stored.bytes.byteLength > 0) {
+              const blob = new Blob([stored.bytes], {
+                type: stored.entry?.contentType || 'audio/wav',
+              });
+              decoded = await decodeAudioFile(blob);
+              if (cancelled) return;
+              resolvedOpfsKey = key;
+              if (!resolvedUrl || resolvedUrl.startsWith('blob:')) {
+                resolvedUrl = URL.createObjectURL(blob);
+                ownsNewUrl = true;
+              }
+              break;
+            }
+          } catch (err) {
+            console.warn('[Sampler] Cache lookup skipped for key:', key, err);
+          }
+        }
+      }
+
+      if (!decoded && candidateUrl) {
+        try {
+          const res = await fetch(candidateUrl);
+          if (cancelled) return;
+          if (res.ok) {
+            const blob = await res.blob();
+            if (cancelled) return;
+            decoded = await decodeAudioFile(blob);
+          }
+        } catch (err) {
+          console.warn('[Sampler] Source URL fetch failed:', candidateUrl, err);
+        }
+      }
+
+      if (cancelled || !decoded) return;
+
+      if (resolvedUrl) {
+        setCachedDecodedAudioBuffer(resolvedUrl, decoded);
+      }
+
+      const devParams = boundSamplerDev?.params;
+      if (devParams) {
+        if (typeof devParams.attack === 'number' && Number.isFinite(devParams.attack)) {
+          setAttack(devParams.attack);
+        }
+        if (typeof devParams.decay === 'number' && Number.isFinite(devParams.decay)) {
+          setDecay(devParams.decay);
+        }
+        if (typeof devParams.sustain === 'number' && Number.isFinite(devParams.sustain)) {
+          setSustain(devParams.sustain);
+        }
+        if (typeof devParams.release === 'number' && Number.isFinite(devParams.release)) {
+          setRelease(devParams.release);
+        }
+        if (devParams.playbackMode !== undefined) {
+          setEngineMode(normalizeEngineMode(devParams.playbackMode));
+        }
+        if (typeof devParams.grainMs === 'number' && Number.isFinite(devParams.grainMs)) {
+          setGrainMs(devParams.grainMs);
+        }
+        if (typeof devParams.density === 'number' && Number.isFinite(devParams.density)) {
+          setDensity(devParams.density);
+        }
+        if (typeof devParams.jitter === 'number' && Number.isFinite(devParams.jitter)) {
+          setJitter(devParams.jitter);
+        }
+        if (typeof devParams.detune === 'number' && Number.isFinite(devParams.detune)) {
+          setDetune(devParams.detune);
+        }
+        if (typeof devParams.spread === 'number' && Number.isFinite(devParams.spread)) {
+          setSpread(devParams.spread);
+        }
+      }
+
+      const rawZones = boundSamplerTrack.samplerZones ?? [];
+      const hydratedZones: ExtendedSamplerZone[] =
+        rawZones.length > 0
+          ? rawZones.map((z, idx) =>
+              normalizeSamplerZone(z as ExtendedSamplerZone, idx, decoded.length, resolvedUrl || undefined),
+            )
+          : buildEqualZones(decoded, 8, resolvedUrl || undefined);
+
+      const stripSamplePrefix = (rawName: string): string => {
+        const upper = rawName.toUpperCase();
+        return upper.startsWith('SAMPLE:') ? rawName.slice(7).trim() : rawName;
+      };
+      const resolvedName =
+        boundDevSampleName ||
+        boundFirstClip?.name ||
+        stripSamplePrefix(boundSamplerTrack.name) ||
+        'Sample';
+
+      if (fileUrlRef.current && ownsObjectUrlRef.current && fileUrlRef.current !== resolvedUrl) {
+        URL.revokeObjectURL(fileUrlRef.current);
+      }
+      ownsObjectUrlRef.current = ownsNewUrl;
+      hydratedSigRef.current = sig;
+
+      setFileName(resolvedName);
+      setFileUrl(resolvedUrl);
+      setSampleOpfsKey(resolvedOpfsKey);
+      setSourceClipUrl(
+        resolvedUrl && !resolvedUrl.startsWith('blob:') && !resolvedUrl.startsWith('data:')
+          ? resolvedUrl
+          : null,
+      );
+      setAudioBuffer(decoded);
+      setPeaks(extractPeaksFromBuffer(decoded, 128));
+      setZones(hydratedZones);
+      setNumSlices(hydratedZones.length);
+
+      syncZonesToTrack(
+        boundSamplerTrack.id,
+        hydratedZones,
+        boundSamplerDev?.id,
+        decoded,
+        resolvedUrl,
+      );
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    active,
+    isModalOpen,
+    boundSamplerTrack,
+    boundSamplerDev,
+    boundFirstClip,
+    boundDevSampleUrl,
+    boundDevOpfsKey,
+    boundDevSampleName,
+    syncZonesToTrack,
+  ]);
+
+  // Reliable waveform box measurement inside modal & inline containers (zero 0px canvas renders)
+  useEffect(() => {
+    if (!audioBuffer) return;
+    let rafId = 0;
+    let observer: ResizeObserver | null = null;
+
+    const measure = () => {
+      const el = waveBoxRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const parentW = el.parentElement?.getBoundingClientRect().width ?? 0;
+      const nextW = Math.round(rect.width || el.clientWidth || parentW);
+      const nextH = Math.round(rect.height || el.clientHeight || 64);
+      if (nextW > 0 || nextH > 0) {
+        setWaveSize((prev) =>
+          prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH },
+        );
+      }
+    };
+
+    measure();
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(measure);
+    }
+
+    const el = waveBoxRef.current;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver((entries) => {
+        const cr = entries[0]?.contentRect;
+        const rect = el.getBoundingClientRect();
+        const nextW = Math.round(cr?.width || rect.width || el.clientWidth || 0);
+        const nextH = Math.round(cr?.height || rect.height || el.clientHeight || 64);
+        if (nextW > 0 || nextH > 0) {
+          setWaveSize((prev) =>
+            prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH },
+          );
+        }
+      });
+      observer.observe(el);
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', measure);
+    }
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      observer?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', measure);
+      }
+    };
+  }, [isModalOpen, audioBuffer]);
+
+  const choppableTracks = useMemo(
+    () => tracks.filter((t) => t.clips.some((c) => Boolean(c.url))),
+    [tracks],
+  );
+  const chopsPerPage = isMobile ? 4 : 6;
+  const chopPageCount = Math.max(1, Math.ceil(choppableTracks.length / chopsPerPage));
+  const safeChopPage = Math.max(0, Math.min(chopPage, chopPageCount - 1));
+  const visibleChoppableTracks = useMemo(
+    () =>
+      choppableTracks.slice(
+        safeChopPage * chopsPerPage,
+        (safeChopPage + 1) * chopsPerPage,
+      ),
+    [choppableTracks, safeChopPage, chopsPerPage],
+  );
+
+  const effectiveZones = useMemo<ExtendedSamplerZone[]>(() => {
+    if (!audioBuffer) return [];
+    if (zones.length > 0) return zones;
+    return buildEqualZones(audioBuffer, numSlices, fileUrl || undefined);
+  }, [audioBuffer, zones, numSlices, fileUrl]);
+
+  const effectiveSliceCount = effectiveZones.length || numSlices;
+  const selectedZoneIdx = activeSlice !== null
+    ? Math.max(0, Math.min(effectiveZones.length - 1, activeSlice))
+    : 0;
+  const selectedZone = effectiveZones[selectedZoneIdx] ?? null;
+
   const slicesPerPage = isMobile ? 4 : 8;
-  const slicePageCount = Math.max(1, Math.ceil(numSlices / slicesPerPage));
+  const slicePageCount = Math.max(1, Math.ceil(effectiveSliceCount / slicesPerPage));
   const safeSlicePage = Math.max(0, Math.min(slicePage, slicePageCount - 1));
   const visibleSlices = useMemo(() => {
     const start = safeSlicePage * slicesPerPage;
-    const end = Math.min(numSlices, start + slicesPerPage);
+    const end = Math.min(effectiveSliceCount, start + slicesPerPage);
     return Array.from({ length: Math.max(0, end - start) }, (_, i) => start + i);
-  }, [safeSlicePage, slicesPerPage, numSlices]);
+  }, [safeSlicePage, slicesPerPage, effectiveSliceCount]);
 
   useEffect(
     () => () => {
@@ -1074,31 +1651,84 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
     [fileUrl],
   );
 
+  const isGated = gate.status === 'caution' || gate.status === 'blocked';
+  const isChecking = gate.status === 'checking' || importing;
+
   useEffect(() => {
     if (!audioBuffer) return;
     const targets = [canvasRef.current, isModalOpen ? modalCanvasRef.current : null].filter(
       (c): c is HTMLCanvasElement => Boolean(c),
     );
     const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    const totalSamples = Math.max(1, audioBuffer.length);
+    const boxRect = waveBoxRef.current?.getBoundingClientRect();
+
+    const matchRange =
+      gate.status === 'blocked' || gate.status === 'caution'
+        ? (() => {
+            const top = gate.scan.matches[0];
+            const total = Math.max(0.01, audioBuffer.duration);
+            if (!top) return { startFrac: 0, endFrac: 1 };
+            const s = Math.max(0, Math.min(1, top.start / total));
+            const e = Math.max(s + 0.05, Math.min(1, top.end / total));
+            return { startFrac: s, endFrac: Math.min(1, e) };
+          })()
+        : null;
 
     for (const canvas of targets) {
       const ctx = canvas.getContext('2d');
       if (!ctx) continue;
 
-      const width = Math.max(160, canvas.clientWidth || waveSize.width || 320);
-      const height = Math.max(32, canvas.clientHeight || waveSize.height || 56);
+      const width = Math.max(
+        160,
+        Math.round(
+          canvas.clientWidth ||
+            boxRect?.width ||
+            waveSize.width ||
+            canvas.parentElement?.clientWidth ||
+            320,
+        ),
+      );
+      const height = Math.max(
+        44,
+        Math.round(canvas.clientHeight || boxRect?.height || waveSize.height || 64),
+      );
 
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      if (activeSlice !== null && numSlices > 1) {
-        const sliceW = width / numSlices;
+      const activeZone =
+        !isGated && activeSlice !== null && effectiveZones[activeSlice]
+          ? effectiveZones[activeSlice]
+          : null;
+      const activeStartFrac = activeZone ? activeZone.startSample / totalSamples : -1;
+      const activeEndFrac = activeZone ? activeZone.endSample / totalSamples : -1;
+
+      if (gate.status === 'blocked' && matchRange) {
+        const rx = width * matchRange.startFrac;
+        const rw = Math.max(4, width * (matchRange.endFrac - matchRange.startFrac));
+        ctx.fillStyle = tokenAlpha('--danger', 0.22);
+        ctx.fillRect(rx, 0, rw, height);
+        ctx.strokeStyle = tokenAlpha('--danger', 0.85);
+        ctx.lineWidth = 1;
+        ctx.strokeRect(rx + 0.5, 0.5, Math.max(1, rw - 1), height - 1);
+      } else if (gate.status === 'caution' && matchRange) {
+        const rx = width * matchRange.startFrac;
+        const rw = Math.max(4, width * (matchRange.endFrac - matchRange.startFrac));
+        ctx.fillStyle = tokenAlpha('--amber', 0.14);
+        ctx.fillRect(rx, 0, rw, height);
+      } else if (activeZone) {
         ctx.save();
-        ctx.globalAlpha = 0.16;
+        ctx.globalAlpha = 0.18;
         ctx.fillStyle = theme.accent;
-        ctx.fillRect(activeSlice * sliceW, 0, sliceW, height);
+        ctx.fillRect(
+          activeStartFrac * width,
+          0,
+          Math.max(2, (activeEndFrac - activeStartFrac) * width),
+          height,
+        );
         ctx.restore();
       }
 
@@ -1106,36 +1736,69 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
         const barSpan = width / peaks.length;
         const barW = Math.max(1, barSpan - 1);
         const midY = height / 2;
-        const maxH = height * 0.84;
+        const maxH = height * 0.82;
 
         for (let i = 0; i < peaks.length; i++) {
           const amp = Math.max(0.08, Math.min(1, peaks[i] ?? 0));
           const h = amp * maxH;
           const x = i * barSpan;
-          const sliceOfBar = Math.floor((i / peaks.length) * numSlices);
-          const inActiveSlice = activeSlice !== null && sliceOfBar === activeSlice;
-          ctx.fillStyle = inActiveSlice ? theme.accent : theme.primary;
-          ctx.globalAlpha = inActiveSlice ? 0.96 : 0.72;
+          const frac = i / peaks.length;
+          const inActiveZone =
+            activeZone !== null && frac >= activeStartFrac && frac <= activeEndFrac;
+
+          if (
+            gate.status === 'blocked' &&
+            matchRange &&
+            frac >= matchRange.startFrac &&
+            frac <= matchRange.endFrac
+          ) {
+            ctx.fillStyle = theme.error;
+            ctx.globalAlpha = 0.94;
+          } else if (gate.status === 'caution') {
+            ctx.fillStyle = theme.warning;
+            ctx.globalAlpha = 0.88;
+          } else {
+            ctx.fillStyle = inActiveZone ? theme.accent : theme.primary;
+            ctx.globalAlpha = inActiveZone ? 0.96 : 0.72;
+          }
           ctx.fillRect(x, midY - h / 2, barW, h);
         }
         ctx.globalAlpha = 1;
       }
 
-      if (numSlices > 1) {
-        ctx.strokeStyle = theme.warning;
-        ctx.globalAlpha = 0.65;
-        ctx.lineWidth = 1;
-        for (let i = 1; i < numSlices; i++) {
-          const x = Math.round((i / numSlices) * width) + 0.5;
+      if (!isGated && effectiveZones.length > 1) {
+        for (let i = 1; i < effectiveZones.length; i++) {
+          const frac = effectiveZones[i].startSample / totalSamples;
+          const x = Math.round(frac * width) + 0.5;
+          const isDrag = draggingBoundary === i;
+          ctx.strokeStyle = isDrag ? theme.accent : theme.warning;
+          ctx.globalAlpha = isDrag ? 1 : 0.78;
+          ctx.lineWidth = isDrag ? 1.5 : 1;
           ctx.beginPath();
           ctx.moveTo(x, 0);
           ctx.lineTo(x, height);
           ctx.stroke();
+
+          // Draggable top marker tab
+          ctx.fillStyle = isDrag ? theme.accent : theme.warning;
+          ctx.fillRect(x - 4, 0, 8, 7);
         }
         ctx.globalAlpha = 1;
       }
     }
-  }, [audioBuffer, peaks, numSlices, activeSlice, waveSize.width, waveSize.height, theme, isModalOpen]);
+  }, [
+    audioBuffer,
+    peaks,
+    effectiveZones,
+    activeSlice,
+    draggingBoundary,
+    waveSize.width,
+    waveSize.height,
+    theme,
+    isModalOpen,
+    gate,
+    isGated,
+  ]);
 
   const guideBufferRef = useRef(audioBuffer);
   guideBufferRef.current = audioBuffer;
@@ -1153,14 +1816,57 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
         : {},
   });
 
-  const handleFileProcess = async (file: File | Blob, customName?: string) => {
-    dawEngine.stopAuditionTake();
+  const handleResetSample = useCallback(
+    (openPicker = false) => {
+      cancelScan();
+      stopSamplerPreview();
+      if (boundSamplerTrack) {
+        manualResetTrackRef.current = boundSamplerTrack.id;
+      }
+      hydratedSigRef.current = '';
+      setPreviewing(false);
+      setActiveSlice(null);
+      setAudioBuffer(null);
+      setPeaks([]);
+      setZones([]);
+      setFileUrl('');
+      setFileName('');
+      setSampleOpfsKey('');
+      setSourceKind('upload');
+      setSourceClipUrl(null);
+      setGate({ status: 'idle' });
+      setReportOpen(false);
+      setImporting(false);
+      if (openPicker) {
+        fileInputRef.current?.click();
+      }
+    },
+    [cancelScan, boundSamplerTrack],
+  );
+
+  const handleFileProcess = async (
+    file: File | Blob,
+    customName?: string,
+    kind: 'upload' | 'mic' = 'upload',
+  ) => {
+    cancelScan();
+    stopSamplerPreview();
+    manualResetTrackRef.current = null;
     setPreviewing(false);
     setActiveSlice(null);
     setAudioBuffer(null);
     setPeaks([]);
+    setZones([]);
+    setSourceKind(kind);
+    setSourceClipUrl(null);
+    setGate({ status: 'idle' });
+    setReportOpen(false);
+    setImporting(false);
+
     const name = customName || (file instanceof File ? file.name : `sample-${Date.now()}.wav`);
+    const opfsKey = `sampler:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     setFileName(name);
+    setSampleOpfsKey(opfsKey);
     const objectUrl = URL.createObjectURL(file);
     ownsObjectUrlRef.current = true;
     setFileUrl(objectUrl);
@@ -1168,9 +1874,37 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
     try {
       const decoded = await decodeAudioFile(file);
       const generatedPeaks = extractPeaksFromBuffer(decoded, 128);
+      const initialZones = buildEqualZones(decoded, numSlices, objectUrl);
+      setCachedDecodedAudioBuffer(objectUrl, decoded);
       setAudioBuffer(decoded);
       setPeaks(generatedPeaks);
+      setZones(initialZones);
       setIsModalOpen(true);
+
+      if (typeof file.arrayBuffer === 'function') {
+        void file
+          .arrayBuffer()
+          .then((ab) => opfsStore.put(opfsKey, ab, file.type || 'audio/wav'))
+          .catch((err) => {
+            console.warn('[Sampler] Failed to cache uploaded sample:', err);
+          });
+      }
+
+      if (boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        if (dev) {
+          updateTrackDevice(boundSamplerTrack.id, dev.id, {
+            params: {
+              sampleUrl: objectUrl,
+              sampleName: name,
+              sampleOpfsKey: opfsKey,
+              playbackMode: engineMode,
+            },
+          });
+        }
+        hydratedSigRef.current = `${boundSamplerTrack.id}|${boundSamplerTrack.clips[0]?.id ?? ''}|${objectUrl}|${opfsKey}`;
+        syncZonesToTrack(boundSamplerTrack.id, initialZones, dev?.id, decoded, objectUrl);
+      }
     } catch (err) {
       console.error('Audio decode error:', err);
       toast.error('Failed to decode audio data');
@@ -1182,11 +1916,18 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
     if (!clip || choppingTrackId) return;
     setChoppingTrackId(srcTrack.id);
     try {
-      dawEngine.stopAuditionTake();
+      cancelScan();
+      stopSamplerPreview();
+      manualResetTrackRef.current = boundSamplerTrack ? boundSamplerTrack.id : null;
       setPreviewing(false);
       setActiveSlice(null);
+      setGate({ status: 'idle' });
+      setReportOpen(false);
+      setImporting(false);
 
-      let decoded = dawEngine.getClipAudioBuffer(srcTrack.id, clip.id);
+      let decoded =
+        dawEngine.getClipAudioBuffer(srcTrack.id, clip.id) ??
+        getCachedDecodedAudioBuffer(clip.url);
       if (!decoded) {
         const res = await fetch(clip.url);
         if (!res.ok) throw new Error(`Could not load ${srcTrack.name} audio`);
@@ -1194,49 +1935,172 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
         decoded = await decodeAudioFile(blob);
       }
 
+      setCachedDecodedAudioBuffer(clip.url, decoded);
+      const initialZones = buildEqualZones(decoded, numSlices, clip.url);
       ownsObjectUrlRef.current = false;
+      setSourceKind('chop');
+      setSourceClipUrl(clip.url);
       setFileUrl(clip.url);
       setFileName(`${srcTrack.name} stem`);
+      setSampleOpfsKey('');
       setAudioBuffer(decoded);
       setPeaks(extractPeaksFromBuffer(decoded, 128));
-      toast.success(`Loaded ${srcTrack.name} into slicer (${numSlices} slices)`);
+      setZones(initialZones);
+      toast.success(`Loaded ${srcTrack.name} into slicer (${initialZones.length} slices)`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : `Could not chop ${srcTrack.name}`);
+      toast.error(sanitizeUiError(err, `Could not chop ${srcTrack.name}`));
     } finally {
       setChoppingTrackId(null);
     }
   };
 
   const handleToggleVoiceRecord = async () => {
-    if (isRecording) {
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop();
-      }
+    if (isRecordingRef.current) {
+      isRecordingRef.current = false;
       setIsRecording(false);
-    } else {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        audioChunksRef.current = [];
-        const mediaRecorder = new MediaRecorder(stream);
-        mediaRecorderRef.current = mediaRecorder;
-
-        mediaRecorder.ondataavailable = (e) => {
-          if (e.data.size > 0) audioChunksRef.current.push(e.data);
-        };
-
-        mediaRecorder.onstop = () => {
-          const audioBlob = new Blob(audioChunksRef.current, { type: mediaRecorder.mimeType });
-          stream.getTracks().forEach((t) => t.stop());
-          void handleFileProcess(audioBlob, `Voice Sample ${new Date().toLocaleTimeString()}`);
-          toast.success('Voice sample captured!');
-        };
-
-        mediaRecorder.start();
-        setIsRecording(true);
-        toast.info('Recording voice sample... Click stop when finished.');
-      } catch (err: unknown) {
-        toast.error(err instanceof Error ? err.message : 'Microphone access denied or unavailable');
+        dspHost.setCaptureActive(false);
+      } catch (err) {
+        console.warn('[Sampler] setCaptureActive(false) failed while stopping capture:', err);
       }
+      captureUnsubRef.current?.();
+      captureUnsubRef.current = null;
+
+      const leftChunks = captureLeftRef.current;
+      const rightChunks = captureRightRef.current;
+      const totalFrames = captureFramesRef.current;
+      const sr = Math.max(8000, Math.round(captureSampleRateRef.current || dspHost.sampleRate || 48000));
+      captureLeftRef.current = [];
+      captureRightRef.current = [];
+      captureFramesRef.current = 0;
+
+      if (totalFrames <= 0 || leftChunks.length === 0) {
+        toast.error('No audio captured. Check microphone input.');
+        return;
+      }
+
+      const mergedL = new Float32Array(totalFrames);
+      const mergedR = new Float32Array(totalFrames);
+      let offset = 0;
+      for (let i = 0; i < leftChunks.length; i++) {
+        const l = leftChunks[i];
+        const r = rightChunks[i] ?? l;
+        const n = Math.min(l.length, r.length, totalFrames - offset);
+        if (n <= 0) break;
+        mergedL.set(l.subarray(0, n), offset);
+        mergedR.set(r.subarray(0, n), offset);
+        offset += n;
+      }
+
+      const usedFrames = Math.max(1, offset);
+      const finalL = usedFrames === totalFrames ? mergedL : mergedL.subarray(0, usedFrames);
+      const finalR = usedFrames === totalFrames ? mergedR : mergedR.subarray(0, usedFrames);
+
+      let isStereo = false;
+      for (let i = 0; i < usedFrames; i += 8) {
+        if (Math.abs(finalL[i] - finalR[i]) > 1e-6) {
+          isStereo = true;
+          break;
+        }
+      }
+
+      const capturedBuffer = createStereoAudioBuffer(finalL, finalR, sr);
+      const wavChannels = isStereo ? [finalL, finalR] : [finalL];
+      const wavBlob = dawEngine.encodeWavBlob(wavChannels, sr, usedFrames, false);
+      const objectUrl = URL.createObjectURL(wavBlob);
+      const captureName = `Voice Capture ${new Date().toLocaleTimeString()}`;
+      const opfsKey = `sampler:capture-${Date.now()}`;
+
+      cancelScan();
+      stopSamplerPreview();
+      manualResetTrackRef.current = null;
+      setPreviewing(false);
+      setActiveSlice(null);
+      setSourceKind('mic');
+      setSourceClipUrl(null);
+      setGate({ status: 'idle' });
+      setReportOpen(false);
+      setImporting(false);
+
+      if (fileUrlRef.current && ownsObjectUrlRef.current) {
+        URL.revokeObjectURL(fileUrlRef.current);
+      }
+      ownsObjectUrlRef.current = true;
+      setFileName(captureName);
+      setFileUrl(objectUrl);
+      setSampleOpfsKey(opfsKey);
+      setCachedDecodedAudioBuffer(objectUrl, capturedBuffer);
+
+      const generatedPeaks = extractPeaksFromBuffer(capturedBuffer, 128);
+      const initialZones = buildEqualZones(capturedBuffer, numSlices, objectUrl);
+      setAudioBuffer(capturedBuffer);
+      setPeaks(generatedPeaks);
+      setZones(initialZones);
+      setIsModalOpen(true);
+
+      if (typeof wavBlob.arrayBuffer === 'function') {
+        void wavBlob
+          .arrayBuffer()
+          .then((ab) => opfsStore.put(opfsKey, ab, 'audio/wav'))
+          .catch((err) => {
+            console.warn('[Sampler] Failed to cache captured audio:', err);
+          });
+      }
+
+      if (boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        if (dev) {
+          updateTrackDevice(boundSamplerTrack.id, dev.id, {
+            params: {
+              sampleUrl: objectUrl,
+              sampleName: captureName,
+              sampleOpfsKey: opfsKey,
+              playbackMode: engineMode,
+            },
+          });
+        }
+        hydratedSigRef.current = `${boundSamplerTrack.id}|${boundSamplerTrack.clips[0]?.id ?? ''}|${objectUrl}|${opfsKey}`;
+        syncZonesToTrack(boundSamplerTrack.id, initialZones, dev?.id, capturedBuffer, objectUrl);
+      }
+
+      toast.success('Lossless audio captured');
+      return;
+    }
+
+    try {
+      await dawEngine.init();
+      const micConnected =
+        typeof dspHost.ensureMicInputConnected === 'function'
+          ? await dspHost.ensureMicInputConnected()
+          : false;
+      if (dspHost.hasWorklet && !micConnected) {
+        toast.error('Microphone access denied or unavailable');
+        return;
+      }
+
+      captureLeftRef.current = [];
+      captureRightRef.current = [];
+      captureFramesRef.current = 0;
+      captureSampleRateRef.current = Math.max(8000, Math.round(dspHost.sampleRate || 48000));
+      captureUnsubRef.current?.();
+      captureUnsubRef.current = dspHost.subscribeCaptureChunks((left, right) => {
+        if (!isRecordingRef.current) return;
+        const len = Math.min(left.length, right.length);
+        if (len <= 0) return;
+        captureLeftRef.current.push(new Float32Array(left.subarray(0, len)));
+        captureRightRef.current.push(new Float32Array(right.subarray(0, len)));
+        captureFramesRef.current += len;
+      });
+      isRecordingRef.current = true;
+      setIsRecording(true);
+      dspHost.setCaptureActive(true);
+      toast.info('Capturing lossless audio...');
+    } catch (err: unknown) {
+      isRecordingRef.current = false;
+      setIsRecording(false);
+      captureUnsubRef.current?.();
+      captureUnsubRef.current = null;
+      toast.error(sanitizeUiError(err, 'Microphone access denied or unavailable'));
     }
   };
 
@@ -1244,61 +2108,553 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
     e.preventDefault();
     setIsDragging(false);
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      void handleFileProcess(e.dataTransfer.files[0]);
+      void handleFileProcess(e.dataTransfer.files[0], undefined, 'upload');
     }
   };
 
-  useEffect(() => {
-    if (!isPlaying && previewing) {
-      setPreviewing(false);
-    }
-  }, [isPlaying, previewing]);
-
-  const handlePreviewSample = (sliceIdx?: number) => {
-    if (!fileUrl || !audioBuffer) {
-      if (isPlaying) {
-        dawEngine.pauseTransport();
+  const handlePreviewSample = useCallback(
+    (sliceIdx?: number) => {
+      if (!audioBuffer) {
+        if (isPlaying) {
+          dawEngine.pauseTransport();
+          return;
+        }
+        void dawEngine.init().catch((err) => {
+          console.warn('[Sampler] Audio engine init failed:', err);
+        });
+        void dawEngine.startTransport(false);
         return;
       }
-      void dawEngine.init().catch(() => {});
-      void dawEngine.startTransport(false);
-      return;
-    }
-    if (sliceIdx === undefined && previewing) {
-      dawEngine.stopAuditionTake();
-      setPreviewing(false);
-      return;
-    }
-    void dawEngine.init().catch(() => {});
-    setActiveSlice(sliceIdx ?? null);
-    const start = sliceIdx === undefined ? 0 : (sliceIdx * audioBuffer.duration) / numSlices;
-    const end =
-      sliceIdx === undefined ? audioBuffer.duration : start + audioBuffer.duration / numSlices;
-    dawEngine.auditionTake(fileUrl, start, end, 0);
-    setPreviewing(true);
-  };
+      if (sliceIdx === undefined && previewing) {
+        stopSamplerPreview();
+        return;
+      }
 
-  const handleImportToDaw = async () => {
-    if (!audioBuffer || !fileUrl || importing) return;
-    setImporting(true);
-    try {
-      const channels = Array.from({ length: audioBuffer.numberOfChannels }, (_, index) =>
-        audioBuffer.getChannelData(index),
+      stopSamplerPreview();
+      const seq = previewSeqRef.current;
+
+      const isSliceTrigger = sliceIdx !== undefined;
+      if (isSliceTrigger) {
+        setActiveSlice(sliceIdx);
+      }
+
+      const resolvedZone: ExtendedSamplerZone = isSliceTrigger
+        ? (effectiveZones[sliceIdx] ?? effectiveZones[0] ?? {
+            id: 'zone-preview',
+            name: 'Preview',
+            url: fileUrl || undefined,
+            startSample: 0,
+            endSample: audioBuffer.length,
+            rootNote: 60,
+            lowKey: 60,
+            highKey: 60,
+            lowVel: 0,
+            highVel: 1,
+            gainDb: 0,
+            pan: 0,
+            loopMode: 'off',
+            playMode: 'oneshot',
+          })
+        : activeSlice !== null && effectiveZones[activeSlice]
+          ? effectiveZones[activeSlice]
+          : {
+              id: 'zone-full-preview',
+              name: fileName || 'Sample',
+              url: fileUrl || undefined,
+              startSample: 0,
+              endSample: audioBuffer.length,
+              rootNote: selectedZone?.rootNote ?? 60,
+              lowKey: 0,
+              highKey: 127,
+              lowVel: 0,
+              highVel: 1,
+              gainDb: selectedZone?.gainDb ?? 0,
+              pan: selectedZone?.pan ?? 0,
+              loopMode: selectedZone?.loopMode ?? 'off',
+              playMode: selectedZone ? resolveZonePlayMode(selectedZone) : 'oneshot',
+            };
+
+      const useFullDraftPreview = !isSliceTrigger && activeSlice === null;
+      const playTrackId = useFullDraftPreview || !boundSamplerTrack
+        ? DRAFT_SAMPLER_PREVIEW_ID
+        : boundSamplerTrack.id;
+      const playMode = resolveZonePlayMode(resolvedZone);
+      const triggerMidi = Math.max(0, Math.min(127, Math.round(resolvedZone.rootNote ?? 60)));
+      const loVel =
+        typeof resolvedZone.lowVel === 'number' && Number.isFinite(resolvedZone.lowVel)
+          ? Math.max(0, Math.min(1, resolvedZone.lowVel))
+          : 0;
+      const hiVel =
+        typeof resolvedZone.highVel === 'number' && Number.isFinite(resolvedZone.highVel)
+          ? Math.max(loVel, Math.min(1, resolvedZone.highVel))
+          : 1;
+      const triggerVel =
+        loVel > 0.001 || hiVel < 0.999
+          ? Math.max(0.05, Math.min(1, (loVel + hiVel) * 0.5))
+          : 0.9;
+      const triggerPan = Math.max(
+        -1,
+        Math.min(1, Number.isFinite(resolvedZone.pan) ? resolvedZone.pan : 0),
       );
-      const wav = dawEngine.encodeWavBlob(channels, audioBuffer.sampleRate, audioBuffer.length);
-      const response = await uploadWav(songId, wav, 'sample.wav');
-      const result = (await response.json()) as { url?: string; error?: string };
-      if (!response.ok || !result.url) throw new Error(result.error || 'Could not save sample');
+      const sr = Math.max(1, audioBuffer.sampleRate || dspHost.sampleRate || 48000);
+      const sliceDurationSec = Math.max(
+        0.04,
+        (Math.max(1, resolvedZone.endSample - resolvedZone.startSample)) / sr,
+      );
 
-      const sliced = numSlices > 1 && activeSlice !== null;
-      const offset = sliced ? (activeSlice * audioBuffer.duration) / numSlices : 0;
-      const duration = sliced ? audioBuffer.duration / numSlices : audioBuffer.duration;
+      const dispatchWasmPreview = () => {
+        if (previewSeqRef.current !== seq) return;
+        const buf = audioBufferRef.current;
+        if (!buf) return;
+
+        const samplerParams = {
+          attack,
+          decay,
+          sustain,
+          release,
+          playbackMode: engineMode,
+          grainMs,
+          density,
+          jitter,
+          detune,
+          spread,
+        };
+
+        if (playTrackId === DRAFT_SAMPLER_PREVIEW_ID) {
+          dawEngine.updateTrackDevices(playTrackId, [
+            {
+              id: `${DRAFT_SAMPLER_PREVIEW_ID}:sampler`,
+              kind: 'sampler',
+              name: 'Sampler',
+              enabled: true,
+              bypassed: false,
+              params: samplerParams,
+            },
+          ]);
+          dspHost.setTrackMixer(playTrackId, { volume: 1, mute: false, solo: false });
+          let clipId = 0;
+          if (typeof dspHost.uploadClip === 'function') {
+            try {
+              clipId = dspHost.uploadClip(
+                `sampler:${playTrackId}`,
+                fileUrlRef.current || `sampler:${playTrackId}`,
+                buf,
+              ).clipId;
+            } catch (err) {
+              console.warn('[Sampler] Draft uploadClip deferred:', err);
+            }
+          }
+          const zonesToUpload = useFullDraftPreview ? [resolvedZone] : effectiveZones;
+          const { configs, fullVelPingPongIndices } = buildSamplerZoneConfigs(
+            playTrackId,
+            zonesToUpload,
+            clipId,
+            sr,
+            buf,
+          );
+          if (typeof dspHost.setSamplerZones === 'function') {
+            dspHost.setSamplerZones(playTrackId, configs);
+          }
+          if (typeof dspHost.setSamplerZone === 'function') {
+            for (const idx of fullVelPingPongIndices) {
+              const z = zonesToUpload[idx];
+              if (!z) continue;
+              dspHost.setSamplerZone(
+                playTrackId,
+                idx,
+                { ...z, clipId: z.clipId ?? clipId },
+                `${DRAFT_SAMPLER_PREVIEW_ID}:sampler`,
+              );
+            }
+          }
+        } else if (boundSamplerTrack) {
+          const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+          if (dev) {
+            const nextDevices = (boundSamplerTrack.devices ?? []).map((d) =>
+              d.id === dev.id ? { ...d, enabled: true, bypassed: false, params: { ...d.params, ...samplerParams } } : d,
+            );
+            dawEngine.updateTrackDevices(boundSamplerTrack.id, nextDevices);
+          }
+          const activeZones =
+            zonesRef.current.length > 0
+              ? zonesRef.current
+              : buildEqualZones(buf, numSlices, fileUrlRef.current || undefined);
+          syncZonesToTrack(boundSamplerTrack.id, activeZones, dev?.id, buf, fileUrlRef.current);
+        }
+
+        if (typeof dspHost.triggerSamplerNote === 'function') {
+          dspHost.triggerSamplerNote(playTrackId, triggerMidi, triggerVel, triggerPan);
+        }
+
+        let autoReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+        if (playMode === 'oneshot') {
+          const releaseWaitMs = Math.max(
+            180,
+            Math.min(30_000, Math.round((sliceDurationSec + release) * 1000)),
+          );
+          autoReleaseTimer = setTimeout(() => {
+            if (previewSeqRef.current !== seq) return;
+            if (typeof dspHost.releaseSamplerNote === 'function') {
+              try {
+                dspHost.releaseSamplerNote(playTrackId, triggerMidi);
+              } catch (err) {
+                console.warn('[Sampler] Auto-release failed:', err);
+              }
+            }
+            activePreviewRef.current = null;
+            setPreviewing(false);
+          }, releaseWaitMs);
+        }
+
+        activePreviewRef.current = {
+          trackId: playTrackId,
+          midi: triggerMidi,
+          timer: autoReleaseTimer,
+        };
+      };
+
+      setPreviewing(true);
+      if (dspHost.isReady) {
+        void dawEngine.resumeAudioContext().catch((err) => {
+          console.warn('[Sampler] resumeAudioContext failed:', err);
+        });
+        dispatchWasmPreview();
+      } else {
+        const initPromise = dawEngine.init();
+        if (initPromise && typeof initPromise.then === 'function') {
+          void initPromise
+            .then(() => {
+              void dawEngine.resumeAudioContext().catch((err) => {
+                console.warn('[Sampler] resumeAudioContext failed after init:', err);
+              });
+              dispatchWasmPreview();
+            })
+            .catch((err) => {
+              console.warn('[Sampler] Engine init failed during preview:', err);
+              if (previewSeqRef.current === seq) setPreviewing(false);
+            });
+        } else {
+          dispatchWasmPreview();
+        }
+      }
+    },
+    [
+      fileUrl,
+      fileName,
+      audioBuffer,
+      isPlaying,
+      previewing,
+      effectiveZones,
+      selectedZone,
+      activeSlice,
+      numSlices,
+      boundSamplerTrack,
+      attack,
+      decay,
+      sustain,
+      release,
+      engineMode,
+      syncZonesToTrack,
+      stopSamplerPreview,
+    ],
+  );
+
+  const handleReleaseGatePreview = useCallback(
+    (sliceIdx: number) => {
+      const zone = effectiveZones[sliceIdx];
+      if (resolveZonePlayMode(zone) !== 'gate') return;
+      stopSamplerPreview();
+      if (boundSamplerTrack && zone && typeof dspHost.releaseSamplerNote === 'function') {
+        try {
+          dspHost.releaseSamplerNote(boundSamplerTrack.id, zone.rootNote);
+        } catch (err) {
+          console.warn('[Sampler] Gate release failed:', err);
+        }
+      }
+    },
+    [effectiveZones, boundSamplerTrack, stopSamplerPreview],
+  );
+
+  const handleAddNewSamplerTrack = useCallback(() => {
+    stopSamplerPreview();
+    const created = addInstrumentTrack('sampler');
+    setSelectedTrackId(created.id);
+    prevBoundTrackIdRef.current = created.id;
+    manualResetTrackRef.current = null;
+    hydratedSigRef.current = '';
+    setAudioBuffer(null);
+    setFileName('');
+    setFileUrl('');
+    setSampleOpfsKey('');
+    setPeaks([]);
+    setZones([]);
+    setActiveSlice(null);
+    setGate({ status: 'idle' });
+    setIsModalOpen(true);
+    toast.success(`Created ${created.name} track`);
+  }, [addInstrumentTrack, setSelectedTrackId, stopSamplerPreview]);
+
+  const handleAutoSlice = useCallback(() => {
+    if (!audioBuffer) return;
+    const detected = detectTransientZones(audioBuffer, 16, fileUrl || undefined);
+    setZones(detected);
+    setNumSlices(detected.length);
+    setActiveSlice(0);
+    setSlicePage(0);
+    if (boundSamplerTrack) {
+      const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+      syncZonesToTrack(boundSamplerTrack.id, detected, dev?.id, audioBuffer, fileUrl);
+    }
+    toast.success(`Detected ${detected.length} transient zones`);
+  }, [audioBuffer, fileUrl, boundSamplerTrack, syncZonesToTrack]);
+
+  const handleSetSliceCount = useCallback(
+    (count: number) => {
+      setNumSlices(count);
+      setActiveSlice(null);
+      setSlicePage(0);
+      if (audioBuffer) {
+        const nextZones = buildEqualZones(audioBuffer, count, fileUrl || undefined);
+        setZones(nextZones);
+        if (boundSamplerTrack) {
+          const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+          syncZonesToTrack(boundSamplerTrack.id, nextZones, dev?.id, audioBuffer, fileUrl);
+        }
+      }
+    },
+    [audioBuffer, fileUrl, boundSamplerTrack, syncZonesToTrack],
+  );
+
+  const updateSelectedZone = useCallback(
+    (partial: Partial<ExtendedSamplerZone>) => {
+      if (!audioBuffer) return;
+      const base = zonesRef.current.length > 0
+        ? zonesRef.current
+        : buildEqualZones(audioBuffer, numSlices, fileUrl || undefined);
+      const idx = Math.max(0, Math.min(base.length - 1, selectedZoneIdx));
+      const next = base.map((z, i) => {
+        if (i !== idx) return z;
+        const merged: ExtendedSamplerZone = { ...z, ...partial };
+        if (partial.playMode !== undefined) {
+          merged.loopMode = playModeToLoopMode(partial.playMode);
+        } else if (partial.loopMode !== undefined) {
+          const norm = normalizeLoopMode(partial.loopMode);
+          merged.loopMode = norm;
+          merged.playMode =
+            norm === 'pingpong'
+              ? 'pingpong'
+              : norm === 'forward'
+                ? 'loop'
+                : resolveZonePlayMode(z) === 'gate'
+                  ? 'gate'
+                  : 'oneshot';
+        }
+        if (merged.lowKey > merged.highKey) {
+          if (partial.lowKey !== undefined) merged.highKey = merged.lowKey;
+          else merged.lowKey = merged.highKey;
+        }
+        let loV = Math.max(0, Math.min(1, merged.lowVel ?? 0));
+        let hiV = Math.max(0, Math.min(1, merged.highVel ?? 1));
+        if (loV > hiV) {
+          if (partial.lowVel !== undefined) hiV = loV;
+          else loV = hiV;
+        }
+        merged.lowVel = loV;
+        merged.highVel = hiV;
+        return merged;
+      });
+      setZones(next);
+      if (boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        syncZonesToTrack(boundSamplerTrack.id, next, dev?.id, audioBuffer, fileUrl);
+      }
+    },
+    [audioBuffer, numSlices, fileUrl, selectedZoneIdx, boundSamplerTrack, syncZonesToTrack],
+  );
+
+  const handleAddVelocityLayer = useCallback(() => {
+    if (!audioBuffer) return;
+    const base =
+      zonesRef.current.length > 0
+        ? zonesRef.current
+        : buildEqualZones(audioBuffer, numSlices, fileUrl || undefined);
+    if (base.length >= 16) {
+      toast.info('Maximum 16 zones reached');
+      return;
+    }
+    const idx = Math.max(0, Math.min(base.length - 1, selectedZoneIdx));
+    const source = base[idx];
+    const srcLo = velNormToMidi(source.lowVel, 0);
+    const srcHi = velNormToMidi(source.highVel, 127);
+    const splitMid = Math.max(srcLo + 1, Math.min(126, Math.floor((srcLo + srcHi) / 2)));
+
+    const updatedSource: ExtendedSamplerZone = {
+      ...source,
+      lowVel: velMidiToNorm(srcLo),
+      highVel: velMidiToNorm(srcHi > srcLo + 1 ? splitMid : srcHi),
+    };
+    const newLayer: ExtendedSamplerZone = {
+      ...source,
+      id: `zone-vel-${Date.now()}-${base.length + 1}`,
+      name: `${source.name || `Slice ${idx + 1}`} L2`,
+      lowVel: velMidiToNorm(srcHi > srcLo + 1 ? splitMid + 1 : 64),
+      highVel: velMidiToNorm(srcHi > srcLo + 1 ? srcHi : 127),
+      gainDb: Math.min(12, Math.round(((source.gainDb ?? 0) + 2) * 10) / 10),
+    };
+
+    const next = [...base];
+    next[idx] = updatedSource;
+    next.splice(idx + 1, 0, newLayer);
+    const newIdx = idx + 1;
+
+    setZones(next);
+    setNumSlices(next.length);
+    setActiveSlice(newIdx);
+    setSlicePage(Math.floor(newIdx / slicesPerPage));
+    if (boundSamplerTrack) {
+      const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+      syncZonesToTrack(boundSamplerTrack.id, next, dev?.id, audioBuffer, fileUrl);
+    }
+    toast.success(`Added velocity layer on ${midiToLabel(source.lowKey)}–${midiToLabel(source.highKey)}`);
+  }, [audioBuffer, numSlices, fileUrl, selectedZoneIdx, slicesPerPage, boundSamplerTrack, syncZonesToTrack]);
+
+  const handleRemoveZone = useCallback(
+    (removeIdx: number) => {
+      if (!audioBuffer) return;
+      const base =
+        zonesRef.current.length > 0
+          ? zonesRef.current
+          : buildEqualZones(audioBuffer, numSlices, fileUrl || undefined);
+      if (base.length <= 1) return;
+      const next = base.filter((_, i) => i !== removeIdx);
+      const nextSelected = Math.max(0, Math.min(next.length - 1, removeIdx - 1));
+      setZones(next);
+      setNumSlices(next.length);
+      setActiveSlice(nextSelected);
+      setSlicePage(Math.floor(nextSelected / slicesPerPage));
+      if (boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        syncZonesToTrack(boundSamplerTrack.id, next, dev?.id, audioBuffer, fileUrl);
+      }
+    },
+    [audioBuffer, numSlices, fileUrl, slicesPerPage, boundSamplerTrack, syncZonesToTrack],
+  );
+
+  const handleWavePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!audioBuffer) return;
+      if (isGated) {
+        handlePreviewSample();
+        return;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      const width = Math.max(1, rect.width);
+      const px = e.clientX - rect.left;
+      const totalSamples = Math.max(1, audioBuffer.length);
+      const currentZones = effectiveZones;
+
+      // Hit-test interior slice markers within ±8px for dragging
+      let hitBoundary = -1;
+      let bestDist = 9;
+      for (let i = 1; i < currentZones.length; i++) {
+        const mx = (currentZones[i].startSample / totalSamples) * width;
+        const dist = Math.abs(px - mx);
+        if (dist < bestDist) {
+          bestDist = dist;
+          hitBoundary = i;
+        }
+      }
+
+      if (hitBoundary > 0) {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        dragBoundaryRef.current = { idx: hitBoundary, moved: false };
+        setDraggingBoundary(hitBoundary);
+        return;
+      }
+
+      // Click inside zone selects and auditions it
+      const clickedSample = Math.max(0, Math.min(totalSamples - 1, (px / width) * totalSamples));
+      const zoneIdx = currentZones.findIndex(
+        (z, i) =>
+          clickedSample >= z.startSample &&
+          (clickedSample < z.endSample || i === currentZones.length - 1),
+      );
+      handlePreviewSample(zoneIdx >= 0 ? zoneIdx : 0);
+    },
+    [audioBuffer, isGated, effectiveZones, handlePreviewSample],
+  );
+
+  const handleWavePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragBoundaryRef.current;
+      if (!drag || !audioBuffer) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const width = Math.max(1, rect.width);
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / width));
+      const totalSamples = Math.max(1, audioBuffer.length);
+      const minGap = Math.max(4, Math.round(totalSamples * 0.015));
+
+      drag.moved = true;
+      setZones((prev) => {
+        const list = prev.length > 0 ? prev : buildEqualZones(audioBuffer, numSlices, fileUrl || undefined);
+        const bIdx = drag.idx;
+        if (bIdx <= 0 || bIdx >= list.length) return list;
+        const minS = list[bIdx - 1].startSample + minGap;
+        const maxS = list[bIdx].endSample - minGap;
+        if (minS >= maxS) return list;
+        const nextSample = Math.max(minS, Math.min(maxS, Math.round(frac * totalSamples)));
+        return list.map((z, i) => {
+          if (i === bIdx - 1) return { ...z, endSample: nextSample };
+          if (i === bIdx) return { ...z, startSample: nextSample };
+          return z;
+        });
+      });
+    },
+    [audioBuffer, numSlices, fileUrl],
+  );
+
+  const handleWavePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragBoundaryRef.current;
+      if (!drag) return;
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+      dragBoundaryRef.current = null;
+      setDraggingBoundary(null);
+      if (drag.moved && boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        syncZonesToTrack(boundSamplerTrack.id, zonesRef.current, dev?.id, audioBuffer, fileUrl);
+      }
+    },
+    [boundSamplerTrack, syncZonesToTrack, audioBuffer, fileUrl],
+  );
+
+  const completeDawImport = useCallback(
+    async (
+      clipUrl: string,
+      customToast?: string,
+      options?: { applyLocalBuffer?: boolean },
+    ) => {
+      if (!audioBuffer) return;
+      const currentZones =
+        zonesRef.current.length > 0
+          ? zonesRef.current
+          : buildEqualZones(audioBuffer, numSlices, clipUrl);
+      const totalSamples = Math.max(1, audioBuffer.length);
+      const sliced = currentZones.length > 1 && activeSlice !== null && Boolean(currentZones[activeSlice]);
+      const chosenZone = sliced ? currentZones[activeSlice] : null;
+      const offset = chosenZone
+        ? (chosenZone.startSample / totalSamples) * audioBuffer.duration
+        : 0;
+      const duration = chosenZone
+        ? Math.max(0.02, ((chosenZone.endSample - chosenZone.startSample) / totalSamples) * audioBuffer.duration)
+        : audioBuffer.duration;
       const trackName = `SAMPLE: ${stripExtension(fileName)}`;
       const newTrack = addTrack('sample', trackName);
       const clip: DAWClip = {
         id: `clip-${crypto.randomUUID()}`,
-        name: sliced ? `${fileName} (Slice ${activeSlice + 1})` : fileName,
-        url: result.url,
+        name: sliced && activeSlice !== null ? `${fileName} (Slice ${activeSlice + 1})` : fileName,
+        url: clipUrl,
         startTime: 0,
         duration,
         offset,
@@ -1312,21 +2668,205 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
       addClip(newTrack.id, clip);
       const dev = addTrackDevice(newTrack.id, 'sampler');
       updateTrackDevice(newTrack.id, dev.id, {
-        params: { attack, decay, sustain, release },
+        params: {
+          attack,
+          decay,
+          sustain,
+          release,
+          playbackMode: engineMode,
+          grainMs,
+          density,
+          jitter,
+          detune,
+          spread,
+          sampleUrl: clipUrl,
+          sampleName: fileName,
+          ...(sampleOpfsKey ? { sampleOpfsKey } : {}),
+        },
       });
-      await dawEngine.loadClip(newTrack.id, clip.id, result.url, 0, offset, duration);
+
+      setCachedDecodedAudioBuffer(clipUrl, audioBuffer);
+      const resolvedZones = currentZones.map((z) => ({ ...z, url: clipUrl }));
+      hydratedSigRef.current = `${newTrack.id}|${clip.id}|${clipUrl}|${sampleOpfsKey}`;
+      syncZonesToTrack(newTrack.id, resolvedZones, dev.id, audioBuffer, clipUrl);
+
+      if (options?.applyLocalBuffer && typeof dawEngine.applyAudioBufferToClip === 'function') {
+        await dawEngine.applyAudioBufferToClip(newTrack.id, clip.id, audioBuffer);
+      } else {
+        await dawEngine.loadClip(newTrack.id, clip.id, clipUrl, 0, offset, duration);
+      }
+
       dawEngine.stopAuditionTake();
       setPreviewing(false);
-      toast.success(`Imported sample into track "${trackName}"`);
+      setGate({ status: 'idle' });
+      setReportOpen(false);
+      setIsModalOpen(false);
+      toast.success(customToast ?? `Imported sample into track "${trackName}"`);
       onImportComplete?.(newTrack.id);
+    },
+    [
+      audioBuffer,
+      numSlices,
+      activeSlice,
+      fileName,
+      addTrack,
+      peaks,
+      addClip,
+      addTrackDevice,
+      updateTrackDevice,
+      attack,
+      decay,
+      sustain,
+      release,
+      engineMode,
+      sampleOpfsKey,
+      syncZonesToTrack,
+      onImportComplete,
+    ],
+  );
+
+  const handleImportToDaw = async () => {
+    if (!audioBuffer || !fileUrl || importing || gate.status === 'checking') return;
+
+    // Lossless local microphone capture bypasses remote upload & fingerprint scan
+    if (sourceKind === 'mic') {
+      setImporting(true);
+      try {
+        await completeDawImport(
+          fileUrl,
+          `Captured "${stripExtension(fileName)}" losslessly`,
+          { applyLocalBuffer: true },
+        );
+      } catch (error) {
+        toast.error(sanitizeError(error, 'Could not import sample.'));
+      } finally {
+        setImporting(false);
+      }
+      return;
+    }
+
+    if (canBypassScan(sourceKind, sourceClipUrl)) {
+      setImporting(true);
+      try {
+        await completeDawImport(sourceClipUrl, `Chopped "${stripExtension(fileName)}" to track`);
+      } catch (error) {
+        toast.error(sanitizeError(error, 'Could not import sample.'));
+      } finally {
+        setImporting(false);
+      }
+      return;
+    }
+
+    if (!songId) {
+      toast.error('Open a song before importing a sample.');
+      return;
+    }
+
+    cancelScan();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    setImporting(true);
+    setGate({ status: 'checking' });
+
+    try {
+      const userAddress = await resolveUserAddress();
+      const channels = Array.from({ length: audioBuffer.numberOfChannels }, (_, index) =>
+        audioBuffer.getChannelData(index),
+      );
+      const wav = dawEngine.encodeWavBlob(channels, audioBuffer.sampleRate, audioBuffer.length);
+      const uploaded = await uploadSample(songId, wav, fileName || 'sample.wav', {
+        userAddress,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      const initial = resolveUploadOutcome(uploaded);
+      if (initial.action === 'import') {
+        await completeDawImport(initial.url, initial.exempt ? 'One-shot imported' : undefined);
+        return;
+      }
+      if (initial.action === 'gate') {
+        setGate(initial.gate);
+        return;
+      }
+      if (initial.action === 'error') {
+        setGate({ status: 'idle' });
+        toast.error(initial.message);
+        return;
+      }
+
+      setGate({ status: 'checking', scanId: initial.scanId });
+      const settled: { value: Outcome | null } = { value: null };
+      await watchSampleScan(
+        initial.scanId,
+        controller.signal,
+        (event) => {
+          const next = resolveEventOutcome(initial.scanId, event);
+          if (!next) return false;
+          settled.value = next;
+          return true;
+        },
+        { userAddress },
+      );
+      if (controller.signal.aborted) return;
+
+      const resolved = settled.value;
+      if (!resolved) {
+        setGate({ status: 'idle' });
+        toast.error('Sample verification ended unexpectedly.');
+        return;
+      }
+
+      if (resolved.action === 'import') {
+        await completeDawImport(resolved.url, resolved.exempt ? 'One-shot imported' : undefined);
+        return;
+      }
+      if (resolved.action === 'gate') {
+        setGate(resolved.gate);
+        return;
+      }
+      if (resolved.action === 'error') {
+        setGate({ status: 'idle' });
+        toast.error(resolved.message);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not import sample');
+      if (!controller.signal.aborted) {
+        setGate({ status: 'idle' });
+        toast.error(sanitizeError(error, 'Could not import sample.'));
+      }
     } finally {
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null;
+      }
       setImporting(false);
     }
   };
 
+  const handleCaptureAsVoice = () => {
+    if (!audioBuffer || !onCaptureVoice) return;
+    const channels = Array.from({ length: audioBuffer.numberOfChannels }, (_, index) =>
+      audioBuffer.getChannelData(index),
+    );
+    const wav = dawEngine.encodeWavBlob(channels, audioBuffer.sampleRate, audioBuffer.length);
+    const rawFileName = fileName || 'sampler-vocal';
+    const lastDot = rawFileName.lastIndexOf('.');
+    const baseName = lastDot > 0 ? rawFileName.slice(0, lastDot) : rawFileName;
+    const file = new File([wav], `${baseName}.wav`, { type: 'audio/wav' });
+    onCaptureVoice({
+      file,
+      name: baseName,
+      durationSec: audioBuffer.duration,
+      sourceKind,
+      isChopFromSong: canBypassScan(sourceKind, sourceClipUrl),
+      sourceClipUrl,
+    });
+  };
+
   const isPreviewActive = audioBuffer ? previewing : isPlaying;
+  const blockedMatchSummary = useMemo(
+    () => (gate.status === 'blocked' ? formatMatchSummary(gate.scan) : ''),
+    [gate],
+  );
 
   const renderSamplerContent = (inModal = false) => (
     <>
@@ -1349,64 +2889,140 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
               <span className="wb-chop-lbl">
                 <Scissors size={11} /> CHOP:
               </span>
-              {choppableTracks.map((t) => (
-                <button
+              {visibleChoppableTracks.map((t) => (
+                <Tooltip
                   key={t.id}
-                  type="button"
-                  className="wb-preset-pill"
-                  style={{ '--ch-color': t.id === 'master' ? '#4ef5b8' : getStemColor(t.name) } as React.CSSProperties}
-                  disabled={choppingTrackId !== null}
-                  onClick={() => void handleChopTrack(t)}
+                  title={`Chop ${t.name}`}
+                  description={`Load ${t.name} audio into the slice pads`}
                 >
-                  {choppingTrackId === t.id ? '...' : formatTrackBadgeCode(t)}
-                </button>
+                  <button
+                    type="button"
+                    className="wb-preset-pill"
+                    style={
+                      {
+                        '--ch-color': t.id === 'master' ? tokenColor('--mint') : getStemColor(t.name),
+                      } as React.CSSProperties
+                    }
+                    disabled={choppingTrackId !== null}
+                    onClick={() => void handleChopTrack(t)}
+                  >
+                    {choppingTrackId === t.id ? '...' : formatTrackBadgeCode(t)}
+                  </button>
+                </Tooltip>
               ))}
+              {chopPageCount > 1 && (
+                <div className="wb-pager-inline">
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    disabled={safeChopPage <= 0}
+                    aria-label="Previous tracks to chop"
+                    onClick={() => setChopPage((p) => Math.max(0, p - 1))}
+                  >
+                    <ChevronLeft size={10} />
+                  </button>
+                  <span className="wb-pager-txt">
+                    {safeChopPage + 1}/{chopPageCount}
+                  </span>
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    disabled={safeChopPage >= chopPageCount - 1}
+                    aria-label="Next tracks to chop"
+                    onClick={() => setChopPage((p) => Math.min(chopPageCount - 1, p + 1))}
+                  >
+                    <ChevronRight size={10} />
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
-            <span className="wb-muted-tag">SAMPLER &amp; SLICER</span>
+            <span className="wb-muted-tag">DROP · RECORD · SLICE</span>
           )}
         </div>
 
         <div className="sample-header-actions">
-          {audioBuffer && (
+          {audioBuffer && !isGated && (
             <>
-              <Select
-                value={String(numSlices)}
-                onValueChange={(v) => {
-                  setNumSlices(parseInt(v, 10));
-                  setActiveSlice(null);
-                  setSlicePage(0);
-                }}
-              >
-                <SelectTrigger
-                  className="toolbox-text-input toolbox-select-compact select-field-trigger"
-                  aria-label="Slice count"
-                  data-guide="sample.slices"
+              <Tooltip title="Auto-Slice Transients" description="Detect attack transients and split into up to 16 playable zones">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={isChecking}
+                  onClick={handleAutoSlice}
                 >
-                  <span>{numSlices} SLICES</span>
-                  <ChevronDown size={11} aria-hidden="true" />
-                </SelectTrigger>
-                <SelectContent sheetTitle="SLICE COUNT">
-                  {[2, 4, 8, 16].map((count) => (
-                    <SelectItem key={count} value={String(count)}>
-                      {count} SLICES
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                  <Sparkles size={12} />
+                  <span className="daw-btn-label">AUTO</span>
+                </Button>
+              </Tooltip>
+
+              <Tooltip title="Slice Count" description="Split the loaded sample into equal playable zones">
+                <Select
+                  value={String(effectiveSliceCount)}
+                  onValueChange={(v) => handleSetSliceCount(parseInt(v, 10))}
+                >
+                  <SelectTrigger
+                    className="toolbox-text-input toolbox-select-compact select-field-trigger"
+                    aria-label="Slice count"
+                    data-guide="sample.slices"
+                    disabled={isChecking}
+                  >
+                    <span>{effectiveSliceCount} SLICES</span>
+                    <ChevronDown size={11} aria-hidden="true" />
+                  </SelectTrigger>
+                  <SelectContent sheetTitle="SLICE COUNT">
+                    {[2, 4, 8, 16].map((count) => (
+                      <SelectItem key={count} value={String(count)}>
+                        {count} SLICES
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Tooltip>
+
+              <Tooltip title="Time & Pitch Engine" description="Choose how pitched notes stretch or slice audio">
+                <Select
+                  value={engineMode}
+                  onValueChange={(v) => updateEngineMode(normalizeEngineMode(v))}
+                >
+                  <SelectTrigger
+                    className="toolbox-text-input toolbox-select-compact select-field-trigger"
+                    aria-label="Time and pitch engine"
+                    disabled={isChecking}
+                  >
+                    <span>
+                      {(ENGINE_MODE_OPTIONS.find((m) => m.mode === engineMode)?.label ?? 'Repitch').toUpperCase()}
+                    </span>
+                    <ChevronDown size={11} aria-hidden="true" />
+                  </SelectTrigger>
+                  <SelectContent sheetTitle="TIME & PITCH ENGINE">
+                    {ENGINE_MODE_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.mode} value={opt.mode}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Tooltip>
+
+              <Tooltip title="Import .sfz Zone Map" description="Load key ranges, velocity layers, and loop regions from an SFZ file">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={isChecking}
+                  onClick={() => sfzInputRef.current?.click()}
+                >
+                  <FileText size={12} />
+                  <span className="daw-btn-label">.SFZ</span>
+                </Button>
+              </Tooltip>
 
               <Tooltip title="Select a Different Audio File">
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => {
-                    dawEngine.stopAuditionTake();
-                    setPreviewing(false);
-                    setActiveSlice(null);
-                    setAudioBuffer(null);
-                    setPeaks([]);
-                    setFileUrl('');
-                  }}
+                  disabled={isChecking}
+                  onClick={() => handleResetSample(false)}
                 >
                   <RefreshCw size={12} />
                   <span className="daw-btn-label">REPLACE</span>
@@ -1415,11 +3031,15 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
             </>
           )}
 
-          <Tooltip title={isRecording ? 'Stop Voice Recording' : 'Record Microphone Voice Sample'}>
+          <Tooltip
+            title={isRecording ? 'Stop Capture' : 'Capture Lossless Audio'}
+            description="Record directly from your microphone into the sampler with no external check"
+          >
             <Button
               size="sm"
               variant={isRecording ? 'danger' : 'ghost'}
               data-guide="sample.record"
+              disabled={isChecking}
               onClick={() => void handleToggleVoiceRecord()}
             >
               {isRecording ? <Square size={12} /> : <Mic size={12} color={theme.error} />}
@@ -1427,30 +3047,58 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
             </Button>
           </Tooltip>
 
-          {audioBuffer && (
-            <Tooltip title="Import Sample into DAW Workstation">
+          {audioBuffer && !isGated && onCaptureVoice && (
+            <Tooltip
+              title="Save Voice"
+              description="Save this vocal to your library"
+            >
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={isChecking}
+                onClick={handleCaptureAsVoice}
+              >
+                <Mic2 size={12} />
+                <span className="daw-btn-label">AS VOICE</span>
+              </Button>
+            </Tooltip>
+          )}
+
+          {audioBuffer && !isGated && (
+            <Tooltip title="Import Sample into Timeline">
               <Button
                 size="sm"
                 variant="primary"
                 data-guide="sample.import"
                 onClick={() => void handleImportToDaw()}
-                disabled={importing}
+                disabled={isChecking}
               >
-                <Plus size={12} />
-                <span className="daw-btn-label">IMPORT</span>
+                {isChecking ? (
+                  <>
+                    <Loader2 size={12} className="song-spin" aria-hidden="true" />
+                    <span>CHECKING...</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus size={12} />
+                    <span>IMPORT</span>
+                  </>
+                )}
               </Button>
             </Tooltip>
           )}
 
           {inline && !inModal && (
-            <button
-              type="button"
-              className="wb-btn-xs"
-              aria-label="Expand Sampler"
-              onClick={() => setIsModalOpen(true)}
-            >
-              <Maximize2 size={11} />
-            </button>
+            <Tooltip title="Expand Sampler" description="Open full-screen multi-zone slicer and ADSR controls">
+              <button
+                type="button"
+                className="wb-btn-xs"
+                aria-label="Expand Sampler"
+                onClick={() => setIsModalOpen(true)}
+              >
+                <Maximize2 size={11} />
+              </button>
+            </Tooltip>
           )}
         </div>
       </div>
@@ -1464,7 +3112,7 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
           }}
           onDragLeave={() => setIsDragging(false)}
           onClick={() => fileInputRef.current?.click()}
-          data-guide={!inModal ? 'sample.source' : undefined}
+          data-guide="sample.source"
           role="button"
           tabIndex={0}
           aria-label="Upload sample"
@@ -1482,85 +3130,484 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
             className="sample-dropzone-icon"
           />
           <p className="sample-dropzone-title">
-            Drop audio loop/sample, click to browse, or choose CHOP above
+            Drop audio loop/sample, click to browse, or record microphone
           </p>
           <p className="sample-dropzone-sub">
-            WAV, MP3, FLAC, OGG · Live slice pads &amp; ADSR shaping
+            WAV, MP3, FLAC, OGG · Transient auto-slice, draggable markers, key zones &amp; ADSR
           </p>
         </div>
       ) : (
         <div className="sample-active-container">
           <div
-            ref={!inModal ? waveBoxRef : undefined}
-            className="sample-waveform-box"
-            onClick={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const frac = Math.max(0, Math.min(0.999, (e.clientX - rect.left) / Math.max(1, rect.width)));
-              handlePreviewSample(Math.floor(frac * numSlices));
-            }}
+            ref={waveBoxRef}
+            className={`sample-waveform-box ${draggingBoundary !== null ? 'is-dragging-marker' : ''}`}
+            onPointerDown={handleWavePointerDown}
+            onPointerMove={handleWavePointerMove}
+            onPointerUp={handleWavePointerUp}
+            onPointerCancel={handleWavePointerUp}
           >
             <canvas
               ref={inModal ? modalCanvasRef : canvasRef}
               className="sample-waveform-inner"
-              aria-label="Sample waveform"
+              aria-label="Sample waveform with draggable slice markers"
             />
           </div>
 
-          <div className="sample-slices-grid">
-            {slicePageCount > 1 && (
-              <button
-                type="button"
-                className="sample-slice-btn"
-                disabled={safeSlicePage <= 0}
-                onClick={() => setSlicePage((p) => Math.max(0, p - 1))}
-                aria-label="Previous slices"
-              >
-                <ChevronLeft size={12} />
-              </button>
-            )}
-            {visibleSlices.map((idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => handlePreviewSample(idx)}
-                className={`sample-slice-btn ${activeSlice === idx ? 'active' : ''}`}
-              >
-                Slice {idx + 1}
-              </button>
-            ))}
-            {slicePageCount > 1 && (
-              <button
-                type="button"
-                className="sample-slice-btn"
-                disabled={safeSlicePage >= slicePageCount - 1}
-                onClick={() => setSlicePage((p) => Math.min(slicePageCount - 1, p + 1))}
-                aria-label="Next slices"
-              >
-                <ChevronRight size={12} />
-              </button>
-            )}
-          </div>
-
-          {/* ADSR Envelope Row */}
-          {(!isMobile || inModal) && (
-            <div className="wb-sampler-adsr">
-              <label className="wb-adsr-cell">
-                <span>ATK {Math.round(attack * 1000)}ms</span>
-                <input type="range" min={0.001} max={0.5} step={0.005} value={attack} onChange={(e) => setAttack(parseFloat(e.target.value))} />
-              </label>
-              <label className="wb-adsr-cell">
-                <span>DEC {Math.round(decay * 1000)}ms</span>
-                <input type="range" min={0.01} max={1.5} step={0.02} value={decay} onChange={(e) => setDecay(parseFloat(e.target.value))} />
-              </label>
-              <label className="wb-adsr-cell">
-                <span>SUS {Math.round(sustain * 100)}%</span>
-                <input type="range" min={0} max={1} step={0.02} value={sustain} onChange={(e) => setSustain(parseFloat(e.target.value))} />
-              </label>
-              <label className="wb-adsr-cell">
-                <span>REL {Math.round(release * 1000)}ms</span>
-                <input type="range" min={0.01} max={2.0} step={0.02} value={release} onChange={(e) => setRelease(parseFloat(e.target.value))} />
-              </label>
+          {gate.status === 'caution' ? (
+            <CautionGate
+              scanId={gate.scanId}
+              scan={gate.scan}
+              onCleared={(url) => completeDawImport(url, 'Imported (mix-only)')}
+              onReplace={() => handleResetSample(true)}
+            />
+          ) : gate.status === 'blocked' ? (
+            <div
+              className="alert-error sample-gate-panel"
+              role="alert"
+            >
+              <div className="sample-gate-head">
+                <span className="sample-gate-title">
+                  <ShieldAlert size={14} aria-hidden="true" />
+                  <span>COPYRIGHTED AUDIO — CANNOT IMPORT</span>
+                </span>
+                {blockedMatchSummary && (
+                  <Tooltip title="Matched Recording" description={blockedMatchSummary}>
+                    <span className="sample-gate-match">
+                      {blockedMatchSummary}
+                    </span>
+                  </Tooltip>
+                )}
+              </div>
+              <div className="sample-gate-actions">
+                <Tooltip title="View Match Details" description="Inspect detected audio match report">
+                  <Button size="xs" variant="ghost" onClick={() => setReportOpen(true)}>
+                    DETAILS
+                  </Button>
+                </Tooltip>
+                <Tooltip title="Replace Sample" description="Choose a different audio file instead">
+                  <Button size="xs" variant="secondary" onClick={() => handleResetSample(true)}>
+                    REPLACE
+                  </Button>
+                </Tooltip>
+              </div>
             </div>
+          ) : (
+            <>
+              <div className="sample-slices-grid">
+                {slicePageCount > 1 && (
+                  <Tooltip title="Previous Slices">
+                    <button
+                      type="button"
+                      className="sample-slice-btn"
+                      disabled={safeSlicePage <= 0}
+                      onClick={() => setSlicePage((p) => Math.max(0, p - 1))}
+                      aria-label="Previous slices"
+                    >
+                      <ChevronLeft size={12} />
+                    </button>
+                  </Tooltip>
+                )}
+                {visibleSlices.map((idx) => {
+                  const zone = effectiveZones[idx];
+                  const zLoVel = velNormToMidi(zone?.lowVel, 0);
+                  const zHiVel = velNormToMidi(zone?.highVel, 127);
+                  const isVelSplit = zLoVel > 0 || zHiVel < 127;
+                  const zoneMode = resolveZonePlayMode(zone);
+                  return (
+                    <Tooltip
+                      key={zone?.id ?? idx}
+                      title={`Slice ${idx + 1}`}
+                      description={`Key ${midiToLabel(zone?.lowKey ?? 48 + idx)}–${midiToLabel(zone?.highKey ?? 48 + idx)} · Vel ${zLoVel}–${zHiVel} · ${PLAY_MODE_OPTIONS.find((o) => o.mode === zoneMode)?.label ?? 'One-Shot'}`}
+                    >
+                      <button
+                        type="button"
+                        onPointerDown={() => {
+                          if (zoneMode === 'gate') {
+                            gateHeldRef.current = true;
+                            handlePreviewSample(idx);
+                          }
+                        }}
+                        onPointerUp={() => {
+                          if (zoneMode === 'gate') {
+                            handleReleaseGatePreview(idx);
+                          }
+                        }}
+                        onPointerLeave={() => {
+                          if (zoneMode === 'gate' && gateHeldRef.current) {
+                            handleReleaseGatePreview(idx);
+                          }
+                        }}
+                        onPointerCancel={() => {
+                          if (zoneMode === 'gate') {
+                            handleReleaseGatePreview(idx);
+                          }
+                        }}
+                        onClick={() => {
+                          if (gateHeldRef.current) {
+                            gateHeldRef.current = false;
+                            return;
+                          }
+                          handlePreviewSample(idx);
+                        }}
+                        className={`sample-slice-btn ${activeSlice === idx ? 'active' : ''}`}
+                      >
+                        Slice {idx + 1}
+                        {isVelSplit ? ` · V${zLoVel}` : ''}
+                      </button>
+                    </Tooltip>
+                  );
+                })}
+                {slicePageCount > 1 && (
+                  <Tooltip title="Next Slices">
+                    <button
+                      type="button"
+                      className="sample-slice-btn"
+                      disabled={safeSlicePage >= slicePageCount - 1}
+                      onClick={() => setSlicePage((p) => Math.min(slicePageCount - 1, p + 1))}
+                      aria-label="Next slices"
+                    >
+                      <ChevronRight size={12} />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+
+              {/* Per-Zone Playback Mode, Key Range & Root Controls */}
+              {selectedZone && (!isMobile || inModal) && (
+                <>
+                  <div className="wb-zone-bar">
+                    <span className="wb-zone-pill">
+                      Z{selectedZoneIdx + 1}
+                    </span>
+
+                    <div className="wb-zone-loop-group" role="group" aria-label="Zone playback mode">
+                      <span className="wb-zone-loop-lbl">MODE</span>
+                      {PLAY_MODE_OPTIONS.map((opt) => {
+                        const activeMode = resolveZonePlayMode(selectedZone) === opt.mode;
+                        return (
+                          <Tooltip key={opt.mode} title={opt.label} description={opt.desc}>
+                            <button
+                              type="button"
+                              className={`wb-preset-pill ${activeMode ? 'active' : ''}`}
+                              aria-pressed={activeMode}
+                              onClick={() =>
+                                updateSelectedZone({
+                                  playMode: opt.mode,
+                                  loopMode: playModeToLoopMode(opt.mode),
+                                })
+                              }
+                            >
+                              {opt.label}
+                            </button>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+
+                    <label className="wb-zone-ctrl">
+                      <span>LOW</span>
+                      <select
+                        className="wb-mini-select"
+                        aria-label="Zone low key"
+                        value={selectedZone.lowKey}
+                        onChange={(e) => updateSelectedZone({ lowKey: Number(e.target.value) })}
+                      >
+                        {MIDI_NOTE_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            {midiToLabel(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>HIGH</span>
+                      <select
+                        className="wb-mini-select"
+                        aria-label="Zone high key"
+                        value={selectedZone.highKey}
+                        onChange={(e) => updateSelectedZone({ highKey: Number(e.target.value) })}
+                      >
+                        {MIDI_NOTE_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            {midiToLabel(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>ROOT</span>
+                      <select
+                        className="wb-mini-select"
+                        aria-label="Zone root note"
+                        value={selectedZone.rootNote}
+                        onChange={(e) => updateSelectedZone({ rootNote: Number(e.target.value) })}
+                      >
+                        {MIDI_NOTE_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            {midiToLabel(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>RR GRP</span>
+                      <select
+                        className="wb-mini-select"
+                        aria-label="Zone round-robin group"
+                        value={Math.max(0, Math.min(8, Math.round(selectedZone.rrGroup ?? 0)))}
+                        onChange={(e) =>
+                          updateSelectedZone({
+                            rrGroup: Math.max(0, Math.min(8, Number(e.target.value) || 0)),
+                          })
+                        }
+                      >
+                        <option value={0}>OFF</option>
+                        {[1, 2, 3, 4, 5, 6, 7, 8].map((g) => (
+                          <option key={g} value={g}>
+                            G{g}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>RR STEP</span>
+                      <select
+                        className="wb-mini-select"
+                        aria-label="Zone round-robin step"
+                        disabled={(selectedZone.rrGroup ?? 0) === 0}
+                        value={Math.max(0, Math.min(7, Math.round(selectedZone.rrIndex ?? 0)))}
+                        onChange={(e) =>
+                          updateSelectedZone({
+                            rrIndex: Math.max(0, Math.min(7, Number(e.target.value) || 0)),
+                          })
+                        }
+                      >
+                        {[0, 1, 2, 3, 4, 5, 6, 7].map((step) => (
+                          <option key={step} value={step}>
+                            #{step + 1}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Velocity Multi-Layer Zones & Gain Row */}
+                  <div className="wb-zone-bar wb-zone-vel-row">
+                    <label className="wb-zone-ctrl">
+                      <span>VEL MIN {velNormToMidi(selectedZone.lowVel, 0)}</span>
+                      <input
+                        type="range"
+                        className="wb-zone-slider"
+                        aria-label="Zone velocity min"
+                        min={0}
+                        max={127}
+                        step={1}
+                        value={velNormToMidi(selectedZone.lowVel, 0)}
+                        onChange={(e) =>
+                          updateSelectedZone({ lowVel: velMidiToNorm(Number(e.target.value)) })
+                        }
+                      />
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>VEL MAX {velNormToMidi(selectedZone.highVel, 127)}</span>
+                      <input
+                        type="range"
+                        className="wb-zone-slider"
+                        aria-label="Zone velocity max"
+                        min={0}
+                        max={127}
+                        step={1}
+                        value={velNormToMidi(selectedZone.highVel, 127)}
+                        onChange={(e) =>
+                          updateSelectedZone({ highVel: velMidiToNorm(Number(e.target.value)) })
+                        }
+                      />
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>GAIN {formatGainDb(selectedZone.gainDb)}</span>
+                      <input
+                        type="range"
+                        className="wb-zone-slider"
+                        aria-label="Zone gain"
+                        min={-24}
+                        max={12}
+                        step={0.5}
+                        value={Number.isFinite(selectedZone.gainDb) ? selectedZone.gainDb : 0}
+                        onChange={(e) => updateSelectedZone({ gainDb: Number(e.target.value) })}
+                      />
+                    </label>
+
+                    <div className="wb-zone-loop-group" role="group" aria-label="Velocity layers">
+                      <Tooltip
+                        title="Add Velocity Layer"
+                        description="Split this zone into overlapping velocity layers on the same key range"
+                      >
+                        <button
+                          type="button"
+                          className="wb-preset-pill"
+                          disabled={effectiveZones.length >= 16}
+                          onClick={handleAddVelocityLayer}
+                        >
+                          + LAYER
+                        </button>
+                      </Tooltip>
+                      {effectiveZones.length > 1 && (
+                        <Tooltip title="Delete Zone" description="Remove the selected zone layer">
+                          <button
+                            type="button"
+                            className="wb-preset-pill"
+                            aria-label="Delete zone"
+                            onClick={() => handleRemoveZone(selectedZoneIdx)}
+                          >
+                            <Trash2 size={10} aria-hidden="true" />
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Granular Engine Controls (params 8..12) */}
+              {engineMode === 'granular' && (!isMobile || inModal) && (
+                <div className="wb-sampler-adsr" aria-label="Granular engine controls">
+                  <Tooltip title="Grain Size" description="Duration of each overlapping grain window (10–250 ms)">
+                    <label className="wb-adsr-cell">
+                      <span>GRAIN {Math.round(grainMs)}ms</span>
+                      <input
+                        type="range"
+                        aria-label="Grain size"
+                        min={10}
+                        max={250}
+                        step={2}
+                        value={grainMs}
+                        onChange={(e) => updateGranularParam('grainMs', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Grain Density" description="Number of simultaneous grains triggered per second">
+                    <label className="wb-adsr-cell">
+                      <span>DENS {density.toFixed(1)}/s</span>
+                      <input
+                        type="range"
+                        aria-label="Grain density"
+                        min={1}
+                        max={32}
+                        step={0.5}
+                        value={density}
+                        onChange={(e) => updateGranularParam('density', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Position Jitter" description="Randomize grain playback head position">
+                    <label className="wb-adsr-cell">
+                      <span>JITTER {Math.round(jitter * 100)}%</span>
+                      <input
+                        type="range"
+                        aria-label="Grain jitter"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={jitter}
+                        onChange={(e) => updateGranularParam('jitter', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Grain Detune" description="Micro-pitch scatter across active grains (0–50 cents)">
+                    <label className="wb-adsr-cell">
+                      <span>DETUNE {Math.round(detune)}ct</span>
+                      <input
+                        type="range"
+                        aria-label="Grain detune"
+                        min={0}
+                        max={50}
+                        step={1}
+                        value={detune}
+                        onChange={(e) => updateGranularParam('detune', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Stereo Spread" description="Pan width distribution of spawned grains">
+                    <label className="wb-adsr-cell">
+                      <span>SPREAD {Math.round(spread * 100)}%</span>
+                      <input
+                        type="range"
+                        aria-label="Grain spread"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={spread}
+                        onChange={(e) => updateGranularParam('spread', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                </div>
+              )}
+
+              {/* ADSR Envelope Row */}
+              {(!isMobile || inModal) && (
+                <div className="wb-sampler-adsr">
+                  <Tooltip title="Attack" description="Fade-in time at the start of each triggered zone">
+                    <label className="wb-adsr-cell">
+                      <span>ATK {Math.round(attack * 1000)}ms</span>
+                      <input
+                        type="range"
+                        min={0.001}
+                        max={0.5}
+                        step={0.005}
+                        value={attack}
+                        onChange={(e) => updateAdsr('attack', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Decay" description="Time to settle from peak level down to sustain">
+                    <label className="wb-adsr-cell">
+                      <span>DEC {Math.round(decay * 1000)}ms</span>
+                      <input
+                        type="range"
+                        min={0.01}
+                        max={1.5}
+                        step={0.02}
+                        value={decay}
+                        onChange={(e) => updateAdsr('decay', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Sustain" description="Held amplitude level while a zone plays">
+                    <label className="wb-adsr-cell">
+                      <span>SUS {Math.round(sustain * 100)}%</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={sustain}
+                        onChange={(e) => updateAdsr('sustain', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Release" description="Fade-out tail after a zone ends">
+                    <label className="wb-adsr-cell">
+                      <span>REL {Math.round(release * 1000)}ms</span>
+                      <input
+                        type="range"
+                        min={0.01}
+                        max={2.0}
+                        step={0.02}
+                        value={release}
+                        onChange={(e) => updateAdsr('release', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -1576,8 +3623,21 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
         className="sample-file-input"
         onChange={(e) => {
           if (e.target.files && e.target.files[0]) {
-            void handleFileProcess(e.target.files[0]);
+            void handleFileProcess(e.target.files[0], undefined, 'upload');
           }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={sfzInputRef}
+        type="file"
+        accept=".sfz,text/plain"
+        className="sample-file-input"
+        aria-label="Import SFZ zone map"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) void handleSfzImport(f);
         }}
       />
       {!audioBuffer ? (
@@ -1588,24 +3648,36 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
           description="Drop audio, record voice, or chop stems into live ADSR slices."
           fullLabel="OPEN SAMPLER"
           shortLabel="OPEN"
-          guideId="sample.source"
+          guideId={isModalOpen ? '' : 'sample.source'}
           onCreate={() => setIsModalOpen(true)}
         />
       ) : (
         <ActiveInstrumentRow
           classPrefix="sampler"
           icon={<Scissors size={16} />}
-          title="Sampler"
-          summary={`${fileName} · ${audioBuffer.duration.toFixed(1)}s · ${numSlices} slices`}
+          title={boundSamplerTrack?.name || 'Sampler'}
+          summary={formatSamplerSummary(fileName, audioBuffer.duration, effectiveSliceCount, gate)}
           ctaFull="OPEN SAMPLER"
           ctaShort="OPEN"
           previewAction={
-            <LayerPreviewButton
-              isPlaying={isPreviewActive}
-              onToggle={() => handlePreviewSample()}
-              compact
-              tooltip="Preview sample"
-            />
+            <div className="wb-pill-strip">
+              <Tooltip title="Add Another Sampler Track" description="Create an independent sampler instance">
+                <button
+                  type="button"
+                  className="wb-btn-xs"
+                  aria-label="New Sampler track"
+                  onClick={handleAddNewSamplerTrack}
+                >
+                  <Plus size={10} />
+                </button>
+              </Tooltip>
+              <LayerPreviewButton
+                isPlaying={isPreviewActive}
+                onToggle={() => handlePreviewSample()}
+                compact
+                tooltip="Preview sample"
+              />
+            </div>
           }
           onOpen={() => setIsModalOpen(true)}
         />
@@ -1615,18 +3687,43 @@ export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = tru
         <Modal
           isOpen={isModalOpen}
           onClose={() => setIsModalOpen(false)}
-          title={`SAMPLER & SLICER${fileName ? ` • ${fileName.toUpperCase()}` : ''}`}
+          title={`MULTI-ZONE SAMPLER${fileName ? ` • ${fileName.toUpperCase()}` : boundSamplerTrack?.name ? ` • ${boundSamplerTrack.name.toUpperCase()}` : ''}`}
           headerMeta={
-            <InstrumentPlayButton
-              isPlaying={isPreviewActive}
-              onToggle={() => handlePreviewSample()}
-              shortcut="Space"
-            />
+            <div className="wb-pill-strip">
+              <InstrumentInstanceSwitcher
+                activeTrackId={boundSamplerTrack?.id}
+                filterKinds={['sampler']}
+                compact={isMobile}
+              />
+              <InstrumentPlayButton
+                isPlaying={isPreviewActive}
+                onToggle={() => handlePreviewSample()}
+                shortcut="Space"
+              />
+            </div>
           }
           size="lg"
         >
-          <div className="daw-instrument-modal-body">{renderSamplerContent(true)}</div>
+          <div className="daw-instrument-modal-body">
+            <InstrumentModalTabs active="sampler" />
+            {renderSamplerContent(true)}
+          </div>
         </Modal>
+      )}
+
+      {reportOpen && gate.status === 'blocked' && (
+        <Suspense fallback={null}>
+          <SampleReport
+            isOpen
+            onClose={() => setReportOpen(false)}
+            sampleReport={{
+              title: fileName || 'Sample',
+              audioUrl: fileUrl,
+              duration: audioBuffer?.duration ?? gate.scan.duration_sec ?? 0,
+              check: scanToCheck(gate.scan, songId, fileUrl),
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );
