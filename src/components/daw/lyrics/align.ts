@@ -149,6 +149,11 @@ export function isLyricsAlignmentDirty(
   return currentNonTagText !== alignedText;
 }
 
+function splitCollapsedWords(line: string): string[] {
+  const collapsed = collapseWhitespace(line);
+  return collapsed ? collapsed.split(' ') : [];
+}
+
 export function buildDisplayAlignment(
   lyrics: string,
   lyricsAlignment: LyricsAlignment | null,
@@ -171,62 +176,125 @@ export function buildDisplayAlignment(
     return baseNorm;
   }
 
-  const dirty = isLyricsAlignmentDirty(lyrics, baseNorm);
-  if (!dirty) {
-    const hasCustomTags = rawLines.some((l) => isBracketOnlyLine(l));
-    const baseHasTags = baseNorm.lines.some((l) => l.isTag);
-    if (!hasCustomTags || baseHasTags) {
-      return baseNorm;
-    }
+  if (isLyricsAlignmentDirty(lyrics, baseNorm)) {
+    return baseNorm;
   }
 
-  const baseSungLines = baseNorm.lines.filter((l) => !l.isTag);
-  const totalRawSung = Math.max(1, rawLines.filter((l) => !isBracketOnlyLine(l)).length);
-  let sungCounter = 0;
+  const sameExactLines =
+    rawLines.length === baseNorm.lines.length &&
+    rawLines.every(
+      (lineText, idx) =>
+        collapseWhitespace(lineText) === collapseWhitespace(baseNorm.lines[idx].text),
+    );
+  if (sameExactLines) {
+    return baseNorm;
+  }
 
-  const mergedLines: AlignedLine[] = rawLines.map((lineText, idx) => {
-    if (isBracketOnlyLine(lineText)) {
+  const baseSungLines = baseNorm.lines.filter((l) => !l.isTag && !isBracketOnlyLine(l.text));
+  const rawSungLines = rawLines.filter((l) => !isBracketOnlyLine(l));
+
+  // Deterministic Path A: 1:1 unchanged sung lines with inserted/edited [Section] tags.
+  const exactLineMatch =
+    rawSungLines.length === baseSungLines.length &&
+    rawSungLines.every(
+      (lineText, idx) =>
+        collapseWhitespace(lineText).toLowerCase() ===
+        collapseWhitespace(baseSungLines[idx].text).toLowerCase(),
+    );
+
+  if (exactLineMatch) {
+    let cursor = 0;
+    const mergedLines: AlignedLine[] = rawLines.map((lineText, idx) => {
+      if (isBracketOnlyLine(lineText)) {
+        return {
+          index: idx,
+          text: lineText,
+          isTag: true,
+          start: null,
+          end: null,
+          words: [],
+        };
+      }
+      const matched = baseSungLines[cursor++];
       return {
         index: idx,
         text: lineText,
-        isTag: true,
-        start: null,
-        end: null,
-        words: [],
+        isTag: false,
+        start: matched.start,
+        end: matched.end,
+        words: matched.words,
       };
-    }
-    const exactMatch = baseSungLines.find(
-      (b) => b.text.trim().toLowerCase() === lineText.toLowerCase(),
-    );
-    const proportionalMatch =
-      baseSungLines.length > 0
-        ? baseSungLines[
-            Math.min(
-              baseSungLines.length - 1,
-              Math.floor((sungCounter / totalRawSung) * baseSungLines.length),
-            )
-          ]
-        : null;
-    sungCounter++;
-    const matched = exactMatch ?? proportionalMatch;
+    });
+
+    interpolateTagTimestamps(mergedLines);
+
     return {
-      index: idx,
-      text: lineText,
-      isTag: false,
-      start: matched?.start ?? null,
-      end: matched?.end ?? null,
-      words: exactMatch ? exactMatch.words : [],
+      source: baseNorm.source ?? 'aligned',
+      updatedAt: baseNorm.updatedAt,
+      lines: mergedLines,
+      words: mergedLines.flatMap((l) => l.words),
     };
-  });
+  }
 
-  interpolateTagTimestamps(mergedLines);
+  // Deterministic Path B: 1:1 monotonic word-token match when only [Section] tags or line wraps differ.
+  const baseWords = baseNorm.words;
+  if (baseWords.length > 0) {
+    const rawLineTokens = rawSungLines.map(splitCollapsedWords);
+    const totalRawTokens = rawLineTokens.reduce((sum, tokens) => sum + tokens.length, 0);
+    if (totalRawTokens === baseWords.length) {
+      let wordCursor = 0;
+      let allWordsMatch = true;
+      for (const tokens of rawLineTokens) {
+        for (const token of tokens) {
+          if (token.toLowerCase() !== baseWords[wordCursor].text.trim().toLowerCase()) {
+            allWordsMatch = false;
+            break;
+          }
+          wordCursor++;
+        }
+        if (!allWordsMatch) break;
+      }
 
-  return {
-    source: baseNorm.source ?? 'scribe',
-    updatedAt: baseNorm.updatedAt ?? new Date().toISOString(),
-    lines: mergedLines,
-    words: mergedLines.flatMap((l) => l.words),
-  };
+      if (allWordsMatch) {
+        let sungCursor = 0;
+        let sliceCursor = 0;
+        const mergedLines: AlignedLine[] = rawLines.map((lineText, idx) => {
+          if (isBracketOnlyLine(lineText)) {
+            return {
+              index: idx,
+              text: lineText,
+              isTag: true,
+              start: null,
+              end: null,
+              words: [],
+            };
+          }
+          const tokenCount = rawLineTokens[sungCursor++].length;
+          const lineWords = baseWords.slice(sliceCursor, sliceCursor + tokenCount);
+          sliceCursor += tokenCount;
+          return {
+            index: idx,
+            text: lineText,
+            isTag: false,
+            start: lineWords[0]?.start ?? null,
+            end: lineWords[lineWords.length - 1]?.end ?? null,
+            words: lineWords,
+          };
+        });
+
+        interpolateTagTimestamps(mergedLines);
+
+        return {
+          source: baseNorm.source ?? 'aligned',
+          updatedAt: baseNorm.updatedAt,
+          lines: mergedLines,
+          words: mergedLines.flatMap((l) => l.words),
+        };
+      }
+    }
+  }
+
+  return baseNorm;
 }
 
 export function computeTagRanges(
