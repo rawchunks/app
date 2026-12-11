@@ -1,15 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Play, Square } from 'lucide-react';
 import { useDawStore } from '@/lib/daw/store';
 import { dawEngine } from '@/lib/daw/engine';
 import { dspHost } from '@/lib/daw/host';
 import type { ScoreSection } from '@/lib/daw/types';
+import { Tooltip } from '@/components/ui/tooltip';
 
 export interface ClipLauncherProps {
   quantBars?: number;
+  onCycleQuant?: () => void;
 }
-
-const FALLBACK_LABELS = ['Intro', 'Verse 1', 'Chorus', 'Verse 2', 'Bridge', 'Outro'] as const;
 
 function formatClock(sec: number): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -20,41 +20,20 @@ function formatClock(sec: number): string {
 
 function sectionTone(label: string): string {
   const lower = label.toLowerCase();
-  if (lower.includes('chorus') || lower.includes('hook') || lower.includes('drop')) return '#00ccff';
-  if (lower.includes('bridge') || lower.includes('outro') || lower.includes('solo')) return '#a855f7';
-  if (lower.includes('pre')) return '#ffb700';
-  return '#00ff41';
+  if (lower.includes('chorus') || lower.includes('hook') || lower.includes('drop')) return 'var(--accent)';
+  if (lower.includes('bridge') || lower.includes('outro') || lower.includes('solo')) return 'var(--violet)';
+  if (lower.includes('pre')) return 'var(--amber)';
+  return 'var(--primary)';
 }
 
-function deriveSectionsFromDuration(duration: number, bpm: number, beatsPerBar: number): ScoreSection[] {
-  const total = Math.max(16, duration || 180);
-  const secPerBar = (60 / Math.max(40, bpm || 120)) * Math.max(2, beatsPerBar || 4);
-  const targetBars = total > 150 ? 16 : 8;
-  const chunkSec = Math.max(8, Math.min(total / 4, targetBars * secPerBar));
-  const out: ScoreSection[] = [];
-  let cursor = 0;
-  let idx = 0;
-  while (cursor < total - 1 && idx < 6) {
-    const end = idx === 5 ? total : Math.min(total, cursor + chunkSec);
-    out.push({
-      id: `sec-auto-${idx + 1}`,
-      label: FALLBACK_LABELS[idx % FALLBACK_LABELS.length],
-      startSec: Number(cursor.toFixed(2)),
-      endSec: Number(end.toFixed(2)),
-    });
-    cursor = end;
-    idx += 1;
-  }
-  return out;
-}
-
-export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1 }) => {
+export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1, onCycleQuant }) => {
   const songScore = useDawStore((s) => s.songScore);
   const duration = useDawStore((s) => s.duration);
   const bpm = useDawStore((s) => s.bpm);
   const timeSignature = useDawStore((s) => s.timeSignature);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const tracks = useDawStore((s) => s.tracks);
+  const sectionEdits = useDawStore((s) => s.sectionEdits);
   const setSelection = useDawStore((s) => s.setSelection);
   const setLoop = useDawStore((s) => s.setLoop);
   const setLoopRange = useDawStore((s) => s.setLoopRange);
@@ -63,16 +42,30 @@ export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1 }) => 
   const [queuedClipId, setQueuedClipId] = useState<string | null>(null);
   const [page, setPage] = useState<number>(0);
   const quantTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const launchSeqRef = useRef<number>(0);
 
-  useEffect(
-    () => () => {
-      if (quantTimerRef.current) {
-        clearTimeout(quantTimerRef.current);
-        quantTimerRef.current = null;
-      }
-    },
-    [],
-  );
+  const cancelQueuedLaunch = useCallback(() => {
+    launchSeqRef.current += 1;
+    if (quantTimerRef.current) {
+      clearTimeout(quantTimerRef.current);
+      quantTimerRef.current = null;
+    }
+    setQueuedClipId(null);
+  }, []);
+
+  useEffect(() => () => cancelQueuedLaunch(), [cancelQueuedLaunch]);
+
+  // Cancel any pending quantized trigger whenever transport stops externally or tempo/sections change
+  useEffect(() => {
+    if (!isPlaying) {
+      cancelQueuedLaunch();
+      setActiveClipId(null);
+    }
+  }, [isPlaying, cancelQueuedLaunch]);
+
+  useEffect(() => {
+    cancelQueuedLaunch();
+  }, [bpm, quantBars, cancelQueuedLaunch]);
 
   const beatsPerBar = timeSignature?.[0] || 4;
   const secPerBar = (60 / Math.max(40, bpm || 120)) * beatsPerBar;
@@ -82,8 +75,16 @@ export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1 }) => 
     if (songScore?.sections && songScore.sections.length > 0) {
       return songScore.sections;
     }
-    return deriveSectionsFromDuration(totalDur, bpm, beatsPerBar);
-  }, [songScore?.sections, totalDur, bpm, beatsPerBar]);
+    if (sectionEdits.length > 0) {
+      return sectionEdits.map((edit, idx) => ({
+        id: edit.id,
+        label: `Region ${idx + 1}`,
+        startSec: Number(edit.region.start.toFixed(2)),
+        endSec: Number(edit.region.end.toFixed(2)),
+      }));
+    }
+    return [];
+  }, [songScore?.sections, sectionEdits]);
 
   const masterPeaks = useMemo(() => {
     const mst = tracks.find((t) => t.id === 'master');
@@ -108,48 +109,57 @@ export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1 }) => 
   const safePage = Math.max(0, Math.min(page, pageCount - 1));
   const visibleSections = sections.slice(safePage * perPage, (safePage + 1) * perPage);
 
-  const executeLaunch = (sec: ScoreSection) => {
-    setQueuedClipId(null);
-    setActiveClipId(sec.id);
-    setSelection({ start: sec.startSec, end: sec.endSec });
-    setLoop(true);
-    setLoopRange(sec.startSec, sec.endSec);
-    dawEngine.setLoop(true, sec.startSec, sec.endSec);
-    dawEngine.seek(sec.startSec);
-    void dawEngine.startTransport();
-  };
-
-  const launchSection = (sec: ScoreSection) => {
-    if (quantTimerRef.current) {
-      clearTimeout(quantTimerRef.current);
-      quantTimerRef.current = null;
-    }
-    if (quantBars > 0 && isPlaying) {
-      const gridSec = Math.max(0.25, secPerBar * quantBars);
-      const nowSec = Math.max(0, dawEngine.getCurrentTime());
-      const remSec = gridSec - (nowSec % gridSec);
-      if (remSec > 0.04 && remSec < gridSec) {
-        setQueuedClipId(sec.id);
-        quantTimerRef.current = setTimeout(() => {
-          quantTimerRef.current = null;
-          executeLaunch(sec);
-        }, Math.round(remSec * 1000));
-        return;
+  const executeLaunch = useCallback(
+    (sec: ScoreSection) => {
+      if (quantTimerRef.current) {
+        clearTimeout(quantTimerRef.current);
+        quantTimerRef.current = null;
       }
-    }
-    executeLaunch(sec);
-  };
+      setQueuedClipId(null);
+      setActiveClipId(sec.id);
+      setSelection({ start: sec.startSec, end: sec.endSec });
+      setLoop(true);
+      setLoopRange(sec.startSec, sec.endSec);
+      dawEngine.setLoop(true, sec.startSec, sec.endSec);
+      dawEngine.seek(sec.startSec);
+      if (!dspHost.isPlaying()) {
+        void dawEngine.startTransport();
+      }
+    },
+    [setSelection, setLoop, setLoopRange],
+  );
 
-  const handleStopAll = () => {
-    if (quantTimerRef.current) {
-      clearTimeout(quantTimerRef.current);
-      quantTimerRef.current = null;
-    }
+  const launchSection = useCallback(
+    (sec: ScoreSection) => {
+      const wasQueued = queuedClipId === sec.id;
+      cancelQueuedLaunch();
+      const seq = launchSeqRef.current;
+
+      if (!wasQueued && quantBars > 0 && dspHost.isPlaying()) {
+        const gridSec = Math.max(0.25, secPerBar * quantBars);
+        const nowSec = Math.max(0, dawEngine.getCurrentTime());
+        const remSec = gridSec - (nowSec % gridSec);
+        if (remSec > 0.04 && remSec < gridSec) {
+          setQueuedClipId(sec.id);
+          quantTimerRef.current = setTimeout(() => {
+            quantTimerRef.current = null;
+            if (launchSeqRef.current !== seq || !dspHost.isPlaying()) return;
+            executeLaunch(sec);
+          }, Math.round(remSec * 1000));
+          return;
+        }
+      }
+      executeLaunch(sec);
+    },
+    [queuedClipId, cancelQueuedLaunch, quantBars, secPerBar, executeLaunch],
+  );
+
+  const handleStopAll = useCallback(() => {
+    cancelQueuedLaunch();
     dawEngine.stopTransport();
     setLoop(false);
     setActiveClipId(null);
-    setQueuedClipId(null);
-  };
+  }, [cancelQueuedLaunch, setLoop]);
 
   const handleSceneLaunch = () => {
     const target = sections.find((s) => s.id === activeClipId) ?? visibleSections[0];
@@ -161,40 +171,68 @@ export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1 }) => 
       <div className="wb-micro-title">
         <span className="is-green">▦ SECTION CLIPS ({sections.length})</span>
         <div className="wb-pill-strip">
-          <button type="button" className="wb-btn-xs is-green" onClick={handleSceneLaunch}>
-            <Play size={10} /> SCENE
-          </button>
-          <button type="button" className="wb-btn-xs is-danger" onClick={handleStopAll}>
-            <Square size={10} /> STOP ALL
-          </button>
+          {onCycleQuant && (
+            <Tooltip
+              title="Clip Launch Quantization"
+              description="Cycle launch snap grid (Free, 1 bar, 2 bars, 4 bars)"
+            >
+              <button type="button" className="wb-btn-xs" onClick={onCycleQuant}>
+                QUANT {quantBars === 0 ? 'FREE' : `${quantBars} BAR`}
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip title="Launch Active Scene" description="Play and loop the highlighted song section">
+            <button
+              type="button"
+              className="wb-btn-xs is-green"
+              disabled={sections.length === 0}
+              onClick={handleSceneLaunch}
+            >
+              <Play size={10} /> SCENE
+            </button>
+          </Tooltip>
+          <Tooltip title="Stop All Clips" description="Stop transport playback and clear section loop">
+            <button type="button" className="wb-btn-xs is-danger" onClick={handleStopAll}>
+              <Square size={10} /> STOP ALL
+            </button>
+          </Tooltip>
           {pageCount > 1 && (
             <div className="wb-pager-inline">
-              <button
-                type="button"
-                className="wb-btn-xs"
-                disabled={safePage <= 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                aria-label="Previous sections"
-              >
-                <ChevronLeft size={9} />
-              </button>
+              <Tooltip title="Previous Sections">
+                <button
+                  type="button"
+                  className="wb-btn-xs"
+                  disabled={safePage <= 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  aria-label="Previous sections"
+                >
+                  <ChevronLeft size={9} />
+                </button>
+              </Tooltip>
               <span className="wb-pager-txt">{safePage + 1}/{pageCount}</span>
-              <button
-                type="button"
-                className="wb-btn-xs"
-                disabled={safePage >= pageCount - 1}
-                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-                aria-label="Next sections"
-              >
-                <ChevronRight size={9} />
-              </button>
+              <Tooltip title="Next Sections">
+                <button
+                  type="button"
+                  className="wb-btn-xs"
+                  disabled={safePage >= pageCount - 1}
+                  onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+                  aria-label="Next sections"
+                >
+                  <ChevronRight size={9} />
+                </button>
+              </Tooltip>
             </div>
           )}
         </div>
       </div>
 
       <div className="wb-clips-grid">
-        {visibleSections.map((sec) => {
+        {visibleSections.length === 0 ? (
+          <div className="wb-mst-meta">
+            No analyzed sections yet — select a timeline region or run structure analysis to launch section loops.
+          </div>
+        ) : (
+          visibleSections.map((sec) => {
           const bars = Math.max(1, Math.round((sec.endSec - sec.startSec) / Math.max(0.5, secPerBar)));
           const color = sec.color || sectionTone(sec.label);
           const isActive = activeClipId === sec.id && isPlaying;
@@ -221,47 +259,52 @@ export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1 }) => 
           });
 
           return (
-            <button
+            <Tooltip
               key={sec.id}
-              type="button"
-              className={`wb-clip-card ${isActive ? 'is-playing' : ''} ${isQueued ? 'is-queued' : ''}`}
-              style={{ '--clip-color': color } as React.CSSProperties}
-              onClick={() => launchSection(sec)}
+              title={`Loop ${sec.label}`}
+              description={`${formatClock(sec.startSec)}–${formatClock(sec.endSec)} (${bars} bars) · Click to launch & loop`}
             >
-              <div className="wb-clip-head">
-                <span className="wb-clip-name">
-                  <Play size={10} /> {sec.label}
-                </span>
-                <span className="wb-clip-bars">{isQueued ? 'NEXT' : `${bars}B`}</span>
-              </div>
+              <button
+                type="button"
+                className={`wb-clip-card ${isActive ? 'is-playing' : ''} ${isQueued ? 'is-queued' : ''}`}
+                style={{ '--clip-color': color } as React.CSSProperties}
+                onClick={() => launchSection(sec)}
+              >
+                <div className="wb-clip-head">
+                  <span className="wb-clip-name">
+                    <Play size={10} /> {sec.label}
+                  </span>
+                  <span className="wb-clip-bars">{isQueued ? 'NEXT' : `${bars}B`}</span>
+                </div>
 
-              <svg className="wb-clip-wave" viewBox="0 0 100 22" preserveAspectRatio="none" aria-hidden="true">
-                {miniBars.map((amp, i) => {
-                  const h = amp * 18;
-                  return (
-                    <rect
-                      key={i}
-                      x={1 + i * 5.5}
-                      y={11 - h / 2}
-                      width={3.6}
-                      height={h}
-                      rx={1}
-                      fill={color}
-                      opacity={isActive ? 0.95 : 0.6}
-                    />
-                  );
-                })}
-              </svg>
+                <svg className="wb-clip-wave" viewBox="0 0 100 22" preserveAspectRatio="none" aria-hidden="true">
+                  {miniBars.map((amp, i) => {
+                    const h = amp * 18;
+                    return (
+                      <rect
+                        key={i}
+                        x={1 + i * 5.5}
+                        y={11 - h / 2}
+                        width={3.6}
+                        height={h}
+                        rx={1}
+                        fill={color}
+                        opacity={isActive ? 0.95 : 0.6}
+                      />
+                    );
+                  })}
+                </svg>
 
-              <div className="wb-clip-foot">
-                <span className="wb-clip-time">
-                  {formatClock(sec.startSec)}–{formatClock(sec.endSec)}
-                </span>
-                {chords.length > 0 && <span className="wb-clip-chords">{chords.join(' · ')}</span>}
-              </div>
-            </button>
+                <div className="wb-clip-foot">
+                  <span className="wb-clip-time">
+                    {formatClock(sec.startSec)}–{formatClock(sec.endSec)}
+                  </span>
+                  {chords.length > 0 && <span className="wb-clip-chords">{chords.join(' · ')}</span>}
+                </div>
+              </button>
+            </Tooltip>
           );
-        })}
+        }))}
       </div>
     </div>
   );
