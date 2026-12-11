@@ -1,32 +1,608 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  FileText,
+  Loader2,
   Maximize2,
   Mic,
+  Mic2,
   Plus,
   RefreshCw,
   Scissors,
+  ShieldAlert,
+  Sparkles,
   Square,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { sanitizeUiError } from '@/lib/api/errors';
+import { useActiveAccount, useActiveWallet, useAdminWallet } from 'thirdweb/react';
 import { useDawStore } from '@/lib/daw/store';
-import type { DAWClip, DAWTrack } from '@/lib/daw/types';
+import type { DAWClip, DAWTrack, SamplerLoopMode, SamplerZone } from '@/lib/daw/types';
 import { dawEngine } from '@/lib/daw/engine';
+import { dspHost, type SamplerZoneConfig } from '@/lib/daw/host';
+import { createStereoAudioBuffer } from '@/lib/daw/logger';
+import { opfsStore } from '@/lib/daw/worker/pool';
+import {
+  getCachedDecodedAudioBuffer,
+  setCachedDecodedAudioBuffer,
+} from '@/lib/audio/fetch';
 import { decodeAudioFile, extractPeaksFromBuffer } from '@/lib/audio/peaks';
-import { uploadWav } from '@/lib/api/editing';
+import {
+  submitSampleLicense,
+  uploadSample,
+  watchSampleScan,
+  type SampleEvent,
+  type SampleUpload,
+} from '@/lib/api/editing';
+import { sanitizeError } from '@/lib/api/voices';
+import { getSmartAccountAdminWallet } from '@/lib/evm/wallet';
 import { formatTrackBadgeCode, getStemColor } from '@/lib/daw/palette';
+import { resolveSigner } from '@/lib/terms';
+import type { Check, LicenseSource, Risk, Scan } from '@/lib/schema';
 import { readTheme } from '@/lib/theme';
-import { useMobile, useSize } from '@/hooks/use-viewport';
+import { useMobile } from '@/hooks/use-viewport';
 import { useGuideOwner } from '@/components/guide/owners';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select';
 import { Tooltip } from '@/components/ui/tooltip';
-import { ActiveInstrumentRow, EmptyInstrumentCard, InstrumentPlayButton } from './shared';
+import { tokenAlpha, tokenColor } from '@/components/daw/theme';
+import {
+  ActiveInstrumentRow,
+  EmptyInstrumentCard,
+  InstrumentInstanceSwitcher,
+  InstrumentModalTabs,
+  InstrumentPlayButton,
+  useModalTabSwitch,
+} from './shared';
 import { LayerPreviewButton } from './preview';
+
+const SampleReport = lazy(() =>
+  import('@/components/songs/check').then((mod) => ({ default: mod.Report })),
+);
+
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
+export const MIDI_NOTE_OPTIONS = Array.from({ length: 128 }, (_, i) => i); // C-1..G9 (full 0..127 MIDI range)
+const DRAFT_SAMPLER_PREVIEW_ID = '__preview_sampler__';
+
+/**
+ * Builds a seamless forward+reverse ping-pong loop AudioBuffer for velocity-layered
+ * `'pingpong'` zones so `setSamplerZones` preserves `lowVel..highVel` while playing true ping-pong.
+ */
+export function buildPingPongSliceBuffer(
+  buffer: AudioBuffer,
+  startSample: number,
+  endSample: number,
+): AudioBuffer {
+  const total = Math.max(1, buffer.length);
+  const start = Math.max(0, Math.min(total - 1, Math.round(startSample || 0)));
+  const end = endSample > start ? Math.min(total, Math.round(endSample)) : total;
+  const sliceLen = Math.max(1, end - start);
+  const srcL = buffer.getChannelData(0);
+  const srcR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : srcL;
+  const sr = buffer.sampleRate || 48000;
+  if (sliceLen <= 1) {
+    return createStereoAudioBuffer(
+      new Float32Array([srcL[start] ?? 0]),
+      new Float32Array([srcR[start] ?? 0]),
+      sr,
+    );
+  }
+  const outLen = sliceLen * 2 - 2;
+  const outL = new Float32Array(outLen);
+  const outR = new Float32Array(outLen);
+  for (let i = 0; i < sliceLen; i++) {
+    outL[i] = srcL[start + i];
+    outR[i] = srcR[start + i];
+  }
+  for (let i = 1; i < sliceLen - 1; i++) {
+    const revIdx = start + (sliceLen - 1 - i);
+    outL[sliceLen - 1 + i] = srcL[revIdx];
+    outR[sliceLen - 1 + i] = srcR[revIdx];
+  }
+  return createStereoAudioBuffer(outL, outR, sr);
+}
+
+export function buildSamplerZoneConfigs(
+  trackId: string,
+  zones: readonly ExtendedSamplerZone[],
+  fallbackClipId: number,
+  sr: number,
+  buffer: AudioBuffer | null | undefined,
+): { configs: SamplerZoneConfig[]; fullVelPingPongIndices: number[] } {
+  const fullVelPingPongIndices: number[] = [];
+  const configs: SamplerZoneConfig[] = zones.map((zone, idx) => {
+    const loop = normalizeLoopMode(zone.loopMode);
+    const lowVel =
+      typeof zone.lowVel === 'number' && Number.isFinite(zone.lowVel)
+        ? Math.max(0, Math.min(1, zone.lowVel))
+        : 0;
+    const highVel =
+      typeof zone.highVel === 'number' && Number.isFinite(zone.highVel)
+        ? Math.max(lowVel, Math.min(1, zone.highVel))
+        : 1;
+    const isFullVel = lowVel <= 0.001 && highVel >= 0.999;
+    let zoneClipId = zone.clipId ?? fallbackClipId;
+    let startSec = Math.max(0, (zone.startSample || 0) / sr);
+    let endSec = zone.endSample > zone.startSample ? zone.endSample / sr : 0;
+
+    if (loop === 'pingpong') {
+      if (isFullVel) {
+        fullVelPingPongIndices.push(idx);
+      } else if (buffer && typeof dspHost?.uploadClip === 'function') {
+        try {
+          const ppBuf = buildPingPongSliceBuffer(buffer, zone.startSample || 0, zone.endSample || buffer.length);
+          const ppKey = `sampler:${trackId}:pp:${zone.id || idx}:${zone.startSample || 0}:${zone.endSample || buffer.length}`;
+          const meta = dspHost.uploadClip(ppKey, ppKey, ppBuf);
+          if (meta && meta.clipId > 0) {
+            zoneClipId = meta.clipId;
+            startSec = 0;
+            endSec = ppBuf.duration;
+          }
+        } catch (err) {
+          console.warn('[Sampler] velocity-layered ping-pong buffer upload deferred:', err);
+        }
+      }
+    }
+
+    return {
+      clipId: zoneClipId,
+      lowNote: Math.max(0, Math.min(127, Math.round(zone.lowKey ?? 0))),
+      highNote: Math.max(0, Math.min(127, Math.round(zone.highKey ?? 127))),
+      rootNote: Math.max(0, Math.min(127, Math.round(zone.rootNote ?? 60))),
+      lowVel,
+      highVel,
+      startSec,
+      endSec,
+      loopMode: loop !== 'off',
+      gainDb: Math.max(-60, Math.min(24, Number.isFinite(zone.gainDb) ? zone.gainDb : 0)),
+      pan: Math.max(-1, Math.min(1, Number.isFinite(zone.pan) ? zone.pan : 0)),
+    };
+  });
+  return { configs, fullVelPingPongIndices };
+}
+
+export type SamplerPlayMode = 'oneshot' | 'gate' | 'loop' | 'pingpong';
+export type SamplerEngineMode = 'repitch' | 'sliced' | 'elastic' | 'granular';
+
+export interface ExtendedSamplerZone extends SamplerZone {
+  playMode?: SamplerPlayMode;
+}
+
+const PLAY_MODE_OPTIONS: ReadonlyArray<{
+  readonly mode: SamplerPlayMode;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly desc: string;
+}> = [
+  { mode: 'oneshot', label: 'One-Shot', shortLabel: '1-SHOT', desc: 'Play full slice through on trigger' },
+  { mode: 'gate', label: 'Gate', shortLabel: 'GATE', desc: 'Play slice while held and stop on release' },
+  { mode: 'loop', label: 'Loop', shortLabel: 'LOOP', desc: 'Loop slice forward continuously while held' },
+  { mode: 'pingpong', label: 'Ping-Pong', shortLabel: 'PING', desc: 'Alternate forward and reverse inside slice bounds' },
+];
+
+const ENGINE_MODE_OPTIONS: ReadonlyArray<{
+  readonly mode: SamplerEngineMode;
+  readonly label: string;
+}> = [
+  { mode: 'repitch', label: 'Repitch' },
+  { mode: 'sliced', label: 'Sliced' },
+  { mode: 'elastic', label: 'Elastic' },
+  { mode: 'granular', label: 'Granular' },
+];
+
+function midiToLabel(midi: number): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(midi)));
+  return `${NOTE_NAMES[clamped % 12]}${Math.floor(clamped / 12) - 1}`;
+}
+
+function normalizeLoopMode(mode: SamplerLoopMode | boolean | undefined): SamplerLoopMode {
+  if (mode === 'forward' || mode === 'pingpong' || mode === 'off') return mode;
+  return mode === true ? 'forward' : 'off';
+}
+
+function resolveZonePlayMode(zone: ExtendedSamplerZone | null | undefined): SamplerPlayMode {
+  if (!zone) return 'oneshot';
+  if (
+    zone.playMode === 'oneshot' ||
+    zone.playMode === 'gate' ||
+    zone.playMode === 'loop' ||
+    zone.playMode === 'pingpong'
+  ) {
+    return zone.playMode;
+  }
+  const loop = normalizeLoopMode(zone.loopMode);
+  if (loop === 'pingpong') return 'pingpong';
+  if (loop === 'forward') return 'loop';
+  return 'oneshot';
+}
+
+function playModeToLoopMode(mode: SamplerPlayMode): SamplerLoopMode {
+  if (mode === 'pingpong') return 'pingpong';
+  if (mode === 'loop') return 'forward';
+  return 'off';
+}
+
+function normalizeEngineMode(raw: unknown): SamplerEngineMode {
+  if (raw === 'sliced' || raw === 'elastic' || raw === 'granular' || raw === 'repitch') {
+    return raw;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.max(0, Math.min(3, Math.round(raw)));
+    return ENGINE_MODE_OPTIONS[idx]?.mode ?? 'repitch';
+  }
+  return 'repitch';
+}
+
+function velNormToMidi(v: number | undefined, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(0, Math.min(127, Math.round(v * 127)));
+}
+
+function velMidiToNorm(midi: number): number {
+  return Math.max(0, Math.min(1, Math.round(midi) / 127));
+}
+
+function formatGainDb(gainDb: number | undefined): string {
+  const safe = Number.isFinite(gainDb) ? Number(gainDb) : 0;
+  const rounded = Math.round(safe * 10) / 10;
+  return `${rounded > 0 ? '+' : ''}${rounded}dB`;
+}
+
+function normalizeSamplerZone(
+  zone: ExtendedSamplerZone,
+  idx: number,
+  totalSamples: number,
+  fallbackUrl?: string,
+): ExtendedSamplerZone {
+  const maxEnd = Math.max(1, totalSamples);
+  const startSample = Math.max(0, Math.min(maxEnd - 1, Math.round(zone.startSample || 0)));
+  const endSample =
+    zone.endSample > startSample
+      ? Math.min(maxEnd, Math.round(zone.endSample))
+      : maxEnd;
+  const rawLowKey = Math.max(0, Math.min(127, Math.round(zone.lowKey ?? 48 + idx)));
+  const rawHighKey = Math.max(0, Math.min(127, Math.round(zone.highKey ?? rawLowKey)));
+  const lowKey = Math.min(rawLowKey, rawHighKey);
+  const highKey = Math.max(rawLowKey, rawHighKey);
+  const rootNote = Math.max(0, Math.min(127, Math.round(zone.rootNote ?? lowKey)));
+  const rawLowVel = typeof zone.lowVel === 'number' && Number.isFinite(zone.lowVel) ? zone.lowVel : 0;
+  const rawHighVel = typeof zone.highVel === 'number' && Number.isFinite(zone.highVel) ? zone.highVel : 1;
+  const lowVel = Math.max(0, Math.min(1, Math.min(rawLowVel, rawHighVel)));
+  const highVel = Math.max(0, Math.min(1, Math.max(rawLowVel, rawHighVel)));
+  const rrGroup = Math.max(0, Math.min(8, Math.round(Number(zone.rrGroup) || 0)));
+  const rrIndex = Math.max(0, Math.min(7, Math.round(Number(zone.rrIndex) || 0)));
+  const playMode = resolveZonePlayMode(zone);
+  return {
+    ...zone,
+    id: zone.id || `zone-${idx + 1}`,
+    name: zone.name || `Slice ${idx + 1}`,
+    url: zone.url || fallbackUrl,
+    startSample,
+    endSample,
+    rootNote,
+    lowKey,
+    highKey,
+    lowVel,
+    highVel,
+    gainDb: Math.max(-24, Math.min(12, Number.isFinite(zone.gainDb) ? zone.gainDb : 0)),
+    pan: Math.max(-1, Math.min(1, Number.isFinite(zone.pan) ? zone.pan : 0)),
+    loopMode: playModeToLoopMode(playMode),
+    playMode,
+    rrGroup,
+    rrIndex,
+  };
+}
+
+export function buildEqualZones(
+  buffer: AudioBuffer,
+  count: number,
+  url?: string,
+): ExtendedSamplerZone[] {
+  const safeCount = Math.max(1, Math.min(16, Math.round(count)));
+  const totalSamples = Math.max(safeCount, buffer.length);
+  const step = totalSamples / safeCount;
+  return Array.from({ length: safeCount }, (_, idx) => {
+    const startSample = Math.round(idx * step);
+    const endSample = idx === safeCount - 1 ? totalSamples : Math.max(startSample + 1, Math.round((idx + 1) * step));
+    const key = Math.min(96, 48 + idx);
+    return {
+      id: `zone-${idx + 1}`,
+      name: `Slice ${idx + 1}`,
+      url,
+      startSample,
+      endSample,
+      rootNote: key,
+      lowKey: key,
+      highKey: key,
+      lowVel: 0,
+      highVel: 1,
+      gainDb: 0,
+      pan: 0,
+      loopMode: 'off',
+      playMode: 'oneshot',
+    };
+  });
+}
+
+export function detectTransientZones(
+  buffer: AudioBuffer,
+  maxZones = 16,
+  url?: string,
+): ExtendedSamplerZone[] {
+  const targetMax = Math.max(2, Math.min(16, Math.round(maxZones)));
+  const totalSamples = buffer.length;
+  const sr = Math.max(1, buffer.sampleRate || 44100);
+  if (totalSamples < 16) return buildEqualZones(buffer, Math.min(4, targetMax), url);
+
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+  const hop = Math.max(1, Math.round(sr * 0.01));
+  const frameCount = Math.floor(totalSamples / hop);
+  if (frameCount < 4) return buildEqualZones(buffer, Math.min(4, targetMax), url);
+
+  const energy = new Float32Array(frameCount);
+  let maxEnergy = 0;
+  for (let f = 0; f < frameCount; f++) {
+    let sumSq = 0;
+    const base = f * hop;
+    const end = Math.min(totalSamples, base + hop);
+    for (let i = base; i < end; i++) {
+      const s = ch1 ? 0.5 * ((ch0[i] ?? 0) + (ch1[i] ?? 0)) : (ch0[i] ?? 0);
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, end - base));
+    energy[f] = rms;
+    if (rms > maxEnergy) maxEnergy = rms;
+  }
+
+  if (maxEnergy < 1e-4) {
+    return buildEqualZones(buffer, Math.min(8, targetMax), url);
+  }
+
+  // Compute half-wave rectified onset novelty
+  const novelty = new Float32Array(frameCount);
+  for (let f = 1; f < frameCount; f++) {
+    const diff = energy[f] - energy[f - 1];
+    novelty[f] = diff > 0 ? diff : 0;
+  }
+
+  // Adaptive local threshold peak picking
+  const win = 6;
+  const minGapFrames = Math.max(2, Math.round((totalSamples / sr / (targetMax * 1.6)) * (sr / hop)));
+  const candidates: Array<{ frame: number; score: number }> = [];
+  for (let f = 2; f < frameCount - 2; f++) {
+    const val = novelty[f];
+    if (val <= 0) continue;
+    if (val < novelty[f - 1] || val < novelty[f + 1]) continue;
+    let sum = 0;
+    let cnt = 0;
+    for (let k = Math.max(0, f - win); k <= Math.min(frameCount - 1, f + win); k++) {
+      sum += novelty[k];
+      cnt++;
+    }
+    const localMean = sum / Math.max(1, cnt);
+    if (val > localMean * 1.6 + maxEnergy * 0.04) {
+      candidates.push({ frame: f, score: val });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const pickedFrames: number[] = [];
+  for (const cand of candidates) {
+    if (pickedFrames.length >= targetMax - 1) break;
+    const tooClose = pickedFrames.some((pf) => Math.abs(pf - cand.frame) < minGapFrames);
+    if (!tooClose && cand.frame >= minGapFrames && cand.frame <= frameCount - minGapFrames) {
+      pickedFrames.push(cand.frame);
+    }
+  }
+
+  if (pickedFrames.length === 0) {
+    return buildEqualZones(buffer, Math.min(8, targetMax), url);
+  }
+
+  pickedFrames.sort((a, b) => a - b);
+  const boundaries = [0, ...pickedFrames.map((f) => Math.min(totalSamples - 1, f * hop)), totalSamples];
+  const zones: ExtendedSamplerZone[] = [];
+  for (let idx = 0; idx < boundaries.length - 1; idx++) {
+    const startSample = boundaries[idx];
+    const endSample = Math.max(startSample + 1, boundaries[idx + 1]);
+    const key = Math.min(96, 48 + idx);
+    zones.push({
+      id: `zone-${idx + 1}`,
+      name: `Slice ${idx + 1}`,
+      url,
+      startSample,
+      endSample,
+      rootNote: key,
+      lowKey: key,
+      highKey: key,
+      lowVel: 0,
+      highVel: 1,
+      gainDb: 0,
+      pan: 0,
+      loopMode: 'off',
+      playMode: 'oneshot',
+    });
+  }
+  return zones;
+}
+
+function parseSfzNoteToken(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return fallback;
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum)) {
+    return Math.max(0, Math.min(127, Math.round(asNum)));
+  }
+  const letters: Record<string, number> = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
+  const base = letters[trimmed[0]];
+  if (base === undefined) return fallback;
+  let pos = 1;
+  let semi = base;
+  if (trimmed[pos] === '#') {
+    semi += 1;
+    pos += 1;
+  } else if (trimmed[pos] === 'b') {
+    semi -= 1;
+    pos += 1;
+  }
+  const oct = parseInt(trimmed.slice(pos), 10);
+  if (!Number.isFinite(oct)) return fallback;
+  return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
+}
+
+function parseSfzOpcodes(chunk: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const tokens = chunk.split(' ').filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const eq = tok.indexOf('=');
+    if (eq <= 0) continue;
+    const key = tok.slice(0, eq).trim().toLowerCase();
+    let val = tok.slice(eq + 1).trim();
+    if (key === 'sample') {
+      while (i + 1 < tokens.length && !tokens[i + 1].includes('=')) {
+        i += 1;
+        val = `${val} ${tokens[i]}`;
+      }
+    }
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+export function parseSfzZones(
+  sfzText: string,
+  totalSamples: number,
+  fallbackUrl?: string,
+): ExtendedSamplerZone[] {
+  const cleanLines = sfzText
+    .split('\n')
+    .map((line) => {
+      const commentIdx = line.indexOf('//');
+      return (commentIdx >= 0 ? line.slice(0, commentIdx) : line).trim();
+    })
+    .filter(Boolean);
+
+  let section: 'none' | 'global' | 'group' | 'region' = 'none';
+  let globalOps: Record<string, string> = {};
+  let groupOps: Record<string, string> = {};
+  let regionOps: Record<string, string> = {};
+  const regions: Array<Record<string, string>> = [];
+
+  const flushRegion = () => {
+    if (Object.keys(regionOps).length > 0) {
+      regions.push({ ...globalOps, ...groupOps, ...regionOps });
+      regionOps = {};
+    }
+  };
+
+  for (const line of cleanLines) {
+    let cursor = 0;
+    while (cursor < line.length) {
+      const tagStart = line.indexOf('<', cursor);
+      if (tagStart > cursor) {
+        const opChunk = line.slice(cursor, tagStart).trim();
+        if (opChunk) {
+          const ops = parseSfzOpcodes(opChunk);
+          if (section === 'global') globalOps = { ...globalOps, ...ops };
+          else if (section === 'group') groupOps = { ...groupOps, ...ops };
+          else if (section === 'region') regionOps = { ...regionOps, ...ops };
+        }
+      }
+      if (tagStart < 0) {
+        const rest = line.slice(cursor).trim();
+        if (rest) {
+          const ops = parseSfzOpcodes(rest);
+          if (section === 'global') globalOps = { ...globalOps, ...ops };
+          else if (section === 'group') groupOps = { ...groupOps, ...ops };
+          else if (section === 'region') regionOps = { ...regionOps, ...ops };
+        }
+        break;
+      }
+      const tagEnd = line.indexOf('>', tagStart + 1);
+      if (tagEnd < 0) break;
+      const tagName = line.slice(tagStart + 1, tagEnd).trim().toLowerCase();
+      if (tagName === 'region') {
+        flushRegion();
+        section = 'region';
+      } else if (tagName === 'group') {
+        flushRegion();
+        groupOps = {};
+        section = 'group';
+      } else if (tagName === 'global') {
+        flushRegion();
+        globalOps = {};
+        groupOps = {};
+        section = 'global';
+      } else {
+        flushRegion();
+        section = 'none';
+      }
+      cursor = tagEnd + 1;
+    }
+  }
+  flushRegion();
+
+  const maxLen = Math.max(1, totalSamples);
+  return regions.slice(0, 64).map((ops, idx) => {
+    const keyVal = ops.key !== undefined ? parseSfzNoteToken(ops.key, 60) : null;
+    const lowKey = keyVal ?? parseSfzNoteToken(ops.lokey, 0);
+    const highKey = keyVal ?? parseSfzNoteToken(ops.hikey, 127);
+    const rootNote = parseSfzNoteToken(ops.pitch_keycenter, keyVal ?? Math.round((lowKey + highKey) / 2));
+    const lowVel = velMidiToNorm(Number.isFinite(Number(ops.lovel)) ? Number(ops.lovel) : 0);
+    const highVel = velMidiToNorm(Number.isFinite(Number(ops.hivel)) ? Number(ops.hivel) : 127);
+    const gainDb = Number.isFinite(Number(ops.volume))
+      ? Math.max(-24, Math.min(12, Number(ops.volume)))
+      : 0;
+    const pan = Number.isFinite(Number(ops.pan))
+      ? Math.max(-1, Math.min(1, Number(ops.pan) / 100))
+      : 0;
+    const startSample = Number.isFinite(Number(ops.offset))
+      ? Math.max(0, Math.min(maxLen - 1, Math.round(Number(ops.offset))))
+      : 0;
+    const endSample = Number.isFinite(Number(ops.end))
+      ? Math.max(startSample + 1, Math.min(maxLen, Math.round(Number(ops.end))))
+      : maxLen;
+    const loopRaw = (ops.loop_mode ?? '').toLowerCase();
+    const playMode: SamplerPlayMode =
+      loopRaw === 'loop_continuous' || loopRaw === 'loop_sustain'
+        ? 'loop'
+        : loopRaw === 'one_shot'
+          ? 'oneshot'
+          : 'gate';
+    const loopMode = playModeToLoopMode(playMode);
+    const rrGroup = Number.isFinite(Number(ops.seq_length))
+      ? Math.max(0, Math.min(8, Math.round(Number(ops.seq_length))))
+      : 0;
+    const rrIndex = Number.isFinite(Number(ops.seq_position))
+      ? Math.max(0, Math.min(7, Math.round(Number(ops.seq_position)) - 1))
+      : 0;
+    return {
+      id: `sfz-zone-${idx + 1}`,
+      name: ops.sample || `SFZ Zone ${idx + 1}`,
+      url: fallbackUrl ?? ops.sample ?? '',
+      rootNote,
+      lowKey: Math.min(lowKey, highKey),
+      highKey: Math.max(lowKey, highKey),
+      lowVel: Math.min(lowVel, highVel),
+      highVel: Math.max(lowVel, highVel),
+      startSample,
+      endSample,
+      loopMode,
+      playMode,
+      gainDb,
+      pan,
+      ...(rrGroup > 0 ? { rrGroup, rrIndex } : {}),
+    };
+  });
+}
 
 export interface SamplerProps {
   active?: boolean;
