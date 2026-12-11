@@ -36,24 +36,24 @@ export const StudioCollectionModals: React.FC<StudioCollectionModalsProps> = ({ 
         size="sm"
       >
         <div className="studio-param-modal-content">
-          <div data-guide="studio.collection-options" className="studio-voice-list">
+          <div data-guide="studio.collection-options" className="picker-list">
             {pager.items.map((item) => {
               const isSelected = state.selectedAlbumId === item.id;
               return (
                 <button
                   key={item.id || '__workspace__'}
                   type="button"
-                  className={`studio-voice-card ${isSelected ? 'active' : ''}`}
+                  className={`picker-card ${isSelected ? 'active' : ''}`}
                   onClick={() => patch({ selectedAlbumId: item.id, activeModal: null })}
                 >
-                  <div className="studio-voice-card-header">
-                    <div className="studio-voice-card-title-wrap">
-                      <FolderOpen size={13} className="studio-voice-card-icon" />
-                      <span className="studio-voice-card-name">{item.title}</span>
+                  <div className="picker-card-header">
+                    <div className="picker-card-title-wrap">
+                      <FolderOpen size={13} className="picker-card-icon" />
+                      <span className="picker-card-name">{item.title}</span>
                     </div>
-                    <div className="studio-voice-card-badges">
+                    <div className="picker-card-badges">
                       <Badge variant={isSelected ? 'primary' : 'muted'}>{item.badge}</Badge>
-                      {isSelected && <span className="studio-voice-card-check">✓</span>}
+                      {isSelected && <span className="picker-card-check">✓</span>}
                     </div>
                   </div>
                 </button>

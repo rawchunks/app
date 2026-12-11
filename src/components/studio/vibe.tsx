@@ -40,7 +40,7 @@ export const StudioVibe: React.FC<StudioVibeProps> = ({ ctrl }) => {
             data-guide="studio.vibe-prompt"
             aria-label="Song idea"
             className="cyber-input-field studio-vibe-textarea"
-            placeholder="Describe your song idea/vibe/story — or attach an image or record a hum/voice below..."
+            placeholder="Describe your song idea/vibe/story — or attach an image or record a hum/idea below..."
             value={state.prompt}
             onChange={(e) => patch({ prompt: e.target.value })}
           />
@@ -122,7 +122,7 @@ export const StudioVibe: React.FC<StudioVibeProps> = ({ ctrl }) => {
 
           <div className="studio-field-group studio-vibe-image-group">
             <label className="studio-field-label">
-              <span>HUM / VOICE</span>
+              <span>HUM / IDEA</span>
             </label>
             {state.isRecordingVibeAudio ? (
               <button
@@ -171,7 +171,7 @@ export const StudioVibe: React.FC<StudioVibeProps> = ({ ctrl }) => {
                   </div>
                 </Tooltip>
                 <div className="studio-vibe-image-actions">
-                  <Tooltip title="Re-record hum or voice">
+                  <Tooltip title="Re-record hum or idea">
                     <button
                       type="button"
                       className="daw-ui-btn"
@@ -180,12 +180,12 @@ export const StudioVibe: React.FC<StudioVibeProps> = ({ ctrl }) => {
                       MIC
                     </button>
                   </Tooltip>
-                  <Tooltip title="Remove voice/hum prompt">
+                  <Tooltip title="Remove hum or idea prompt">
                     <button
                       type="button"
                       className="daw-ui-btn studio-vibe-image-clear"
                       onClick={clearVibeAudio}
-                      aria-label="Remove voice/hum prompt"
+                      aria-label="Remove hum or idea prompt"
                     >
                       ✕
                     </button>
@@ -200,7 +200,7 @@ export const StudioVibe: React.FC<StudioVibeProps> = ({ ctrl }) => {
                 onClick={() => void startVibeAudioRecording()}
               >
                 <Mic size={15} strokeWidth={2} className="studio-vibe-dropzone-icon" />
-                <span className="studio-vibe-dropzone-text">HUM / SPEAK</span>
+                <span className="studio-vibe-dropzone-text">HUM / IDEA</span>
               </button>
             )}
           </div>

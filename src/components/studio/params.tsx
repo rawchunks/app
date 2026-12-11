@@ -9,7 +9,17 @@ export interface StudioParamsModalsProps {
 }
 
 export const StudioParamsModals: React.FC<StudioParamsModalsProps> = ({ ctrl }) => {
-  const { state, patch, generation, durationMin, durationMax, bpmMin, bpmMax, bpmStep } = ctrl;
+  const {
+    state,
+    patch,
+    generation,
+    durationMin,
+    durationMax,
+    durationDefault,
+    bpmMin,
+    bpmMax,
+    bpmStep,
+  } = ctrl;
 
   return (
     <>
@@ -40,7 +50,7 @@ export const StudioParamsModals: React.FC<StudioParamsModalsProps> = ({ ctrl }) 
             <div className="studio-field-label">
               <span>DURATION</span>
               <span className="studio-highlight">
-                {state.audioDurationSeconds ? `${state.audioDurationSeconds}s` : '120s'}
+                {state.audioDurationSeconds ? `${state.audioDurationSeconds}s` : `${durationDefault}s`}
               </span>
             </div>
             <input
@@ -49,7 +59,7 @@ export const StudioParamsModals: React.FC<StudioParamsModalsProps> = ({ ctrl }) 
               min={durationMin}
               max={durationMax}
               step={5}
-              value={state.audioDurationSeconds ?? 120}
+              value={state.audioDurationSeconds ?? durationDefault}
               onChange={(e) => patch({ audioDurationSeconds: parseInt(e.target.value, 10) })}
               className="cyber-slider"
             />
