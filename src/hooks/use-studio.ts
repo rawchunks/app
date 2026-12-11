@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { canonical } from '@/lib/address';
+import { canonical, same } from '@/lib/address';
 import { api } from '@/lib/api/client';
 import { generateCover, uploadCover } from '@/lib/api/media';
 import { UnpaidError } from '@/lib/api/stream';
+import { sanitizeError } from '@/lib/api/voices';
 import { startMicRecording, type MicRecorder } from '@/lib/audio/recorder';
 import { openGate } from '@/lib/gate';
 import {
@@ -14,7 +15,7 @@ import {
   type LyricBlock,
 } from '@/lib/lyrics/blocks';
 import { ensureTagBrackets, type LyricCategory } from '@/lib/lyrics/tags';
-import type { Song, Track } from '@/lib/schema';
+import type { Song, Track, Voice, VoiceDelivery } from '@/lib/schema';
 import { readSongs, writeSongs } from '@/lib/storage/catalog';
 import { store, useStore } from '@/lib/store';
 import { addPending, readPending, type Batch } from '@/lib/studio/pending';
@@ -29,7 +30,53 @@ import {
 import { useOptions } from './use-options';
 import { usePublic } from './use-public';
 import { useSession } from './use-session';
-import { useVoices, voiceReady, voiceStatus } from './use-voices';
+import { useVoices, voiceReady } from './use-voices';
+
+export function isVoiceEligible(
+  song: Song | null | undefined,
+  address: string | null | undefined | readonly (string | null | undefined)[],
+): boolean {
+  if (!song || !song.id) return false;
+  const list = Array.isArray(address) ? address : [address];
+  if (!list.some((addr) => same(song.creator, addr))) return false;
+  if (song.voice_eligible === false) return false;
+  if (song.is_remix || song.source) return false;
+  const raw = song as Song & { instrumental?: boolean };
+  if (raw.instrumental === true) return false;
+  if (song.voice_eligible === true) return true;
+  return song.origin === 'generated';
+}
+
+export function findVoiceForSong(voices: readonly Voice[], songId: string): Voice | undefined {
+  if (!songId) return undefined;
+  return voices.find((voice) => {
+    const metaId =
+      typeof voice.metadata?.source_song_id === 'string'
+        ? voice.metadata.source_song_id.trim()
+        : '';
+    if (metaId === songId) return true;
+    const direct = (voice as Voice & { source_song_id?: string | null }).source_song_id;
+    return typeof direct === 'string' && direct.trim() === songId;
+  });
+}
+
+export function openVoiceInStudio(
+  voiceId: string,
+  preset?: {
+    delivery?: VoiceDelivery;
+    resemblance?: number;
+    pitch?: 'auto' | number;
+    harmony?: boolean;
+  },
+): void {
+  store.setPendingVoiceId(voiceId, preset ?? null);
+  if (typeof window !== 'undefined') {
+    if (window.location.pathname !== '/studio') {
+      window.history.pushState(null, '', '/studio');
+    }
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }
+}
 
 export type StudioModal =
   | 'collection'
@@ -59,11 +106,11 @@ export interface StudioState {
   tagDimension: TagDimension;
   model: string;
   useVoice: boolean;
-  voiceFile: File | null;
-  voiceMode: 'reference' | 'trained';
   selectedVoiceId: string;
-  voiceTab: 'saved' | 'upload';
+  voiceDelivery: VoiceDelivery;
   voiceCoverStrength: number;
+  voicePitch: 'auto' | number;
+  voiceHarmony: boolean;
   isSubmitting: boolean;
   streamPrice: number;
   streamPriceInput: string;
@@ -124,11 +171,11 @@ const initialState: StudioState = {
   tagDimension: 'genres',
   model: 'turbo',
   useVoice: false,
-  voiceFile: null,
-  voiceMode: 'reference',
   selectedVoiceId: '',
-  voiceTab: 'saved',
-  voiceCoverStrength: 0.65,
+  voiceDelivery: 'instant',
+  voiceCoverStrength: 0.7,
+  voicePitch: 'auto',
+  voiceHarmony: true,
   isSubmitting: false,
   streamPrice: 0.01,
   streamPriceInput: '0.01',
@@ -204,6 +251,8 @@ export function useStudio() {
   const tracks = useStore((s) => s.tracks);
   const activeSong = useStore((s) => s.activeSong);
   const isPlaying = useStore((s) => s.isPlaying);
+  const pendingVoiceId = useStore((s) => s.pendingVoiceId);
+  const pendingVoicePreset = useStore((s) => s.pendingVoicePreset);
   const feedState = useMemo(
     () => ({ tracks, activeSong, isPlaying }),
     [tracks, activeSong, isPlaying],
@@ -212,7 +261,7 @@ export function useStudio() {
   const queryClient = useQueryClient();
   const options = useOptions();
   const generation = options.data?.generation;
-  const { userAddress: userAddr, readAddress } = useSelectedUserAddress();
+  const { userAddress: userAddr, readAddress, addresses } = useSelectedUserAddress();
   const addressRef = useRef(userAddr);
   addressRef.current = userAddr;
 
@@ -224,11 +273,11 @@ export function useStudio() {
     error: voicesError,
     refresh: refreshVoices,
     remember: rememberVoice,
+    remove: removeVoice,
   } = useVoices(readAddress);
   const { toggle: togglePublic, pending: publicPending } = usePublic();
 
-  const currentVoiceFile = useRef<File | null>(null);
-  const uploadedVoice = useRef<{ file: File; creator: string; id: string } | null>(null);
+  const prevReadAddressRef = useRef(readAddress);
   const scopeRef = useRef(0);
   const generationStreamsRef = useRef<Map<string, AbortController>>(new Map());
   const activeGenerationsRef = useRef(0);
@@ -240,7 +289,45 @@ export function useStudio() {
   const vibeAudioRecRef = useRef<MicRecorder | null>(null);
   const vibeAudioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const vibeAbortRef = useRef<AbortController | null>(null);
+  const lyricsDeltaBufRef = useRef('');
+  const lyricsRafRef = useRef<number | null>(null);
   const feedPanelRef = useRef<HTMLDivElement | null>(null);
+  const consumedVoiceRef = useRef<string | null>(null);
+
+  const cancelLyricsFrame = useCallback(() => {
+    if (lyricsRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(lyricsRafRef.current);
+    }
+    lyricsRafRef.current = null;
+  }, []);
+
+  const flushLyricsDelta = useCallback(() => {
+    cancelLyricsFrame();
+    const pending = lyricsDeltaBufRef.current;
+    if (!pending) return;
+    lyricsDeltaBufRef.current = '';
+    dispatch({ type: 'appendLyrics', delta: pending });
+  }, [cancelLyricsFrame]);
+
+  const enqueueLyricsDelta = useCallback(
+    (delta: string) => {
+      if (!delta) return;
+      lyricsDeltaBufRef.current += delta;
+      if (typeof requestAnimationFrame !== 'function') {
+        flushLyricsDelta();
+        return;
+      }
+      if (lyricsRafRef.current !== null) return;
+      lyricsRafRef.current = requestAnimationFrame(() => {
+        lyricsRafRef.current = null;
+        const pending = lyricsDeltaBufRef.current;
+        if (!pending) return;
+        lyricsDeltaBufRef.current = '';
+        dispatch({ type: 'appendLyrics', delta: pending });
+      });
+    },
+    [flushLyricsDelta],
+  );
 
   const beginGeneration = useCallback(() => {
     activeGenerationsRef.current += 1;
@@ -252,11 +339,16 @@ export function useStudio() {
     store.setGenerating(activeGenerationsRef.current > 0);
   }, []);
 
+  const generationModes = useMemo(
+    () => (generation?.modes ?? []).filter((m) => m.id === 'turbo' || m.id === 'sft'),
+    [generation?.modes],
+  );
+
   useEffect(() => {
-    if (generation && !generation.modes.some((m) => m.id === state.model)) {
-      patch({ model: generation.modes[0].id });
+    if (generationModes.length > 0 && !generationModes.some((m) => m.id === state.model)) {
+      patch({ model: generationModes[0].id });
     }
-  }, [generation, state.model, patch]);
+  }, [generationModes, state.model, patch]);
 
   useEffect(() => {
     const el = feedPanelRef.current;
@@ -283,6 +375,8 @@ export function useStudio() {
       generationStreamsRef.current.clear();
       activeGenerationsRef.current = 0;
       vibeAbortRef.current?.abort();
+      cancelLyricsFrame();
+      lyricsDeltaBufRef.current = '';
       coverAbortRef.current?.abort();
       coverAbortRef.current = null;
       if (vibeAudioRecRef.current) {
@@ -295,12 +389,39 @@ export function useStudio() {
       }
       store.setGenerating(false);
     };
-  }, [userAddr]);
+  }, [userAddr, cancelLyricsFrame]);
 
   useEffect(() => {
-    uploadedVoice.current = null;
+    if (prevReadAddressRef.current === readAddress) return;
+    prevReadAddressRef.current = readAddress;
     patch({ selectedVoiceId: '', useVoice: false, selectedAlbumId: '' });
   }, [readAddress, patch]);
+
+  useEffect(() => {
+    if (!pendingVoiceId) {
+      consumedVoiceRef.current = null;
+      return;
+    }
+    if (consumedVoiceRef.current === pendingVoiceId) return;
+    consumedVoiceRef.current = pendingVoiceId;
+    const target = voices.find((v) => v.id === pendingVoiceId);
+    const preset = pendingVoicePreset?.id === pendingVoiceId ? pendingVoicePreset : null;
+    patch({
+      selectedVoiceId: pendingVoiceId,
+      voiceDelivery: preset?.delivery ?? (target?.trained_ready ? 'trained' : 'instant'),
+      ...(typeof preset?.resemblance === 'number' ? { voiceCoverStrength: preset.resemblance } : {}),
+      ...(preset?.pitch !== undefined ? { voicePitch: preset.pitch } : {}),
+      ...(typeof preset?.harmony === 'boolean' ? { voiceHarmony: preset.harmony } : {}),
+      useVoice: true,
+      instrumental: false,
+      studioFlow: 'control',
+      activeSection: 'details',
+      activeModal: null,
+      mobilePocket: 'create',
+    });
+    store.setPendingVoiceId(null);
+    toast.success(target ? `Voice loaded: ${target.name}` : 'Voice loaded');
+  }, [pendingVoiceId, pendingVoicePreset, voices, patch]);
 
   // Resume pending generations via shared stream watcher
   useEffect(() => {
@@ -424,7 +545,7 @@ export function useStudio() {
         const wasLoggedIn = Boolean(addressRef.current);
         if (
           !(await openGate({
-            steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'],
+            steps: wasLoggedIn ? ['terms'] : ['login', 'terms'],
           }))
         ) {
           return;
@@ -462,7 +583,7 @@ export function useStudio() {
           if (!opts.silent && !opts.retry) {
             void openGate({
               steps: ['terms', 'funding'],
-              reason: 'Session budget exhausted',
+              reason: 'Out of credits. Add credits to continue.',
             }).then((ready) => {
               if (ready && reqId === coverReqIdRef.current) {
                 void requestCoverArt(context, { ...opts, retry: true });
@@ -748,30 +869,20 @@ export function useStudio() {
   }, [patch]);
 
   // Voice selection helpers
-  const selectVoiceFile = useCallback(
-    (file: File | null) => {
-      uploadedVoice.current = null;
-      currentVoiceFile.current = file;
-      patch({
-        voiceFile: file,
-        ...(file ? { voiceMode: 'reference', selectedVoiceId: '' } : {}),
-      });
-    },
-    [patch],
-  );
-
   const selectSavedVoice = useCallback(
     (voiceId: string) => {
-      currentVoiceFile.current = null;
-      patch({ selectedVoiceId: voiceId, voiceMode: 'trained', voiceFile: null });
+      const target = voices.find((v) => v.id === voiceId);
+      patch({
+        selectedVoiceId: voiceId,
+        useVoice: Boolean(voiceId),
+        voiceDelivery: target && voiceReady(target, 'trained') ? 'trained' : 'instant',
+      });
     },
-    [patch],
+    [patch, voices],
   );
 
   const clearVoice = useCallback(() => {
-    currentVoiceFile.current = null;
-    uploadedVoice.current = null;
-    patch({ voiceFile: null, selectedVoiceId: '', useVoice: false });
+    patch({ selectedVoiceId: '', useVoice: false });
   }, [patch]);
 
   // Vibe Songwriter Pipeline
@@ -807,6 +918,8 @@ export function useStudio() {
       const controller = new AbortController();
       vibeAbortRef.current?.abort();
       vibeAbortRef.current = controller;
+      cancelLyricsFrame();
+      lyricsDeltaBufRef.current = '';
       coverAbortRef.current?.abort();
       coverAbortRef.current = null;
       coverReqIdRef.current += 1;
@@ -818,12 +931,12 @@ export function useStudio() {
         isVibing: true,
         vibeStep:
           attachedImage && activeAudio
-            ? 'Analyzing image and voice/hum vibe...'
+            ? 'Reading image and audio...'
             : activeAudio
-              ? 'Analyzing voice/hum rhythm, mood, and words...'
+              ? 'Listening to your clip...'
               : attachedImage
-                ? 'Translating image into song prompt...'
-                : 'Composing song details...',
+                ? 'Reading your image...'
+                : 'Shaping sound and structure...',
         studioFlow: 'control',
         activeSection: 'details',
       });
@@ -848,16 +961,19 @@ export function useStudio() {
           return;
         }
         if (event.type === 'lyrics_start') {
+          cancelLyricsFrame();
+          lyricsDeltaBufRef.current = '';
           vibeSnapshot.lyrics = '';
           patch({ lyrics: '', vibeStep: 'Writing lyrics...' });
           return;
         }
         if (event.type === 'lyrics_delta' && typeof event.delta === 'string') {
           vibeSnapshot.lyrics += event.delta;
-          dispatch({ type: 'appendLyrics', delta: event.delta });
+          enqueueLyricsDelta(event.delta);
           return;
         }
         if (event.type === 'songwriter_ready') {
+          flushLyricsDelta();
           patch({ isVibing: false, vibeStep: null });
           return;
         }
@@ -873,6 +989,8 @@ export function useStudio() {
             const isInst = Boolean(value);
             vibeSnapshot.instrumental = isInst;
             if (isInst) {
+              cancelLyricsFrame();
+              lyricsDeltaBufRef.current = '';
               vibeSnapshot.vocal = [];
               vibeSnapshot.lyrics = '';
             }
@@ -880,22 +998,24 @@ export function useStudio() {
           } else if (field === 'vocalLanguage') {
             patch({ selectedLanguage: value ? String(value) : null });
           } else if (field === 'lyrics' && typeof value === 'string') {
+            cancelLyricsFrame();
+            lyricsDeltaBufRef.current = '';
             vibeSnapshot.lyrics = value;
             patch({ lyrics: value });
           } else if (field === 'genres' && Array.isArray(value)) {
-            const next = value.map((t) => String(t)).slice(0, 3);
+            const next = value.map((t) => String(t)).slice(0, generation?.limits?.genres ?? 3);
             vibeSnapshot.genres = next;
             patch({ activeGenres: next });
           } else if (field === 'production' && Array.isArray(value)) {
-            const next = value.map((t) => String(t)).slice(0, 4);
+            const next = value.map((t) => String(t)).slice(0, generation?.limits?.production ?? 4);
             vibeSnapshot.production = next;
             patch({ activeProduction: next });
           } else if (field === 'mood' && Array.isArray(value)) {
-            const next = value.map((t) => String(t)).slice(0, 3);
+            const next = value.map((t) => String(t)).slice(0, generation?.limits?.mood ?? 3);
             vibeSnapshot.mood = next;
             patch({ activeMoods: next });
           } else if (field === 'vocal' && Array.isArray(value)) {
-            const next = value.map((t) => String(t)).slice(0, 4);
+            const next = value.map((t) => String(t)).slice(0, generation?.limits?.vocal ?? 4);
             vibeSnapshot.vocal = next;
             patch({ activeVocals: next });
           } else if (field === 'bpm') {
@@ -921,12 +1041,33 @@ export function useStudio() {
           return;
         }
         if (event.type === 'error') {
+          flushLyricsDelta();
           vibeFailed = true;
           toast.error(event.message || 'Could not complete song details');
           return;
         }
         if (event.type === 'done') {
+          flushLyricsDelta();
           vibeCompleted = true;
+          if (!vibeFailed) {
+            const mediaClear: Partial<StudioState> = {};
+            if (attachedImage && stateRef.current.vibeImage === attachedImage) {
+              mediaClear.vibeImage = null;
+              mediaClear.vibeImageName = null;
+            }
+            if (activeAudio && stateRef.current.vibeAudio === activeAudio) {
+              if (vibeAudioPlayerRef.current) {
+                vibeAudioPlayerRef.current.pause();
+                vibeAudioPlayerRef.current = null;
+                mediaClear.isPlayingVibeAudio = false;
+              }
+              mediaClear.vibeAudio = null;
+              mediaClear.vibeAudioDuration = 0;
+            }
+            if (Object.keys(mediaClear).length > 0) {
+              patch(mediaClear);
+            }
+          }
           toast.success('Song details ready');
         }
       };
@@ -941,15 +1082,7 @@ export function useStudio() {
             userAddress: activeAddr,
             signal: controller.signal,
           },
-          (ev) => {
-            if (attachedImage && stateRef.current.vibeImage) {
-              patch({ vibeImage: null, vibeImageName: null });
-            }
-            if (activeAudio && stateRef.current.vibeAudio) {
-              patch({ vibeAudio: null, vibeAudioDuration: 0 });
-            }
-            applyEvent(ev);
-          },
+          applyEvent,
         );
 
         if (vibeCompleted && !vibeFailed && !controller.signal.aborted) {
@@ -959,7 +1092,7 @@ export function useStudio() {
         if (err instanceof UnpaidError && !retry) {
           void openGate({
             steps: ['terms', 'funding'],
-            reason: 'Session budget exhausted',
+            reason: 'Out of credits. Add credits to continue.',
           }).then((ready) => {
             if (ready) void handleVibe(true);
           });
@@ -969,6 +1102,12 @@ export function useStudio() {
           toast.error(err?.message || 'Could not generate song details');
         }
       } finally {
+        if (controller.signal.aborted) {
+          cancelLyricsFrame();
+          lyricsDeltaBufRef.current = '';
+        } else {
+          flushLyricsDelta();
+        }
         patch({ isVibing: false, vibeStep: null });
         if (vibeAbortRef.current === controller) vibeAbortRef.current = null;
         void refreshSession().catch(() => { });
@@ -977,6 +1116,9 @@ export function useStudio() {
     },
     [
       applyResolvedCover,
+      cancelLyricsFrame,
+      enqueueLyricsDelta,
+      flushLyricsDelta,
       patch,
       refreshCredits,
       refreshSession,
@@ -991,8 +1133,9 @@ export function useStudio() {
       const activeAddr = resolvedAddr || addressRef.current;
       if (!activeAddr) return;
       const s = stateRef.current;
-      const voiceOutput = s.model === 'sft' ? 'sft' : 'turbo';
       const selectedVoice = voices.find((v) => v.id === s.selectedVoiceId);
+      const resolvedDelivery: VoiceDelivery =
+        selectedVoice && voiceReady(selectedVoice, 'trained') ? 'trained' : 'instant';
 
       submittingRef.current = true;
       patch({ isSubmitting: true });
@@ -1029,60 +1172,14 @@ export function useStudio() {
         let voiceId: string | undefined;
 
         if (s.useVoice) {
-          if (s.voiceMode === 'trained') {
-            const modeLabel =
-              generation.modes.find((m) => m.id === voiceOutput)?.label ?? voiceOutput;
-            if (!selectedVoice || !voiceReady(selectedVoice, voiceOutput)) {
-              throw new Error(`This voice is not ready for ${modeLabel}`);
-            }
-            voiceId = selectedVoice.id;
-          } else {
-            if (!s.voiceFile) throw new Error('Choose a voice sample');
-            const saved = uploadedVoice.current;
-            if (saved?.file === s.voiceFile && saved.creator === activeAddr) {
-              voiceId = saved.id;
-            } else {
-              const formData = new FormData();
-              formData.append('creator', activeAddr);
-              formData.append('name', s.voiceFile.name.replace(/\.[^/.]+$/, ''));
-              formData.append('file', s.voiceFile);
-              const response = await api.fetch('/api/voices/upload', {
-                method: 'POST',
-                body: formData,
-                userAddress: activeAddr,
-              });
-              if (response.status === 402) {
-                releaseSubmit();
-                finishGeneration();
-                if (
-                  !retry &&
-                  (await openGate({
-                    steps: ['terms', 'funding'],
-                    reason: 'Session budget exhausted',
-                  }))
-                ) {
-                  return executeGenerate(true, activeAddr);
-                }
-                return;
-              }
-              const result = await response.json();
-              if (!response.ok || !result.voice?.id) {
-                throw new Error(result.error || 'Could not upload voice sample');
-              }
-              if (scope !== scopeRef.current) return;
-              const savedVoice = rememberVoice(result.voice);
-              if (!savedVoice.sample_url) throw new Error('Voice sample is unavailable');
-              if (currentVoiceFile.current === s.voiceFile) {
-                uploadedVoice.current = {
-                  file: s.voiceFile,
-                  creator: activeAddr,
-                  id: savedVoice.id,
-                };
-              }
-              voiceId = savedVoice.id;
-              void refreshVoices();
-            }
+          if (
+            !selectedVoice ||
+            (!voiceReady(selectedVoice, resolvedDelivery) &&
+              !voiceReady(selectedVoice, 'instant'))
+          ) {
+            throw new Error('This voice is still preparing');
           }
+          voiceId = selectedVoice.id;
         }
         if (scope !== scopeRef.current) return;
 
@@ -1101,7 +1198,7 @@ export function useStudio() {
             lyrics: s.instrumental ? undefined : s.lyrics.trim() ? s.lyrics : undefined,
             instrumental: s.instrumental,
             vocalLanguage: s.selectedLanguage && !s.instrumental ? s.selectedLanguage : undefined,
-            modelVariant: s.model,
+            modelVariant: s.model === 'sft' ? 'sft' : 'turbo',
             genres: s.activeGenres,
             production: s.activeProduction,
             mood: s.activeMoods,
@@ -1114,8 +1211,14 @@ export function useStudio() {
             bpm: s.bpm || undefined,
             timeSignature: s.timeSignature || undefined,
             keyScale: s.keyScale.trim() || undefined,
-            ...(s.useVoice
-              ? { voiceId, voiceMode: s.voiceMode, voiceCoverStrength: s.voiceCoverStrength }
+            ...(s.useVoice && voiceId
+              ? {
+                  voiceId,
+                  voiceMode: resolvedDelivery,
+                  voiceCoverStrength: s.voiceCoverStrength,
+                  voicePitch: s.voicePitch,
+                  voiceHarmony: s.voiceHarmony,
+                }
               : {}),
           }),
         });
@@ -1128,7 +1231,7 @@ export function useStudio() {
               !retry &&
               (await openGate({
                 steps: ['terms', 'funding'],
-                reason: 'Session budget exhausted',
+                reason: 'Out of credits. Add credits to continue.',
               }))
             ) {
               return executeGenerate(true, activeAddr);
@@ -1196,6 +1299,8 @@ export function useStudio() {
           song: {
             id: slot.id,
             title: slot.title,
+            origin: 'generated',
+            voice_eligible: !s.instrumental,
             duration: s.audioDurationSeconds || undefined,
             tags: allTags,
             genres: s.activeGenres,
@@ -1272,7 +1377,7 @@ export function useStudio() {
         }
       } catch (err: any) {
         if (scope !== scopeRef.current) return;
-        toast.error(err?.message || 'Generation error');
+        toast.error(sanitizeError(err, 'Generation error'));
       } finally {
         releaseSubmit();
         finishGeneration();
@@ -1286,8 +1391,6 @@ export function useStudio() {
       queryClient,
       refreshCredits,
       refreshSession,
-      refreshVoices,
-      rememberVoice,
       voices,
     ],
   );
@@ -1320,20 +1423,15 @@ export function useStudio() {
       const activeAddr = addressRef.current;
       if (!activeAddr) return;
 
-      const voiceOutput = s.model === 'sft' ? 'sft' : 'turbo';
       const selectedVoice = voices.find((v) => v.id === s.selectedVoiceId);
-      const canUseVoice =
-        s.voiceMode === 'reference'
-          ? Boolean(s.voiceFile)
-          : Boolean(selectedVoice && voiceReady(selectedVoice, voiceOutput));
+      const canUseVoice = Boolean(
+        selectedVoice &&
+          (voiceReady(selectedVoice, s.voiceDelivery) || voiceReady(selectedVoice, 'instant')),
+      );
 
       if (s.useVoice && !canUseVoice) {
-        const modeLabel =
-          generation?.modes.find((m) => m.id === voiceOutput)?.label ?? voiceOutput;
         toast.error(
-          s.voiceMode === 'trained'
-            ? `This voice is not ready for ${modeLabel}`
-            : 'Choose a voice sample',
+          selectedVoice ? 'This voice is still preparing' : 'Choose or verify a voice first',
         );
         return;
       }
@@ -1348,66 +1446,15 @@ export function useStudio() {
     }
   }, [executeGenerate, generation, patch, voices]);
 
-  const handleSaveVoice = useCallback(
-    async (track: Track, retry = false) => {
-      const wasLoggedIn = Boolean(addressRef.current);
-      if (
-        !(await openGate({
-          steps: wasLoggedIn ? ['terms', 'funding'] : ['login', 'terms', 'funding'],
-        }))
-      ) {
-        return;
-      }
-      const activeAddr = addressRef.current;
-      if (!activeAddr) return;
-      const scope = scopeRef.current;
-      try {
-        toast.info('Saving voice...');
-        const res = await api.fetch('/api/voices', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          userAddress: activeAddr,
-          body: JSON.stringify({
-            songId: track.song.id,
-            creator: activeAddr,
-            name: `${track.song.title.slice(0, 20)} Voice`,
-          }),
-        });
-        if (res.status === 402) {
-          if (
-            !retry &&
-            (await openGate({ steps: ['terms', 'funding'], reason: 'Session budget exhausted' }))
-          ) {
-            return handleSaveVoice(track, true);
-          }
-          return;
-        }
-        const result = await res.json();
-        if (!res.ok) throw new Error(result.error || 'Failed to save voice');
-        if (scope !== scopeRef.current) return;
-        const savedVoice = rememberVoice(result.voice);
-        toast.info(`${savedVoice.name}: ${voiceStatus(savedVoice).toLowerCase()}`);
-        void refreshVoices();
-        if (savedVoice.status !== 'extracting') {
-          void refreshSession().catch(() => { });
-          void refreshCredits().catch(() => { });
-        }
-      } catch (err: any) {
-        if (scope !== scopeRef.current) return;
-        toast.error(err?.message || 'Error saving voice');
-      }
-    },
-    [refreshCredits, refreshSession, refreshVoices, rememberVoice],
-  );
-
   // Derived values
-  const voiceOutput: 'sft' | 'turbo' = state.model === 'sft' ? 'sft' : 'turbo';
   const selectedVoice = voices.find((v) => v.id === state.selectedVoiceId);
-  const canUseVoice =
-    state.voiceMode === 'reference'
-      ? Boolean(state.voiceFile)
-      : Boolean(selectedVoice && voiceReady(selectedVoice, voiceOutput));
-  const voiceName = state.voiceMode === 'reference' ? state.voiceFile?.name : selectedVoice?.name;
+  const effectiveVoiceDelivery: VoiceDelivery =
+    selectedVoice && voiceReady(selectedVoice, 'trained') ? 'trained' : 'instant';
+  const canUseVoice = Boolean(
+    selectedVoice &&
+      (voiceReady(selectedVoice, effectiveVoiceDelivery) || voiceReady(selectedVoice, 'instant')),
+  );
+  const voiceName = selectedVoice?.name;
 
   const allSelectedTags = [
     ...state.activeGenres,
@@ -1430,11 +1477,18 @@ export function useStudio() {
 
   const durationMin = generation?.duration?.min ?? 5;
   const durationMax = generation?.duration?.max ?? 300;
+  const durationDefault = generation?.duration?.default ?? 120;
   const bpmMin = generation?.parameters?.bpm?.min ?? 30;
   const bpmMax = generation?.parameters?.bpm?.max ?? 300;
   const bpmStep = generation?.parameters?.bpm?.step ?? 1;
+  const tagLimits = {
+    genres: generation?.limits?.genres ?? 3,
+    production: generation?.limits?.production ?? 4,
+    mood: generation?.limits?.mood ?? 3,
+    vocal: generation?.limits?.vocal ?? 4,
+  };
 
-  const activeModeObj = (generation?.modes ?? []).find((m) => m.id === state.model);
+  const activeModeObj = generationModes.find((m) => m.id === state.model);
   const generateCostLabel =
     typeof activeModeObj?.credits === 'number'
       ? `${activeModeObj.credits} CR`
@@ -1451,14 +1505,17 @@ export function useStudio() {
     generation,
     userAddr,
     readAddress,
+    addresses,
     albums,
     voices,
     loadingVoices,
     voicesError,
     refreshVoices,
+    rememberVoice,
+    removeVoice,
     togglePublic,
     publicPending,
-    voiceOutput,
+    effectiveVoiceDelivery,
     selectedVoice,
     canUseVoice,
     voiceName,
@@ -1467,9 +1524,11 @@ export function useStudio() {
     canSubmitVibe,
     durationMin,
     durationMax,
+    durationDefault,
     bpmMin,
     bpmMax,
     bpmStep,
+    tagLimits,
     generateCostLabel,
     applyResolvedCover,
     handleUploadCover,
@@ -1489,12 +1548,10 @@ export function useStudio() {
     moveLyricsBlock,
     deleteLyricsBlock,
     applyLyrics,
-    selectVoiceFile,
     selectSavedVoice,
     clearVoice,
     handleVibe,
     handleGenerate,
-    handleSaveVoice,
   };
 }
 

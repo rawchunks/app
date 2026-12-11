@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { bus } from '@/lib/bus';
-import { dawEngine } from '@/lib/daw/engine';
 import { canonical } from '@/lib/address';
-import { fetchSong, forkVersion } from '@/lib/api/songs';
+import { bindSongsQueryClient, fetchSong, forkVersion } from '@/lib/api/songs';
 import { editorPath, videoPath } from '@/lib/routes';
 import {
   clearEditorSelection,
   clearWorkstationSong,
   readWorkstationSong,
+  resolveAccountStorageKey,
   writeEditorSelection,
   writeWorkstationSong,
   type WorkstationKind,
@@ -28,10 +28,11 @@ export function readCachedWorkstationSong(
   readAddress?: string | null,
 ): Song | null {
   if (!id) return null;
-  if (readAddress) {
-    const project = readProject(id, readAddress);
+  const storageKey = resolveAccountStorageKey(readAddress);
+  if (storageKey) {
+    const project = readProject(id, storageKey);
     if (project?.song) return project.song;
-    const mySongs = readSongs(readAddress);
+    const mySongs = readSongs(storageKey) ?? (readAddress && readAddress !== storageKey ? readSongs(readAddress) : null);
     const hit = mySongs?.find((s) => s.id === id);
     if (hit) return hit;
   }
@@ -62,17 +63,19 @@ export function useWorkstation({
   isReconnecting = false,
 }: UseWorkstationOptions) {
   const queryClient = useQueryClient();
-  const [song, setSong] = useState<Song | null>(() => readCachedWorkstationSong(songId, readAddress));
+  bindSongsQueryClient(queryClient);
+  const storageKey = resolveAccountStorageKey(readAddress);
+  const [song, setSong] = useState<Song | null>(() => readCachedWorkstationSong(songId, storageKey || readAddress));
   const [error, setError] = useState<string | null>(null);
 
   const syncFromHistory = useCallback(
     (nextId: string | null) => {
       setError(null);
       setSong((current) =>
-        current?.id === nextId ? current : readCachedWorkstationSong(nextId, readAddress),
+        current?.id === nextId ? current : readCachedWorkstationSong(nextId, storageKey || readAddress),
       );
     },
-    [readAddress],
+    [storageKey, readAddress],
   );
 
   // Sync URL when loaded song ID diverges from route ID
@@ -115,7 +118,18 @@ export function useWorkstation({
         setSong(loaded);
         writeWorkstationSong(kind, loaded);
         if (kind === 'editing' && Array.isArray(raw?.stems) && Array.isArray(raw?.takes)) {
-          writeProject({ song: loaded, stems: raw.stems, takes: raw.takes, commits: [] }, readAddress);
+          const projectOwner = storageKey || readAddress;
+          const existing = readProject(loaded.id, projectOwner);
+          writeProject(
+            {
+              song: loaded,
+              stems: raw.stems,
+              takes: raw.takes,
+              commits: Array.isArray(raw?.commits) ? raw.commits : (existing?.commits ?? []),
+              ...(existing?.session ? { session: existing.session } : {}),
+            },
+            projectOwner,
+          );
         }
       })
       .catch((err) => {
@@ -127,7 +141,7 @@ export function useWorkstation({
       mounted = false;
       controller.abort();
     };
-  }, [active, kind, song, songId, readAddress, isReconnecting]);
+  }, [active, kind, song, songId, readAddress, storageKey, isReconnecting]);
 
   // Auto-fork minted songs before entering the audio editor (preserving similarity range carry-over!)
   useEffect(() => {
@@ -189,9 +203,15 @@ export function useWorkstation({
 
   const teardownEditingAudio = useCallback(() => {
     if (kind !== 'editing') return;
-    dawEngine.stopTransport();
-    dawEngine.resetProject();
     bus.release('daw');
+    void import('@/lib/daw/engine')
+      .then(({ dawEngine }) => {
+        dawEngine.stopTransport();
+        dawEngine.resetProject();
+      })
+      .catch((err) => {
+        console.warn('[workstation] Failed to stop editor audio engine:', err);
+      });
   }, [kind]);
 
   // Immediately stop audio & free WASM memory whenever leaving /editor
