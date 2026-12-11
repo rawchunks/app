@@ -604,16 +604,412 @@ export function parseSfzZones(
   });
 }
 
+async function resolveUserAddress(): Promise<string | undefined> {
+  try {
+    const mod = await import('@/lib/store');
+    const addr = mod.store.getState().userAddress?.trim();
+    return addr || undefined;
+  } catch (err) {
+    console.warn('[Sampler] Could not resolve user address:', err);
+    return undefined;
+  }
+}
+
+export interface SamplerVoiceCapture {
+  file: File;
+  name: string;
+  durationSec: number;
+  sourceKind: Provenance;
+  isChopFromSong: boolean;
+  sourceClipUrl?: string | null;
+}
+
 export interface SamplerProps {
+  track?: DAWTrack;
   active?: boolean;
   inline?: boolean;
   onImportComplete?: (trackId: string) => void;
+  onCaptureVoice?: (payload: SamplerVoiceCapture) => void;
 }
+
+export type Provenance = 'upload' | 'mic' | 'chop';
+
+export type Gate =
+  | { status: 'idle' }
+  | { status: 'checking'; scanId?: string }
+  | { status: 'caution'; scanId: string; scan: Scan }
+  | { status: 'blocked'; scanId: string; scan: Scan };
+
+export interface LicenseChoice {
+  readonly id: 'library' | 'stem' | 'original' | 'other';
+  readonly value: LicenseSource;
+  readonly label: string;
+}
+
+export const LICENSE_SOURCES: readonly LicenseChoice[] = [
+  { id: 'library', value: 'splice', label: 'Sample library' },
+  { id: 'stem', value: 'tracklib', label: 'Licensed stem' },
+  { id: 'original', value: 'original', label: 'Original recording' },
+  { id: 'other', value: 'other', label: 'Other' },
+] as const;
+
+export interface Clearance {
+  scanId: string;
+  audioHash: string;
+  source: LicenseSource;
+  filename: string;
+  address: string;
+  timestamp: string;
+}
+
+export type Outcome =
+  | { action: 'import'; url: string; exempt: boolean }
+  | { action: 'watch'; scanId: string }
+  | { action: 'gate'; gate: Extract<Gate, { status: 'caution' | 'blocked' }> }
+  | { action: 'error'; message: string };
 
 function stripExtension(name: string): string {
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(0, dot) : name;
 }
+
+export function canBypassScan(
+  sourceKind: Provenance,
+  sourceClipUrl: string | null | undefined,
+): sourceClipUrl is string {
+  if (sourceKind !== 'chop' || typeof sourceClipUrl !== 'string') return false;
+  const trimmed = sourceClipUrl.trim();
+  if (!trimmed) return false;
+  return !trimmed.startsWith('blob:') && !trimmed.startsWith('data:');
+}
+
+export function licenseLabel(source: LicenseSource): string {
+  const match = LICENSE_SOURCES.find((item) => item.value === source);
+  if (match) return match.label;
+  if (source === 'original') return 'Original recording';
+  if (source === 'other') return 'Other';
+  return 'Loop library';
+}
+
+export function buildClearanceMessage(input: Clearance): string {
+  return [
+    '=== RawChunks SAMPLE LICENSE CLEARANCE ===',
+    `Scan ID: ${input.scanId}`,
+    `Audio Hash: ${input.audioHash}`,
+    `License Type: ${licenseLabel(input.source)}`,
+    `Proof File: ${input.filename}`,
+    `Signer Address: ${input.address}`,
+    `Timestamp: ${input.timestamp}`,
+    '',
+    'I confirm that I hold a valid license or ownership rights for this audio sample, accept full personal legal and financial responsibility for its use, and authorize mix-only import into this project.',
+  ].join('\n');
+}
+
+export function scanToCheck(scan: Scan, songId: string, audioUrl: string): Check {
+  const risk: Risk | null = scan.risk === 'exempt' ? 'clear' : (scan.risk ?? null);
+  return {
+    id: scan.id,
+    song_id: scan.song_id ?? songId,
+    audio_url: audioUrl || scan.audio_url || '',
+    audio_hash: scan.audio_hash,
+    scope: 'audio',
+    status: scan.status,
+    risk,
+    score: scan.score,
+    matches: Array.isArray(scan.matches) ? scan.matches : [],
+    error: scan.error ?? null,
+    duration_ms:
+      typeof scan.duration_sec === 'number' && Number.isFinite(scan.duration_sec)
+        ? Math.round(scan.duration_sec * 1000)
+        : null,
+    created_at: scan.created_at,
+    completed_at: scan.completed_at ?? null,
+  };
+}
+
+export function formatMatchSummary(scan: Scan): string {
+  const matches = Array.isArray(scan.matches) ? scan.matches : [];
+  if (matches.length === 0) return '';
+  const top = matches[0];
+  const title = top?.title?.trim() || 'Matched recording';
+  const artists = Array.isArray(top?.artists) ? top.artists.filter(Boolean).join(', ') : '';
+  const base = artists ? `"${title}" — ${artists}` : `"${title}"`;
+  return matches.length > 1 ? `${base} (+${matches.length - 1})` : base;
+}
+
+export function formatSamplerSummary(
+  fileName: string,
+  durationSec: number,
+  numSlices: number,
+  gate: Gate,
+): string {
+  if (gate.status === 'checking') return `${fileName} · Checking...`;
+  if (gate.status === 'caution') return `${fileName} · License required`;
+  if (gate.status === 'blocked') return `${fileName} · Blocked`;
+  return `${fileName} · ${durationSec.toFixed(1)}s · ${numSlices} slices`;
+}
+
+export function resolveUploadOutcome(upload: SampleUpload): Outcome {
+  const scan = upload.scan;
+  const scanId = upload.scanId ?? scan?.id;
+
+  if (scan?.status === 'error') {
+    return {
+      action: 'error',
+      message: sanitizeError(scan.error, 'Sample verification failed.'),
+    };
+  }
+  if (scan?.status === 'ready') {
+    if (scan.risk === 'caution' && scanId) {
+      return { action: 'gate', gate: { status: 'caution', scanId, scan } };
+    }
+    if (scan.risk === 'match' && scanId) {
+      return { action: 'gate', gate: { status: 'blocked', scanId, scan } };
+    }
+    const url = upload.url || scan.audio_url || '';
+    if (url && (scan.risk === 'clear' || scan.risk === 'exempt' || upload.exempt)) {
+      return { action: 'import', url, exempt: Boolean(upload.exempt || scan.risk === 'exempt') };
+    }
+  }
+  if (upload.url) {
+    return { action: 'import', url: upload.url, exempt: Boolean(upload.exempt) };
+  }
+  if (scanId) {
+    return { action: 'watch', scanId };
+  }
+  return { action: 'error', message: 'Could not verify sample.' };
+}
+
+export function resolveEventOutcome(scanId: string, event: SampleEvent): Outcome | null {
+  if (event.type === 'error' || event.scan?.status === 'error') {
+    return {
+      action: 'error',
+      message: sanitizeError(event.error ?? event.scan?.error, 'Sample verification failed.'),
+    };
+  }
+  const scan = event.scan;
+  const isTerminal = event.type === 'complete' || scan?.status === 'ready';
+  if (!isTerminal) return null;
+
+  if (scan?.risk === 'caution') {
+    return { action: 'gate', gate: { status: 'caution', scanId: scan.id || scanId, scan } };
+  }
+  if (scan?.risk === 'match') {
+    return { action: 'gate', gate: { status: 'blocked', scanId: scan.id || scanId, scan } };
+  }
+  const url = event.url || scan?.audio_url || '';
+  if (url) {
+    return { action: 'import', url, exempt: scan?.risk === 'exempt' };
+  }
+  return { action: 'error', message: 'Sample verification completed without audio URL.' };
+}
+
+interface CautionGateProps {
+  scanId: string;
+  scan: Scan;
+  onCleared: (url: string) => Promise<void>;
+  onReplace: () => void;
+}
+
+const CautionGate: React.FC<CautionGateProps> = ({
+  scanId,
+  scan,
+  onCleared,
+  onReplace,
+}) => {
+  const account = useActiveAccount();
+  const activeWallet = useActiveWallet();
+  const rawAdminWallet = useAdminWallet();
+  const adminWallet = getSmartAccountAdminWallet(activeWallet, account, rawAdminWallet);
+
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const [sourceId, setSourceId] = useState<LicenseChoice['id']>('library');
+  const [submitting, setSubmitting] = useState(false);
+
+  const proofInputRef = useRef<HTMLInputElement | null>(null);
+  const submitAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      submitAbortRef.current?.abort();
+      submitAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    setProofFile(null);
+    setSourceId('library');
+  }, [scanId]);
+
+  const selectedSource =
+    LICENSE_SOURCES.find((item) => item.id === sourceId) ?? LICENSE_SOURCES[0];
+  const matchSummary = useMemo(() => formatMatchSummary(scan), [scan]);
+
+  const handleSignAndImport = async () => {
+    if (!proofFile || submitting) return;
+    const signer = resolveSigner(account, adminWallet);
+    if (!signer) {
+      toast.error('Connect your account to sign license clearance.');
+      return;
+    }
+
+    submitAbortRef.current?.abort();
+    const controller = new AbortController();
+    submitAbortRef.current = controller;
+    setSubmitting(true);
+
+    try {
+      const timestamp = new Date().toISOString();
+      const message = buildClearanceMessage({
+        scanId,
+        audioHash: scan.audio_hash,
+        source: selectedSource.value,
+        filename: proofFile.name,
+        address: signer.address,
+        timestamp,
+      });
+      const signature = await signer.signMessage({ message });
+      if (controller.signal.aborted) return;
+
+      const userAddress = (await resolveUserAddress()) ?? signer.address;
+      const result = await submitSampleLicense(scanId, {
+        file: proofFile,
+        source: selectedSource.value,
+        address: signer.address,
+        signature,
+        message,
+        userAddress,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      await onCleared(result.url);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        toast.error(sanitizeError(err, 'Could not submit license proof.'));
+      }
+    } finally {
+      if (submitAbortRef.current === controller) {
+        submitAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  return (
+    <div
+      className="alert-warning sample-gate-panel"
+      role="status"
+    >
+      <div className="sample-gate-head">
+        <span className="sample-gate-title">
+          <ShieldAlert size={14} aria-hidden="true" />
+          <span>SHARED SAMPLE — LICENSE REQUIRED</span>
+        </span>
+        {matchSummary && (
+          <Tooltip title="Matched Recording" description={matchSummary}>
+            <span className="sample-gate-match">
+              {matchSummary}
+            </span>
+          </Tooltip>
+        )}
+      </div>
+
+      <div className="sample-license-row">
+        <input
+          ref={proofInputRef}
+          type="file"
+          accept=".pdf,.png,.jpg,.jpeg,.webp,.txt"
+          className="sample-file-input"
+          aria-label="Upload license proof"
+          onChange={(e) => {
+            const next = e.target.files?.[0] ?? null;
+            setProofFile(next);
+            e.target.value = '';
+          }}
+        />
+        <Tooltip title="Upload License Proof" description="Attach a PDF, image, or text receipt proving your usage rights">
+          <Button
+            size="xs"
+            variant="warning"
+            disabled={submitting}
+            onClick={() => proofInputRef.current?.click()}
+          >
+            <FileText size={12} aria-hidden="true" />
+            <span>LICENSE</span>
+          </Button>
+        </Tooltip>
+        <Tooltip
+          title={proofFile ? 'License Proof File' : 'Upload License Proof'}
+          description={proofFile?.name ?? 'Attach a PDF, image, or text receipt proving your rights'}
+        >
+          <span className="sample-license-name">
+            {proofFile ? proofFile.name : 'No file selected'}
+          </span>
+        </Tooltip>
+        <Tooltip title="License Source" description="Select where this licensed audio sample originates">
+          <Select
+            value={sourceId}
+            onValueChange={(next) => {
+              const choice = LICENSE_SOURCES.find((item) => item.id === next);
+              if (choice) setSourceId(choice.id);
+            }}
+          >
+            <SelectTrigger
+              className="daw-ui-btn"
+              aria-label="License source"
+              disabled={submitting}
+            >
+              <span>{selectedSource.label}</span>
+              <ChevronDown size={11} aria-hidden="true" />
+            </SelectTrigger>
+            <SelectContent sheetTitle="LICENSE SOURCE" align="end">
+              {LICENSE_SOURCES.map((item) => (
+                <SelectItem key={item.id} value={item.id}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Tooltip>
+      </div>
+
+      <div className="sample-gate-actions">
+        <Tooltip
+          title="Sign & Import Sample"
+          description={proofFile ? 'Sign license attestation and import for mix-only use' : 'Upload a license proof file first'}
+          className="wb-tip"
+        >
+          <Button
+            size="xs"
+            variant="primary"
+            disabled={!proofFile || submitting}
+            onClick={() => void handleSignAndImport()}
+          >
+            {submitting ? (
+              <>
+                <Loader2 size={12} className="song-spin" aria-hidden="true" />
+                <span>SIGNING...</span>
+              </>
+            ) : (
+              <span>SIGN &amp; IMPORT</span>
+            )}
+          </Button>
+        </Tooltip>
+        <Tooltip title="Replace Sample" description="Choose a different audio file instead" className="wb-tip">
+          <Button size="xs" variant="ghost" disabled={submitting} onClick={onReplace}>
+            REPLACE
+          </Button>
+        </Tooltip>
+      </div>
+    </div>
+  );
+};
 
 export const Sampler: React.FC<SamplerProps> = ({ onImportComplete, active = true, inline = false }) => {
   const songId = useDawStore((s) => s.songId);
