@@ -32,7 +32,13 @@ export interface Transport {
 export interface Props {
   isOpen: boolean;
   onClose: () => void;
-  song: Song | null;
+  song?: Song | null;
+  sampleReport?: {
+    title: string;
+    audioUrl: string;
+    duration: number;
+    check: Check;
+  } | null;
   audioUrl?: string;
   duration?: number;
   dirty?: boolean;
@@ -138,7 +144,8 @@ function computeVerdict(
 export const Report: React.FC<Props> = ({
   isOpen,
   onClose,
-  song,
+  song = null,
+  sampleReport = null,
   audioUrl,
   duration,
   dirty = false,
@@ -148,17 +155,17 @@ export const Report: React.FC<Props> = ({
   onSeek,
   onEditSection,
 }) => {
-  const {
-    check,
-    previous,
-    isLoading,
-    isChecking,
-    isEnabled,
-    scopes,
-    thresholds,
-    defaultScope,
-    run,
-  } = useCheck(song?.id, isOpen, song?.creator);
+  const isSampleMode = Boolean(sampleReport);
+  const queryCheck = useCheck(
+    isSampleMode ? null : song?.id,
+    isOpen && !isSampleMode,
+    isSampleMode ? null : song?.creator,
+  );
+  const check = sampleReport ? sampleReport.check : queryCheck.check;
+  const previous = isSampleMode ? null : queryCheck.previous;
+  const isLoading = isSampleMode ? false : queryCheck.isLoading;
+  const isChecking = isSampleMode ? false : queryCheck.isChecking;
+  const { isEnabled, scopes, thresholds, defaultScope, run } = queryCheck;
 
   const [selectedScope, setSelectedScope] = useState<Scope>('audio');
   const [page, setPage] = useState(0);
@@ -173,6 +180,8 @@ export const Report: React.FC<Props> = ({
   const seekSeqRef = useRef(0);
   const sectionBoundRef = useRef<{ start: number; end: number } | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const yoursAudioRef = useRef<HTMLAudioElement | null>(null);
+  const yoursAudioSrcRef = useRef<string>('');
 
   const stopPreview = useCallback(() => {
     const audio = previewAudioRef.current;
@@ -185,11 +194,14 @@ export const Report: React.FC<Props> = ({
 
   const stopYours = useCallback(() => {
     sectionBoundRef.current = null;
-    if (!onSeek && song && store.getState().activeSong?.id === song.id && store.getState().isPlaying) {
+    if (yoursAudioRef.current) {
+      yoursAudioRef.current.pause();
+    }
+    if (!isSampleMode && !onSeek && song && store.getState().activeSong?.id === song.id && store.getState().isPlaying) {
       void store.setPlaying(false);
     }
     setIsPlayingYours(false);
-  }, [onSeek, song]);
+  }, [isSampleMode, onSeek, song]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -201,16 +213,21 @@ export const Report: React.FC<Props> = ({
         previewAudioRef.current.src = '';
         previewAudioRef.current = null;
       }
+      if (yoursAudioRef.current) {
+        yoursAudioRef.current.pause();
+        yoursAudioRef.current.src = '';
+        yoursAudioRef.current = null;
+      }
+      yoursAudioSrcRef.current = '';
     };
   }, []);
 
   useEffect(() => {
     if (!isOpen) {
       stopPreview();
-      sectionBoundRef.current = null;
-      setIsPlayingYours(false);
+      stopYours();
     }
-  }, [isOpen, stopPreview]);
+  }, [isOpen, stopPreview, stopYours]);
 
   useEffect(() => {
     if (defaultScope?.id) {
@@ -222,7 +239,8 @@ export const Report: React.FC<Props> = ({
     setPage(0);
     setSelectedMatchIdx(0);
     stopPreview();
-  }, [song?.id, check?.id, isOpen, stopPreview]);
+    stopYours();
+  }, [song?.id, sampleReport?.title, check?.id, isOpen, stopPreview, stopYours]);
 
   const isActive = isChecking || busy || runningLocal;
 
@@ -241,9 +259,11 @@ export const Report: React.FC<Props> = ({
     return () => clearInterval(timer);
   }, [isOpen, isActive, check?.created_at]);
 
-  const effectiveAudioUrl = check?.audio_url || audioUrl || song?.url || '';
+  const effectiveTitle = sampleReport?.title || song?.title || '';
+  const effectiveAudioUrl = sampleReport?.audioUrl || check?.audio_url || audioUrl || song?.url || '';
 
   const effectiveDuration = useMemo(() => {
+    if (sampleReport && sampleReport.duration > 0) return sampleReport.duration;
     if (typeof duration === 'number' && duration > 0) return duration;
     if (onSeek && transport) {
       const dawDur = transport.getState().duration;
@@ -255,11 +275,11 @@ export const Report: React.FC<Props> = ({
     if (song?.duration && song.duration > 0) return song.duration;
     const maxEnd = (check?.matches ?? []).reduce((acc, m) => Math.max(acc, m.end), 0);
     return maxEnd > 0 ? Math.ceil(maxEnd) : 60;
-  }, [duration, onSeek, transport, song, check?.matches]);
+  }, [sampleReport, duration, onSeek, transport, song, check?.matches]);
 
   // Sync playhead & enforce section stop bound when playing flagged segment
   useEffect(() => {
-    if (!isOpen || !song) return;
+    if (!isOpen || isSampleMode || !song) return;
     if (onSeek && transport) {
       const syncDaw = () => {
         const s = transport.getState();
@@ -289,7 +309,7 @@ export const Report: React.FC<Props> = ({
     };
     syncStore();
     return store.subscribe(syncStore);
-  }, [isOpen, song, onSeek, transport, duration]);
+  }, [isOpen, isSampleMode, song, onSeek, transport, duration]);
 
   const isDangerMatch = useCallback(
     (match: Match): boolean => {
@@ -338,7 +358,7 @@ export const Report: React.FC<Props> = ({
 
   const playYourRange = useCallback(
     (start: number, end: number, matchIndex?: number) => {
-      if (!song) return;
+      if (!isSampleMode && !song) return;
       stopPreview();
       const safeStart = Math.max(0, Math.min(effectiveDuration, start));
       const safeEnd = Math.max(safeStart + 0.5, Math.min(effectiveDuration, end));
@@ -349,11 +369,74 @@ export const Report: React.FC<Props> = ({
       }
       setLocalRatio(effectiveDuration > 0 ? safeStart / effectiveDuration : 0);
 
+      if (isSampleMode) {
+        if (!effectiveAudioUrl) return;
+        if (
+          isPlayingYours &&
+          sectionBoundRef.current &&
+          Math.abs(sectionBoundRef.current.start - safeStart) < 0.25
+        ) {
+          stopYours();
+          return;
+        }
+        sectionBoundRef.current = { start: safeStart, end: safeEnd };
+        let audio = yoursAudioRef.current;
+        if (!audio) {
+          audio = new Audio();
+          audio.preload = 'auto';
+          yoursAudioRef.current = audio;
+        }
+        audio.ontimeupdate = () => {
+          if (!mountedRef.current || !audio) return;
+          const dur = effectiveDuration > 0 ? effectiveDuration : audio.duration || 1;
+          setLocalRatio(Math.max(0, Math.min(1, audio.currentTime / dur)));
+          const bound = sectionBoundRef.current;
+          if (bound && audio.currentTime >= bound.end) {
+            sectionBoundRef.current = null;
+            audio.pause();
+            setIsPlayingYours(false);
+          }
+        };
+        audio.onended = () => {
+          if (!mountedRef.current) return;
+          sectionBoundRef.current = null;
+          setIsPlayingYours(false);
+        };
+        audio.onerror = () => {
+          if (!mountedRef.current) return;
+          sectionBoundRef.current = null;
+          setIsPlayingYours(false);
+        };
+        const begin = () => {
+          if (!audio || !mountedRef.current) return;
+          try {
+            audio.currentTime = safeStart;
+          } catch {
+            // Seek ignored until metadata loads
+          }
+          setIsPlayingYours(true);
+          void audio.play().catch(() => {
+            if (mountedRef.current) setIsPlayingYours(false);
+          });
+        };
+        if (yoursAudioSrcRef.current !== effectiveAudioUrl) {
+          yoursAudioSrcRef.current = effectiveAudioUrl;
+          audio.pause();
+          audio.src = effectiveAudioUrl;
+          audio.onloadedmetadata = begin;
+          audio.load();
+        } else {
+          begin();
+        }
+        return;
+      }
+
       if (onSeek) {
         onSeek(safeStart, safeEnd);
         return;
       }
 
+      if (!song) return;
       const s = store.getState();
       if (isPlayingYours && sectionBoundRef.current && Math.abs(sectionBoundRef.current.start - safeStart) < 0.25) {
         stopYours();
@@ -383,7 +466,17 @@ export const Report: React.FC<Props> = ({
         setIsPlayingYours(true);
       }
     },
-    [song, stopPreview, effectiveDuration, clampedPage, onSeek, isPlayingYours, stopYours],
+    [
+      isSampleMode,
+      song,
+      stopPreview,
+      effectiveDuration,
+      effectiveAudioUrl,
+      clampedPage,
+      onSeek,
+      isPlayingYours,
+      stopYours,
+    ],
   );
 
   const toggleMatchPreview = useCallback(
@@ -432,7 +525,7 @@ export const Report: React.FC<Props> = ({
   );
 
   const handleRun = useCallback(async () => {
-    if (!song || isChecking || busy || runningLocal || !isEnabled) return;
+    if (isSampleMode || !song || isChecking || busy || runningLocal || !isEnabled) return;
     stopPreview();
     setRunningLocal(true);
     try {
@@ -444,7 +537,7 @@ export const Report: React.FC<Props> = ({
     } finally {
       if (mountedRef.current) setRunningLocal(false);
     }
-  }, [song, isChecking, busy, runningLocal, isEnabled, stopPreview, onRun, run, selectedScope]);
+  }, [isSampleMode, song, isChecking, busy, runningLocal, isEnabled, stopPreview, onRun, run, selectedScope]);
 
   // Before -> After edit delta (compares current ready scan against prior ready scan of different audio_hash)
   const delta = useMemo(() => {
@@ -474,7 +567,7 @@ export const Report: React.FC<Props> = ({
     };
   }, [check, previous, matches]);
 
-  if (!song) return null;
+  if (!song && !sampleReport) return null;
 
   const credits = activeScopeOption?.credits;
   const hasMatches = !isActive && check?.status === 'ready' && matches.length > 0;
@@ -492,8 +585,8 @@ export const Report: React.FC<Props> = ({
       onClose={onClose}
       title="SIMILARITY"
       headerMeta={
-        <span className="check-header-song" title={song.title}>
-          {song.title}
+        <span className="check-header-song" title={effectiveTitle}>
+          {effectiveTitle}
         </span>
       }
       size={hasMatches ? 'lg' : 'sm'}
@@ -539,7 +632,7 @@ export const Report: React.FC<Props> = ({
             <div className="publish-specs">
               <div className="publish-spec-row">
                 <span className="publish-label">TRACK</span>
-                <span className="publish-val">{song.title}</span>
+                <span className="publish-val">{effectiveTitle}</span>
               </div>
               {credits != null && (
                 <div className="publish-spec-row">
@@ -594,7 +687,7 @@ export const Report: React.FC<Props> = ({
               <Button variant="ghost" size="sm" onClick={onClose}>
                 CLOSE
               </Button>
-              {dirty && (
+              {!isSampleMode && dirty && (
                 <Button variant="primary" size="sm" className="btn-solid" disabled={!isEnabled} onClick={() => void handleRun()}>
                   <ShieldCheck size={12} />
                   <span>{credits != null ? `CHECK EDITED MIX · ${credits} CR` : 'CHECK EDITED MIX'}</span>
@@ -890,7 +983,7 @@ export const Report: React.FC<Props> = ({
                           )}
                         </div>
 
-                        {onEditSection ? (
+                        {!isSampleMode && onEditSection && song ? (
                           <Button
                             variant="ghost"
                             size="xs"
@@ -905,7 +998,7 @@ export const Report: React.FC<Props> = ({
                             <Sliders size={11} />
                             <span>EDIT SECTION</span>
                           </Button>
-                        ) : onSeek ? (
+                        ) : !isSampleMode && onSeek ? (
                           <Button
                             variant="ghost"
                             size="xs"
@@ -928,7 +1021,7 @@ export const Report: React.FC<Props> = ({
               </div>
             </div>
 
-            {dirty && (
+            {!isSampleMode && dirty && (
               <div className="modal-footer-row check-actions-row">
                 <Button variant="ghost" size="sm" onClick={onClose}>
                   CLOSE
@@ -943,7 +1036,7 @@ export const Report: React.FC<Props> = ({
         )}
 
         <div className="check-footer">
-          Powered by ACRCloud · Reference check only, not legal advice.
+          Reference check only, not legal advice.
         </div>
       </div>
     </Modal>

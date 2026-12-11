@@ -292,10 +292,9 @@ export function useCheck(
     staleTime: 30_000,
     refetchOnWindowFocus: false,
     retry: false,
-    queryFn: async ({ signal }): Promise<CheckState> => {
+    queryFn: async (): Promise<CheckState> => {
       if (!songId || !canonAddress) return { check: null, previous: null };
       const response = await api.fetch(`/api/checks/${encodeURIComponent(songId)}`, {
-        signal,
         userAddress: canonAddress,
       });
       if (response.status === 401 || response.status === 403 || response.status === 404) {
