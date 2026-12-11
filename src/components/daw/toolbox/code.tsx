@@ -3,16 +3,23 @@ import {
   ChevronDown,
   Maximize2,
   Play,
+  Plus,
+  Snowflake,
   Sparkles,
   Terminal,
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
 import type { DAWTrack } from '@/lib/daw/types';
 import { dawEngine } from '@/lib/daw/engine';
 import { extractContext } from '@/lib/daw/context';
-import { getScaleAndChordReference, validateStrudelPattern } from '@/lib/daw/strudel/parse';
+import {
+  GM_DRUM_KIT,
+  getScaleAndChordReference,
+  validateStrudelPattern,
+} from '@/lib/daw/strudel/parse';
 import {
   findModifierCalls,
   readModifier,
@@ -35,9 +42,12 @@ import { Tooltip } from '@/components/ui/tooltip';
 import {
   ActiveInstrumentRow,
   EmptyInstrumentCard,
+  InstrumentInstanceSwitcher,
+  InstrumentModalTabs,
   InstrumentPlayButton,
   SynthVersionPills,
   useInstrumentModal,
+  useModalTabSwitch,
 } from './shared';
 import {
   DRAFT_CODE_PREVIEW_ID,
@@ -57,7 +67,7 @@ interface ConsoleEntry {
   text: string;
 }
 
-interface StrudelStreamEvent {
+interface PatternStreamEvent {
   type?: string;
   targetLayers?: string[];
   archetypeLabel?: string;
@@ -67,56 +77,114 @@ interface StrudelStreamEvent {
   message?: string;
 }
 
-const BASE_STARTERS: ReadonlyArray<{ label: string; code: string }> = [
-  { label: 'TECHNO', code: "s('bd*4, [~ cp]*2, [~ hh]*4').lpf(4200)" },
-  { label: 'BREAKS', code: "s('<[bd [~ bd] sd [bd ~]] [bd [sd bd] [~ bd] sd]>, hh*8').room(0.25)" },
-  { label: 'ACID', code: "note('<[c2 [c2 g2] eb2 [f2 bb1]] [ab1 [ab1 eb2] f2 [g2 d2]]>').s('sawtooth').lpf(900).delay(0.2)" },
-  { label: 'HOUSE', code: "stack(s('bd*4, [~ cp]*2, [~ hh]*4'), note('<c2 eb2 f2 g2>*2').s('sawtooth').lpf(720))" },
-  { label: 'AMBIENT', code: "note('<[c4 eb4 g4 bb4] [ab3 c4 eb4 g4]>').s('supersaw').slow(2).lpf(1800).room(0.75).delay(0.35)" },
-];
+const isPatternTrack = (t?: DAWTrack | null): t is DAWTrack =>
+  Boolean(t && (t.type === 'strudel' || t.instrumentKind === 'pattern'));
 
-const QUICK_TRANSFORMS: ReadonlyArray<{
+const DEFAULT_FALLBACK_PATTERN = "s('bd*4, [~ cp]*2, [~ ch]*4').lpf(4200)";
+
+const QUICK_CHIPS: ReadonlyArray<{
   id: string;
   label: string;
-  method: MacroMethod;
+  desc: string;
+  method?: MacroMethod;
   apply: (code: string) => string;
 }> = [
   {
-    id: 'fast2',
-    label: '.fast(2)',
-    method: 'fast',
-    apply: (src) => setModifier(removeModifier(src, 'slow'), 'fast', 2, BASE_STARTERS[0].code),
-  },
-  {
-    id: 'slow2',
-    label: '.slow(2)',
-    method: 'slow',
-    apply: (src) => setModifier(removeModifier(src, 'fast'), 'slow', 2, BASE_STARTERS[0].code),
-  },
-  {
-    id: 'rev',
-    label: '.rev()',
-    method: 'rev',
+    id: 'revSpeed',
+    label: '.speed(-1)',
+    desc: 'Toggle reverse playback direction (.speed(-1))',
+    method: 'speed',
     apply: (src) => {
-      const base = src.trim() || BASE_STARTERS[0].code;
-      return findModifierCalls(base, 'rev').length > 0 ? removeModifier(base, 'rev') : `${base}.rev()`;
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
+      const current = readModifier(base, 'speed', 1);
+      return current < 0
+        ? removeModifier(base, 'speed')
+        : setModifier(base, 'speed', -1, DEFAULT_FALLBACK_PATTERN);
     },
   },
   {
     id: 'jux',
     label: '.jux(rev)',
+    desc: 'Stereo split with reversed right channel',
     method: 'jux',
     apply: (src) => {
-      const base = src.trim() || BASE_STARTERS[0].code;
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
       return findModifierCalls(base, 'jux').length > 0 ? removeModifier(base, 'jux') : `${base}.jux(rev)`;
     },
   },
   {
-    id: 'degrade',
-    label: '.degrade()',
+    id: 'rev',
+    label: '.rev()',
+    desc: 'Reverse pattern event order',
+    method: 'rev',
+    apply: (src) => {
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
+      return findModifierCalls(base, 'rev').length > 0 ? removeModifier(base, 'rev') : `${base}.rev()`;
+    },
+  },
+  {
+    id: 'fast2',
+    label: '.fast(2)',
+    desc: 'Double pattern cycle speed',
+    method: 'fast',
+    apply: (src) => {
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
+      return findModifierCalls(base, 'fast').length > 0
+        ? removeModifier(base, 'fast')
+        : setModifier(removeModifier(base, 'slow'), 'fast', 2, DEFAULT_FALLBACK_PATTERN);
+    },
+  },
+  {
+    id: 'slow2',
+    label: '.slow(2)',
+    desc: 'Halve pattern cycle speed',
+    method: 'slow',
+    apply: (src) => {
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
+      return findModifierCalls(base, 'slow').length > 0
+        ? removeModifier(base, 'slow')
+        : setModifier(removeModifier(base, 'fast'), 'slow', 2, DEFAULT_FALLBACK_PATTERN);
+    },
+  },
+  {
+    id: 'room',
+    label: '.room()',
+    desc: 'Toggle stereo hall ambience (.room(0.35))',
+    method: 'room',
+    apply: (src) => {
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
+      return findModifierCalls(base, 'room').length > 0
+        ? removeModifier(base, 'room')
+        : setModifier(base, 'room', 0.35, DEFAULT_FALLBACK_PATTERN);
+    },
+  },
+  {
+    id: 'delay',
+    label: '.delay()',
+    desc: 'Toggle tempo echo send (.delay(0.25))',
+    method: 'delay',
+    apply: (src) => {
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
+      return findModifierCalls(base, 'delay').length > 0
+        ? removeModifier(base, 'delay')
+        : setModifier(base, 'delay', 0.25, DEFAULT_FALLBACK_PATTERN);
+    },
+  },
+  {
+    id: 'prob',
+    label: '? PROB',
+    desc: 'Toggle probabilistic hit degradation (? / .degrade())',
     method: 'degrade',
     apply: (src) => {
-      const base = src.trim() || BASE_STARTERS[0].code;
+      const base = src.trim() || DEFAULT_FALLBACK_PATTERN;
+      if (base.includes('?')) {
+        return base.split('?').join('');
+      }
+      const quoteIdx = base.indexOf("'");
+      const endQuoteIdx = quoteIdx >= 0 ? base.indexOf("'", quoteIdx + 1) : -1;
+      if (quoteIdx >= 0 && endQuoteIdx > quoteIdx + 1) {
+        return `${base.slice(0, endQuoteIdx)}?${base.slice(endQuoteIdx)}`;
+      }
       return findModifierCalls(base, 'degrade').length > 0
         ? removeModifier(base, 'degrade')
         : `${base}.degrade()`;
@@ -124,13 +192,37 @@ const QUICK_TRANSFORMS: ReadonlyArray<{
   },
 ];
 
+function insertDrumVoiceToken(currentCode: string, canonicalVoice: string): string {
+  const trimmed = currentCode.trim();
+  if (!trimmed) {
+    return `s('${canonicalVoice}*4')`;
+  }
+  const singleStart = trimmed.indexOf("s('");
+  if (singleStart >= 0) {
+    const endQuote = trimmed.indexOf("'", singleStart + 3);
+    if (endQuote > singleStart + 3) {
+      return `${trimmed.slice(0, endQuote)}, ${canonicalVoice}${trimmed.slice(endQuote)}`;
+    }
+  }
+  const doubleStart = trimmed.indexOf('s("');
+  if (doubleStart >= 0) {
+    const endQuote = trimmed.indexOf('"', doubleStart + 3);
+    if (endQuote > doubleStart + 3) {
+      return `${trimmed.slice(0, endQuote)}, ${canonicalVoice}${trimmed.slice(endQuote)}`;
+    }
+  }
+  return `stack(${trimmed}, s('${canonicalVoice}*2'))`;
+}
+
 const formatPercent = (val: number) => `${Math.round(val * 100)}%`;
 
 export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   const { refreshSession, refreshCredits } = useSession();
   const tracks = useDawStore((s) => s.tracks);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
+  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const addTrack = useDawStore((s) => s.addTrack);
+  const addInstrumentTrack = useDawStore((s) => s.addInstrumentTrack);
   const updateStrudelCode = useDawStore((s) => s.updateStrudelCode);
   const bpm = useDawStore((s) => s.bpm);
   const timeSignature = useDawStore((s) => s.timeSignature);
@@ -140,24 +232,60 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   const stylePrompt = useDawStore((s) => s.stylePrompt);
   const selection = useDawStore((s) => s.selection);
 
-  const strudelTrack =
-    (track && track.type === 'strudel' ? track : null) ||
-    tracks.find((t) => t.id === selectedTrackId && t.type === 'strudel') ||
-    tracks.find((t) => t.type === 'strudel');
+  const patternTrack =
+    (isPatternTrack(track) ? track : null) ||
+    tracks.find((t) => t.id === selectedTrackId && isPatternTrack(t)) ||
+    tracks.find((t) => isPatternTrack(t));
 
   const starters = useMemo(() => {
     const chordRef = getScaleAndChordReference(keyScale || 'C minor');
     const prog = chordRef.defaultProgression.join(' ');
+    const bassProg = chordRef.bassRoots.slice(0, 4).join(' ');
+    const scale = chordRef.scaleNotes;
+    const arpNotes = [0, 2, 4, 6, 4, 2]
+      .map((deg) => `${(scale[deg % scale.length] || 'C').toLowerCase()}${deg >= 6 ? 4 : 3}`)
+      .join(' ');
+    const b0 = chordRef.bassRoots[0] || 'c2';
+    const b2 = chordRef.bassRoots[2] || 'eb2';
+    const b3 = chordRef.bassRoots[3] || 'f2';
+    const b4 = chordRef.bassRoots[4] || 'g2';
+    const b5 = chordRef.bassRoots[5] || 'ab2';
+
     return [
-      ...BASE_STARTERS,
       {
-        label: 'CHORDS',
-        code: `note('<${prog}>').s('rhodes').room(0.4).delay(0.2)`,
+        label: '16-DRUM',
+        desc: '16-voice drum kit stack with stereo percussion',
+        code: "stack(s('bd*4, [~ sd]*2, [~ cp]*2, crash/4'), s('ch*8, [~ oh]*2, ride/2').pan(-0.35), s('rim(3,8), [lt mt ht]/2, [tamb shaker]*4, [perc1 perc2 cb]/2').pan(0.35).room(0.25))",
+      },
+      {
+        label: 'STACK CHORDS',
+        desc: 'Layered chords, bassline, and drums in song key',
+        code: `stack(note('<${prog}>').s('rhodes').lpf(2200).room(0.45), note('<${bassProg}>').s('sawtooth').lpf(680), s('bd*4, [~ cp]*2, ch*8').gain(0.85))`,
+      },
+      {
+        label: 'STEREO JUX',
+        desc: 'Wide stereo split with reversed right channel',
+        code: `note('${arpNotes}').s('triangle').jux(rev).lpf(2800).delay(0.25).room(0.35)`,
+      },
+      {
+        label: 'REV CHOP',
+        desc: 'Reverse playback chop using negative speed (-1)',
+        code: `stack(s('bd [~ sd] [ch oh] [rim perc1]').speed(-1).lpf(3600).delay(0.25), note('<${prog}>').s('supersaw').speed(-1).slow(2).room(0.5))`,
+      },
+      {
+        label: 'NESTED CAT',
+        desc: 'Multi-cycle nested cat() rhythmic progression',
+        code: "cat(s('bd*4, ch*8, [~ cp]*2'), cat(s('bd(3,8), [~ sd]*2, shaker*8, perc1(5,8)'), s('bd [lt mt] [sd ht] [rim perc2], ride*4'))).room(0.25)",
+      },
+      {
+        label: 'ACID',
+        desc: 'Key-locked acid bassline with resonant filter',
+        code: `note('<[${b0} [${b0} ${b4}] ${b2} [${b3} ${b4}]] [${b5} [${b5} ${b2}] ${b3} [${b4} ${b0}]]>').s('sawtooth').lpf(920).delay(0.2)`,
       },
     ];
   }, [keyScale]);
 
-  const ensureCodeTrack = () => strudelTrack ?? addTrack('strudel', 'Code', { openModal: false });
+  const ensureCodeTrack = () => patternTrack ?? addTrack('strudel', 'Code', { openModal: false });
 
   const audioTracks = tracks.filter(
     (t) => t.type !== 'strudel' && t.type !== 'pianoroll' && t.type !== 'sequencer',
@@ -169,12 +297,14 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     return typeof task?.credits === 'number' && task.credits > 0 ? task.credits : null;
   }, []);
 
-  const [code, setCode] = useState<string>(strudelTrack?.strudelCode || '');
+  const initialTrackCode = patternTrack?.patternCode ?? patternTrack?.strudelCode ?? '';
+  const [code, setCode] = useState<string>(initialTrackCode);
   const [aiPrompt, setAiPrompt] = useState<string>('');
   const [refTrackId, setRefTrackId] = useState<string>('auto');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [isFreezing, setIsFreezing] = useState<boolean>(false);
   const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>(() => [
-    { time: new Date().toLocaleTimeString(), level: 'info', text: `READY • BPM: ${bpm}` },
+    { time: new Date().toLocaleTimeString(), level: 'info', text: `READY · ${bpm} BPM` },
   ]);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [hasError, setHasError] = useState<boolean>(false);
@@ -186,16 +316,56 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   const { isModalOpen, setIsModalOpen } = useInstrumentModal({
     tool: 'strudel',
     ownerId: 'code',
-    trackId: strudelTrack?.id,
+    trackId: patternTrack?.id,
     active,
     createGuideTarget: 'code.create',
-    createDescription: 'Create a Code track to write a pattern.',
+    createDescription: 'Create a live pattern track to write or generate sequences.',
     modalStepIds: ['N1', 'N2', 'N3', 'N4', 'N5', 'N6', 'N7'],
     focusForStep: (step) => (step.id === 'N1' ? 'textarea' : undefined),
     onGuideStep: (step) => {
       if (step.id === 'N4') setFocusPane('prompt');
     },
   });
+  useModalTabSwitch('pattern', setIsModalOpen);
+
+  // Live deterministic AST validation & pattern telemetry ribbon
+  const livePreview = useMemo(() => {
+    const trimmed = code.trim();
+    if (!trimmed) {
+      return {
+        valid: true,
+        error: '',
+        events: [] as ReturnType<typeof validateStrudelPattern>['pattern']['events'],
+        cycles: 0,
+        layers: 0,
+        drumVoices: 0,
+        isReversed: false,
+        isStereo: false,
+      };
+    }
+    const validation = validateStrudelPattern(trimmed);
+    const parsed = validation.pattern;
+    const cycleEvents = parsed.cycles?.[0] ?? parsed.events ?? [];
+    const allEvents = parsed.cycles?.length ? parsed.cycles.flat() : cycleEvents;
+    const layerIds = new Set<number>();
+    const drumIds = new Set<number>();
+    let isStereo = false;
+    for (const ev of allEvents) {
+      if (ev.voiceId !== undefined) layerIds.add(ev.voiceId);
+      if (ev.drumVoiceId !== undefined) drumIds.add(ev.drumVoiceId);
+      if (ev.pan !== undefined && Math.abs(ev.pan) > 0.05) isStereo = true;
+    }
+    return {
+      valid: validation.valid,
+      error: validation.errors[0] || '',
+      events: cycleEvents.slice(0, 48),
+      cycles: Math.max(1, parsed.cycleCount || parsed.cycles?.length || 1),
+      layers: Math.max(1, layerIds.size),
+      drumVoices: drumIds.size,
+      isReversed: Boolean(parsed.isReversed || allEvents.some((e) => e.reversed)),
+      isStereo,
+    };
+  }, [code]);
 
   const appendLog = (level: ConsoleEntry['level'], text: string) => {
     setConsoleLogs((prev) => [
@@ -230,12 +400,28 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     };
   }, []);
 
+  // Cancel any draft preview cleanly when switching between pattern tracks
   useEffect(() => {
-    if (!strudelTrack || strudelTrack.strudelCode === undefined) return;
-    if (!codeSyncTimerRef.current && strudelTrack.strudelCode !== code) {
-      setCode(strudelTrack.strudelCode);
+    clearDraftPreview(DRAFT_CODE_PREVIEW_ID);
+  }, [patternTrack?.id]);
+
+  useEffect(() => {
+    const trackCode = patternTrack?.patternCode ?? patternTrack?.strudelCode;
+    if (!patternTrack || trackCode === undefined) return;
+    if (!codeSyncTimerRef.current && trackCode !== code) {
+      setCode(trackCode);
     }
-  }, [strudelTrack?.id, strudelTrack?.activeVersionId, strudelTrack?.strudelCode]);
+  }, [patternTrack?.id, patternTrack?.activeVersionId, patternTrack?.strudelCode, patternTrack?.patternCode]);
+
+  // Keep running pattern schedule locked to BPM changes without double-scheduling
+  useEffect(() => {
+    if (!isPlaying || !isRunning || !code.trim()) return;
+    if (patternTrack) {
+      dawEngine.scheduleStrudel(patternTrack.id, code, bpm);
+    } else {
+      previewCodeLayer({ code, bpm });
+    }
+  }, [bpm]);
 
   const handleEvaluate = async (overrideCode?: string) => {
     const targetCode = overrideCode !== undefined ? overrideCode : code;
@@ -249,37 +435,112 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       if (!validation.valid) {
         throw new Error(validation.errors.join(' ') || 'Invalid pattern syntax');
       }
+      clearDraftPreview(DRAFT_CODE_PREVIEW_ID);
       const target = ensureCodeTrack();
       flushPendingCodeSync(target.id, targetCode);
+      dawEngine.scheduleStrudel(target.id, targetCode, bpm);
       if (!isPlaying) {
         await dawEngine.startTransport();
       }
-      dawEngine.scheduleStrudel(target.id, targetCode, bpm);
       setIsRunning(true);
       setHasError(false);
-      appendLog('ok', `Pattern compiled & synced to ${bpm} BPM`);
+      const flags = [
+        `${validation.pattern.cycleCount}C`,
+        validation.pattern.isReversed ? 'REV' : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      appendLog('ok', `Pattern synced at ${bpm} BPM (${flags})`);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Syntax or evaluation error';
+      const msg = sanitizeUiError(err, 'Syntax or evaluation error');
       setHasError(true);
       appendLog('err', msg);
+    }
+  };
+
+  const handleFreezePattern = async () => {
+    if (isFreezing) return;
+    const trimmed = code.trim();
+    if (!trimmed) {
+      toast.info('Enter pattern code before freezing to a clip');
+      return;
+    }
+    const validation = validateStrudelPattern(trimmed);
+    if (!validation.valid) {
+      toast.error(validation.errors.join(' ') || 'Fix pattern syntax before freezing');
+      return;
+    }
+    setIsFreezing(true);
+    try {
+      const target = ensureCodeTrack();
+      flushPendingCodeSync(target.id, trimmed);
+      const freezeFn = (
+        dawEngine as unknown as {
+          freezePatternTrack?: (
+            trackId: string,
+          ) => Promise<{ duration: number; midiNotes: unknown[] } | null>;
+        }
+      ).freezePatternTrack;
+      if (typeof freezeFn !== 'function') {
+        toast.error('Pattern freeze is unavailable');
+        return;
+      }
+      const res = await freezeFn.call(dawEngine, target.id);
+      if (res) {
+        appendLog('ok', `Frozen pattern clip (${res.duration.toFixed(1)}s · ${res.midiNotes.length} notes)`);
+        toast.success(`Frozen "${target.name}" onto timeline clip`);
+      } else {
+        toast.info('No pattern events to freeze');
+      }
+    } catch (err) {
+      const msg = sanitizeUiError(err, 'Pattern freeze failed');
+      appendLog('err', msg);
+      toast.error(msg);
+    } finally {
+      setIsFreezing(false);
     }
   };
 
   const extractMacroVal = (method: MacroMethod, fallback: number): number =>
     readModifier(code, method, fallback);
 
+  const currentRateVal = (() => {
+    const fast = readModifier(code, 'fast', 1);
+    const slow = readModifier(code, 'slow', 1);
+    return slow > 0 ? Math.max(0.25, Math.min(4, fast / slow)) : fast;
+  })();
+
   const applyMacroModifier = (method: 'fast' | 'lpf' | 'room' | 'delay', value: number) => {
-    const nextCode = setModifier(code, method, value, starters[0].code);
+    const base = method === 'fast' ? removeModifier(code, 'slow') : code;
+    const nextCode =
+      method === 'fast' && Math.abs(value - 1) < 0.01
+        ? removeModifier(base, 'fast')
+        : setModifier(base, method, value, starters[0].code);
     setCode(nextCode);
     const target = ensureCodeTrack();
-    if (strudelTrack) scheduleCodeSync(target.id, nextCode);
+    if (patternTrack) scheduleCodeSync(target.id, nextCode);
     else flushPendingCodeSync(target.id, nextCode);
   };
 
-  const applyQuickTransform = (transform: (typeof QUICK_TRANSFORMS)[number]) => {
-    const nextCode = transform.apply(code);
+  const applyQuickChip = (chip: (typeof QUICK_CHIPS)[number]) => {
+    const nextCode = chip.apply(code);
     setCode(nextCode);
     void handleEvaluate(nextCode);
+  };
+
+  const handleInsertDrumVoice = (canonicalVoice: string) => {
+    if (!canonicalVoice) return;
+    const nextCode = insertDrumVoiceToken(code, canonicalVoice);
+    setCode(nextCode);
+    void handleEvaluate(nextCode);
+  };
+
+  const handleAddNewCodeTrack = () => {
+    const created = addInstrumentTrack('pattern');
+    setSelectedTrackId(created.id);
+    setCode('');
+    setIsModalOpen(true);
+    toast.success(`Created ${created.name} track`);
   };
 
   const resolvedRefTrack =
@@ -300,7 +561,7 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
 
     try {
       const activeStems = tracks
-        .filter((t) => t.id !== 'master' && t.id !== strudelTrack?.id)
+        .filter((t) => t.id !== 'master' && t.id !== patternTrack?.id)
         .map((t) => t.name);
       const targetRefTrackId = resolvedRefTrack?.id || 'master';
       const musicalContext = await extractContext(
@@ -338,8 +599,8 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       };
 
       const paidReason = composeCredits
-        ? `Add credits or start a session to compose (${composeCredits} CR)`
-        : 'Add credits or start a session to compose';
+        ? `Add credits to compose (${composeCredits} CR)`
+        : 'Add credits to compose';
 
       const finalCode = await runPaid(
         async () => {
@@ -348,7 +609,7 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
           let composed = '';
 
           if (res.status === 402 || !res.ok || contentType.includes('application/x-ndjson')) {
-            await readNdjson<StrudelStreamEvent>(res, (evt) => {
+            await readNdjson<PatternStreamEvent>(res, (evt) => {
               if (evt.type === 'graph') {
                 const layers =
                   Array.isArray(evt.targetLayers) && evt.targetLayers.length
@@ -386,20 +647,27 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       toast.success('Pattern composed and synced to transport');
     } catch (err: unknown) {
       if (err instanceof UnpaidError) return;
-      const msg = err instanceof Error ? err.message : 'Pattern generation failed';
+      const msg = sanitizeUiError(err, 'Pattern generation failed');
       setHasError(true);
       appendLog('err', msg);
       toast.error(msg);
     } finally {
       setIsGenerating(false);
-      void refreshSession().catch(() => {});
-      void refreshCredits().catch(() => {});
+      void refreshSession().catch((err) => {
+        console.warn('[Code] Session refresh failed:', err);
+      });
+      void refreshCredits().catch((err) => {
+        console.warn('[Code] Credits refresh failed:', err);
+      });
     }
   };
 
   const handleClear = () => {
+    clearDraftPreview(DRAFT_CODE_PREVIEW_ID);
     setCode('');
-    if (strudelTrack) flushPendingCodeSync(strudelTrack.id, '');
+    setIsRunning(false);
+    setHasError(false);
+    if (patternTrack) flushPendingCodeSync(patternTrack.id, '');
     appendLog('info', 'Buffer cleared');
   };
 
@@ -427,7 +695,7 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       return;
     }
     if (code.trim()) {
-      const res = previewCodeLayer({ trackId: strudelTrack?.id, code, bpm });
+      const res = previewCodeLayer({ trackId: patternTrack?.id, code, bpm });
       if (!res.ok) {
         setHasError(true);
         appendLog('err', res.error || 'Invalid pattern syntax');
@@ -435,8 +703,6 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       }
       setIsRunning(true);
       setHasError(false);
-    } else {
-      void dawEngine.init().catch(() => {});
     }
     void dawEngine.startTransport(false);
   };
@@ -448,25 +714,29 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
           <LayerPreviewButton
             isPlaying={isPlaying}
             onToggle={handleTogglePlay}
-            tooltip="Preview layer"
+            tooltip="Preview Live Pattern"
           />
         )}
         <SynthVersionPills
-          track={strudelTrack}
+          track={patternTrack}
           variant="instrument"
           guideId="code.versions"
           label="Code"
         />
-        <Badge variant={hasError ? 'warning' : isRunning ? 'primary' : 'muted'}>
-          {hasError ? 'ERROR' : isRunning && isPlaying ? 'PLAYING' : 'READY'}
+        <Badge variant={hasError || !livePreview.valid ? 'warning' : isRunning ? 'primary' : 'muted'}>
+          {hasError || !livePreview.valid ? 'ERROR' : isRunning && isPlaying ? 'PLAYING' : 'READY'}
         </Badge>
         {showStarters && (
           <div data-guide="code.starters" className="strudel-starters-group">
             {starters.map((preset) => (
-              <Tooltip key={preset.label} title={`Load & evaluate ${preset.label}`}>
+              <Tooltip
+                key={preset.label}
+                title={`Load & run ${preset.label}`}
+                description={preset.desc}
+              >
                 <button
                   type="button"
-                  className="daw-ui-btn"
+                  className={`daw-ui-btn ${code.trim() === preset.code.trim() ? 'active' : ''}`}
                   onClick={() => {
                     setCode(preset.code);
                     void handleEvaluate(preset.code);
@@ -481,89 +751,211 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       </div>
 
       <div className="strudel-controls-cluster">
-        {audioTracks.length > 0 && (
-          <Select value={refTrackId} onValueChange={setRefTrackId}>
-            <SelectTrigger
-              className="toolbox-select-compact daw-ui-btn strudel-ref-select select-field-trigger"
-              data-guide="code.reference"
-              aria-label="Reference track for live code context"
-              disabled={isGenerating}
-            >
-              <span>
-                REF:{' '}
-                {refTrackId === 'auto'
-                  ? 'AUTO'
-                  : refTrackId === 'master'
-                    ? 'MASTER'
-                    : (audioTracks.find((t) => t.id === refTrackId)?.name || 'AUTO').toUpperCase()}
-              </span>
-              <ChevronDown size={11} aria-hidden="true" />
-            </SelectTrigger>
-            <SelectContent sheetTitle="REFERENCE TRACK">
-              <SelectItem value="auto">REF: AUTO</SelectItem>
-              {audioTracks.map((t) => (
-                <SelectItem key={t.id} value={t.id}>
-                  REF: {t.id === 'master' ? 'MASTER' : t.name.toUpperCase()}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+        {inModal && (
+          <Tooltip
+            title="16-Voice Drum Kit"
+            description="Insert any of the 16 drum kit voices into the pattern"
+          >
+            <Select value="" onValueChange={handleInsertDrumVoice}>
+              <SelectTrigger
+                className="toolbox-select-compact daw-ui-btn select-field-trigger"
+                aria-label="Insert drum kit voice into pattern"
+              >
+                <span>+ 16-KIT</span>
+                <ChevronDown size={11} aria-hidden="true" />
+              </SelectTrigger>
+              <SelectContent sheetTitle="16-VOICE DRUM KIT">
+                {GM_DRUM_KIT.map((voice) => (
+                  <SelectItem key={voice.canonical} value={voice.canonical}>
+                    {String(voice.voiceId + 1).padStart(2, '0')} · {voice.canonical.toUpperCase()} ({voice.aliases[1] ?? voice.canonical})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Tooltip>
         )}
 
-        <Button
-          size="sm"
-          variant="primary"
-          data-guide="code.run"
-          className="strudel-action-btn daw-ui-btn run"
-          onClick={() => void handleEvaluate()}
-        >
-          <Play size={11} />
-          <span className="daw-btn-label">RUN</span>
-        </Button>
+        {audioTracks.length > 0 && (
+          <Tooltip
+            title="Reference Track"
+            description="Choose which track supplies harmonic and rhythmic context"
+          >
+            <Select value={refTrackId} onValueChange={setRefTrackId}>
+              <SelectTrigger
+                className="toolbox-select-compact daw-ui-btn strudel-ref-select select-field-trigger"
+                data-guide="code.reference"
+                aria-label="Reference track for live pattern context"
+                disabled={isGenerating}
+              >
+                <span>
+                  REF:{' '}
+                  {refTrackId === 'auto'
+                    ? 'AUTO'
+                    : refTrackId === 'master'
+                      ? 'MASTER'
+                      : (audioTracks.find((t) => t.id === refTrackId)?.name || 'AUTO').toUpperCase()}
+                </span>
+                <ChevronDown size={11} aria-hidden="true" />
+              </SelectTrigger>
+              <SelectContent sheetTitle="REFERENCE TRACK">
+                <SelectItem value="auto">REF: AUTO</SelectItem>
+                {audioTracks.map((t) => (
+                  <SelectItem key={t.id} value={t.id}>
+                    REF: {t.id === 'master' ? 'MASTER' : t.name.toUpperCase()}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Tooltip>
+        )}
 
-        <Button
-          size="sm"
-          variant="ghost"
-          className="strudel-action-btn daw-ui-btn danger"
-          onClick={handleClear}
-          aria-label="Clear code buffer"
+        <Tooltip
+          title="Freeze Pattern to Clip"
+          description="Render this live pattern into a timeline audio & note clip"
         >
-          <Trash2 size={11} />
-        </Button>
+          <button
+            type="button"
+            className="wb-btn-xs is-cyan"
+            disabled={isFreezing || !code.trim() || !livePreview.valid}
+            onClick={() => void handleFreezePattern()}
+          >
+            <Snowflake size={11} />
+            <span>{isFreezing ? 'FREEZING...' : 'FREEZE'}</span>
+          </button>
+        </Tooltip>
 
-        {!isModalOpen && (
+        <Tooltip
+          title="Run Pattern"
+          description="Evaluate pattern and sync playback to the transport"
+          shortcut="Shift+Enter"
+        >
+          <Button
+            size="sm"
+            variant="primary"
+            data-guide="code.run"
+            className="strudel-action-btn daw-ui-btn run"
+            onClick={() => void handleEvaluate()}
+          >
+            <Play size={11} />
+            <span className="daw-btn-label">RUN</span>
+          </Button>
+        </Tooltip>
+
+        <Tooltip title="Clear Pattern" description="Empty the live pattern buffer">
           <Button
             size="sm"
             variant="ghost"
-            className="strudel-action-btn daw-ui-btn"
-            onClick={() => setIsModalOpen(true)}
-            aria-label="Open full pattern code editor"
+            className="strudel-action-btn daw-ui-btn danger"
+            onClick={handleClear}
+            aria-label="Clear pattern buffer"
           >
-            <Maximize2 size={11} />
+            <Trash2 size={11} />
           </Button>
+        </Tooltip>
+
+        {!isModalOpen && (
+          <Tooltip title="Expand Pattern Editor" description="Open full pattern editor, 16-voice kit, presets, and AI composer">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="strudel-action-btn daw-ui-btn"
+              onClick={() => setIsModalOpen(true)}
+              aria-label="Open full Pattern editor"
+            >
+              <Maximize2 size={11} />
+            </Button>
+          </Tooltip>
         )}
       </div>
     </div>
   );
 
+  const previewSummaryTag = livePreview.valid
+    ? [
+        `${livePreview.events.length} EV`,
+        `${livePreview.cycles}C`,
+        livePreview.layers > 1 ? `${livePreview.layers}L` : '',
+        livePreview.drumVoices > 0 ? `${livePreview.drumVoices}D` : '',
+        livePreview.isReversed ? 'REV' : '',
+        livePreview.isStereo ? 'L/R' : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : 'SYNTAX ERR';
+
   const renderTransformsStrip = () => (
     <div className="wb-code-transforms">
-      <span className="wb-muted-tag">TRANSFORMS</span>
       <div className="wb-pill-strip">
-        {QUICK_TRANSFORMS.map((tr) => {
-          const activeMod = findModifierCalls(code, tr.method).length > 0;
+        <span className="wb-muted-tag">FX</span>
+        {QUICK_CHIPS.map((tr) => {
+          const activeMod =
+            tr.id === 'prob'
+              ? code.includes('?') || findModifierCalls(code, 'degrade').length > 0
+              : tr.id === 'revSpeed'
+                ? readModifier(code, 'speed', 1) < 0
+                : Boolean(tr.method && findModifierCalls(code, tr.method).length > 0);
           return (
-            <button
-              key={tr.id}
-              type="button"
-              className={`wb-preset-pill ${activeMod ? 'active' : ''}`}
-              onClick={() => applyQuickTransform(tr)}
-            >
-              {tr.label}
-            </button>
+            <Tooltip key={tr.id} title={`Toggle ${tr.label}`} description={tr.desc}>
+              <button
+                type="button"
+                className={`wb-preset-pill ${activeMod ? 'active' : ''}`}
+                onClick={() => applyQuickChip(tr)}
+              >
+                {tr.label}
+              </button>
+            </Tooltip>
           );
         })}
       </div>
+
+      {/* Live Pattern Event Preview Strip */}
+      <Tooltip
+        title={livePreview.valid ? 'Live Pattern Timeline' : 'Pattern Syntax Error'}
+        description={
+          livePreview.valid
+            ? 'Cycle 1 event map (green = drums, cyan = notes, amber = reverse)'
+            : livePreview.error || 'Check brackets and quotes'
+        }
+      >
+        <div className="wb-code-preview-strip" aria-label="Live pattern preview">
+          <span className={`wb-muted-tag ${!livePreview.valid ? 'is-err' : ''}`}>
+            {previewSummaryTag}
+          </span>
+          {livePreview.events.length > 0 && (
+            <div className="wb-code-preview-track">
+              {livePreview.events.map((ev, idx) => {
+                const dotBg = ev.reversed
+                  ? 'var(--amber)'
+                  : ev.type === 'note'
+                    ? 'var(--accent)'
+                    : 'var(--primary)';
+                const topPos =
+                  ev.pan !== undefined && ev.pan < -0.1
+                    ? '1px'
+                    : ev.pan !== undefined && ev.pan > 0.1
+                      ? '5px'
+                      : '1px';
+                const heightVal =
+                  ev.pan !== undefined && Math.abs(ev.pan) > 0.1 ? '4px' : 'calc(100% - 2px)';
+                return (
+                  <span
+                    key={`${ev.value}-${ev.voiceId ?? 0}-${idx}`}
+                    className="wb-code-preview-dot"
+                    style={{
+                      left: `${Math.max(0, Math.min(96, ev.time * 100))}%`,
+                      width: `${Math.max(3, Math.min(28, ev.duration * 95))}%`,
+                      top: topPos,
+                      bottom: 'auto',
+                      height: heightVal,
+                      background: dotBg,
+                    }}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </Tooltip>
     </div>
   );
 
@@ -594,15 +986,15 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
               onChange={(e) => {
                 const nextVal = e.target.value;
                 setCode(nextVal);
-                if (strudelTrack) {
-                  scheduleCodeSync(strudelTrack.id, nextVal);
+                if (patternTrack) {
+                  scheduleCodeSync(patternTrack.id, nextVal);
                 } else if (nextVal.trim().length > 0) {
                   const target = ensureCodeTrack();
                   flushPendingCodeSync(target.id, nextVal);
                 }
               }}
               onKeyDown={handleKeyDown}
-              placeholder="// s('bd*2 [~ sd] hh*4').fast(2)"
+              placeholder="// stack(s('bd*4, [~ sd]*2, ch*8'), note('c3 eb3 g3 bb3').jux(rev))"
               className="strudel-textarea"
               spellCheck={false}
               autoCapitalize="none"
@@ -612,7 +1004,31 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
           </div>
         </div>
 
-        <div className="strudel-prompt-pane">
+        <div className="strudel-prompt-pane" onClick={() => setFocusPane('prompt')}>
+          <div className="strudel-prompt-header">
+            <span className="strudel-prompt-title">
+              <Sparkles size={12} aria-hidden="true" />
+              <span>AI COMPOSER</span>
+            </span>
+            <div className="strudel-prompt-header-meta">
+              {composeCredits ? (
+                <span className="strudel-prompt-credits">{composeCredits} CR</span>
+              ) : null}
+              <Tooltip title={composeTooltipTitle}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  className="strudel-action-btn strudel-compose-btn daw-ui-btn"
+                  onClick={() => void handleAiCompose()}
+                  disabled={isGenerating || !aiPrompt.trim()}
+                  aria-label={composeAriaLabel}
+                >
+                  <Sparkles size={12} aria-hidden="true" />
+                  <span>{isGenerating ? 'COMPOSING…' : 'COMPOSE'}</span>
+                </Button>
+              </Tooltip>
+            </div>
+          </div>
           <div
             className="strudel-prompt-box-wrap"
             data-expanded={focusPane === 'prompt' ? 'true' : 'false'}
@@ -620,8 +1036,9 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
             <textarea
               data-guide="code.ai-prompt"
               className="toolbox-text-input strudel-prompt-textarea"
-              rows={2}
+              rows={inModal ? 4 : 2}
               value={aiPrompt}
+              onFocus={() => setFocusPane('prompt')}
               onChange={(e) => setAiPrompt(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
@@ -629,24 +1046,11 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
                   void handleAiCompose();
                 }
               }}
-              placeholder="Prompt pattern or transformation..."
-              aria-label="Pattern code prompt"
+              placeholder="Describe a beat, bassline, chords, or transformation..."
+              aria-label="AI Composer prompt"
               disabled={isGenerating}
             />
           </div>
-
-          <Tooltip title={composeTooltipTitle}>
-            <Button
-              size="sm"
-              variant="secondary"
-              className="strudel-action-btn strudel-sparkle-btn daw-ui-btn"
-              onClick={() => void handleAiCompose()}
-              disabled={isGenerating || !aiPrompt.trim()}
-              aria-label={composeAriaLabel}
-            >
-              <Sparkles size={13} />
-            </Button>
-          </Tooltip>
         </div>
       </div>
     );
@@ -658,22 +1062,35 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       guideAnchor="code.repl"
       isOpen={isModalOpen && active}
       onClose={() => setIsModalOpen(false)}
-      title={`PATTERN CODE • ${(strudelTrack?.name || 'CODE').toUpperCase()}`}
+      title={`PATTERN • ${(patternTrack?.name || 'PATTERN').toUpperCase()}`}
       headerMeta={
-        <InstrumentPlayButton
-          isPlaying={isPlaying}
-          onToggle={handleTogglePlay}
-          shortcut="Shift+Enter"
-        />
+        <div className="wb-pill-strip">
+          {patternTrack && (
+            <InstrumentInstanceSwitcher
+              activeTrackId={patternTrack.id}
+              onSelectInstance={(inst) => {
+                if (!isPatternTrack(inst)) {
+                  setIsModalOpen(false);
+                }
+              }}
+            />
+          )}
+          <InstrumentPlayButton
+            isPlaying={isPlaying}
+            onToggle={handleTogglePlay}
+            shortcut="Shift+Enter"
+          />
+        </div>
       }
       size="lg"
     >
       <div className="daw-instrument-modal-body">
+        <InstrumentModalTabs active="pattern" />
         {renderToolbar(true, true)}
         {renderTransformsStrip()}
 
         <div data-guide="code.macros" className="strudel-macro-row">
-          <Slider label="SPEED" min={0.25} max={4} step={0.25} value={extractMacroVal('fast', 1)} defaultValue={1} onChange={(val) => applyMacroModifier('fast', val)} unit="x" />
+          <Slider label="RATE" min={0.25} max={4} step={0.25} value={currentRateVal} defaultValue={1} onChange={(val) => applyMacroModifier('fast', val)} unit="x" />
           <Slider label="LPF" min={100} max={12000} step={100} value={extractMacroVal('lpf', 4200)} defaultValue={4200} onChange={(val) => applyMacroModifier('lpf', val)} unit="Hz" />
           <Slider label="REVERB" min={0} max={1} step={0.05} value={extractMacroVal('room', 0.2)} defaultValue={0.2} onChange={(val) => applyMacroModifier('room', val)} formatValue={formatPercent} />
           <Slider label="DELAY" min={0} max={0.9} step={0.05} value={extractMacroVal('delay', 0.15)} defaultValue={0.15} onChange={(val) => applyMacroModifier('delay', val)} formatValue={formatPercent} />
@@ -681,7 +1098,7 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
 
         {renderSplitWorkspace(true)}
 
-        <div data-guide="code.log" role="log" aria-label="Composer log" className="strudel-console">
+        <div data-guide="code.log" role="log" aria-label="Pattern log" className="strudel-console">
           <div className="strudel-console-header">
             <span className="strudel-console-title">LOG</span>
           </div>
@@ -700,15 +1117,15 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     </Modal>
   );
 
-  if (!strudelTrack) {
+  if (!patternTrack) {
     return (
       <div className="strudel-wrap wb-inst-item">
         <EmptyInstrumentCard
           classPrefix="strudel"
           icon={<Terminal size={16} />}
-          title="Code"
+          title="Pattern"
           description="Create a live pattern track to write or prompt synth & drum code."
-          fullLabel="CREATE CODE TRACK"
+          fullLabel="CREATE PATTERN TRACK"
           shortLabel="CREATE"
           guideId="code.create"
           onCreate={() => setIsModalOpen(true)}
@@ -719,32 +1136,50 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   }
 
   const codePreview = code.trim()
-    ? code.trim().replace(/\s+/g, ' ').slice(0, 68)
+    ? code
+        .trim()
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .join(' ')
+        .slice(0, 68)
     : `Ready · ${bpm} BPM`;
   return (
-    <div className="strudel-wrap wb-launcher-item">
+    <div className="strudel-wrap wb-inst-item">
       <ActiveInstrumentRow
         classPrefix="strudel"
         icon={<Terminal size={16} />}
-        title="Code"
+        title={patternTrack.name || 'Pattern'}
         summary={codePreview}
-        ctaFull="OPEN CODE"
+        ctaFull="OPEN PATTERN"
         ctaShort="OPEN"
         versionPills={
           <SynthVersionPills
-            track={strudelTrack}
+            track={patternTrack}
             variant="instrument"
             guideId="code.versions"
-            label="Code"
+            label="Pattern"
           />
         }
         previewAction={
-          <LayerPreviewButton
-            isPlaying={isPlaying}
-            onToggle={handleTogglePlay}
-            compact
-            tooltip="Preview Code layer"
-          />
+          <div className="wb-pill-strip">
+            <Tooltip title="Add Another Pattern Track" description="Create an independent Pattern track instance">
+              <button
+                type="button"
+                className="wb-btn-xs"
+                aria-label="New Pattern track"
+                onClick={handleAddNewCodeTrack}
+              >
+                <Plus size={10} />
+              </button>
+            </Tooltip>
+            <LayerPreviewButton
+              isPlaying={isPlaying}
+              onToggle={handleTogglePlay}
+              compact
+              tooltip="Preview Live Code"
+            />
+          </div>
         }
         onOpen={() => setIsModalOpen(true)}
       />
