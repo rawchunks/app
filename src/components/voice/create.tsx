@@ -207,3 +207,77 @@ export async function startLosslessVoiceCapture(options: {
     },
   };
 }
+
+export function defaultVoiceName(filename: string): string {
+  const trimmed = filename.trim();
+  if (!trimmed) return 'Custom voice';
+  const dot = trimmed.lastIndexOf('.');
+  const base = dot > 0 ? trimmed.slice(0, dot).trim() : trimmed;
+  return base || 'Custom voice';
+}
+
+export function formatCountdown(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 'EXPIRED';
+  const whole = Math.ceil(seconds);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function timerTone(seconds: number): '' | 'is-warn' | 'is-expired' {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 'is-expired';
+  if (seconds <= 15) return 'is-warn';
+  return '';
+}
+
+export function canStartVerification(
+  mode: OwnershipMode | null,
+  biometricConsent: boolean,
+): boolean {
+  if (mode === 'self') return biometricConsent;
+  if (mode === 'other') return true;
+  return false;
+}
+
+export function canSubmitLive(
+  clip: Pick<LosslessCaptureResult, 'wavBlob'> | null,
+  isRecording: boolean,
+  isSubmitting: boolean,
+  secondsLeft: number,
+): boolean {
+  return Boolean(clip && !isRecording && !isSubmitting && secondsLeft > 0);
+}
+
+export function canSignAttestation(
+  agreed: boolean,
+  hasSigner: boolean,
+  isSigning: boolean,
+): boolean {
+  return Boolean(agreed && hasSigner && !isSigning);
+}
+
+export type OwnedCaptureTransition =
+  | { action: 'promote'; voice: Voice }
+  | { action: 'challenge'; verification: Verification; challenge: Challenge }
+  | { action: 'attesting'; verification: Verification; attestation: Attestation }
+  | { action: 'fallback-verify'; verification?: Verification };
+
+export function resolveOwnedCaptureTransition(res: CaptureResult): OwnedCaptureTransition {
+  if (!res.requiresVerification && res.voice) {
+    return { action: 'promote', voice: res.voice };
+  }
+  if (res.requiresVerification && res.verification) {
+    if (res.challenge) {
+      return { action: 'challenge', verification: res.verification, challenge: res.challenge };
+    }
+    if (res.attestation) {
+      return {
+        action: 'attesting',
+        verification: res.verification,
+        attestation: res.attestation,
+      };
+    }
+    return { action: 'fallback-verify', verification: res.verification };
+  }
+  return { action: 'fallback-verify' };
+}
