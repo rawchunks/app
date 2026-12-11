@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useDawStore } from '@/lib/daw/store';
@@ -52,8 +52,20 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   const auditionId = useDawStore((s) => s.auditionId);
 
   const [historyPage, setHistoryPage] = useState(0);
+  const [pickedTakeId, setPickedTakeId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const { width, height } = useSize(panelRef);
+
+  useEffect(() => {
+    if (displayTakeId) setPickedTakeId(displayTakeId);
+  }, [displayTakeId]);
+
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const timer = window.setTimeout(() => setConfirmDeleteId(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeleteId]);
 
   const pageSize = useMemo(() => {
     if (width <= 0 || height <= 0) return 6;
@@ -148,23 +160,35 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       {historyTab === 'takes' ? (
         <div className="toolbox-takes-section">
           {takes.length === 0 ? (
-            <p data-guide="history.takes-empty" tabIndex={-1} className="toolbox-history-empty">
-              No takes in session yet.
-            </p>
+            <div data-guide="history.takes-empty" tabIndex={-1} className="toolbox-history-empty-card">
+              <strong className="toolbox-history-empty-title">No Takes Yet</strong>
+              <p className="toolbox-history-empty">
+                AI edits, vocal layers, and stem renders appear here for instant audition and mounting.
+              </p>
+            </div>
           ) : (
             <div className="toolbox-takes-list">
               {visibleTakes.map((take, idx) => {
-                const isSelected = displayTakeId
-                  ? displayTakeId === take.id
+                const effectiveTakeId =
+                  pickedTakeId && visibleTakes.some((t) => t.id === pickedTakeId)
+                    ? pickedTakeId
+                    : displayTakeId && visibleTakes.some((t) => t.id === displayTakeId)
+                      ? displayTakeId
+                      : null;
+                const isSelected = effectiveTakeId
+                  ? effectiveTakeId === take.id
                   : selectedTrackId === take.id ||
                     (!takes.some((t) => t.id === selectedTrackId) && visibleTakes[0]?.id === take.id);
                 const active = mounted(take, tracks, takes);
+                const isArmedDelete = confirmDeleteId === take.id;
                 return (
                   <div
                     key={take.id}
                     data-guide-entity={take.id}
                     className={`toolbox-take-item ${active ? 'active' : ''} ${isSelected ? 'selected' : 'folded'}`}
                     onClick={() => {
+                      setPickedTakeId(take.id);
+                      setConfirmDeleteId(null);
                       if (onSelectTrack) onSelectTrack(take.id);
                       useDawStore.getState().setSelectedTrackId(take.id);
                     }}
@@ -211,18 +235,31 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                             {active ? 'BASE' : 'MOUNT'}
                           </Button>
                         </Tooltip>
-                        <Tooltip title="Delete take">
+                        <Tooltip
+                          title={isArmedDelete ? 'Confirm delete take' : 'Delete take'}
+                          description={
+                            isArmedDelete
+                              ? 'Click again to permanently remove this take'
+                              : 'Remove this take from the session'
+                          }
+                        >
                           <Button
                             size="xs"
-                            variant="ghost"
-                            className="toolbox-take-delete-btn"
-                            aria-label="Delete take"
+                            variant={isArmedDelete ? 'danger' : 'ghost'}
+                            className={`toolbox-take-delete-btn ${isArmedDelete ? 'is-armed' : ''}`}
+                            aria-label={isArmedDelete ? 'Confirm delete take' : 'Delete take'}
                             onClick={(e: React.MouseEvent) => {
                               e.stopPropagation();
+                              if (!isArmedDelete) {
+                                setConfirmDeleteId(take.id);
+                                return;
+                              }
+                              setConfirmDeleteId(null);
+                              if (pickedTakeId === take.id) setPickedTakeId(null);
                               void deleteTake(take.id);
                             }}
                           >
-                            <Trash2 size={11} />
+                            {isArmedDelete ? <span>DEL?</span> : <Trash2 size={11} />}
                           </Button>
                         </Tooltip>
                       </div>
@@ -236,9 +273,12 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       ) : (
         <div className="toolbox-commits-section">
           {commits.length === 0 ? (
-            <p data-guide="history.snapshots-empty" tabIndex={-1} className="toolbox-history-empty">
-              No snapshots yet.
-            </p>
+            <div data-guide="history.snapshots-empty" tabIndex={-1} className="toolbox-history-empty-card">
+              <strong className="toolbox-history-empty-title">No Snapshots Yet</strong>
+              <p className="toolbox-history-empty">
+                Save a version from the branch menu to checkpoint your mix and restore anytime.
+              </p>
+            </div>
           ) : (
             <div className="toolbox-commits-list">
               {visibleCommits.map((c) => {
@@ -284,37 +324,53 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                             </Button>
                           );
                         })()}
-                        <Button
-                          size="xs"
-                          variant="primary"
-                          data-guide="history.restore"
-                          onClick={(e: React.MouseEvent) => {
-                            e.stopPropagation();
-                            if (Array.isArray(c.timeline_snapshot?.tracks)) {
-                              useDawStore.getState().restoreSession([c], true);
-                              toast.success(`Restored snapshot: ${c.message}`);
-                            } else if (snapTakeId) {
-                              const snapTake = takes.find((t) => t.id === snapTakeId);
-                              const isBaseCommit = Boolean(
-                                snapTake &&
-                                  (snapTake.task === 'text2music' ||
-                                    snapTake.task === 'merge' ||
-                                    (snapTake.provenance?.target === 'master' &&
-                                      !snapTake.provenance?.region &&
-                                      snapTake.editing_start == null)),
-                              );
-                              if (isBaseCommit) {
-                                void useDawStore.getState().activateTake(snapTakeId, 'base');
-                              } else {
-                                void toggleTake(snapTakeId);
+                        {(() => {
+                          const canRestoreTracks = Array.isArray(c.timeline_snapshot?.tracks);
+                          const canRestoreTake = Boolean(snapTakeId && takes.some((t) => t.id === snapTakeId));
+                          const canRestore = canRestoreTracks || canRestoreTake;
+                          return (
+                            <Tooltip
+                              title={canRestore ? 'Restore Snapshot' : 'Metadata Entry'}
+                              description={
+                                canRestore
+                                  ? 'Restore timeline, tracks, and mix state from this snapshot'
+                                  : 'This entry records metadata only and has no restorable audio snapshot'
                               }
-                            } else {
-                              toast.success(`Selected snapshot: ${c.message}`);
-                            }
-                          }}
-                        >
-                          RESTORE
-                        </Button>
+                            >
+                              <Button
+                                size="xs"
+                                variant={canRestore ? 'primary' : 'ghost'}
+                                data-guide="history.restore"
+                                disabled={!canRestore}
+                                onClick={(e: React.MouseEvent) => {
+                                  e.stopPropagation();
+                                  if (canRestoreTracks) {
+                                    useDawStore.getState().restoreSession([c], true);
+                                    toast.success(`Restored snapshot: ${c.message}`);
+                                  } else if (snapTakeId && canRestoreTake) {
+                                    const snapTake = takes.find((t) => t.id === snapTakeId);
+                                    const isBaseCommit = Boolean(
+                                      snapTake &&
+                                        (snapTake.task === 'text2music' ||
+                                          snapTake.task === 'merge' ||
+                                          (snapTake.provenance?.target === 'master' &&
+                                            !snapTake.provenance?.region &&
+                                            snapTake.editing_start == null)),
+                                    );
+                                    if (isBaseCommit) {
+                                      void useDawStore.getState().activateTake(snapTakeId, 'base');
+                                    } else {
+                                      void toggleTake(snapTakeId);
+                                    }
+                                    toast.success(`Restored take from snapshot: ${c.message}`);
+                                  }
+                                }}
+                              >
+                                {canRestore ? 'RESTORE' : 'LOG'}
+                              </Button>
+                            </Tooltip>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>
