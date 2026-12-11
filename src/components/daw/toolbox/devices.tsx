@@ -1904,135 +1904,6 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   );
 };
 
-const CustomDspEditor: React.FC<DeviceEditorProps> = ({
-  track,
-  device,
-  onUpdateDevice,
-  onUpdateParams,
-}) => {
-  const [language, setLanguage] = useState<DslLanguage>(
-    (strParam(device.params, 'language', 'script') as DslLanguage) || 'script',
-  );
-  const [source, setSource] = useState<string>(
-    device.source || DSL_TEMPLATES.warmTape.source,
-  );
-  const [status, setStatus] = useState<{ ok: boolean; text: string }>({
-    ok: true,
-    text: 'Ready to compile',
-  });
-
-  const parsedParams = useMemo(() => parseDslParams(source), [source]);
-
-  const handleCompile = () => {
-    try {
-      const compiled = compileCustomDsp(source, language);
-      const nextParams: Record<string, number | string | boolean> = {
-        ...device.params,
-        language,
-      };
-      const numericMap: Record<string, number> = {};
-      for (const spec of compiled.params) {
-        const cur = numParam(device.params, spec.name, spec.defaultValue);
-        nextParams[spec.name] = cur;
-        numericMap[spec.name] = cur;
-      }
-      onUpdateDevice({ source, params: nextParams, enabled: true, bypassed: false });
-      dspHost.attachExternalPlugin(track.id, device.id, {
-        format: language,
-        params: numericMap,
-      });
-      setStatus({
-        ok: true,
-        text: `Compiled ${language.toUpperCase()} (${compiled.params.length} params) · Watchdog OK`,
-      });
-      toast.success(`Custom ${language.toUpperCase()} DSP active`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Compile error';
-      setStatus({ ok: false, text: msg });
-      toast.error(msg);
-    }
-  };
-
-  return (
-    <div className="wb-dev-body wb-custom-dsp">
-      <div className="wb-dev-subbar">
-        <div className="wb-pill-strip">
-          {(['script', 'faust', 'cmajor'] as const).map((lang) => (
-            <button
-              key={lang}
-              type="button"
-              className={`wb-preset-pill ${language === lang ? 'active' : ''}`}
-              onClick={() => setLanguage(lang)}
-            >
-              {lang.toUpperCase()}
-            </button>
-          ))}
-          {Object.entries(DSL_TEMPLATES).map(([key, tpl]) => (
-            <button
-              key={key}
-              type="button"
-              className="wb-btn-xs"
-              onClick={() => {
-                setLanguage(tpl.language);
-                setSource(tpl.source);
-              }}
-            >
-              {tpl.name}
-            </button>
-          ))}
-        </div>
-        <button type="button" className="wb-btn-xs is-green" onClick={handleCompile}>
-          <Play size={10} /> COMPILE &amp; RUN
-        </button>
-      </div>
-
-      <div className="wb-dsl-split">
-        <textarea
-          className="wb-dsl-editor"
-          value={source}
-          onChange={(e) => setSource(e.target.value)}
-          spellCheck={false}
-          aria-label="Custom DSP code editor"
-        />
-        <div className="wb-dsl-params">
-          <div className="wb-dsl-param-head">
-            <Code2 size={11} />
-            <span>LIVE PARAMS</span>
-          </div>
-          {parsedParams.length > 0 ? (
-            parsedParams.slice(0, 4).map((p) => (
-              <ParamSlider
-                key={p.name}
-                label={p.name.toUpperCase()}
-                value={numParam(device.params, p.name, p.defaultValue)}
-                min={p.min}
-                max={p.max}
-                step={(p.max - p.min) / 100}
-                defaultValue={p.defaultValue}
-                color="#00ccff"
-                onChange={(val) => onUpdateParams({ [p.name]: val })}
-              />
-            ))
-          ) : (
-            <ParamSlider
-              label="MIX"
-              value={numParam(device.params, 'mix', 1)}
-              min={0}
-              max={1}
-              step={0.02}
-              defaultValue={1}
-              color="#00ccff"
-              format={(v) => `${Math.round(v * 100)}%`}
-              onChange={(val) => onUpdateParams({ mix: val })}
-            />
-          )}
-          <div className={`wb-dsl-status ${status.ok ? 'is-ok' : 'is-err'}`}>{status.text}</div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   const { track, device, midiLearnMode = false, onUpdateParams } = props;
   const tracks = useDawStore((s) => s.tracks);
@@ -3070,225 +2941,6 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   );
 };
 
-export const SplitFxDeck: React.FC<{ track: DAWTrack }> = ({ track }) => {
-  const addTrackDevice = useDawStore((s) => s.addTrackDevice);
-  const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
-  const updateTrackSculpt = useDawStore((s) => s.updateTrackSculpt);
-  const updateTrackBus = useDawStore((s) => s.updateTrackBus);
-  const pushHistory = useDawStore((s) => s.pushHistory);
-
-  const code = formatTrackBadgeCode(track);
-  const eqDev = (track.devices ?? []).find((d) => d.kind === 'eq');
-  const eqBands = useMemo(
-    () => (eqDev ? extractEq8Bands(eqDev.params) : EQ8_DEFAULTS.map((d) => ({
-      id: `b${d.idx}`,
-      label: String(d.idx),
-      type: d.type,
-      freq: d.freq,
-      gainDb: 0,
-      q: d.q,
-      enabled: true,
-    }))),
-    [eqDev],
-  );
-  const hpfHz = eqDev ? numParam(eqDev.params, 'hpfHz', track.bus?.hpfHz ?? 30) : (track.bus?.hpfHz ?? 30);
-  const sculpt = track.sculpt ?? DEFAULT_WAVE_SCULPT;
-
-  const ensureEqDevice = () => eqDev ?? addTrackDevice(track.id, 'eq');
-
-  const handleEqBandChange = (bandId: string, patch: Partial<EqBand>) => {
-    const dev = ensureEqDevice();
-    const idx = Number(bandId.replace('b', ''));
-    if (!idx) return;
-    const params: Record<string, number> = {};
-    if (patch.freq !== undefined) params[`b${idx}Freq`] = patch.freq;
-    if (patch.gainDb !== undefined) params[`b${idx}Gain`] = patch.gainDb;
-    if (patch.q !== undefined) params[`b${idx}Q`] = patch.q;
-    updateTrackDevice(track.id, dev.id, { enabled: true, bypassed: false, params });
-  };
-
-  const handleApplyAiryLead = () => {
-    const dev = ensureEqDevice();
-    const pr = EQ8_PRESETS.airyLead;
-    const params: Record<string, number> = { hpfHz: pr.hpfHz };
-    pr.gains.forEach((g, idx) => {
-      params[`b${idx + 1}Gain`] = g;
-    });
-    pushHistory();
-    updateTrackDevice(track.id, dev.id, { enabled: true, bypassed: false, preset: 'AIRY LEAD', params });
-    updateTrackBus(track.id, { hpfHz: pr.hpfHz });
-  };
-
-  const mudGain = eqBands[2]?.gainDb ?? 0;
-  const presGain = eqBands[5]?.gainDb ?? 0;
-  const airGain = eqBands[7]?.gainDb ?? 0;
-
-  const SPLIT_HPF_STEPS = [30, 65, 95, 130, 180] as const;
-
-  const cycleSplitHpf = () => {
-    const dev = ensureEqDevice();
-    const curIdx = SPLIT_HPF_STEPS.findIndex((hz) => hz >= hpfHz);
-    const nextHz = SPLIT_HPF_STEPS[(curIdx + 1) % SPLIT_HPF_STEPS.length];
-    pushHistory();
-    updateTrackDevice(track.id, dev.id, { enabled: true, bypassed: false, params: { hpfHz: nextHz } });
-    updateTrackBus(track.id, { hpfHz: nextHz });
-  };
-
-  const nudgeSplitBand = (bandId: string, curGain: number, delta: number) => {
-    const next = Math.max(-12, Math.min(12, Number((curGain + delta).toFixed(1))));
-    pushHistory();
-    handleEqBandChange(bandId, { gainDb: next });
-  };
-
-  return (
-    <div className="wb-split-fx-col">
-      {/* 8-Band EQ Card */}
-      <div className="wb-split-card is-eq">
-        <div className="wb-micro-title">
-          <span className="is-cyan">● 8-BAND EQ · {code}</span>
-          <div className="wb-micro-actions">
-            <button type="button" className="wb-btn-xs is-cyan" onClick={handleApplyAiryLead}>
-              {eqDev?.preset || 'AIRY LEAD'}
-            </button>
-            <button
-              type="button"
-              className={`wb-btn-xs ${eqDev && eqDev.enabled && !eqDev.bypassed ? 'is-green' : ''}`}
-              onClick={() => {
-                const dev = ensureEqDevice();
-                updateTrackDevice(track.id, dev.id, { bypassed: !dev.bypassed });
-              }}
-            >
-              {eqDev && !eqDev.bypassed ? 'ON' : 'BYP'}
-            </button>
-          </div>
-        </div>
-        <div className="wb-split-eq-canvas">
-          <SpectrumEqCanvas
-            bands={eqBands}
-            compact
-            bypassed={Boolean(eqDev?.bypassed)}
-            onDragStart={pushHistory}
-            onChangeBand={handleEqBandChange}
-          />
-        </div>
-        <div className="wb-eq8-chips">
-          <button
-            type="button"
-            className="wb-eq8-chip"
-            title="Click to cycle HPF cutoff"
-            onClick={cycleSplitHpf}
-          >
-            <span className="k">HPF</span>
-            <span className="v is-green">{Math.round(hpfHz)}Hz</span>
-          </button>
-          <button
-            type="button"
-            className="wb-eq8-chip"
-            title="Click +0.5 dB · Shift-click -0.5 dB · Double-click flat"
-            onClick={(e) => nudgeSplitBand('b3', mudGain, e.shiftKey ? -0.5 : 0.5)}
-            onDoubleClick={() => handleEqBandChange('b3', { gainDb: 0 })}
-          >
-            <span className="k">MUD</span>
-            <span className="v is-cyan">{mudGain > 0 ? `+${mudGain.toFixed(1)}` : mudGain.toFixed(1)}dB</span>
-          </button>
-          <button
-            type="button"
-            className="wb-eq8-chip"
-            title="Click +0.5 dB · Shift-click -0.5 dB · Double-click flat"
-            onClick={(e) => nudgeSplitBand('b6', presGain, e.shiftKey ? -0.5 : 0.5)}
-            onDoubleClick={() => handleEqBandChange('b6', { gainDb: 0 })}
-          >
-            <span className="k">PRES</span>
-            <span className="v is-amber">{presGain > 0 ? `+${presGain.toFixed(1)}` : presGain.toFixed(1)}dB</span>
-          </button>
-          <button
-            type="button"
-            className="wb-eq8-chip"
-            title="Click +0.5 dB · Shift-click -0.5 dB · Double-click flat"
-            onClick={(e) => nudgeSplitBand('b8', airGain, e.shiftKey ? -0.5 : 0.5)}
-            onDoubleClick={() => handleEqBandChange('b8', { gainDb: 0 })}
-          >
-            <span className="k">AIR</span>
-            <span className="v is-magenta">{airGain > 0 ? `+${airGain.toFixed(1)}` : airGain.toFixed(1)}dB</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Wave Sculpt Card */}
-      <div className="wb-split-card is-sculpt">
-        <div className="wb-micro-title">
-          <span className="is-green">● SCULPT · {code}</span>
-          <div className="wb-micro-actions">
-            {(['punch', 'crisp', 'warm'] as const).map((pid) => {
-              const pr = SCULPT_PRESETS.find((x) => x.id === pid)!;
-              const active =
-                Math.abs(sculpt.crest - pr.crest) < 0.03 &&
-                Math.abs(sculpt.texture - pr.texture) < 0.03;
-              return (
-                <button
-                  key={pid}
-                  type="button"
-                  className={`wb-preset-pill ${active ? 'active' : ''}`}
-                  onClick={() =>
-                    updateTrackSculpt(track.id, {
-                      ...createDefaultWaveSculpt(),
-                      crest: pr.crest,
-                      texture: pr.texture,
-                      drive: pr.drive,
-                    })
-                  }
-                >
-                  {pr.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <div className="wb-split-sculpt-row">
-          <div className="wb-sculpt-scope">
-            <SculptScope sculpt={sculpt} />
-          </div>
-          <div className="wb-split-sculpt-sliders">
-            <ParamSlider
-              label="CREST"
-              value={sculpt.crest}
-              min={-1}
-              max={1}
-              step={0.02}
-              defaultValue={0}
-              color="#00ff41"
-              format={(v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`}
-              onChange={(v) => updateTrackSculpt(track.id, { crest: v })}
-            />
-            <ParamSlider
-              label="TEXTR"
-              value={sculpt.texture}
-              min={-1}
-              max={1}
-              step={0.02}
-              defaultValue={0}
-              color="#00ccff"
-              format={(v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`}
-              onChange={(v) => updateTrackSculpt(track.id, { texture: v })}
-            />
-            <ParamSlider
-              label="DRIVE"
-              value={sculpt.drive}
-              min={0}
-              max={1}
-              step={0.02}
-              defaultValue={0}
-              color="#ffb700"
-              format={(v) => `+${Math.round(v * 100)}%`}
-              onChange={(v) => updateTrackSculpt(track.id, { drive: v })}
-            />
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 export const DEVICE_CATALOG: ReadonlyArray<{
   kind: DeviceKind;
   short: string;
@@ -3296,16 +2948,1054 @@ export const DEVICE_CATALOG: ReadonlyArray<{
   desc: string;
   accent?: boolean;
 }> = [
-  { kind: 'sculpt', short: 'WAV', name: 'Wave Sculpt', desc: 'Crest, texture, drive & fades' },
-  { kind: 'eq', short: 'EQ8', name: '8-Band EQ', desc: 'Interactive FFT parametric EQ' },
-  { kind: 'comp', short: 'CMP', name: 'Compressor', desc: 'VCA/FET/Opto + sidechain key' },
-  { kind: 'limiter', short: 'LIM', name: 'Limiter', desc: '4× true-peak mastering limiter' },
-  { kind: 'reverb', short: 'REV', name: 'Reverb', desc: 'FDN hall, shimmer & freeze' },
-  { kind: 'delay', short: 'DLY', name: 'Delay', desc: 'Tempo-synced stereo ping-pong' },
-  { kind: 'saturator', short: 'SAT', name: 'Saturator', desc: 'Tape, tube & fold harmonics' },
-  { kind: 'filter', short: 'FLT', name: 'Filter', desc: 'LPF, HPF, BPF & notch' },
-  { kind: 'pitch', short: 'PIT', name: 'Pitch', desc: 'Semitone, formant & stretch' },
-  { kind: 'modulator', short: 'MOD', name: 'Modulator', desc: 'Chorus, flanger, phaser, LFO' },
-  { kind: 'wclap', short: 'HUB', name: 'Plugins Hub', desc: 'Open WebCLAP plugin shelf', accent: true },
-  { kind: 'custom', short: 'DSP', name: 'Custom DSP', desc: 'Faust, Cmajor & script FX', accent: true },
-];
+    { kind: 'sculpt', short: 'WAV', name: 'Wave Sculpt', desc: 'Crest, drive & fades' },
+    { kind: 'eq', short: 'EQ8', name: '8-Band EQ', desc: 'M/S & dynamic 8-band' },
+    { kind: 'comp', short: 'CMP', name: 'Compressor', desc: 'VCA, FET, Serial & 3-Band' },
+    { kind: 'limiter', short: 'LIM', name: 'Limiter', desc: 'Clipper, Lift & true-peak' },
+    { kind: 'reverb', short: 'REV', name: 'Reverb', desc: 'Hall & Impulse space' },
+    { kind: 'delay', short: 'DLY', name: 'Delay', desc: 'Synced stereo echo' },
+    { kind: 'saturator', short: 'SAT', name: 'Saturator', desc: 'Tape, tube & diode' },
+    { kind: 'exciter', short: 'EXC', name: 'Exciter', desc: 'Harmonic air & guard' },
+    { kind: 'filter', short: 'FLT', name: 'Filter', desc: 'LPF, HPF & notch' },
+    { kind: 'pitch', short: 'PIT', name: 'Pitch', desc: 'Vocal Tune & time' },
+    { kind: 'modulator', short: 'MOD', name: 'Modulator', desc: 'Chorus, phaser & LFO' },
+  ];
+
+// ============================================================================
+// PHASE 3: CROSS-TRACK ERB MASKING EQ & MULTI-TRACK INSTANCE LIST
+// ============================================================================
+
+export interface MaskingEqViewProps {
+  trackId?: string;
+  mobile?: boolean;
+  onCarveApplied?: () => void;
+}
+
+function evalBandGainDb(band: EqBand, freqHz: number): number {
+  if (!band.enabled) return 0;
+  const f0 = Math.max(20, Math.min(20000, band.freq));
+  const q = Math.max(0.25, Math.min(18, band.q));
+  const oct = Math.log2(Math.max(10, freqHz) / f0);
+  if (band.type === 'lowshelf') {
+    const slope = 1 / (1 + Math.exp(oct * (1.8 + q * 0.7)));
+    return band.gainDb * slope;
+  }
+  if (band.type === 'highshelf') {
+    const slope = 1 / (1 + Math.exp(-oct * (1.8 + q * 0.7)));
+    return band.gainDb * slope;
+  }
+  if (band.type === 'highpass') {
+    return oct < 0 ? Math.max(-24, oct * 12) : 0;
+  }
+  if (band.type === 'lowpass') {
+    return oct > 0 ? Math.max(-24, -oct * 12) : 0;
+  }
+  if (band.type === 'notch') {
+    const bw = Math.max(0.15, 0.65 / q);
+    return -18 * Math.exp(-0.5 * (oct / bw) * (oct / bw));
+  }
+  if (band.type === 'bandpass') {
+    const bw = Math.max(0.25, 1.1 / q);
+    return Math.max(-18, -12 * (1 - Math.exp(-0.5 * (oct / bw) * (oct / bw))));
+  }
+  const bw = Math.max(0.18, 1.1 / q);
+  return band.gainDb * Math.exp(-0.5 * (oct / bw) * (oct / bw));
+}
+
+function computeMaskingCollisions(
+  targetTrackId: string,
+  maskerTrackId: string | null,
+  maskerTrackName: string | undefined,
+  erbMap: Record<string, Float32Array>,
+): MaskingCollision[] {
+  if (!maskerTrackId || maskerTrackId === targetTrackId) return [];
+  const targetErb = erbMap[targetTrackId];
+  const maskerErb = erbMap[maskerTrackId];
+  if (!targetErb || !maskerErb) return [];
+
+  const len = Math.min(ERB_CENTER_HZ.length, targetErb.length, maskerErb.length);
+  const out: MaskingCollision[] = [];
+  for (let i = 0; i < len; i++) {
+    const tDb = targetErb[i];
+    const mDb = maskerErb[i];
+    if (!Number.isFinite(tDb) || !Number.isFinite(mDb)) continue;
+    if (tDb <= -48 || mDb <= -48) continue;
+    const diff = Math.abs(tDb - mDb);
+    if (diff >= 12) continue;
+    const overlapDb = Math.min(tDb, mDb) + 48;
+    const severity = Math.max(0, Math.min(1, (overlapDb / 36) * (1 - diff / 14)));
+    if (severity < 0.14) continue;
+    const suggestedCutDb = -Number(Math.max(1.5, Math.min(5.0, 1.5 + severity * 3.5)).toFixed(1));
+    const suggestedQ = Number(Math.max(1.4, Math.min(3.2, 1.4 + severity * 1.8)).toFixed(1));
+    out.push({
+      bandIndex: i,
+      centerHz: ERB_CENTER_HZ[i],
+      targetTrackId,
+      maskerTrackId,
+      maskerTrackName,
+      targetDb: tDb,
+      maskerDb: mDb,
+      overlapDb,
+      severity,
+      suggestedCutDb,
+      suggestedQ,
+    });
+  }
+  out.sort((a, b) => b.severity - a.severity);
+  return out;
+}
+
+interface MaskingEqCanvasProps {
+  activeTrackId: string;
+  refTrackId: string | null;
+  refCode: string;
+  bands: readonly EqBand[];
+  bypassed: boolean;
+  activeBandId: string;
+  collisions: readonly MaskingCollision[];
+  onSelectBand: (bandId: string) => void;
+  onDragStart: () => void;
+  onChangeBand: (bandId: string, patch: Partial<EqBand>) => void;
+}
+
+const MaskingEqCanvas: React.FC<MaskingEqCanvasProps> = ({
+  activeTrackId,
+  refTrackId,
+  refCode,
+  bands,
+  bypassed,
+  activeBandId,
+  collisions,
+  onSelectBand,
+  onDragStart,
+  onChangeBand,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragBandRef = useRef<string | null>(null);
+  const bandsRef = useRef(bands);
+  bandsRef.current = bands;
+  const collisionsRef = useRef(collisions);
+  collisionsRef.current = collisions;
+
+  const draw = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+    const w = Math.max(160, canvas.clientWidth || 320);
+    const h = Math.max(36, canvas.clientHeight || 132);
+    const bw = Math.round(w * dpr);
+    const bh = Math.round(h * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+
+    const compactH = h < 66;
+    const padL = 24;
+    const padR = 8;
+    const padT = compactH ? 5 : 8;
+    const padB = compactH ? 12 : 16;
+    const plotW = Math.max(40, w - padL - padR);
+    const plotH = Math.max(18, h - padT - padB);
+    const freqToX = (hz: number) => padL + hzToLogNorm(hz, 20, 20000) * plotW;
+    const dbToY = (db: number) => padT + ((12 - Math.max(-12, Math.min(12, db))) / 24) * plotH;
+    const erbDbToY = (db: number) => {
+      const clamped = Math.max(-84, Math.min(0, db));
+      return padT + ((0 - clamped) / 84) * plotH;
+    };
+
+    const pal = readPluginPalette();
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = pal.surface0;
+    ctx.fillRect(0, 0, w, h);
+
+    // Frequency & dB grid
+    ctx.strokeStyle = colorAlpha(pal.ink, 0.07);
+    ctx.lineWidth = 1;
+    ctx.font = '600 9px monospace';
+    ctx.fillStyle = colorAlpha(pal.inkSec, 0.65);
+    for (const hz of [50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000]) {
+      const x = freqToX(hz);
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + plotH);
+      ctx.stroke();
+      const lbl = hz >= 1000 ? `${hz / 1000}k` : String(hz);
+      ctx.fillText(lbl, x - 8, h - 4);
+    }
+    for (const db of [-12, -6, 0, 6, 12]) {
+      const y = dbToY(db);
+      ctx.strokeStyle = db === 0 ? colorAlpha(pal.ink, 0.18) : colorAlpha(pal.ink, 0.06);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+      if (db === 12 || db === 0 || db === -12) {
+        ctx.fillText(`${db > 0 ? '+' : ''}${db}`, 2, y + 3);
+      }
+    }
+
+    // Live 32-band ERB spectrum curves (Active + Reference Masker)
+    const erbMap = dspHost.getAllTrackErbMasking();
+    const activeErb = erbMap[activeTrackId];
+    const refErb = refTrackId ? erbMap[refTrackId] : undefined;
+
+    if (activeErb && activeErb.length >= ERB_CENTER_HZ.length) {
+      ctx.beginPath();
+      ctx.moveTo(freqToX(ERB_CENTER_HZ[0]), padT + plotH);
+      for (let i = 0; i < ERB_CENTER_HZ.length; i++) {
+        ctx.lineTo(freqToX(ERB_CENTER_HZ[i]), erbDbToY(activeErb[i]));
+      }
+      ctx.lineTo(freqToX(ERB_CENTER_HZ[ERB_CENTER_HZ.length - 1]), padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = colorAlpha(pal.accent, 0.14);
+      ctx.fill();
+      ctx.strokeStyle = colorAlpha(pal.accent, 0.55);
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+
+    if (refErb && refErb.length >= ERB_CENTER_HZ.length) {
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      for (let i = 0; i < ERB_CENTER_HZ.length; i++) {
+        const x = freqToX(ERB_CENTER_HZ[i]);
+        const y = erbDbToY(refErb[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = colorAlpha(pal.secondary, 0.78);
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Amber collision zones from ERB masking overlap
+    const curCollisions = collisionsRef.current;
+    for (const c of curCollisions.slice(0, 4)) {
+      const cx = freqToX(c.centerHz);
+      const bandW = Math.max(14, (plotW / 32) * 1.9);
+      const grad = ctx.createLinearGradient(cx - bandW, 0, cx + bandW, 0);
+      const alpha = Math.max(0.12, Math.min(0.42, c.severity * 0.45));
+      grad.addColorStop(0, colorAlpha(pal.amber, 0));
+      grad.addColorStop(0.5, colorAlpha(pal.amber, alpha));
+      grad.addColorStop(1, colorAlpha(pal.amber, 0));
+      ctx.fillStyle = grad;
+      ctx.fillRect(cx - bandW, padT, bandW * 2, plotH);
+    }
+
+    // Top collision peak callout badge
+    if (curCollisions.length > 0) {
+      const top = curCollisions[0];
+      const cx = Math.max(padL + 46, Math.min(padL + plotW - 64, freqToX(top.centerHz)));
+      const label = `MASK ${refCode} · ${formatFreqHz(top.centerHz)} (${top.suggestedCutDb.toFixed(1)}dB)`;
+      ctx.font = '700 9px monospace';
+      const tw = ctx.measureText(label).width + 10;
+      const bx = Math.max(padL + 2, Math.min(padL + plotW - tw - 2, cx - tw / 2));
+      ctx.fillStyle = colorAlpha(pal.amber, 0.18);
+      ctx.strokeStyle = colorAlpha(pal.amber, 0.85);
+      ctx.lineWidth = 1;
+      ctx.fillRect(bx, padT + 2, tw, 15);
+      ctx.strokeRect(bx, padT + 2, tw, 15);
+      ctx.fillStyle = pal.amber;
+      ctx.fillText(label, bx + 5, padT + 12);
+    }
+
+    // Composite 8-band EQ transfer curve
+    const curBands = bandsRef.current;
+    ctx.beginPath();
+    for (let px = 0; px <= plotW; px += 2) {
+      const hz = logNormToHz(px / plotW, 20, 20000);
+      let sumDb = 0;
+      if (!bypassed) {
+        for (const b of curBands) sumDb += evalBandGainDb(b, hz);
+      }
+      const x = padL + px;
+      const y = dbToY(sumDb);
+      if (px === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = bypassed ? colorAlpha(pal.inkSec, 0.35) : pal.mint;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Draggable 8 band nodes (crisp single digit 1..8 inside circle, matching Screen 02)
+    curBands.forEach((b, idx) => {
+      const nx = freqToX(b.freq);
+      const ny = dbToY(b.enabled ? b.gainDb : 0);
+      const isActive = b.id === activeBandId;
+      if (b.enabled && b.dynamic && Math.abs(b.dynamic) > 0.1) {
+        const dynY = dbToY(b.gainDb + b.dynamic);
+        ctx.strokeStyle = colorAlpha(pal.amber, 0.85);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(nx, ny);
+        ctx.lineTo(nx, dynY);
+        ctx.stroke();
+      }
+      const nodeR = compactH ? (isActive ? 6.5 : 5.5) : isActive ? 8 : 6.5;
+      ctx.beginPath();
+      ctx.arc(nx, ny, nodeR, 0, Math.PI * 2);
+      ctx.fillStyle = !b.enabled
+        ? colorAlpha(pal.inkMuted, 0.45)
+        : isActive
+          ? pal.mint
+          : pal.accent;
+      ctx.fill();
+      if (isActive) {
+        ctx.strokeStyle = pal.ink;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      ctx.fillStyle = pal.surface0;
+      ctx.font = compactH ? '800 8px monospace' : '800 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(idx + 1), nx, ny + 0.5);
+    });
+    ctx.restore();
+  }, [activeTrackId, refTrackId, refCode, bypassed, activeBandId]);
+
+  useEffect(() => {
+    draw();
+    let lastTs = 0;
+    const unsub = dspHost.subscribeTelemetry(() => {
+      const now = performance.now();
+      if (now - lastTs < 66) return;
+      lastTs = now;
+      draw();
+    });
+    let ro: ResizeObserver | null = null;
+    if (canvasRef.current && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => draw());
+      ro.observe(canvasRef.current);
+    }
+    return () => {
+      unsub();
+      ro?.disconnect();
+    };
+  }, [draw]);
+
+  const mapPointerToBand = (clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const compactH = rect.height < 66;
+    const padL = 24;
+    const padR = 8;
+    const padT = compactH ? 5 : 8;
+    const padB = compactH ? 12 : 16;
+    const plotW = Math.max(40, rect.width - padL - padR);
+    const plotH = Math.max(18, rect.height - padT - padB);
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    const normX = Math.max(0, Math.min(1, (x - padL) / plotW));
+    const normY = Math.max(0, Math.min(1, (y - padT) / plotH));
+    const freq = Math.max(20, Math.min(18000, logNormToHz(normX, 20, 20000)));
+    const gainDb = Number((12 - normY * 24).toFixed(1));
+    return { x, y, freq, gainDb, padL, plotW, padT, plotH };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const pt = mapPointerToBand(e.clientX, e.clientY);
+    if (!pt) return;
+    let bestId = activeBandId;
+    let bestDist = Infinity;
+    for (const b of bands) {
+      const bx = pt.padL + hzToLogNorm(b.freq, 20, 20000) * pt.plotW;
+      const by = pt.padT + ((12 - (b.enabled ? b.gainDb : 0)) / 24) * pt.plotH;
+      const d = Math.hypot(pt.x - bx, pt.y - by);
+      if (d < bestDist) {
+        bestDist = d;
+        bestId = b.id;
+      }
+    }
+    dragBandRef.current = bestId;
+    onSelectBand(bestId);
+    onDragStart();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    if (bestDist > 26) {
+      onChangeBand(bestId, { freq: pt.freq, gainDb: pt.gainDb, enabled: true });
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const id = dragBandRef.current;
+    if (!id) return;
+    const pt = mapPointerToBand(e.clientX, e.clientY);
+    if (!pt) return;
+    onChangeBand(id, { freq: pt.freq, gainDb: pt.gainDb, enabled: true });
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragBandRef.current) {
+      dragBandRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    const b = bands.find((item) => item.id === activeBandId);
+    if (!b) return;
+    const nextQ = Number(Math.max(0.3, Math.min(12, b.q + (e.deltaY < 0 ? 0.25 : -0.25))).toFixed(2));
+    onChangeBand(b.id, { q: nextQ });
+  };
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="wb-device-scope-canvas"
+      aria-label="Interactive cross-track masking analyzer and 8-band EQ curve"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onWheel={handleWheel}
+    />
+  );
+};
+
+export const MaskingEqView: React.FC<MaskingEqViewProps> = ({
+  trackId,
+  mobile = false,
+  onCarveApplied,
+}) => {
+  const tracks = useDawStore((s) => s.tracks);
+  const storeSelectedId = useDawStore((s) => s.selectedTrackId);
+  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
+  const addTrackDevice = useDawStore((s) => s.addTrackDevice);
+  const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
+  const updateTrackBus = useDawStore((s) => s.updateTrackBus);
+  const pushHistory = useDawStore((s) => s.pushHistory);
+
+  const activeTrackId = trackId || storeSelectedId || tracks[0]?.id || 'master';
+  const activeTrack = useMemo(
+    () => tracks.find((t) => t.id === activeTrackId) ?? tracks[0] ?? null,
+    [tracks, activeTrackId],
+  );
+  const isMasterTarget = !activeTrack || activeTrack.id === 'master';
+
+  const [refTrackId, setRefTrackId] = useState<string | 'off' | null>(null);
+  const [selectedBandId, setSelectedBandId] = useState<string>('pres');
+  const [instPage, setInstPage] = useState(0);
+  const [collisions, setCollisions] = useState<MaskingCollision[]>([]);
+
+  // Tri-state reference masker: 'off' stays off, explicit ID stays pinned, null auto-picks first non-master track
+  const effectiveRefTrackId = useMemo(() => {
+    if (refTrackId === 'off') return null;
+    if (refTrackId && refTrackId !== activeTrackId && tracks.some((t) => t.id === refTrackId)) {
+      return refTrackId;
+    }
+    const candidate = tracks.find((t) => t.id !== activeTrackId && t.id !== 'master');
+    return candidate?.id ?? null;
+  }, [refTrackId, activeTrackId, tracks]);
+
+  const refTrack = useMemo(
+    () => (effectiveRefTrackId ? tracks.find((t) => t.id === effectiveRefTrackId) ?? null : null),
+    [effectiveRefTrackId, tracks],
+  );
+
+  // Sample 32-band ERB masking collisions at ~15 Hz
+  useEffect(() => {
+    let lastTs = 0;
+    const sync = () => {
+      const erbMap = dspHost.getAllTrackErbMasking();
+      const next = computeMaskingCollisions(
+        activeTrackId,
+        effectiveRefTrackId,
+        refTrack?.name,
+        erbMap,
+      );
+      setCollisions((prev) => {
+        if (
+          prev.length === next.length &&
+          (next.length === 0 ||
+            (prev[0]?.bandIndex === next[0]?.bandIndex &&
+              Math.abs((prev[0]?.severity ?? 0) - (next[0]?.severity ?? 0)) < 0.04))
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    sync();
+    return dspHost.subscribeTelemetry(() => {
+      const now = performance.now();
+      if (now - lastTs < 66) return;
+      lastTs = now;
+      sync();
+    });
+  }, [activeTrackId, effectiveRefTrackId, refTrack?.name]);
+
+  const eqDevice = useMemo(() => {
+    if (!activeTrack) return null;
+    if (isMasterTarget) return getMasterEqDevice(activeTrack) ?? null;
+    return activeTrack.devices?.find((d) => d.kind === 'eq') ?? null;
+  }, [isMasterTarget, activeTrack]);
+
+  const bands: EqBand[] = useMemo(() => {
+    if (eqDevice) {
+      const p = eqDevice.params;
+      return extractEq8Bands(p).map((b, idx) => ({
+        ...b,
+        id: isMasterTarget ? EQ8_DEFAULTS[idx].id : b.id,
+        label: isMasterTarget ? EQ8_DEFAULTS[idx].label : b.label,
+        mode: strParam(p, `b${idx + 1}Mode`, 'stereo').toLowerCase() as EqBand['mode'],
+        dynamic: numParam(p, `b${idx + 1}DynRange`, 0),
+        dynThreshold: numParam(p, `b${idx + 1}DynThreshold`, -18),
+        dynSidechain: boolParam(p, `b${idx + 1}DynSidechain`, false),
+      }));
+    }
+    return EQ8_DEFAULTS.map((d) => ({
+      id: isMasterTarget ? d.id : `b${d.idx}`,
+      label: isMasterTarget ? d.label : String(d.idx),
+      type: d.type,
+      freq: d.freq,
+      gainDb: 0,
+      q: d.q,
+      enabled: true,
+      mode: 'stereo',
+      dynamic: 0,
+      dynThreshold: -18,
+      dynSidechain: false,
+    }));
+  }, [isMasterTarget, eqDevice]);
+
+  const activeBand = bands.find((b) => b.id === selectedBandId) ?? bands[4] ?? bands[0];
+  const bandIndex = Math.max(0, bands.findIndex((b) => b.id === activeBand.id));
+  const bandNum = bandIndex + 1;
+  const linearPhase = eqDevice ? boolParam(eqDevice.params, 'linearPhase', false) : false;
+  const bypassed = eqDevice ? !eqDevice.enabled || Boolean(eqDevice.bypassed) : false;
+
+  const ensureEqDevice = useCallback((): Device | null => {
+    if (!activeTrack) return null;
+    if (isMasterTarget) {
+      const ensured = ensureMasterChainDevices(useDawStore.getState().tracks);
+      if (ensured.changed) {
+        useDawStore.setState((s) => ({
+          tracks: s.tracks.map((t) => (t.id === 'master' ? { ...t, devices: ensured.devices } : t)),
+        }));
+        dawEngine.updateTrackDevices('master', ensured.devices);
+      }
+      return ensured.eq;
+    }
+    if (eqDevice) return eqDevice;
+    return addTrackDevice(activeTrack.id, 'eq');
+  }, [isMasterTarget, activeTrack, eqDevice, addTrackDevice]);
+
+  const applyBandPatch = useCallback(
+    (targetBandId: string, patch: Partial<EqBand>) => {
+      if (!activeTrack) return;
+      const dev = ensureEqDevice();
+      if (!dev) return;
+      const idx = parseBandIndex(targetBandId, bandNum);
+      const update: Record<string, number | string | boolean> = {
+        ...buildEqTypePatch(dev.params),
+      };
+      if (patch.freq !== undefined) update[`b${idx}Freq`] = patch.freq;
+      if (patch.gainDb !== undefined) update[`b${idx}Gain`] = patch.gainDb;
+      if (patch.q !== undefined) update[`b${idx}Q`] = patch.q;
+      if (patch.type !== undefined) update[`b${idx}Type`] = patch.type;
+      if (patch.enabled !== undefined) update[`b${idx}Enabled`] = patch.enabled;
+      if (patch.mode !== undefined) update[`b${idx}Mode`] = patch.mode;
+      if (patch.dynamic !== undefined) {
+        update[`b${idx}DynRange`] = patch.dynamic;
+      }
+      if (patch.dynThreshold !== undefined) {
+        update[`b${idx}DynThreshold`] = patch.dynThreshold;
+      }
+      if (patch.dynSidechain !== undefined) update[`b${idx}DynSidechain`] = patch.dynSidechain;
+      updateTrackDevice(activeTrack.id, dev.id, {
+        enabled: true,
+        bypassed: false,
+        params: { ...dev.params, ...update },
+      });
+    },
+    [activeTrack, ensureEqDevice, bandNum, updateTrackDevice],
+  );
+
+  const topCollision = collisions[0] ?? null;
+
+  const handleDynamicCarve = () => {
+    if (!refTrack && !topCollision) return;
+    pushHistory();
+    const targetHz = topCollision ? topCollision.centerHz : activeBand.freq;
+    const cutDb = topCollision ? topCollision.suggestedCutDb : -3.0;
+    const q = topCollision ? topCollision.suggestedQ : 2.2;
+
+    // Pick closest inner peaking band (2..7) so shelf bands stay intact
+    let bestIdx = 4;
+    let bestDiff = Infinity;
+    for (let i = 1; i < Math.min(7, bands.length); i++) {
+      const diff = Math.abs(Math.log2(Math.max(20, bands[i].freq) / Math.max(20, targetHz)));
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    const targetBand = bands[bestIdx] ?? activeBand;
+    const targetBandId = targetBand.id;
+
+    applyBandPatch(targetBandId, {
+      enabled: true,
+      type: 'peaking',
+      freq: Math.round(targetHz),
+      gainDb: cutDb,
+      q,
+      dynamic: cutDb,
+      dynThreshold: -22,
+      dynSidechain: Boolean(refTrack && !isMasterTarget),
+    });
+
+    if (!isMasterTarget && activeTrack && refTrack && refTrack.id !== 'master') {
+      updateTrackBus(activeTrack.id, { sidechainSource: refTrack.id });
+    }
+    setSelectedBandId(targetBandId);
+    const refLabel = refTrack ? formatTrackBadgeCode(refTrack) : 'REF';
+    toast.success(
+      `Dynamic carve ${cutDb.toFixed(1)} dB @ ${formatFreqHz(targetHz)} (SC: ${refLabel})`,
+    );
+    onCarveApplied?.();
+  };
+
+  // Multi-track EQ instance sidebar pagination (max 4 rows per page -> 0px internal scroll)
+  const instPerPage = 4;
+  const instPageCount = Math.max(1, Math.ceil(tracks.length / instPerPage));
+  const safeInstPage = Math.max(0, Math.min(instPage, instPageCount - 1));
+  const visibleTracks = tracks.slice(safeInstPage * instPerPage, (safeInstPage + 1) * instPerPage);
+
+  const activeTrackLabel = isMasterTarget ? 'MASTER' : activeTrack?.name.toUpperCase() ?? 'TRACK';
+  const refCode = refTrack ? formatTrackBadgeCode(refTrack) : 'NONE';
+  const activeBadge = activeTrack
+    ? formatTrackBadgeCode(activeTrack)
+    : tracks[0]
+      ? formatTrackBadgeCode(tracks[0])
+      : 'TRK';
+  const carveLabel = topCollision
+    ? `+ Carve ${activeBadge} ${topCollision.suggestedCutDb.toFixed(1)}dB`
+    : refTrack
+      ? `+ Carve vs ${refCode}`
+      : 'Select REF Track';
+
+  const bandMode = activeBand.mode ?? 'stereo';
+  const dynRange = activeBand.dynamic ?? 0;
+  const dynSc = Boolean(activeBand.dynSidechain);
+
+  return (
+    <div
+      data-guide="fx.masking-eq"
+      className={`wb-mask-eq-shell ${mobile ? 'is-mobile' : ''}`}
+    >
+      {!mobile && (
+        <aside className="wb-mask-eq-sidebar" aria-label="EQ tracks">
+          <div className="wb-mask-eq-hdr">
+            <span className="wb-muted-tag">TRACKS</span>
+            {instPageCount > 1 && (
+              <div className="wb-chain-pager">
+                <button
+                  type="button"
+                  className="wb-chain-page-btn"
+                  disabled={safeInstPage <= 0}
+                  aria-label="Previous tracks"
+                  onClick={() => setInstPage((p) => Math.max(0, p - 1))}
+                >
+                  <ChevronLeft size={10} />
+                </button>
+                <span className="wb-pager-txt">
+                  {safeInstPage + 1}/{instPageCount}
+                </span>
+                <button
+                  type="button"
+                  className="wb-chain-page-btn"
+                  disabled={safeInstPage >= instPageCount - 1}
+                  aria-label="Next tracks"
+                  onClick={() => setInstPage((p) => Math.min(instPageCount - 1, p + 1))}
+                >
+                  <ChevronRight size={10} />
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="wb-mask-eq-inst-list">
+            {visibleTracks.map((t) => {
+              const isAct = t.id === activeTrackId;
+              const isRef = t.id === effectiveRefTrackId;
+              const tEq = t.id === 'master' ? getMasterEqDevice(t) : t.devices?.find((d) => d.kind === 'eq');
+              const activeCount = tEq
+                ? extractEq8Bands(tEq.params).filter((b) => Math.abs(b.gainDb) > 0.05).length
+                : 0;
+              return (
+                <div
+                  key={t.id}
+                  className={`wb-mask-eq-inst-row ${isAct ? 'is-active' : ''} ${isRef ? 'is-ref' : ''}`}
+                >
+                  <button
+                    type="button"
+                    className="wb-mask-eq-inst-btn"
+                    onClick={() => setSelectedTrackId(t.id)}
+                  >
+                    <span className="wb-mask-eq-inst-code">{formatTrackBadgeCode(t)}</span>
+                    <span className="wb-mask-eq-inst-name">{t.id === 'master' ? 'Master' : t.name}</span>
+                  </button>
+                  <span className="wb-mask-eq-inst-badge">
+                    {activeCount > 0 ? `${activeCount}B` : '8B'}
+                  </span>
+                  {!isAct && t.id !== 'master' && (
+                    <Tooltip
+                      title={isRef ? 'Reference Masker Active' : `Compare ${t.name} Masking`}
+                      description="Overlay this track's 32-band ERB spectrum to inspect collisions"
+                    >
+                      <button
+                        type="button"
+                        className={`wb-preset-pill ${isRef ? 'active' : ''}`}
+                        aria-pressed={isRef}
+                        onClick={() => setRefTrackId(isRef ? 'off' : t.id)}
+                      >
+                        REF
+                      </button>
+                    </Tooltip>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <Tooltip
+            title="1-Click Dynamic Carve"
+            description="Apply a dynamic sidechained EQ cut at the strongest spectral collision"
+          >
+            <button
+              type="button"
+              className="wb-mask-eq-carve-btn"
+              disabled={!refTrack && !topCollision}
+              onClick={handleDynamicCarve}
+            >
+              {carveLabel}
+            </button>
+          </Tooltip>
+        </aside>
+      )}
+
+      <div className="wb-mask-eq-main">
+        {mobile ? (
+          <div className="wb-mask-eq-hdr is-mobile">
+            <select
+              className="wb-mini-select wb-mask-eq-m-select"
+              aria-label="Active EQ band"
+              value={activeBand.id}
+              onChange={(e) => setSelectedBandId(e.target.value)}
+            >
+              {bands.map((b, idx) => {
+                const trimmed = (b.label || '').trim();
+                const name = isAllDigits(trimmed)
+                  ? `B${trimmed}`
+                  : trimmed || `B${idx + 1}`;
+                return (
+                  <option key={b.id} value={b.id}>
+                    {idx + 1} · {name}
+                  </option>
+                );
+              })}
+            </select>
+            {tracks.length > 1 && (
+              <select
+                className="wb-mini-select wb-mask-eq-m-select"
+                aria-label="Reference masker track"
+                value={effectiveRefTrackId ?? ''}
+                onChange={(e) => setRefTrackId(e.target.value ? e.target.value : 'off')}
+              >
+                <option value="">REF: OFF</option>
+                {tracks
+                  .filter((t) => t.id !== activeTrackId && t.id !== 'master')
+                  .map((t) => (
+                    <option key={t.id} value={t.id}>
+                      REF: {formatTrackBadgeCode(t)}
+                    </option>
+                  ))}
+              </select>
+            )}
+            <button
+              type="button"
+              className={`wb-btn-xs ${activeBand.enabled ? 'is-green' : ''}`}
+              aria-pressed={activeBand.enabled}
+              onClick={() => applyBandPatch(activeBand.id, { enabled: !activeBand.enabled })}
+            >
+              {activeBand.enabled ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              className="wb-mask-eq-carve-btn wb-mask-eq-carve-inline"
+              disabled={!refTrack && !topCollision}
+              onClick={handleDynamicCarve}
+            >
+              {topCollision ? `CARVE ${topCollision.suggestedCutDb.toFixed(0)}dB` : 'CARVE'}
+            </button>
+          </div>
+        ) : (
+          <div className="wb-mask-eq-hdr">
+            <div className="wb-pill-strip">
+              <span className="wb-muted-tag">
+                {activeTrackLabel} · 8-BAND DYN M/S
+              </span>
+              {topCollision ? (
+                <span className="wb-mask-eq-collision-chip">
+                  MASK: {refCode} · {formatFreqHz(topCollision.centerHz)} ({topCollision.suggestedCutDb.toFixed(1)}dB)
+                </span>
+              ) : refTrack ? (
+                <span className="wb-muted-tag">REF: {refCode} · CLEAR</span>
+              ) : null}
+            </div>
+
+            <div className="wb-pill-strip">
+              <button
+                type="button"
+                className={`wb-btn-xs ${linearPhase ? 'is-green' : ''}`}
+                aria-pressed={linearPhase}
+                onClick={() => {
+                  const dev = ensureEqDevice();
+                  if (!dev || !activeTrack) return;
+                  updateTrackDevice(activeTrack.id, dev.id, {
+                    enabled: true,
+                    bypassed: false,
+                    params: { ...dev.params, linearPhase: !linearPhase },
+                  });
+                }}
+              >
+                LIN-PH
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="wb-mask-eq-graph-wrap">
+          <MaskingEqCanvas
+            activeTrackId={activeTrackId}
+            refTrackId={effectiveRefTrackId}
+            refCode={refCode}
+            bands={bands}
+            bypassed={bypassed}
+            activeBandId={activeBand.id}
+            collisions={collisions}
+            onSelectBand={(id) => setSelectedBandId(id)}
+            onDragStart={pushHistory}
+            onChangeBand={applyBandPatch}
+          />
+        </div>
+
+        {mobile ? (
+          <div className="wb-mask-eq-band-bar is-mobile">
+            <div className="wb-mobile-eq-card" style={{ '--band-color': 'var(--accent)' } as React.CSSProperties}>
+              <div className="wb-mobile-eq-head">
+                <span className="wb-mobile-eq-lbl">FREQ</span>
+                <span className="wb-mobile-eq-val">{formatFreqHz(activeBand.freq)}</span>
+              </div>
+              <div className="wb-color-slider is-slim">
+                <div
+                  className="wb-color-slider-fill"
+                  style={{ width: `${Math.round(hzToLogNorm(activeBand.freq, 20, 18000) * 100)}%` }}
+                />
+                <input
+                  type="range"
+                  aria-label={`Band ${bandNum} frequency`}
+                  min={0}
+                  max={1000}
+                  step={1}
+                  value={Math.round(hzToLogNorm(activeBand.freq, 20, 18000) * 1000)}
+                  onChange={(e) =>
+                    applyBandPatch(activeBand.id, {
+                      freq: logNormToHz(Number(e.target.value) / 1000, 20, 18000),
+                    })
+                  }
+                />
+              </div>
+            </div>
+            <div className="wb-mobile-eq-card" style={{ '--band-color': 'var(--primary)' } as React.CSSProperties}>
+              <div className="wb-mobile-eq-head">
+                <span className="wb-mobile-eq-lbl">GAIN</span>
+                <span className="wb-mobile-eq-val">
+                  {activeBand.gainDb >= 0 ? '+' : ''}
+                  {activeBand.gainDb.toFixed(1)}
+                </span>
+              </div>
+              <div className="wb-color-slider is-slim">
+                <div
+                  className="wb-color-slider-fill"
+                  style={{ width: `${Math.max(0, Math.min(100, ((activeBand.gainDb + 12) / 24) * 100))}%` }}
+                />
+                <input
+                  type="range"
+                  aria-label={`Band ${bandNum} gain`}
+                  min={-12}
+                  max={12}
+                  step={0.1}
+                  value={activeBand.gainDb}
+                  onChange={(e) =>
+                    applyBandPatch(activeBand.id, { gainDb: Number(e.target.value) })
+                  }
+                />
+              </div>
+            </div>
+            <div className="wb-mobile-eq-card" style={{ '--band-color': 'var(--amber)' } as React.CSSProperties}>
+              <div className="wb-mobile-eq-head">
+                <span className="wb-mobile-eq-lbl">Q</span>
+                <span className="wb-mobile-eq-val">{activeBand.q.toFixed(1)}</span>
+              </div>
+              <div className="wb-color-slider is-slim">
+                <div
+                  className="wb-color-slider-fill"
+                  style={{ width: `${Math.max(0, Math.min(100, ((activeBand.q - 0.3) / 11.7) * 100))}%` }}
+                />
+                <input
+                  type="range"
+                  aria-label={`Band ${bandNum} Q`}
+                  min={0.3}
+                  max={12}
+                  step={0.1}
+                  value={activeBand.q}
+                  onChange={(e) => applyBandPatch(activeBand.id, { q: Number(e.target.value) })}
+                />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="wb-mask-eq-band-bar">
+            <div className="wb-pill-strip" role="group" aria-label="EQ bands">
+              {bands.map((b, idx) => {
+                const trimmed = (b.label || '').trim();
+                const pillLabel = isAllDigits(trimmed)
+                  ? `B${trimmed}`
+                  : trimmed || `B${idx + 1}`;
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    className={`wb-preset-pill ${b.id === activeBand.id ? 'active' : ''}`}
+                    onClick={() => setSelectedBandId(b.id)}
+                  >
+                    {pillLabel}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                className={`wb-preset-pill ${activeBand.enabled ? 'active' : ''}`}
+                aria-pressed={activeBand.enabled}
+                onClick={() => applyBandPatch(activeBand.id, { enabled: !activeBand.enabled })}
+              >
+                {activeBand.enabled ? 'ON' : 'OFF'}
+              </button>
+              <select
+                className="wb-mini-select"
+                aria-label={`Band ${bandNum} filter type`}
+                value={activeBand.type}
+                onChange={(e) =>
+                  applyBandPatch(activeBand.id, { type: e.target.value as EqBand['type'] })
+                }
+              >
+                {EQ_BAND_TYPES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="wb-pill-strip">
+              <label className="wb-inline-select-lbl">
+                <span>FREQ {formatFreqHz(activeBand.freq)}</span>
+                <input
+                  type="range"
+                  aria-label={`Band ${bandNum} frequency`}
+                  min={0}
+                  max={1000}
+                  step={1}
+                  value={Math.round(hzToLogNorm(activeBand.freq, 20, 18000) * 1000)}
+                  onChange={(e) =>
+                    applyBandPatch(activeBand.id, {
+                      freq: logNormToHz(Number(e.target.value) / 1000, 20, 18000),
+                    })
+                  }
+                />
+              </label>
+              <label className="wb-inline-select-lbl">
+                <span>
+                  GAIN {activeBand.gainDb >= 0 ? '+' : ''}
+                  {activeBand.gainDb.toFixed(1)}dB
+                </span>
+                <input
+                  type="range"
+                  aria-label={`Band ${bandNum} gain`}
+                  min={-12}
+                  max={12}
+                  step={0.1}
+                  value={activeBand.gainDb}
+                  onChange={(e) =>
+                    applyBandPatch(activeBand.id, { gainDb: Number(e.target.value) })
+                  }
+                />
+              </label>
+              <label className="wb-inline-select-lbl">
+                <span>Q {activeBand.q.toFixed(1)}</span>
+                <input
+                  type="range"
+                  aria-label={`Band ${bandNum} Q`}
+                  min={0.3}
+                  max={12}
+                  step={0.1}
+                  value={activeBand.q}
+                  onChange={(e) => applyBandPatch(activeBand.id, { q: Number(e.target.value) })}
+                />
+              </label>
+              <label className="wb-inline-select-lbl">
+                <span>
+                  DYN {dynRange >= 0 ? '+' : ''}
+                  {dynRange.toFixed(1)}dB
+                </span>
+                <input
+                  type="range"
+                  aria-label={`Band ${bandNum} dynamic range`}
+                  min={-18}
+                  max={18}
+                  step={0.5}
+                  value={dynRange}
+                  onChange={(e) =>
+                    applyBandPatch(activeBand.id, { dynamic: Number(e.target.value) })
+                  }
+                />
+              </label>
+              {(['stereo', 'mid', 'side'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`wb-preset-pill ${bandMode === m ? 'active' : ''}`}
+                  aria-pressed={bandMode === m}
+                  onClick={() => applyBandPatch(activeBand.id, { mode: m })}
+                >
+                  {m === 'stereo' ? 'ST' : m.toUpperCase()}
+                </button>
+              ))}
+              {!isMasterTarget && (
+                <button
+                  type="button"
+                  className={`wb-preset-pill ${dynSc ? 'active' : ''}`}
+                  aria-pressed={dynSc}
+                  onClick={() => applyBandPatch(activeBand.id, { dynSidechain: !dynSc })}
+                >
+                  SC:{refCode}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
