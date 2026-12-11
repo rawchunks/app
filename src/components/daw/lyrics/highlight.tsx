@@ -9,10 +9,16 @@ import {
 import { dawEngine } from '@/lib/daw/engine';
 import { dspHost } from '@/lib/daw/host';
 import { useDawStore } from '@/lib/daw/store';
+import { bindWheel } from '@/lib/dom/wheel';
 import { clock, duration as formatShortTime } from '@/lib/format';
 import type { LyricsAlignment } from '@/lib/lyrics/api';
 import { findActiveLine, wordPhase } from '@/lib/lyrics/sync';
 import { computeTagRanges, resolveEffectiveLyricsSculpt } from './align';
+
+const WHEEL_STEP_PX = 48;
+const WHEEL_COOLDOWN_MS = 160;
+const WHEEL_IDLE_RESET_MS = 260;
+const SWIPE_THRESHOLD_PX = 32;
 
 export interface LyricsPagerMeta {
   page: number;
@@ -41,10 +47,27 @@ function formatLineTime(sec: number, compact: boolean): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${ds}`;
 }
 
+function stripBrackets(raw: string): string {
+  let clean = raw.trim();
+  if (clean.startsWith('[')) clean = clean.slice(1);
+  if (clean.endsWith(']')) clean = clean.slice(0, -1);
+  return clean.trim();
+}
+
 function formatTagBadge(text: string, range?: { start: number; end: number }): string {
-  const clean = text.replace(/^\[|\]$/g, '').trim().toUpperCase();
+  const clean = stripBrackets(text).toUpperCase();
   if (!range) return `[${clean}]`;
   return `[${clean} · ${formatShortTime(range.start)} – ${formatShortTime(range.end)}]`;
+}
+
+function formatSectionTitle(raw: string): string {
+  const clean = stripBrackets(raw);
+  if (!clean) return 'Section';
+  return clean
+    .split(' ')
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(' ');
 }
 
 export const Highlight: React.FC<HighlightProps> = ({
@@ -61,6 +84,7 @@ export const Highlight: React.FC<HighlightProps> = ({
   const duration = useDawStore((s) => s.duration);
   const loop = useDawStore((s) => s.loop);
   const tracks = useDawStore((s) => s.tracks);
+  const songScore = useDawStore((s) => s.songScore);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const { width: viewportW, height: viewportH } = useSize(viewportRef);
@@ -75,7 +99,13 @@ export const Highlight: React.FC<HighlightProps> = ({
   const wordRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
   const clockCurRef = useRef<HTMLSpanElement | null>(null);
   const activeLineIdxRef = useRef<number>(-1);
-  const lastSecRef = useRef<number>(dspHost.getPlayhead() || useDawStore.getState().playhead || 0);
+  const lastSecRef = useRef<number>(
+    dspHost.isPlaying() ? dspHost.getPlayhead() : useDawStore.getState().playhead,
+  );
+  const wheelAccumRef = useRef<number>(0);
+  const wheelLastStepMsRef = useRef<number>(0);
+  const wheelLastEventMsRef = useRef<number>(0);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const [pageIdx, setPageIdx] = useState<number>(0);
   const [fitTrim, setFitTrim] = useState<number>(0);
@@ -184,7 +214,7 @@ export const Highlight: React.FC<HighlightProps> = ({
     }
     const slotPx = lineHeightPx + gapPx;
     const fitted = Math.floor((availHeight + gapPx) / slotPx);
-    return Math.max(1, Math.min(totalLines, Math.max(4, fitted)));
+    return Math.max(1, Math.min(totalLines, Math.max(1, fitted)));
   }, [measuredMetrics, totalLines]);
 
   const effectiveWindowSize = Math.max(1, Math.min(totalLines, baseWindowSize - fitTrim));
@@ -297,16 +327,17 @@ export const Highlight: React.FC<HighlightProps> = ({
 
   // Sync DOM highlight immediately whenever visible page or alignment updates
   useLayoutEffect(() => {
-    applyTimeFrame(dspHost.getPlayhead() || useDawStore.getState().playhead || lastSecRef.current);
+    const currentSec = dspHost.isPlaying() ? dspHost.getPlayhead() : useDawStore.getState().playhead;
+    applyTimeFrame(Number.isFinite(currentSec) ? currentSec : lastSecRef.current);
   }, [applyTimeFrame, windowStart, windowEnd]);
 
-  // Subscribe cleanly to 120Hz host playhead (ZERO React state per frame)
+  // Subscribe cleanly to host playhead + store playhead (paused, scrubbed, or detached takes)
   useEffect(() => {
     const unsubTime = dspHost.subscribeTime((sec) => {
       applyTimeFrame(sec);
     });
     const unsubStore = useDawStore.subscribe((state, prev) => {
-      if (!state.isPlaying && state.playhead !== prev.playhead) {
+      if (state.playhead !== prev.playhead && (!state.isPlaying || !dspHost.isPlaying())) {
         applyTimeFrame(state.playhead);
       }
     });
@@ -326,6 +357,9 @@ export const Highlight: React.FC<HighlightProps> = ({
     setPageIdx((prev) => Math.min(totalPages - 1, prev + 1));
   }, [onFollowChange, totalPages]);
 
+  const pagerActionRef = useRef({ totalPages, handlePrevPage, handleNextPage });
+  pagerActionRef.current = { totalPages, handlePrevPage, handleNextPage };
+
   useEffect(() => {
     onPagerMeta?.({
       page: safePageIdx + 1,
@@ -335,11 +369,65 @@ export const Highlight: React.FC<HighlightProps> = ({
     });
   }, [onPagerMeta, safePageIdx, totalPages, handlePrevPage, handleNextPage]);
 
-  const handleWheelStep = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (totalPages <= 1 || Math.abs(e.deltaY) < 8) return;
-    e.preventDefault();
-    if (e.deltaY > 0) handleNextPage();
-    else handlePrevPage();
+  // Native non-passive wheel paging with delta accumulation + cooldown (zero console warnings)
+  useEffect(() => {
+    return bindWheel(viewportRef.current, (event) => {
+      const { totalPages: pages, handleNextPage: next, handlePrevPage: prev } = pagerActionRef.current;
+      if (pages <= 1) return;
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 120 : 1;
+      const dy = event.deltaY * scale;
+      const dx = event.deltaX * scale;
+      if (Math.abs(dy) === 0 || Math.abs(dx) > Math.abs(dy)) return;
+
+      event.preventDefault();
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - wheelLastStepMsRef.current < WHEEL_COOLDOWN_MS) {
+        wheelAccumRef.current = 0;
+        wheelLastEventMsRef.current = now;
+        return;
+      }
+      if (
+        now - wheelLastEventMsRef.current > WHEEL_IDLE_RESET_MS ||
+        wheelAccumRef.current * dy < 0
+      ) {
+        wheelAccumRef.current = 0;
+      }
+      wheelLastEventMsRef.current = now;
+      wheelAccumRef.current += dy;
+
+      if (Math.abs(wheelAccumRef.current) >= WHEEL_STEP_PX) {
+        if (wheelAccumRef.current > 0) next();
+        else prev();
+        wheelAccumRef.current = 0;
+        wheelLastStepMsRef.current = now;
+      }
+    });
+  }, []);
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      touchStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || totalPages <= 1 || e.changedTouches.length === 0) return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    if (Math.abs(dy) >= SWIPE_THRESHOLD_PX && Math.abs(dy) > Math.abs(dx) * 1.2) {
+      if (dy < 0) handleNextPage();
+      else handlePrevPage();
+    }
+  };
+
+  const handleTouchCancel = () => {
+    touchStartRef.current = null;
   };
 
   const handleSeek = (sec: number | null | undefined) => {
@@ -421,14 +509,18 @@ export const Highlight: React.FC<HighlightProps> = ({
     }
   };
 
-  const initialClockSec = dspHost.getPlayhead() || useDawStore.getState().playhead || 0;
+  const initialClockSec = dspHost.isPlaying()
+    ? dspHost.getPlayhead()
+    : useDawStore.getState().playhead;
 
   return (
     <div className="toolbox-lyrics-canvas-wrapper">
       <div
         ref={viewportRef}
         className="toolbox-lyrics-canvas toolbox-lyrics-canvas-highlighted"
-        onWheel={handleWheelStep}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
         onDoubleClick={() => onStartEdit(activeLineIdxRef.current >= 0 ? activeLineIdxRef.current : windowStart)}
       >
         {visibleLines.map((line, localIdx) => {
@@ -447,20 +539,26 @@ export const Highlight: React.FC<HighlightProps> = ({
                   end: mapSourceTimeToPlayheadTime(rawRange.end, clipStart, clipDuration, activeSculpt),
                 }
               : undefined;
+            const badgeText = formatTagBadge(line.text, warpedRange);
             return (
-              <div
+              <Tooltip
                 key={`sec-${lineIdx}-${line.text}`}
-                className={`toolbox-lyrics-canvas-line is-tag-line ${isInSelection ? 'is-in-selection' : ''}`}
-                onClick={() => handleSelectLineRange(lineIdx)}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  onStartEdit(lineIdx);
-                }}
+                title={badgeText}
+                description="Click to select stanza on timeline · Double-click to edit"
               >
-                <span className="toolbox-lyrics-sync-section-tag">
-                  {formatTagBadge(line.text, warpedRange)}
-                </span>
-              </div>
+                <div
+                  className={`toolbox-lyrics-canvas-line is-tag-line ${isInSelection ? 'is-in-selection' : ''}`}
+                  onClick={() => handleSelectLineRange(lineIdx)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onStartEdit(lineIdx);
+                  }}
+                >
+                  <span className="toolbox-lyrics-sync-section-tag">
+                    {badgeText}
+                  </span>
+                </div>
+              </Tooltip>
             );
           }
 
@@ -528,7 +626,7 @@ export const Highlight: React.FC<HighlightProps> = ({
         })}
       </div>
 
-      {/* Desktop unclipped footer: EDIT | < 2/3 > | 01:22.0 / 3:30.0 */}
+      {/* Desktop unclipped footer: EDIT | ✦ Repaint Section | < 2/3 > | 01:22.0 / 3:30.0 */}
       <div className="toolbox-lyrics-sidepanel-footer is-desktop-footer">
         <Tooltip title="Edit lyrics text">
           <button
@@ -551,34 +649,120 @@ export const Highlight: React.FC<HighlightProps> = ({
           </button>
         </Tooltip>
 
+        {onOpenCreate && (() => {
+          const anchorIdx =
+            firstSelectedIdx >= 0
+              ? firstSelectedIdx
+              : activeLineIdxRef.current >= 0
+                ? activeLineIdxRef.current
+                : windowStart;
+          let sectionTagIdx = -1;
+          for (let i = Math.min(anchorIdx, alignment.lines.length - 1); i >= 0; i--) {
+            if (alignment.lines[i]?.isTag) {
+              sectionTagIdx = i;
+              break;
+            }
+          }
+          if (sectionTagIdx < 0) {
+            sectionTagIdx = alignment.lines.findIndex((l) => l.isTag);
+          }
+          const matchedTag = sectionTagIdx >= 0 ? alignment.lines[sectionTagIdx] : null;
+          const matchedTagRange = sectionTagIdx >= 0 ? tagRanges.get(sectionTagIdx) : undefined;
+          const probeTime = selection ? (selection.start + selection.end) / 2 : lastSecRef.current;
+          const matchedScoreSection =
+            songScore?.sections?.find((sec) => probeTime >= sec.startSec && probeTime <= sec.endSec) ??
+            songScore?.sections?.[0];
+          const activeSectionLabel = matchedTag
+            ? formatSectionTitle(matchedTag.text)
+            : matchedScoreSection
+              ? formatSectionTitle(matchedScoreSection.label)
+              : 'Section';
+          return (
+            <Tooltip
+              title={`Repaint ${activeSectionLabel}`}
+              description="Target this section and open AI Edits"
+            >
+              <button
+                type="button"
+                className="toolbox-lyrics-mode-btn is-edit-pill"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!selection) {
+                    if (matchedTagRange && matchedTagRange.end > matchedTagRange.start) {
+                      const pStart = mapSourceTimeToPlayheadTime(
+                        Math.max(0, matchedTagRange.start),
+                        clipStart,
+                        clipDuration,
+                        activeSculpt,
+                      );
+                      const pEnd = mapSourceTimeToPlayheadTime(
+                        Math.max(matchedTagRange.start + 0.5, matchedTagRange.end),
+                        clipStart,
+                        clipDuration,
+                        activeSculpt,
+                      );
+                      useDawStore.getState().setSelection({
+                        start: Number(pStart.toFixed(2)),
+                        end: Number(pEnd.toFixed(2)),
+                      });
+                    } else if (matchedScoreSection && matchedScoreSection.endSec > matchedScoreSection.startSec) {
+                      useDawStore.getState().setSelection({
+                        start: Number(matchedScoreSection.startSec.toFixed(2)),
+                        end: Number(matchedScoreSection.endSec.toFixed(2)),
+                      });
+                    }
+                  }
+                  onOpenCreate();
+                }}
+              >
+                <span>✦ Repaint {activeSectionLabel}</span>
+              </button>
+            </Tooltip>
+          );
+        })()}
+
         <div className="lyrics-pager" role="group" aria-label="Lyrics pages">
-          <button
-            type="button"
-            className="lyrics-pager-btn"
-            disabled={safePageIdx <= 0}
-            onClick={(e) => {
-              e.stopPropagation();
-              handlePrevPage();
-            }}
-            aria-label="Previous lyrics page"
+          <Tooltip
+            title="Previous page"
+            description={safePageIdx > 0 ? `Go to page ${safePageIdx} of ${totalPages}` : 'First page'}
           >
-            ‹
-          </button>
+            <button
+              type="button"
+              className="lyrics-pager-btn"
+              disabled={safePageIdx <= 0}
+              onClick={(e) => {
+                e.stopPropagation();
+                handlePrevPage();
+              }}
+              aria-label="Previous lyrics page"
+            >
+              ‹
+            </button>
+          </Tooltip>
           <span className="lyrics-pager-count">
             {safePageIdx + 1}/{totalPages}
           </span>
-          <button
-            type="button"
-            className="lyrics-pager-btn"
-            disabled={safePageIdx >= totalPages - 1}
-            onClick={(e) => {
-              e.stopPropagation();
-              handleNextPage();
-            }}
-            aria-label="Next lyrics page"
+          <Tooltip
+            title="Next page"
+            description={
+              safePageIdx < totalPages - 1
+                ? `Go to page ${safePageIdx + 2} of ${totalPages}`
+                : 'Last page'
+            }
           >
-            ›
-          </button>
+            <button
+              type="button"
+              className="lyrics-pager-btn"
+              disabled={safePageIdx >= totalPages - 1}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleNextPage();
+              }}
+              aria-label="Next lyrics page"
+            >
+              ›
+            </button>
+          </Tooltip>
         </div>
 
         <span className={`toolbox-lyrics-footer-time ${isPlaying ? 'is-active' : selection ? 'is-segment' : ''}`}>
@@ -596,45 +780,54 @@ export const Highlight: React.FC<HighlightProps> = ({
 
       {/* Mobile compact thumb footer (c1-mobile.png Phone 2): EDIT | LOOP | AI EDIT */}
       <div className="toolbox-lyrics-mobile-footer">
-        <button
-          type="button"
-          className="deck-mobile-thumb-btn"
-          onClick={(e) => {
-            e.stopPropagation();
-            onStartEdit(
-              activeLineIdxRef.current >= 0
-                ? activeLineIdxRef.current
-                : firstSelectedIdx >= 0
-                  ? firstSelectedIdx
-                  : windowStart,
-            );
-          }}
+        <Tooltip title="Edit lyrics" description="Edit lyrics text and section structure">
+          <button
+            type="button"
+            className="deck-mobile-thumb-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onStartEdit(
+                activeLineIdxRef.current >= 0
+                  ? activeLineIdxRef.current
+                  : firstSelectedIdx >= 0
+                    ? firstSelectedIdx
+                    : windowStart,
+              );
+            }}
+          >
+            <Pencil size={12} />
+            <span>EDIT</span>
+          </button>
+        </Tooltip>
+        <Tooltip
+          title={loop ? 'Disable loop' : 'Loop selection'}
+          description="Toggle loop playback for the active range"
         >
-          <Pencil size={12} />
-          <span>EDIT</span>
-        </button>
-        <button
-          type="button"
-          className={`deck-mobile-thumb-btn is-cyan ${loop ? 'is-active' : ''}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            handleLoopClick();
-          }}
-        >
-          <Repeat size={12} />
-          <span>LOOP</span>
-        </button>
-        <button
-          type="button"
-          className="deck-mobile-thumb-btn is-primary"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenCreate?.();
-          }}
-        >
-          <Sparkles size={12} />
-          <span>AI EDIT</span>
-        </button>
+          <button
+            type="button"
+            className={`deck-mobile-thumb-btn is-cyan ${loop ? 'is-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleLoopClick();
+            }}
+          >
+            <Repeat size={12} />
+            <span>LOOP</span>
+          </button>
+        </Tooltip>
+        <Tooltip title="AI Edit section" description="Switch to AI Edits for the selected range">
+          <button
+            type="button"
+            className="deck-mobile-thumb-btn is-primary"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenCreate?.();
+            }}
+          >
+            <Sparkles size={12} />
+            <span>AI EDIT</span>
+          </button>
+        </Tooltip>
       </div>
     </div>
   );

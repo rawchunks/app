@@ -1,13 +1,20 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Pencil, Sparkles, X } from 'lucide-react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Check, Maximize2, Pencil, Sparkles } from 'lucide-react';
+import { toast } from 'sonner';
+import { sanitizeUiError } from '@/lib/api/errors';
 import { Languages } from '@/components/songs/languages';
 import { Tooltip } from '@/components/ui/tooltip';
+import { IdentityContext } from '@/contexts/identity';
+import { useMobile, useSize } from '@/hooks/use-viewport';
 import {
   mapPlayheadTimeToSourceTime,
   mapSourceTimeToPlayheadTime,
 } from '@/lib/audio/sculpt';
 import { useDawStore } from '@/lib/daw/store';
+import { bindWheel } from '@/lib/dom/wheel';
 import { clock } from '@/lib/format';
+import { alignEditorLyrics } from '@/lib/lyrics/api';
+import { isBracketOnlyLine } from '@/lib/lyrics/blocks';
 import { getTagDescription } from '@/lib/lyrics/tags';
 import {
   buildDisplayAlignment,
@@ -15,16 +22,119 @@ import {
   resolveEffectiveLyricsSculpt,
 } from './align';
 import { Highlight, type LyricsPagerMeta } from './highlight';
-import { LyricsSync } from './sync';
 
 const PRIMARY_STRUCTURE_TAGS = ['[Verse]', '[Chorus]', '[Bridge]', '[Outro]'] as const;
+const EDIT_WHEEL_STEP_PX = 48;
+const EDIT_WHEEL_COOLDOWN_MS = 160;
+const EDIT_WHEEL_IDLE_RESET_MS = 260;
+
+interface EditPage {
+  startLine: number;
+  endLine: number;
+  label: string;
+}
+
+function formatSectionLabel(raw: string): string {
+  let s = raw.trim();
+  if (s.startsWith('[')) s = s.slice(1);
+  if (s.endsWith(']')) s = s.slice(0, -1);
+  s = s.trim();
+  if (!s) return 'Section';
+  return s
+    .split(' ')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
+function visualRowsForLine(line: string, charsPerRow: number): number {
+  const safeCols = Math.max(12, charsPerRow);
+  return Math.max(1, Math.ceil(Math.max(1, line.length) / safeCols));
+}
+
+function buildEditPages(
+  text: string,
+  maxVisualRows: number,
+  charsPerRow: number,
+): EditPage[] {
+  const lines = text.split('\n');
+  if (lines.length === 0) return [{ startLine: 0, endLine: 1, label: 'LYRICS' }];
+
+  const rowBudget = Math.max(1, maxVisualRows > 2 ? maxVisualRows - 1 : maxVisualRows);
+  const totalVisualRows = lines.reduce(
+    (sum, line) => sum + visualRowsForLine(line, charsPerRow),
+    0,
+  );
+  if (totalVisualRows <= rowBudget) {
+    return [{ startLine: 0, endLine: lines.length, label: 'ALL' }];
+  }
+
+  const pages: EditPage[] = [];
+  let start = 0;
+  let usedRows = 0;
+  let sectionLabel = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isTag = isBracketOnlyLine(line);
+    const rows = visualRowsForLine(line, charsPerRow);
+
+    if (i > start && ((isTag && usedRows > 0) || usedRows + rows > rowBudget)) {
+      pages.push({
+        startLine: start,
+        endLine: i,
+        label: sectionLabel || `P${pages.length + 1}`,
+      });
+      start = i;
+      usedRows = 0;
+      if (isTag) sectionLabel = line.trim().toUpperCase();
+    } else if (i === start && isTag) {
+      sectionLabel = line.trim().toUpperCase();
+    }
+    usedRows += rows;
+  }
+
+  pages.push({
+    startLine: start,
+    endLine: lines.length,
+    label: sectionLabel || `P${pages.length + 1}`,
+  });
+  return pages;
+}
+
+function globalCharToLineCol(lines: readonly string[], charPos: number): { line: number; col: number } {
+  let remaining = Math.max(0, charPos);
+  for (let i = 0; i < lines.length; i++) {
+    if (remaining <= lines[i].length || i === lines.length - 1) {
+      return { line: i, col: Math.min(remaining, lines[i].length) };
+    }
+    remaining -= lines[i].length + 1;
+  }
+  return { line: 0, col: 0 };
+}
+
+function lineColToLocalChar(
+  lines: readonly string[],
+  pageStartLine: number,
+  pageEndLine: number,
+  targetLine: number,
+  targetCol: number,
+): number {
+  const clampedLine = Math.max(pageStartLine, Math.min(pageEndLine - 1, targetLine));
+  let offset = 0;
+  for (let i = pageStartLine; i < clampedLine; i++) {
+    offset += (lines[i]?.length ?? 0) + 1;
+  }
+  return offset + Math.max(0, Math.min(lines[clampedLine]?.length ?? 0, targetCol));
+}
 
 export interface CanvasProps {
   languages?: Array<{ id: string; label: string }>;
   onExtractLyrics?: () => void;
   onAlignLyrics?: (customLyrics?: string) => void;
   onClose?: () => void;
-  mode?: 'panel' | 'dock' | 'overlay';
+  onOpenModal?: () => void;
+  mode?: 'panel' | 'overlay';
   autoEdit?: boolean;
   onToggleLoop?: () => void;
   onOpenCreate?: () => void;
@@ -38,6 +148,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   onExtractLyrics,
   onAlignLyrics,
   onClose,
+  onOpenModal,
   mode = 'panel',
   autoEdit = false,
   onToggleLoop,
@@ -46,6 +157,11 @@ export const Canvas: React.FC<CanvasProps> = ({
   languageModalOpen,
   onLanguageModalOpenChange,
 }) => {
+  const identity = useContext(IdentityContext);
+  const isMobile = useMobile();
+  const songId = useDawStore((s) => s.songId);
+  const songScore = useDawStore((s) => s.songScore);
+  const playhead = useDawStore((s) => s.playhead);
   const lyrics = useDawStore((s) => s.lyrics ?? '');
   const vocalLanguage = useDawStore((s) => s.vocalLanguage);
   const hasExistingLyrics = useDawStore((s) => s.hasExistingLyrics);
@@ -53,10 +169,57 @@ export const Canvas: React.FC<CanvasProps> = ({
   const lyricsAlignment = useDawStore((s) => s.lyricsAlignment ?? null);
   const isAligningLyrics = useDawStore((s) => s.isAligningLyrics);
   const setLyrics = useDawStore((s) => s.setLyrics);
+  const setLyricsAlignment = useDawStore((s) => s.setLyricsAlignment);
+  const setLyricsStatus = useDawStore((s) => s.setLyricsStatus);
   const setVocalLanguage = useDawStore((s) => s.setVocalLanguage);
   const selection = useDawStore((s) => s.selection);
+  const setSelection = useDawStore((s) => s.setSelection);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const duration = useDawStore((s) => s.duration);
+
+  const triggerAlignLyrics = useCallback(
+    async (customText?: string) => {
+      const targetText = (customText ?? lyrics).trim();
+      if (!targetText || targetText === '[Instrumental]') return;
+      if (onAlignLyrics) {
+        onAlignLyrics(targetText);
+        return;
+      }
+      const activeAddr = identity?.userAddress || identity?.readAddress || '';
+      if (!songId || !activeAddr || isAligningLyrics) return;
+      setLyricsStatus({ isAligningLyrics: true });
+      try {
+        const res = await alignEditorLyrics(songId, {
+          userAddress: activeAddr,
+          lyrics: targetText,
+          vocalLanguage: vocalLanguage || undefined,
+        });
+        if (res.alignment && Array.isArray(res.alignment.lines) && res.alignment.lines.length > 0) {
+          setLyricsAlignment(res.alignment);
+          setLyrics(targetText);
+          toast.success('Lyrics synced with timeline');
+        } else {
+          toast.info('Could not align lyrics to audio');
+        }
+      } catch (err) {
+        toast.error(sanitizeUiError(err, 'Could not sync lyrics to timeline'));
+      } finally {
+        setLyricsStatus({ isAligningLyrics: false });
+      }
+    },
+    [
+      lyrics,
+      onAlignLyrics,
+      identity?.userAddress,
+      identity?.readAddress,
+      songId,
+      isAligningLyrics,
+      setLyricsStatus,
+      vocalLanguage,
+      setLyricsAlignment,
+      setLyrics,
+    ],
+  );
 
   const [isEditingLyricsCanvas, setIsEditingLyricsCanvas] = useState<boolean>(
     autoEdit || mode === 'overlay',
@@ -64,7 +227,16 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [followPlayhead, setFollowPlayhead] = useState<boolean>(true);
   const [hasLocalLyricsEdit, setHasLocalLyricsEdit] = useState<boolean>(false);
   const [localLanguageModalOpen, setLocalLanguageModalOpen] = useState<boolean>(false);
+  const [editPageIdx, setEditPageIdx] = useState<number>(0);
   const lyricsCanvasRef = useRef<HTMLTextAreaElement | null>(null);
+  const { width: editorW, height: editorH } = useSize(lyricsCanvasRef);
+  const [editMetrics, setEditMetrics] = useState<{ maxRows: number; charsPerRow: number }>({
+    maxRows: mode === 'overlay' ? 14 : 6,
+    charsPerRow: 42,
+  });
+  const editWheelAccumRef = useRef(0);
+  const editWheelLastStepRef = useRef(0);
+  const editWheelLastEvRef = useRef(0);
 
   const isLanguageModalOpen = languageModalOpen ?? localLanguageModalOpen;
   const setIsLanguageModalOpen = onLanguageModalOpenChange ?? setLocalLanguageModalOpen;
@@ -83,29 +255,150 @@ export const Canvas: React.FC<CanvasProps> = ({
     [lyrics, lyricsAlignment],
   );
 
-  const hasAlignedLines = Boolean(displayAlignment && displayAlignment.lines.length > 0);
   const hasLyricsText = lyrics.trim().length > 0;
+  const isShowingLyricsEditor = isEditingLyricsCanvas || !displayAlignment;
+
+  // Measure textarea exact line & column budget dynamically (0% hardcoding, 0px internal scroll)
+  useLayoutEffect(() => {
+    if (!isShowingLyricsEditor) return;
+    const el = lyricsCanvasRef.current;
+    if (!el || typeof window === 'undefined') return;
+    const cs = window.getComputedStyle(el);
+    const fontSize = parseFloat(cs.fontSize) || 13;
+    const parsedLineH = parseFloat(cs.lineHeight);
+    const lineHeightPx = Number.isFinite(parsedLineH) && parsedLineH > 0 ? parsedLineH : fontSize * 1.45;
+    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const availH = Math.max(0, el.clientHeight - padY);
+    const availW = Math.max(0, el.clientWidth - padX);
+    if (availH <= 0 || availW <= 0) return;
+
+    const maxRows = Math.max(2, Math.floor(availH / lineHeightPx));
+    const charWidthPx = fontSize * 0.62;
+    const charsPerRow = Math.max(16, Math.floor(availW / charWidthPx));
+
+    setEditMetrics((prev) =>
+      prev.maxRows === maxRows && Math.abs(prev.charsPerRow - charsPerRow) < 2
+        ? prev
+        : { maxRows, charsPerRow },
+    );
+  }, [isShowingLyricsEditor, editorW, editorH, mode]);
+
+  const allLyricsLines = useMemo(() => lyrics.split('\n'), [lyrics]);
+  const editPages = useMemo(
+    () => buildEditPages(lyrics, editMetrics.maxRows, editMetrics.charsPerRow),
+    [lyrics, editMetrics.maxRows, editMetrics.charsPerRow],
+  );
+  const safeEditPageIdx = Math.max(0, Math.min(editPages.length - 1, editPageIdx));
+  const activeEditPage = editPages[safeEditPageIdx] ?? {
+    startLine: 0,
+    endLine: allLyricsLines.length,
+    label: 'LYRICS',
+  };
+  const activePageText = useMemo(
+    () => allLyricsLines.slice(activeEditPage.startLine, activeEditPage.endLine).join('\n'),
+    [allLyricsLines, activeEditPage.startLine, activeEditPage.endLine],
+  );
+
+  const handlePrevEditPage = useCallback(() => {
+    setEditPageIdx((prev) => Math.max(0, prev - 1));
+  }, []);
+
+  const handleNextEditPage = useCallback(() => {
+    setEditPageIdx((prev) => Math.min(editPages.length - 1, prev + 1));
+  }, [editPages.length]);
+
+  const editPagerRef = useRef({
+    totalPages: editPages.length,
+    onPrev: handlePrevEditPage,
+    onNext: handleNextEditPage,
+  });
+  editPagerRef.current = {
+    totalPages: editPages.length,
+    onPrev: handlePrevEditPage,
+    onNext: handleNextEditPage,
+  };
+
+  useEffect(() => {
+    if (!isShowingLyricsEditor) return;
+    return bindWheel(lyricsCanvasRef.current, (event) => {
+      const { totalPages: pages, onNext, onPrev } = editPagerRef.current;
+      if (pages <= 1) return;
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 120 : 1;
+      const dy = event.deltaY * scale;
+      const dx = event.deltaX * scale;
+      if (Math.abs(dy) === 0 || Math.abs(dx) > Math.abs(dy)) return;
+      event.preventDefault();
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - editWheelLastStepRef.current < EDIT_WHEEL_COOLDOWN_MS) {
+        editWheelAccumRef.current = 0;
+        editWheelLastEvRef.current = now;
+        return;
+      }
+      if (
+        now - editWheelLastEvRef.current > EDIT_WHEEL_IDLE_RESET_MS ||
+        editWheelAccumRef.current * dy < 0
+      ) {
+        editWheelAccumRef.current = 0;
+      }
+      editWheelLastEvRef.current = now;
+      editWheelAccumRef.current += dy;
+      if (Math.abs(editWheelAccumRef.current) >= EDIT_WHEEL_STEP_PX) {
+        if (editWheelAccumRef.current > 0) onNext();
+        else onPrev();
+        editWheelAccumRef.current = 0;
+        editWheelLastStepRef.current = now;
+      }
+    });
+  }, [isShowingLyricsEditor]);
 
   const pendingEditTargetRef = useRef<{
-    charStart: number;
-    charEnd: number;
-    textToEdit: string;
+    startLine: number;
+    startCol: number;
+    endLine: number;
+    endCol: number;
   } | null>(null);
 
-  const applyEditFocus = (
-    el: HTMLTextAreaElement,
-    target: { charStart: number; charEnd: number; textToEdit: string },
-  ) => {
-    const fullVal = el.value || target.textToEdit;
-    const safeStart = Math.max(0, Math.min(fullVal.length, target.charStart));
-    const safeEnd = Math.max(safeStart, Math.min(fullVal.length, target.charEnd));
-    el.focus({ preventScroll: true });
-    el.setSelectionRange(safeStart, safeEnd);
-  };
+  const applyEditFocus = useCallback(
+    (
+      el: HTMLTextAreaElement,
+      target: { startLine: number; startCol: number; endLine: number; endCol: number },
+    ) => {
+      const page = editPages[safeEditPageIdx];
+      if (!page) return;
+      const localStart = lineColToLocalChar(
+        allLyricsLines,
+        page.startLine,
+        page.endLine,
+        target.startLine,
+        target.startCol,
+      );
+      const localEnd = lineColToLocalChar(
+        allLyricsLines,
+        page.startLine,
+        page.endLine,
+        target.endLine,
+        target.endCol,
+      );
+      const maxLen = el.value.length;
+      const safeStart = Math.max(0, Math.min(maxLen, localStart));
+      const safeEnd = Math.max(safeStart, Math.min(maxLen, localEnd));
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(safeStart, safeEnd);
+    },
+    [allLyricsLines, editPages, safeEditPageIdx],
+  );
 
   useLayoutEffect(() => {
     if (!isEditingLyricsCanvas || !pendingEditTargetRef.current) return;
     const target = pendingEditTargetRef.current;
+    const targetPageIdx = editPages.findIndex(
+      (p) => target.startLine >= p.startLine && target.startLine < p.endLine,
+    );
+    if (targetPageIdx >= 0 && targetPageIdx !== safeEditPageIdx) {
+      setEditPageIdx(targetPageIdx);
+      return;
+    }
     const el = lyricsCanvasRef.current;
     if (el) applyEditFocus(el, target);
     const rafId = requestAnimationFrame(() => {
@@ -115,14 +408,14 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     });
     return () => cancelAnimationFrame(rafId);
-  }, [isEditingLyricsCanvas, lyrics]);
+  }, [isEditingLyricsCanvas, lyrics, editPages, safeEditPageIdx, applyEditFocus]);
 
   const startEditingLyrics = (preferredLineIdx?: number) => {
     const activeAlign = displayAlignment;
     let textToEdit = lyrics;
-    if (activeAlign && activeAlign.lines.length > 0) {
+    if (!textToEdit.trim() && activeAlign && activeAlign.lines.length > 0) {
       const canonical = activeAlign.lines.map((l) => l.text).join('\n');
-      if (canonical && canonical !== lyrics) {
+      if (canonical) {
         textToEdit = canonical;
         setLyrics(canonical);
       }
@@ -195,22 +488,22 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     const rawTextLines = textToEdit.split('\n');
-    let charStart = 0;
-    let charEnd = 0;
-
-    if (rawTextLines.length > 0) {
-      const clampedStart = Math.max(0, Math.min(rawTextLines.length - 1, targetStartIdx));
-      const clampedEnd = Math.max(clampedStart, Math.min(rawTextLines.length - 1, targetEndIdx));
-      for (let i = 0; i < clampedStart; i++) {
-        charStart += rawTextLines[i].length + 1;
-      }
-      charEnd = charStart;
-      for (let i = clampedStart; i <= clampedEnd; i++) {
-        charEnd += rawTextLines[i].length + (i < clampedEnd ? 1 : 0);
-      }
+    const clampedStart = Math.max(0, Math.min(rawTextLines.length - 1, targetStartIdx));
+    const clampedEnd = Math.max(clampedStart, Math.min(rawTextLines.length - 1, targetEndIdx));
+    const pagesForTarget = buildEditPages(textToEdit, editMetrics.maxRows, editMetrics.charsPerRow);
+    const pageIdxForTarget = pagesForTarget.findIndex(
+      (p) => clampedStart >= p.startLine && clampedStart < p.endLine,
+    );
+    if (pageIdxForTarget >= 0) {
+      setEditPageIdx(pageIdxForTarget);
     }
 
-    pendingEditTargetRef.current = { charStart, charEnd, textToEdit };
+    pendingEditTargetRef.current = {
+      startLine: clampedStart,
+      startCol: 0,
+      endLine: clampedEnd,
+      endCol: rawTextLines[clampedEnd]?.length ?? 0,
+    };
     setIsEditingLyricsCanvas(true);
   };
 
@@ -226,21 +519,49 @@ export const Canvas: React.FC<CanvasProps> = ({
     pendingEditTargetRef.current = null;
     setIsEditingLyricsCanvas(false);
     setHasLocalLyricsEdit(false);
-    if (shouldAlign && onAlignLyrics && lyrics.trim().length > 0) {
-      onAlignLyrics(lyrics);
+    if (shouldAlign && lyrics.trim().length > 0) {
+      void triggerAlignLyrics(lyrics);
     }
   };
 
-  const isShowingLyricsEditor = isEditingLyricsCanvas || !displayAlignment;
-
   useEffect(() => {
-    if (isShowingLyricsEditor) {
+    if (!isShowingLyricsEditor) return;
+    if (editPages.length > 1) {
+      onPagerMeta?.({
+        page: safeEditPageIdx + 1,
+        totalPages: editPages.length,
+        onPrev: handlePrevEditPage,
+        onNext: handleNextEditPage,
+      });
+    } else {
       onPagerMeta?.(null);
     }
-  }, [isShowingLyricsEditor, onPagerMeta]);
+  }, [
+    isShowingLyricsEditor,
+    editPages.length,
+    safeEditPageIdx,
+    handlePrevEditPage,
+    handleNextEditPage,
+    onPagerMeta,
+  ]);
+
+  const isEditingRef = useRef(isEditingLyricsCanvas);
+  isEditingRef.current = isEditingLyricsCanvas;
+  const hasLocalEditRef = useRef(hasLocalLyricsEdit);
+  hasLocalEditRef.current = hasLocalLyricsEdit;
 
   useEffect(() => {
-    if (mode !== 'overlay' && lyricsAlignment?.lines?.length) {
+    const editorFocused =
+      typeof document !== 'undefined' &&
+      lyricsCanvasRef.current !== null &&
+      document.activeElement === lyricsCanvasRef.current;
+    if (
+      mode !== 'overlay' &&
+      lyricsAlignment?.lines?.length &&
+      !isEditingRef.current &&
+      !hasLocalEditRef.current &&
+      !editorFocused
+    ) {
       setIsEditingLyricsCanvas(false);
     }
   }, [lyricsAlignment, mode]);
@@ -249,11 +570,53 @@ export const Canvas: React.FC<CanvasProps> = ({
   useEffect(() => {
     const startedPlaying = !prevIsPlayingRef.current && isPlaying;
     prevIsPlayingRef.current = isPlaying;
-    if (startedPlaying && displayAlignment && mode !== 'overlay') {
-      setIsEditingLyricsCanvas(false);
+    // Never clobber an active edit session when pressing Play to audition timing!
+    const editorFocused =
+      typeof document !== 'undefined' &&
+      lyricsCanvasRef.current !== null &&
+      document.activeElement === lyricsCanvasRef.current;
+    if (
+      startedPlaying &&
+      displayAlignment &&
+      mode !== 'overlay' &&
+      !isEditingRef.current &&
+      !hasLocalEditRef.current &&
+      !editorFocused
+    ) {
       setFollowPlayhead(true);
     }
   }, [isPlaying, displayAlignment, mode]);
+
+  const handlePageTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const nextSlice = e.target.value;
+    const caretInSlice = e.target.selectionStart ?? nextSlice.length;
+    const sliceLines = nextSlice.split('\n');
+    const nextFullLines = [
+      ...allLyricsLines.slice(0, activeEditPage.startLine),
+      ...sliceLines,
+      ...allLyricsLines.slice(activeEditPage.endLine),
+    ];
+    const nextFullText = nextFullLines.join('\n');
+    const localPos = globalCharToLineCol(sliceLines, caretInSlice);
+    const globalLine = activeEditPage.startLine + localPos.line;
+    const nextPages = buildEditPages(nextFullText, editMetrics.maxRows, editMetrics.charsPerRow);
+    const nextPageIdx = nextPages.findIndex(
+      (p) => globalLine >= p.startLine && globalLine < p.endLine,
+    );
+
+    setIsEditingLyricsCanvas(true);
+    setHasLocalLyricsEdit(true);
+    if (nextPageIdx >= 0 && nextPageIdx !== safeEditPageIdx) {
+      pendingEditTargetRef.current = {
+        startLine: globalLine,
+        startCol: localPos.col,
+        endLine: globalLine,
+        endCol: localPos.col,
+      };
+      setEditPageIdx(nextPageIdx);
+    }
+    setLyrics(nextFullText);
+  };
 
   const insertSectionTag = (tag: string) => {
     const el = lyricsCanvasRef.current;
@@ -263,27 +626,39 @@ export const Canvas: React.FC<CanvasProps> = ({
       setIsEditingLyricsCanvas(true);
     }
     if (el && isFocused) {
-      const start = el.selectionStart ?? lyrics.length;
-      const end = el.selectionEnd ?? lyrics.length;
-      const before = lyrics.slice(0, start);
-      const after = lyrics.slice(end);
+      const start = el.selectionStart ?? activePageText.length;
+      const end = el.selectionEnd ?? activePageText.length;
+      const before = activePageText.slice(0, start);
+      const after = activePageText.slice(end);
       const prefix = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
       const suffix = after.startsWith('\n') ? '' : '\n';
-      const next = `${before}${prefix}${tag}${suffix}${after}`;
-      const cursor = before.length + prefix.length + tag.length + suffix.length;
-      setLyrics(next);
-      setTimeout(() => {
-        el.focus({ preventScroll: true });
-        el.setSelectionRange(cursor, cursor);
-      }, 0);
+      const nextSlice = `${before}${prefix}${tag}${suffix}${after}`;
+      const cursorInSlice = before.length + prefix.length + tag.length + suffix.length;
+      const sliceLines = nextSlice.split('\n');
+      const nextFullLines = [
+        ...allLyricsLines.slice(0, activeEditPage.startLine),
+        ...sliceLines,
+        ...allLyricsLines.slice(activeEditPage.endLine),
+      ];
+      const localPos = globalCharToLineCol(sliceLines, cursorInSlice);
+      const globalLine = activeEditPage.startLine + localPos.line;
+      pendingEditTargetRef.current = {
+        startLine: globalLine,
+        startCol: localPos.col,
+        endLine: globalLine,
+        endCol: localPos.col,
+      };
+      setLyrics(nextFullLines.join('\n'));
       return;
     }
 
     const activeAlign = displayAlignment;
     const baseText =
-      activeAlign && activeAlign.lines.length > 0
-        ? activeAlign.lines.map((l) => l.text).join('\n')
-        : lyrics;
+      lyrics.trim().length > 0
+        ? lyrics
+        : activeAlign && activeAlign.lines.length > 0
+          ? activeAlign.lines.map((l) => l.text).join('\n')
+          : '';
     const rawLines = baseText.split('\n');
     let insertLineIdx = rawLines.length;
     if (selection && activeAlign && activeAlign.lines.length > 0) {
@@ -316,20 +691,23 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     }
     if (insertLineIdx < rawLines.length && baseText.trim().length > 0) {
-      const beforeLines = rawLines.slice(0, insertLineIdx);
-      const afterLines = rawLines.slice(insertLineIdx);
-      const beforeStr = beforeLines.length > 0 ? `${beforeLines.join('\n')}\n` : '';
-      const next = `${beforeStr}${tag}\n${afterLines.join('\n')}`;
-      const cursor = beforeStr.length + tag.length + 1;
-      pendingEditTargetRef.current = { charStart: cursor, charEnd: cursor, textToEdit: next };
-      setLyrics(next);
+      const nextLines = [...rawLines.slice(0, insertLineIdx), tag, ...rawLines.slice(insertLineIdx)];
+      pendingEditTargetRef.current = {
+        startLine: insertLineIdx + 1,
+        startCol: 0,
+        endLine: insertLineIdx + 1,
+        endCol: 0,
+      };
+      setLyrics(nextLines.join('\n'));
     } else {
       const prefix = baseText.trim().length > 0 ? `${baseText.trimEnd()}\n` : '';
       const next = `${prefix}${tag}\n`;
+      const nextLines = next.split('\n');
       pendingEditTargetRef.current = {
-        charStart: next.length,
-        charEnd: next.length,
-        textToEdit: next,
+        startLine: nextLines.length - 1,
+        startCol: 0,
+        endLine: nextLines.length - 1,
+        endCol: 0,
       };
       setLyrics(next);
     }
@@ -340,129 +718,86 @@ export const Canvas: React.FC<CanvasProps> = ({
       data-guide="board.lyrics-document"
       tabIndex={-1}
       className={`toolbox-lyrics-sidepanel ${
-        mode === 'overlay'
-          ? 'is-overlay-mode'
-          : mode === 'panel'
-            ? 'is-panel-mode'
-            : 'board-canvas-dock'
+        mode === 'overlay' ? 'is-overlay-mode' : 'is-panel-mode'
       }`}
       aria-label="Lyrics Canvas"
     >
-      {mode !== 'panel' && (
+      {mode === 'overlay' && (
         <div className="toolbox-lyrics-sidepanel-header">
           <div className="toolbox-lyrics-sidepanel-title-wrap">
-            <span className="toolbox-lyrics-sidepanel-title">
-              {mode === 'overlay' ? 'LYRICS & STRUCTURE' : 'LYRICS'}
-            </span>
+            <span className="toolbox-lyrics-sidepanel-title">LYRICS & STRUCTURE</span>
           </div>
           <div className="toolbox-lyrics-sidepanel-actions">
-            {mode === 'overlay' ? (
-              <>
-                <Tooltip
-                  title={
-                    isShowingLyricsEditor ? 'Switch to synced timeline view' : 'Edit lyrics text'
+            <Tooltip
+              title={
+                isShowingLyricsEditor ? 'Switch to synced timeline view' : 'Edit lyrics text'
+              }
+            >
+              <button
+                type="button"
+                className={`toolbox-lyrics-mode-btn is-overlay-toggle ${isShowingLyricsEditor ? 'active' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isShowingLyricsEditor && displayAlignment) {
+                    finishEditingLyrics();
+                  } else {
+                    startEditingLyrics();
                   }
-                >
-                  <button
-                    type="button"
-                    className={`toolbox-lyrics-mode-btn is-overlay-toggle ${isShowingLyricsEditor ? 'active' : ''}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (isShowingLyricsEditor && displayAlignment) {
-                        finishEditingLyrics();
-                      } else {
-                        startEditingLyrics();
-                      }
-                    }}
-                    aria-label="Edit lyrics"
-                  >
-                    <Pencil size={12} />
-                    <span>EDIT</span>
-                  </button>
-                </Tooltip>
-                <Tooltip title="Save & finish editing">
-                  <button
-                    type="button"
-                    className="toolbox-lyrics-mode-btn is-overlay-done"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      finishEditingLyrics();
-                      onClose?.();
-                    }}
-                    aria-label="Done editing"
-                  >
-                    <Check size={12} />
-                    <span>DONE</span>
-                  </button>
-                </Tooltip>
-              </>
-            ) : (
-              <>
-                <Tooltip title="Select vocal language">
-                  <button
-                    type="button"
-                    className="toolbox-lyrics-lang-pill"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setIsLanguageModalOpen(true);
-                    }}
-                    aria-label="Select vocal language"
-                  >
-                    {(vocalLanguage || 'en').toUpperCase()}
-                  </button>
-                </Tooltip>
-                <LyricsSync
-                  isTranscribing={isTranscribingLyrics}
-                  isAligning={isAligningLyrics}
-                  hasAlignedLines={hasAlignedLines}
-                  hasLyricsText={hasLyricsText}
-                  isDirty={isLyricsDirty}
-                  onExtract={onExtractLyrics}
-                  onAlign={onAlignLyrics}
-                  lyrics={lyrics}
-                  pill
-                />
-                {onClose && (
-                  <Tooltip title="Close Canvas">
-                    <button
-                      type="button"
-                      className="toolbox-lyrics-close-btn"
-                      onClick={onClose}
-                      aria-label="Close Canvas"
-                    >
-                      <X size={12} />
-                    </button>
-                  </Tooltip>
-                )}
-              </>
-            )}
+                }}
+                aria-label="Edit lyrics"
+              >
+                <Pencil size={12} />
+                <span>EDIT</span>
+              </button>
+            </Tooltip>
+            <Tooltip title="Save & finish editing">
+              <button
+                type="button"
+                className="toolbox-lyrics-mode-btn is-overlay-done"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  finishEditingLyrics();
+                  onClose?.();
+                }}
+                aria-label="Done editing"
+              >
+                <Check size={12} />
+                <span>DONE</span>
+              </button>
+            </Tooltip>
           </div>
         </div>
       )}
 
       <div className="lyrics-toolbar">
         <div className="lyrics-toolbar-tags">
-          {PRIMARY_STRUCTURE_TAGS.map((token) => (
+          {PRIMARY_STRUCTURE_TAGS.map((token, idx) => (
             <Tooltip key={token} title={token} description={getTagDescription(token)}>
               <button
                 type="button"
-                className="toolbox-lyrics-tag-btn"
+                className={`toolbox-lyrics-tag-btn ${idx >= 2 ? 'lyrics-tag-extra' : ''}`}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => insertSectionTag(token)}
               >
-                +{token}
+                {isShowingLyricsEditor ? `+${token}` : token}
               </button>
             </Tooltip>
           ))}
         </div>
-        <button
-          type="button"
-          className={`lyrics-follow-btn ${followPlayhead ? 'is-on' : ''}`}
-          onClick={() => setFollowPlayhead((prev) => !prev)}
-          aria-pressed={followPlayhead}
+        <Tooltip
+          title={followPlayhead ? 'Follow Playhead (ON)' : 'Follow Playhead (OFF)'}
+          description="Automatically turn lyrics pages to track playback"
         >
-          FOLLOW PLAYHEAD
-        </button>
+          <button
+            type="button"
+            className={`lyrics-follow-btn ${followPlayhead ? 'is-on' : ''}`}
+            onClick={() => setFollowPlayhead((prev) => !prev)}
+            aria-pressed={followPlayhead}
+          >
+            <span className="lyrics-follow-full">FOLLOW PLAYHEAD</span>
+            <span className="lyrics-follow-short">FOLLOW</span>
+          </button>
+        </Tooltip>
       </div>
 
       {!isShowingLyricsEditor && displayAlignment ? (
@@ -481,55 +816,158 @@ export const Canvas: React.FC<CanvasProps> = ({
           <textarea
             ref={lyricsCanvasRef}
             className="toolbox-lyrics-canvas"
+            wrap="soft"
             rows={4}
             placeholder={
               isTranscribingLyrics
                 ? 'Extracting lyrics from vocals...'
                 : hasExistingLyrics
                   ? 'Edit lyrics...'
-                  : 'Write lyrics or tap +[Verse] / +[Chorus] above...'
+                  : isEditingLyricsCanvas
+                    ? 'Write lyrics or tap +[Verse] / +[Chorus] above...'
+                    : 'No lyrics yet — start typing or extract from vocals'
             }
-            value={lyrics}
+            value={activePageText}
             onFocus={() => setIsEditingLyricsCanvas(true)}
-            onChange={(e) => {
-              setIsEditingLyricsCanvas(true);
-              setHasLocalLyricsEdit(true);
-              setLyrics(e.target.value);
-            }}
+            onChange={handlePageTextChange}
           />
           <div className="toolbox-lyrics-sidepanel-footer">
-            {displayAlignment ? (
-              <button
-                type="button"
-                className="toolbox-lyrics-mode-btn is-edit-pill active"
-                onClick={finishEditingLyrics}
-              >
-                <Check size={11} />
-                <span>DONE</span>
-              </button>
-            ) : onExtractLyrics && !hasLyricsText ? (
-              <button
-                type="button"
-                className="toolbox-lyrics-mode-btn is-edit-pill"
-                disabled={isTranscribingLyrics}
-                onClick={onExtractLyrics}
-              >
-                <Sparkles size={11} />
-                <span>{isTranscribingLyrics ? 'EXTRACTING...' : 'EXTRACT VOCALS'}</span>
-              </button>
-            ) : onAlignLyrics && hasLyricsText ? (
-              <button
-                type="button"
-                className="toolbox-lyrics-mode-btn is-edit-pill"
-                disabled={isAligningLyrics}
-                onClick={() => onAlignLyrics(lyrics)}
-              >
-                <Check size={11} />
-                <span>{isAligningLyrics ? 'SYNCING...' : 'SYNC TIMELINE'}</span>
-              </button>
-            ) : (
-              <span className="lyrics-editor-hint">PLAIN TEXT</span>
+            <div className="lyrics-edit-footer-left">
+              {displayAlignment ? (
+                <Tooltip title="Done editing" description="Return to synced playback view and re-sync if changed">
+                  <button
+                    type="button"
+                    className="toolbox-lyrics-mode-btn is-edit-pill active"
+                    onClick={finishEditingLyrics}
+                  >
+                    <Check size={11} />
+                    <span>DONE</span>
+                  </button>
+                </Tooltip>
+              ) : onExtractLyrics && !hasLyricsText ? (
+                <Tooltip title="Extract vocals" description="Transcribe lyrics directly from track vocals">
+                  <button
+                    type="button"
+                    className="toolbox-lyrics-mode-btn is-edit-pill"
+                    disabled={isTranscribingLyrics}
+                    onClick={onExtractLyrics}
+                  >
+                    <Sparkles size={11} />
+                    <span>{isTranscribingLyrics ? 'EXTRACTING...' : 'EXTRACT VOCALS'}</span>
+                  </button>
+                </Tooltip>
+              ) : hasLyricsText ? (
+                <Tooltip title="Sync timeline" description="Align lyrics words to vocal timestamps">
+                  <button
+                    type="button"
+                    className="toolbox-lyrics-mode-btn is-edit-pill"
+                    disabled={isAligningLyrics}
+                    onClick={() => void triggerAlignLyrics(lyrics)}
+                  >
+                    <Check size={11} />
+                    <span>{isAligningLyrics ? 'SYNCING...' : 'SYNC TIMELINE'}</span>
+                  </button>
+                </Tooltip>
+              ) : (
+                <span className="lyrics-editor-hint">PLAIN TEXT</span>
+              )}
+              {mode === 'panel' && !isMobile && onOpenCreate && (() => {
+                const probeTime = selection ? (selection.start + selection.end) / 2 : playhead;
+                const matchedScoreSection = songScore?.sections?.find(
+                  (sec) => probeTime >= sec.startSec && probeTime <= sec.endSec,
+                ) ?? songScore?.sections?.[0];
+                const rawPageTag =
+                  activeEditPage.label !== 'ALL' && !activeEditPage.label.startsWith('P')
+                    ? activeEditPage.label
+                    : matchedScoreSection?.label || 'Section';
+                const activeSectionLabel = formatSectionLabel(rawPageTag);
+                return (
+                  <Tooltip
+                    title={`Repaint ${activeSectionLabel}`}
+                    description="Open AI Edit targeted to this song section"
+                  >
+                    <button
+                      type="button"
+                      className="toolbox-lyrics-mode-btn is-edit-pill deck-desktop-only"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!selection && matchedScoreSection && matchedScoreSection.endSec > matchedScoreSection.startSec) {
+                          setSelection({
+                            start: Number(matchedScoreSection.startSec.toFixed(2)),
+                            end: Number(matchedScoreSection.endSec.toFixed(2)),
+                          });
+                        }
+                        onOpenCreate();
+                      }}
+                    >
+                      <span>✦ Repaint {activeSectionLabel}</span>
+                    </button>
+                  </Tooltip>
+                );
+              })()}
+              {mode === 'panel' && onOpenModal && (
+                <Tooltip title="Full-bleed lyrics editor" description="Open expanded lyrics & structure view">
+                  <button
+                    type="button"
+                    className="lyrics-pager-btn lyrics-edit-expand-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenModal();
+                    }}
+                    aria-label="Expand lyrics editor"
+                  >
+                    <Maximize2 size={11} />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+
+            {editPages.length > 1 && (
+              <div className="lyrics-pager" role="group" aria-label="Lyrics edit sections">
+                <Tooltip
+                  title="Previous section"
+                  description={
+                    safeEditPageIdx > 0
+                      ? `Edit section ${safeEditPageIdx} of ${editPages.length}`
+                      : 'First section'
+                  }
+                >
+                  <button
+                    type="button"
+                    className="lyrics-pager-btn"
+                    disabled={safeEditPageIdx <= 0}
+                    onClick={handlePrevEditPage}
+                    aria-label="Previous lyrics section"
+                  >
+                    ‹
+                  </button>
+                </Tooltip>
+                <span className="lyrics-pager-count">
+                  {activeEditPage.label !== 'ALL' && !activeEditPage.label.startsWith('P')
+                    ? `${activeEditPage.label} · ${safeEditPageIdx + 1}/${editPages.length}`
+                    : `${safeEditPageIdx + 1}/${editPages.length}`}
+                </span>
+                <Tooltip
+                  title="Next section"
+                  description={
+                    safeEditPageIdx < editPages.length - 1
+                      ? `Edit section ${safeEditPageIdx + 2} of ${editPages.length}`
+                      : 'Last section'
+                  }
+                >
+                  <button
+                    type="button"
+                    className="lyrics-pager-btn"
+                    disabled={safeEditPageIdx >= editPages.length - 1}
+                    onClick={handleNextEditPage}
+                    aria-label="Next lyrics section"
+                  >
+                    ›
+                  </button>
+                </Tooltip>
+              </div>
             )}
+
             <span className="toolbox-lyrics-footer-time">
               {duration > 0 ? clock(duration) : '0:00.0'}
             </span>

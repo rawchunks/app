@@ -24,15 +24,10 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
   onExtract,
   onAlign,
   lyrics,
-  compact = false,
   pill = false,
 }) => {
-  const baseClass = pill
-    ? 'deck-sync-pill'
-    : compact
-      ? 'toolbox-lyrics-unified-icon'
-      : 'lyrics-modal-sync-badge';
-  const iconSize = pill ? 11 : compact ? 13 : 12;
+  const baseClass = pill ? 'deck-sync-pill' : 'lyrics-modal-sync-badge';
+  const iconSize = pill ? 11 : 12;
 
   if (isTranscribing || isAligning) {
     const label = isTranscribing ? 'Extracting lyrics...' : 'Syncing lyrics...';
@@ -45,7 +40,7 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
           onClick={(e) => e.stopPropagation()}
         >
           <Loader2 size={iconSize} className="toolbox-spin-icon" />
-          {(!compact || pill) && <span>{text}</span>}
+          <span>{text}</span>
         </span>
       </Tooltip>
     );
@@ -64,7 +59,7 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
           aria-label="Re-sync lyrics"
         >
           <RefreshCw size={iconSize} />
-          {(!compact || pill) && <span>SYNC</span>}
+          <span>SYNC</span>
         </button>
       </Tooltip>
     );
@@ -84,8 +79,8 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
             }}
           >
             <span className="deck-sync-dot" aria-hidden="true" />
-            {(!compact || pill) && <span>SYNC</span>}
-            {!pill && !compact && <CheckCircle2 size={iconSize} />}
+            <span>SYNC</span>
+            {!pill && <CheckCircle2 size={iconSize} />}
           </button>
         ) : (
           <span
@@ -94,7 +89,7 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <span className="deck-sync-dot" aria-hidden="true" />
-            {(!compact || pill) && <span>SYNC</span>}
+            <span>SYNC</span>
           </span>
         )}
       </Tooltip>
@@ -114,7 +109,7 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
           aria-label="Sync lyrics"
         >
           <RefreshCw size={iconSize} />
-          {(!compact || pill) && <span>SYNC</span>}
+          <span>SYNC</span>
         </button>
       </Tooltip>
     );
@@ -122,14 +117,14 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
 
   if (hasLyricsText) {
     return (
-      <Tooltip title="Lyrics loaded">
+      <Tooltip title="Lyrics loaded — not yet synced to vocals">
         <span
-          className={`${baseClass} is-synced`}
-          aria-label="Lyrics synced"
+          className={`${baseClass} is-unsynced`}
+          aria-label="Lyrics not synced"
           onClick={(e) => e.stopPropagation()}
         >
-          <span className="deck-sync-dot" aria-hidden="true" />
-          {(!compact || pill) && <span>SYNC</span>}
+          <span className="deck-sync-dot is-amber" aria-hidden="true" />
+          <span>UNSYNCED</span>
         </span>
       </Tooltip>
     );
@@ -149,7 +144,7 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
         aria-label="Extract lyrics"
       >
         <span className="deck-sync-dot is-cyan" aria-hidden="true" />
-        {(!compact || pill) && <span>SYNC</span>}
+        <span>SYNC</span>
       </button>
     </Tooltip>
   );
