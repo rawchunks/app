@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import {
   CircleAlert,
   Cpu,
@@ -6,10 +6,14 @@ import {
   Maximize2,
   Mic2,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { Artwork } from '@/components/songs/artwork';
 import { Tooltip } from '@/components/ui/tooltip';
+import { Create as VoiceCreate } from '@/components/voice/create';
+import { Picker as VoicePicker } from '@/components/voice/picker';
 import type { StudioController, TagDimension } from '@/hooks/use-studio';
+import { voiceReady } from '@/hooks/use-voices';
 import { formatTagSummary } from '@/lib/songs/meta';
 
 export interface StudioControlProps {
@@ -20,19 +24,40 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
   const {
     state,
     patch,
+    feedState,
     albums,
+    voices,
+    readAddress,
+    refreshVoices,
+    rememberVoice,
+    selectedVoice,
     generation,
     voiceName,
     allSelectedTags,
     durationMin,
     durationMax,
+    durationDefault,
     bpmMin,
     bpmMax,
+    tagLimits,
     applyResolvedCover,
     handleUploadCover,
     handleGenerateCover,
     openLyricsModal,
+    selectSavedVoice,
+    clearVoice,
   } = ctrl;
+
+  const voiceTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [createVoiceOpen, setCreateVoiceOpen] = useState(false);
+
+  const openManageVoices = () => {
+    if (typeof window !== 'undefined') {
+      const target = '/profile?stage=library&tab=voices';
+      window.history.pushState(null, '', target);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }
+  };
 
   const openTagModal = (dim: TagDimension) => {
     patch({ tagDimension: dim, activeModal: 'tags' });
@@ -187,33 +212,102 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                     </button>
                   </Tooltip>
 
-                  <Tooltip
-                    title="Voice Profile"
-                    description={
-                      state.instrumental
-                        ? 'Muted in instrumental mode'
-                        : state.useVoice && voiceName
-                          ? `Voice: ${voiceName}`
-                          : 'Default vocal synthesis'
-                    }
+                  <div
+                    className={`studio-voice-pill-group ${
+                      !state.instrumental && state.useVoice && voiceName ? 'configured' : ''
+                    }`}
                   >
-                    <button
-                      type="button"
-                      disabled={state.instrumental}
-                      className={`studio-param-pill-mini ${state.useVoice && voiceName ? 'configured' : ''}`}
-                      onClick={() => patch({ activeModal: 'voice' })}
-                      aria-label="Configure voice profile"
-                    >
-                      <Mic2 size={11} className="studio-param-pill-icon" aria-hidden="true" />
-                      <span className="studio-param-pill-val">
-                        {state.instrumental
-                          ? 'OFF'
+                    <Tooltip
+                      title="Voice"
+                      description={
+                        state.instrumental
+                          ? 'Muted in instrumental mode'
                           : state.useVoice && voiceName
-                            ? voiceName.toUpperCase()
-                            : 'DEFAULT'}
-                      </span>
-                    </button>
-                  </Tooltip>
+                            ? selectedVoice && voiceReady(selectedVoice, 'trained')
+                              ? `${voiceName} · HD`
+                              : voiceName
+                            : 'Default vocals'
+                      }
+                    >
+                      <button
+                        ref={voiceTriggerRef}
+                        type="button"
+                        disabled={state.instrumental}
+                        aria-haspopup="listbox"
+                        aria-expanded={state.activeModal === 'voice'}
+                        className={`studio-param-pill-mini ${state.useVoice && voiceName ? 'configured' : ''}`}
+                        onClick={() =>
+                          patch({ activeModal: state.activeModal === 'voice' ? null : 'voice' })
+                        }
+                        aria-label="Choose voice"
+                      >
+                        <Mic2 size={11} className="studio-param-pill-icon" aria-hidden="true" />
+                        {!state.instrumental && state.useVoice && voiceName && (
+                          <span className="studio-voice-dot is-ready" aria-hidden="true" />
+                        )}
+                        <span className="studio-param-pill-val">
+                          {state.instrumental
+                            ? 'OFF'
+                            : state.useVoice && voiceName
+                              ? voiceName.toUpperCase()
+                              : 'DEFAULT'}
+                        </span>
+                      </button>
+                    </Tooltip>
+                    {!state.instrumental && state.useVoice && voiceName && (
+                      <Tooltip title="Clear voice" description="Reset to default vocals">
+                        <button
+                          type="button"
+                          className="studio-voice-clear-btn"
+                          aria-label="Clear voice"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            clearVoice();
+                            if (state.activeModal === 'voice') patch({ activeModal: null });
+                          }}
+                        >
+                          <X size={10} strokeWidth={2.5} aria-hidden="true" />
+                        </button>
+                      </Tooltip>
+                    )}
+                  </div>
+
+                  <VoicePicker
+                    open={state.activeModal === 'voice' && !state.instrumental}
+                    onClose={() => patch({ activeModal: null })}
+                    anchorRef={voiceTriggerRef}
+                    voices={voices}
+                    selectedVoiceId={state.useVoice ? state.selectedVoiceId : ''}
+                    onSelect={(id, delivery) => {
+                      selectSavedVoice(id);
+                      patch({ useVoice: true, voiceDelivery: delivery });
+                    }}
+                    onClear={() => clearVoice()}
+                    showTune
+                    pitch={state.voicePitch}
+                    harmony={state.voiceHarmony}
+                    resemblance={state.voiceCoverStrength}
+                    onPitchChange={(next) => patch({ voicePitch: next })}
+                    onHarmonyChange={(next) => patch({ voiceHarmony: next })}
+                    onResemblanceChange={(next) => patch({ voiceCoverStrength: next })}
+                    onManage={openManageVoices}
+                    onCreate={() => setCreateVoiceOpen(true)}
+                  />
+
+                  <VoiceCreate
+                    isOpen={createVoiceOpen}
+                    onClose={() => setCreateVoiceOpen(false)}
+                    songs={feedState.tracks
+                      .filter((t) => t.status === 'ready')
+                      .map((t) => t.song)}
+                    readAddress={readAddress}
+                    refreshVoices={refreshVoices}
+                    rememberVoice={rememberVoice}
+                    onCreated={(voice) => {
+                      selectSavedVoice(voice.id);
+                      patch({ useVoice: true, instrumental: false });
+                    }}
+                  />
                 </div>
               </div>
               {state.instrumental ? (
@@ -266,7 +360,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
         {state.activeSection === 'params' && (
           <div className="studio-card-body">
             <div className="studio-params-pills-grid">
-              <Tooltip title="Select up to 3 genres and sub-genres">
+              <Tooltip title={`Select up to ${tagLimits.genres} genres and sub-genres`}>
                 <button
                   type="button"
                   className={`studio-param-pill ${state.activeGenres.length > 0 ? 'configured' : ''}`}
@@ -274,7 +368,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                 >
                   <div className="studio-param-pill-header">
                     <span className="studio-param-pill-label">
-                      GENRES ({state.activeGenres.length}/3)
+                      GENRES ({state.activeGenres.length}/{tagLimits.genres})
                     </span>
                     <span className="studio-param-pill-icon">⚙</span>
                   </div>
@@ -292,7 +386,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                 >
                   <div className="studio-param-pill-header">
                     <span className="studio-param-pill-label">
-                      PRODUCTION ({state.activeProduction.length}/4)
+                      PRODUCTION ({state.activeProduction.length}/{tagLimits.production})
                     </span>
                     <span className="studio-param-pill-icon">⚙</span>
                   </div>
@@ -302,7 +396,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                 </button>
               </Tooltip>
 
-              <Tooltip title="Select up to 3 emotional tones and sonic atmospheres">
+              <Tooltip title={`Select up to ${tagLimits.mood} emotional tones and sonic atmospheres`}>
                 <button
                   type="button"
                   className={`studio-param-pill ${state.activeMoods.length > 0 ? 'configured' : ''}`}
@@ -310,7 +404,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                 >
                   <div className="studio-param-pill-header">
                     <span className="studio-param-pill-label">
-                      MOOD ({state.activeMoods.length}/3)
+                      MOOD ({state.activeMoods.length}/{tagLimits.mood})
                     </span>
                     <span className="studio-param-pill-icon">⚙</span>
                   </div>
@@ -329,7 +423,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                 >
                   <div className="studio-param-pill-header">
                     <span className="studio-param-pill-label">
-                      VOCAL ({state.instrumental ? 0 : state.activeVocals.length}/4)
+                      VOCAL ({state.instrumental ? 0 : state.activeVocals.length}/{tagLimits.vocal})
                     </span>
                     <span className="studio-param-pill-icon">⚙</span>
                   </div>
@@ -351,7 +445,9 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                     <span className="studio-param-pill-icon">⚙</span>
                   </div>
                   <div className="studio-param-pill-val">
-                    {state.audioDurationSeconds ? `${state.audioDurationSeconds}s` : '120s (DEFAULT)'}
+                    {state.audioDurationSeconds
+                      ? `${state.audioDurationSeconds}s`
+                      : `${durationDefault}s (DEFAULT)`}
                   </div>
                 </button>
               </Tooltip>

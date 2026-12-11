@@ -11,7 +11,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({ ctrl }) => {
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
 
   const availableModes = (generation?.modes ?? [])
-    .slice()
+    .filter((m) => m.id === 'turbo' || m.id === 'sft')
     .sort((a, b) => Number(b.id === 'turbo') - Number(a.id === 'turbo'));
   const activeModeObj = availableModes.find((m) => m.id === state.model);
 
@@ -74,12 +74,9 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({ ctrl }) => {
                 {availableModes.map((mode) => {
                   const isFast = mode.id === 'turbo';
                   const isActive = state.model === mode.id;
-                  const detailParts = [
-                    mode.eta,
-                    typeof mode.credits === 'number' ? `${mode.credits} credits` : null,
-                  ].filter(Boolean);
-                  const detailLine =
-                    mode.description || (detailParts.length > 0 ? detailParts.join(' · ') : '');
+                  const creditTag =
+                    typeof mode.credits === 'number' ? `${mode.credits} CR` : null;
+                  const detailLine = [mode.description, mode.eta].filter(Boolean).join(' · ');
                   return (
                     <button
                       key={mode.id}
@@ -92,7 +89,12 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({ ctrl }) => {
                       }}
                     >
                       <div className="studio-model-option-head">
-                        <span className="studio-model-option-title">{mode.label}</span>
+                        <span className="studio-model-option-title">
+                          {mode.label}
+                          {creditTag && (
+                            <span className="studio-model-option-credits"> · {creditTag}</span>
+                          )}
+                        </span>
                         {isActive && <span className="studio-model-option-check">✓</span>}
                       </div>
                       {detailLine && <span className="studio-model-option-sub">{detailLine}</span>}

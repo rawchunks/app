@@ -7,7 +7,6 @@ import {
   ListStart,
   Loader2,
   Lock,
-  Mic2,
   Pause,
   Play,
   ShieldAlert,
@@ -80,8 +79,14 @@ export interface StudioFeedProps {
 }
 
 export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
-  const { state, patch, feedState, feedPanelRef, togglePublic, publicPending, handleSaveVoice } =
-    ctrl;
+  const {
+    state,
+    patch,
+    feedState,
+    feedPanelRef,
+    togglePublic,
+    publicPending,
+  } = ctrl;
 
   const feedTotalPages = Math.max(1, Math.ceil(feedState.tracks.length / state.feedPageSize));
   const clampedFeedPage = Math.min(state.feedPage, feedTotalPages - 1);
@@ -93,7 +98,7 @@ export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
   return (
     <div ref={feedPanelRef} className="studio-panel-feed panel">
       <div className="studio-feed-header">
-        <Glitch text="VARIATIONS_FEED" />
+        <Glitch text="VARIATIONS" />
         <div className="studio-feed-header-right">
           {feedTotalPages > 1 && (
             <div className="studio-feed-pager">
@@ -282,20 +287,6 @@ export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
                             </Button>
                           </Tooltip>
                         )}
-                        <Tooltip
-                          title="Save Voice"
-                          description="Extract vocal timbre profile from track"
-                        >
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            data-guide="studio.feed-save-voice"
-                            aria-label="SAVE VOICE"
-                            onClick={() => void handleSaveVoice(t)}
-                          >
-                            <Mic2 size={12} />
-                          </Button>
-                        </Tooltip>
                         <FeedCheckAction
                           song={t.song}
                           onOpen={(song) => patch({ checkReportSong: song })}
