@@ -262,10 +262,10 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       size="md"
     >
       <div className="studio-param-modal-content">
-        <div className="studio-voice-mode-switch">
+        <div className="picker-tabs">
           <button
             type="button"
-            className={`studio-voice-mode-btn ${albumTab === 'details' ? 'active' : ''}`}
+            className={`picker-tab ${albumTab === 'details' ? 'active' : ''}`}
             onClick={() => setAlbumTab('details')}
           >
             <Disc3 size={13} />
@@ -273,12 +273,12 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
           </button>
           <button
             type="button"
-            className={`studio-voice-mode-btn ${albumTab === 'tracks' ? 'active' : ''}`}
+            className={`picker-tab ${albumTab === 'tracks' ? 'active' : ''}`}
             onClick={() => setAlbumTab('tracks')}
           >
             <Music size={13} />
             <span>TRACKS</span>
-            <span className="studio-voice-count-badge">{selectedSongIds.length}</span>
+            <span className="picker-count">{selectedSongIds.length}</span>
           </button>
         </div>
 
@@ -354,10 +354,10 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
         {albumTab === 'tracks' && (
           <div className="album-tracks-tab-body">
             {creatorTracks.length === 0 ? (
-              <div className="studio-voice-empty-state">
-                <Music size={24} className="studio-voice-empty-icon" />
-                <span className="studio-voice-empty-title">NO TRACKS AVAILABLE</span>
-                <span className="studio-voice-empty-desc">
+              <div className="picker-empty">
+                <Music size={24} className="picker-empty-icon" />
+                <span className="picker-empty-title">NO TRACKS AVAILABLE</span>
+                <span className="picker-empty-desc">
                   Generate songs in Studio first to include them in this album.
                 </span>
               </div>
@@ -428,20 +428,20 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                         label="available tracks"
                       />
                     </div>
-                    <div className="studio-voice-list">
+                    <div className="picker-list">
                       {availablePager.items.map((s) => (
                         <button
                           type="button"
                           key={s.id}
-                          className="studio-voice-card"
+                          className="picker-card"
                           onClick={() => addTrack(s.id)}
                         >
-                          <div className="studio-voice-card-header">
-                            <div className="studio-voice-card-title-wrap">
-                              <Plus size={12} className="studio-voice-card-icon" />
-                              <span className="studio-voice-card-name">{s.title}</span>
+                          <div className="picker-card-header">
+                            <div className="picker-card-title-wrap">
+                              <Plus size={12} className="picker-card-icon" />
+                              <span className="picker-card-name">{s.title}</span>
                             </div>
-                            <div className="studio-voice-card-badges">
+                            <div className="picker-card-badges">
                               {s.public && <Badge variant="primary">LIVE</Badge>}
                             </div>
                           </div>
