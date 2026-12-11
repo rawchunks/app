@@ -1,4 +1,7 @@
+import { useContext, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { IdentityContext } from '../contexts/identity';
+import { api } from '../lib/api/client';
 import { playlistsApi } from '../lib/api/collections';
 import { keys } from '../lib/api/keys';
 import { canonical } from '../lib/address';
@@ -7,7 +10,7 @@ import type { Playlist } from '../lib/schema';
 
 export function usePublicPlaylists(limit = 50) {
   const cacheKey = `playlists:public:${limit}`;
-  const cached = readTimed<Playlist[]>(cacheKey);
+  const cached = useMemo(() => readTimed<Playlist[]>(cacheKey), [cacheKey]);
   return useQuery({
     queryKey: keys.playlists.public(limit),
     initialData: () => cached?.data,
@@ -22,12 +25,16 @@ export function usePublicPlaylists(limit = 50) {
 }
 
 export function useCreatorPlaylists(creatorAddress?: string | null) {
+  const identity = useContext(IdentityContext);
   const addr = canonical(creatorAddress);
   const cacheKey = addr ? `playlists:creator:${addr}` : '';
-  const cached = cacheKey ? readTimed<Playlist[]>(cacheKey) : null;
+  const cached = useMemo(() => (cacheKey ? readTimed<Playlist[]>(cacheKey) : null), [cacheKey]);
+  const waitForReconnect = Boolean(
+    identity?.isReconnecting && addr && !api.getSignedSessionToken(addr),
+  );
   return useQuery({
     queryKey: keys.playlists.creator(addr),
-    enabled: Boolean(addr),
+    enabled: Boolean(addr) && !waitForReconnect,
     initialData: () => cached?.data,
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Playlist[]> => {

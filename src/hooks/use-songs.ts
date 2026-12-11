@@ -1,16 +1,42 @@
-import { useQuery } from '@tanstack/react-query';
+import { useContext, useMemo } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { IdentityContext } from '../contexts/identity';
 import { api } from '../lib/api/client';
 import { keys } from '../lib/api/keys';
-import { normalizeSong } from '../lib/api/songs';
+import { bindSongsQueryClient, normalizeSong } from '../lib/api/songs';
 import { canonical } from '../lib/address';
+import { resolveAccountStorageKey } from '../lib/storage/account';
 import { readSongsWithTimestamp, writeSongs } from '../lib/storage/catalog';
 import { readTimed, writeTimed } from '../lib/storage/quota';
 import type { Song, Folds, Page } from '../lib/schema';
 
-export function useSongs() {
-  const cached = readSongsWithTimestamp('public');
+const songsSnapshotMirror = new Map<string, { data: Song[]; updatedAt: number }>();
+
+function readMirroredSongs(scopeKey: string): { data: Song[]; updatedAt: number } | null {
+  const hit = songsSnapshotMirror.get(scopeKey);
+  if (hit) return hit;
+  const fromDisk = readSongsWithTimestamp(scopeKey);
+  if (fromDisk) {
+    songsSnapshotMirror.set(scopeKey, fromDisk);
+  }
+  return fromDisk;
+}
+
+function writeMirroredSongs(songs: Song[], scopeKey = 'public'): void {
+  songsSnapshotMirror.set(scopeKey, { data: songs, updatedAt: Date.now() });
+  writeSongs(songs, scopeKey === 'public' ? undefined : scopeKey);
+}
+
+export function useSongs(options?: { enabled?: boolean }) {
+  const queryClient = useQueryClient();
+  bindSongsQueryClient(queryClient);
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
+  const onEditorRoute = pathname === '/editor' || pathname.startsWith('/editor/');
+  const enabled = options?.enabled ?? !onEditorRoute;
+  const cached = useMemo(() => readMirroredSongs('public'), []);
   return useQuery({
     queryKey: keys.songs.public,
+    enabled,
     initialData: () => cached?.data,
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     staleTime: 60_000,
@@ -21,7 +47,7 @@ export function useSongs() {
       if (!Array.isArray(songs) || songs.some((song) => typeof song.id !== 'string' || song.public !== true)) {
         throw new Error('Invalid public catalogue');
       }
-      writeSongs(songs);
+      writeMirroredSongs(songs, 'public');
       return songs;
     },
     retry: false,
@@ -29,15 +55,20 @@ export function useSongs() {
 }
 
 export function useCreatorSongs(creatorAddress?: string | null, limit = 100) {
+  const identity = useContext(IdentityContext);
   const canon = canonical(creatorAddress);
-  const cached = canon ? readSongsWithTimestamp(canon) : null;
+  const storageKey = resolveAccountStorageKey(creatorAddress) || canon;
+  const mirrorKey = storageKey || canon;
+  const cached = useMemo(() => (mirrorKey ? readMirroredSongs(mirrorKey) : null), [mirrorKey]);
+  const waitForReconnect = Boolean(
+    identity?.isReconnecting && canon && !api.getSignedSessionToken(canon),
+  );
   return useQuery({
-    queryKey: keys.songs.creator(canon, limit),
-    enabled: Boolean(canon),
+    queryKey: keys.songs.creator(mirrorKey, limit),
+    enabled: Boolean(canon) && !waitForReconnect,
     initialData: () => cached?.data,
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     staleTime: 60_000,
-    refetchOnMount: 'always',
     queryFn: async ({ signal }): Promise<Song[]> => {
       if (!canon) return [];
       const res = await api.fetch(
@@ -48,7 +79,7 @@ export function useCreatorSongs(creatorAddress?: string | null, limit = 100) {
       if (!res.ok) throw new Error(dbSongs?.error || 'Could not load your songs');
       if (!Array.isArray(dbSongs)) throw new Error('Invalid song collection');
       const mapped: Song[] = dbSongs.map(normalizeSong);
-      writeSongs(mapped, canon);
+      writeMirroredSongs(mapped, mirrorKey);
       return mapped;
     },
     retry: false,
@@ -61,7 +92,7 @@ export function useMarketFolds(
   windowMinutes = 60
 ) {
   const cacheKey = `market:folds:${foldLimit}:${windowMinutes}`;
-  const cached = readTimed<Folds>(cacheKey);
+  const cached = useMemo(() => readTimed<Folds>(cacheKey), [cacheKey]);
   return useQuery({
     queryKey: ['market', 'folds', foldLimit, windowMinutes],
     initialData: () => cached?.data,
@@ -81,13 +112,15 @@ export function useMarketFolds(
             if (k && k !== cacheKey && k.startsWith('market:folds:')) stale.push(k);
           }
           for (const k of stale) localStorage.removeItem(k);
-        } catch { }
+        } catch (err) {
+          console.warn('[songs] Failed to prune stale market folds cache:', err);
+        }
       }
       writeTimed(cacheKey, folds);
       return folds;
     },
     refetchInterval: refetchIntervalMs,
-    staleTime: 60_000,
+    staleTime: 5 * 60_000,
     retry: false,
   });
 }
@@ -118,7 +151,7 @@ export function usePaginatedSongs(options: PaginatedSongsOptions = {}) {
   } = options;
 
   return useQuery({
-    queryKey: ['songs', 'paginated', { sort, limit, offset, creator, genre, search, sinceMinutes }],
+    queryKey: keys.songs.paginated({ sort, limit, offset, creator, genre, search, sinceMinutes }),
     enabled,
     refetchInterval: refetchIntervalMs,
     queryFn: async ({ signal }): Promise<Page> => {

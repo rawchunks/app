@@ -1,4 +1,7 @@
+import { useContext, useMemo } from 'react';
 import { useQuery, type QueryClient } from '@tanstack/react-query';
+import { IdentityContext } from '../contexts/identity';
+import { api } from '../lib/api/client';
 import { albumsApi } from '../lib/api/collections';
 import { keys } from '../lib/api/keys';
 import { canonical } from '../lib/address';
@@ -100,7 +103,7 @@ export function invalidateAlbumRelatedCaches(queryClient: QueryClient): Promise<
 }
 
 export function usePublicAlbums() {
-  const cached = readTimed<Album[]>('albums:public');
+  const cached = useMemo(() => readTimed<Album[]>('albums:public'), []);
   return useQuery({
     queryKey: keys.albums.public,
     initialData: () => cached?.data,
@@ -115,12 +118,16 @@ export function usePublicAlbums() {
 }
 
 export function useCreatorAlbums(creatorAddress?: string | null) {
+  const identity = useContext(IdentityContext);
   const addr = canonical(creatorAddress);
   const cacheKey = addr ? `albums:creator:${addr}` : '';
-  const cached = cacheKey ? readTimed<Album[]>(cacheKey) : null;
+  const cached = useMemo(() => (cacheKey ? readTimed<Album[]>(cacheKey) : null), [cacheKey]);
+  const waitForReconnect = Boolean(
+    identity?.isReconnecting && addr && !api.getSignedSessionToken(addr),
+  );
   return useQuery({
     queryKey: keys.albums.creator(addr),
-    enabled: Boolean(addr),
+    enabled: Boolean(addr) && !waitForReconnect,
     initialData: () => cached?.data,
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<Album[]> => {
