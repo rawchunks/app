@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 
 export interface Dimensions {
   width: number;
@@ -12,11 +12,17 @@ function readMatch(query: string): boolean {
 
 export function useMedia(query: string): boolean {
   const [matches, setMatches] = useState(() => readMatch(query));
+  const matchesRef = useRef(matches);
+  matchesRef.current = matches;
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia(query);
-    const update = () => setMatches(mq.matches);
+    const update = () => {
+      if (mq.matches !== matchesRef.current) {
+        setMatches(mq.matches);
+      }
+    };
     update();
     if (typeof mq.addEventListener === 'function') {
       mq.addEventListener('change', update);

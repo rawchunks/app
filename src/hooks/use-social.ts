@@ -1,6 +1,7 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useContext, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
+import { IdentityContext } from '../contexts/identity';
 import { api } from '../lib/api/client';
 import { canonical } from '../lib/address';
 import { readTimed, writeTimed } from '../lib/storage/quota';
@@ -22,14 +23,18 @@ function writeLocalList(key: string, items: string[]): void {
 }
 
 export function useLikes(userAddress?: string | null) {
+  const identity = useContext(IdentityContext);
   const addr = canonical(userAddress);
   const cacheKey = addr ? `likes:${addr.toLowerCase()}` : '';
   const queryClient = useQueryClient();
-  const cached = cacheKey ? readLocalListWithTs(cacheKey) : null;
+  const cached = useMemo(() => (cacheKey ? readLocalListWithTs(cacheKey) : null), [cacheKey]);
+  const waitForReconnect = Boolean(
+    identity?.isReconnecting && addr && !api.getSignedSessionToken(addr),
+  );
 
   const query = useQuery({
     queryKey: ['social', 'likes', addr.toLowerCase()],
-    enabled: Boolean(addr),
+    enabled: Boolean(addr) && !waitForReconnect,
     initialData: () => cached?.data ?? [],
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<string[]> => {
@@ -143,14 +148,18 @@ export function useLikes(userAddress?: string | null) {
 }
 
 export function useFollows(userAddress?: string | null) {
+  const identity = useContext(IdentityContext);
   const addr = canonical(userAddress);
   const cacheKey = addr ? `follows:${addr.toLowerCase()}` : '';
   const queryClient = useQueryClient();
-  const cached = cacheKey ? readLocalListWithTs(cacheKey) : null;
+  const cached = useMemo(() => (cacheKey ? readLocalListWithTs(cacheKey) : null), [cacheKey]);
+  const waitForReconnect = Boolean(
+    identity?.isReconnecting && addr && !api.getSignedSessionToken(addr),
+  );
 
   const query = useQuery({
     queryKey: ['social', 'follows', addr.toLowerCase()],
-    enabled: Boolean(addr),
+    enabled: Boolean(addr) && !waitForReconnect,
     initialData: () => cached?.data ?? [],
     initialDataUpdatedAt: cached?.updatedAt ?? 0,
     queryFn: async ({ signal }): Promise<string[]> => {
@@ -308,7 +317,6 @@ export function useCreatorSocial(creatorAddress?: string | null, viewerAddress?:
       const qs = viewer ? `?viewer=${encodeURIComponent(viewer)}` : '';
       const res = await api.fetch(`/api/creators/${encodeURIComponent(target)}/social${qs}`, {
         signal,
-        ...(viewer ? { userAddress: viewer } : {}),
       });
       if (!res.ok) {
         return {

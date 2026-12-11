@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { canonical } from '@/lib/address';
+import { canonical, isEvm, isSvm } from '@/lib/address';
 import { keys } from '@/lib/api/keys';
 import {
   readCachedProfile,
@@ -81,6 +81,68 @@ function persistWalletPair(u: WalletPairProfile, queryClient?: QueryClient): voi
   }
 }
 
+const inFlightProfileLookups = new Map<string, Promise<WalletPairProfile | null>>();
+
+interface QueuedProfileWaiter {
+  addr: string;
+  queryClient?: QueryClient;
+  resolve: (value: WalletPairProfile | null) => void;
+}
+
+let pendingBatchWaiters: QueuedProfileWaiter[] = [];
+let pendingBatchAddresses = new Set<string>();
+let batchFlushScheduled = false;
+
+function indexWalletPair(map: Map<string, WalletPairProfile>, pair: WalletPairProfile): void {
+  if (pair.evmAddress) map.set(pair.evmAddress.toLowerCase(), pair);
+  if (pair.svmAddress && !pair.svmAddress.startsWith('svm_pending_')) {
+    map.set(pair.svmAddress, pair);
+  }
+}
+
+function flushQueuedProfileBatch(): void {
+  batchFlushScheduled = false;
+  const waiters = pendingBatchWaiters;
+  const addresses = Array.from(pendingBatchAddresses);
+  pendingBatchWaiters = [];
+  pendingBatchAddresses = new Set<string>();
+  if (addresses.length === 0) return;
+
+  const queryClient = waiters.find((w) => w.queryClient)?.queryClient;
+  void fetchUserProfilesBatch(addresses, undefined, queryClient).then((pairs) => {
+    const byAddr = new Map<string, WalletPairProfile>();
+    for (const pair of pairs) indexWalletPair(byAddr, pair);
+    for (const waiter of waiters) {
+      const hit = byAddr.get(waiter.addr) ?? byAddr.get(waiter.addr.toLowerCase()) ?? null;
+      waiter.resolve(hit);
+    }
+  });
+}
+
+function enqueueBatchedProfileLookup(
+  canon: string,
+  queryClient?: QueryClient,
+): Promise<WalletPairProfile | null> {
+  const existing = inFlightProfileLookups.get(canon);
+  if (existing) return existing;
+
+  const promise = new Promise<WalletPairProfile | null>((resolve) => {
+    pendingBatchAddresses.add(canon);
+    pendingBatchWaiters.push({ addr: canon, queryClient, resolve });
+    if (!batchFlushScheduled) {
+      batchFlushScheduled = true;
+      queueMicrotask(flushQueuedProfileBatch);
+    }
+  }).finally(() => {
+    if (inFlightProfileLookups.get(canon) === promise) {
+      inFlightProfileLookups.delete(canon);
+    }
+  });
+
+  inFlightProfileLookups.set(canon, promise);
+  return promise;
+}
+
 export async function fetchUserProfile(
   addressOrHandle: string,
   signal?: AbortSignal,
@@ -88,15 +150,35 @@ export async function fetchUserProfile(
 ): Promise<WalletPairProfile | null> {
   const canon = canonical(addressOrHandle) || addressOrHandle.trim();
   if (!canon) return null;
-  try {
-    const res = await api.fetch(`/api/user/${encodeURIComponent(canon)}`, { signal });
-    if (!res.ok) return null;
-    const data = (await res.json()) as WalletPairProfile | null;
-    if (data) persistWalletPair(data, queryClient);
-    return data;
-  } catch {
-    return null;
+
+  const inflight = inFlightProfileLookups.get(canon);
+  if (inflight) return inflight;
+
+  if (isEvm(canon) || isSvm(canon)) {
+    return enqueueBatchedProfileLookup(canon, queryClient);
   }
+
+  const run = (async (): Promise<WalletPairProfile | null> => {
+    try {
+      const res = await api.fetch(`/api/user/${encodeURIComponent(canon)}`, { signal });
+      if (!res.ok) return null;
+      const data = (await res.json()) as WalletPairProfile | null;
+      if (data) persistWalletPair(data, queryClient);
+      return data;
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        console.warn('[profile] Failed to fetch profile:', err);
+      }
+      return null;
+    }
+  })().finally(() => {
+    if (inFlightProfileLookups.get(canon) === run) {
+      inFlightProfileLookups.delete(canon);
+    }
+  });
+
+  inFlightProfileLookups.set(canon, run);
+  return run;
 }
 
 export async function fetchUserProfilesBatch(
@@ -135,6 +217,7 @@ export async function fetchUserProfilesBatch(
         banner: stored.banner ?? null,
         socials: Array.isArray(stored.socials) ? stored.socials : [],
       };
+      queryClient?.setQueryData(keys.profile.user(addr), toUserProfile(pair));
       const pairKey = `${pair.evmAddress}:${pair.svmAddress}`;
       if (!seenPairs.has(pairKey)) {
         seenPairs.add(pairKey);
@@ -149,20 +232,47 @@ export async function fetchUserProfilesBatch(
     return cachedOut;
   }
 
+  const batchPromise = (async (): Promise<Map<string, WalletPairProfile>> => {
+    const resolvedMap = new Map<string, WalletPairProfile>();
+    try {
+      const res = await api.fetch(
+        `/api/users?addresses=${encodeURIComponent(staleOrMissing.join(','))}`,
+        { signal },
+      );
+      if (!res.ok) return resolvedMap;
+      const data = await res.json();
+      const users: WalletPairProfile[] = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.users)
+          ? data.users
+          : [];
+      for (const u of users) {
+        persistWalletPair(u, queryClient);
+        indexWalletPair(resolvedMap, u);
+      }
+      return resolvedMap;
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        console.warn('[profile] Batch profile lookup failed:', err);
+      }
+      return resolvedMap;
+    }
+  })();
+
+  const registered: Array<{ addr: string; promise: Promise<WalletPairProfile | null> }> = [];
+  for (const addr of staleOrMissing) {
+    if (!inFlightProfileLookups.has(addr)) {
+      const lookup = batchPromise.then(
+        (map) => map.get(addr) ?? map.get(addr.toLowerCase()) ?? null,
+      );
+      inFlightProfileLookups.set(addr, lookup);
+      registered.push({ addr, promise: lookup });
+    }
+  }
+
   try {
-    const res = await api.fetch(
-      `/api/users?addresses=${encodeURIComponent(staleOrMissing.join(','))}`,
-      { signal },
-    );
-    if (!res.ok) return cachedOut;
-    const data = await res.json();
-    const users: WalletPairProfile[] = Array.isArray(data)
-      ? data
-      : Array.isArray(data?.users)
-        ? data.users
-        : [];
-    for (const u of users) {
-      persistWalletPair(u, queryClient);
+    const resolvedMap = await batchPromise;
+    for (const u of resolvedMap.values()) {
       const pairKey = `${u.evmAddress || ''}:${u.svmAddress || ''}`;
       if (!seenPairs.has(pairKey)) {
         seenPairs.add(pairKey);
@@ -170,8 +280,12 @@ export async function fetchUserProfilesBatch(
       }
     }
     return cachedOut;
-  } catch {
-    return cachedOut;
+  } finally {
+    for (const entry of registered) {
+      if (inFlightProfileLookups.get(entry.addr) === entry.promise) {
+        inFlightProfileLookups.delete(entry.addr);
+      }
+    }
   }
 }
 
