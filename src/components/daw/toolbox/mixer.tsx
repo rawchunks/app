@@ -676,6 +676,544 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
   );
 };
 
+interface RoutingMatrixPaneProps {
+  channels: readonly DAWTrack[];
+  allTracks: readonly DAWTrack[];
+  selectedTrack?: DAWTrack;
+  inspectAuxId: AuxReturnId | null;
+  onToggleInspectAux: (auxId: AuxReturnId) => void;
+  onSelectChannel: (trackId: string) => void;
+  onOpenFx: (trackId: string) => void;
+}
+
+const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
+  channels,
+  allTracks,
+  selectedTrack,
+  inspectAuxId,
+  onToggleInspectAux,
+  onSelectChannel,
+  onOpenFx,
+}) => {
+  const updateTrackBus = useDawStore((s) => s.updateTrackBus);
+  const ensureDynamicAuxTrack = useDawStore((s) => s.ensureDynamicAuxTrack);
+  const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
+  const targetTrack =
+    selectedTrack && selectedTrack.id !== 'master' ? selectedTrack : channels[0];
+  const targetBus = targetTrack?.bus ?? DEFAULT_BUS;
+  const targetAutoMode = targetTrack?.autoMode ?? 'read';
+  const busTouchRef = useRef<{ param: 'sendA' | 'sendB' | 'trimDb' | 'width'; baselineNorm: number; baselineRaw: number } | null>(null);
+
+  const recordBusAuto = (param: 'sendA' | 'sendB' | 'trimDb' | 'width', rawVal: number) => {
+    if (!targetTrack || targetAutoMode === 'read') return;
+    const tSec = Number((dspHost.getPlayhead() || useDawStore.getState().playhead || 0).toFixed(3));
+    const norm = automationValueToNorm(param, rawVal);
+    setAutomationPoint(targetTrack.id, param, {
+      time: tSec,
+      value: Number(Math.max(0, Math.min(1, norm)).toFixed(3)),
+    });
+  };
+
+  const startBusTouch = (param: 'sendA' | 'sendB' | 'trimDb' | 'width', rawVal: number) => {
+    if (!targetTrack || targetAutoMode === 'read') return;
+    busTouchRef.current = { param, baselineNorm: automationValueToNorm(param, rawVal), baselineRaw: rawVal };
+    recordBusAuto(param, rawVal);
+  };
+
+  const endBusTouch = () => {
+    const touch = busTouchRef.current;
+    busTouchRef.current = null;
+    if (!touch || !targetTrack || targetAutoMode !== 'touch') return;
+    const tSec = Number(((dspHost.getPlayhead() || useDawStore.getState().playhead || 0) + 0.08).toFixed(3));
+    setAutomationPoint(targetTrack.id, touch.param, {
+      time: tSec,
+      value: Number(touch.baselineNorm.toFixed(3)),
+    });
+    updateTrackBus(targetTrack.id, { [touch.param]: touch.baselineRaw });
+  };
+  const targetColor = targetTrack ? targetTrack.color || getStemColor(targetTrack.name) : 'var(--accent)';
+  const targetFxCount = targetTrack ? countActiveFx(targetTrack) : 0;
+  const scCandidates = useMemo(
+    () =>
+      targetTrack
+        ? allTracks.filter((t) => t.id !== targetTrack.id && t.id !== 'master')
+        : [],
+    [allTracks, targetTrack],
+  );
+
+  const [auxBankPage, setAuxBankPage] = useState(0);
+  const sendAPct = Math.max(0, Math.min(100, targetBus.sendA * 100));
+  const sendBPct = Math.max(0, Math.min(100, targetBus.sendB * 100));
+  const trimPct = Math.max(0, Math.min(100, ((targetBus.trimDb + 18) / 36) * 100));
+  const widthPct = Math.max(0, Math.min(100, (targetBus.width / 2) * 100));
+  const extraSends: SendSlot[] = targetBus.sends ?? [];
+  const dynamicSends = useMemo(
+    () => extraSends.filter((s) => s.auxIdx >= 2).sort((a, b) => a.auxIdx - b.auxIdx),
+    [extraSends],
+  );
+  const auxBankCount = Math.max(1, Math.ceil(dynamicSends.length / AUX_SENDS_PER_BANK));
+  const safeAuxBank = Math.max(0, Math.min(auxBankPage, auxBankCount - 1));
+  const visibleDynamicSends = dynamicSends.slice(
+    safeAuxBank * AUX_SENDS_PER_BANK,
+    (safeAuxBank + 1) * AUX_SENDS_PER_BANK,
+  );
+  const primaryTap: NonNullable<SendSlot['tap']> = extraSends[0]?.tap ?? 'post-fader';
+
+  const handleAssignVca = (rawVal: string) => {
+    if (!targetTrack) return;
+    const vcaIndex = rawVal === '' ? null : Number(rawVal);
+    updateTrackBus(targetTrack.id, { vcaIndex });
+    dawEngine.setTrackVca(targetTrack.id, vcaIndex);
+  };
+
+  const handleToggleSoloSafe = () => {
+    if (!targetTrack) return;
+    const next = !targetBus.soloSafe;
+    updateTrackBus(targetTrack.id, { soloSafe: next });
+    dawEngine.setTrackSoloSafe(targetTrack.id, next);
+  };
+
+  const handleCycleSendTap = () => {
+    if (!targetTrack) return;
+    const idx = SEND_TAPS.findIndex((t) => t.id === primaryTap);
+    const nextTap = SEND_TAPS[(idx + 1) % SEND_TAPS.length].id;
+    const hasAux0 = extraSends.some((s) => s.auxIdx === 0);
+    const hasAux1 = extraSends.some((s) => s.auxIdx === 1);
+    const syncedBase: SendSlot[] = extraSends.map((s) => ({
+      ...s,
+      gain: s.auxIdx === 0 ? targetBus.sendA : s.auxIdx === 1 ? targetBus.sendB : s.gain,
+      tap: nextTap,
+    }));
+    if (!hasAux0) syncedBase.unshift({ auxIdx: 0, gain: targetBus.sendA, tap: nextTap });
+    if (!hasAux1) syncedBase.splice(1, 0, { auxIdx: 1, gain: targetBus.sendB, tap: nextTap });
+    updateTrackBus(targetTrack.id, { sends: syncedBase });
+    for (const s of syncedBase) {
+      dawEngine.setTrackSend(targetTrack.id, s);
+    }
+  };
+
+  const handleUpdatePrimarySend = (auxIdx: 0 | 1, gain: number) => {
+    if (!targetTrack) return;
+    const key = auxIdx === 0 ? 'sendA' : 'sendB';
+    const hasEntry = extraSends.some((s) => s.auxIdx === auxIdx);
+    const nextSends = hasEntry
+      ? extraSends.map((s) => (s.auxIdx === auxIdx ? { ...s, gain } : s))
+      : undefined;
+    updateTrackBus(targetTrack.id, {
+      [key]: gain,
+      ...(nextSends ? { sends: nextSends } : {}),
+    });
+    if (nextSends) {
+      const changed = nextSends.find((s) => s.auxIdx === auxIdx);
+      if (changed) dawEngine.setTrackSend(targetTrack.id, changed);
+    }
+    recordBusAuto(key, gain);
+  };
+
+  const handleAddDynamicAux = () => {
+    if (!targetTrack) return;
+    const used = new Set(extraSends.map((s) => s.auxIdx));
+    let nextIdx = 2;
+    while (used.has(nextIdx) && nextIdx < 16) nextIdx += 1;
+    if (nextIdx >= 16) return;
+    const auxTrack = ensureDynamicAuxTrack(nextIdx);
+    if (auxTrack.id === targetTrack.id) return;
+    const slot: SendSlot = { auxIdx: nextIdx, gain: 0.25, tap: primaryTap, followPan: true };
+    const updatedSends = [...extraSends, slot];
+    updateTrackBus(targetTrack.id, { sends: updatedSends });
+    dawEngine.setAuxBus(nextIdx, auxTrack.id);
+    dawEngine.setTrackSend(targetTrack.id, slot);
+    const nextDynamicCount = updatedSends.filter((s) => s.auxIdx >= 2).length;
+    setAuxBankPage(Math.floor((nextDynamicCount - 1) / AUX_SENDS_PER_BANK));
+  };
+
+  const handleUpdateDynamicSend = (auxIdx: number, patch: Partial<SendSlot>) => {
+    if (!targetTrack) return;
+    const updatedSends = extraSends.map((s) => (s.auxIdx === auxIdx ? { ...s, ...patch } : s));
+    updateTrackBus(targetTrack.id, { sends: updatedSends });
+    const changed = updatedSends.find((s) => s.auxIdx === auxIdx);
+    if (changed) dawEngine.setTrackSend(targetTrack.id, changed);
+  };
+
+  return (
+    <div className="wb-routing-pane" aria-label="Channel Routing and Aux Matrix">
+      {channels.length > 0 && targetTrack && (
+        <>
+          <div className="wb-routing-tabs" role="tablist" aria-label="Routing channel">
+            {channels.map((ch) => {
+              const isSel = ch.id === targetTrack.id;
+              const chColor = ch.color || getStemColor(ch.name);
+              const outBus = ch.bus?.outBus || 'master';
+              const grpTag = outBus.startsWith('group') ? `G${outBus.slice(5)}` : null;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSel}
+                  className={`wb-routing-tab ${isSel ? 'is-active' : ''}`}
+                  style={{ '--ch-color': chColor } as React.CSSProperties}
+                  onClick={() => onSelectChannel(ch.id)}
+                >
+                  <span className="wb-track-pill-dot" />
+                  <span>{formatTrackBadgeCode(ch)}</span>
+                  {grpTag && <span className="wb-routing-tab-bus">{grpTag}</span>}
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            className="wb-routing-card"
+            style={{ '--ch-color': targetColor } as React.CSSProperties}
+          >
+            <div className="wb-routing-select-row">
+              <Tooltip title="Output Bus" description="Route channel to Master or Group Bus 1–4">
+                <select
+                  className="wb-route-select"
+                  aria-label={`${targetTrack.name} output bus`}
+                  value={targetBus.outBus || 'master'}
+                  onChange={(e) => updateTrackBus(targetTrack.id, { outBus: e.target.value })}
+                >
+                  {OUT_BUS_OPTIONS.filter((opt) => opt.id !== targetTrack.id).map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      OUT: {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </Tooltip>
+
+              <Tooltip title="Sidechain Key" description="Pick an external sidechain key source for dynamics">
+                <select
+                  className="wb-route-select"
+                  aria-label={`${targetTrack.name} sidechain key`}
+                  value={targetBus.sidechainSource ?? ''}
+                  onChange={(e) =>
+                    updateTrackBus(targetTrack.id, { sidechainSource: e.target.value || null })
+                  }
+                >
+                  <option value="">SC: OFF</option>
+                  {scCandidates.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      SC: {formatTrackBadgeCode(c)}
+                    </option>
+                  ))}
+                </select>
+              </Tooltip>
+
+              <Tooltip title="VCA Group" description="Assign channel to VCA Master 1–4">
+                <select
+                  className="wb-route-select"
+                  aria-label={`${targetTrack.name} VCA group`}
+                  value={targetBus.vcaIndex === null || targetBus.vcaIndex === undefined ? '' : String(targetBus.vcaIndex)}
+                  onChange={(e) => handleAssignVca(e.target.value)}
+                >
+                  <option value="">VCA: OFF</option>
+                  {VCA_INDICES.map((vIdx) => (
+                    <option key={vIdx} value={String(vIdx)}>
+                      VCA {vIdx + 1}
+                    </option>
+                  ))}
+                </select>
+              </Tooltip>
+            </div>
+
+            <div className="wb-routing-flags">
+                <Tooltip title="Solo-Safe" description="Keep channel audible when other tracks are soloed">
+                  <button
+                    type="button"
+                    className={`wb-btn-xs ${targetBus.soloSafe ? 'is-amber' : ''}`}
+                    aria-pressed={Boolean(targetBus.soloSafe)}
+                    aria-label={`Solo-safe ${targetTrack.name}`}
+                    onClick={handleToggleSoloSafe}
+                  >
+                    SAFE
+                  </button>
+                </Tooltip>
+                <Tooltip title="Send Tap Point" description="Cycle sends between Pre-FX, Pre-Fader, and Post-Fader">
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    aria-label={`${targetTrack.name} send tap`}
+                    onClick={handleCycleSendTap}
+                  >
+                    {SEND_TAPS.find((t) => t.id === primaryTap)?.label ?? 'POST'}
+                  </button>
+                </Tooltip>
+                <Tooltip title="Add Aux Send (up to 16)" description="Add another dynamic aux send slot on this channel">
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    disabled={extraSends.filter((s) => s.auxIdx >= 2).length >= 14}
+                    onClick={handleAddDynamicAux}
+                  >
+                    +AUX
+                  </button>
+                </Tooltip>
+                <Tooltip title={targetBus.polarity ? 'Polarity Inverted (Ø)' : 'Invert Polarity (Ø)'}>
+                  <button
+                    type="button"
+                    className={`wb-msr-btn ${targetBus.polarity ? 'r-on' : ''}`}
+                    aria-pressed={targetBus.polarity}
+                    aria-label={`Invert phase ${targetTrack.name}`}
+                    onClick={() => updateTrackBus(targetTrack.id, { polarity: !targetBus.polarity })}
+                  >
+                    Ø
+                  </button>
+                </Tooltip>
+                <Tooltip title={targetBus.mono ? 'Mono Sum Active' : 'Sum Channel to Mono'}>
+                  <button
+                    type="button"
+                    className={`wb-msr-btn ${targetBus.mono ? 's-on' : ''}`}
+                    aria-pressed={targetBus.mono}
+                    aria-label={`Mono sum ${targetTrack.name}`}
+                    onClick={() => updateTrackBus(targetTrack.id, { mono: !targetBus.mono })}
+                  >
+                    Σ
+                  </button>
+                </Tooltip>
+                <Tooltip title={`Open ${targetTrack.name} FX Chain`}>
+                  <button
+                    type="button"
+                    className={`wb-btn-xs ${targetFxCount > 0 ? 'is-green' : ''}`}
+                    onClick={() => onOpenFx(targetTrack.id)}
+                  >
+                    {targetFxCount > 0 ? `${targetFxCount} FX` : '+ FX'}
+                  </button>
+                </Tooltip>
+            </div>
+
+            <div className="wb-routing-sliders-grid">
+              <Tooltip
+                title={`Send A (${Math.round(targetBus.sendA * 100)}%)`}
+                description="Send signal to Aux A return · Double-click to zero"
+              >
+                <div className="wb-routing-slider">
+                  <div className="wb-routing-slider-head">
+                    <span>SEND A</span>
+                    <span>{Math.round(targetBus.sendA * 100)}%</span>
+                  </div>
+                  <div
+                    className="wb-color-slider is-sq"
+                    style={{ '--band-color': 'var(--accent)' } as React.CSSProperties}
+                  >
+                    <div className="wb-color-slider-fill" style={{ width: `${sendAPct}%` }} />
+                    <input
+                      type="range"
+                      aria-label={`${targetTrack.name} Send A`}
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={targetBus.sendA}
+                      onPointerDown={() => startBusTouch('sendA', targetBus.sendA)}
+                      onPointerUp={endBusTouch}
+                      onPointerCancel={endBusTouch}
+                      onChange={(e) => {
+                        handleUpdatePrimarySend(0, parseFloat(e.target.value));
+                      }}
+                      onDoubleClick={() => {
+                        handleUpdatePrimarySend(0, 0);
+                      }}
+                    />
+                  </div>
+                </div>
+              </Tooltip>
+
+              <Tooltip
+                title={`Send B (${Math.round(targetBus.sendB * 100)}%)`}
+                description="Send signal to Aux B return · Double-click to zero"
+              >
+                <div className="wb-routing-slider">
+                  <div className="wb-routing-slider-head">
+                    <span>SEND B</span>
+                    <span>{Math.round(targetBus.sendB * 100)}%</span>
+                  </div>
+                  <div
+                    className="wb-color-slider is-sq"
+                    style={{ '--band-color': 'var(--violet)' } as React.CSSProperties}
+                  >
+                    <div className="wb-color-slider-fill" style={{ width: `${sendBPct}%` }} />
+                    <input
+                      type="range"
+                      aria-label={`${targetTrack.name} Send B`}
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={targetBus.sendB}
+                      onPointerDown={() => startBusTouch('sendB', targetBus.sendB)}
+                      onPointerUp={endBusTouch}
+                      onPointerCancel={endBusTouch}
+                      onChange={(e) => {
+                        handleUpdatePrimarySend(1, parseFloat(e.target.value));
+                      }}
+                      onDoubleClick={() => {
+                        handleUpdatePrimarySend(1, 0);
+                      }}
+                    />
+                  </div>
+                </div>
+              </Tooltip>
+
+              <Tooltip
+                title={`Input Trim (${targetBus.trimDb > 0 ? '+' : ''}${targetBus.trimDb.toFixed(1)} dB)`}
+                description="Pre-fader gain trim · Double-click for 0 dB"
+              >
+                <div className="wb-routing-slider">
+                  <div className="wb-routing-slider-head">
+                    <span>TRIM</span>
+                    <span>
+                      {targetBus.trimDb > 0 ? '+' : ''}
+                      {targetBus.trimDb.toFixed(1)} dB
+                    </span>
+                  </div>
+                  <div
+                    className="wb-color-slider is-sq"
+                    style={{ '--band-color': targetColor } as React.CSSProperties}
+                  >
+                    <div className="wb-color-slider-fill" style={{ width: `${trimPct}%` }} />
+                    <input
+                      type="range"
+                      aria-label={`${targetTrack.name} Input Trim`}
+                      min={-18}
+                      max={18}
+                      step={0.5}
+                      value={targetBus.trimDb}
+                      onPointerDown={() => startBusTouch('trimDb', targetBus.trimDb)}
+                      onPointerUp={endBusTouch}
+                      onPointerCancel={endBusTouch}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        updateTrackBus(targetTrack.id, { trimDb: v });
+                        recordBusAuto('trimDb', v);
+                      }}
+                      onDoubleClick={() => {
+                        updateTrackBus(targetTrack.id, { trimDb: 0 });
+                        recordBusAuto('trimDb', 0);
+                      }}
+                    />
+                  </div>
+                </div>
+              </Tooltip>
+
+              <Tooltip
+                title={`Stereo Width (${Math.round(targetBus.width * 100)}%)`}
+                description="0% mono, 100% stereo, 200% wide · Double-click for 100%"
+              >
+                <div className="wb-routing-slider">
+                  <div className="wb-routing-slider-head">
+                    <span>WIDTH</span>
+                    <span>{Math.round(targetBus.width * 100)}%</span>
+                  </div>
+                  <div
+                    className="wb-color-slider is-sq"
+                    style={{ '--band-color': targetColor } as React.CSSProperties}
+                  >
+                    <div className="wb-color-slider-fill" style={{ width: `${widthPct}%` }} />
+                    <input
+                      type="range"
+                      aria-label={`${targetTrack.name} Stereo Width`}
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={targetBus.width}
+                      onPointerDown={() => startBusTouch('width', targetBus.width)}
+                      onPointerUp={endBusTouch}
+                      onPointerCancel={endBusTouch}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        updateTrackBus(targetTrack.id, { width: v });
+                        recordBusAuto('width', v);
+                      }}
+                      onDoubleClick={() => {
+                        updateTrackBus(targetTrack.id, { width: 1 });
+                        recordBusAuto('width', 1);
+                      }}
+                    />
+                  </div>
+                </div>
+              </Tooltip>
+            </div>
+
+            {dynamicSends.length > 0 && (
+              <>
+                {auxBankCount > 1 && (
+                  <div className="wb-routing-slider-head" role="group" aria-label="Aux send bank pagination">
+                    <span>
+                      AUX {visibleDynamicSends[0] ? visibleDynamicSends[0].auxIdx + 1 : 3}–
+                      {visibleDynamicSends[visibleDynamicSends.length - 1]
+                        ? visibleDynamicSends[visibleDynamicSends.length - 1].auxIdx + 1
+                        : 6}
+                    </span>
+                    <div className="wb-pill-strip">
+                      <button
+                        type="button"
+                        className="wb-btn-xs"
+                        aria-label="Previous aux bank"
+                        disabled={safeAuxBank <= 0}
+                        onClick={() => setAuxBankPage((p) => Math.max(0, p - 1))}
+                      >
+                        <ChevronLeft size={10} />
+                      </button>
+                      <span>
+                        {safeAuxBank + 1}/{auxBankCount}
+                      </span>
+                      <button
+                        type="button"
+                        className="wb-btn-xs"
+                        aria-label="Next aux bank"
+                        disabled={safeAuxBank >= auxBankCount - 1}
+                        onClick={() => setAuxBankPage((p) => Math.min(auxBankCount - 1, p + 1))}
+                      >
+                        <ChevronRight size={10} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="wb-routing-extra-sends">
+                  {visibleDynamicSends.map((slot) => {
+                    const auxPct = Math.max(0, Math.min(100, slot.gain * 100));
+                    return (
+                      <div key={slot.auxIdx} className="wb-routing-extra-item">
+                        <span className="wb-routing-extra-lbl">AUX {slot.auxIdx + 1}</span>
+                        <div
+                          className="wb-color-slider is-slim wb-routing-extra-slider"
+                          style={{ '--band-color': 'var(--mint)' } as React.CSSProperties}
+                        >
+                          <div className="wb-color-slider-fill" style={{ width: `${auxPct}%` }} />
+                          <input
+                            type="range"
+                            aria-label={`${targetTrack.name} Aux ${slot.auxIdx + 1}`}
+                            min={0}
+                            max={1}
+                            step={0.02}
+                            value={slot.gain}
+                            onChange={(e) =>
+                              handleUpdateDynamicSend(slot.auxIdx, { gain: parseFloat(e.target.value) })
+                            }
+                            onDoubleClick={() => handleUpdateDynamicSend(slot.auxIdx, { gain: 0 })}
+                          />
+                        </div>
+                        <span className="wb-routing-extra-val">{Math.round(auxPct)}%</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+        </>
+      )}
+
+      <GroupBusColumn
+        tracks={allTracks}
+        inspectAuxId={inspectAuxId}
+        onToggleInspectAux={onToggleInspectAux}
+        onOpenFx={onOpenFx}
+      />
+    </div>
+  );
+};
+
 interface ChannelStripProps {
   track: DAWTrack;
   isSelected: boolean;
