@@ -11,7 +11,6 @@ import { StudioHeader } from '@/components/studio/header';
 import { StudioLyricsModal } from '@/components/studio/lyrics';
 import { StudioParamsModals } from '@/components/studio/params';
 import { StudioVibe } from '@/components/studio/vibe';
-import { StudioVoiceModal } from '@/components/studio/voice';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { useStudio } from '@/hooks/use-studio';
@@ -40,6 +39,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     canSubmitGeneration,
     canSubmitVibe,
     generateCostLabel,
+    tagLimits,
     handleVibe,
     handleGenerate,
   } = ctrl;
@@ -57,37 +57,37 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   const tagConfig =
     state.tagDimension === 'genres'
       ? {
-          title: `GENRES (${state.activeGenres.length}/3)`,
+          title: `GENRES (${state.activeGenres.length}/${tagLimits.genres})`,
           categories: generation?.genres ?? [],
           selected: state.activeGenres,
           onChange: updateTags('activeGenres'),
-          maxTotal: 3,
+          maxTotal: tagLimits.genres,
           isSegmented: false,
         }
       : state.tagDimension === 'production'
         ? {
-            title: `PRODUCTION (${state.activeProduction.length}/4)`,
+            title: `PRODUCTION (${state.activeProduction.length}/${tagLimits.production})`,
             categories: generation?.production ?? [],
             selected: state.activeProduction,
             onChange: updateTags('activeProduction'),
-            maxTotal: 4,
+            maxTotal: tagLimits.production,
             isSegmented: true,
           }
         : state.tagDimension === 'mood'
           ? {
-              title: `MOOD (${state.activeMoods.length}/3)`,
+              title: `MOOD (${state.activeMoods.length}/${tagLimits.mood})`,
               categories: generation?.moods ?? [],
               selected: state.activeMoods,
               onChange: updateTags('activeMoods'),
-              maxTotal: 3,
+              maxTotal: tagLimits.mood,
               isSegmented: false,
             }
           : {
-              title: `VOCAL (${state.activeVocals.length}/4)`,
+              title: `VOCAL (${state.activeVocals.length}/${tagLimits.vocal})`,
               categories: generation?.vocals ?? [],
               selected: state.activeVocals,
               onChange: updateTags('activeVocals'),
-              maxTotal: 4,
+              maxTotal: tagLimits.vocal,
               isSegmented: true,
             };
 
@@ -164,7 +164,6 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
 
       <StudioCollectionModals ctrl={ctrl} />
       <StudioParamsModals ctrl={ctrl} />
-      <StudioVoiceModal ctrl={ctrl} />
 
       <Languages
         isOpen={state.activeModal === 'language'}
