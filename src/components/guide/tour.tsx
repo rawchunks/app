@@ -131,13 +131,25 @@ export function GuideProvider({ activePage, children }: { activePage: GuidePageI
   useEffect(() => { registry.onBoundaryChange = () => { dismissedPage.current = activePage; stop(true); }; return () => { registry.onBoundaryChange = undefined; }; }, [registry, activePage, stop]);
   useEffect(() => {
     if (accountId) setBrowserFlag(CONNECT_KEY);
+    if (activePage === 'editor') return;
     if (activeFlow || guidesQuery.isFetching || isReconnecting || dismissedPage.current === activePage) return;
     if (accountId && (consentLoading || !hasConsented)) return;
     const timer = setTimeout(() => {
       if (document.querySelector('.modal-overlay:not([aria-hidden="true"]), [aria-busy="true"], [data-recording="true"]')) return;
-      const automaticallyStart = (id: GuideFlowId) => { startFlow(id); void persist(setGuideStatus(readCachedGuides(scope) ?? [], id, 'dismissed')).catch(() => { }); };
+      const isHiddenInDom = (id: GuideFlowId) => {
+        const firstTarget = GUIDE_FLOWS[id]?.steps[0]?.target;
+        if (!firstTarget) return false;
+        const el = anchor(firstTarget);
+        return Boolean(el && getComputedStyle(el).display === 'none');
+      };
+      const automaticallyStart = (id: GuideFlowId) => {
+        if (isHiddenInDom(id)) return;
+        startFlow(id);
+        void persist(setGuideStatus(readCachedGuides(scope) ?? [], id, 'dismissed')).catch(() => { });
+      };
       if (!accountId) {
         if (!browserFlag(CONNECT_KEY) && !browserFlag(CONNECT_DISMISSED) && !browserFlag('last_account')) {
+          if (isHiddenInDom('welcome')) return;
           startFlow('welcome', { guestOnly: true }); setBrowserFlag(CONNECT_DISMISSED);
         }
       } else if (!guideSeen(guidesQuery.data ?? [], 'welcome')) automaticallyStart('welcome');

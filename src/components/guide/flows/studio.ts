@@ -34,7 +34,7 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
   S5: {
     id: 'S5',
     title: 'Set the music options',
-    description: 'More Options holds tags, duration, tempo, key, collection and voice.',
+    description: 'More Options holds tags, duration, tempo, key and collection.',
     target: 'studio.options',
     owner: 'studio',
   },
@@ -55,7 +55,7 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
   S8: {
     id: 'S8',
     title: 'Listen and keep working',
-    description: 'Use PLAY to listen, EDIT to open the Editor, or SAVE VOICE to keep the vocals as a voice.',
+    description: 'Use PLAY to listen, EDIT to open the Editor, or update Market visibility.',
     target: 'studio.feed-actions',
     owner: 'studio',
   },
@@ -75,8 +75,8 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
   },
   V3: {
     id: 'V3',
-    title: 'Hum or speak',
-    description: 'Use HUM / SPEAK to record your idea, then STOP. You can preview, re-record or remove it.',
+    title: 'Hum or record an idea',
+    description: 'Use HUM / IDEA to record your idea, then STOP. You can preview, re-record or remove it.',
     target: 'studio.vibe-audio',
     owner: 'studio',
   },
@@ -187,30 +187,16 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
   },
   O1: {
     id: 'O1',
-    title: 'Use a saved voice',
-    description: 'SAVED lists your voices. Choose one that is ready for the current generation mode.',
+    title: 'Pick a voice',
+    description: 'Choose DEFAULT or any ready voice from your library. Refined voices show an HD pill.',
     target: 'voice.saved-list',
     owner: 'studio',
   },
   O2: {
     id: 'O2',
-    title: 'Use a reference recording',
-    description: 'UPLOAD lets you attach a vocal recording. Replace or remove it here.',
-    target: 'voice.upload',
-    owner: 'studio',
-  },
-  O3: {
-    id: 'O3',
-    title: 'Set resemblance',
-    description: 'Adjust RESEMBLANCE to control how closely the voice follows your reference.',
-    target: 'voice.resemblance',
-    owner: 'studio',
-  },
-  O4: {
-    id: 'O4',
-    title: 'Save vocals as a voice',
-    description: 'SAVE VOICE prepares a reusable vocal profile from this track. Find it in SAVED and MY VOICES.',
-    target: 'studio.feed-save-voice',
+    title: 'Tune vocal delivery',
+    description: 'Adjust PITCH, HARMONY, and RESEMBLANCE (for HD voices) right inside the picker.',
+    target: 'voice.selection-status',
     owner: 'studio',
   },
   C1: {
@@ -292,7 +278,7 @@ export const STUDIO_FLOW_DEFS: Array<Omit<GuideFlow, 'steps'> & { stepIds: strin
     label: 'Voice',
     version: 2,
     pages: ['studio'],
-    stepIds: ['O1', 'O2', 'O3', 'O4'],
+    stepIds: ['O1', 'O2'],
   },
   {
     id: 'studio-release-details',

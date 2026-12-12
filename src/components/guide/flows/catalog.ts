@@ -111,7 +111,7 @@ export const CATALOG_STEPS: Record<string, GuideStep> = {
   K4: {
     id: 'K4',
     title: 'Your voices',
-    description: 'MY VOICES shows saved voices and their preparation status. Use the sample button to preview one.',
+    description: 'MY VOICES shows your saved voices, previews, and optional HD refinement in the menu.',
     target: 'workspace.voices-heading',
     owner: 'workspace',
   },

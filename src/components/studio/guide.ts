@@ -14,7 +14,6 @@ function modalForStep(id: string): StudioModal {
       P6: 'tags',
       O1: 'voice',
       O2: 'voice',
-      O3: 'voice',
       C2: 'collection',
       C5: 'cover',
     } as const)[id as 'P2'] ?? null
@@ -31,7 +30,6 @@ export function useStudioGuide(ctrl: StudioController): void {
     financialsOpen: state.financialsOpen,
     activeModal: state.activeModal,
     modelMenuOpen: state.modelMenuOpen,
-    voiceTab: state.voiceTab,
     showNewAlbumModal: state.showNewAlbumModal,
     lyricsPaletteCategory: state.lyricsPaletteCategory,
     insertingSepIndex: state.insertingSepIndex,
@@ -46,7 +44,7 @@ export function useStudioGuide(ctrl: StudioController): void {
     lyricsBlocks: state.lyricsBlocks,
     tracks: feedState.tracks,
     coverUrl: state.coverUrl,
-    voiceSelected: Boolean(state.voiceFile || state.selectedVoiceId),
+    voiceSelected: Boolean(state.selectedVoiceId),
   };
   const guideInputsRef = useRef(guideInputs);
   guideInputsRef.current = guideInputs;
@@ -66,9 +64,10 @@ export function useStudioGuide(ctrl: StudioController): void {
           };
         }
 
-        const feed = ['S8', 'O4', 'C6'].includes(id);
+        const feed = ['S8', 'C6'].includes(id);
         const vibe = ['S2', 'V1', 'V2', 'V3', 'V4'].includes(id);
-        const wantsLyrics = id === 'S4' || id.startsWith('L') || id === 'P2';
+        const wantsLyrics =
+          id === 'S4' || id.startsWith('L') || id === 'P2' || id === 'O1' || id === 'O2';
         const blockedLyrics = wantsLyrics && state.instrumental;
         const modal = blockedLyrics ? null : modalForStep(id);
         const previousModal = bind('studio.previous-modal', state.activeModal ?? 'none');
@@ -85,8 +84,6 @@ export function useStudioGuide(ctrl: StudioController): void {
           activeModal: modal,
           showNewAlbumModal: id === 'C3',
         };
-        if (id === 'O1') nextPatch.voiceTab = 'saved';
-        if (id === 'O2') nextPatch.voiceTab = 'upload';
         if (modal === 'lyrics') {
           if (state.activeModal !== 'lyrics') openLyricsModal();
           if (id === 'L2') nextPatch.insertingSepIndex = -1;
@@ -115,7 +112,6 @@ export function useStudioGuide(ctrl: StudioController): void {
             financialsOpen: (v) => patch({ financialsOpen: v }),
             activeModal: (v) => patch({ activeModal: v }),
             modelMenuOpen: (v) => patch({ modelMenuOpen: v }),
-            voiceTab: (v) => patch({ voiceTab: v }),
             showNewAlbumModal: (v) => patch({ showNewAlbumModal: v }),
             lyricsPaletteCategory: (v) => patch({ lyricsPaletteCategory: v }),
             insertingSepIndex: (v) => patch({ insertingSepIndex: v }),
@@ -151,7 +147,7 @@ export function useStudioGuide(ctrl: StudioController): void {
                       : id === 'L5'
                         ? 'self'
                         : id === 'O1'
-                          ? '.studio-voice-list button'
+                          ? '.voice-picker-rows button'
                           : ['P3', 'P4', 'C4', 'C3'].includes(id)
                             ? 'input'
                             : id === 'S6'
@@ -166,15 +162,18 @@ export function useStudioGuide(ctrl: StudioController): void {
             ...result,
             retry: () => !guideInputsRef.current.instrumental,
             target: 'studio.instrumental',
-            description: 'Turn off INSTRUMENTAL to use lyrics and a vocal language.',
+            description:
+              id === 'O1' || id === 'O2'
+                ? 'Turn off INSTRUMENTAL to choose a voice.'
+                : 'Turn off INSTRUMENTAL to use lyrics and a vocal language.',
           };
         }
-        if (id === 'O3' && !state.voiceFile && !state.selectedVoiceId) {
+        if (id === 'O2' && !state.selectedVoiceId) {
           return {
             ...result,
-            target: 'voice.selection-status',
+            target: 'voice.saved-list',
             focus: 'self',
-            description: 'Choose a saved voice or reference recording to adjust resemblance.',
+            description: 'Choose a ready voice to open tuning controls.',
             retry: () => guideInputsRef.current.voiceSelected,
           };
         }
@@ -239,7 +238,6 @@ export function useStudioGuide(ctrl: StudioController): void {
       state.financialsOpen,
       state.activeModal,
       state.modelMenuOpen,
-      state.voiceTab,
       state.showNewAlbumModal,
       state.lyricsMode,
       state.lyricsPaletteCategory,
@@ -249,7 +247,6 @@ export function useStudioGuide(ctrl: StudioController): void {
       state.isVibing,
       state.isRecordingVibeAudio,
       state.coverUrl,
-      state.voiceFile,
       state.selectedVoiceId,
       state.lyricsBlocks.length,
       feedState.tracks.length,
