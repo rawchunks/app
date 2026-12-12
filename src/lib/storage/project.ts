@@ -1,6 +1,7 @@
 import { canonical } from '../address';
 import type { Commit, ProjectSession, Take } from '../daw/types';
 import type { Song, Stem } from '../schema';
+import { resolveAccountStorageKey } from './account';
 import { writeLru } from './quota';
 
 export interface Project {
@@ -16,10 +17,12 @@ const MAX_CACHED_WIPS = 5;
 
 export function readProject(songId: string, address: string): Project | null {
   try {
+    const unified = resolveAccountStorageKey(address) || canonical(address) || address;
     const canon = canonical(address) || address;
     const raw =
-      localStorage.getItem(`project:${canon}:${songId}`) ??
-      (canon !== address ? localStorage.getItem(`project:${address}:${songId}`) : null);
+      localStorage.getItem(`project:${unified}:${songId}`) ??
+      (canon !== unified ? localStorage.getItem(`project:${canon}:${songId}`) : null) ??
+      (address !== unified && address !== canon ? localStorage.getItem(`project:${address}:${songId}`) : null);
     if (!raw) return null;
     const project = JSON.parse(raw) as Project;
     if (
@@ -43,8 +46,9 @@ export function readProject(songId: string, address: string): Project | null {
 
 export function writeProject(project: Project, address: string): void {
   try {
+    const unified = resolveAccountStorageKey(address) || canonical(address) || address;
     const canon = canonical(address) || address;
-    const targetKey = `project:${canon}:${project.song.id}`;
+    const targetKey = `project:${unified}:${project.song.id}`;
     const sanitized: Project = project.session?.operations
       ? {
           ...project,
@@ -55,7 +59,10 @@ export function writeProject(project: Project, address: string): void {
         }
       : project;
     writeLru('project:', targetKey, { ...sanitized, updatedAt: Date.now() }, MAX_CACHED_PROJECTS);
-    if (canon !== address) {
+    if (canon !== unified) {
+      localStorage.removeItem(`project:${canon}:${project.song.id}`);
+    }
+    if (address !== unified && address !== canon) {
       localStorage.removeItem(`project:${address}:${project.song.id}`);
     }
   } catch { /* Storage may be unavailable or full. */ }

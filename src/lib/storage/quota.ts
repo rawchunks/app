@@ -82,7 +82,7 @@ export function writeLru(
         target.removeItem(others[i].key);
       }
     }
-    target.setItem(targetKey, JSON.stringify(payload));
+    write(target, targetKey, JSON.stringify(payload));
   } catch { /* Storage may be unavailable or full. */ }
 }
 
