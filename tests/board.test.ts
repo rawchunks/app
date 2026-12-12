@@ -5,6 +5,7 @@ import { Board } from '../src/components/daw/board/board';
 import {
   computeClampedHudPosition,
   computeLayout,
+  computeNeighborHudPosition,
   computeRulerTicks,
 } from '../src/components/wave/geometry';
 import { useDawStore } from '../src/lib/daw/store';
@@ -101,7 +102,42 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
     expect(html).toContain('class="board-segment-hud"');
     expect(html).toContain('aria-label="Audition Section"');
     expect(html).toContain('aria-label="Extract Section"');
+    expect(html).toContain('<span class="board-segment-hud-label">AUDITION</span>');
+    expect(html).not.toContain('c1-mobile-only">PLAY');
     expect(html).not.toContain('class="board-sc-selector-hud');
+  });
+
+  it('wraps TK prefix cleanly for mobile collapse and enables compact sheet trigger when >2 extracted takes exist', () => {
+    const extraTake: Take = {
+      id: 'third',
+      song_id: 'song',
+      take_number: 4,
+      model: 'base',
+      task: 'extract',
+      url: 'third.wav',
+      is_active: false,
+      created_at: '2026-10-09T00:00:03Z',
+      editing_start: 10,
+      editing_end: 15,
+    };
+    const mountedTake: DAWTrack = {
+      id: 'earlier',
+      activeTakeId: 'earlier',
+      name: 'Take #2',
+      type: 'sample',
+      color: '#ff2a85',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      fx: DEFAULT_FX,
+      clips: [{ id: 'segment', name: 'Take #2', url: 'earlier.wav', startTime: 10, offset: 0, duration: 5 }],
+    };
+    const html = render('master', [mountedTake], [...takes, extraTake]);
+    expect(html).toContain('<span class="board-tk-prefix">TK</span>#2');
+    expect(html).toContain('board-sc-choice-extra');
+    expect(html).toContain('board-sc-takes-sheet-trigger');
+    expect(html).toContain('<span class="board-takes-lbl-short">3</span>');
   });
 
   it('exposes clean controls (PLAY, M, S, MERGE into Master, DELETE) on CODE, KEYS, DRUMS, and stem lanes without Color onto Master clutter', () => {
@@ -281,6 +317,204 @@ describe('SoundCloud-like Master dents & On-Selector 3-Icon HUD', () => {
     expect(layerActiveHtml).toContain('aria-label="Merge Layer into Vocals"');
     expect(layerActiveHtml).toContain('data-guide="board.layer-merge"');
     expect(layerActiveHtml).not.toContain('aria-label="Merge Vocals into Master"');
+  });
+
+  it('mounts draggable Range in shared overlay layer for manual selection and lifts HUD anchor to last child of lanes stack', () => {
+    const vocalsStem: DAWTrack = {
+      id: 'stem-vocals',
+      name: 'Vocals',
+      type: 'stem',
+      hasOriginalStem: true,
+      color: '#00f0ff',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      mounted: true,
+      fx: DEFAULT_FX,
+      clips: [{ id: 'c-vocals', name: 'Vocals', url: 'vocals.wav', startTime: 0, offset: 0, duration: 60 }],
+    };
+    Object.assign(useDawStore.getInitialState(), {
+      takes,
+      tracks: [vocalsStem],
+      duration: 60,
+      selectedTrackId: 'master',
+      selection: { start: 5, end: 20 },
+    });
+    const html = renderToStaticMarkup(
+      createElement(Board, {
+        song: { id: 'song', title: 'Song' },
+        selectedTrackId: 'master',
+      }),
+    );
+    expect(html).toContain('class="c1-shared-overlay-layer"');
+    expect(html).toContain('aria-label="Move selection"');
+    expect(html).toContain('aria-label="Selection start"');
+    expect(html).toContain('aria-label="Selection end"');
+    expect(html).toContain('aria-label="Play Master"');
+
+    // Stratum ordering: shared overlay (z=10) -> lanes (z=2) -> lifted HUD anchor (z=25, last child)
+    const overlayIdx = html.indexOf('class="c1-shared-overlay-layer"');
+    const laneIdx = html.indexOf('data-track-id="stem-vocals"');
+    const hudAnchorIdx = html.indexOf('class="board-hud-anchor c1-hud-anchor"');
+    expect(overlayIdx).toBeGreaterThan(-1);
+    expect(laneIdx).toBeGreaterThan(overlayIdx);
+    expect(hudAnchorIdx).toBeGreaterThan(laneIdx);
+    // Only ONE HUD anchor exists (no duplicate anchors inside lanes)
+    expect(html.indexOf('board-hud-anchor', hudAnchorIdx + 'class="board-hud-anchor'.length)).toBe(-1);
+  });
+
+  it('suppresses manual Range selection when an extracted take selector is active', () => {
+    const mountedTake: DAWTrack = {
+      id: 'earlier',
+      activeTakeId: 'earlier',
+      name: 'Take #2',
+      type: 'sample',
+      color: '#ff2a85',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      fx: DEFAULT_FX,
+      clips: [{ id: 'segment', name: 'Take #2', url: 'earlier.wav', startTime: 10, offset: 0, duration: 5 }],
+    };
+    const vocalsStem: DAWTrack = {
+      id: 'stem-vocals',
+      name: 'Vocals',
+      type: 'stem',
+      hasOriginalStem: true,
+      color: '#00f0ff',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      mounted: true,
+      fx: DEFAULT_FX,
+      clips: [{ id: 'c-vocals', name: 'Vocals', url: 'vocals.wav', startTime: 0, offset: 0, duration: 60 }],
+    };
+    Object.assign(useDawStore.getInitialState(), {
+      takes,
+      tracks: [mountedTake, vocalsStem],
+      duration: 60,
+      selectedTrackId: 'master',
+      selection: { start: 10, end: 15 },
+    });
+    const html = renderToStaticMarkup(
+      createElement(Board, {
+        song: { id: 'song', title: 'Song' },
+        selectedTrackId: 'master',
+      }),
+    );
+    expect(html).toContain('class="board-sc-selector is-colored"');
+    expect(html).toContain('class="board-sc-selector-hud"');
+    expect(html).not.toContain('aria-label="Move selection"');
+  });
+});
+
+describe('computeNeighborHudPosition', () => {
+  it('places HUD below the focused lane when open clearance exists below (multi-track top/mid lanes)', () => {
+    const pos = computeNeighborHudPosition({
+      startRatio: 0.25,
+      endRatio: 0.55,
+      waveWidth: 1000,
+      stackHeight: 300,
+      laneTop: 0,
+      laneBottom: 60,
+      hudWidth: 240,
+      hudHeight: 30,
+      gap: 4,
+      pad: 8,
+    });
+    expect(pos.visible).toBe(true);
+    expect(pos.placement).toBe('below');
+    expect(pos.topPx).toBe(64);
+    expect(pos.leftPx).toBeCloseTo(280, 5);
+  });
+
+  it('flips HUD above the bottom lane when space below is insufficient (multi-track bottom lane)', () => {
+    const pos = computeNeighborHudPosition({
+      startRatio: 0.4,
+      endRatio: 0.6,
+      waveWidth: 282,
+      stackHeight: 250,
+      laneTop: 200,
+      laneBottom: 250,
+      hudWidth: 220,
+      hudHeight: 30,
+      gap: 4,
+      pad: 4,
+    });
+    expect(pos.visible).toBe(true);
+    expect(pos.placement).toBe('above');
+    expect(pos.topPx).toBe(200 - 30 - 4);
+    expect(pos.leftPx).toBeGreaterThanOrEqual(4);
+    expect(pos.leftPx + 220).toBeLessThanOrEqual(282 - 4);
+  });
+
+  it('docks inside-bottom in mobile single-track mode while respecting the 28px mobile master bar offset', () => {
+    const pos = computeNeighborHudPosition({
+      startRatio: 0.1,
+      endRatio: 0.4,
+      waveWidth: 376,
+      stackHeight: 260,
+      laneTop: 28,
+      laneBottom: 260,
+      hudWidth: 220,
+      hudHeight: 30,
+      gap: 4,
+      pad: 4,
+    });
+    expect(pos.visible).toBe(true);
+    expect(pos.placement).toBe('inside-bottom');
+    expect(pos.topPx).toBe(260 - 30 - 4);
+    expect(pos.topPx).toBeGreaterThan(28);
+  });
+
+  it('clamps inside laneTop on ultra-compact single-track stacks without overlapping the top bar', () => {
+    const pos = computeNeighborHudPosition({
+      startRatio: 0.2,
+      endRatio: 0.8,
+      waveWidth: 376,
+      stackHeight: 54,
+      laneTop: 28,
+      laneBottom: 54,
+      hudWidth: 220,
+      hudHeight: 30,
+      gap: 4,
+      pad: 4,
+    });
+    expect(pos.visible).toBe(true);
+    expect(pos.placement).toBe('inside-bottom');
+    expect(pos.topPx).toBe(28);
+  });
+
+  it('stays Node-SSR safe when stackHeight is 0 and respects zoomed offscreen visibility', () => {
+    const ssr = computeNeighborHudPosition({
+      startRatio: 0.2,
+      endRatio: 0.4,
+      waveWidth: 0,
+      stackHeight: 0,
+      laneTop: 0,
+      laneBottom: 0,
+      hudWidth: 220,
+      hudHeight: 30,
+    });
+    expect(ssr.visible).toBe(true);
+    expect(ssr.topPx).toBe(0);
+    expect(ssr.placement).toBe('inside-bottom');
+
+    const offscreen = computeNeighborHudPosition({
+      startRatio: 0.05,
+      endRatio: 0.15,
+      waveWidth: 800,
+      stackHeight: 300,
+      laneTop: 0,
+      laneBottom: 60,
+      hudWidth: 220,
+      hudHeight: 30,
+      viewport: { zoomFactor: 2, viewOffset: 0.5 },
+    });
+    expect(offscreen.visible).toBe(false);
   });
 });
 
