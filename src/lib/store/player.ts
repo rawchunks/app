@@ -599,7 +599,7 @@ export function createPlayerController(
           steps: ['login', 'funding'],
           action: 'stream',
           reason: hasPromoCreditsOnly()
-            ? 'Welcome credits are for Studio creation only. Start a session to stream.'
+            ? 'Welcome Credits are for Studio only. Buy Credits or start a Crypto Session to stream.'
             : undefined,
         });
         return false;
@@ -1324,7 +1324,7 @@ export function createPlayerController(
       steps: ['login', 'funding'],
       action: 'stream',
       reason: hasPromoCreditsOnly()
-        ? 'Welcome credits are for Studio creation only. Start a session to stream.'
+        ? 'Welcome Credits are for Studio only. Buy Credits or start a Crypto Session to stream.'
         : undefined,
     });
     if (!ready || get().activeSong?.id !== song.id) {
@@ -1368,6 +1368,7 @@ export function createPlayerController(
       previewWindow: null,
       previewPrompt: null,
       isGenerating: false,
+      pendingVoiceId: null,
       userAddress: '',
       evmAddress: null,
       svmAddress: null,

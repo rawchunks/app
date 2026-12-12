@@ -190,6 +190,8 @@ export const store = {
     useStore.getState().addTracks(tracks),
   updateTrack: (id: string, updates: Parameters<StudioActions['updateTrack']>[1]) =>
     useStore.getState().updateTrack(id, updates),
+  setPendingVoiceId: (...args: Parameters<StudioActions['setPendingVoiceId']>) =>
+    useStore.getState().setPendingVoiceId(...args),
   setUserAddress: (
     userAddress: string,
     evmAddress?: string | null,
