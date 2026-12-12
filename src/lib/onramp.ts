@@ -16,6 +16,7 @@ import { compose } from '@/lib/api/compose';
 import { evmChainId, isEvmNetwork, isSolanaNetwork } from '@/lib/chain/registry';
 import type { SmartAccountAdminWallet } from '@/lib/evm/wallet';
 import { requireSessionSupport } from '@/lib/session';
+import { readCachedCreditsConfig, writeCachedCreditsConfig } from '@/lib/storage/catalog';
 import { deriveSwigConfigAddress } from '@/lib/svm/account';
 import { createRpc, findAta, readAccountData, readMintOwner } from '@/lib/svm/rpc';
 import {
@@ -24,7 +25,7 @@ import {
 } from '@/lib/svm/swig';
 import { isSolanaBrowserAccount } from '@/lib/svm/wallet';
 
-export type Provider = 'stripe' | 'paypal';
+export type Provider = 'stripe';
 export type Purpose = 'topup' | 'license';
 export type Mode = 'eip3009' | 'svm-delegate' | 'none';
 export type Status =
@@ -299,6 +300,7 @@ export class Fault extends Error {
 interface Entry<T> {
   value: T;
   expiresAt: number;
+  staleUntil?: number;
 }
 
 type Initializer = (
@@ -314,6 +316,7 @@ const SECP256K1_N_HALF = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92
 const PROOF_TTL_SECONDS = 24 * 3600;
 const CONFIG_TTL_MS = 5 * 60_000;
 const QUOTE_TTL_MS = 15_000;
+const QUOTE_STALE_MS = 45_000;
 const CUSTOMER_TTL_MS = 60_000;
 const INTENT_TTL_MS = 4 * 60_000;
 const MOBILE_BREAKPOINT_PX = 760;
@@ -618,7 +621,10 @@ function normalizeScope(userAddress?: string | null): string {
 }
 
 function quoteKey(network: string, destinationAmount: string, sourceCurrency?: string): string {
-  return `${network}|${destinationAmount.trim()}|${(sourceCurrency ?? 'usd').trim().toLowerCase()}`;
+  const trimmed = destinationAmount.trim();
+  const parsed = Number.parseFloat(trimmed);
+  const normAmount = Number.isFinite(parsed) ? parsed.toFixed(2) : trimmed;
+  return `${network}|${normAmount}|${(sourceCurrency ?? 'usd').trim().toLowerCase()}`;
 }
 
 function customerKey(
@@ -672,12 +678,7 @@ export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise
 }
 
 export function getCardProvider(): Provider {
-  const metaEnv = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
-  const procEnv = typeof process !== 'undefined' ? process.env : undefined;
-  const raw = String(metaEnv?.VITE_CARD_PROVIDER ?? procEnv?.VITE_CARD_PROVIDER ?? '')
-    .trim()
-    .toLowerCase();
-  return raw === 'paypal' ? 'paypal' : 'stripe';
+  return 'stripe';
 }
 
 export function stripeNetwork(network: string | null | undefined): CryptoNetwork | null {
@@ -926,6 +927,9 @@ export function fetchOnrampConfig(signal?: AbortSignal): Promise<Config> {
     configInflight = onrampJson<Config>('/config', { method: 'GET' })
       .then((cfg) => {
         configCache = { value: cfg, expiresAt: Date.now() + CONFIG_TTL_MS };
+        if (cfg.packs?.length && !readCachedCreditsConfig()?.packs?.length) {
+          writeCachedCreditsConfig(cfg.mode === 'mainnet' ? 'live' : 'sandbox', cfg.packs);
+        }
         return cfg;
       })
       .finally(() => {
@@ -935,17 +939,25 @@ export function fetchOnrampConfig(signal?: AbortSignal): Promise<Config> {
   return raceAbort(configInflight, signal);
 }
 
-export function peekOnrampQuote(input: {
-  network: string;
-  destinationAmount: string;
-  sourceCurrency?: string;
-}): Quote | null {
+export function peekOnrampQuote(
+  input: {
+    network: string;
+    destinationAmount: string;
+    sourceCurrency?: string;
+  },
+  options?: { allowStale?: boolean },
+): Quote | null {
   const key = quoteKey(input.network, input.destinationAmount, input.sourceCurrency);
   const entry = quoteCache.get(key);
   if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) {
+  const now = Date.now();
+  const staleUntil = entry.staleUntil ?? entry.expiresAt;
+  if (staleUntil <= now) {
     quoteCache.delete(key);
     return null;
+  }
+  if (entry.expiresAt <= now) {
+    return options?.allowStale ? entry.value : null;
   }
   return entry.value;
 }
