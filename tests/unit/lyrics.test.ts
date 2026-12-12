@@ -26,9 +26,9 @@ describe('lyrics parser and serialization', () => {
   });
 
   it('returns valid descriptions for tags', () => {
-    expect(getTagDescription('[Intro]')).toContain('Establishes the opening atmosphere');
-    expect(getTagDescription('[Drop]')).toContain('release of built-up energy');
-    expect(getTagDescription('[whispered]')).toContain('soft, breathy');
+    expect(getTagDescription('[Intro]')).toBe('Opening section');
+    expect(getTagDescription('[Drop]')).toBe('Peak release');
+    expect(getTagDescription('[whispered]')).toContain('Soft, breathy');
   });
 
   it('parses multi-section bracketed lyrics into structured blocks', () => {

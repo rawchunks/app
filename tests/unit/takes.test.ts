@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   clips,
   isBase,
-  isFullSongRemixTake,
+  isFullSongTake,
   isMasterTargetTake,
   masterArrangement,
   mounted,
@@ -165,7 +165,7 @@ describe('editor versions', () => {
       provenance: { target: 'master', region: { start: 4, end: 8 } },
     });
     expect(isMasterTargetTake(sectionEdit)).toBe(true);
-    expect(isFullSongRemixTake(sectionEdit)).toBe(false);
+    expect(isFullSongTake(sectionEdit)).toBe(false);
     expect(pending(sectionEdit)).toBe(true);
     const fullRemix = makeTake({
       ...take,
@@ -175,7 +175,16 @@ describe('editor versions', () => {
       is_active: false,
       provenance: { target: 'master' },
     });
-    expect(isFullSongRemixTake(fullRemix)).toBe(true);
+    expect(isFullSongTake(fullRemix)).toBe(true);
+    const fullAccompany = makeTake({
+      ...take,
+      id: 'complete-1',
+      stem_id: 'stm-master-1',
+      task: 'complete',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+    expect(isFullSongTake(fullAccompany)).toBe(true);
   });
 
   it('resolves edits of a moved take to the recorded source interval', () => {

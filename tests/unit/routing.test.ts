@@ -54,7 +54,7 @@ describe('Credits & Session action-aware routing', () => {
     const pending = apiMod.api.fetch(
       '/api/songs/song/stream/checkpoint',
       apiMod.streamOptions({
-        source: 'usdc',
+        source: 'session',
         token: 'captured-key',
         account: original,
         network: 'eip155:84532',
@@ -94,9 +94,14 @@ describe('Credits & Session action-aware routing', () => {
     apiMod.setCreditRequestContext({
       userAddress: account,
       authToken: 'captured-wallet',
-      preferredSource: 'usdc',
+      preferredSource: 'session',
       promoAvailableAtomics: '0',
-      usdcActive: true,
+      creditAvailableAtomics: '0',
+      creditToken: null,
+      creditAddress: null,
+      creditNetwork: null,
+      sessionActive: true,
+      sessionAvailableAtomics: '1000000',
     });
     const captured = apiMod.captureStreamBilling(account)[0];
     compose.wallets.attach({ address: `0x${'b'.repeat(40)}`, network: 'eip155:8453' });
@@ -106,7 +111,12 @@ describe('Credits & Session action-aware routing', () => {
       authToken: 'current-wallet',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      usdcActive: true,
+      creditAvailableAtomics: '0',
+      creditToken: null,
+      creditAddress: null,
+      creditNetwork: null,
+      sessionActive: true,
+      sessionAvailableAtomics: '1000000',
     });
     const result = await apiMod.api.fetch('/api/songs/song/stream/checkpoint', {
       ...apiMod.streamOptions(captured),
@@ -134,7 +144,12 @@ describe('Credits & Session action-aware routing', () => {
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      usdcActive: false,
+      creditAvailableAtomics: '0',
+      creditToken: null,
+      creditAddress: null,
+      creditNetwork: null,
+      sessionActive: false,
+      sessionAvailableAtomics: '0',
     });
     await apiMod.api.fetch('/api/credits/balance');
     expect(calls[0].url).toBe('https://api.rawchunks.space/api/credits/balance');
@@ -155,7 +170,12 @@ describe('Credits & Session action-aware routing', () => {
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      usdcActive: true,
+      creditAvailableAtomics: '0',
+      creditToken: null,
+      creditAddress: null,
+      creditNetwork: null,
+      sessionActive: true,
+      sessionAvailableAtomics: '1000000',
     });
     await compose.fetch('/api/session', { headers: { 'x-wallet-auth-token': 'wallet-auth', 'x-credit-source': 'promo' } });
     expect(calls[0].url).toBe('https://api.compose.market/api/session');
@@ -175,7 +195,12 @@ describe('Credits & Session action-aware routing', () => {
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      usdcActive: true,
+      creditAvailableAtomics: '0',
+      creditToken: null,
+      creditAddress: null,
+      creditNetwork: null,
+      sessionActive: true,
+      sessionAvailableAtomics: '1000000',
     });
     await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
     expect(calls[0].headers.get('x-credit-source')).toBe('promo');
@@ -183,7 +208,7 @@ describe('Credits & Session action-aware routing', () => {
     expect(calls[0].headers.get('authorization')).toBeNull();
   });
 
-  it('never uses promo credits for streaming (/api/songs/:id/stream), routing directly to usdc session', async () => {
+  it('never uses promo credits for streaming (/api/songs/:id/stream), routing directly to credit then session', async () => {
     const calls: any[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       calls.push({ url, headers: new Headers(init.headers) });
@@ -198,25 +223,47 @@ describe('Credits & Session action-aware routing', () => {
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      usdcActive: true,
+      creditAvailableAtomics: '5000000',
+      creditToken: 'persistent-credit-jwt',
+      creditAddress: `0x${'a'.repeat(40)}`,
+      creditNetwork: 'eip155:84532',
+      sessionActive: true,
+      sessionAvailableAtomics: '1000000',
     });
     await apiMod.api.fetch('/api/songs/song-123/stream');
     expect(calls[0].headers.get('x-credit-source')).toBeNull();
-    expect(calls[0].headers.get('authorization')).toBe('Bearer active-session-key');
+    expect(calls[0].headers.get('authorization')).toBe('Bearer persistent-credit-jwt');
   });
 
-  it('falls back from promo to usdc session when a studio endpoint returns 402 on promo', async () => {
+  it('falls back from promo -> credit -> session when studio endpoints return 402 and syncs x-key-budget headers', async () => {
     const calls: any[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       const headers = new Headers(init.headers);
-      calls.push({ url, source: headers.get('x-credit-source'), auth: headers.get('authorization') });
+      const auth = headers.get('authorization');
+      calls.push({ url, source: headers.get('x-credit-source'), auth });
       if (headers.get('x-credit-source') === 'promo') {
-        return new Response(JSON.stringify({ error: 'Insufficient credits' }), { status: 402 });
+        return new Response(JSON.stringify({ error: 'Insufficient promo' }), { status: 402 });
+      }
+      if (auth === 'Bearer persistent-credit-jwt') {
+        return Response.json(
+          { ok: true },
+          {
+            headers: {
+              'x-key-budget-limit': '5000000',
+              'x-key-budget-used': '100000',
+              'x-key-budget-reserved': '0',
+              'x-key-budget-remaining': '4900000',
+            },
+          },
+        );
       }
       return Response.json({ ok: true });
     });
     const { compose } = await import('../../src/lib/api/compose');
     const apiMod = await import('../../src/lib/api/client');
+    const busMod = await import('../../src/lib/bus');
+    const creditEvents: any[] = [];
+    const unsub = busMod.onCreditBudget((detail) => creditEvents.push(detail));
     compose.wallets.attach({ address: `0x${'a'.repeat(40)}`, network: 'eip155:84532' });
     compose.keys.use('active-session-key');
     apiMod.setCreditRequestContext({
@@ -224,22 +271,35 @@ describe('Credits & Session action-aware routing', () => {
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      usdcActive: true,
+      creditAvailableAtomics: '5000000',
+      creditToken: 'persistent-credit-jwt',
+      creditAddress: `0x${'a'.repeat(40)}`,
+      creditNetwork: 'eip155:84532',
+      sessionActive: true,
+      sessionAvailableAtomics: '1000000',
     });
     const res = await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
+    unsub();
     expect(res.status).toBe(200);
     expect(calls.map((c) => c.source)).toEqual(['promo', null]);
-    expect(calls[1].auth).toBe('Bearer active-session-key');
+    expect(calls[1].auth).toBe('Bearer persistent-credit-jwt');
+    expect(creditEvents).toEqual([
+      expect.objectContaining({
+        userAddress: `0x${'a'.repeat(40)}`,
+        network: 'eip155:84532',
+        remainingWei: '4900000',
+      }),
+    ]);
   });
 
-  it('evicts unadmitted, rejected, and legacy card stream:* entries on restore while draining valid usdc entries', async () => {
+  it('evicts unadmitted, rejected, and legacy card stream:* entries on restore while draining valid session entries', async () => {
     const storageMap = new Map<string, string>([
       [
         'stream:dead-unadmitted',
         JSON.stringify({
           id: 'dead-unadmitted',
           songId: 'sng-1',
-          billing: { source: 'usdc', token: 'tok', account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: null },
+          billing: { source: 'session', token: 'tok', account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: null },
           alternatives: [],
           intent: null,
           observedMs: 0,
@@ -267,11 +327,11 @@ describe('Credits & Session action-aware routing', () => {
         }),
       ],
       [
-        'stream:valid-usdc',
+        'stream:valid-session',
         JSON.stringify({
-          id: 'valid-usdc',
+          id: 'valid-session',
           songId: 'sng-valid-1',
-          billing: { source: 'usdc', token: 'usdc-session-key', account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: null },
+          billing: { source: 'session', token: 'session-key', account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: null },
           alternatives: [],
           intent: 'pi-valid-1',
           observedMs: 12000,
@@ -306,7 +366,7 @@ describe('Credits & Session action-aware routing', () => {
 
     await import('../../src/lib/store');
     await vi.waitFor(() => {
-      expect(storageMap.has('stream:valid-usdc')).toBe(false);
+      expect(storageMap.has('stream:valid-session')).toBe(false);
     });
 
     expect(storageMap.has('stream:dead-unadmitted')).toBe(false);
