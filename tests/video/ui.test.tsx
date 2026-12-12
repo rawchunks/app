@@ -13,7 +13,6 @@ const apiMocks = vi.hoisted(() => ({
   runRender: vi.fn(),
   discardProject: vi.fn(),
   clearCachedBundle: vi.fn(),
-  isolateBackground: vi.fn(),
 }));
 
 vi.mock('sonner', () => ({
@@ -85,14 +84,6 @@ vi.mock('../../src/lib/video/cache', async (importOriginal) => {
   return {
     ...actual,
     clearCachedBundle: apiMocks.clearCachedBundle,
-  };
-});
-
-vi.mock('../../src/lib/api/editing', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/lib/api/editing')>();
-  return {
-    ...actual,
-    isolateBackground: apiMocks.isolateBackground,
   };
 });
 
