@@ -1,6 +1,13 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it } from 'vitest';
-import { extractPeaksFromBuffer, extractBipolarPeaksFromUrl } from '../../src/lib/audio/peaks';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  clearPeakMemoryCaches,
+  extractPeaksFromBuffer,
+  extractBipolarPeaksFromUrl,
+  readPeaks,
+  seedResolvedPeaks,
+} from '../../src/lib/audio/peaks';
+import { opfsStore } from '../../src/lib/daw/worker/pool';
 import { clearMemoryAudioCaches } from '../../src/lib/audio/fetch';
 import { synthesizeStrudelBipolarPeaks, synthesizeTrackLayerPeaks } from '../../src/lib/daw/strudel/peaks';
 import { DEFAULT_FX, type DAWTrack } from '../../src/lib/daw/types';
@@ -180,5 +187,57 @@ describe('Audio & Synth Peak Extraction', () => {
     }, 64);
     expect(codePeaks).toHaveLength(64);
     expect(codePeaks.some((v) => v > 0.2)).toBe(true);
+  });
+
+  it('persists peaks to OPFS async storage with zero localStorage writes while keeping fast in-memory cache', async () => {
+    clearPeakMemoryCaches();
+    const setItemSpy = vi.fn();
+    const getItemSpy = vi.fn(() => null);
+    const removeItemSpy = vi.fn();
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: getItemSpy,
+      setItem: setItemSpy,
+      removeItem: removeItemSpy,
+    };
+
+    const putSpy = vi.spyOn(opfsStore, 'put').mockResolvedValue({
+      key: 'peaks:test',
+      hash: 'abc',
+      packId: 0,
+      offset: 0,
+      byteLength: 128,
+      contentType: 'application/json',
+      updatedAt: Date.now(),
+    });
+
+    try {
+      const url = 'https://valid.example.com/audio.mp3';
+      seedResolvedPeaks(url, {
+        mins: [-0.4, -0.8, -0.5, -0.2],
+        maxs: [0.4, 0.8, 0.5, 0.2],
+        rms: [0.25, 0.5, 0.3, 0.12],
+        duration: 12.5,
+      });
+
+      // Fast synchronous in-memory Map cache hit
+      const cached = readPeaks(url, 4);
+      expect(cached).not.toBeNull();
+      expect(cached!.bins).toBe(4);
+      expect(cached!.maxs[1]).toBeCloseTo(0.8, 2);
+
+      // Wait a microtask for dynamic OPFS import + put
+      await new Promise((r) => setTimeout(r, 20));
+      expect(putSpy).toHaveBeenCalled();
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(getItemSpy).not.toHaveBeenCalled();
+    } finally {
+      putSpy.mockRestore();
+      if (prevLocalStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+      }
+    }
   });
 });

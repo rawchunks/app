@@ -119,7 +119,8 @@ describe('Strudel Parser, Modifiers, Peaks & Pure Musical Context', () => {
     expect(r2.events[0].value).toBe('C3');
 
     const r3 = parseStrudelPattern('s("bd sd").fast(2).slow(0.5).speed(1.5)');
-    expect(r3.effectiveBarRate).toBe(6.0);
+    expect(r3.effectiveBarRate).toBe(4.0);
+    expect(r3.events[0].speed).toBe(1.5);
 
     const r4 = parseStrudelPattern('s("bd(3,8)")');
     expect(r4.events.length).toBe(3);

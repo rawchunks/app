@@ -159,13 +159,13 @@ describe('Standardized empty views & draft-first synth modals (no eager stemming
 
     expect(container.querySelector('.pianoroll-empty-icon')).toBeTruthy();
     expect(container.querySelector('.pianoroll-empty-desc')?.textContent).toContain(
-      'Create a polyphonic synth track',
+      'Create a polyphonic synth track to compose melodies & chords with MIDI & MPE.',
     );
     expect(container.querySelector('.daw-create-label-full')?.textContent).toBe('CREATE KEYS TRACK');
     expect(container.querySelector('.daw-create-label-short')?.textContent).toBe('CREATE');
 
     fireEvent.click(container.querySelector('[data-guide="keys.create"]')!);
-    expect(screen.getByText(/PIANO ROLL/)).toBeTruthy();
+    expect(screen.getByText(/PIANO ROLL • KEYS/)).toBeTruthy();
     expect(useDawStore.getState().tracks.some((t) => t.type === 'pianoroll')).toBe(false);
 
     // Close without making changes -> still 0 keys tracks
@@ -176,7 +176,7 @@ describe('Standardized empty views & draft-first synth modals (no eager stemming
     act(() => {
       useDawStore.getState().openSynthModal('pianoroll');
     });
-    expect(screen.getByText(/PIANO ROLL/)).toBeTruthy();
+    expect(screen.getByText(/PIANO ROLL • KEYS/)).toBeTruthy();
     expect(useDawStore.getState().tracks.some((t) => t.type === 'pianoroll')).toBe(false);
 
     // Add a real note -> materializes track with that note
@@ -195,7 +195,7 @@ describe('Standardized empty views & draft-first synth modals (no eager stemming
     // Standardized empty card (icon + description + responsive CTA) and NO inline preview strip
     expect(container.querySelector('.sequencer-empty-icon')).toBeTruthy();
     expect(container.querySelector('.sequencer-empty-desc')?.textContent).toContain(
-      'Create a 16-step drum track',
+      'Create a 16-step drum track to program kicks, snares & percussion.',
     );
     expect(container.querySelector('.daw-create-label-full')?.textContent).toBe('CREATE DRUMS TRACK');
     expect(container.querySelector('.daw-create-label-short')?.textContent).toBe('CREATE');
@@ -230,17 +230,19 @@ describe('Standardized empty views & draft-first synth modals (no eager stemming
 
     expect(container.querySelector('.strudel-empty-icon')).toBeTruthy();
     expect(container.querySelector('.strudel-empty-desc')?.textContent).toContain(
-      'Create a live pattern track',
+      'Create a live pattern track to write or prompt synth & drum code.',
     );
-    expect(container.querySelector('.daw-create-label-full')?.textContent).toBe('CREATE CODE TRACK');
+    expect(container.querySelector('.daw-create-label-full')?.textContent).toBe(
+      'CREATE PATTERN TRACK',
+    );
     expect(container.querySelector('.daw-create-label-short')?.textContent).toBe('CREATE');
 
     fireEvent.click(container.querySelector('[data-guide="code.create"]')!);
-    expect(screen.getByText(/PATTERN CODE/)).toBeTruthy();
+    expect(screen.getByText(/^PATTERN •/)).toBeTruthy();
     expect(useDawStore.getState().tracks.some((t) => t.type === 'strudel')).toBe(false);
 
     // Typing whitespace only must NOT create a track
-    const editor = screen.getByPlaceholderText("// s('bd*2 [~ sd] hh*4').fast(2)");
+    const editor = screen.getByPlaceholderText(/^\/\/ (s|stack)\(/);
     fireEvent.change(editor, { target: { value: '   \n  ' } });
     expect(useDawStore.getState().tracks.some((t) => t.type === 'strudel')).toBe(false);
 

@@ -53,8 +53,8 @@ describe('DAW Workstation End-to-End & Adversarial Suite', () => {
     expect(pianoTrackState?.pan).toBe(-0.25);
     expect(pianoTrackState?.solo).toBe(true);
 
-    // Feature 5: Step Sequencer Grid (16 steps x 5 voices)
-    expect(seq.sequencerVoices?.length).toBe(5);
+    // Feature 5: Step Sequencer Grid (16 steps x 16 GM drum voices)
+    expect(seq.sequencerVoices?.length).toBe(16);
     store.toggleSequencerStep(seq.id, 0, 0);
     store.toggleSequencerStep(seq.id, 0, 1);
     store.toggleSequencerStep(seq.id, 0, 0);

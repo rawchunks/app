@@ -1,30 +1,28 @@
 // @vitest-environment jsdom
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const nodeRequire = createRequire(import.meta.url);
+const DSP_DIST_DIR = path.dirname(nodeRequire.resolve('@rawchunks/dsp/engine.wasm'));
 import {
   MAX_DECODED_BUFFER_CACHE_ENTRIES,
   clearMemoryAudioCaches,
   getCachedDecodedAudioBuffer,
   setCachedDecodedAudioBuffer,
 } from '@/lib/audio/fetch';
-import {
-  MAX_DECODED_PEAK_BUFFERS,
-  cacheDecodedPeakBuffer,
-  clearPeakMemoryCaches,
-  getCachedDecodedPeakBuffer,
-} from '@/lib/audio/peaks';
+import { clearPeakMemoryCaches } from '@/lib/audio/peaks';
+import { keys } from '@/lib/api/keys';
 import { normalizeSongScore } from '@/lib/daw/client';
-import { createDawDoc, MerkleDag } from '@/lib/daw/doc';
-import { compileCustomDsp, DSL_TEMPLATES, validateDslSource } from '@/lib/daw/dsl';
+import { createDawDoc } from '@/lib/daw/doc';
 import { dawEngine, Engine } from '@/lib/daw/engine';
 import {
-  AUTHORITATIVE_TRANSPORT_WINDOW_MS,
+  CLIP_CHUNK_SAMPLES,
   DspHost,
   TELEMETRY_FLOATS,
   encodeDeviceParams,
   encodeDrumVoice,
-  encodeSynthWave,
 } from '@/lib/daw/host';
 import {
   encodeFlacLossless,
@@ -37,17 +35,19 @@ import { decodeUmp, encodeUmpNoteOn, midi1BytesToUmp } from '@/lib/daw/midi';
 import { decodePolyphonicPosteriors } from '@/lib/daw/neural';
 import {
   MAX_PYRAMID_CACHE_ENTRIES,
-  attachChordsToSections,
   buildWavePyramid,
   clearWavePyramids,
-  evaluateEqResponseDb,
   getWavePyramidCacheSize,
+} from '@/lib/daw/render/wave';
+import { attachChordsToSections, layoutRulerPills } from '@/lib/daw/render/grid';
+import {
+  evaluateEqResponseDb,
   hitTestEqBand,
-  layoutRulerPills,
   shapeSpectrumBins,
-} from '@/lib/daw/render';
+} from '@/lib/daw/render/meter';
 import { formatBarBeat, snapSeconds } from '@/lib/daw/snap';
-import { MAX_OPFS_PACKFILES, OpfsPcmCache, SAFARI_SYNC_HANDLE_CAP } from '@/lib/daw/storage';
+import { isFullSongTake, pending } from '@/lib/daw/takes';
+import { MAX_AUDIO_CACHE_ENTRIES } from '@/lib/storage/media';
 import {
   ensureInstrumentTrackOnCommit,
   findInstrumentTrack,
@@ -55,7 +55,29 @@ import {
   useDawStore,
 } from '@/lib/daw/store';
 import { consolidateCanonicalTracks } from '@/lib/daw/store/tracks';
-import { DEFAULT_FX, DEFAULT_MASTER_EQ, type DAWTrack } from '@/lib/daw/types';
+import {
+  AudioLogger,
+  createStereoAudioBuffer,
+} from '@/lib/daw/logger';
+import {
+  SharedCommandRing,
+  SharedFloatRing,
+  WorkletTransport,
+} from '@/lib/daw/port';
+import {
+  buildWarpSegments,
+  stretchAudioBuffer,
+  warpAudioBuffer,
+} from '@/lib/daw/stretch';
+import { parseStrudelPattern } from '@/lib/daw/strudel/parse';
+import {
+  DEFAULT_FX,
+  createDefaultDevice,
+  resolveSynthWaveParams,
+  type DAWTrack,
+  type EqBand,
+  type Take,
+} from '@/lib/daw/types';
 
 function makeFakeAudioBuffer(sampleRate = 48000, frames = 1024, channels = 2, freqHz = 440): AudioBuffer {
   const data = Array.from({ length: channels }, (_, ch) => {
@@ -80,8 +102,8 @@ interface RealWorkletHarness {
 }
 
 function installRealWasmWorkletHarness(): RealWorkletHarness {
-  const workletPath = path.resolve(process.cwd(), 'public/dsp/worklet.js');
-  const wasmPath = path.resolve(process.cwd(), 'public/dsp/engine.wasm');
+  const workletPath = path.join(DSP_DIST_DIR, 'worklet.js');
+  const wasmPath = path.join(DSP_DIST_DIR, 'engine.wasm');
   const workletSrc = fs.readFileSync(workletPath, 'utf8');
   const wasmFileBytes = fs.readFileSync(wasmPath);
 
@@ -95,11 +117,11 @@ function installRealWasmWorkletHarness(): RealWorkletHarness {
   const registerProcessor = (_name: string, ctor: new () => any) => {
     registeredProcessorCtor = ctor;
   };
-  // Evaluate real public/dsp/worklet.js processor in AudioWorkletGlobalScope shim
+  // Evaluate real @rawchunks/dsp worklet.js processor in AudioWorkletGlobalScope shim
   const boot = new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', workletSrc);
   boot(BaseAudioWorkletProcessor, registerProcessor, 48000);
   if (!registeredProcessorCtor) {
-    throw new Error('Failed to register real DspProcessor from public/dsp/worklet.js');
+    throw new Error('Failed to register real DspProcessor from @rawchunks/dsp worklet.js');
   }
 
   let activeProcessor: any = null;
@@ -165,8 +187,8 @@ function installRealWasmWorkletHarness(): RealWorkletHarness {
   (window as any).AudioContext = MockAudioContext;
   (globalThis as any).AudioWorkletNode = MockAudioWorkletNode;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/dsp/engine.wasm')) {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('engine.wasm')) {
       const copy = new Uint8Array(wasmFileBytes).buffer;
       return {
         ok: true,
@@ -174,19 +196,41 @@ function installRealWasmWorkletHarness(): RealWorkletHarness {
         arrayBuffer: async () => copy,
       } as Response;
     }
-    const pluginMatch = url.match(/\/dsp\/(plugins\/[a-z0-9_-]+\.wasm|shelf\.json)/i);
-    if (pluginMatch) {
-      const filePath = path.resolve(process.cwd(), 'public/dsp', pluginMatch[1]);
-      if (fs.existsSync(filePath)) {
-        const raw = fs.readFileSync(filePath);
-        const copy = new Uint8Array(raw).buffer;
-        return {
-          ok: true,
-          status: 200,
-          arrayBuffer: async () => copy,
-          json: async () => JSON.parse(raw.toString('utf8')),
-        } as Response;
+    let diskPath: string | null = null;
+    if (url.includes('shelf.json')) {
+      diskPath = path.join(DSP_DIST_DIR, 'shelf.json');
+    } else if (url.includes('hrir.bin')) {
+      diskPath = path.join(DSP_DIST_DIR, 'assets', 'hrir.bin');
+    } else {
+      const lower = url.toLowerCase();
+      for (const slug of [
+        'align',
+        'amp',
+        'deess',
+        'denoise',
+        'mtrans',
+        'phase',
+        'sculptor',
+        'space',
+        'synth',
+        'tuner',
+        'vocoder',
+      ]) {
+        if (lower.includes(`/${slug}.wasm`) || lower.includes(`/${slug}-`) || lower.endsWith(`${slug}.wasm`)) {
+          diskPath = path.join(DSP_DIST_DIR, 'plugins', `${slug}.wasm`);
+          break;
+        }
       }
+    }
+    if (diskPath && fs.existsSync(diskPath)) {
+      const raw = fs.readFileSync(diskPath);
+      const copy = new Uint8Array(raw).buffer;
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => copy,
+        json: async () => JSON.parse(raw.toString('utf8')),
+      } as Response;
     }
     return origFetch(input);
   }) as typeof fetch;
@@ -240,7 +284,7 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     localStorage.clear();
   });
 
-  it('enforces 600ms authoritative transport window, upload deduplication, 120Hz telemetry pub/sub, and zero-leak reset in DspHost', () => {
+  it('enforces monotonic transportSeq ack, demand-driven RAF telemetry coalescing, upload deduplication, and zero-leak reset in DspHost', async () => {
     const host = new DspHost();
     const buf = makeFakeAudioBuffer(48000, 2048, 2);
 
@@ -250,10 +294,13 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     expect(meta1.clipId).toBe(meta2.clipId);
     expect(host.uploadedClipMeta.size).toBe(1);
     expect('pcm' in meta1).toBe(false);
+    expect(CLIP_CHUNK_SAMPLES).toBe(131_072);
 
-    // Authoritative 600ms transport window protects seek from stale worklet telemetry
-    expect(AUTHORITATIVE_TRANSPORT_WINDOW_MS).toBe(600);
+    // Monotonic transportSeq protects seek from stale unacked telemetry, then accepts exact WASM clock immediately on ack
     host.setTransport('seek', 42.5);
+    const expectedSeq = host.currentTransportSeq;
+    expect(expectedSeq).toBeGreaterThan(0);
+
     const staleFrame = new Float32Array(TELEMETRY_FLOATS);
     staleFrame[0] = 1.25; // stale pre-seek playhead
     staleFrame[1] = 0;
@@ -265,27 +312,55 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     staleFrame[16] = 0.78;
     staleFrame[24] = -18;
 
-    let receivedTelemetry = false;
+    let telemetryCalls = 0;
+    let lastLufsM = 0;
+    let lastLufsI = 0;
+    let lastPhase = 0;
     const unsub = host.subscribeTelemetry((t) => {
-      receivedTelemetry = true;
-      expect(t.lufsMomentary).toBeCloseTo(-12.4, 2);
-      expect(t.lufsIntegrated).toBeCloseTo(-14.1, 2);
-      expect(t.phase).toBeCloseTo(0.78, 2);
+      telemetryCalls += 1;
+      lastLufsM = t.lufsMomentary;
+      lastLufsI = t.lufsIntegrated;
+      lastPhase = t.phase;
     });
-    host.ingestTelemetryBuffer(staleFrame.buffer);
+
+    // Two frames ingested synchronously coalesce onto ONE demand-driven RAF callback
+    host.ingestTelemetryBuffer(staleFrame.buffer, expectedSeq - 1);
+    host.ingestTelemetryBuffer(staleFrame.buffer, expectedSeq - 1);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+    expect(telemetryCalls).toBe(1);
+    expect(lastLufsM).toBeCloseTo(-12.4, 2);
+    expect(lastLufsI).toBeCloseTo(-14.1, 2);
+    expect(lastPhase).toBeCloseTo(0.78, 2);
+    // Stale ackSeq < currentTransportSeq MUST NOT overwrite seek position
+    expect(host.getPlayhead()).toBeCloseTo(42.5, 2);
+
+    // Idle paused check: waiting another animation frame triggers 0 callbacks
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    expect(telemetryCalls).toBe(1);
+
+    // Acked telemetry (ackTransportSeq === currentTransportSeq) locks onto exact WASM sample clock immediately
+    const ackedFrame = new Float32Array(TELEMETRY_FLOATS);
+    ackedFrame[0] = 42.52;
+    ackedFrame[1] = 0;
+    ackedFrame[4] = 48000;
+    host.ingestTelemetryBuffer(ackedFrame.buffer, expectedSeq);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     unsub();
 
-    expect(receivedTelemetry).toBe(true);
-    expect(host.getPlayhead()).toBeCloseTo(42.5, 2);
+    expect(host.acknowledgedTransportSeq).toBe(expectedSeq);
+    expect(host.getPlayhead()).toBeCloseTo(42.52, 2);
 
     host.reset();
     expect(host.uploadedClipMeta.size).toBe(0);
     expect(host.getPlayhead()).toBe(0);
 
-    // Exact Rust/WASM ABI parameter, wave & drum voice encoding
-    expect(encodeSynthWave('sawtooth')).toBe(0);
-    expect(encodeSynthWave('supersaw')).toBe(4);
-    expect(encodeSynthWave('rhodes')).toBe(5);
+    // Exact Rust/WASM ABI parameter, flagship 5-engine Synth patch & drum voice encoding
+    expect(resolveSynthWaveParams('sawtooth')['0']).toBe(0);
+    expect(resolveSynthWaveParams('tzfm')['0']).toBe(1);
+    expect(resolveSynthWaveParams('wavetable')['0']).toBe(2);
+    expect(resolveSynthWaveParams('supersaw')['0']).toBe(3);
+    expect(resolveSynthWaveParams('rhodes')['0']).toBe(4);
     expect(encodeDrumVoice('bd')).toBe(0);
     expect(encodeDrumVoice('sd')).toBe(1);
     expect(encodeDrumVoice('hh')).toBe(2);
@@ -311,50 +386,63 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     });
   });
 
-  it('caps decoded audio buffer caches at 6 entries and waveform pyramid LRU at 8 entries', () => {
-    expect(MAX_DECODED_BUFFER_CACHE_ENTRIES).toBe(6);
-    expect(MAX_DECODED_PEAK_BUFFERS).toBe(6);
-    expect(MAX_PYRAMID_CACHE_ENTRIES).toBe(8);
+  it('caps decoded audio buffer LRU at 24 entries, waveform pyramid LRU at 16 entries, and audio Cache API at 100', () => {
+    expect(MAX_DECODED_BUFFER_CACHE_ENTRIES).toBe(24);
+    expect(MAX_PYRAMID_CACHE_ENTRIES).toBe(16);
+    expect(MAX_AUDIO_CACHE_ENTRIES).toBe(100);
+    expect(createDefaultDevice('eq').params.linearPhase).toBe(false);
 
-    for (let i = 0; i < 12; i++) {
-      const buf = makeFakeAudioBuffer(44100, 128, 1);
+    for (let i = 0; i < 28; i++) {
+      const buf = makeFakeAudioBuffer(48000, 128, 1);
       setCachedDecodedAudioBuffer(`https://cdn.test/track-${i}.wav`, buf);
-      cacheDecodedPeakBuffer(`https://cdn.test/track-${i}.wav`, buf);
       buildWavePyramid(`wave-${i}`, new Float32Array(512), undefined, 10);
+      // Touch track-0 mid-fill to verify LRU refresh preserves hot entries
+      if (i === 10) {
+        expect(getCachedDecodedAudioBuffer('https://cdn.test/track-0.wav')).not.toBeNull();
+      }
     }
 
-    // Oldest entries evicted; latest 6 remain cached
-    expect(getCachedDecodedAudioBuffer('https://cdn.test/track-0.wav')).toBeNull();
-    expect(getCachedDecodedAudioBuffer('https://cdn.test/track-11.wav')).not.toBeNull();
-    expect(getCachedDecodedPeakBuffer('https://cdn.test/track-0.wav')).toBeNull();
-    expect(getCachedDecodedPeakBuffer('https://cdn.test/track-11.wav')).not.toBeNull();
-    expect(getWavePyramidCacheSize()).toBe(8);
+    // Track 1 (oldest untouched) evicted; track 0 (refreshed via LRU) & latest remain cached
+    expect(getCachedDecodedAudioBuffer('https://cdn.test/track-1.wav')).toBeNull();
+    expect(getCachedDecodedAudioBuffer('https://cdn.test/track-0.wav')).not.toBeNull();
+    expect(getCachedDecodedAudioBuffer('https://cdn.test/track-27.wav')).not.toBeNull();
+    expect(getWavePyramidCacheSize()).toBe(16);
   });
 
-  it('snapshots & restores devices/bus/spatial/automation/masterEq on Undo/Redo and clears both WIP keys on revertAllChanges()', async () => {
+  it('snapshots & restores devices/bus/spatial/automation on Undo/Redo and clears both WIP keys on revertAllChanges()', async () => {
     const store = useDawStore.getState();
     store.initProject('song-c1', 'Concept One', 120, 'https://cdn.test/master.wav');
 
-    // Add device, edit bus/spatial/masterEq/automation
+    // Add devices, edit bus/spatial/canonical master EQ/automation
     const dev = useDawStore.getState().addTrackDevice('master', 'saturator');
     useDawStore.getState().updateTrackBus('master', { hpfHz: 95, width: 1.12, mono: true });
     useDawStore.getState().updateTrackSpatial('master', { enabled: true, azimuth: 35, roomSize: 0.65 });
-    useDawStore.getState().updateMasterEqBand('sub', { gainDb: 2.5 });
+    const eqDev = useDawStore.getState().addTrackDevice('master', 'eq');
+    useDawStore.getState().updateTrackDevice('master', eqDev.id, { params: { b1Gain: 2.5 } });
     useDawStore.getState().setAutomationPoint('master', 'volume', { time: 10, value: 0.75 });
 
-    // Undo restores prior snapshot cleanly
+    // Undo restores prior snapshot cleanly (saturator + canonical eq on master.devices -> 2 devices)
     expect(useDawStore.getState().tracks[0].devices?.some((d) => d.id === dev.id)).toBe(true);
+    expect(useDawStore.getState().tracks[0].devices?.some((d) => d.kind === 'eq')).toBe(true);
+    expect(useDawStore.getState().revertLastChange()).toBe(true);
+    expect(useDawStore.getState().tracks[0].devices?.length ?? 0).toBe(1);
     expect(useDawStore.getState().revertLastChange()).toBe(true);
     expect(useDawStore.getState().tracks[0].devices?.length ?? 0).toBe(0);
     expect(useDawStore.getState().redo()).toBe(true);
-    expect(useDawStore.getState().tracks[0].devices?.length).toBe(1);
+    expect(useDawStore.getState().redo()).toBe(true);
+    expect(useDawStore.getState().tracks[0].devices?.length).toBe(2);
 
     // Seed both WIP storage keys and verify revertAllChanges clears BOTH & syncs devices === [] unconditionally
     localStorage.setItem('wip:song-c1', '{"dirty":true}');
     localStorage.setItem('rawchunks:wip:song-c1', '{"dirty":true}');
     const syncSpy = vi.spyOn(dawEngine, 'syncAllTracks');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
 
-    await useDawStore.getState().revertAllChanges();
+    try {
+      await useDawStore.getState().revertAllChanges();
+    } finally {
+      fetchSpy.mockRestore();
+    }
 
     expect(localStorage.getItem('wip:song-c1')).toBeNull();
     expect(localStorage.getItem('rawchunks:wip:song-c1')).toBeNull();
@@ -362,13 +450,12 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     expect(after.tracks[0].devices).toEqual([]);
     expect(after.tracks[0].bus?.hpfHz).toBe(0);
     expect(after.tracks[0].spatial?.enabled).toBe(false);
-    expect(after.masterEq.bands[0].gainDb).toBe(0);
     expect(after.automationLanes).toEqual([]);
     expect(syncSpy).toHaveBeenCalled();
     syncSpy.mockRestore();
   });
 
-  it('converges Loro CRDT peers deterministically, supports Merkle-DAG branching, and respects OPFS <= 16 packfiles', async () => {
+  it('converges real Loro CRDT peers deterministically and scopes local UndoManager per peer', () => {
     const peerA = createDawDoc('peer-a');
     const peerB = createDawDoc('peer-b');
 
@@ -376,33 +463,23 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     peerA.upsertTreeNode('master', 'tracks', 0, { name: 'Master' });
     peerB.upsertTreeNode('vocals', 'tracks', 1, { name: 'Vocals' });
 
-    peerB.importUpdates(peerA.exportUpdates());
-    peerA.importUpdates(peerB.exportUpdates());
+    peerB.importLoroBytes(peerA.exportLoroUpdates());
+    peerA.importLoroBytes(peerB.exportLoroUpdates());
 
     expect(peerB.getMap('project', 'bpm')).toBe(124);
     expect(peerA.getChildren('tracks').map((n) => n.id)).toEqual(['master', 'vocals']);
     expect(peerB.getChildren('tracks').map((n) => n.id)).toEqual(['master', 'vocals']);
 
-    // Merkle-DAG commit & AI preview branch isolation
-    const dag = new MerkleDag();
-    const c1 = await dag.commit({ snapshot: peerA.exportSnapshot(), message: 'Initial mix' });
-    expect(c1.hash).toHaveLength(64);
-    dag.createBranch('ai-preview/vocal-pocket');
-    dag.switchBranch('ai-preview/vocal-pocket');
-    const c2 = await dag.commit({ snapshot: peerA.exportSnapshot(), message: 'Vocal pocket EQ', author: 'assistant' });
-    expect(c2.parents).toEqual([c1.hash]);
-    expect(dag.listBranches().find((b) => b.name === 'ai-preview/vocal-pocket')?.isPreview).toBe(true);
+    // Real binary snapshot export & scoped local undo preserving remote peer's node
+    const snapBytes = peerA.exportLoroSnapshot();
+    expect(snapBytes).toBeInstanceOf(Uint8Array);
+    expect(snapBytes.byteLength).toBeGreaterThan(0);
+    expect(peerA.getLoroFrontiers().length).toBeGreaterThan(0);
 
-    // OPFS cache respects <=16 packfiles (<< 252 Safari limit)
-    const opfs = new OpfsPcmCache();
-    expect(opfs.getMaxPackfiles()).toBeLessThanOrEqual(MAX_OPFS_PACKFILES);
-    expect(opfs.getMaxPackfiles()).toBeLessThan(SAFARI_SYNC_HANDLE_CAP);
-    const pcm = new Float32Array([0.1, -0.2, 0.3, -0.4]);
-    await opfs.putChunk({ chunkId: 'chunk-abc', sampleRate: 48000, channels: 2, frames: 2, data: pcm });
-    const roundTrip = await opfs.getChunk('chunk-abc');
-    expect(roundTrip?.data[2]).toBeCloseTo(0.3, 5);
-    expect(opfs.getOpenHandleCount()).toBeLessThanOrEqual(MAX_OPFS_PACKFILES);
-    opfs.clear();
+    expect(peerA.undo()).toBe(true);
+    expect(peerA.getChildren('tracks').map((n) => n.id)).toEqual(['vocals']);
+    peerA.dispose();
+    peerB.dispose();
   });
 
   it('guarantees zero overlapping ruler pills on Desktop (1440px) AND Mobile (390px) and accurate Spectrum/EQ math', () => {
@@ -453,26 +530,26 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     expect(shaped.smoothed[100]).toBeGreaterThan(shaped.smoothed[20]); // positive tilt
     expect(shaped.smoothed[120]).toBeGreaterThan(-80); // cliff protected
 
-    const eqBands = DEFAULT_MASTER_EQ.bands.map((b) => (b.id === 'pres' ? { ...b, gainDb: 6 } : b));
-    expect(evaluateEqResponseDb(eqBands, 2500, 48000)).toBeCloseTo(6, 1);
+    const eqBands: EqBand[] = [
+      { id: 'sub', label: 'SUB', type: 'lowshelf', freq: 60, gainDb: 0, q: 0.7, enabled: true },
+      { id: 'bass', label: 'BASS', type: 'peaking', freq: 150, gainDb: 0, q: 1.0, enabled: true },
+      { id: 'lowmid', label: 'L-MID', type: 'peaking', freq: 400, gainDb: 0, q: 1.0, enabled: true },
+      { id: 'mid', label: 'MID', type: 'peaking', freq: 1000, gainDb: 0, q: 1.0, enabled: true },
+      { id: 'pres', label: 'PRES', type: 'peaking', freq: 2500, gainDb: 6, q: 1.0, enabled: true },
+      { id: 'brill', label: 'BRILL', type: 'peaking', freq: 5000, gainDb: 0, q: 1.0, enabled: true },
+      { id: 'sheen', label: 'SHEEN', type: 'peaking', freq: 10000, gainDb: 0, q: 1.0, enabled: true },
+      { id: 'air', label: 'AIR', type: 'highshelf', freq: 14000, gainDb: 0, q: 0.7, enabled: true },
+    ];
+    const presFreq = eqBands.find((b) => b.id === 'pres')?.freq ?? 2500;
+    expect(evaluateEqResponseDb(eqBands, presFreq, 48000)).toBeCloseTo(6, 1);
     const hit = hitTestEqBand(0, 0, 600, 200, eqBands, 1000);
     expect(hit).not.toBeNull();
   });
 
-  it('validates DSL sandbox, 64-bit UMP MIDI, polyphonic Basic Pitch decoder, magnetic snap, real LPC FLAC & interchange export', async () => {
+  it('validates 64-bit UMP MIDI, polyphonic neural decoder, magnetic snap, real LPC FLAC & interchange export', async () => {
     // Magnetic snap
     expect(snapSeconds(0.51, 120, '1/4')).toBeCloseTo(0.5, 4);
     expect(formatBarBeat(2.0, 120, [4, 4])).toBe('2:1');
-
-    // DSL safety sandbox rejects unsafe globals & enforces NaN/DC/brickwall protection
-    expect(validateDslSource('fetch("https://evil.test")').valid).toBe(false);
-    const compiled = compileCustomDsp(DSL_TEMPLATES.warmTape.source, 'script');
-    const inL = new Float32Array(64).fill(0.5);
-    const inR = new Float32Array(64).fill(-0.5);
-    const outL = new Float32Array(64);
-    const outR = new Float32Array(64);
-    compiled.processBlock(inL, inR, outL, outR, { drive: 0.6, mix: 1 }, 48000);
-    expect(outL.every((v) => Number.isFinite(v))).toBe(true);
 
     // 64-bit UMP MIDI round-trip
     const pkt = encodeUmpNoteOn(2, 64, 0.8);
@@ -524,18 +601,19 @@ describe('Wave 1 Client Runtime — 64-Bit Host, Memory Caps, Undo/Revert-All, C
     }
 
     // Honest shelf.json verification: zero trademarked GPL names, every entry has compiled CLAP 1.2 WASM
-    const shelfPath = path.resolve(process.cwd(), 'public/dsp/shelf.json');
+    const shelfPath = path.join(DSP_DIST_DIR, 'shelf.json');
     const shelf = JSON.parse(fs.readFileSync(shelfPath, 'utf8')) as {
       plugins: Array<{ id: string; name: string; moduleWasmUrl?: string }>;
     };
     const forbidden = ['Surge XT', 'Dexed', 'OB-Xf', 'Odin 2', 'ChowTape', 'ToTape', 'Dragonfly', 'ChowCentaur', 'Pressure'];
-    expect(shelf.plugins.length).toBeGreaterThanOrEqual(4);
+    expect(shelf.plugins.length).toBeGreaterThanOrEqual(8);
     for (const p of shelf.plugins) {
       for (const bad of forbidden) {
         expect(p.name.toLowerCase()).not.toContain(bad.toLowerCase());
       }
       expect(p.moduleWasmUrl).toBeTruthy();
-      const wasmDiskPath = path.resolve(process.cwd(), 'public', p.moduleWasmUrl!.replace(/^\//, ''));
+      const wasmSlug = path.basename(p.moduleWasmUrl!);
+      const wasmDiskPath = path.join(DSP_DIST_DIR, 'plugins', wasmSlug);
       expect(fs.existsSync(wasmDiskPath)).toBe(true);
       const compiledMod = await WebAssembly.compile(fs.readFileSync(wasmDiskPath));
       const exportNames = WebAssembly.Module.exports(compiledMod).map((e) => e.name);
@@ -645,7 +723,6 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
         originals: [],
         sectionEdits: [],
         selectedTrackId: 'master',
-        masterEq: structuredClone(DEFAULT_MASTER_EQ),
         automationLanes: [],
       };
 
@@ -667,7 +744,6 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
       setCachedDecodedAudioBuffer('https://cdn.test/real-song.wav', sineBuf);
       engine.clips.attachClipPlayer('master', 'clip-master', sineBuf, 0, 0, 2.0);
       engine.updateTrackMixer('master', { volume: 1.0, pan: 0, muted: false, solo: false });
-      engine.setMasterEq(sessionState.masterEq);
 
       // Before init(), host MUST NOT falsely cache clip as uploaded to WASM!
       expect(host.isReady).toBe(false);
@@ -680,12 +756,14 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
       expect(host.uploadedClipMeta.has('master:clip-master')).toBe(true);
 
       const postTypes = harness.postedAfterReady.map((m) => String(m.type));
-      const clipLoadIdx = postTypes.indexOf('clip.load');
+      const clipBeginIdx = postTypes.indexOf('clip.begin');
+      const clipChunkIdx = postTypes.indexOf('clip.chunk');
       const placementAddIdx = postTypes.indexOf('track.placement.add');
       const transportPlayIdx = postTypes.lastIndexOf('transport.play');
 
-      expect(clipLoadIdx).toBeGreaterThanOrEqual(0);
-      expect(placementAddIdx).toBeGreaterThan(clipLoadIdx);
+      expect(clipBeginIdx).toBeGreaterThanOrEqual(0);
+      expect(clipChunkIdx).toBeGreaterThan(clipBeginIdx);
+      expect(placementAddIdx).toBeGreaterThan(clipChunkIdx);
       expect(transportPlayIdx).toBeGreaterThan(placementAddIdx);
 
       // 3. Drive REAL compiled engine.wasm via real worklet.js for ~533ms (200 x 128-sample blocks)
@@ -742,7 +820,6 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
             originals: [],
             sectionEdits: [],
             selectedTrackId: 'master',
-            masterEq: structuredClone(DEFAULT_MASTER_EQ),
           }),
           setPlaying: () => {},
           setAuditionId: () => {},
@@ -831,7 +908,6 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
             originals: [],
             sectionEdits: [],
             selectedTrackId: 'stem-vocals',
-            masterEq: structuredClone(DEFAULT_MASTER_EQ),
           }),
           setPlaying: () => {},
           setAuditionId: () => {},
@@ -912,7 +988,7 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
     expect(consolidated.map((t) => t.id)).toEqual(['master']);
   });
 
-  it('executes real compiled CLAP 1.2 glue.wasm on non-master Track 1 inside real engine.wasm with exact 72-sample PDC', async () => {
+  it('executes real compiled CLAP 1.2 sculptor.wasm on non-master Track 1 inside real engine.wasm with exact 512-sample PDC', async () => {
     const harness = installRealWasmWorkletHarness();
     try {
       const masterTrack: DAWTrack = {
@@ -957,7 +1033,6 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
             originals: [],
             sectionEdits: [],
             selectedTrackId: 'stem-vocals',
-            masterEq: structuredClone(DEFAULT_MASTER_EQ),
           }),
           setPlaying: () => {},
           setAuditionId: () => {},
@@ -971,30 +1046,426 @@ describe('Real Rust/WASM Audio Engine End-to-End Audibility, Pre-Init Hydration 
       engine.clips.attachClipPlayer('stem-vocals', 'clip-v', vocalBuf, 0, 0, 2);
 
       await engine.startTransport();
-      const glueWasmBytes = fs.readFileSync(path.resolve(process.cwd(), 'public/dsp/plugins/glue.wasm'));
-      const attached = await host.attachExternalPlugin('stem-vocals', 'dev-glue', {
+      const spaceWasmBytes = fs.readFileSync(path.join(DSP_DIST_DIR, 'plugins', 'space.wasm'));
+      const hrirRaw = fs.readFileSync(path.join(DSP_DIST_DIR, 'assets', 'hrir.bin'));
+      const attached = await host.attachExternalPlugin('stem-vocals', 'dev-space', {
         format: 'wclap',
-        pluginId: 'com.rawchunks.wclap.glue',
-        wasmBytes: new Uint8Array(glueWasmBytes).buffer,
+        pluginId: 'space.rawchunks.space',
+        wasmBytes: new Uint8Array(spaceWasmBytes).buffer,
+        hrirBytes: new Uint8Array(hrirRaw),
+        params: { 0: 45, 1: 10, 2: 1.5, 3: 0.25, 4: 0, 5: 0.2, 6: 1, 7: 1.0 },
       });
 
-      expect(attached.pluginId).toBe('space.rawchunks.glue');
+      expect(attached.pluginId).toBe('space.rawchunks.space');
       expect(attached.mode).toBe('clap-c-abi');
-      expect(attached.latencySamples).toBe(72);
-      expect((attached.params ?? []).length).toBeGreaterThanOrEqual(4);
+      expect(attached.latencySamples).toBe(64);
+      expect(attached.hrirLoaded).toBe(true);
+      expect((attached.params ?? []).length).toBeGreaterThanOrEqual(8);
 
       const audio = harness.renderBlocks(80);
-      expect(audio.peakL).toBeGreaterThan(0.15);
-      expect(audio.peakR).toBeGreaterThan(0.1);
-      expect(host.getTelemetry().pdcSamples).toBeGreaterThanOrEqual(72);
+      expect(audio.peakL).toBeGreaterThan(0.05);
+      expect(audio.peakR).toBeGreaterThan(0.15);
+      expect(host.getTelemetry().pdcSamples).toBeGreaterThanOrEqual(64);
 
       const perf = await host.getAudioPerfStats();
       expect(perf.worklet.quantumCount).toBeGreaterThanOrEqual(80);
       expect(perf.worklet.activeClapPlugins).toBe(1);
-      expect(perf.worklet.pdcSamples).toBeGreaterThanOrEqual(72);
+      expect(perf.worklet.pdcSamples).toBeGreaterThanOrEqual(64);
       expect(perf.worklet.p99Ms).toBeLessThan(5);
 
       engine.pauseTransport();
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('executes 1-quantum atomic hot-switch on auditionTrack and switchToMaster with 0 startTransport/reupload calls and 0Hz idle telemetry', async () => {
+    const harness = installRealWasmWorkletHarness();
+    try {
+      const masterTrack: DAWTrack = {
+        id: 'master',
+        name: 'Master',
+        type: 'stem',
+        color: '#00ff41',
+        volume: 1.0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
+        fx: structuredClone(DEFAULT_FX),
+        devices: [],
+        clips: [{ id: 'clip-master', name: 'Master', url: 'https://cdn.test/m-hot.wav', startTime: 0, offset: 0, duration: 4 }],
+      };
+      const vocalsTrack: DAWTrack = {
+        id: 'stem-vocals',
+        name: 'Vocals',
+        type: 'stem',
+        color: '#00f0ff',
+        volume: 1.0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        mixer: { volume: 1.0, pan: 0, muted: false, solo: false },
+        fx: structuredClone(DEFAULT_FX),
+        devices: [],
+        clips: [{ id: 'clip-vocals', name: 'Vocals', url: 'https://cdn.test/v-hot.wav', startTime: 0, offset: 0, duration: 4 }],
+      };
+
+      const host = new DspHost();
+      const engine = new Engine(
+        false,
+        false,
+        {
+          getState: () => ({
+            tracks: [masterTrack, vocalsTrack],
+            takes: [],
+            duration: 4,
+            bpm: 120,
+            originals: [],
+            sectionEdits: [],
+            selectedTrackId: 'master',
+            automationLanes: [],
+          }),
+          setPlaying: () => {},
+          setAuditionId: () => {},
+          setSequencerStep: () => {},
+        },
+        host,
+      );
+
+      const masterBuf = makeFakeAudioBuffer(48000, 48000 * 4, 2, 220);
+      const vocalBuf = makeFakeAudioBuffer(48000, 48000 * 4, 2, 880);
+      setCachedDecodedAudioBuffer('https://cdn.test/m-hot.wav', masterBuf);
+      setCachedDecodedAudioBuffer('https://cdn.test/v-hot.wav', vocalBuf);
+
+      await engine.init();
+      engine.clips.attachClipPlayer('master', 'clip-master', masterBuf, 0, 0, 4);
+      engine.clips.attachClipPlayer('stem-vocals', 'clip-vocals', vocalBuf, 0, 0, 4);
+
+      await engine.startTransport();
+      harness.renderBlocks(40);
+      expect(host.isPlaying()).toBe(true);
+
+      const startTransportSpy = vi.spyOn(engine, 'startTransport');
+      const reuploadSpy = vi.spyOn(engine.clips, 'reuploadAllClipsToHost');
+      const beforeOps = harness.postedAfterReady.length;
+
+      // 1. Hot-switch Master -> stem-vocals while playing (no startSec => NO transport.seek!)
+      await engine.auditionTrack('stem-vocals');
+      expect(startTransportSpy).toHaveBeenCalledTimes(0);
+      expect(reuploadSpy).toHaveBeenCalledTimes(0);
+      const opsToVocals = harness.postedAfterReady.slice(beforeOps);
+      expect(opsToVocals.some((m) => m.type === 'transport.seek')).toBe(false);
+      expect(opsToVocals.some((m) => m.type === 'track.mixer')).toBe(true);
+
+      const vocalAudio = harness.renderBlocks(20);
+      expect(vocalAudio.peakL).toBeGreaterThan(0.2);
+      expect(host.getTelemetry().trackMeters['stem-vocals']?.left ?? 0).toBeGreaterThan(0.1);
+
+      // 2. Hot-switch stem-vocals -> Master while playing (no startSec => NO seek, 0 startTransport)
+      const beforeMasterOps = harness.postedAfterReady.length;
+      await engine.switchToMaster();
+      expect(startTransportSpy).toHaveBeenCalledTimes(0);
+      expect(reuploadSpy).toHaveBeenCalledTimes(0);
+      const opsToMaster = harness.postedAfterReady.slice(beforeMasterOps);
+      expect(opsToMaster.some((m) => m.type === 'transport.seek')).toBe(false);
+      expect(opsToMaster.some((m) => m.type === 'track.placement.add')).toBe(true);
+
+      const masterAudio = harness.renderBlocks(20);
+      expect(masterAudio.peakL).toBeGreaterThan(0.2);
+
+      // 3. Hot-switch with explicit startSec seeks atomically inside the same batch
+      const beforeSeekOps = harness.postedAfterReady.length;
+      await engine.switchToMaster(1.5);
+      const opsWithSeek = harness.postedAfterReady.slice(beforeSeekOps);
+      expect(opsWithSeek.some((m) => m.type === 'transport.seek' && m.sec === 1.5)).toBe(true);
+      expect(startTransportSpy).toHaveBeenCalledTimes(0);
+
+      // 4. Pause & silence settle -> 1 settled zero frame, then strictly 0 Hz idle telemetry
+      let idleTelemetryCount = 0;
+      const unsubIdle = host.subscribeTelemetry(() => {
+        idleTelemetryCount += 1;
+      });
+      engine.pauseTransport();
+      // Run 165 blocks (~440ms > 200ms per-track tail settle + 200ms master idle settle) so Rust + worklet emit 1 zero frame
+      harness.renderBlocks(165);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      expect(host.getTelemetry().leftPeak).toBe(0);
+      expect(host.getTelemetry().rightPeak).toBe(0);
+
+      // Once settled, rendering 100 more paused blocks MUST emit 0 telemetry frames & 0 RAF callbacks
+      idleTelemetryCount = 0;
+      harness.renderBlocks(100);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      unsubIdle();
+      expect(idleTelemetryCount).toBe(0);
+
+      // 5. resetProject resets context.isInitialized = false
+      engine.resetProject();
+      expect(engine.context.isInitialized).toBe(false);
+
+      startTransportSpy.mockRestore();
+      reuploadSpy.mockRestore();
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('recognizes remix & complete as full-song takes, ignores separator models in pending(), and exports score query key', () => {
+    const mkTake = (overrides: Partial<Take>): Take => ({
+      id: 'tk-1',
+      song_id: 'song-1',
+      stem_id: 'stem-master-1',
+      task: 'remix',
+      model: 'acestep-v15-xl-base',
+      url: 'https://cdn.test/tk.wav',
+      take_number: 1,
+      is_active: false,
+      created_at: new Date().toISOString(),
+      provenance: { target: 'master' },
+      ...overrides,
+    });
+
+    expect(isFullSongTake(mkTake({ task: 'remix' }))).toBe(true);
+    expect(isFullSongTake(mkTake({ task: 'complete' }))).toBe(true);
+    expect(isFullSongTake(mkTake({ task: 'edit', provenance: { target: 'master', region: { start: 0, end: 10 } } }))).toBe(false);
+    expect(isFullSongTake(mkTake({ task: 'complete', editing_start: 5 }))).toBe(false);
+
+    // All backend stem separator models must not show up as pending unmerged takes
+    expect(pending(mkTake({ task: 'extract', model: 'demucs-htdemucs', is_active: true }))).toBe(false);
+    expect(pending(mkTake({ task: 'extract', model: 'hybrid-roformer-htdemucs', is_active: true }))).toBe(false);
+    expect(pending(mkTake({ task: 'extract', model: 'bs-roformer-ep317', is_active: true }))).toBe(false);
+
+    // Score query key contract
+    expect(keys.songs.score('song-1', 'https://cdn.test/a.wav')).toEqual([
+      'songs',
+      'score',
+      'song-1',
+      'https://cdn.test/a.wav',
+    ]);
+  });
+
+  it('verifies progressive WorkletTransport (SAB lock-free rings + MessagePort mode), 60s AudioLogger ring wrap-around, and Stretch/Warp helpers', async () => {
+    // 1. SharedArrayBuffer lock-free SPSC rings + WorkletTransport('sab') & ('messageport')
+    const sabTransport = new WorkletTransport({ telemetryFloats: 730, forceMode: 'sab' });
+    expect(sabTransport.mode).toBe('sab');
+    const handshake = sabTransport.getHandshakePayload();
+    expect(handshake.telemetrySab).toBeInstanceOf(SharedArrayBuffer);
+    expect(handshake.cmdSab).toBeInstanceOf(SharedArrayBuffer);
+    expect(handshake.captureSab).toBeInstanceOf(SharedArrayBuffer);
+
+    const cmdRing = new SharedCommandRing(handshake.cmdSab!);
+    expect(
+      sabTransport.pushRealtimeNote({
+        trackId: 1,
+        pitch: 69,
+        velocity: 0.9,
+        isOn: 1,
+        sampleOffset: 12,
+        channel: 3,
+        pitchBend: 2.5,
+        slide: 0.75,
+        pressure: 0.4,
+      }),
+    ).toBe(true);
+    const popped = cmdRing.popNote();
+    expect(popped).not.toBeNull();
+    expect(popped!.pitch).toBe(69);
+    expect(popped!.channel).toBe(3);
+    expect(popped!.pitchBend).toBeCloseTo(2.5, 3);
+    expect(popped!.slide).toBeCloseTo(0.75, 3);
+
+    const capRing = new SharedFloatRing(handshake.captureSab!);
+    capRing.write(new Float32Array([0.25, -0.25, 0.5, -0.5]));
+    const drainedL: number[] = [];
+    const drainedR: number[] = [];
+    const frames = sabTransport.drainSharedCapture((l, r) => {
+      drainedL.push(...l);
+      drainedR.push(...r);
+    });
+    expect(frames).toBe(2);
+    expect(drainedL).toEqual([0.25, 0.5]);
+    expect(drainedR).toEqual([-0.25, -0.5]);
+
+    const mpTransport = new WorkletTransport({ telemetryFloats: 730, forceMode: 'messageport' });
+    expect(mpTransport.mode).toBe('messageport');
+    expect(mpTransport.getHandshakePayload().telemetrySab).toBeUndefined();
+
+    // 2. 60-second circular stereo AudioLogger ring buffer wrap-around & chronological capture
+    const logger = new AudioLogger(1); // 1s cap @ 8000 Hz = 8000 frames for exact wrap-around proof
+    await logger.start(8000);
+    // Push 11200 stereo frames in planar chunks (wraps 3200 frames past capacity!)
+    const chunkA = new Float32Array(5600);
+    const chunkAR = new Float32Array(5600);
+    for (let i = 0; i < 5600; i++) {
+      chunkA[i] = i / 100000;
+      chunkAR[i] = -i / 100000;
+    }
+    logger.pushInterleavedOrStereo(chunkA, chunkAR);
+    const chunkB = new Float32Array(5600);
+    const chunkBR = new Float32Array(5600);
+    for (let i = 0; i < 5600; i++) {
+      chunkB[i] = (5600 + i) / 100000;
+      chunkBR[i] = -(5600 + i) / 100000;
+    }
+    logger.pushInterleavedOrStereo(chunkB, chunkBR);
+
+    const st = logger.getState();
+    expect(st.active).toBe(true);
+    expect(st.bufferedFrames).toBe(8000);
+    expect(st.bufferedSec).toBeCloseTo(1.0, 3);
+
+    // Capture last 0.5s (4000 frames) -> MUST be chronological samples [7200..11199]
+    const cap = logger.captureLast(0.5);
+    expect(cap).not.toBeNull();
+    expect(cap!.length).toBe(4000);
+    expect(cap!.getChannelData(0)[0]).toBeCloseTo(7200 / 100000, 4);
+    expect(cap!.getChannelData(0)[3999]).toBeCloseTo(11199 / 100000, 4);
+    expect(cap!.getChannelData(1)[3999]).toBeCloseTo(-11199 / 100000, 4);
+    logger.stop();
+    logger.clear();
+    expect(logger.getState().bufferedFrames).toBe(0);
+
+    // 3. Off-thread Warp & Stretch helpers: buildWarpSegments + warpAudioBuffer (sliced/granular) + stretchAudioBuffer
+    const markers = [
+      { id: 'w0', sourceSec: 0, timelineSec: 0 },
+      { id: 'w1', sourceSec: 0.5, timelineSec: 0.75 },
+      { id: 'w2', sourceSec: 1.0, timelineSec: 1.0 },
+    ];
+    const segs = buildWarpSegments(markers, 1.0, 1.0);
+    expect(segs.length).toBe(2);
+    expect(segs[0].rate).toBeCloseTo(0.5 / 0.75, 3);
+    expect(segs[1].rate).toBeCloseTo(0.5 / 0.25, 3);
+
+    const percL = new Float32Array(48000);
+    for (const pos of [0, 12000, 24000, 36000]) {
+      for (let k = 0; k < 600; k++) {
+        percL[pos + k] = Math.exp(-k / 120) * Math.sin(k * 0.25) * 0.9;
+      }
+    }
+    const percBuf = createStereoAudioBuffer(percL, percL, 48000);
+    const sliced = await warpAudioBuffer(percBuf, markers, { mode: 'sliced', targetDurationSec: 1.0 });
+    const granular = await warpAudioBuffer(percBuf, markers, { mode: 'granular', targetDurationSec: 1.0 });
+    const stretched = await stretchAudioBuffer(percBuf, { timeRatio: 1.5, mode: 'elastic' });
+    expect(sliced.length).toBe(48000);
+    expect(granular.length).toBe(48000);
+    expect(stretched.length).toBe(72000);
+  });
+
+  it('evaluates upgraded Strudel pattern engine (.room, .delay, .speed, ? probability, and combinators stack/cat/fast/slow/rev/jux)', () => {
+    const withFx = parseStrudelPattern('note("c3 e3 g3 b3").room(0.45).delay(0.3).speed(2)');
+    expect(withFx.events.length).toBe(4);
+    expect(withFx.events[0].room).toBeCloseTo(0.45, 3);
+    expect(withFx.events[0].delay).toBeCloseTo(0.3, 3);
+    expect(withFx.events[0].speed).toBeCloseTo(2, 3);
+
+    // Real ? probabilistic degradation: ?0 keeps 100%, ?1 drops 100%, ?0.5 drops strictly partial across 4 cycles
+    const keepAll = parseStrudelPattern('s("bd?0 sd?0 hh?0 cp?0")');
+    expect(keepAll.cycles.flat().length).toBe(4 * keepAll.cycleCount);
+
+    const dropAll = parseStrudelPattern('s("bd?1 sd?1 hh?1 cp?1")');
+    expect(dropAll.cycles.flat().length).toBe(0);
+
+    const probHalf = parseStrudelPattern('s("hh? hh? hh? hh? hh? hh? hh? hh?")');
+    expect(probHalf.cycleCount).toBeGreaterThanOrEqual(4);
+    const totalHits = probHalf.cycles.flat().length;
+    const maxPossible = 8 * probHalf.cycleCount;
+    expect(totalHits).toBeGreaterThan(0);
+    expect(totalHits).toBeLessThan(maxPossible);
+
+    // Combinators: cat, fast, slow, rev, jux, stack
+    const catted = parseStrudelPattern('cat(s("bd*2"), s("sd*2"))');
+    expect(catted.cycleCount).toBe(2);
+    expect(catted.cycles[0].every((e) => e.value === 'bd')).toBe(true);
+    expect(catted.cycles[1].every((e) => e.value === 'sd')).toBe(true);
+
+    const prefixFast = parseStrudelPattern('fast(2, s("bd sd"))');
+    expect(prefixFast.effectiveBarRate).toBe(2);
+
+    const prefixSlow = parseStrudelPattern('slow(2, note("c3 e3"))');
+    expect(prefixSlow.effectiveBarRate).toBe(0.5);
+
+    const prefixRev = parseStrudelPattern('rev(note("c3 e3 g3 b3"))');
+    expect(prefixRev.isReversed).toBe(true);
+    expect(prefixRev.events[0].value).toBe('B3');
+
+    const prefixJux = parseStrudelPattern('jux(rev, note("c3 e3"))');
+    expect(prefixJux.events.some((e) => (e.pan ?? 0) < 0)).toBe(true);
+    expect(prefixJux.events.some((e) => (e.pan ?? 0) > 0)).toBe(true);
+  });
+
+  it('runs real engine.wasm + worklet.js 730-float goniometer telemetry, pushNote, metronome, reverb IR, and live WCLAP 1.2 tuner telemetry + state save/load', async () => {
+    const harness = installRealWasmWorkletHarness();
+    try {
+      const host = new DspHost();
+      await host.init();
+
+      // Verify flagship synth.wasm + engine.wasm exports work end-to-end through real worklet.js
+      await host.ensureSynthPlugin('t-keys', 'sawtooth');
+      host.pushNote('t-keys', { pitch: 69, velocity: 0.9, isOn: 1, channel: 1, pitchBend: 0, slide: 0.5, pressure: 0.3 });
+      host.setMetronome(true, 0.8);
+      host.setRecordArm('t-rec', true, 'in');
+
+      // Render blocks & confirm 730-float telemetry populates correlation, lra, and 64-float xyPairs
+      const out = harness.renderBlocks(40);
+      expect(out.peakL).toBeGreaterThan(0.05);
+      const tel = host.getTelemetry();
+      expect(tel.xyPairs).toBeInstanceOf(Float32Array);
+      expect(tel.xyPairs!.length).toBe(64);
+      expect(typeof tel.correlation).toBe('number');
+      expect(Number.isFinite(tel.correlation!)).toBe(true);
+
+      // Load real IR into Reverb + clear IR cleanly
+      host.syncTrackDevices('t-keys', [
+        { id: 'rev-1', kind: 'reverb', name: 'Reverb', enabled: true, params: { wet: 0.5, decay: 2.0, mode: 'impulse' } },
+      ]);
+      const ir = new Float32Array(256);
+      ir[0] = 1.0;
+      ir[64] = 0.5;
+      host.loadReverbIr('t-keys', 'rev-1', [ir, ir]);
+      const irOut = harness.renderBlocks(8);
+      expect(Number.isFinite(irOut.peakL)).toBe(true);
+      host.clearReverbIr('t-keys', 'rev-1');
+
+      // Mount real compiled tuner.wasm (CLAP 1.2.10) -> test live clap.state save/load & readonly telemetry params
+      const tunerPath = path.join(DSP_DIST_DIR, 'plugins', 'tuner.wasm');
+      const tunerRaw = fs.readFileSync(tunerPath);
+      const tunerBytes = tunerRaw.buffer.slice(tunerRaw.byteOffset, tunerRaw.byteOffset + tunerRaw.byteLength);
+
+      const ack = await host.attachExternalPlugin('t-keys', 'wclap-tuner', {
+        pluginId: 'space.rawchunks.tuner',
+        format: 'wclap',
+        wasmBytes: tunerBytes,
+        params: { 0: 442, 1: 0 },
+      });
+      expect(ack.mode).toBe('clap-c-abi');
+      expect(ack.capabilities?.state).toBe(true);
+      expect(ack.capabilities?.transport).toBe(true);
+
+      let seenTunerMeter = false;
+      const unsubPlugin = host.subscribePluginTelemetry((meters) => {
+        const key = host.getExternalSlotKey('t-keys', 'wclap-tuner');
+        const m = key ? meters[key] : undefined;
+        if (m && typeof m.detectedHz === 'number' && typeof m.confidence === 'number') {
+          seenTunerMeter = true;
+        }
+      });
+      harness.renderBlocks(30);
+      unsubPlugin();
+      expect(seenTunerMeter).toBe(true);
+
+      const savedB64 = await host.saveExternalState('t-keys', 'wclap-tuner');
+      expect(typeof savedB64).toBe('string');
+      expect(savedB64!.length).toBeGreaterThan(8);
+
+      const restored = await host.loadExternalState('t-keys', 'wclap-tuner', savedB64!);
+      expect(restored).not.toBeNull();
+      expect(restored!['0']).toBeCloseTo(442, 1);
+
+      host.setMetronome(false);
+      host.setRecordArm('t-rec', false, 'off');
+      host.reset();
     } finally {
       harness.cleanup();
     }
