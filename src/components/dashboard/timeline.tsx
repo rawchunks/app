@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { AgBarSeriesOptions, AgChartOptions } from 'ag-charts-community';
+import type { AgBarSeriesOptions, AgCartesianChartOptions, AgChartOptions } from 'ag-charts-community';
 import { AgCharts } from 'ag-charts-react';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { BlockDropdown } from '@/components/ui/dropdown';
@@ -119,7 +119,7 @@ export function TimelineChart({
 
   const agChartOptions = useMemo<AgChartOptions>(() => {
     const axisFontSize = 12;
-    const baseOptions = {
+    const baseOptions: Omit<AgCartesianChartOptions, 'series'> = {
       theme: {
         baseTheme: 'ag-default-dark' as const,
         params: {
@@ -142,7 +142,7 @@ export function TimelineChart({
             fontFamily: theme.fontFamily,
             fontSize: axisFontSize,
             rotation: 0,
-            avoidCollisions: true,
+            collision: { alwaysShow: false },
           },
         },
         y: {

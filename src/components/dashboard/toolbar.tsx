@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowUpDown,
   Clock,
   Disc3,
   DollarSign,
@@ -305,6 +306,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 onChange={onSortByChange}
                 ariaLabel="Sort published releases"
                 align="end"
+                triggerIcon={ArrowUpDown}
               />
             </div>
           </>
