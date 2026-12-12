@@ -36,7 +36,7 @@ export const Session: React.FC = () => {
     [chains, creditOwner, evmAddress, readAddress, svmAddress, userAddress],
   );
 
-  // #313: Idle background API cache pre-warm after login (config + customer + quotes; 0 scripts/iframes/SMS)
+  // #313: Idle background API + Stripe Embedded SDK pre-warm after login (0 SMS/auth prompts)
   useEffect(() => {
     if (!cardRail) return;
     const run = () => {
@@ -45,6 +45,7 @@ export const Session: React.FC = () => {
         network: cardRail.network,
         walletAddress: cardRail.address,
         prefetchIntent: false,
+        sdk: true,
       });
     };
     const win = typeof window !== 'undefined' ? (window as Window & {
@@ -69,7 +70,8 @@ export const Session: React.FC = () => {
       userAddress: cardRail.address,
       network: cardRail.network,
       walletAddress: cardRail.address,
-      prefetchIntent: false,
+      prefetchIntent: true,
+      sdk: true,
     });
   };
 

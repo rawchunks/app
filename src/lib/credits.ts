@@ -30,13 +30,10 @@ export interface CreditBalance {
   spentAtomics: string;
   suspendedAtomics: string;
   packs: CreditPack[];
-  paypalClientId: string;
   environment: 'sandbox' | 'live';
   promo?: CreditPromoStatus;
 }
 export const MAINNET_MODE = isMainnet();
-export const DEFAULT_PAYPAL_CLIENT_ID: string =
-  MAINNET_MODE ? '' : ((typeof import.meta !== 'undefined' && import.meta.env?.VITE_PAYPAL_CLIENT_ID) || '');
 export const zeroCredits: CreditBalance = {
   availableAtomics: '0',
   allocatedAtomics: '0',
@@ -44,7 +41,6 @@ export const zeroCredits: CreditBalance = {
   spentAtomics: '0',
   suspendedAtomics: '0',
   packs: [],
-  paypalClientId: DEFAULT_PAYPAL_CLIENT_ID,
   environment: MAINNET_MODE ? 'live' : 'sandbox',
 };
 export interface CreditsRequestOptions {

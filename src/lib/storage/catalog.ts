@@ -11,13 +11,12 @@ export interface CreditsSnapshot {
 }
 
 export interface PublicCreditsConfig {
-  paypalClientId: string;
   environment: 'sandbox' | 'live';
   packs?: CreditBalance['packs'];
   promo?: CreditBalance['promo'];
 }
 
-const PAYPAL_CONFIG_KEY = 'paypal-config';
+const CREDITS_CONFIG_KEY = 'credits-config';
 
 export function readCachedCredits(address?: string | null): CreditsSnapshot | null {
   if (typeof window === 'undefined' || !address) return null;
@@ -37,8 +36,8 @@ export function writeCachedCredits(address: string, balance: CreditBalance): voi
       `credits:${canonical(address)}`,
       JSON.stringify({ balance, updatedAt: Date.now() } satisfies CreditsSnapshot),
     );
-    if (balance.paypalClientId || balance.packs?.length || balance.promo) {
-      writeCachedPayPalClientId(balance.paypalClientId, balance.environment, balance.packs, balance.promo);
+    if (balance.packs?.length || balance.promo) {
+      writeCachedCreditsConfig(balance.environment, balance.packs, balance.promo);
     }
   } catch { }
 }
@@ -60,15 +59,14 @@ export function writePreferredFundingSource(owner: string | null | undefined, so
   } catch { }
 }
 
-export function readCachedPayPalClientId(): PublicCreditsConfig | null {
+export function readCachedCreditsConfig(): PublicCreditsConfig | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = localStorage.getItem(PAYPAL_CONFIG_KEY);
+    const raw = localStorage.getItem(CREDITS_CONFIG_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
       return {
-        paypalClientId: typeof parsed.paypalClientId === 'string' ? parsed.paypalClientId : '',
         environment: parsed.environment === 'live' ? 'live' : 'sandbox',
         ...(Array.isArray(parsed.packs) && parsed.packs.length > 0 ? { packs: parsed.packs } : {}),
         ...(parsed.promo && typeof parsed.promo === 'object' ? { promo: parsed.promo } : {}),
@@ -80,15 +78,14 @@ export function readCachedPayPalClientId(): PublicCreditsConfig | null {
   }
 }
 
-export function writeCachedPayPalClientId(
-  paypalClientId: string,
+export function writeCachedCreditsConfig(
   environment: 'sandbox' | 'live' = 'sandbox',
   packs?: CreditBalance['packs'],
   promo?: CreditBalance['promo'],
 ): void {
   if (typeof window === 'undefined') return;
   try {
-    const existing = readCachedPayPalClientId();
+    const existing = readCachedCreditsConfig();
     const publicPromo: CreditBalance['promo'] | undefined = promo
       ? {
           eligible: promo.remaining > 0,
@@ -103,9 +100,8 @@ export function writeCachedPayPalClientId(
         }
       : existing?.promo;
     localStorage.setItem(
-      PAYPAL_CONFIG_KEY,
+      CREDITS_CONFIG_KEY,
       JSON.stringify({
-        paypalClientId: paypalClientId || existing?.paypalClientId || '',
         environment: environment || existing?.environment || 'sandbox',
         ...(packs?.length ? { packs } : existing?.packs ? { packs: existing.packs } : {}),
         ...(publicPromo ? { promo: publicPromo } : {}),

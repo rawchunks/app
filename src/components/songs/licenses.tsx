@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CreditCard, GitBranch, GitFork, Loader2, ShieldCheck, Tag } from 'lucide-react';
 import type { NetworkId } from '@compose-market/sdk/chains';
 import { prepareViews, useGuideOwner } from '@/components/guide/owners';
@@ -7,23 +7,16 @@ import { Badge } from '@/components/ui/badge';
 import { Tooltip } from '@/components/ui/tooltip';
 import { Modal } from '@/components/ui/modal';
 import { Card } from '@/components/checkout/card';
-import type { Order } from '@/components/checkout/rail';
 import {
-  evmChainId,
   getChainByNetwork,
-  isEvmNetwork,
   isSolanaNetwork,
 } from '@/lib/chain/registry';
 import { weiToUsdc } from '@/lib/format';
-import { cleanError, getCardProvider, stripeNetwork, warmOnramp } from '@/lib/onramp';
+import { cleanError, stripeNetwork, warmOnramp } from '@/lib/onramp';
 import { useChain } from '@/contexts/network';
 import { useLicense } from '@/hooks/use-license';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import type { Song } from '@/lib/schema';
-
-const LazyCardRail = lazy(() =>
-  import('@/components/checkout/rail').then((m) => ({ default: m.CardRail })),
-);
 
 export const RemixBadge: React.FC<{ className?: string }> = ({ className = '' }) => (
   <Tooltip title="Remix">
@@ -36,12 +29,6 @@ export const RemixBadge: React.FC<{ className?: string }> = ({ className = '' })
     </span>
   </Tooltip>
 );
-
-function nextRequestKey(): string {
-  return typeof crypto !== 'undefined' && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `${Date.now()}`;
-}
 
 export function Licenses({
   song,
@@ -59,9 +46,6 @@ export function Licenses({
   const {
     data,
     buy,
-    createFiatOrder,
-    completeFiatOrder,
-    completeThirdwebOrder,
     prefetchLicense,
     completeCardLicense,
     remix,
@@ -71,49 +55,30 @@ export function Licenses({
     salesError,
   } = useLicense(song, onEditSong, placement === 'profile', placement === 'profile');
   const { evmAddress, svmAddress } = useSelectedUserAddress();
-  const { evmChains, getChainByNetworkId } = useChain();
+  const { getChainByNetworkId } = useChain();
 
-  const usePaypalRail = getCardProvider() === 'paypal';
   const songNetwork = (song.network as NetworkId | undefined) ?? undefined;
   const songChain = songNetwork
     ? (getChainByNetworkId(songNetwork) ?? getChainByNetwork(songNetwork))
     : undefined;
-  const licenseChain =
-    (song.network && isEvmNetwork(song.network) ? getChainByNetwork(song.network) : undefined) ??
-    evmChains[0];
-  const licenseChainId =
-    licenseChain && isEvmNetwork(licenseChain.network)
-      ? evmChainId(licenseChain.network)
-      : undefined;
-  const licenseTokenAddress = licenseChain?.assetAddress as `0x${string}` | undefined;
 
   const targetWallet =
     songNetwork && isSolanaNetwork(songNetwork) ? svmAddress : evmAddress;
-  const cardNetworkSupported = usePaypalRail
-    ? true
-    : Boolean(songNetwork && stripeNetwork(songNetwork));
+  const cardNetworkSupported = Boolean(songNetwork && stripeNetwork(songNetwork));
 
   const [confirm, setConfirm] = useState(false);
   const [cardMode, setCardMode] = useState(false);
   const [cardError, setCardError] = useState<string | null>(null);
   const [prefetchedPrice, setPrefetchedPrice] = useState<bigint | null>(null);
   const [prefetching, setPrefetching] = useState(false);
-  const operationRef = useRef<{ operationId: string; orderId: string; price?: bigint } | null>(null);
-  const requestKeyRef = useRef<string>('');
   const prepareRef = useRef(prefetchLicense);
   prepareRef.current = prefetchLicense;
-
-  const resetOrder = () => {
-    operationRef.current = null;
-    requestKeyRef.current = nextRequestKey();
-  };
 
   const openModal = () => {
     setCardMode(false);
     setCardError(null);
     setPrefetchedPrice(null);
     setPrefetching(false);
-    resetOrder();
     setConfirm(true);
   };
 
@@ -127,18 +92,18 @@ export function Licenses({
 
   // #313: Pre-warm Stripe onramp when license modal opens
   useEffect(() => {
-    if (!confirm || usePaypalRail || !songNetwork || !cardNetworkSupported || !targetWallet) return;
+    if (!confirm || !songNetwork || !cardNetworkSupported || !targetWallet) return;
     warmOnramp({
       userAddress: targetWallet,
       network: songNetwork,
       walletAddress: targetWallet,
       prefetchIntent: true,
     });
-  }, [cardNetworkSupported, confirm, songNetwork, targetWallet, usePaypalRail]);
+  }, [cardNetworkSupported, confirm, songNetwork, targetWallet]);
 
   // Prefetch live license price for Stripe card checkout (cross-network supported without forced switch)
   useEffect(() => {
-    if (!confirm || !cardMode || usePaypalRail) return;
+    if (!confirm || !cardMode) return;
     if (!songNetwork || !targetWallet || !cardNetworkSupported) {
       setPrefetchedPrice(null);
       setPrefetching(false);
@@ -169,7 +134,7 @@ export function Licenses({
     return () => {
       cancelled = true;
     };
-  }, [confirm, cardMode, usePaypalRail, songNetwork, targetWallet, cardNetworkSupported]);
+  }, [confirm, cardMode, songNetwork, targetWallet, cardNetworkSupported]);
 
   const guideView = { confirm, cardMode };
   const guideViewRef = useRef(guideView);
@@ -218,12 +183,11 @@ export function Licenses({
   const handleOpenCardCheckout = () => {
     setCardError(null);
     setPrefetchedPrice(null);
-    resetOrder();
     setCardMode(true);
   };
 
   const warmLicenseCheckout = () => {
-    if (usePaypalRail || !songNetwork || !cardNetworkSupported || !targetWallet) return;
+    if (!songNetwork || !cardNetworkSupported || !targetWallet) return;
     warmOnramp({
       userAddress: targetWallet,
       network: songNetwork,
@@ -315,7 +279,7 @@ export function Licenses({
             <div className="session-info-text">
               <span className="session-info-title">{song.title.toUpperCase()}</span>
               <span className="session-info-desc">
-                Buy a license to remix this track and publish your remix.
+                Non-exclusive license for stem access and publishing one remix on RawChunks. Does not transfer master copyright or grant off-platform commercial rights.
               </span>
             </div>
           </div>
@@ -324,103 +288,7 @@ export function Licenses({
             <span className="session-balance-val">${priceDisplay}</span>
           </div>
           {cardMode ? (
-            usePaypalRail ? (
-              <Suspense
-                fallback={
-                  <div className="connector-card-status" role="status">
-                    LOADING CHECKOUT...
-                  </div>
-                }
-              >
-                <LazyCardRail
-                  amountAtomics={data?.price ?? 0n}
-                  receiverAddress={evmAddress}
-                  chainId={licenseChainId}
-                  tokenAddress={licenseTokenAddress}
-                  createMainnetOrder={async () => {
-                    setCardError(null);
-                    try {
-                      const created = await createFiatOrder(requestKeyRef.current);
-                      if (
-                        !created.chainId ||
-                        !created.tokenAddress ||
-                        !created.receiverAddress ||
-                        !created.amountAtomics ||
-                        !created.network
-                      ) {
-                        throw new Error('License checkout parameters unavailable');
-                      }
-                      operationRef.current = {
-                        operationId: created.operationId,
-                        orderId: created.operationId,
-                        price: created.price,
-                      };
-                      return created as Order;
-                    } catch (err) {
-                      resetOrder();
-                      throw err;
-                    }
-                  }}
-                  onCompleteMainnet={async (confirmation) => {
-                    const currentOp = operationRef.current;
-                    try {
-                      await completeThirdwebOrder({
-                        ...confirmation,
-                        price: currentOp?.price ?? data?.price,
-                      });
-                      resetOrder();
-                      closeModal();
-                    } catch (err) {
-                      resetOrder();
-                      throw err;
-                    }
-                  }}
-                  createTestnetOrder={async () => {
-                    setCardError(null);
-                    try {
-                      const created = await createFiatOrder(requestKeyRef.current);
-                      operationRef.current = {
-                        operationId: created.operationId,
-                        orderId: created.orderId,
-                        price: created.price,
-                      };
-                      return created.orderId;
-                    } catch (err) {
-                      resetOrder();
-                      throw err;
-                    }
-                  }}
-                  onApproveTestnet={async (approved) => {
-                    if (!operationRef.current || approved.orderID !== operationRef.current.orderId) {
-                      resetOrder();
-                      throw new Error('Checkout order mismatch');
-                    }
-                    const currentOp = operationRef.current;
-                    try {
-                      await completeFiatOrder(currentOp);
-                      resetOrder();
-                      closeModal();
-                    } catch (err) {
-                      resetOrder();
-                      throw err;
-                    }
-                  }}
-                  onError={(msg) => {
-                    if (msg && operationRef.current) {
-                      resetOrder();
-                    }
-                    setCardError(msg);
-                  }}
-                  onCancel={() => setCardMode(false)}
-                  cancelLabel="BACK"
-                  submitLabel={`PAY $${priceDisplay}`}
-                  submitVariant="primary"
-                  disabled={pending}
-                  error={cardError}
-                  notice="80% to the creator and 20% to Rawchunks."
-                />
-              </Suspense>
-            ) : !songNetwork || !cardNetworkSupported ? (
+            !songNetwork || !cardNetworkSupported ? (
               <div className="license-network-gate">
                 <div className="alert alert-warning" role="status">
                   <span>Card checkout is unavailable for this track network.</span>

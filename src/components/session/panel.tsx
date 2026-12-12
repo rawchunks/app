@@ -93,7 +93,7 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
     [chains, creditOwner, evmAddress, readAddress, svmAddress, userAddress],
   );
 
-  // #313: Pre-warm onramp API caches + prefetched Link intent on mount (Stripe SDK boots only on card intent)
+  // #313: Pre-warm onramp API caches, Link intent, and Stripe coordinator immediately on modal mount
   useEffect(() => {
     if (!cardRail) return;
     warmOnramp({
@@ -101,9 +101,9 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
       network: cardRail.network,
       walletAddress: cardRail.address,
       prefetchIntent: true,
-      sdk: funding === 'card',
+      sdk: true,
     });
-  }, [cardRail, funding]);
+  }, [cardRail]);
 
   const warmCardCheckout = () => {
     if (!cardRail) return;

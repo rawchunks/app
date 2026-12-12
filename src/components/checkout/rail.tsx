@@ -1,7 +1,5 @@
 import React, { useCallback, useRef } from 'react';
-import { isMainnet } from '@/lib/chain/registry';
 import { ThirdwebCard, type Confirmation, type Order } from './onramp';
-import { PayPalCardFields } from './paypal';
 
 export type { Confirmation, Order };
 
@@ -48,10 +46,8 @@ export interface CardRailProps {
   receiverAddress: string | null;
   chainId?: number;
   tokenAddress?: `0x${string}`;
-  createMainnetOrder: () => Promise<Order>;
-  onCompleteMainnet: (confirmation: Confirmation) => Promise<void>;
-  createTestnetOrder: () => Promise<string>;
-  onApproveTestnet: (data: { orderID: string; liabilityShift?: string }) => Promise<void> | void;
+  createOrder: () => Promise<Order>;
+  onComplete: (confirmation: Confirmation) => Promise<void>;
   onError: (message: string | null) => void;
   onCancel: () => void;
   cancelLabel?: string;
@@ -67,10 +63,8 @@ export const CardRail: React.FC<CardRailProps> = ({
   receiverAddress,
   chainId,
   tokenAddress,
-  createMainnetOrder,
-  onCompleteMainnet,
-  createTestnetOrder,
-  onApproveTestnet,
+  createOrder,
+  onComplete,
   onError,
   onCancel,
   cancelLabel = 'CANCEL',
@@ -79,39 +73,21 @@ export const CardRail: React.FC<CardRailProps> = ({
   disabled = false,
   error,
   notice,
-}) => {
-  if (isMainnet()) {
-    return (
-      <ThirdwebCard
-        amountAtomics={amountAtomics}
-        receiverAddress={receiverAddress}
-        chainId={chainId}
-        tokenAddress={tokenAddress}
-        createOrder={createMainnetOrder}
-        onComplete={onCompleteMainnet}
-        onError={onError}
-        onCancel={onCancel}
-        cancelLabel={cancelLabel}
-        submitLabel={submitLabel}
-        submitVariant={submitVariant}
-        disabled={disabled}
-        error={error}
-        notice={notice}
-      />
-    );
-  }
-  return (
-    <PayPalCardFields
-      createOrder={createTestnetOrder}
-      onApprove={onApproveTestnet}
-      onError={onError}
-      onCancel={onCancel}
-      cancelLabel={cancelLabel}
-      submitLabel={submitLabel}
-      submitVariant={submitVariant}
-      disabled={disabled}
-      error={error}
-      notice={notice}
-    />
-  );
-};
+}) => (
+  <ThirdwebCard
+    amountAtomics={amountAtomics}
+    receiverAddress={receiverAddress}
+    chainId={chainId}
+    tokenAddress={tokenAddress}
+    createOrder={createOrder}
+    onComplete={onComplete}
+    onError={onError}
+    onCancel={onCancel}
+    cancelLabel={cancelLabel}
+    submitLabel={submitLabel}
+    submitVariant={submitVariant}
+    disabled={disabled}
+    error={error}
+    notice={notice}
+  />
+);
