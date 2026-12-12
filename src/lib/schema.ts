@@ -64,6 +64,8 @@ export interface Song {
   basis?: string | null;
   source?: string | null;
   is_remix?: boolean;
+  origin?: 'generated' | 'starter' | 'remix';
+  voice_eligible?: boolean;
   parent_chain_song_id?: string | null;
   title: string;
   duration?: number;
@@ -295,34 +297,56 @@ export interface CreatorEarningsResponse {
   events: EarningEventItem[];
 }
 
+export type VoiceDelivery = 'instant' | 'trained';
+export type SpacePreset = 'off' | 'front' | 'wide' | 'close';
+export type RemixMode = 'style' | 'preserve' | 'voice';
+
+export interface VoiceAdapter {
+  id: string;
+  model: 'hsvc-48k';
+  status: 'queued' | 'training' | 'ready' | 'error';
+  task_id?: string | null;
+  execution_name?: string | null;
+  progress_epoch?: number | null;
+  total_epochs?: number | null;
+  artifact_url?: string | null;
+  artifact_digest?: string | null;
+  index_key?: string | null;
+  checkpoint_fingerprint?: string | null;
+  metrics?: Record<string, unknown> | null;
+  error?: string | null;
+}
+
+export interface VoiceAvailability {
+  model: 'hsvc-48k';
+  status: 'unavailable' | 'queued' | 'training' | 'ready' | 'error';
+  stage?: string;
+  progress_epoch?: number | null;
+  total_epochs?: number | null;
+  step?: number;
+  total_steps?: number;
+  progress?: number;
+  median_f0_hz?: number;
+  error?: string | null;
+  adapter?: VoiceAdapter;
+}
+
 export interface Voice {
   id: string;
   name: string;
   creator: string;
+  origin?: 'song' | 'self' | 'other';
   sample_url?: string | null;
+  clean_sample_url?: string | null;
+  instant_ready: boolean;
+  trained_ready: boolean;
   status: 'saved' | 'extracting' | 'queued' | 'training' | 'ready' | 'error';
   created_at: string;
   metadata?: Record<string, unknown> | null;
   error?: string | null;
-  availability: Record<'sft', {
-    model: 'acestep-v15-xl-sft';
-    status: 'unavailable' | 'queued' | 'training' | 'ready' | 'error';
-    stage?: string;
-    step?: number;
-    total_steps?: number;
-    error?: string | null;
-    adapter?: {
-      id: string;
-      model: 'acestep-v15-xl-sft';
-      status: 'queued' | 'training' | 'ready' | 'error';
-      task_id?: string | null;
-      artifact_url?: string | null;
-      artifact_digest?: string | null;
-      checkpoint_fingerprint?: string | null;
-      metrics?: Record<string, unknown> | null;
-      error?: string | null;
-    };
-  }>;
+  availability: {
+    hsvc: VoiceAvailability;
+  };
 }
 
 export interface Track {
@@ -429,6 +453,90 @@ export interface Check {
   matches: Match[];
   error?: string | null;
   duration_ms?: number | null;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export type VerificationStage =
+  | 'staged'
+  | 'scanning'
+  | 'challenge'
+  | 'screened'
+  | 'attesting'
+  | 'verified'
+  | 'blocked'
+  | 'expired';
+
+export type ScanRisk = 'clear' | 'caution' | 'match' | 'exempt';
+
+export type LicenseSource = 'tracklib' | 'splice' | 'loopcloud' | 'original' | 'other';
+
+export interface Challenge {
+  phrase: string;
+  expiresAt: string;
+  instruction?: string;
+  remainingAttempts?: number;
+  maxAttempts?: number;
+  band?: 'pass' | 'borderline' | 'fail';
+}
+
+export interface Attestation {
+  id?: string;
+  verificationId?: string;
+  voiceId?: string;
+  policyVersion: string;
+  policyHash: string;
+  nonce: string;
+  message: string;
+  clauses?: string[];
+  expiresAt?: string;
+  signerAddress?: string;
+  signedAt?: string;
+}
+
+export interface Verification {
+  id: string;
+  creator: string;
+  name: string;
+  mode: 'self' | 'other';
+  stage: VerificationStage;
+  sample_hash: string;
+  duration_sec?: number | null;
+  scan_id?: string | null;
+  artist_score?: number | null;
+  artist_band?: 'clear' | 'borderline' | 'blocked' | null;
+  attempts?: number;
+  remaining_attempts?: number;
+  liveness_score?: number | null;
+  speaker_score?: number | null;
+  biometric_consent_at?: string | null;
+  voice_id?: string | null;
+  error?: string | null;
+  expires_at?: string | null;
+  created_at: string;
+  updated_at?: string;
+  challenge?: Challenge | null;
+  attestation?: Attestation | null;
+}
+
+export interface Scan {
+  id: string;
+  kind: 'voice' | 'sample' | 'chunk';
+  creator?: string;
+  song_id?: string | null;
+  audio_hash: string;
+  audio_url?: string | null;
+  duration_sec?: number | null;
+  status: 'pending' | 'processing' | 'ready' | 'error';
+  risk: ScanRisk | null;
+  allowlisted?: boolean;
+  shared_loop?: boolean;
+  score: number | null;
+  matches: Match[];
+  license_proof_url?: string | null;
+  license_source?: LicenseSource | null;
+  ai_allowed?: boolean;
+  error?: string | null;
   created_at: string;
   completed_at?: string | null;
 }

@@ -3,6 +3,7 @@ export type Route = 'studio' | 'profile' | 'dashboard' | 'market' | 'editor' | '
 const RESERVED_ROOT_SEGMENTS = new Set([
   '',
   'studio',
+  'workspace',
   'profile',
   'dashboard',
   'market',
@@ -110,7 +111,7 @@ export function marketSong(pathname: string): string | null {
 
 export function parseRoute(pathname: string): Route {
   const clean = pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
-  if (clean === 'profile') return 'profile';
+  if (clean === 'workspace' || clean === 'profile') return 'profile';
   if (clean === 'dashboard') return 'dashboard';
   if (clean === 'editor' || /^editor\/[^/]+$/.test(clean)) return 'editor';
   if (clean === 'video' || /^video\/[^/]+$/.test(clean)) return 'video';

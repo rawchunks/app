@@ -37,6 +37,41 @@ export const POINTS: readonly Point[] = [
   },
 ] as const;
 
+export interface Signer {
+  address: string;
+  signMessage: (options: { message: string }) => Promise<string>;
+}
+
+export function resolveSigner(
+  account?: Partial<Signer> | null,
+  adminWallet?: { getAccount?: () => Partial<Signer> | null | undefined } | null,
+): Signer | null {
+  if (
+    account &&
+    typeof account.address === 'string' &&
+    account.address.trim() &&
+    typeof account.signMessage === 'function'
+  ) {
+    return {
+      address: account.address.trim(),
+      signMessage: account.signMessage.bind(account),
+    };
+  }
+  const adminAccount = adminWallet?.getAccount?.();
+  if (
+    adminAccount &&
+    typeof adminAccount.address === 'string' &&
+    adminAccount.address.trim() &&
+    typeof adminAccount.signMessage === 'function'
+  ) {
+    return {
+      address: adminAccount.address.trim(),
+      signMessage: adminAccount.signMessage.bind(adminAccount),
+    };
+  }
+  return null;
+}
+
 export function buildTermsMessage(address: string, timestamp: string): string {
   return [
     '=== RawChunks GENERATION DISCLAIMER & TERMS ===',
