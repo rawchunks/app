@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
-const f = vi.hoisted(() => ({ time: 0, funded: true, update: (_: number) => { }, duration: (_: number) => { }, end: () => { }, fetch: vi.fn(), billing: { source: 'usdc', token: 'key-a' as string | null, account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' } }));
+const f = vi.hoisted(() => ({ time: 0, funded: true, update: (_: number) => { }, duration: (_: number) => { }, end: () => { }, fetch: vi.fn(), billing: { source: 'session' as 'session' | 'credit', token: 'key-a' as string | null, account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' } }));
 vi.mock('@/lib/audio/deck', () => ({ audio: { load: vi.fn(() => { f.time = 0; }), play: vi.fn(), pause: vi.fn(), seek: vi.fn((t: number) => { f.time = t; f.update(t); }), reset: vi.fn(), stopImmediate: vi.fn(), preloadNext: vi.fn(), hasSource: () => true, position: () => f.time, setOnTimeUpdate: (cb: any) => { f.update = cb; }, setOnDuration: (cb: any) => { f.duration = cb; }, setOnEnd: (cb: any) => { f.end = cb; } } }));
 vi.mock('@/lib/api/client', () => ({ api: { fetch: f.fetch }, hasStreamBudget: () => f.funded, hasPromoCreditsOnly: () => false, captureStreamBilling: () => [{ ...f.billing }], streamOptions: (b: any) => ({ key: b.token, network: b.network, userAddress: b.account, headers: { authorization: `Bearer ${b.token}` } }), registerAddressGetter: vi.fn() }));
 vi.mock('@/lib/api/compose', () => ({ compose: { fetch: f.fetch, keys: { currentToken: () => f.billing.token }, wallets: { current: () => ({ address: f.billing.account }) } } }));
@@ -14,7 +14,7 @@ const receipt = (b: any) => Response.json({ success: true, result: { acceptedLis
 function onceCheckpoint(run: (b: any) => Promise<Response>) { const original = f.fetch.getMockImplementation()!; f.fetch.mockImplementation((path: string, init: any) => { if (path.endsWith('/checkpoint')) { f.fetch.mockImplementation(original); return run(JSON.parse(init.body)); } return original(path, init); }); }
 async function settle() { for (let i = 0; i < 12; i++)await Promise.resolve(); }
 function advance(t: number) { f.time = t; f.update(t); }
-beforeEach(async () => { store.clearUserWorkspace(); await settle(); vi.useFakeTimers(); vi.clearAllMocks(); localStorage.clear(); f.time = 0; f.funded = true; f.billing = { source: 'usdc', token: 'key-a', account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' }; f.fetch.mockImplementation(async (p: string, i: any) => p.endsWith('/checkpoint') ? receipt(JSON.parse(i.body)) : Response.json({ paymentIntentId: 'intent-a', url: song.url })); window.dispatchEvent(new Event('online')); await settle(); f.fetch.mockClear(); store.setUserAddress('listener-a'); store.setActiveSong(song); });
+beforeEach(async () => { store.clearUserWorkspace(); await settle(); vi.useFakeTimers(); vi.clearAllMocks(); localStorage.clear(); f.time = 0; f.funded = true; f.billing = { source: 'session', token: 'key-a', account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' }; f.fetch.mockImplementation(async (p: string, i: any) => p.endsWith('/checkpoint') ? receipt(JSON.parse(i.body)) : Response.json({ paymentIntentId: 'intent-a', url: song.url })); window.dispatchEvent(new Event('online')); await settle(); f.fetch.mockClear(); store.setUserAddress('listener-a'); store.setActiveSong(song); });
 afterEach(async () => { store.clearUserWorkspace(); await settle(); vi.clearAllTimers(); vi.useRealTimers(); });
 it('starts funded CDN audio before a pending payment request resolves', async () => { let resolve!: (r: Response) => void; f.fetch.mockImplementationOnce(() => new Promise<Response>(r => { resolve = r; })); const started = store.setPlaying(true); expect(audio.play).toHaveBeenCalled(); expect(await started).toBe(true); resolve(Response.json({ paymentIntentId: 'intent-a' })); await settle(); });
 it('bills zero for waiting, loading and buffering with a stationary media playhead', async () => { await store.setPlaying(true); await settle(); vi.setSystemTime(Date.now() + 120000); advance(0); store.setActiveSong(null); await settle(); expect(requests().map(body)).toEqual([expect.objectContaining({ listenedSeconds: 0, terminal: true })]); });
@@ -369,6 +369,15 @@ it('navigates backwards cleanly across multi-track previews without corrupting h
   expect(store.getState().activeSong?.id).toBe(previewSongB.id);
   expect(await store.playNextTrack()).toBe(true);
   expect(store.getState().activeSong?.id).toBe(previewSongC.id);
+});
+
+it('does not stop a persistent card credit stream when a crypto session disconnects', async () => {
+  f.billing = { source: 'credit', token: 'credit-key-1', account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' };
+  await store.setPlaying(true); await settle(); advance(2.003);
+  vi.mocked(audio.pause).mockClear();
+  expect(await store.closeSessionPlayback('credit-key-1')).toBe(true);
+  expect(store.getState().isPlaying).toBe(true);
+  expect(audio.pause).not.toHaveBeenCalled();
 });
 
 it('replays persisted audible usage after reload without charging elapsed offline time', async () => {
