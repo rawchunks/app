@@ -4,11 +4,11 @@
  * Runs against the live Vite dev server on BOTH Chromium AND WebKit (Safari engine).
  *
  * Proves:
- *  1. 20-Track + 40-FX + 4 real compiled CLAP 1.2 (.wclap) plugins running live in AudioWorklet
+ *  1. 20-Track + 40-FX + all compiled CLAP 1.2 (.wclap) shelf plugins running live in AudioWorklet
  *     under 30 Hz automation/CLAP param sweeps, rapid playhead scrubbing, and mute/solo toggles
  *     with ZERO xruns (overrunCount === 0, playbackStats.underrunEvents === 0) and 0-leak resets.
- *  2. Real lossless LPC+Rice FLAC (`flacenc` WASM) < 65% WAV size AND real SIMD LAME MP3
- *     (`@mediabunny/mp3-encoder`), both decoded back cleanly via native `AudioContext.decodeAudioData()`.
+ *  2. Real lossless LPC+Rice FLAC (`flacenc` WASM) < 65% WAV size AND real pure-Rust MP3
+ *     encoder (`@rawchunks/dsp`), both decoded back cleanly via native `AudioContext.decodeAudioData()`.
  *  3. Real polyphonic decoupled clip time-stretching (`signalsmith-stretch` MIT WASM): 1.5x length
  *     with all 3 chord harmonics (440/554/659 Hz) pitch-invariant.
  *  4. Real `OffscreenCanvas` dedicated Worker UI rendering live pixels for `Bus Glue` (not `clearRect()`).
@@ -60,7 +60,7 @@ async function runAudioAndCodecSuite(browserName, browserType) {
   page.on('pageerror', (err) => pageErrors.push(String(err)));
 
   try {
-    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.goto(`${BASE_URL}/editor/e2e-stress`, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
     // Create a visible user-gesture trigger button (required by WebKit to unlock AudioContext)
     await page.evaluate(() => {
@@ -118,13 +118,13 @@ async function runAudioAndCodecSuite(browserName, browserType) {
     assert(initInfo.audioState === 'running', `${browserName}: AudioContext state is ${initInfo.audioState}, expected running`);
 
     // -------------------------------------------------------------------------
-    // TEST 1: 20-Track + 40-FX + 4 Real Per-Track CLAP 1.2 Plugins Real-Time Torture
+    // TEST 1: 20-Track + 40-FX + All Compiled Shelf CLAP 1.2 Plugins Real-Time Torture
     // -------------------------------------------------------------------------
     const stressResult = await page.evaluate(async (tortureSeconds) => {
       const { host, wclapMod } = window.__e2eMods;
       const sr = host.sampleRate || 48000;
       const stemFrames = sr * 4;
-      const shelf = await wclapMod.fetchPluginShelf('/dsp/shelf.json');
+      const shelf = await wclapMod.fetchPluginShelf();
 
       // Synthesize 20 distinct stereo stems and upload them into real engine.wasm
       const trackIds = [];
@@ -163,7 +163,7 @@ async function runAudioAndCodecSuite(browserName, browserType) {
       }
 
       // Attach 40+ active 64-bit insert FX across the 20 tracks (including STFT Pitch/Formant, Linear-Phase EQ, Comp, Reverb, Delay, Saturator, Chorus)
-      // PLUS all 4 real compiled CLAP 1.2 plugins on Tracks 1-4 (non-master tracks!)
+      // PLUS all real compiled CLAP 1.2 shelf plugins on non-master tracks!
       const stockPairs = [
         [
           { id: 'eq-a', kind: 'eq', name: 'Linear EQ', enabled: true, params: { linearPhase: true, b1Freq: 120, b1Gain: 1.5, b1Q: 0.9 } },
@@ -214,7 +214,7 @@ async function runAudioAndCodecSuite(browserName, browserType) {
         for (let p = 0; p < 12; p++) {
           points.push({ time: (p / 11) * 4, value: 0.55 + 0.35 * Math.sin(p + i) });
         }
-        host.setAutomationLane({ id: `auto-${i}`, trackId: tid, target: i % 2 === 0 ? 'volume' : 'pan', points });
+        host.setAutomationLane({ id: `auto-${i}`, trackId: tid, param: i % 2 === 0 ? 'volume' : 'pan', points });
       }
 
       host.setLoop(true, 0, 4);
@@ -279,6 +279,7 @@ async function runAudioAndCodecSuite(browserName, browserType) {
 
       return {
         totalFxDevices,
+        expectedClapCount: Math.min(shelf.length, trackIds.length),
         clapPlugins: clapInstances.map((c) => ({
           id: c.manifest.id,
           name: c.manifest.name,
@@ -339,7 +340,9 @@ async function runAudioAndCodecSuite(browserName, browserType) {
     const deltaUnderruns = stressResult.perf.playbackStats.supported
       ? (stressResult.perf.playbackStats.underrunEvents ?? 0) - stressResult.baselineUnderruns
       : 0;
-    console.log(`  [${browserName}] 20-Track + ${stressResult.totalFxDevices}-FX + 4-WCLAP Torture Result:`);
+    console.log(
+      `  [${browserName}] 20-Track + ${stressResult.totalFxDevices}-FX + ${stressResult.clapPlugins.length}-WCLAP Torture Result:`,
+    );
     console.log(`    CLAP Plugins:`, JSON.stringify(stressResult.clapPlugins));
     console.log(`    Worklet Perf:`, JSON.stringify(stressResult.perf.worklet));
     console.log(`    PlaybackStats:`, JSON.stringify({ ...stressResult.perf.playbackStats, deltaUnderrunsDuringTorture: deltaUnderruns }));
@@ -347,14 +350,23 @@ async function runAudioAndCodecSuite(browserName, browserType) {
       `    Audio: peakMax=${stressResult.peakMax.toFixed(3)}, lufsMax=${stressResult.lufsMax.toFixed(1)} dB, nanFrames=${stressResult.nanFrames}, uiPixels=${stressResult.uiNonBgPixels}`,
     );
 
-    assert(stressResult.totalFxDevices >= 44, `${browserName}: expected >=44 active FX devices, got ${stressResult.totalFxDevices}`);
-    assert(stressResult.clapPlugins.length === 4, `${browserName}: expected 4 real CLAP plugins, got ${stressResult.clapPlugins.length}`);
+    assert(
+      stressResult.totalFxDevices >= 40 + stressResult.expectedClapCount,
+      `${browserName}: expected >=${40 + stressResult.expectedClapCount} active FX devices, got ${stressResult.totalFxDevices}`,
+    );
+    assert(
+      stressResult.expectedClapCount >= 4 && stressResult.clapPlugins.length === stressResult.expectedClapCount,
+      `${browserName}: expected ${stressResult.expectedClapCount} real CLAP plugins from shelf.json, got ${stressResult.clapPlugins.length}`,
+    );
     assert(
       stressResult.clapPlugins.some((p) => p.id.includes('glue') && p.latencySamples >= 64),
       `${browserName}: Bus Glue did not report real lookahead latency`,
     );
     assert(stressResult.perf.worklet.quantumCount >= 1000, `${browserName}: too few worklet quantums (${stressResult.perf.worklet.quantumCount})`);
-    assert(stressResult.perf.worklet.activeClapPlugins === 4, `${browserName}: expected 4 active CLAP plugins in worklet`);
+    assert(
+      stressResult.perf.worklet.activeClapPlugins === stressResult.expectedClapCount,
+      `${browserName}: expected ${stressResult.expectedClapCount} active CLAP plugins in worklet, got ${stressResult.perf.worklet.activeClapPlugins}`,
+    );
     assert(stressResult.perf.worklet.pdcSamples >= 1536, `${browserName}: expected PDC >= 1536 (STFT pitch + glue), got ${stressResult.perf.worklet.pdcSamples}`);
     assert(
       stressResult.perf.worklet.avgMs < stressResult.perf.worklet.budgetMs * 0.6,
@@ -395,7 +407,7 @@ async function runAudioAndCodecSuite(browserName, browserType) {
     }
 
     // -------------------------------------------------------------------------
-    // TEST 2: Real Browser Codec Round-Trip (flacenc WASM 24-bit FLAC + SIMD LAME 320kbps MP3)
+    // TEST 2: Real Browser Codec Round-Trip (flacenc WASM 24-bit FLAC + pure-Rust 320kbps MP3)
     // -------------------------------------------------------------------------
     const codecResult = await page.evaluate(async () => {
       const { encodeMod } = window.__e2eMods;
@@ -655,11 +667,11 @@ async function runUiAndLayoutAudit(browserName, browserType) {
       await page.waitForSelector('.wb-panel-card, .c1-studio-shell', { timeout: 15000 });
       await page.waitForTimeout(500);
 
-      // Switch to INSTRUMENTS (Desktop) or INSTR/KEYS (Mobile) tab inside the real live Workbench
+      // Switch to INSTR (Desktop) or INST (Mobile) tab inside the real live Workbench
       const instBtnSelector =
         vp.label === 'mobile'
-          ? '.wb-m-pill:has-text("INSTR"), .wb-m-pill:has-text("KEYS")'
-          : '.wb-tab:has-text("INSTRUMENTS")';
+          ? '.wb-m-pill:has-text("INST")'
+          : '.wb-tab:has-text("INSTR")';
       const instTab = page.locator(instBtnSelector).first();
       if ((await instTab.count()) > 0) {
         await instTab.click();
@@ -668,80 +680,91 @@ async function runUiAndLayoutAudit(browserName, browserType) {
 
       const layoutReport = await page.evaluate(async (viewportLabel) => {
         const vw = window.innerWidth;
-        const rows = Array.from(document.querySelectorAll('.wb-inst-row'));
         const overlaps = [];
         const tinyFonts = [];
         const oob = [];
+        const modalChecks = [];
+        let auditedRowCount = 0;
 
-        for (const row of rows) {
-          const rRect = row.getBoundingClientRect();
-          if (rRect.width === 0 || rRect.height === 0) continue;
-          const cells = Array.from(row.children).filter((el) => {
-            const s = getComputedStyle(el);
-            const r = el.getBoundingClientRect();
-            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        const auditVisibleRows = () => {
+          const rows = Array.from(document.querySelectorAll('.wb-inst-row')).filter((row) => {
+            const r = row.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
           });
-          for (let i = 0; i < cells.length; i++) {
-            const a = cells[i].getBoundingClientRect();
-            if (a.right > vw + 1 || a.left < -1) {
-              oob.push({ text: cells[i].textContent?.trim().slice(0, 32), left: Math.round(a.left), right: Math.round(a.right), vw });
+          for (const row of rows) {
+            auditedRowCount++;
+            const cells = Array.from(row.children).filter((el) => {
+              const s = getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            });
+            for (let i = 0; i < cells.length; i++) {
+              const a = cells[i].getBoundingClientRect();
+              if (a.right > vw + 1 || a.left < -1) {
+                oob.push({ text: cells[i].textContent?.trim().slice(0, 32), left: Math.round(a.left), right: Math.round(a.right), vw });
+              }
+              for (let j = i + 1; j < cells.length; j++) {
+                const b = cells[j].getBoundingClientRect();
+                const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (ox > 1 && oy > 1) {
+                  overlaps.push({
+                    a: cells[i].textContent?.trim().slice(0, 24),
+                    b: cells[j].textContent?.trim().slice(0, 24),
+                    ox: Math.round(ox),
+                    oy: Math.round(oy),
+                  });
+                }
+              }
             }
-            for (let j = i + 1; j < cells.length; j++) {
-              const b = cells[j].getBoundingClientRect();
-              const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
-              const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-              if (ox > 1 && oy > 1) {
-                overlaps.push({
-                  a: cells[i].textContent?.trim().slice(0, 24),
-                  b: cells[j].textContent?.trim().slice(0, 24),
-                  ox: Math.round(ox),
-                  oy: Math.round(oy),
-                });
+
+            const rowTextEls = Array.from(row.querySelectorAll('button, p, span')).filter((el) => {
+              const txt = el.textContent?.trim();
+              if (!txt) return false;
+              const s = getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            });
+            for (const el of rowTextEls) {
+              const fs = parseFloat(getComputedStyle(el).fontSize);
+              if (fs < 11.5) {
+                tinyFonts.push({ text: el.textContent?.trim().slice(0, 24), fontSize: fs, cls: String(el.className) });
               }
             }
           }
+        };
 
-          const rowTextEls = Array.from(row.querySelectorAll('button, p, span')).filter((el) => {
-            const txt = el.textContent?.trim();
-            if (!txt) return false;
-            const s = getComputedStyle(el);
-            const r = el.getBoundingClientRect();
-            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-          });
-          for (const el of rowTextEls) {
-            const fs = parseFloat(getComputedStyle(el).fontSize);
-            if (fs < 11.5) {
-              tinyFonts.push({ text: el.textContent?.trim().slice(0, 24), fontSize: fs, cls: String(el.className) });
-            }
-          }
-        }
-
-        // Open all 4 instrument modals from real CTAs and check zero horizontal overflow + close cleanly
-        const modalChecks = [];
-        for (const guideId of ['keys.create', 'drums.create', 'sample.source', 'code.create']) {
+        const openAndCheckModal = async (guideId) => {
           const cta = document.querySelector(`[data-guide="${guideId}"]`);
           if (!cta) {
             modalChecks.push({ guideId, opened: false, overflowX: 0 });
-            continue;
+            return;
           }
           cta.click();
-          await new Promise((r) => setTimeout(r, 220));
+          await new Promise((r) => setTimeout(r, 320));
           const modal = document.querySelector('.modal-container[role="dialog"]');
           const opened = Boolean(modal);
           const overflowX = modal ? Math.max(0, modal.scrollWidth - modal.clientWidth - 2) : 0;
           modalChecks.push({ guideId, opened, overflowX });
-          const closeBtn = modal?.querySelector('button[aria-label*="Close" i], .modal-header-row button:last-child');
+          const closeBtn = modal?.querySelector('button[aria-label*="Close" i], .modal-close');
           if (closeBtn) {
             closeBtn.click();
           } else {
             window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
           }
-          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => setTimeout(r, 200));
+        };
+
+        const guideIds = ['keys.create', 'drums.create', 'sample.source', 'code.create'];
+        // Both Desktop and Mobile INSTR render all 4 standardized instrument rows directly (1-tap launch, 0 dead void)
+        auditVisibleRows();
+        for (const guideId of guideIds) {
+          await openAndCheckModal(guideId);
         }
 
         return {
           viewportLabel,
-          rowCount: rows.length,
+          rowCount: auditedRowCount,
           overlaps,
           tinyFonts,
           oob,
