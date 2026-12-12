@@ -20,7 +20,7 @@
   .app-header {
     height: var(--header-height);
     width: 100%;
-    background-color: rgba(5, 5, 5, 0.96);
+    background-color: color-mix(in srgb, var(--surface-studio) 96%, var(--bg));
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
@@ -68,7 +68,7 @@
     display: flex;
     align-items: center;
     gap: clamp(2px, 0.5vw, 8px);
-    background-color: rgba(18, 18, 18, 0.7);
+    background-color: color-mix(in srgb, var(--surface-alt) 70%, transparent);
     border: 1px solid var(--border);
     padding: clamp(2px, 0.3vw, 3px);
     border-radius: 4px;
@@ -118,14 +118,14 @@
 
   .service-nav-btn:hover {
     color: var(--text);
-    background-color: rgba(255, 255, 255, 0.05);
+    background-color: color-mix(in srgb, var(--text) 5%, transparent);
   }
 
   .service-nav-btn.active {
     color: var(--primary);
-    background-color: rgba(0, 255, 65, 0.12);
+    background-color: color-mix(in srgb, var(--primary) 12%, transparent);
     border-color: var(--primary);
-    box-shadow: 0 0 8px rgba(0, 255, 65, 0.2);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--primary) 20%, transparent);
   }
 
   .header-actions {
@@ -150,7 +150,7 @@
     gap: 10px;
     padding: 10px 14px;
     border-bottom: 1px solid var(--border);
-    background: rgba(5, 5, 5, 0.96);
+    background: color-mix(in srgb, var(--surface-studio) 96%, var(--bg));
     flex-shrink: 0;
   }
 
@@ -192,7 +192,7 @@
     display: none;
     align-items: stretch;
     width: 100%;
-    background-color: rgba(5, 5, 5, 0.98);
+    background-color: color-mix(in srgb, var(--surface-studio) 98%, var(--bg));
     border-top: 1px solid var(--border);
     position: relative;
     z-index: var(--z-tabbar);
@@ -216,7 +216,7 @@
     border-top: 2px solid transparent;
     color: var(--text-dim);
     font-family: var(--font-family);
-    font-size: clamp(9.5px, 2.7vw, 11px);
+    font-size: var(--font-xs);
     font-weight: 700;
     letter-spacing: 0.01em;
     text-transform: uppercase;
@@ -242,20 +242,12 @@
   .tabbar-btn.active {
     color: var(--primary);
     border-top-color: var(--primary);
-    background-color: rgba(0, 255, 65, 0.08);
+    background-color: color-mix(in srgb, var(--primary) 8%, transparent);
   }
 
   /* ==========================================================================
-     RESPONSIVE SHELL BREAKPOINTS (Monotonic)
+     RESPONSIVE SHELL BREAKPOINTS (Monotonic; pointer: coarse strictly last)
      ========================================================================== */
-  @media (pointer: coarse) {
-    .header-brand,
-    .service-nav-btn {
-      min-height: 44px;
-      min-width: 44px;
-    }
-  }
-
   @media (max-width: 960px) and (min-width: 769px) {
     .app-header {
       padding: 0 8px;
@@ -275,7 +267,7 @@
     .service-nav-btn {
       padding: 0 7px;
       gap: 4px;
-      font-size: 11px;
+      font-size: var(--font-xs);
       letter-spacing: 0.02em;
     }
 
@@ -293,7 +285,7 @@
     .service-nav-btn {
       padding: 0 6px;
       gap: 3px;
-      font-size: 10.5px;
+      font-size: var(--font-xs);
       letter-spacing: 0.01em;
     }
   }
@@ -364,6 +356,17 @@
       min-height: 40px;
       padding: 3px 2px;
       gap: 1px;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .header-brand,
+    .service-nav-btn,
+    .tabbar-btn,
+    .modal-header-row button,
+    .modal-header-row .btn-base {
+      min-height: var(--touch-target);
+      min-width: var(--touch-target);
     }
   }
 }

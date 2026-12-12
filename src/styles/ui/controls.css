@@ -519,7 +519,7 @@
 
   .alert,
   .alert-error,
-  [role="alert"]:not(.profile-empty):not(.studio-voice-detail):not(.studio-voice-status-box):not(.alert-warning) {
+  [role="alert"]:not(.profile-empty):not(.voice-detail):not(.picker-status-box):not(.alert-warning) {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -629,7 +629,7 @@
   }
 
   .market-stage-pill.active {
-    background: rgba(0, 255, 163, 0.14);
+    background: color-mix(in srgb, var(--primary) 14%, transparent);
     border-color: var(--primary);
     color: var(--primary);
   }
@@ -677,6 +677,35 @@
   .market-pulse-mobile-tab.active {
     border-color: var(--primary);
     color: var(--primary);
-    background: rgba(0, 255, 163, 0.1);
+    background: color-mix(in srgb, var(--primary) 10%, transparent);
+  }
+
+  .wb-sr-only-btn {
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    white-space: nowrap;
+  }
+
+  @media (pointer: coarse) {
+    .btn-size-xs,
+    .btn-size-sm,
+    .market-stepper-btn,
+    .market-stage-pill,
+    .market-pulse-mobile-tab {
+      min-height: var(--touch-target);
+      min-width: var(--touch-target);
+    }
+
+    .cyber-checkbox::before {
+      content: '';
+      position: absolute;
+      inset: -15px;
+    }
   }
 }

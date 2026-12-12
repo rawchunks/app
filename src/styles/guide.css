@@ -175,11 +175,6 @@
     box-shadow: var(--glow-primary);
   }
 
-  .guide-control-group {
-    display: inline-flex;
-    gap: 4px;
-  }
-
   [data-guide-overlay-host] {
     pointer-events: none;
   }

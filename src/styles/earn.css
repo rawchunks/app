@@ -1401,13 +1401,46 @@
       grid-area: main;
     }
 
+    .earn-block__header .earn-sort-dropdown__trigger {
+      height: 30px;
+      min-height: 30px;
+      box-sizing: border-box;
+    }
+
     .earn-block__header-side .earn-sort-dropdown__trigger {
+      min-width: 30px;
       padding: 0 8px;
       gap: 4px;
+      justify-content: center;
+    }
+
+    .earn-block__header-side .earn-sort-dropdown__trigger:not(:has(.earn-sort-dropdown__chevron)) {
+      width: 30px;
+      padding: 0;
+      gap: 0;
     }
 
     .earn-block__header-side .earn-sort-dropdown__trigger .earn-sort-dropdown__label {
       display: none;
+    }
+
+    .earn-block[data-block="songs"] .earn-block__header-side {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    .earn-block__header-side .earn-usage-search {
+      height: 30px;
+      min-height: 30px;
+      flex: 1 1 0;
+      min-width: 0;
+      box-sizing: border-box;
+    }
+
+    .earn-block__header-side .earn-usage-search__input {
+      width: 100%;
+      flex: 1 1 0;
+      min-width: 0;
     }
 
     .earn-feed-summary {
@@ -1431,31 +1464,129 @@
       font-size: 11px;
     }
 
-    .earn-control-switcher {
+    .earn-toolbar {
+      flex-wrap: nowrap;
+      gap: 6px;
+      padding: var(--space-xs);
+    }
+
+    .earn-toolbar .earn-control-switcher {
       flex: 0 0 auto;
-      width: var(--daw-ctrl-h);
+      width: 30px;
+      height: 30px;
+      min-height: 30px;
       padding: 0;
       gap: 0;
     }
 
-    .earn-control-switcher .earn-control-switcher__label,
-    .earn-control-switcher .earn-control-switcher__chevron {
+    .earn-toolbar .earn-control-switcher .earn-control-switcher__label,
+    .earn-toolbar .earn-control-switcher .earn-control-switcher__chevron {
       display: none;
     }
 
-    .earn-toolbar {
-      flex-wrap: nowrap;
-      gap: 6px;
+    .earn-toolbar .earn-kpi-select-wrap {
+      flex: 1 1 0;
+      min-width: 0;
     }
 
-    .earn-toolbar.search-open .earn-kpi-label {
+    .earn-toolbar .earn-kpi-select-wrap .earn-dropdown-wrap,
+    .earn-toolbar .earn-kpi-select-wrap .daw-tooltip-wrapper {
+      width: 100%;
+      min-width: 0;
+    }
+
+    .earn-toolbar .earn-kpi-select-wrap .earn-control-switcher {
+      width: 100%;
+      min-width: 0;
+      padding: 0 8px;
+      gap: 5px;
+      justify-content: flex-start;
+    }
+
+    .earn-toolbar .earn-kpi-select-wrap .earn-control-switcher__label {
+      display: block;
+      flex: 1 1 0;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: left;
+    }
+
+    .earn-toolbar .earn-kpi-select-wrap .earn-control-switcher__chevron {
+      display: block;
+      margin-left: auto;
+    }
+
+    .earn-toolbar .earn-toolbar-right {
+      margin-left: 0;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .earn-toolbar .profile-header-icon-btn {
+      width: 30px;
+      height: 30px;
+      min-height: 30px;
+      box-sizing: border-box;
+    }
+
+    .earn-toolbar .profile-header-search {
+      height: 30px;
+      min-height: 30px;
+      box-sizing: border-box;
+    }
+
+    .earn-toolbar .profile-header-search:not(.expanded) {
+      width: 30px;
+      flex: 0 0 30px;
+      padding: 0;
+      justify-content: center;
+    }
+
+    .earn-toolbar .profile-header-search:not(.expanded) .daw-tooltip-wrapper,
+    .earn-toolbar .profile-header-search:not(.expanded) .profile-header-search-toggle {
+      width: 100%;
+      height: 100%;
+      justify-content: center;
+    }
+
+    .earn-toolbar.search-open .earn-kpi-select-wrap {
+      flex: 0 0 auto;
+    }
+
+    .earn-toolbar.search-open .earn-kpi-select-wrap .earn-dropdown-wrap,
+    .earn-toolbar.search-open .earn-kpi-select-wrap .daw-tooltip-wrapper {
+      width: auto;
+    }
+
+    .earn-toolbar.search-open .earn-kpi-select-wrap .earn-control-switcher {
+      width: 30px;
+      padding: 0;
+      gap: 0;
+      justify-content: center;
+    }
+
+    .earn-toolbar.search-open .earn-kpi-select-wrap .earn-control-switcher__label,
+    .earn-toolbar.search-open .earn-kpi-select-wrap .earn-control-switcher__chevron {
       display: none;
     }
 
     .earn-toolbar.search-open .earn-toolbar-right {
-      flex: 1 1 auto;
+      flex: 1 1 0;
       min-width: 0;
       justify-content: flex-end;
+    }
+
+    .earn-toolbar.search-open .profile-header-search.expanded {
+      flex: 1 1 0;
+      min-width: 0;
+      padding: 0 8px;
+    }
+
+    .earn-toolbar.search-open .profile-header-search.expanded .profile-header-search-input {
+      flex: 1 1 0;
+      width: 100%;
+      min-width: 0;
     }
 
     .earn-network-name,
@@ -1506,6 +1637,24 @@
     .earn-cell-licenses,
     .earn-cell-metrics {
       display: none;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .earn-toolbar .earn-control-switcher,
+    .earn-toolbar .profile-header-icon-btn,
+    .earn-toolbar .profile-header-search:not(.expanded) .profile-header-search-toggle,
+    .earn-block__header .earn-sort-dropdown__trigger {
+      position: relative;
+    }
+
+    .earn-toolbar .earn-control-switcher::after,
+    .earn-toolbar .profile-header-icon-btn::after,
+    .earn-toolbar .profile-header-search:not(.expanded) .profile-header-search-toggle::after,
+    .earn-block__header .earn-sort-dropdown__trigger::after {
+      content: '';
+      position: absolute;
+      inset: -7px -2px;
     }
   }
 }

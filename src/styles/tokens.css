@@ -31,9 +31,29 @@
     --glow-primary: 0 0 12px rgba(0, 255, 65, 0.35);
     --glow-accent: 0 0 12px rgba(0, 204, 255, 0.35);
 
+    /* Studio / DAW Canonical Palette */
+    --surface-0: #070b0e;
+    --surface-studio: #05070a;
+    --surface-panel: #090d11;
+    --surface-alt-studio: #0d1318;
+    --surface-raised-studio: #121a20;
+    --border-studio: #1b2620;
+    --border-hi: #283b30;
+    --border-studio-bright: #375242;
+    --mint: #4ef5b8;
+    --amber: #ffb700;
+    --orange: #ff5500;
+    --emerald: #00e676;
+    --violet: #a855f7;
+    --ink-studio: #eef6f1;
+    --ink-dim: #b8c9bf;
+    --ink-sec: #86998f;
+    --ink-muted: #5a6d63;
+
     /* Typography */
     --font-family: 'Courier New', Courier, monospace;
     --font-mono: 'Courier New', Courier, monospace;
+    --font-daw: 'SF Mono', 'Menlo', var(--font-mono);
     --letter-spacing-tight: clamp(0.5px, 0.08vw, 1px);
     --letter-spacing-base: clamp(1px, 0.15vw, 2px);
     --letter-spacing-wide: clamp(1.5px, 0.25vw, 3px);
@@ -120,6 +140,11 @@
     --sab: env(safe-area-inset-bottom, 0px);
 
     /* Unified Layer / Z-Index Scale */
+    --z-lane-base: 1;
+    --z-lane-overlay: 4;
+    --z-lane-controls: 10;
+    --z-lane-hud: 20;
+    --z-lane-menu: 25;
     --z-header: 50;
     --z-player: 60;
     --z-tabbar: 60;
@@ -133,17 +158,23 @@
 
     /* Active Stem & Chart Accent Tokens */
     --stem-master: #a855f7;
+    --stem-vocals: #00f0ff;
     --stem-backing-vocals: #38bdf8;
+    --stem-drums: #ff5500;
+    --stem-percussion: #fb923c;
+    --stem-bass: #ffb700;
+    --stem-synth: #d946ef;
+    --stem-piano: #60a5fa;
+    --stem-code: #d946ef;
+    --stem-keys: #ec4899;
+    --stem-guitar: #10b981;
+    --stem-strings: #f43f5e;
+    --stem-woodwinds: #2dd4bf;
+    --stem-brass: #facc15;
+    --stem-fx: #818cf8;
+    --stem-sample: #00e676;
+    --stem-instrumental: #3b82f6;
     --stem-other: #00e676;
-  }
-
-  /* Touch pointer target defaults (ordered before compact phone overrides) */
-  @media (pointer: coarse) {
-    :root {
-      --header-height: 54px;
-      --header-btn-h: 44px;
-      --player-height: 62px;
-    }
   }
 
   @media (max-width: 768px) {
@@ -173,6 +204,15 @@
     :root {
       --header-height: 46px;
       --player-height: 48px;
+    }
+  }
+
+  /* Touch pointer target defaults (strictly last so touch targets always stay >= 44px) */
+  @media (pointer: coarse) {
+    :root {
+      --header-height: 54px;
+      --header-btn-h: 44px;
+      --player-height: 62px;
     }
   }
 }
