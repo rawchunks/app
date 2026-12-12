@@ -89,8 +89,32 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
   const activePlaylistId = useStore((s) => s.activePlaylistId);
   const activeContextId = useStore((s) => s.activeContextId);
 
-  const [workspaceStage, setWorkspaceStage] = useState<Stage>('songs');
-  const [libraryMobileTab, setLibraryMobileTab] = useState<LibraryTab>('albums');
+  const [workspaceStage, setWorkspaceStage] = useState<Stage>(() => {
+    if (typeof window === 'undefined') return 'songs';
+    return new URLSearchParams(window.location.search).get('stage') === 'library'
+      ? 'library'
+      : 'songs';
+  });
+  const [libraryMobileTab, setLibraryMobileTab] = useState<LibraryTab>(() => {
+    if (typeof window === 'undefined') return 'albums';
+    const tab = new URLSearchParams(window.location.search).get('tab');
+    return tab === 'voices' || tab === 'playlists' || tab === 'albums' ? tab : 'albums';
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromSearch = () => {
+      const params = new URLSearchParams(window.location.search);
+      const stage = params.get('stage');
+      const tab = params.get('tab');
+      if (stage === 'library') setWorkspaceStage('library');
+      if (tab === 'voices' || tab === 'playlists' || tab === 'albums') {
+        setLibraryMobileTab(tab);
+      }
+    };
+    window.addEventListener('popstate', syncFromSearch);
+    return () => window.removeEventListener('popstate', syncFromSearch);
+  }, []);
   const [columnFolder, setColumnFolder] = useState('all');
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [activeSongsCount, setActiveSongsCount] = useState<number | null>(null);
@@ -451,6 +475,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
             <Voices
               activeAddress={activeAddress}
               voices={voices}
+              songs={songs}
               allKnownSongsById={allKnownSongsById}
               loading={loadingVoices}
               error={voicesError}
@@ -464,7 +489,7 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
             <span className="market-stage-peek-label">
               RETURN TO MY SONGS ({activeSongsCount ?? totalSongsCount})
             </span>
-            <ChevronDown size={11} style={{ transform: 'rotate(180deg)' }} />
+            <ChevronDown size={11} className="is-flipped" />
           </button>
         </div>
       ),
