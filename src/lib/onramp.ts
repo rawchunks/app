@@ -978,12 +978,14 @@ export function fetchOnrampQuote(
     if (input.sourceCurrency) params.set('sourceCurrency', input.sourceCurrency.trim().toLowerCase());
     inflight = onrampJson<Quote>(`/quote?${params.toString()}`, { method: 'GET' })
       .then((quote) => {
+        const now = Date.now();
         const remoteExpiry =
           typeof quote.expiresAt === 'number' && Number.isFinite(quote.expiresAt)
             ? quote.expiresAt * 1000 - 5_000
-            : Date.now() + QUOTE_TTL_MS;
-        const expiresAt = Math.min(Date.now() + QUOTE_TTL_MS, Math.max(Date.now() + 2_000, remoteExpiry));
-        quoteCache.set(key, { value: quote, expiresAt });
+            : now + QUOTE_TTL_MS;
+        const expiresAt = Math.min(now + QUOTE_TTL_MS, Math.max(now + 2_000, remoteExpiry));
+        const staleUntil = Math.max(expiresAt, now + QUOTE_STALE_MS);
+        quoteCache.set(key, { value: quote, expiresAt, staleUntil });
         return quote;
       })
       .finally(() => {
