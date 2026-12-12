@@ -1,6 +1,10 @@
 export interface PeakRecord {
   mins: number[];
   maxs: number[];
+  rms?: number[];
+  low?: number[];
+  mid?: number[];
+  high?: number[];
   duration: number;
   updatedAt: number;
 }
@@ -8,6 +12,8 @@ export interface PeakRecord {
 const IDB_NAME = 'peaks';
 const IDB_STORE = 'peaks';
 const AUDIO_CACHE_NAME = 'audio';
+const AUDIO_LRU_KEY = 'audio-cache-lru';
+export const MAX_AUDIO_CACHE_ENTRIES = 100;
 
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -105,12 +111,41 @@ function isCacheableAudioUrl(url: string): boolean {
   return Boolean(url) && !url.startsWith('blob:') && !url.startsWith('data:');
 }
 
+function readAudioLru(): string[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(AUDIO_LRU_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((u): u is string => typeof u === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeAudioLru(urls: string[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(AUDIO_LRU_KEY, JSON.stringify(urls.slice(-MAX_AUDIO_CACHE_ENTRIES)));
+  } catch {
+    // Non-fatal on restricted storage
+  }
+}
+
+function touchAudioLru(url: string): string[] {
+  const list = readAudioLru().filter((u) => u !== url);
+  list.push(url);
+  writeAudioLru(list);
+  return list;
+}
+
 export async function readCachedAudio(url: string): Promise<ArrayBuffer | null> {
   if (typeof caches === 'undefined' || !isCacheableAudioUrl(url)) return null;
   try {
     const cache = await caches.open(AUDIO_CACHE_NAME);
     const match = await cache.match(url);
     if (!match || !match.ok) return null;
+    touchAudioLru(url);
     return await match.arrayBuffer();
   } catch {
     return null;
@@ -133,6 +168,22 @@ export async function writeCachedAudio(
       },
     });
     await cache.put(url, response);
+    const lru = touchAudioLru(url);
+    const keys = await cache.keys();
+    if (keys.length > MAX_AUDIO_CACHE_ENTRIES) {
+      const rank = new Map<string, number>();
+      lru.forEach((u, idx) => rank.set(u, idx));
+      const ranked = keys
+        .map((req, insertIdx) => ({
+          req,
+          order: rank.has(req.url) ? rank.get(req.url)! : -keys.length + insertIdx,
+        }))
+        .sort((a, b) => a.order - b.order);
+      const excess = ranked.slice(0, keys.length - MAX_AUDIO_CACHE_ENTRIES);
+      const evictedUrls = new Set(excess.map((e) => e.req.url));
+      await Promise.all(excess.map((e) => cache.delete(e.req)));
+      writeAudioLru(lru.filter((u) => !evictedUrls.has(u)));
+    }
   } catch {
     // Ignore quota errors on restricted devices
   }

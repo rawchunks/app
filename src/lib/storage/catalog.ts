@@ -3,7 +3,7 @@ import type { Song, Voice } from '../schema';
 import type { CreditBalance } from '../credits';
 import type { Timed } from './quota';
 
-export type FundingSource = 'usdc' | 'promo';
+export type FundingSource = 'promo' | 'credit' | 'session';
 
 export interface CreditsSnapshot {
   balance: CreditBalance;
@@ -22,7 +22,7 @@ const PAYPAL_CONFIG_KEY = 'paypal-config';
 export function readCachedCredits(address?: string | null): CreditsSnapshot | null {
   if (typeof window === 'undefined' || !address) return null;
   try {
-    const raw = localStorage.getItem(`credits:${address.toLowerCase()}`);
+    const raw = localStorage.getItem(`credits:${canonical(address)}`);
     if (!raw) return null;
     return JSON.parse(raw) as CreditsSnapshot;
   } catch {
@@ -34,7 +34,7 @@ export function writeCachedCredits(address: string, balance: CreditBalance): voi
   if (typeof window === 'undefined' || !address) return;
   try {
     localStorage.setItem(
-      `credits:${address.toLowerCase()}`,
+      `credits:${canonical(address)}`,
       JSON.stringify({ balance, updatedAt: Date.now() } satisfies CreditsSnapshot),
     );
     if (balance.paypalClientId || balance.packs?.length || balance.promo) {
@@ -46,8 +46,8 @@ export function writeCachedCredits(address: string, balance: CreditBalance): voi
 export function readPreferredFundingSource(owner?: string | null): FundingSource | null {
   if (typeof window === 'undefined' || !owner) return null;
   try {
-    const val = localStorage.getItem(`funding-source:${owner.toLowerCase()}`);
-    return val === 'usdc' || val === 'promo' ? val : null;
+    const val = localStorage.getItem(`funding-source:${canonical(owner)}`);
+    return val === 'promo' || val === 'credit' || val === 'session' ? val : null;
   } catch {
     return null;
   }
@@ -56,7 +56,7 @@ export function readPreferredFundingSource(owner?: string | null): FundingSource
 export function writePreferredFundingSource(owner: string | null | undefined, source: FundingSource): void {
   if (typeof window === 'undefined' || !owner) return;
   try {
-    localStorage.setItem(`funding-source:${owner.toLowerCase()}`, source);
+    localStorage.setItem(`funding-source:${canonical(owner)}`, source);
   } catch { }
 }
 
@@ -151,7 +151,7 @@ export interface CachedProfile {
 export function readCachedProfile(address?: string | null): CachedProfile | null {
   if (typeof window === 'undefined' || !address) return null;
   try {
-    const raw = localStorage.getItem(`profile:${canonical(address).toLowerCase()}`);
+    const raw = localStorage.getItem(`profile:${canonical(address)}`);
     if (!raw) return null;
     return JSON.parse(raw) as CachedProfile;
   } catch {
@@ -173,7 +173,7 @@ export function writeCachedProfile(
 ): void {
   if (typeof window === 'undefined' || !address) return;
   try {
-    const keyAddr = canonical(address).toLowerCase();
+    const keyAddr = canonical(address);
     const existing = readCachedProfile(address);
     localStorage.setItem(
       `profile:${keyAddr}`,
@@ -202,7 +202,7 @@ export function writeCachedProfile(
 export function readCachedGuidesWithTimestamp(address?: string | null): Timed<string[]> | null {
   if (typeof window === 'undefined' || !address) return null;
   try {
-    const keyAddr = canonical(address).toLowerCase();
+    const keyAddr = canonical(address);
     const raw = localStorage.getItem(`guides:${keyAddr}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
@@ -222,7 +222,7 @@ export function readCachedGuides(address?: string | null): string[] | null {
 export function writeCachedGuides(address: string, guides: string[]): void {
   if (typeof window === 'undefined' || !address) return;
   try {
-    const keyAddr = canonical(address).toLowerCase();
+    const keyAddr = canonical(address);
     const unique = Array.from(
       new Set(guides.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)),
     );
@@ -279,7 +279,11 @@ export function isVoice(value: unknown, address?: string): value is Voice {
     (address !== undefined && voiceOwner(voice.creator) !== voiceOwner(address)) ||
     typeof voice.created_at !== 'string' ||
     !['saved', 'extracting', 'queued', 'training', 'ready', 'error'].includes(String(voice.status)) ||
+    (voice.origin != null && !['song', 'self', 'other'].includes(String(voice.origin))) ||
     (voice.sample_url != null && typeof voice.sample_url !== 'string') ||
+    (voice.clean_sample_url != null && typeof voice.clean_sample_url !== 'string') ||
+    typeof voice.instant_ready !== 'boolean' ||
+    typeof voice.trained_ready !== 'boolean' ||
     (voice.error != null && typeof voice.error !== 'string') ||
     !voice.availability ||
     typeof voice.availability !== 'object'
@@ -287,31 +291,28 @@ export function isVoice(value: unknown, address?: string): value is Voice {
     return false;
   }
   const availability = voice.availability as Record<string, unknown>;
-  return (['sft'] as const).every((mode) => {
-    const entry = availability[mode];
-    if (!entry || typeof entry !== 'object') return false;
-    const output = entry as Record<string, unknown>;
-    if (
-      typeof output.model !== 'string' ||
-      !output.model.endsWith(`-${mode}`) ||
-      !['unavailable', 'queued', 'training', 'ready', 'error'].includes(String(output.status)) ||
-      (output.stage != null && typeof output.stage !== 'string') ||
-      (output.error != null && typeof output.error !== 'string') ||
-      ['step', 'total_steps'].some(
-        (key) => output[key] != null && (typeof output[key] !== 'number' || !Number.isFinite(output[key])),
-      )
-    ) {
-      return false;
-    }
-    if (output.adapter == null) return true;
-    if (typeof output.adapter !== 'object') return false;
-    const adapter = output.adapter as Record<string, unknown>;
-    return (
-      typeof adapter.id === 'string' &&
-      adapter.model === output.model &&
-      ['queued', 'training', 'ready', 'error'].includes(String(adapter.status))
-    );
-  });
+  const entry = availability.hsvc;
+  if (!entry || typeof entry !== 'object') return false;
+  const output = entry as Record<string, unknown>;
+  if (
+    output.model !== 'hsvc-48k' ||
+    !['unavailable', 'queued', 'training', 'ready', 'error'].includes(String(output.status)) ||
+    (output.stage != null && typeof output.stage !== 'string') ||
+    (output.error != null && typeof output.error !== 'string') ||
+    ['step', 'total_steps', 'progress_epoch', 'total_epochs', 'progress', 'median_f0_hz'].some(
+      (key) => output[key] != null && (typeof output[key] !== 'number' || !Number.isFinite(output[key])),
+    )
+  ) {
+    return false;
+  }
+  if (output.adapter == null) return true;
+  if (typeof output.adapter !== 'object') return false;
+  const adapter = output.adapter as Record<string, unknown>;
+  return (
+    typeof adapter.id === 'string' &&
+    adapter.model === 'hsvc-48k' &&
+    ['queued', 'training', 'ready', 'error'].includes(String(adapter.status))
+  );
 }
 
 export function readVoicesWithTimestamp(address: string): Timed<Voice[]> | null {

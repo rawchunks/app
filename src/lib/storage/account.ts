@@ -1,3 +1,4 @@
+import { canonical } from '../address';
 import type { Song } from '../schema';
 import { readCachedProfile } from './catalog';
 import { onPurge } from './quota';
@@ -167,16 +168,32 @@ export function cachedAddress(
   return isEvm ? (account.address || account.svmAddress || null) : (account.svmAddress || account.address || null);
 }
 
+export function resolveAccountStorageKey(address?: string | null): string {
+  if (!address) return '';
+  if (address === 'public') return 'public';
+  const canon = canonical(address) || address;
+  const cached = readCachedAccount();
+  if (cached?.address) {
+    const cachedEvm = canonical(cached.address);
+    const cachedSvm = cached.svmAddress ? canonical(cached.svmAddress) : '';
+    if (canon === cachedEvm || (cachedSvm && canon === cachedSvm)) {
+      return cachedEvm;
+    }
+  }
+  return canon;
+}
+
 export function readCachedWalletAuthToken(owner?: string | null): string | null {
   if (typeof window === 'undefined' || !owner) return null;
   try {
-    const direct = localStorage.getItem(`wallet-token:${owner.toLowerCase()}`);
+    const keyOwner = canonical(owner);
+    const direct = localStorage.getItem(`wallet-token:${keyOwner}`);
     if (direct && direct.trim()) return direct.trim();
     const cached = readCachedAccount();
     const matchesSmartAccount = Boolean(
       cached?.adminAddress &&
-        ((cached.address && cached.address.toLowerCase() === owner.toLowerCase()) ||
-          (cached.svmAddress && cached.svmAddress.toLowerCase() === owner.toLowerCase())),
+        ((cached.address && canonical(cached.address) === keyOwner) ||
+          (cached.svmAddress && canonical(cached.svmAddress) === keyOwner)),
     );
     if (!matchesSmartAccount) return null;
     for (let i = 0; i < localStorage.length; i++) {
@@ -198,12 +215,12 @@ export function writeCachedWalletAuthToken(
 ): void {
   if (typeof window === 'undefined' || !owner || !token || !token.trim()) return;
   try {
-    localStorage.setItem(`wallet-token:${owner.toLowerCase()}`, token.trim());
+    localStorage.setItem(`wallet-token:${canonical(owner)}`, token.trim());
   } catch { }
 }
 
 function swigCreatedKey(adminAddress: string, network: string): string {
-  return `${SWIG_CREATED_PREFIX}:${adminAddress.toLowerCase()}:${network}`;
+  return `${SWIG_CREATED_PREFIX}:${canonical(adminAddress)}:${network}`;
 }
 
 export function readSwigCreated(adminAddress: string, network: string): boolean {
