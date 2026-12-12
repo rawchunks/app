@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useSession } from '@/hooks/use-session';
-import { isolateBackground } from '@/lib/api/editing';
 import { UnpaidError } from '@/lib/api/stream';
 import { openGate } from '@/lib/gate';
 import type { Song } from '@/lib/schema';
@@ -593,7 +592,6 @@ export function usePipeline(opts: PipelineOptions) {
   // Hydrate song, musical score, and draft project + auto-reattach to active server jobs
   useEffect(() => {
     let active = true;
-    const stemAbort = new AbortController();
     const cached = readCachedVideoBundle(initialSong.id);
     latestRevRef.current = cached?.wip?.rev ?? -1;
     setSong(initialSong);
@@ -624,24 +622,6 @@ export function usePipeline(opts: PipelineOptions) {
         }
         if ((bundle.wip.previewUrl && !bundle.wip.assemblyStale) || bundle.song.video) {
           callbacksRef.current.setStageView('full');
-        }
-
-        const hasStems = Boolean(bundle.score.stems && Object.keys(bundle.score.stems).length > 0);
-        if (!hasStems && bundle.song.url) {
-          void isolateBackground(
-            bundle.song,
-            bundle.song.creator,
-            () => {
-              if (!active) return;
-              void loadProject(initialSong.id)
-                .then((refreshed) => {
-                  if (!active) return;
-                  setScore(refreshed.score);
-                })
-                .catch(() => {});
-            },
-            stemAbort.signal,
-          );
         }
 
         const freshRunning = (Array.isArray(bundle.wip.jobs) ? bundle.wip.jobs : []).filter(
@@ -736,7 +716,6 @@ export function usePipeline(opts: PipelineOptions) {
 
     return () => {
       active = false;
-      stemAbort.abort();
       for (const ac of opControllersRef.current.values()) ac.abort();
       opControllersRef.current.clear();
     };
@@ -983,8 +962,8 @@ export function usePipeline(opts: PipelineOptions) {
       await runStream({
         type: 'concepts',
         label: 'Designing 3 concepts',
-        fundReason: `Add credits or start a session to propose visual concepts (${costText})`,
-        retryReason: `Add credits or start a session to propose concepts (${costText})`,
+        fundReason: `Add credits to propose visual concepts (${costText})`,
+        retryReason: `Add credits to propose concepts (${costText})`,
         focusOnStart: 'director',
         resetSteps: [{ id: 'init', label: 'Designing 3 visual concepts', status: 'running' }],
         resetThought: true,
@@ -1030,7 +1009,7 @@ export function usePipeline(opts: PipelineOptions) {
         type: 'concepts',
         label,
         fundReason: freeLeft === 0 ? `Free concept edits used — this follow-up costs ${formatCr(paidCost)}` : undefined,
-        retryReason: `Add credits or start a session (${formatCr(paidCost)})`,
+        retryReason: `Add credits (${formatCr(paidCost)})`,
         resetSteps: [{ id: 'init', label, status: 'running' }],
         errorFallback: 'Could not update concept',
         execute: (onEvent, signal) =>
@@ -1112,8 +1091,8 @@ export function usePipeline(opts: PipelineOptions) {
         type: 'plan',
         label: opLabel,
         targetIds: shId ? [shId] : undefined,
-        fundReason: `Add credits or start a session for storyboard (${costText})`,
-        retryReason: `Add credits or start a session (${costText})`,
+        fundReason: `Add credits for storyboard (${costText})`,
+        retryReason: `Add credits (${costText})`,
         focusOnStart: 'director',
         resetRepairCounts: true,
         resetSteps: !hasPlan ? [{ id: 'init', label: 'Building full storyboard', status: 'running' }] : undefined,
@@ -1155,7 +1134,7 @@ export function usePipeline(opts: PipelineOptions) {
       if (!chosenId || busyApprovingConcept || isConcepting) return;
       if (
         !(await ensureFunded(
-          `Add credits or start a session to build storyboard (${formatCr(VIDEO_COSTS.storyboard)})`,
+          `Add credits to build storyboard (${formatCr(VIDEO_COSTS.storyboard)})`,
         ))
       ) {
         return;
@@ -1218,8 +1197,8 @@ export function usePipeline(opts: PipelineOptions) {
         label: opLabel,
         initialDetail: `0 / ${targetCount}`,
         targetIds,
-        fundReason: `Add credits or start a session to sketch ${targetCount} frames (${formatCr(sketchCr)})`,
-        retryReason: `Add credits or start a session (${formatCr(sketchCr)})`,
+        fundReason: `Add credits to sketch ${targetCount} frames (${formatCr(sketchCr)})`,
+        retryReason: `Add credits (${formatCr(sketchCr)})`,
         errorFallback: 'Sketching failed',
         beforeStart: () => flushPendingShotPatches(),
         execute: (onEvent, signal) =>
@@ -1293,9 +1272,9 @@ export function usePipeline(opts: PipelineOptions) {
         targetIds: candidateShots.map((s) => s.id),
         fundReason:
           candidateShots.length > 0
-            ? `Add credits or start a session to render (${formatCr(estCr)})`
+            ? `Add credits to render (${formatCr(estCr)})`
             : undefined,
-        retryReason: `Add credits or start a session to render (${formatCr(estCr)})`,
+        retryReason: `Add credits to render (${formatCr(estCr)})`,
         focusOnStart: !params.shotId ? 'player' : undefined,
         errorFallback: 'Render failed',
         beforeStart: () => flushPendingShotPatches(params.shotId),
@@ -1372,8 +1351,8 @@ export function usePipeline(opts: PipelineOptions) {
         type: 'assemble',
         label: opLabel,
         initialDetail: 'Reviewing clips',
-        fundReason: `Add credits or start a session to assemble (${formatCr(assembleCr)})`,
-        retryReason: `Add credits or start a session (${formatCr(assembleCr)})`,
+        fundReason: `Add credits to assemble (${formatCr(assembleCr)})`,
+        retryReason: `Add credits (${formatCr(assembleCr)})`,
         focusOnStart: 'director',
         resetRepairCounts: true,
         resetSteps: [
@@ -1418,8 +1397,8 @@ export function usePipeline(opts: PipelineOptions) {
         type: 'upscale',
         label: `Upscale (${target.toUpperCase()})`,
         initialDetail: `Upscaling to ${target.toUpperCase()}`,
-        fundReason: `Add credits or start a session to upscale (${costText})`,
-        retryReason: `Add credits or start a session (${costText})`,
+        fundReason: `Add credits to upscale (${costText})`,
+        retryReason: `Add credits (${costText})`,
         focusOnStart: 'director',
         resetSteps: [{ id: 'upscale-clips', label: `Upscaling cuts to ${target.toUpperCase()}`, status: 'running' }],
         resetThought: true,
@@ -1478,8 +1457,8 @@ export function usePipeline(opts: PipelineOptions) {
         detail: `${target === 'end' ? 'End' : 'Start'} · ${options.imageSize}`,
         targetIds: [shotId],
         busyKey: frameKey,
-        fundReason: `Add credits or start a session to generate a frame (${costText})`,
-        retryReason: `Add credits or start a session (${costText})`,
+        fundReason: `Add credits to generate a frame (${costText})`,
+        retryReason: `Add credits (${costText})`,
         errorFallback: 'Could not generate sketch',
         execute: async () => {
           await flushPendingShotPatches(shotId);
@@ -1529,9 +1508,9 @@ export function usePipeline(opts: PipelineOptions) {
         detail: draft.imageSize,
         busyKey: frameKey,
         fundReason: isCreate
-          ? `Add credits or start a session to generate a reference (${costText})`
-          : `Add credits or start a session to update reference (${costText})`,
-        retryReason: `Add credits or start a session (${costText})`,
+          ? `Add credits to generate a reference (${costText})`
+          : `Add credits to update reference (${costText})`,
+        retryReason: `Add credits (${costText})`,
         errorFallback: isCreate ? 'Reference generation failed' : 'Reference update failed',
         execute: () =>
           requestFrame(songRef.current.id, {
@@ -1587,8 +1566,8 @@ export function usePipeline(opts: PipelineOptions) {
         label: `Editing Shot ${shotNumber(shot)}`,
         detail: 'Queued',
         targetIds: [shot.id],
-        fundReason: `Add credits or start a session to edit this clip (${costText})`,
-        retryReason: `Add credits or start a session (${costText})`,
+        fundReason: `Add credits to edit this clip (${costText})`,
+        retryReason: `Add credits (${costText})`,
         errorFallback: 'Clip edit failed',
         execute: async () => {
           await flushPendingShotPatches(shot.id);

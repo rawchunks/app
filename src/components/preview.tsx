@@ -175,7 +175,7 @@ export const Preview: React.FC = () => {
   const fullDur = song?.duration && song.duration > 0 ? formatDuration(song.duration) : null;
   const creatorName = formatCreator(song?.creator, creatorProfile.nickname);
   const subtitle = userAddress
-    ? 'Start a session to listen to the full song.'
+    ? 'Add credits to listen to the full song.'
     : 'Sign in to listen to the full song.';
 
   const coverSrc =
