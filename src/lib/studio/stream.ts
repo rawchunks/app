@@ -2,11 +2,18 @@ import type { QueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { canonical } from '@/lib/address';
 import { api } from '@/lib/api/client';
-import { watch } from '@/lib/api/stream';
+import { StreamError, watch } from '@/lib/api/stream';
 import type { Song } from '@/lib/schema';
 import { readSongs, writeSongs } from '@/lib/storage/catalog';
 import { store } from '@/lib/store';
 import { removePending, type Batch } from './pending';
+
+class TerminalGenerationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TerminalGenerationError';
+  }
+}
 
 export interface FollowBatchOptions {
   batch: Batch;
@@ -74,7 +81,7 @@ export async function followGenerationBatch({
             !returnedSongs.length ||
             returnedSongs.some((item) => !item.id || typeof item.url !== 'string' || !item.url)
           ) {
-            throw new Error('Generation returned no audio');
+            throw new TerminalGenerationError('Generation returned no audio');
           }
 
           const finalCover =
@@ -123,7 +130,9 @@ export async function followGenerationBatch({
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ image: finalCover }),
                 })
-                .catch(() => { });
+                .catch((coverErr) => {
+                  console.warn('[studio] Could not attach cover to finalized song:', coverErr);
+                });
             }
           }
 
@@ -150,7 +159,7 @@ export async function followGenerationBatch({
         if (result.status === 'error') {
           settled = true;
           removePending(address, batch.taskId);
-          throw new Error(result.error || 'Generation failed');
+          throw new TerminalGenerationError(result.error || 'Generation failed');
         }
 
         for (const p of batch.placeholders) {
@@ -162,12 +171,24 @@ export async function followGenerationBatch({
     );
   } catch (error) {
     if (!isCurrent() || signal.aborted) return false;
-    settled = true;
-    removePending(address, batch.taskId);
-    for (const p of batch.placeholders) {
-      store.updateTrack(p.id, { status: 'error', progress: 0 });
+    const isTerminal =
+      settled ||
+      error instanceof TerminalGenerationError ||
+      (error instanceof StreamError && error.terminal);
+    if (isTerminal) {
+      settled = true;
+      removePending(address, batch.taskId);
+      for (const p of batch.placeholders) {
+        store.updateTrack(p.id, { status: 'error', progress: 0 });
+      }
+      toast.error(error instanceof Error ? error.message : errorFallback);
+      return true;
     }
-    toast.error(error instanceof Error ? error.message : errorFallback);
+    // Transient stream drop or server restart: preserve pending batch in localStorage
+    // so reconnect or reload recovers the finished songs without data loss.
+    console.warn('[studio] Transient generation stream interruption; preserving pending batch:', error);
+    toast.warning('Connection interrupted — still tracking your generation in the background.');
+    return false;
   }
 
   return settled;

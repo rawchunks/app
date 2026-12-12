@@ -143,7 +143,7 @@ export function createStreamController(host: StreamHost) {
           host.resumeAfterGate({
             steps: ['funding'],
             action: 'stream',
-            reason: 'Session budget exhausted',
+            reason: 'Out of credits. Add credits to continue.',
             force: true,
           });
         } else {
@@ -252,7 +252,7 @@ export function createStreamController(host: StreamHost) {
           const st = host.getState();
           const activeContext = (st.activeContextId || '').toLowerCase();
           const pathname = typeof window !== 'undefined' ? window.location?.pathname || '' : '';
-          const isProfileRoute = pathname.startsWith('/profile');
+          const isProfileRoute = pathname.startsWith('/workspace') || pathname.startsWith('/profile');
           const isDashboardRoute = pathname.startsWith('/dashboard');
           const playbackContext =
             activeContext || (isDashboardRoute ? 'dashboard' : isProfileRoute ? 'profile' : '');
@@ -320,7 +320,7 @@ export function createStreamController(host: StreamHost) {
           !lane?.id ||
           !lane.songId ||
           !lane.billing ||
-          lane.billing.source !== 'usdc' ||
+          (lane.billing.source !== 'credit' && lane.billing.source !== 'session') ||
           !lane.intent ||
           String(lane.intent).startsWith('crd:') ||
           lane.exempt ||
@@ -373,7 +373,7 @@ export function createStreamController(host: StreamHost) {
   const closeSessionPlayback = async (token: string | null): Promise<boolean> => {
     if (!token) return true;
     const matches = (lane: Playback) =>
-      !lane.exempt && lane.billing.source === 'usdc' && lane.billing.token === token;
+      !lane.exempt && lane.billing.source === 'session' && lane.billing.token === token;
     if (playback && matches(playback)) {
       finishPlayback();
       host.incrementPlayRequestId();
@@ -397,7 +397,10 @@ export function createStreamController(host: StreamHost) {
     const st = host.getState();
     const activeContext = (st.activeContextId || '').toLowerCase();
     const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
-    const isCreatorRoute = pathname.startsWith('/profile') || pathname.startsWith('/dashboard');
+    const isCreatorRoute =
+      pathname.startsWith('/workspace') ||
+      pathname.startsWith('/profile') ||
+      pathname.startsWith('/dashboard');
     if (
       activeContext.startsWith('profile') ||
       activeContext.startsWith('dashboard') ||
