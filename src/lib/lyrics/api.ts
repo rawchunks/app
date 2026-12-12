@@ -1,4 +1,6 @@
 import { api } from '../api/client';
+import { UnpaidError } from '../api/stream';
+import { sanitizeError } from '../api/voices';
 
 export interface AlignedWord {
   text: string;
@@ -17,10 +19,18 @@ export interface AlignedLine {
 }
 
 export interface LyricsAlignment {
-  source: 'scribe' | 'aligned';
+  source: 'transcribed' | 'aligned';
   updatedAt: string;
   lines: AlignedLine[];
   words: AlignedWord[];
+}
+
+function normalizeAlignment(raw: LyricsAlignment | null | undefined): LyricsAlignment | null {
+  if (!raw) return null;
+  return {
+    ...raw,
+    source: raw.source === 'aligned' ? 'aligned' : 'transcribed',
+  };
 }
 
 export interface PublicLyrics {
@@ -55,10 +65,13 @@ export async function fetchPublicLyrics(
     const publicRes = await api.fetch(path);
     const publicData = await publicRes.json().catch(() => null);
     if (publicRes.ok && publicData) {
-      return publicData as PublicLyrics;
+      return {
+        ...(publicData as PublicLyrics),
+        alignment: normalizeAlignment(publicData.alignment),
+      };
     }
     if (!options?.userAddress || (publicRes.status !== 401 && publicRes.status !== 403 && publicRes.status !== 404)) {
-      throw new Error(publicData?.error || 'Could not load lyrics');
+      throw new Error(sanitizeError(publicData?.error, 'Could not load lyrics'));
     }
   }
 
@@ -67,9 +80,12 @@ export async function fetchPublicLyrics(
   });
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
-    throw new Error(data?.error || 'Could not load lyrics');
+    throw new Error(sanitizeError(data?.error, 'Could not load lyrics'));
   }
-  return data as PublicLyrics;
+  return {
+    ...(data as PublicLyrics),
+    alignment: normalizeAlignment(data.alignment),
+  };
 }
 
 export async function fetchEditorLyrics(
@@ -83,9 +99,12 @@ export async function fetchEditorLyrics(
   });
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
-    throw new Error(data?.error || 'Could not load editor lyrics');
+    throw new Error(sanitizeError(data?.error, 'Could not load editor lyrics'));
   }
-  return data as EditorLyrics;
+  return {
+    ...(data as EditorLyrics),
+    alignment: normalizeAlignment(data.alignment),
+  };
 }
 
 export async function syncEditorLyrics(
@@ -97,7 +116,11 @@ export async function syncEditorLyrics(
     vocalLanguage?: string;
   },
 ): Promise<EditorLyrics> {
-  const response = await api.fetch(`/api/lyrics/${encodeURIComponent(songId)}`, {
+  const endpoint =
+    options.mode === 'align'
+      ? `/api/lyrics/${encodeURIComponent(songId)}/align`
+      : `/api/lyrics/${encodeURIComponent(songId)}`;
+  const response = await api.fetch(endpoint, {
     method: 'POST',
     userAddress: options.userAddress,
     headers: { 'Content-Type': 'application/json' },
@@ -108,8 +131,26 @@ export async function syncEditorLyrics(
     }),
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok || !data) {
-    throw new Error(data?.error || 'Could not sync lyrics');
+  if (response.status === 402) {
+    throw new UnpaidError(sanitizeError(data?.error, 'Payment required'));
   }
-  return data as EditorLyrics;
+  if (!response.ok || !data) {
+    throw new Error(sanitizeError(data?.error, 'Could not sync lyrics'));
+  }
+  return {
+    ...(data as EditorLyrics),
+    alignment: normalizeAlignment(data.alignment),
+  };
+}
+
+export async function alignEditorLyrics(
+  songId: string,
+  options: { userAddress: string; lyrics: string; vocalLanguage?: string },
+): Promise<EditorLyrics> {
+  return syncEditorLyrics(songId, {
+    userAddress: options.userAddress,
+    mode: 'align',
+    lyrics: options.lyrics,
+    vocalLanguage: options.vocalLanguage,
+  });
 }
