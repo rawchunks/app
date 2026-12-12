@@ -90,30 +90,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
   );
   const isExpandedOwner = Boolean(readAddress && expandedPlaylist?.creator && expandedPlaylist.creator.toLowerCase() === readAddress.toLowerCase());
 
-  if (isCreatorStudioView && selectedCreator) {
-    return (
-      <CreatorStudio
-        className={className}
-        selectedCreator={selectedCreator}
-        group={m.creator.selectedGroup}
-        directProfile={m.creator.directProfile}
-        groupedSongs={m.creator.groupedCreatorSongs}
-        selected={m.selected}
-        readAddress={readAddress}
-        isPending={m.isPending}
-        shareData={m.shareData}
-        onCloseShare={m.closeShare}
-        onBack={() => setSelectedCreator(null)}
-        onPlaySong={m.playSong}
-        onPlayCollection={m.playCollection}
-        onSelectVersion={m.selectVersion}
-        onSelectGenre={filters.toggleGenre}
-        onShare={m.shareSong}
-      />
-    );
-  }
-
-  const stages: readonly DeckStage<StageId>[] = [
+  const stages = useMemo<readonly DeckStage<StageId>[]>(() => [
     {
       id: 'pulse',
       label: 'Pulse: New and Popular Tracks',
@@ -171,7 +148,50 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
         />
       ),
     },
-  ];
+  ], [
+    m.newPlayable,
+    m.popularPlayable,
+    m.recentWindowCount,
+    m.playSong,
+    m.playCollection,
+    m.creator.toggleCreatorAddress,
+    m.creator.creatorGroups,
+    m.shareSong,
+    m.isFollowing,
+    m.toggleFollow,
+    m.publicAlbums,
+    m.publicPlaylists,
+    m.publicSongs,
+    m.songsById,
+    filters.toggleGenre,
+    filters.setSelectedAlbumId,
+    readAddress,
+    expandedPlaylistId,
+    setSelectedCreator,
+  ]);
+
+  if (isCreatorStudioView && selectedCreator) {
+    return (
+      <CreatorStudio
+        className={className}
+        selectedCreator={selectedCreator}
+        group={m.creator.selectedGroup}
+        directProfile={m.creator.directProfile}
+        groupedSongs={m.creator.groupedCreatorSongs}
+        selected={m.selected}
+        readAddress={readAddress}
+        isPending={m.isPending}
+        shareData={m.shareData}
+        onCloseShare={m.closeShare}
+        onBack={() => setSelectedCreator(null)}
+        onPlaySong={m.playSong}
+        onPlayCollection={m.playCollection}
+        onSelectVersion={m.selectVersion}
+        onSelectGenre={filters.toggleGenre}
+        onShare={m.shareSong}
+      />
+    );
+  }
 
   return (
     <div className={`market-container ${className}`}>
