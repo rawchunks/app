@@ -13,6 +13,8 @@ export interface Props {
   formatValue?: (val: number) => string;
   color?: string;
   className?: string;
+  ariaLabel?: string;
+  ariaValueText?: string;
 }
 
 export const Slider: React.FC<Props> = ({
@@ -27,6 +29,8 @@ export const Slider: React.FC<Props> = ({
   formatValue,
   color = 'var(--primary)',
   className = '',
+  ariaLabel,
+  ariaValueText,
 }) => {
   const span = max - min;
   const percentage = span > 0 ? Math.max(0, Math.min(100, ((value - min) / span) * 100)) : 0;
@@ -48,7 +52,8 @@ export const Slider: React.FC<Props> = ({
         >
           <input
             type="range"
-            aria-label={label}
+            aria-label={ariaLabel ?? label}
+            aria-valuetext={ariaValueText}
             min={min}
             max={max}
             step={step}

@@ -1,4 +1,4 @@
-import React, { forwardRef, useState } from 'react';
+import React, { forwardRef } from 'react';
 
 type StyleProps = {
   variant?: 'primary' | 'secondary' | 'accent' | 'ghost' | 'danger' | 'warning';
@@ -10,8 +10,7 @@ type AnchorProps = StyleProps & React.AnchorHTMLAttributes<HTMLAnchorElement> & 
 export const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, Props | AnchorProps>(function Button({
   children, variant = 'primary', size = 'md', className = '', disabled = false, href, ...native
 }, ref) {
-  const [pressed, setPressed] = useState(false);
-  const classes = ['btn-base', `btn-variant-${variant}`, `btn-size-${size}`, pressed ? 'is-pressed' : '', className].filter(Boolean).join(' ');
+  const classes = ['btn-base', `btn-variant-${variant}`, `btn-size-${size}`, className].filter(Boolean).join(' ');
   const content = <><div className="btn-glow-overlay" /><span className="btn-content-wrap">{children}</span></>;
   if (href) {
     const props = native as React.AnchorHTMLAttributes<HTMLAnchorElement>;
@@ -24,9 +23,6 @@ export const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, Props | 
         aria-disabled={disabled || undefined}
         tabIndex={disabled ? -1 : props.tabIndex}
         onClick={(e) => { if (disabled) e.preventDefault(); else props.onClick?.(e); }}
-        onMouseDown={(e) => { setPressed(true); props.onMouseDown?.(e); }}
-        onMouseUp={(e) => { setPressed(false); props.onMouseUp?.(e); }}
-        onMouseLeave={(e) => { setPressed(false); props.onMouseLeave?.(e); }}
       >
         {content}
       </a>
@@ -40,9 +36,6 @@ export const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, Props | 
       type={props.type ?? 'button'}
       className={classes}
       disabled={disabled}
-      onMouseDown={(e) => { setPressed(true); props.onMouseDown?.(e); }}
-      onMouseUp={(e) => { setPressed(false); props.onMouseUp?.(e); }}
-      onMouseLeave={(e) => { setPressed(false); props.onMouseLeave?.(e); }}
     >
       {content}
     </button>
