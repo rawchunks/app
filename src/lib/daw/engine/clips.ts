@@ -1732,6 +1732,7 @@ export class ClipController {
               srcClip?.gainEnvelope && srcClip.gainEnvelope.length > 0
                 ? shiftGainEnvelopeForSegment(srcClip.gainEnvelope, segShiftSec)
                 : undefined;
+            const segAnchors = this.resolvePlacementAnchors('master', cid, srcClip?.anchors);
             return {
               clipKey,
               clipId: cid,
@@ -1749,7 +1750,7 @@ export class ClipController {
               ...(srcClip?.gainDb !== undefined ? { gainDb: srcClip.gainDb } : {}),
               ...(srcClip?.pan !== undefined ? { pan: srcClip.pan } : {}),
               ...(srcClip?.warpMarkers && srcClip.warpMarkers.length > 0 ? { warpMarkers: srcClip.warpMarkers } : {}),
-              ...(srcClip?.anchors && srcClip.anchors.length > 0 ? { anchors: srcClip.anchors } : {}),
+              ...(segAnchors && segAnchors.length > 0 ? { anchors: segAnchors } : {}),
               ...(segShiftSec > 1e-6 ? { envShiftSec: segShiftSec } : {}),
               ...(shiftedEnv && shiftedEnv.length > 0 ? { gainEnvelope: shiftedEnv } : {}),
               ...(srcClip?.devices && srcClip.devices.length > 0 ? { devices: srcClip.devices } : {}),
@@ -1823,14 +1824,20 @@ export class ClipController {
         sculptedTrackIds.add(track.id);
       }
     }
+    for (const entry of this.clipLoads.values()) {
+      if (entry.sculptMode === 'js' || entry.sculptMode === 'wasm') {
+        sculptedTrackIds.add(entry.trackId);
+      }
+    }
     if (hasSectionSculpt) sculptedTrackIds.add('master');
     for (const id of sculptedTrackIds) {
       this.flushTrackSculpt(id);
     }
   }
 
-  private flushTrackSculpt(trackId: string, clipId?: string, dirtyRange?: [number, number]): void {
-    for (const [, entry] of this.clipLoads.entries()) {
+  private getAffectedSculptEntries(trackId: string, clipId?: string): ClipLoadEntry[] {
+    const matched: ClipLoadEntry[] = [];
+    for (const entry of this.clipLoads.values()) {
       if (trackId === 'master') {
         if (entry.trackId !== 'master') {
           const entryNodes = this.graph.getTrackNodes(entry.trackId);
@@ -1842,7 +1849,44 @@ export class ClipController {
         if (entry.trackId !== trackId) continue;
         if (clipId && entry.clipId !== clipId) continue;
       }
-      const buf = getCachedDecodedAudioBuffer(entry.url);
+      matched.push(entry);
+    }
+    return matched;
+  }
+
+  private flushTrackSculpt(trackId: string, clipId?: string, dirtyRange?: [number, number]): void {
+    const state = this.ctx.session.getState();
+    const entries = this.getAffectedSculptEntries(trackId, clipId);
+    const placementSyncTracks = new Set<string>();
+
+    for (const entry of entries) {
+      const key = `${entry.trackId}:${entry.clipId}`;
+      const storeClip = state.tracks
+        .find((t) => t.id === entry.trackId)
+        ?.clips.find((c) => c.id === entry.clipId);
+      const isReversed = Boolean(storeClip?.reversed);
+      const effSculpt = this.getEffectiveClipSculpt(entry.trackId, entry.clipId);
+      const hasActive = Boolean(effSculpt && !isIdentityWaveSculpt(effSculpt));
+      const useNativeWasm = hasActive && canUseNativeWasmSculpt(effSculpt);
+      const nextMode: 'flat' | 'wasm' | 'js' = !hasActive ? 'flat' : useNativeWasm ? 'wasm' : 'js';
+
+      // Instant <1ms native WASM placement.anchors fast path (or flat-from-WASM reset):
+      // Raw PCM is already resident in WASM — update placement anchors without re-rendering or re-uploading PCM.
+      if (
+        (nextMode === 'wasm' || nextMode === 'flat') &&
+        entry.sculptMode !== 'js' &&
+        Boolean(entry.reversed) === isReversed &&
+        (!this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key))
+      ) {
+        entry.sculpt = effSculpt;
+        entry.sculptMode = nextMode;
+        entry.sculptedBuffer = undefined;
+        entry.sculptedWindowKey = undefined;
+        placementSyncTracks.add(entry.trackId);
+        continue;
+      }
+
+      const buf = getCachedDecodedAudioBuffer(entry.url) ?? storeClip?.buffer;
       if (buf) {
         this.attachClipPlayer(
           entry.trackId,
@@ -1851,10 +1895,19 @@ export class ClipController {
           entry.startTime,
           entry.offset,
           entry.duration,
-          dirtyRange,
+          nextMode === 'js' ? dirtyRange : undefined,
         );
+      } else if (nextMode === 'wasm' || nextMode === 'flat') {
+        entry.sculpt = effSculpt;
+        entry.sculptMode = nextMode;
+        placementSyncTracks.add(entry.trackId);
       }
     }
+
+    for (const tid of placementSyncTracks) {
+      this.syncPlacementsToHost(tid);
+    }
+
     if (trackId !== 'master') {
       this.hooks.updateTrackMixer(trackId);
     } else {
@@ -1880,9 +1933,20 @@ export class ClipController {
     }
 
     const prevTimer = this.sculptTimers.get(timerKey);
-    if (prevTimer) clearTimeout(prevTimer);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      this.sculptTimers.delete(timerKey);
+    }
 
-    if (this.ctx.offline) {
+    const affected = this.getAffectedSculptEntries(trackId, clipId);
+    const canFlushImmediately =
+      this.ctx.offline ||
+      affected.every((entry) => {
+        const effSculpt = this.getEffectiveClipSculpt(entry.trackId, entry.clipId);
+        return !effSculpt || isIdentityWaveSculpt(effSculpt) || canUseNativeWasmSculpt(effSculpt);
+      });
+
+    if (canFlushImmediately) {
       const range = this.sculptDirtyRanges.get(timerKey) ?? undefined;
       this.sculptDirtyRanges.delete(timerKey);
       this.flushTrackSculpt(trackId, clipId, range);
@@ -1905,8 +1969,16 @@ export class ClipController {
       if (key.startsWith(`${trackId}:`)) {
         this.clipLoads.delete(key);
         this.loading.delete(key);
+        this.preloadingClips.delete(key);
+        this.preloadingClipUrls.delete(key);
         this.pendingUploadBuffers.delete(key);
         this.ctx.host.removeClip(key);
+      }
+    }
+    for (const key of [...this.preloadingClips.keys()]) {
+      if (key.startsWith(`${trackId}:`)) {
+        this.preloadingClips.delete(key);
+        this.preloadingClipUrls.delete(key);
       }
     }
     for (const key of [...this.pendingUploadBuffers.keys()]) {
@@ -1934,6 +2006,9 @@ export class ClipController {
     this.sculptTimers.clear();
     this.sculptDirtyRanges.clear();
     this.loading.clear();
+    this.preloadingClips.clear();
+    this.preloadingClipUrls.clear();
+    this.urlUpgrades.clear();
     this.clipLoads.clear();
     this.pendingUploadBuffers.clear();
     this.lastSyncedClipSig.clear();
