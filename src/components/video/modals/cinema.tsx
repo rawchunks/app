@@ -120,7 +120,7 @@ export const CinemaModal: React.FC<CinemaModalProps> = ({
             {...scrub.ariaProps}
             {...scrub.handlers}
           >
-            <Preview audioUrl={song.url} height={36} className="video-wave-canvas" />
+            <Preview audioUrl={song.url} songId={song.id} height={36} className="video-wave-canvas" />
             <div ref={cinemaPlayheadRef} className="video-playhead" aria-hidden="true" />
           </div>
         </div>

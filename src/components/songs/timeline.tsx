@@ -352,6 +352,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         </span>
         <Preview
           audioUrl={song.url}
+          songId={song.id}
           timelineDuration={effectiveDuration}
           previewRange={previewRange}
           height={54}

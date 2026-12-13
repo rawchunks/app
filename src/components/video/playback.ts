@@ -56,6 +56,10 @@ export function usePlayback(opts: PlaybackOptions) {
   const [stageView, setStageView] = useState<'full' | 'shot'>('full');
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
+  const selectedSectionIdRef = useRef<string | null>(selectedSectionId);
+  selectedSectionIdRef.current = selectedSectionId;
+  const selectedShotIdRef = useRef<string | null>(selectedShotId);
+  selectedShotIdRef.current = selectedShotId;
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
   const [displayTime, setDisplayTime] = useState(0);
@@ -203,6 +207,7 @@ export function usePlayback(opts: PlaybackOptions) {
     deckRef.current?.setLoop(loop);
   }, [song.url, loop]);
 
+  const lockedShotId = stageView === 'shot' ? (selectedShot?.id ?? null) : null;
   useEffect(() => {
     const deck = deckRef.current;
     if (!deck) return;
@@ -211,9 +216,9 @@ export function usePlayback(opts: PlaybackOptions) {
       mode: useMaster ? 'master' : 'timeline',
       masterUrl: masterVideoUrl,
       timeline: timelineSlots,
-      lockedShotId: stageView === 'shot' ? (selectedShot?.id ?? null) : null,
+      lockedShotId,
     });
-  }, [song.url, stageView, masterVideoUrl, timelineSlots, selectedShot?.id]);
+  }, [song.url, stageView, masterVideoUrl, timelineSlots, lockedShotId]);
 
   const hasWip = Boolean(wip);
   useEffect(() => {
@@ -323,9 +328,15 @@ export function usePlayback(opts: PlaybackOptions) {
       seekTo(sec);
       const matchingSec = sections.find((s) => sec >= s.startSec && sec < s.endSec);
       if (matchingSec) {
-        setSelectedSectionId(matchingSec.id);
+        if (matchingSec.id !== selectedSectionIdRef.current) {
+          selectedSectionIdRef.current = matchingSec.id;
+          setSelectedSectionId((prev) => (prev === matchingSec.id ? prev : matchingSec.id));
+        }
         const matchingShot = matchingSec.shots.find((sh) => sec >= sh.startSec && sec < sh.endSec);
-        if (matchingShot) setSelectedShotId(matchingShot.id);
+        if (matchingShot && matchingShot.id !== selectedShotIdRef.current) {
+          selectedShotIdRef.current = matchingShot.id;
+          setSelectedShotId((prev) => (prev === matchingShot.id ? prev : matchingShot.id));
+        }
       }
     },
     [seekTo, sections],

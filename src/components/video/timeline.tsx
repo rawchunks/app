@@ -176,6 +176,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       >
         <Preview
           audioUrl={song.url}
+          songId={song.id}
           height={isCompactViewport ? 30 : 46}
           className="video-wave-canvas"
         />
