@@ -116,6 +116,7 @@ export interface PlayerActions {
     contextId?: string | null,
     restart?: boolean,
     contextMeta?: Partial<PlaybackContext>,
+    initialOffsetSec?: number,
   ) => Promise<boolean>;
   playQueueIndex: (index: number) => Promise<boolean>;
   playNext: (song: Song) => void;
@@ -138,7 +139,7 @@ export interface PlayerActions {
     song: Song | null | undefined,
     additionalAddresses?: (string | null | undefined)[],
   ) => boolean;
-  setPlaying: (isPlaying: boolean) => Promise<boolean>;
+  setPlaying: (isPlaying: boolean, initialOffsetSec?: number) => Promise<boolean>;
   setPlayhead: (time: number) => void;
   setVolume: (volume: number) => void;
   toggleMuted: () => void;
@@ -173,7 +174,8 @@ export function createPlayerController(
   let pendingAutoAdvanceOverlap = false;
   let userSeekedWhilePaused = false;
   let autoCrossfadedSongId: string | null = null;
-  let preloadedNextSongId: string | null = null;
+  let preloadedNextKey: string | null = null;
+  let preloadedNextUrl: string | null = null;
   let playCountedSongId: string | null = null;
   let playedHistory: Song[] = [];
   let contextOriginSongs: Song[] = [...boot.contextOriginSongs];
@@ -325,8 +327,8 @@ export function createPlayerController(
 
   const prefetchUpcomingMetadata = () => {
     const nextCandidate = peekNextSong();
-    if (nextCandidate) {
-      const st = get();
+    const st = get();
+    if (nextCandidate && nextCandidate.id !== st.activeSong?.id) {
       prefetchSong(hooks.getQueryClient(), nextCandidate, st.userAddress || st.evmAddress || undefined);
     }
   };
@@ -369,19 +371,26 @@ export function createPlayerController(
     return Boolean(peekNextSong());
   };
 
+  const resolvePlayableUrl = (song: Song | null | undefined, preferPreview = false): string | null => {
+    if (!song) return null;
+    const usePreviewUrl = preferPreview || !canPlayFullSong(song);
+    return usePreviewUrl
+      ? extractPreview(song)?.url ?? null
+      : song.url && !song.url.endsWith('/stream')
+        ? song.url
+        : null;
+  };
+
   const preloadUpcomingTrack = () => {
     const nextCandidate = peekNextSong();
-    if (!nextCandidate) return;
     const st = get();
+    if (!nextCandidate || nextCandidate.id === st.activeSong?.id) return;
     prefetchSong(hooks.getQueryClient(), nextCandidate, st.userAddress || st.evmAddress || undefined);
-    const usePreviewUrl = st.isPreview || !canPlayFullSong(nextCandidate);
-    const preloadUrl = usePreviewUrl
-      ? extractPreview(nextCandidate)?.url ?? null
-      : nextCandidate.url && !nextCandidate.url.endsWith('/stream')
-        ? nextCandidate.url
-        : null;
-    if (nextCandidate.id !== preloadedNextSongId && preloadUrl) {
-      preloadedNextSongId = nextCandidate.id;
+    const preloadUrl = resolvePlayableUrl(nextCandidate, st.isPreview);
+    const nextKey = preloadUrl ? `${nextCandidate.id}|${preloadUrl}` : null;
+    if (nextKey && nextKey !== preloadedNextKey && preloadUrl) {
+      preloadedNextKey = nextKey;
+      preloadedNextUrl = preloadUrl;
       audio.preloadNext(preloadUrl);
     }
   };
@@ -439,11 +448,15 @@ export function createPlayerController(
       audio.stopImmediate();
     }
 
+    const incomingUrl = resolvePlayableUrl(song, st.isPreview);
+    const incomingIsStandby = Boolean(incomingUrl && preloadedNextUrl === incomingUrl);
+
     if (!isSameSong || forceRestart) {
       authorizedSongId = null;
       stream.setLastPlayhead(0);
       autoCrossfadedSongId = null;
-      preloadedNextSongId = null;
+      preloadedNextKey = null;
+      preloadedNextUrl = null;
       playCountedSongId = null;
       userSeekedWhilePaused = false;
       pendingUpgradeOffset = null;
@@ -531,10 +544,14 @@ export function createPlayerController(
       playbackContext: nextPlaybackContext,
     });
     bus.broadcastPlayback(accountSuffix(), song, nextPlayhead, nextDuration, nextIsPlaying);
-    prefetchUpcomingMetadata();
+    if (incomingIsStandby) {
+      prefetchUpcomingMetadata();
+    } else {
+      preloadUpcomingTrack();
+    }
   };
 
-  const setPlaying = async (isPlaying: boolean): Promise<boolean> => {
+  const setPlaying = async (isPlaying: boolean, initialOffsetSec?: number): Promise<boolean> => {
     const st = get();
     if (!isPlaying) {
       stream.samplePlayback();
@@ -546,6 +563,11 @@ export function createPlayerController(
       void stream.reportStreamCheckpoint(false);
       return false;
     }
+
+    const explicitOffset =
+      typeof initialOffsetSec === 'number' && Number.isFinite(initialOffsetSec)
+        ? Math.max(0, initialOffsetSec)
+        : null;
 
     const song = st.activeSong;
     if (!song) {
@@ -569,13 +591,17 @@ export function createPlayerController(
     if (!canPlayFull) {
       if (authorizedSongId === song.id && st.isPreview && audio.hasSource()) {
         const resumePos =
-          st.duration > 0 && st.playhead >= st.duration - 0.1 ? 0 : Math.max(0, st.playhead);
+          explicitOffset !== null
+            ? Math.min(st.duration || explicitOffset, explicitOffset)
+            : st.duration > 0 && st.playhead >= st.duration - 0.1
+              ? 0
+              : Math.max(0, st.playhead);
         bus.request('player');
-        set({ isPlaying: true, playhead: resumePos, previewPrompt: null });
-        const latest = get();
         stream.setLastPlayhead(resumePos);
-        audio.play(resumePos, latest.duration);
-        bus.broadcastPlayback(accountSuffix(), song, resumePos, latest.duration, true);
+        audio.play(resumePos, st.duration);
+        set({ isPlaying: true, playhead: resumePos, previewPrompt: null });
+        bus.broadcastPlayback(accountSuffix(), song, resumePos, st.duration, true);
+        preloadUpcomingTrack();
         return true;
       }
 
@@ -606,15 +632,19 @@ export function createPlayerController(
       }
 
       stream.finishPlayback();
-      const startOffset = userSeekedWhilePaused
-        ? Math.max(0, Math.min(preview.duration, get().playhead))
-        : 0;
+      const startOffset =
+        explicitOffset !== null
+          ? Math.max(0, Math.min(preview.duration, explicitOffset))
+          : userSeekedWhilePaused
+            ? Math.max(0, Math.min(preview.duration, get().playhead))
+            : 0;
       userSeekedWhilePaused = false;
       authorizedSongId = song.id;
       stream.setLastPlayhead(startOffset);
 
       audio.load(preview.url, allowOverlap);
       bus.request('player');
+      audio.play(startOffset, preview.duration);
       set({
         isPreview: true,
         previewWindow: preview,
@@ -623,8 +653,8 @@ export function createPlayerController(
         playhead: startOffset,
         isPlaying: true,
       });
-      audio.play(startOffset, preview.duration);
       bus.broadcastPlayback(accountSuffix(), song, startOffset, preview.duration, true);
+      preloadUpcomingTrack();
       return true;
     }
 
@@ -641,7 +671,12 @@ export function createPlayerController(
         st.playhead < Math.max(0.5, st.previewWindow.duration - 0.5)
           ? st.previewWindow.start + st.playhead
           : 0;
-      const rawTarget = pendingUpgradeOffset !== null ? pendingUpgradeOffset : fallbackSec;
+      const rawTarget =
+        pendingUpgradeOffset !== null
+          ? pendingUpgradeOffset
+          : explicitOffset !== null
+            ? explicitOffset
+            : fallbackSec;
       upgradeStartOffset =
         fullDur > 0 ? Math.max(0, Math.min(fullDur - 0.5, rawTarget)) : Math.max(0, rawTarget);
       pendingUpgradeOffset = null;
@@ -674,21 +709,24 @@ export function createPlayerController(
       audio.hasSource() &&
       !stream.getCurrentPlayback()?.terminal
     ) {
+      const resumePos = explicitOffset !== null ? explicitOffset : st.playhead || 0;
       bus.request('player');
-      set({ isPlaying: true, previewPrompt: null });
-      const latest = get();
-      stream.setLastPlayhead(latest.playhead || 0);
-      audio.play(latest.playhead, latest.duration);
-      bus.broadcastPlayback(accountSuffix(), song, latest.playhead, latest.duration, true);
+      stream.setLastPlayhead(resumePos);
+      audio.play(resumePos, st.duration);
+      set({ isPlaying: true, playhead: resumePos, previewPrompt: null });
+      bus.broadcastPlayback(accountSuffix(), song, resumePos, st.duration, true);
+      preloadUpcomingTrack();
       return true;
     }
 
     const startOffset =
       upgradeStartOffset !== null
         ? upgradeStartOffset
-        : userSeekedWhilePaused
-          ? get().playhead
-          : 0;
+        : explicitOffset !== null
+          ? explicitOffset
+          : userSeekedWhilePaused
+            ? get().playhead
+            : 0;
     userSeekedWhilePaused = false;
 
     const requestId = ++playRequestId;
@@ -699,8 +737,10 @@ export function createPlayerController(
       authorizedSongId = song.id;
       stream.setLastPlayhead(startOffset);
 
+      const dur = get().duration;
       audio.load(song.url, allowOverlap);
       bus.request('player');
+      audio.play(startOffset, dur);
       set({
         playhead: startOffset,
         isPlaying: true,
@@ -708,13 +748,12 @@ export function createPlayerController(
         previewWindow: null,
         previewPrompt: null,
       });
-      const latest = get();
-      audio.play(startOffset, latest.duration);
-      bus.broadcastPlayback(accountSuffix(), song, startOffset, latest.duration, true);
+      bus.broadcastPlayback(accountSuffix(), song, startOffset, dur, true);
 
       if (!exempt) {
         void stream.drainPlayback(lane);
       }
+      preloadUpcomingTrack();
       return true;
     }
 
@@ -735,8 +774,10 @@ export function createPlayerController(
       authorizedSongId = song.id;
       stream.setLastPlayhead(startOffset);
 
+      const dur = get().duration;
       audio.load(data.url, allowOverlap);
       bus.request('player');
+      audio.play(startOffset, dur);
       set({
         playhead: startOffset,
         isPlaying: true,
@@ -744,9 +785,8 @@ export function createPlayerController(
         previewWindow: null,
         previewPrompt: null,
       });
-      const latest = get();
-      audio.play(startOffset, latest.duration);
-      bus.broadcastPlayback(accountSuffix(), song, startOffset, latest.duration, true);
+      bus.broadcastPlayback(accountSuffix(), song, startOffset, dur, true);
+      preloadUpcomingTrack();
       return true;
     } catch (err: any) {
       stream.failPlayback(lane, err);
@@ -795,6 +835,7 @@ export function createPlayerController(
     contextId?: string | null,
     restart = false,
     contextMeta?: Partial<PlaybackContext>,
+    initialOffsetSec?: number,
   ): Promise<boolean> => {
     const st = get();
     const resolvedPlaylistId = playlistId ?? null;
@@ -807,8 +848,22 @@ export function createPlayerController(
     const sameSong = st.activeSong?.id === song.id;
     const samePlaylist = st.activePlaylistId === resolvedPlaylistId;
     const sameContext = st.activeContextId === resolvedContextId;
+    const hasInitialOffset =
+      typeof initialOffsetSec === 'number' &&
+      Number.isFinite(initialOffsetSec) &&
+      initialOffsetSec >= 0;
+
+    if (hasInitialOffset && sameSong && authorizedSongId === song.id && audio.hasSource()) {
+      setPlayhead(initialOffsetSec);
+      if (!st.isPlaying) {
+        return await setPlaying(true, initialOffsetSec);
+      }
+      return true;
+    }
+
     if (
       !restart &&
+      !hasInitialOffset &&
       sameSong &&
       samePlaylist &&
       sameContext &&
@@ -818,7 +873,7 @@ export function createPlayerController(
       return await setPlaying(!st.isPlaying);
     }
     setActiveSong(song, contextSongs, resolvedPlaylistId, resolvedContextId, true, contextMeta, 'direct');
-    return await setPlaying(true);
+    return await setPlaying(true, hasInitialOffset ? initialOffsetSec : undefined);
   };
 
   const playQueueIndex = async (index: number): Promise<boolean> => {
@@ -882,7 +937,7 @@ export function createPlayerController(
       contextQueue: combined.contextQueue,
       activeSong: st.activeSong,
     });
-    prefetchUpcomingMetadata();
+    preloadUpcomingTrack();
     toast.success(`Playing "${song.title}" next`);
   };
 
@@ -921,7 +976,7 @@ export function createPlayerController(
       activeSong: active,
       playbackContext: nextContext,
     });
-    prefetchUpcomingMetadata();
+    preloadUpcomingTrack();
     toast.success(
       alreadyInUserQueue ? `"${song.title}" is already in queue` : `Added "${song.title}" to queue`,
     );
@@ -967,6 +1022,7 @@ export function createPlayerController(
       contextQueue: combined.contextQueue,
       activeSong: st.activeSong,
     });
+    preloadUpcomingTrack();
   };
 
   const moveQueueItem = (fromIndex: number, toIndex: number) => {
@@ -1005,6 +1061,7 @@ export function createPlayerController(
       contextQueue: combined.contextQueue,
       activeSong: st.activeSong,
     });
+    preloadUpcomingTrack();
   };
 
   const clearUserQueue = () => {
@@ -1022,6 +1079,7 @@ export function createPlayerController(
       contextQueue: combined.contextQueue,
       activeSong: st.activeSong,
     });
+    preloadUpcomingTrack();
   };
 
   const clearQueue = () => {
@@ -1158,8 +1216,8 @@ export function createPlayerController(
     stream.samplePlayback();
     stream.setLastPlayhead(time);
     userSeekedWhilePaused = !get().isPlaying && time > 0;
-    set({ playhead: time });
     audio.seek(time);
+    set({ playhead: time });
     stream.setLastPlayhead(time);
   };
 
@@ -1221,10 +1279,13 @@ export function createPlayerController(
 
   const setRepeatMode = (mode: RepeatMode) => {
     set({ repeatMode: mode });
+    preloadUpcomingTrack();
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem(QUEUE_STORAGE_KEYS.repeat, mode);
-      } catch { /* Ignore */ }
+      } catch (err) {
+        console.warn('[player] Failed to persist repeat mode:', err);
+      }
     }
   };
 
@@ -1233,17 +1294,22 @@ export function createPlayerController(
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem(QUEUE_STORAGE_KEYS.shuffle, String(shuffle));
-      } catch { /* Ignore */ }
+      } catch (err) {
+        console.warn('[player] Failed to persist shuffle:', err);
+      }
     }
   };
 
   const toggleAutoplay = () => {
     const autoplay = !get().autoplay;
     set({ autoplay });
+    preloadUpcomingTrack();
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem(QUEUE_STORAGE_KEYS.autoplay, String(autoplay));
-      } catch { /* Ignore */ }
+      } catch (err) {
+        console.warn('[player] Failed to persist autoplay:', err);
+      }
     }
   };
 
@@ -1291,9 +1357,9 @@ export function createPlayerController(
   const replayPreview = async (): Promise<boolean> => {
     const st = get();
     if (!st.activeSong) return false;
-    set({ previewPrompt: null, playhead: 0 });
     userSeekedWhilePaused = false;
     audio.seek(0);
+    set({ previewPrompt: null, playhead: 0 });
     return await setPlaying(true);
   };
 
@@ -1341,6 +1407,8 @@ export function createPlayerController(
     bus.release('player');
     clearSongPrefetchCache();
     authorizedSongId = null;
+    preloadedNextKey = null;
+    preloadedNextUrl = null;
     playedHistory = [];
     contextOriginSongs = [];
     pendingUpgradeOffset = null;
@@ -1404,6 +1472,8 @@ export function createPlayerController(
       bus.release('player');
       clearSongPrefetchCache();
       authorizedSongId = null;
+      preloadedNextKey = null;
+      preloadedNextUrl = null;
       playedHistory = [];
       contextOriginSongs = [];
       stream.setLastPlayhead(0);
@@ -1642,7 +1712,7 @@ export function createPlayerController(
         });
         return;
       }
-      const dur = Math.round(duration);
+      const dur = duration;
       let updatedTracks = st.tracks;
       let updatedActive = st.activeSong;
       if (updatedActive && updatedActive.duration !== dur) {
@@ -1657,6 +1727,17 @@ export function createPlayerController(
         tracks: updatedTracks,
       });
     }
+  });
+
+  audio.setOnError?.(() => {
+    const st = get();
+    if (!st.isPlaying) return;
+    stream.finishPlayback();
+    playRequestId++;
+    authorizedSongId = null;
+    bus.release('player');
+    set({ isPlaying: false });
+    bus.broadcastPlayback(accountSuffix(), st.activeSong, st.playhead, st.duration, false);
   });
 
   audio.setOnEnd(() => {
