@@ -237,6 +237,7 @@ export function abortBackgroundAudioFetches(immediate = false): void {
 
 export interface AudioFetchOptions {
   songId?: string;
+  signal?: AbortSignal;
 }
 
 export function fetchAudioArrayBuffer(
@@ -245,6 +246,9 @@ export function fetchAudioArrayBuffer(
   opts?: AudioFetchOptions,
 ): Promise<ArrayBuffer> {
   if (!url) return Promise.reject(new Error('Audio source is required'));
+  if (opts?.signal?.aborted) {
+    return Promise.reject(createAbortError(opts.signal.reason));
+  }
   cancelPendingAudioFetchAbort();
 
   if (priority === 'high') {
@@ -263,7 +267,7 @@ export function fetchAudioArrayBuffer(
 
   const existing = inFlightFetches.get(url);
   if (existing) {
-    return existing.promise;
+    return attachFetchSubscriber(url, existing, opts?.signal);
   }
 
   const controller = new AbortController();
@@ -271,9 +275,14 @@ export function fetchAudioArrayBuffer(
     promise: Promise.resolve(new ArrayBuffer(0)),
     controller,
     isHigh: priority === 'high',
+    subscribers: 0,
+    queued: null,
   };
 
   const doFetch = async (): Promise<ArrayBuffer> => {
+    if (controller.signal.aborted) {
+      throw createAbortError(controller.signal.reason);
+    }
     if (url.startsWith('opfs://')) {
       const opfsKey = url.slice('opfs://'.length);
       if (!opfsKey) {
@@ -326,6 +335,9 @@ export function fetchAudioArrayBuffer(
       return fetchCasChunk(hash, resolvedSongId, { signal: controller.signal });
     }
     const cachedBuf = await readCachedAudio(url);
+    if (controller.signal.aborted) {
+      throw createAbortError(controller.signal.reason);
+    }
     if (cachedBuf && cachedBuf.byteLength > 0) {
       return cachedBuf;
     }
@@ -334,6 +346,9 @@ export function fetchAudioArrayBuffer(
       : await fetch(url, { signal: controller.signal });
     if (!response.ok) throw new Error(`Failed to load waveform (${response.status})`);
     const buf = await response.arrayBuffer();
+    if (controller.signal.aborted) {
+      throw createAbortError(controller.signal.reason);
+    }
     void writeCachedAudio(url, buf, response.headers?.get?.('content-type') || 'audio/wav');
     return buf;
   };
@@ -344,7 +359,9 @@ export function fetchAudioArrayBuffer(
       activeBackgroundFetches++;
     }
     raw = doFetch().finally(() => {
-      inFlightFetches.delete(url);
+      if (inFlightFetches.get(url) === entryState) {
+        inFlightFetches.delete(url);
+      }
       if (!entryState.isHigh) {
         activeBackgroundFetches = Math.max(0, activeBackgroundFetches - 1);
         pumpBackgroundQueue();
@@ -357,11 +374,14 @@ export function fetchAudioArrayBuffer(
         url,
         priority: queuedPriority,
         start: (asHigh: boolean) => {
+          entryState.queued = null;
           if (asHigh) entryState.isHigh = true;
           doFetch()
             .then(resolve, reject)
             .finally(() => {
-              inFlightFetches.delete(url);
+              if (inFlightFetches.get(url) === entryState) {
+                inFlightFetches.delete(url);
+              }
               if (!entryState.isHigh) {
                 activeBackgroundFetches = Math.max(0, activeBackgroundFetches - 1);
                 pumpBackgroundQueue();
@@ -369,11 +389,15 @@ export function fetchAudioArrayBuffer(
             });
         },
         abort: () => {
-          inFlightFetches.delete(url);
+          entryState.queued = null;
+          if (inFlightFetches.get(url) === entryState) {
+            inFlightFetches.delete(url);
+          }
           controller.abort(new DOMException('Aborted background audio fetch', 'AbortError'));
           reject(new DOMException('Aborted background audio fetch', 'AbortError'));
         },
       };
+      entryState.queued = queuedEntry;
       if (queuedPriority === 'normal') {
         const firstLowIdx = backgroundQueue.findIndex((item) => item.priority === 'low');
         if (firstLowIdx === -1) backgroundQueue.push(queuedEntry);
@@ -386,11 +410,12 @@ export function fetchAudioArrayBuffer(
   }
 
   raw.catch((err) => {
+    if (isAbortError(err)) return;
     console.warn('[audio/fetch] audio buffer fetch rejected:', err);
   });
   entryState.promise = raw;
   inFlightFetches.set(url, entryState);
-  return raw;
+  return attachFetchSubscriber(url, entryState, opts?.signal);
 }
 
 export function getDecodedAudioBuffer(
