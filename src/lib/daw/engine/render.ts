@@ -1202,7 +1202,8 @@ export class ClapOfflineInstance {
     const blockEnd = blockStart + frames;
 
     if (!this.notesSorted && this.scheduledNotes.length > 0) {
-      const rank = (k: OfflineClapNoteEvent['kind']) => (k === 'off' ? 0 : k === 'on' ? 1 : 2);
+      const rank = (k: OfflineClapNoteEvent['kind']) =>
+        k === 'off' ? 0 : k === 'param' ? 1 : k === 'on' ? 2 : 3;
       this.scheduledNotes.sort((a, b) => a.sample - b.sample || rank(a.kind) - rank(b.kind));
       this.notesSorted = true;
       this.noteCursor = 0;
@@ -1229,6 +1230,9 @@ export class ClapOfflineInstance {
       this.dv.setInt16(base + 30, -1, true);
       this.dv.setInt16(base + 32, -1, true);
       this.dv.setFloat64(base + 40, this.pendingVals[i], true);
+      this.evOrder[evIdx] = evIdx;
+      this.evTimes[evIdx] = sampleOffset;
+      this.evRanks[evIdx] = 1;
       evIdx++;
     }
 
@@ -1250,6 +1254,7 @@ export class ClapOfflineInstance {
           this.dv.setInt16(base + 28, rn.key, true);
           this.dv.setUint16(base + 30, 0, true);
           this.dv.setFloat64(base + 32, rn.value, true);
+          this.evRanks[evIdx] = 3;
         } else {
           this.dv.setUint32(base + 0, 40, true);
           this.dv.setUint32(base + 4, sampleOffset, true);
@@ -1262,7 +1267,10 @@ export class ClapOfflineInstance {
           this.dv.setInt16(base + 24, rn.key, true);
           this.dv.setUint16(base + 26, 0, true);
           this.dv.setFloat64(base + 32, rn.value, true);
+          this.evRanks[evIdx] = rn.kind === 0 ? 2 : 0;
         }
+        this.evOrder[evIdx] = evIdx;
+        this.evTimes[evIdx] = sampleOffset;
         evIdx++;
       }
       this.rawNotes.length = 0;
@@ -1274,12 +1282,27 @@ export class ClapOfflineInstance {
       this.scheduledNotes[this.noteCursor].sample < blockEnd
     ) {
       const note = this.scheduledNotes[this.noteCursor++];
-      const sampleOffset = Math.max(0, Math.min(frames - 1, note.sample - blockStart));
+      const sampleOffset = Math.max(0, Math.min(frames - 1, note.sample - blockStart)) >>> 0;
       const base = this.eventsPoolPtr + evIdx * 48;
-      if (note.kind === 'expr') {
+      if (note.kind === 'param') {
+        // CLAP_EVENT_PARAM_VALUE (type = 5, size = 48)
+        this.dv.setUint32(base + 0, 48, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
+        this.dv.setUint16(base + 8, 0, true);
+        this.dv.setUint16(base + 10, 5, true);
+        this.dv.setUint32(base + 12, 0, true);
+        this.dv.setUint32(base + 16, (note.paramId ?? 0) >>> 0, true);
+        this.dv.setUint32(base + 20, 0, true);
+        this.dv.setInt32(base + 24, -1, true);
+        this.dv.setInt16(base + 28, -1, true);
+        this.dv.setInt16(base + 30, -1, true);
+        this.dv.setInt16(base + 32, -1, true);
+        this.dv.setFloat64(base + 40, note.paramVal ?? 0, true);
+        this.evRanks[evIdx] = 1;
+      } else if (note.kind === 'expr') {
         // CLAP_EVENT_NOTE_EXPRESSION (type = 4, size = 40)
         this.dv.setUint32(base + 0, 40, true);
-        this.dv.setUint32(base + 4, sampleOffset >>> 0, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
         this.dv.setUint16(base + 8, 0, true);
         this.dv.setUint16(base + 10, 4, true);
         this.dv.setUint32(base + 12, 0, true);
@@ -1290,9 +1313,10 @@ export class ClapOfflineInstance {
         this.dv.setInt16(base + 28, note.midi, true);
         this.dv.setUint16(base + 30, 0, true);
         this.dv.setFloat64(base + 32, note.exprVal ?? 0, true);
+        this.evRanks[evIdx] = 3;
       } else {
         this.dv.setUint32(base + 0, 40, true);
-        this.dv.setUint32(base + 4, sampleOffset >>> 0, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
         this.dv.setUint16(base + 8, 0, true);
         this.dv.setUint16(base + 10, note.kind === 'on' ? 0 : 1, true);
         this.dv.setUint32(base + 12, 0, true);
@@ -1302,8 +1326,27 @@ export class ClapOfflineInstance {
         this.dv.setInt16(base + 24, note.midi, true);
         this.dv.setUint16(base + 26, 0, true);
         this.dv.setFloat64(base + 32, note.velocity, true);
+        this.evRanks[evIdx] = note.kind === 'on' ? 2 : 0;
       }
+      this.evOrder[evIdx] = evIdx;
+      this.evTimes[evIdx] = sampleOffset;
       evIdx++;
+    }
+
+    // Stable insertion-sort merged block events by ascending sampleOffset, then off -> param -> on -> expr
+    for (let k = 1; k < evIdx; k++) {
+      const idxKey = this.evOrder[k];
+      const tKey = this.evTimes[idxKey];
+      const rKey = this.evRanks[idxKey];
+      let j = k;
+      while (j > 0) {
+        const prevIdx = this.evOrder[j - 1];
+        const prevT = this.evTimes[prevIdx];
+        if (prevT < tKey || (prevT === tKey && this.evRanks[prevIdx] <= rKey)) break;
+        this.evOrder[j] = prevIdx;
+        j--;
+      }
+      this.evOrder[j] = idxKey;
     }
     this.activeEventCount = evIdx;
 
