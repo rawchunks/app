@@ -76,6 +76,7 @@ export function createWipSlice(
           monitor: synced.monitor,
           ...(synced.inputChannel ? { inputChannel: synced.inputChannel } : {}),
           autoMode: synced.autoMode,
+          ...(synced.sculpt ? { sculpt: synced.sculpt } : {}),
           ...(synced.frozen
             ? {
                 frozen: {
@@ -347,6 +348,7 @@ export function createWipSlice(
         ...(typeof rawSynth.armed === 'boolean' ? { armed: rawSynth.armed, recordArmed: rawSynth.armed } : {}),
         ...(typeof rawSynth.monitor === 'string' ? { monitor: rawSynth.monitor } : {}),
         ...(typeof rawSynth.autoMode === 'string' ? { autoMode: rawSynth.autoMode } : {}),
+        ...(rawSynth.sculpt ? { sculpt: structuredClone(rawSynth.sculpt) } : {}),
         ...(rawSynth.frozen && typeof rawSynth.frozen === 'object'
           ? { frozen: structuredClone(rawSynth.frozen) as Freeze }
           : {}),

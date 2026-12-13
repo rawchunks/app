@@ -299,11 +299,16 @@ function applySculptPatch(
   updater: Partial<WaveSculptState> | ((prev: WaveSculptState) => WaveSculptState),
 ): { next: WaveSculptState; range?: [number, number] } {
   const patch = typeof updater === 'function' ? updater(base) : updater;
+  const rawAnchors = patch.anchors ?? patch.granularAnchors;
+  const nextAnchors = rawAnchors
+    ? [...rawAnchors].sort((a, b) => a.position - b.position)
+    : (base.anchors ?? base.granularAnchors ?? []);
   const next: WaveSculptState = {
     ...base,
     ...patch,
     nodes: patch.nodes ? [...patch.nodes].sort((a, b) => a.position - b.position) : base.nodes,
-    anchors: patch.anchors ? [...patch.anchors].sort((a, b) => a.position - b.position) : base.anchors,
+    anchors: nextAnchors,
+    granularAnchors: nextAnchors,
   };
   const range = patch.anchors ? computeSculptDirtyRange(base, next) : undefined;
   return { next, range };
@@ -1894,10 +1899,11 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
       set((state) => ({
         tracks: state.tracks.map((t) => {
           if (t.id !== trackId) return t;
+          const isMultiClip = t.clips.length > 1;
           let updatedSculpt: WaveSculptState | undefined;
           const nextClips = t.clips.map((c) => {
             if (c.id !== clipId) return c;
-            const base = c.sculpt || t.sculpt || createDefaultWaveSculpt();
+            const base = c.sculpt || (!isMultiClip ? t.sculpt : undefined) || createDefaultWaveSculpt();
             const applied = applySculptPatch(base, sculpt);
             range = applied.range;
             updatedSculpt = applied.next;
@@ -1905,7 +1911,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
           });
           return {
             ...t,
-            sculpt: updatedSculpt ?? t.sculpt,
+            sculpt: isMultiClip ? t.sculpt : (updatedSculpt ?? t.sculpt),
             clips: nextClips,
           };
         }),
@@ -1917,7 +1923,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
       const targetTrack = get().tracks.find((t) => t.id === trackId);
       const hasSculpt = Boolean(
         targetTrack &&
-          (!isIdentityWaveSculpt(targetTrack.sculpt) ||
+          (((!clipId || targetTrack.clips.length <= 1) && !isIdentityWaveSculpt(targetTrack.sculpt)) ||
             targetTrack.clips.some((c) => (!clipId || c.id === clipId) && !isIdentityWaveSculpt(c.sculpt))),
       );
       if (hasSculpt) {
@@ -1928,9 +1934,10 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
           if (t.id !== trackId) return t;
           const fresh = createDefaultWaveSculpt();
           if (clipId) {
+            const isMultiClip = t.clips.length > 1;
             return {
               ...t,
-              sculpt: fresh,
+              sculpt: isMultiClip ? t.sculpt : fresh,
               clips: t.clips.map((c) => (c.id === clipId ? { ...c, sculpt: fresh } : c)),
             };
           }

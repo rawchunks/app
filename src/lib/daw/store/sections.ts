@@ -252,12 +252,17 @@ export const createSectionsSlice: StateCreator<DAWState, [], [], SectionsSlice> 
     const nextEdits = upsertSectionEdit(state.sectionEdits, region, state.duration, (base) => {
       const prevSculpt = base.sculpt ?? createDefaultWaveSculpt();
       const patch = typeof updater === 'function' ? updater(prevSculpt) : updater;
+      const rawAnchors = patch.anchors ?? patch.granularAnchors;
+      const nextAnchors = rawAnchors
+        ? [...rawAnchors].sort((a, b) => a.position - b.position)
+        : (prevSculpt.anchors ?? prevSculpt.granularAnchors ?? []);
       const nextSculpt: WaveSculptState = {
         ...prevSculpt,
         ...patch,
         region: normRegion,
         nodes: patch.nodes ? [...patch.nodes].sort((a, b) => a.position - b.position) : prevSculpt.nodes,
-        anchors: patch.anchors ? [...patch.anchors].sort((a, b) => a.position - b.position) : prevSculpt.anchors,
+        anchors: nextAnchors,
+        granularAnchors: nextAnchors,
       };
       return {
         ...base,
