@@ -136,11 +136,18 @@ export function createTakesSlice(
       (s) => s.name?.toLowerCase() === 'master' || s.id.startsWith('stem-master') || s.id.startsWith('stm-master'),
     );
     if (masterStem && masterTrack) {
+      const isMasterOrigUpgrade = isProxyToCanonicalUpgrade(masterTrack.originalUrl, masterStem.url);
+      const isMasterOrigDowngrade = isProxyToCanonicalUpgrade(masterStem.url, masterTrack.originalUrl);
+      if (isMasterOrigUpgrade && masterTrack.originalUrl && masterStem.url) {
+        aliasAudioResourceCaches(masterTrack.originalUrl, masterStem.url);
+      }
       masterTrack = {
         ...masterTrack,
         stemId: masterStem.id,
         hasOriginalStem: true,
-        originalUrl: masterStem.url || masterTrack.originalUrl,
+        originalUrl: isMasterOrigDowngrade
+          ? masterTrack.originalUrl
+          : masterStem.url || masterTrack.originalUrl,
       };
     }
     if (
@@ -150,20 +157,46 @@ export function createTakesSlice(
       (!masterTrack.activeVersionTakeId || masterTrack.activeVersionTakeId === 'MST') &&
       masterTrack.clips[0]?.url !== masterStem.url
     ) {
-      masterTrack = {
-        ...masterTrack,
-        clips: [
-          {
-            id: 'clip-master',
-            name: 'Master Output',
-            url: masterStem.url,
-            startTime: 0,
-            duration: dur,
-            offset: 0,
-          },
-        ],
-      };
-      void dawEngine.loadClip('master', 'clip-master', masterStem.url, 0, 0, dur);
+      const existingMasterUrl = masterTrack.clips[0]?.url;
+      const isMasterProxyUpgrade = isProxyToCanonicalUpgrade(existingMasterUrl, masterStem.url);
+      const isMasterProxyDowngrade = isProxyToCanonicalUpgrade(masterStem.url, existingMasterUrl);
+      if (isMasterProxyUpgrade && existingMasterUrl) {
+        aliasAudioResourceCaches(existingMasterUrl, masterStem.url);
+        const syncedMasterClips = masterTrack.clips.map((c, idx) => {
+          const nextUrl = c.url === existingMasterUrl ? masterStem.url : c.url;
+          const nextDur = idx === 0 && c.offset === 0 && Math.abs(c.duration - dur) > 0.5 ? dur : c.duration;
+          if (nextUrl === c.url && nextDur === c.duration) return c;
+          return { ...c, url: nextUrl, duration: nextDur };
+        });
+        masterTrack = { ...masterTrack, clips: syncedMasterClips };
+        for (const clip of syncedMasterClips) {
+          if (!clip.url) continue;
+          const alreadyResident =
+            clip.url === masterStem.url && dawEngine.clips
+              ? dawEngine.clips.upgradeClipUrl('master', clip.id, existingMasterUrl, masterStem.url)
+              : false;
+          if (alreadyResident) {
+            dawEngine.updateClipTransport('master', clip.id, clip.startTime, clip.offset, clip.duration);
+          } else {
+            void dawEngine.loadClip('master', clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+          }
+        }
+      } else if (!isMasterProxyDowngrade) {
+        masterTrack = {
+          ...masterTrack,
+          clips: [
+            {
+              id: 'clip-master',
+              name: 'Master Output',
+              url: masterStem.url,
+              startTime: 0,
+              duration: dur,
+              offset: 0,
+            },
+          ],
+        };
+        void dawEngine.loadClip('master', 'clip-master', masterStem.url, 0, 0, dur);
+      }
     }
 
     const nonMasterStems = stems.filter(
@@ -196,12 +229,18 @@ export function createTakesSlice(
         existing?.sequencerVoices || (isDrumLane ? standaloneDrumSynth?.sequencerVoices : undefined);
 
       if (existing && existing.id === stem.id) {
+        const isOriginalProxyUpgrade = isProxyToCanonicalUpgrade(existing.originalUrl, stem.url);
+        const isOriginalProxyDowngrade = isProxyToCanonicalUpgrade(stem.url, existing.originalUrl);
+        if (isOriginalProxyUpgrade && existing.originalUrl && stem.url) {
+          aliasAudioResourceCaches(existing.originalUrl, stem.url);
+        }
+        const resolvedOriginalUrl = isOriginalProxyDowngrade ? existing.originalUrl : stem.url;
         const updatedBase: DAWTrack = {
           ...existing,
           layerName: normName,
           stemType: normName,
           hasOriginalStem: true,
-          originalUrl: stem.url,
+          originalUrl: resolvedOriginalUrl,
           ...(inheritedVersions ? { versions: inheritedVersions } : {}),
           ...(inheritedActiveVerId ? { activeVersionId: inheritedActiveVerId } : {}),
           ...(inheritedVoices ? { sequencerVoices: inheritedVoices } : {}),
@@ -210,23 +249,49 @@ export function createTakesSlice(
           return updatedBase;
         }
         const existingUrl = existing.clips[0]?.url;
-        const editingPrefix = '/api/editing/audio/';
-        const existingProxyIdx = existingUrl ? existingUrl.indexOf(editingPrefix) : -1;
+        const isProxyUpgrade = isProxyToCanonicalUpgrade(existingUrl, stem.url);
+        const isProxyDowngrade = isProxyToCanonicalUpgrade(stem.url, existingUrl);
         const sameAudioResource =
           existingUrl === stem.url ||
-          (existingProxyIdx !== -1 &&
-            Boolean(stem.url) &&
-            stem.url.endsWith(existingUrl!.slice(existingProxyIdx + editingPrefix.length - 1)));
+          isProxyUpgrade ||
+          isProxyDowngrade ||
+          areSameProxyEditingAudio(existingUrl, stem.url);
         if (sameAudioResource) {
-          const syncedClips = existing.clips.map((c, idx) =>
-            idx === 0 && c.offset === 0 && Math.abs(c.duration - dur) > 0.5 ? { ...c, duration: dur } : c,
-          );
-          if (!updatedBase.muted || updatedBase.solo) {
+          if (isProxyUpgrade && existingUrl && stem.url) {
+            aliasAudioResourceCaches(existingUrl, stem.url);
+          }
+          const syncedClips = existing.clips.map((c, idx) => {
+            const nextUrl = isProxyUpgrade && stem.url && c.url === existingUrl ? stem.url : c.url;
+            const nextDur = idx === 0 && c.offset === 0 && Math.abs(c.duration - dur) > 0.5 ? dur : c.duration;
+            if (nextUrl === c.url && nextDur === c.duration) return c;
+            return { ...c, url: nextUrl, duration: nextDur };
+          });
+          const upgradedResidentClips = new Set<string>();
+          if (isProxyUpgrade && existingUrl && stem.url && dawEngine.clips) {
             for (const clip of syncedClips) {
-              if (clip.url) void dawEngine.loadClip(stem.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+              if (clip.url === stem.url) {
+                const alreadyResident = dawEngine.clips.upgradeClipUrl(stem.id, clip.id, existingUrl, stem.url);
+                if (alreadyResident) {
+                  upgradedResidentClips.add(clip.id);
+                }
+              }
             }
           }
-          return { ...updatedBase, clips: syncedClips };
+          if (!updatedBase.muted || updatedBase.solo) {
+            for (const clip of syncedClips) {
+              if (!clip.url) continue;
+              if (upgradedResidentClips.has(clip.id)) {
+                dawEngine.updateClipTransport(stem.id, clip.id, clip.startTime, clip.offset, clip.duration);
+              } else {
+                void dawEngine.loadClip(stem.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+              }
+            }
+          }
+          return {
+            ...updatedBase,
+            originalUrl: isProxyDowngrade ? existingUrl : updatedBase.originalUrl,
+            clips: syncedClips,
+          };
         }
         const nextClips = [
           {
@@ -343,10 +408,11 @@ export function createTakesSlice(
     const mergedTracks = masterTrack
       ? [masterTrack, ...orderedExisting, ...appendedNew]
       : [...orderedExisting, ...appendedNew];
+    const resolvedMasterUrl = masterTrack?.originalUrl || masterStem?.url;
     history.runApplying(() => {
       set({
         tracks: mergedTracks,
-        ...(masterStem?.url ? { originalMasterUrl: masterStem.url } : {}),
+        ...(resolvedMasterUrl ? { originalMasterUrl: resolvedMasterUrl } : {}),
       });
       get().syncLayerTracks();
     });
