@@ -41,6 +41,10 @@ export class Deck {
   private activeSlot: 0 | 1 = 0;
   private slotUrl: [string | null, string | null] = [null, null];
   private slotCleanups: [(() => void) | null, (() => void) | null] = [null, null];
+  private pendingSlotSeek: [number | null, number | null] = [null, null];
+  private pendingAudioSeek: number | null = null;
+  private audioBuffering = false;
+  private audioCleanups: (() => void)[] = [];
   private source: DeckSource = { mode: 'timeline', masterUrl: null, timeline: [], lockedShotId: null };
   private loop = false;
   private rafId: number | null = null;
@@ -61,7 +65,45 @@ export class Deck {
     this.audio.preload = 'auto';
     this.audio.src = audioUrl;
 
-    this.audio.addEventListener('ended', () => {
+    const onAudioLoadedMeta = () => {
+      if (this.disposed) return;
+      if (this.pendingAudioSeek !== null && this.audio.readyState >= 1) {
+        const target = this.pendingAudioSeek;
+        this.pendingAudioSeek = null;
+        const dur = this.getDuration(target);
+        const clamped = Math.max(0, Math.min(dur > 0 ? dur : target, target));
+        try {
+          this.audio.currentTime = clamped;
+        } catch (err) {
+          console.warn('[video/deck] Failed to apply pending audio seek:', err);
+        }
+        this.syncVideo(true);
+        this.onTick(this.getTime(), this.isPlaying());
+      }
+    };
+
+    const onAudioWaiting = () => {
+      if (this.disposed) return;
+      this.audioBuffering = true;
+      this.slots[0]?.pause();
+      this.slots[1]?.pause();
+    };
+
+    const onAudioPlaying = () => {
+      if (this.disposed) return;
+      if (!this.audioBuffering) return;
+      this.audioBuffering = false;
+      this.syncVideo(false);
+    };
+
+    const onAudioPause = () => {
+      if (this.disposed) return;
+      this.audioBuffering = false;
+    };
+
+    const onAudioEnded = () => {
+      this.audioBuffering = false;
+      this.pendingAudioSeek = null;
       if (this.loop) {
         const locked = this.getLockedShot();
         this.seek(locked ? locked.startSec : 0);
@@ -70,7 +112,24 @@ export class Deck {
       }
       this.pause();
       this.onTick(this.audio.duration || 0, false);
-    });
+    };
+
+    this.audio.addEventListener('loadedmetadata', onAudioLoadedMeta);
+    this.audio.addEventListener('waiting', onAudioWaiting);
+    this.audio.addEventListener('stalled', onAudioWaiting);
+    this.audio.addEventListener('playing', onAudioPlaying);
+    this.audio.addEventListener('canplay', onAudioPlaying);
+    this.audio.addEventListener('pause', onAudioPause);
+    this.audio.addEventListener('ended', onAudioEnded);
+    this.audioCleanups = [
+      () => this.audio.removeEventListener('loadedmetadata', onAudioLoadedMeta),
+      () => this.audio.removeEventListener('waiting', onAudioWaiting),
+      () => this.audio.removeEventListener('stalled', onAudioWaiting),
+      () => this.audio.removeEventListener('playing', onAudioPlaying),
+      () => this.audio.removeEventListener('canplay', onAudioPlaying),
+      () => this.audio.removeEventListener('pause', onAudioPause),
+      () => this.audio.removeEventListener('ended', onAudioEnded),
+    ];
 
     bus.registerVideo(() => {
       this.pause();
@@ -137,12 +196,40 @@ export class Deck {
     }
   }
 
+  private resolveFreshSlotTarget(idx: 0 | 1, url: string, fallbackSec: number): number {
+    const pending = this.pendingSlotSeek[idx];
+    if (pending !== null) {
+      this.pendingSlotSeek[idx] = null;
+      return Math.max(0, pending);
+    }
+    const songT = this.getTime();
+    const locked = this.getLockedShot();
+    if (this.activeSlot === idx) {
+      if (this.source.mode === 'master' && this.source.masterUrl === url && !locked) {
+        return Math.max(0, songT);
+      }
+      const shot = locked ?? this.findShotAt(songT);
+      if (shot && shot.clipUrl === url) {
+        return Math.max(0, songT - shot.startSec + shot.trimInSec + (shot.syncNudgeMs ?? 0) / 1000);
+      }
+    } else {
+      const upcoming = this.source.timeline.find(
+        (s) => s.clipUrl === url && s.endSec >= songT - 0.02,
+      );
+      if (upcoming) {
+        return Math.max(0, upcoming.trimInSec + (upcoming.syncNudgeMs ?? 0) / 1000);
+      }
+    }
+    return Math.max(0, fallbackSec);
+  }
+
   private loadIntoSlot(idx: 0 | 1, url: string, desiredStartSec: number, isActiveTarget: boolean): void {
     const el = this.slots[idx];
     if (!el) return;
     if (this.slotUrl[idx] === url) return;
 
     this.clearSlotListener(idx);
+    this.pendingSlotSeek[idx] = null;
     el.pause();
     el.muted = true;
     el.playsInline = true;
@@ -153,30 +240,49 @@ export class Deck {
       if (this.disposed || this.slotUrl[idx] !== url) return;
       if (!Number.isFinite(el.duration) || el.duration <= 0) return;
       const maxT = Math.max(0, el.duration - 0.08);
-      const clamped = Math.max(0, Math.min(maxT, desiredStartSec));
+      const freshTarget = this.resolveFreshSlotTarget(idx, url, desiredStartSec);
+      const clamped = Math.max(0, Math.min(maxT, freshTarget));
       try {
         el.currentTime = clamped;
-      } catch {
-        // ignore unbuffered seek
+      } catch (err) {
+        console.warn('[video/deck] Failed to seek slot on loadedmetadata:', err);
       }
-      if (isActiveTarget && this.activeSlot === idx) {
+      if (this.activeSlot === idx) {
         this.syncVideo(true);
       }
     };
 
     const onCanPlay = () => {
       if (this.disposed || this.slotUrl[idx] !== url) return;
-      if (isActiveTarget && this.activeSlot === idx) {
+      if ((isActiveTarget || this.activeSlot === idx) && this.activeSlot === idx) {
         this.syncVideo(false);
       }
     };
 
     const onSeeked = () => {
       if (this.disposed || this.slotUrl[idx] !== url) return;
+      const pending = this.pendingSlotSeek[idx];
+      if (pending !== null && Number.isFinite(el.duration) && el.duration > 0) {
+        this.pendingSlotSeek[idx] = null;
+        const maxT = Math.max(0, el.duration - 0.08);
+        const clamped = Math.max(0, Math.min(maxT, pending));
+        if (Math.abs(el.currentTime - clamped) > 0.04) {
+          try {
+            el.currentTime = clamped;
+          } catch (err) {
+            console.warn('[video/deck] Failed to apply pending slot seek on seeked:', err);
+          }
+          return;
+        }
+      }
       if (this.activeSlot === idx) {
         this.setSlotVisibility(idx, true);
-        if (this.isPlaying() && el.paused && el.readyState >= 2) {
-          void el.play().catch(() => {});
+        if (this.isPlaying() && !this.audioBuffering && el.paused && el.readyState >= 2) {
+          void el.play().catch((err) => {
+            if (!(err instanceof DOMException && err.name === 'AbortError')) {
+              console.warn('[video/deck] Video slot resume after seek rejected:', err);
+            }
+          });
         }
       }
     };
@@ -194,35 +300,51 @@ export class Deck {
     el.load();
   }
 
-  private syncElement(el: HTMLVideoElement | null, localT: number, force: boolean): void {
-    if (!el || el.readyState < 1 || !Number.isFinite(el.duration) || el.duration <= 0) return;
+  private syncElement(idx: 0 | 1, el: HTMLVideoElement | null, localT: number, force: boolean): void {
+    if (!el || el.readyState < 1 || !Number.isFinite(el.duration) || el.duration <= 0) {
+      if (el && Number.isFinite(localT) && localT >= 0) {
+        this.pendingSlotSeek[idx] = localT;
+      }
+      return;
+    }
     const maxT = Math.max(0, el.duration - 0.08);
     const clampedT = Math.max(0, Math.min(maxT, localT));
 
     // Strict boundary guard: hold paused at end of clip so browser never resets to 0.00s in a 60fps loop
     if (localT >= maxT) {
       if (!el.paused) el.pause();
-      if (!el.seeking && Math.abs(el.currentTime - maxT) > 0.12) {
+      if (el.seeking) {
+        this.pendingSlotSeek[idx] = maxT;
+      } else if (Math.abs(el.currentTime - maxT) > 0.12) {
+        this.pendingSlotSeek[idx] = null;
         try {
           el.currentTime = maxT;
-        } catch {
-          // ignore
+        } catch (err) {
+          console.warn('[video/deck] Failed to clamp slot at clip end:', err);
         }
       }
       return;
     }
 
-    if (!el.seeking && (force || Math.abs(el.currentTime - clampedT) > 0.06)) {
+    if (el.seeking) {
+      this.pendingSlotSeek[idx] = clampedT;
+    } else if (force || Math.abs(el.currentTime - clampedT) > 0.1) {
+      this.pendingSlotSeek[idx] = null;
       try {
         el.currentTime = clampedT;
-      } catch {
-        // ignore unbuffered seek
+      } catch (err) {
+        console.warn('[video/deck] Failed to seek video slot:', err);
       }
     }
 
-    if (this.isPlaying() && el.paused && el.readyState >= 2) {
-      void el.play().catch(() => {});
-    } else if (!this.isPlaying() && !el.paused) {
+    const shouldPlay = this.isPlaying() && !this.audioBuffering;
+    if (shouldPlay && el.paused && el.readyState >= 2 && !el.seeking) {
+      void el.play().catch((err) => {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          console.warn('[video/deck] Video slot play rejected:', err);
+        }
+      });
+    } else if (!shouldPlay && !el.paused) {
       el.pause();
     }
   }
@@ -252,6 +374,7 @@ export class Deck {
 
     this.slots = [slotA, slotB];
     this.slotUrl = [null, null];
+    this.pendingSlotSeek = [null, null];
     this.activeSlot = 0;
 
     for (const idx of [0, 1] as const) {
