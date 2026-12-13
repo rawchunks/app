@@ -1024,6 +1024,13 @@ function parseMiniPrimary(raw: string): MiniNode {
   let tok = raw.trim();
   if (!tok) return { kind: 'rest' };
 
+  // Split top-level `a|b|c` choice BEFORE postfix `*`/`/`/`?` so `bd*2|sd*4` -> choice(fast(2,bd), fast(4,sd))
+  // while `[bd|sd]*4` keeps `|` inside brackets and parses as fast(4, choice(bd, sd)).
+  const choices = splitTopLevelByChar(tok, '|');
+  if (choices.length > 1) {
+    return { kind: 'choice', items: choices.map((c) => parseMiniAst(c)) };
+  }
+
   // Strip postfix `?p` probability degrade
   const qIdx = findLastTopLevelOp(tok, '?');
   if (qIdx > 0) {
@@ -1076,12 +1083,6 @@ function parseMiniPrimary(raw: string): MiniNode {
     };
   }
 
-  // Top-level `a|b|c` choice
-  const choices = splitTopLevelByChar(tok, '|');
-  if (choices.length > 1) {
-    return { kind: 'choice', items: choices.map((c) => parseMiniAst(c)) };
-  }
-
   // Bracketed sub-pattern `[...]` (tolerant of missing closing `]`)
   if (tok.startsWith('[')) {
     const inner = tok.endsWith(']') ? tok.slice(1, -1).trim() : tok.slice(1).trim();
@@ -1110,6 +1111,12 @@ function parseMiniAst(str: string): MiniNode {
   const parallelLanes = splitTopLevelByChar(trimmed, ',');
   if (parallelLanes.length > 1) {
     return { kind: 'parallel', lanes: parallelLanes.map((l) => parseMiniAst(l)) };
+  }
+
+  // Split top-level `|` choice before whitespace so `bd sd | cp hh` chooses between full sequences
+  const choiceBranches = splitTopLevelByChar(trimmed, '|');
+  if (choiceBranches.length > 1) {
+    return { kind: 'choice', items: choiceBranches.map((c) => parseMiniAst(c)) };
   }
 
   const rawTokens = tokenizeMiniWhitespace(trimmed);
