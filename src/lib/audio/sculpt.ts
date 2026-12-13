@@ -393,6 +393,30 @@ function catmullRom(p0: number, p1: number, p2: number, p3: number, u: number): 
   );
 }
 
+export function resolveCurveNodePositions(
+  nodes: readonly SculptNode[],
+): Array<{ node: SculptNode; x: number; db: number; srcT: number }> {
+  const sorted = [...nodes].sort((a, b) => a.position - b.position);
+  const resolved: Array<{ node: SculptNode; x: number; db: number; srcT: number }> = [];
+  let prevX = 0.01;
+  for (let i = 0; i < sorted.length; i++) {
+    const node = sorted[i];
+    const maxAllowed = 1 - (sorted.length - i) * 0.02;
+    const x = Math.max(
+      prevX,
+      Math.min(maxAllowed, (node.position || 0) + (node.warpOffset || 0) * CURVE_WARP_FACTOR),
+    );
+    resolved.push({
+      node,
+      x,
+      db: Math.max(-24, Math.min(12, node.gainDb || 0)),
+      srcT: Math.max(0.01, Math.min(0.99, node.position || 0)),
+    });
+    prevX = x + 0.02;
+  }
+  return resolved;
+}
+
 export function evaluateSculptField(sculpt: WaveSculptState, t: number): {
   gainLinear: number;
   upperGainLinear: number;
@@ -406,24 +430,16 @@ export function evaluateSculptField(sculpt: WaveSculptState, t: number): {
   sharpen: number;
 } {
   const clampedT = Math.max(0, Math.min(1, t));
-  const sorted = [...(sculpt.nodes || [])].sort((a, b) => a.position - b.position);
+  const resolvedNodes = resolveCurveNodePositions(sculpt.nodes || []);
 
   const anchors: Array<{ x: number; db: number; srcT: number }> = [
-    { x: 0, db: sorted[0]?.gainDb || 0, srcT: 0 },
+    { x: 0, db: resolvedNodes[0]?.db ?? 0, srcT: 0 },
   ];
-  let prevX = 0.01;
-  for (let i = 0; i < sorted.length; i++) {
-    const node = sorted[i];
-    const maxAllowed = 1 - (sorted.length - i) * 0.02;
-    const warpedX = Math.max(prevX, Math.min(maxAllowed, (node.position || 0) + (node.warpOffset || 0) * 0.45));
-    anchors.push({
-      x: warpedX,
-      db: Math.max(-24, Math.min(12, node.gainDb || 0)),
-      srcT: Math.max(0.01, Math.min(0.99, node.position || 0)),
-    });
-    prevX = warpedX + 0.02;
+  for (let i = 0; i < resolvedNodes.length; i++) {
+    const rn = resolvedNodes[i];
+    anchors.push({ x: rn.x, db: rn.db, srcT: rn.srcT });
   }
-  anchors.push({ x: 1, db: sorted[sorted.length - 1]?.gainDb || 0, srcT: 1 });
+  anchors.push({ x: 1, db: resolvedNodes[resolvedNodes.length - 1]?.db ?? 0, srcT: 1 });
 
   let segIdx = 0;
   for (let i = 0; i < anchors.length - 1; i++) {
