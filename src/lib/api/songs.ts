@@ -373,6 +373,60 @@ export function fetchSongProjectDedup(
   return raceWithSignal(shared, options?.signal);
 }
 
+export function fetchLyricsDedup(
+  songIdOrSlug: string,
+  options?: {
+    creatorSlug?: string | null;
+    userAddress?: string | null;
+    isPrivate?: boolean;
+    queryClient?: QueryClient | null;
+    signal?: AbortSignal;
+    bypassCache?: boolean;
+  },
+): Promise<PublicLyrics | null> {
+  const cleanCreator = options?.creatorSlug?.trim() || '';
+  const normalizedCreator =
+    cleanCreator && cleanCreator.toLowerCase() !== 'song' ? cleanCreator : '';
+  const key = normalizedCreator
+    ? `${songIdOrSlug}|${normalizedCreator.toLowerCase()}`
+    : songIdOrSlug;
+
+  if (!options?.bypassCache) {
+    const cached = getCachedLyrics(songIdOrSlug);
+    if (cached && (cached.status === 'cached' || cached.status === 'none')) {
+      return Promise.resolve(cached);
+    }
+  }
+
+  let shared = inflightLyrics.get(key);
+  if (!shared) {
+    const qc = options?.queryClient ?? activeQueryClient;
+    shared = fetchPublicLyrics(songIdOrSlug, {
+      creatorSlug: normalizedCreator || undefined,
+      userAddress: options?.userAddress || undefined,
+      isPrivate: options?.isPrivate,
+    })
+      .then((data) => {
+        if (data && (data.status === 'cached' || data.status === 'none')) {
+          setCachedLyrics(songIdOrSlug, data);
+          if (data.songId && data.songId !== songIdOrSlug) {
+            setCachedLyrics(data.songId, data);
+          }
+          qc?.setQueryData(keys.songs.lyrics(data.songId || songIdOrSlug), data);
+        }
+        return data;
+      })
+      .finally(() => {
+        if (inflightLyrics.get(key) === shared) {
+          inflightLyrics.delete(key);
+        }
+      });
+    inflightLyrics.set(key, shared);
+  }
+
+  return raceWithSignal(shared, options?.signal);
+}
+
 export function prefetchSong(
   queryClient: QueryClient | null,
   song: Song | null | undefined,
