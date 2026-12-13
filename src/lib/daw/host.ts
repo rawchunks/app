@@ -3557,6 +3557,40 @@ export class DspHost {
     return ops;
   }
 
+  private estimateTrackDurationSec(trackId: string): number {
+    let maxEnd = 0;
+    const checkPlacements = (list: ClipPlacement[] | undefined) => {
+      if (!list) return;
+      for (const p of list) {
+        const end = (Number(p.startSec) || 0) + (Number(p.durationSec) || 0);
+        if (Number.isFinite(end) && end > maxEnd) maxEnd = end;
+      }
+    };
+    if (trackId === 'master') {
+      for (const list of this.lastTrackPlacements.values()) {
+        checkPlacements(list);
+      }
+      if (maxEnd <= 0) {
+        for (const meta of this.uploadedClipMeta.values()) {
+          if (Number.isFinite(meta.durationSec) && meta.durationSec > maxEnd) {
+            maxEnd = meta.durationSec;
+          }
+        }
+      }
+    } else {
+      checkPlacements(this.lastTrackPlacements.get(trackId));
+      if (maxEnd <= 0) {
+        const prefix = `${trackId}:`;
+        for (const [k, meta] of this.uploadedClipMeta.entries()) {
+          if (k.startsWith(prefix) && Number.isFinite(meta.durationSec) && meta.durationSec > maxEnd) {
+            maxEnd = meta.durationSec;
+          }
+        }
+      }
+    }
+    return maxEnd > 0 ? Math.max(0.1, Math.min(3600, maxEnd)) : 0;
+  }
+
   /**
    * Unconditionally synchronizes a track's device rack (including clearing all slots when `devices === []`).
    */
@@ -3565,6 +3599,7 @@ export class DspHost {
     const prefix = `${trackId}:`;
     const activeKeys = new Set(devices.map((d) => `${prefix}${d.id}`));
     const ops: Record<string, unknown>[] = [];
+    let latencyChanged = false;
     if (trackId === 'master') {
       this.masterUserDeviceIds = devices.map((d) => d.id);
     }
@@ -3581,7 +3616,10 @@ export class DspHost {
         this.instrumentWclapKeys.delete(key);
         this.devicePluginIds.delete(key);
         this.readyExternalSlots.delete(key);
-        this.externalSlotLatencySamples.delete(key);
+        if (this.externalSlotLatencySamples.delete(key)) {
+          latencyChanged = true;
+        }
+        this.externalSlotTailSamples.delete(key);
       }
     }
 
@@ -3607,6 +3645,30 @@ export class DspHost {
       const slotId = this.getDeviceSlotId(trackId, dev.id);
       const workletKind = mapDeviceKindForWorklet(dev.kind);
       const isInstrument = dev.kind === 'drums' || dev.kind === 'sampler' || isSynthPluginDevice(dev);
+      const prevPluginId = this.devicePluginIds.get(key);
+      const prevKind = this.addedDeviceSlots.get(key);
+      const pluginSwapped =
+        dev.kind === 'wclap' &&
+        Boolean(dev.pluginId) &&
+        Boolean(prevPluginId) &&
+        prevPluginId !== dev.pluginId;
+      const kindChanged = Boolean(prevKind) && prevKind !== workletKind;
+
+      if (pluginSwapped || kindChanged) {
+        ops.push({ type: 'device.remove', trackId: numId, slotId });
+        this.addedDeviceSlots.delete(key);
+        this.slotUserBypassed.delete(key);
+        this.loadedReverbIrSig.delete(key);
+        this.instrumentWclapKeys.delete(key);
+        this.devicePluginIds.delete(key);
+        this.readyExternalSlots.delete(key);
+        this.mountedBuiltinSlots.delete(key);
+        if (this.externalSlotLatencySamples.delete(key)) {
+          latencyChanged = true;
+        }
+        this.externalSlotTailSamples.delete(key);
+      }
+
       if (dev.kind === 'wclap' && dev.pluginId) {
         this.devicePluginIds.set(key, dev.pluginId);
       }
@@ -3656,6 +3718,14 @@ export class DspHost {
             group: c.group,
           });
         }
+      } else if (dev.kind === 'sculpt') {
+        const explicitHint = Number(dev.params?.durationHint);
+        if (!(Number.isFinite(explicitHint) && explicitHint > 0)) {
+          const inferredDur = this.estimateTrackDurationSec(trackId);
+          if (inferredDur > 0) {
+            paramsToEncode = { ...(dev.params ?? {}), durationHint: inferredDur };
+          }
+        }
       }
 
       const encodedParams = encodeDeviceParams(dev.kind, paramsToEncode);
@@ -3678,17 +3748,27 @@ export class DspHost {
     if (ops.length > 0) {
       this.post({ type: 'batch', ops });
     }
+    if (latencyChanged) {
+      this.notifySlotLatencyListeners();
+    }
 
     for (const dev of devices) {
       if (dev.kind !== 'reverb') continue;
       const key = `${prefix}${dev.id}`;
       const irBase64 = typeof dev.params?.irBase64 === 'string' ? dev.params.irBase64 : '';
       const irChannels = Number(dev.params?.irChannels) === 2 ? 2 : 1;
-      const sig = irBase64.length > 0 ? `${irChannels}:${irBase64.length}:${irBase64.slice(0, 32)}:${irBase64.slice(-16)}` : '';
+      const irSampleRate = Number(dev.params?.irSampleRate);
+      const sig = irBase64.length > 0 ? `${irChannels}:${Number.isFinite(irSampleRate) ? irSampleRate : ''}:${irBase64.length}:${irBase64.slice(0, 32)}:${irBase64.slice(-16)}` : '';
       const prevSig = this.loadedReverbIrSig.get(key) ?? '';
       if (sig && sig !== prevSig) {
         this.loadedReverbIrSig.set(key, sig);
-        this.loadReverbIrFromBase64(trackId, dev.id, irBase64, irChannels);
+        this.loadReverbIrFromBase64(
+          trackId,
+          dev.id,
+          irBase64,
+          irChannels,
+          Number.isFinite(irSampleRate) && irSampleRate > 0 ? irSampleRate : undefined,
+        );
       } else if (!sig && prevSig) {
         this.clearReverbIr(trackId, dev.id);
       }
