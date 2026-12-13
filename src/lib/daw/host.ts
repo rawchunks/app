@@ -58,6 +58,8 @@ import {
   FADE_CURVE_MAP,
   FILTER_KIND_MAP,
   FILTER_MODE_MAP,
+  GONIO_CORR_OFFSET,
+  GONIO_LRA_OFFSET,
   KIT_MODE_MAP,
   MOD_MODE_MAP,
   MOD_SHAPE_MAP,
@@ -70,6 +72,7 @@ import {
   SAMPLER_MODE_MAP,
   SAT_MODE_MAP,
   SCALE_MASK_MAP,
+  SCOPE_OFFSET,
   SEND_TAP_MAP,
   SPECTRUM_BINS,
   TELEMETRY_FLOATS,
@@ -165,15 +168,15 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
     sidechainHpf: { min: 20, max: 500 },
     mix: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
-    lookaheadMs: { min: 0, max: 10 },
-    lookahead: { min: 0, max: 10 },
+    lookaheadMs: { min: 0, max: 20 },
+    lookahead: { min: 0, max: 20 },
   },
   limiter: {
     ceiling: { min: -12, max: 0 },
     ceilingDb: { min: -12, max: 0 },
     ceilDb: { min: -12, max: 0 },
-    drive: { min: 0, max: 24 },
-    driveDb: { min: 0, max: 24 },
+    drive: { min: -6, max: 18 },
+    driveDb: { min: -6, max: 18 },
     release: { min: 0.01, max: 1.0 },
     releaseSec: { min: 0.01, max: 1.0 },
     releaseMs: { min: 10, max: 1000 },
@@ -282,8 +285,11 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
   },
   sculpt: {
     crest: { min: -1, max: 1 },
-    texture: { min: 0, max: 1 },
+    texture: { min: -1, max: 1 },
     drive: { min: 0, max: 1 },
+    fadeIn: { min: 0, max: 60 },
+    fadeOut: { min: 0, max: 60 },
+    durationHint: { min: 0.1, max: 3600 },
     mix: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
   },
@@ -453,6 +459,7 @@ export interface PluginTelemetryMeter {
   inPeak: number;
   outPeak: number;
   grDb: number;
+  cpuPct?: number;
   bypassed: boolean;
   params?: Record<string, number>;
   detectedHz?: number;
@@ -619,6 +626,7 @@ export interface SynthNoteTrigger {
   pitchBend?: number;
   slide?: number;
   pressure?: number;
+  reversed?: boolean;
 }
 
 export interface DrumHitTrigger {
@@ -628,6 +636,7 @@ export interface DrumHitTrigger {
   tuneSemi?: number;
   decayScale?: number;
   startSec?: number;
+  reversed?: boolean;
 }
 
 export interface SamplerZoneConfig {
@@ -817,11 +826,15 @@ export class DspHost {
   private trackPlacementEnvShifts = new Map<string, number[]>();
   private lastTrackPlacements = new Map<string, ClipPlacement[]>();
   private clipAnchors = new Map<string, ClipAnchor[]>();
-  private scopeOffset = TELEMETRY_SCOPE_OFFSET;
+  private goniometerOffset = GONIO_CORR_OFFSET;
+  private scopeOffset = SCOPE_OFFSET;
   private captureListeners = new Set<(left: Float32Array, right: Float32Array) => void>();
   private loggerActive = false;
+  private retrospectiveCaptureArmed = false;
   private activeRecording = false;
   private armedTrackIds = new Set<string>();
+  private beforeRebuildHooks = new Set<() => void>();
+  private afterRebuildHooks = new Set<() => void | Promise<void>>();
 
   // Upload deduplication & chunked streaming state (ZERO full-song PCM clones kept in JS!)
   public readonly uploadedClipMeta = new Map<string, UploadedClipMeta>();
@@ -993,17 +1006,26 @@ export class DspHost {
     }
   >();
   private pendingStateSaveResolvers = new Map<string, (stateBase64: string | null) => void>();
-  private pendingStateLoadResolvers = new Map<string, (params: Record<string, number> | null) => void>();
+  private pendingStateLoadResolvers = new Map<
+    string,
+    {
+      trackId: string;
+      deviceId: string;
+      resolve: (params: Record<string, number> | null) => void;
+    }
+  >();
   private pendingPerfResolvers = new Map<string, (stats: Record<string, number>) => void>();
   private pluginTelemetryListeners = new Set<
     (meters: Record<string, PluginTelemetryMeter>) => void
   >();
+  private slotLatencyListeners = new Set<() => void>();
   private trackErbMasking = new Map<string, Float32Array>();
   private compiledWasmModule: WebAssembly.Module | null = null;
   private reqCounter = 0;
   private static readonly MAX_PENDING_SYNTH_NOTES = 64;
   private readyExternalSlots = new Set<string>();
   private externalSlotLatencySamples = new Map<string, number>();
+  private externalSlotTailSamples = new Map<string, number>();
   private pendingSynthNotes = new Map<
     string,
     Array<
@@ -1058,9 +1080,78 @@ export class DspHost {
     return typeof q === 'number' && Number.isFinite(q) && q > 0 ? Math.round(q) : 128;
   }
 
+  public registerRebuildHooks(hooks: {
+    beforeRebuild?: () => void;
+    afterRebuild?: () => void | Promise<void>;
+  }): () => void {
+    if (hooks.beforeRebuild) this.beforeRebuildHooks.add(hooks.beforeRebuild);
+    if (hooks.afterRebuild) this.afterRebuildHooks.add(hooks.afterRebuild);
+    return () => {
+      if (hooks.beforeRebuild) this.beforeRebuildHooks.delete(hooks.beforeRebuild);
+      if (hooks.afterRebuild) this.afterRebuildHooks.delete(hooks.afterRebuild);
+    };
+  }
+
+  /**
+   * Tears down stale host-side worklet graph mirrors prior to rebuilding the AudioContext/AudioWorklet
+   * (e.g. toggling low-latency monitor quantum size) so `afterRebuild` rehydrates into a clean WASM graph.
+   */
+  public clearWorkletGraphState(): void {
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch (err) {
+        console.warn('[dsp-host] failed to disconnect mic input node during rebuild:', err);
+      }
+      this.micSourceNode = null;
+    }
+    for (const hook of this.beforeRebuildHooks) {
+      try {
+        hook();
+      } catch (err) {
+        console.warn('[dsp-host] beforeRebuild hook error:', err);
+      }
+    }
+    this.clipGeneration += 1;
+    this.uploadedClipMeta.clear();
+    this.pendingChunkUploads.clear();
+    this.addedDeviceSlots.clear();
+    this.deviceSlotIds.clear();
+    this.devicePluginIds.clear();
+    this.mountedBuiltinSlots.clear();
+    this.pendingBuiltinMounts.clear();
+    this.readyExternalSlots.clear();
+    const hadLatencies = this.externalSlotLatencySamples.size > 0;
+    this.externalSlotLatencySamples.clear();
+    this.externalSlotTailSamples.clear();
+    this.instrumentWclapKeys.clear();
+    this.loadedReverbIrSig.clear();
+    this.lastTrackDeviceOrder.clear();
+    this.slotUserBypassed.clear();
+    this.activeModRouteSlots.clear();
+    this.activeModSourceSlots.clear();
+    this.orbitWclapTracks.clear();
+    this.desiredSpatialOrbSig.clear();
+    this.trackPlacementClipIds.clear();
+    this.trackPlacementEnvShifts.clear();
+    this.pendingSynthNotes.clear();
+    this.pendingOps = [];
+    this.trackIdToNum.clear();
+    this.trackIdToNum.set('master', 0);
+    this.numToTrackId.clear();
+    this.numToTrackId.set(0, 'master');
+    this.nextTrackNum = 1;
+    this.nextClipId = 1;
+    this.nextSlotId = 1;
+    if (hadLatencies) {
+      this.notifySlotLatencyListeners();
+    }
+  }
+
   /**
    * Opt-in low-latency monitoring toggle (`renderSizeHint: 64` on Chromium 153+).
-   * Applies immediately on next AudioContext creation or live-rebuilds while stopped.
+   * Applies immediately on next AudioContext creation or live-rebuilds while stopped
+   * and fully rehydrates clips, tracks, devices, WCLAPs, spatial, automation, and mod routes.
    */
   public async setLowLatencyMonitor(enabled: boolean): Promise<void> {
     const next = Boolean(enabled);
@@ -1076,6 +1167,9 @@ export class DspHost {
     ) {
       const prevNode = this.workletNode;
       const prevCtx = this.audioCtx;
+      this.detachAudioTelemetry?.();
+      this.detachAudioTelemetry = null;
+      this.clearWorkletGraphState();
       this.workletNode = null;
       this.audioCtx = null;
       this.ready = false;
@@ -1091,6 +1185,13 @@ export class DspHost {
         console.warn('[dsp-host] failed to close previous AudioContext:', err);
       }
       await this.init();
+      for (const hook of this.afterRebuildHooks) {
+        try {
+          await hook();
+        } catch (err) {
+          console.warn('[dsp-host] afterRebuild hook error:', err);
+        }
+      }
     }
   }
 
@@ -1178,8 +1279,18 @@ export class DspHost {
     for (const key of [...this.readyExternalSlots]) {
       if (key.startsWith(prefix)) this.readyExternalSlots.delete(key);
     }
+    let latencyRemoved = false;
     for (const key of [...this.externalSlotLatencySamples.keys()]) {
-      if (key.startsWith(prefix)) this.externalSlotLatencySamples.delete(key);
+      if (key.startsWith(prefix)) {
+        this.externalSlotLatencySamples.delete(key);
+        latencyRemoved = true;
+      }
+    }
+    for (const key of [...this.externalSlotTailSamples.keys()]) {
+      if (key.startsWith(prefix)) this.externalSlotTailSamples.delete(key);
+    }
+    if (latencyRemoved) {
+      this.notifySlotLatencyListeners();
     }
     this.pendingSynthNotes.delete(trackId);
     this.orbitWclapTracks.delete(trackId);
@@ -1453,6 +1564,27 @@ export class DspHost {
 
   public getSlotLatencySamples(trackId: string, deviceId: string): number | undefined {
     return this.externalSlotLatencySamples.get(`${trackId}:${deviceId}`);
+  }
+
+  public getSlotTailSamples(trackId: string, deviceId: string): number | undefined {
+    return this.externalSlotTailSamples.get(`${trackId}:${deviceId}`);
+  }
+
+  public subscribeSlotLatency(fn: () => void): () => void {
+    this.slotLatencyListeners.add(fn);
+    return () => {
+      this.slotLatencyListeners.delete(fn);
+    };
+  }
+
+  private notifySlotLatencyListeners(): void {
+    for (const listener of this.slotLatencyListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.warn('[dsp-host] slot latency listener error:', err);
+      }
+    }
   }
 
   public async init(): Promise<void> {
