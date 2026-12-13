@@ -2,6 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { encodeDeviceParams } from '@rawchunks/dsp';
 import { toast } from 'sonner';
 import { colorAlpha, readPluginPalette, resolveLaneToken, tokenColor } from '@/components/daw/theme';
+import {
+  drawGhostEnvelope,
+  drawHoverRing,
+  drawSculptCurve,
+  waveColors,
+} from '@/components/wave/draw';
+import { GESTURE_CONFIG } from '@/components/wave/gestures';
 import { Popover } from '@/components/ui/popover';
 import { Tooltip } from '@/components/ui/tooltip';
 import { useCoarse, useSize } from '@/hooks/use-viewport';
@@ -11,6 +18,14 @@ import {
   readPeaks,
   type BipolarPeaks,
 } from '@/lib/audio/peaks';
+import {
+  CURVE_WARP_FACTOR,
+  composeWaveSculpts,
+  getTrackOwnSculpt,
+  resolveCurveNodePositions,
+  sculptWaveLod,
+  type GranularPeakAnchor,
+} from '@/lib/audio/sculpt';
 import {
   clampClipFades,
   evaluateFadeGain,
@@ -32,10 +47,12 @@ import {
   type WavePyramid,
 } from '@/lib/daw/render/wave';
 import { formatTimecode, secondsPerBar, snapSeconds } from '@/lib/daw/snap';
-import { useDawStore } from '@/lib/daw/store';
+import { beginHistoryGesture, endHistoryGesture, useDawStore } from '@/lib/daw/store';
 import { synthesizeTrackLayerPeaks } from '@/lib/daw/strudel/peaks';
 import {
+  DEFAULT_WAVE_SCULPT,
   createDefaultDevice,
+  isIdentityWaveSculpt,
   type AutomationLane,
   type ClipGainPoint,
   type DAWClip,
@@ -43,6 +60,7 @@ import {
   type DeviceKind,
   type FadeCurve,
   type SpectralMode,
+  type WaveSculptState,
 } from '@/lib/daw/types';
 import {
   SPEC_MIN_HZ,
@@ -51,6 +69,7 @@ import {
   clipGainDbToY,
   clipSpectrogramKey,
   computeBezierMidpointHandles,
+  computeClipWindowFracs,
   drawAutoCrossfades,
   drawBezierMidpointHandles,
   drawMasterCompositeLayers,
@@ -138,6 +157,19 @@ function peaksToPyramid(id: string, peaks: BipolarPeaks, duration: number): Wave
   return buildWavePyramidFromPeaks(id, mins, maxs, rms, duration);
 }
 
+function resolveAnchorCanvasY(anchor: GranularPeakAnchor, heightPx: number): number {
+  const midY = heightPx * 0.5;
+  const sign = anchor.polarity === 'lower' ? 1 : -1;
+  const ampFrac = Math.min(0.44, Math.max(0.12, 0.24 + (anchor.gainDb / 36) * 0.2));
+  return Math.max(5, Math.min(heightPx - 5, midY + sign * ampFrac * heightPx));
+}
+
+function resolveCurveNodeCanvasY(gainDb: number, heightPx: number): number {
+  const midY = heightPx * 0.5;
+  const ampScale = midY * 0.78;
+  return Math.max(5, Math.min(heightPx - 5, midY - (gainDb / 18) * ampScale));
+}
+
 export const StageWave: React.FC<StageWaveProps> = ({
   track,
   trackId,
@@ -196,6 +228,16 @@ export const StageWave: React.FC<StageWaveProps> = ({
   const setClipWarpMarkers = useDawStore((s) => s.setClipWarpMarkers);
   const upsertClipWarpMarker = useDawStore((s) => s.upsertClipWarpMarker);
   const removeClipWarpMarker = useDawStore((s) => s.removeClipWarpMarker);
+  const sculptMode = useDawStore((s) => s.sculptMode);
+  const abCompareOriginal = useDawStore((s) => s.abCompareOriginal);
+  const masterSculpt = useDawStore((s) =>
+    trackId === 'master' ? undefined : getTrackOwnSculpt(s.tracks.find((t) => t.id === 'master')),
+  );
+  const sectionEdits = useDawStore((s) => (trackId === 'master' ? s.sectionEdits : undefined));
+  const updateTrackSculpt = useDawStore((s) => s.updateTrackSculpt);
+  const updateClipSculpt = useDawStore((s) => s.updateClipSculpt);
+  const resetTrackSculpt = useDawStore((s) => s.resetTrackSculpt);
+  const pushHistory = useDawStore((s) => s.pushHistory);
 
   const safeDur = Math.max(totalDuration, 1);
 
@@ -252,8 +294,68 @@ export const StageWave: React.FC<StageWaveProps> = ({
     side: 'in' | 'out';
     label: string;
   } | null>(null);
+  const [activeSculptNodeId, setActiveSculptNodeId] = useState<string | null>(null);
+  const [activeSculptAnchorId, setActiveSculptAnchorId] = useState<string | null>(null);
+  const [heldSculptAnchor, setHeldSculptAnchor] = useState<{
+    clipId: string;
+    ratio: number;
+    peakY: number;
+  } | null>(null);
+  const [hoverSculptPeak, setHoverSculptPeak] = useState<{
+    clipId: string;
+    ratio: number;
+    peakY: number;
+    polarity: 'both' | 'upper' | 'lower';
+    overCircle: boolean;
+  } | null>(null);
   const brushStrokesRef = useRef<SpectralBrushStroke[]>([]);
   const lassoPointsRef = useRef<SpectralLassoPoint[]>([]);
+
+  const resolveClipOwnSculpt = useCallback(
+    (c: DAWClip): WaveSculptState => {
+      if (c.sculpt && !isIdentityWaveSculpt(c.sculpt)) return c.sculpt;
+      if (track?.sculpt && !isIdentityWaveSculpt(track.sculpt)) return track.sculpt;
+      return DEFAULT_WAVE_SCULPT;
+    },
+    [track?.sculpt],
+  );
+
+  const resolveClipEffectiveSculpt = useCallback(
+    (c: DAWClip): WaveSculptState | undefined => {
+      if (abCompareOriginal) return undefined;
+      const own =
+        c.sculpt && !isIdentityWaveSculpt(c.sculpt)
+          ? c.sculpt
+          : track?.sculpt && !isIdentityWaveSculpt(track.sculpt)
+            ? track.sculpt
+            : undefined;
+      if (trackId === 'master') {
+        let composed: WaveSculptState | undefined = own;
+        if (sectionEdits) {
+          for (const edit of sectionEdits) {
+            if (edit.sculpt && !isIdentityWaveSculpt(edit.sculpt)) {
+              composed = composeWaveSculpts(composed, edit.sculpt);
+            }
+          }
+        }
+        return composed && !isIdentityWaveSculpt(composed) ? composed : undefined;
+      }
+      const composed = composeWaveSculpts(masterSculpt, own);
+      return composed && !isIdentityWaveSculpt(composed) ? composed : undefined;
+    },
+    [abCompareOriginal, track?.sculpt, trackId, sectionEdits, masterSculpt],
+  );
+
+  const commitClipOrTrackSculpt = useCallback(
+    (targetClip: DAWClip, patch: Partial<WaveSculptState>) => {
+      if (stageClips.length > 1) {
+        updateClipSculpt(trackId, targetClip.id, patch);
+      } else {
+        updateTrackSculpt(trackId, patch);
+      }
+    },
+    [stageClips.length, trackId, updateClipSculpt, updateTrackSculpt],
+  );
 
   const effectiveRev = spectralRevision;
   const activeDraft =
@@ -536,6 +638,19 @@ export const StageWave: React.FC<StageWaveProps> = ({
       return [];
     }
     const out: MasterCompositeLayer[] = [];
+    const masterComposedSculpt = abCompareOriginal
+      ? undefined
+      : (() => {
+          let composed = getTrackOwnSculpt(track);
+          if (sectionEdits) {
+            for (const edit of sectionEdits) {
+              if (edit.sculpt && !isIdentityWaveSculpt(edit.sculpt)) {
+                composed = composeWaveSculpts(composed, edit.sculpt);
+              }
+            }
+          }
+          return composed && !isIdentityWaveSculpt(composed) ? composed : undefined;
+        })();
     for (const st of compositeTracks) {
       const primaryClip: DAWClip =
         st.clips[0] ?? {
@@ -550,15 +665,23 @@ export const StageWave: React.FC<StageWaveProps> = ({
       const pyr = pyramidsByKey[key] ?? getWavePyramid(key) ?? null;
       if (!pyr) continue;
       const resolvedCol = tokenColor(resolveLaneToken(st.stemType || st.name || st.type));
+      const stemOwnSculpt =
+        primaryClip.sculpt && !isIdentityWaveSculpt(primaryClip.sculpt)
+          ? primaryClip.sculpt
+          : getTrackOwnSculpt(st);
+      const layerSculpt = abCompareOriginal
+        ? undefined
+        : composeWaveSculpts(masterComposedSculpt, stemOwnSculpt);
       out.push({
         track: st,
         clip: primaryClip,
         pyramid: pyr,
         color: resolvedCol.startsWith('#') ? resolvedCol : st.color || resolvedCol,
+        sculpt: layerSculpt && !isIdentityWaveSculpt(layerSculpt) ? layerSculpt : undefined,
       });
     }
     return out;
-  }, [trackId, spectralMode, compositeTracks, safeDur, effectiveRev, pyramidsByKey]);
+  }, [trackId, spectralMode, compositeTracks, safeDur, effectiveRev, pyramidsByKey, abCompareOriginal, track, sectionEdits]);
 
   const hasCompositeWave = useMemo(
     () => compositeLayers.some((layer) => !(layer.track.mixer?.muted ?? layer.track.muted)),
@@ -575,16 +698,17 @@ export const StageWave: React.FC<StageWaveProps> = ({
       const key = clipCacheKey(trackId, c, stereoSplit, effectiveRev);
       const pyr = pyramidsByKey[key] ?? getWavePyramid(key) ?? null;
       if (!pyr) continue;
-      out.push({ clip: c, pyramid: pyr });
+      out.push({ clip: c, pyramid: pyr, sculpt: resolveClipEffectiveSculpt(c) });
     }
     return out;
-  }, [trackId, spectralMode, masterMuted, stageClips, stereoSplit, effectiveRev, pyramidsByKey]);
+  }, [trackId, spectralMode, masterMuted, stageClips, stereoSplit, effectiveRev, pyramidsByKey, resolveClipEffectiveSculpt]);
 
   const singleFullClip = useMemo(() => {
     if (stageClips.length !== 1) return null;
     const only = stageClips[0];
     if (
       only.startTime <= 0.02 &&
+      Math.abs(only.offset || 0) <= 0.01 &&
       Math.abs(only.duration - safeDur) <= 0.2 &&
       Math.abs(only.gainDb ?? 0) < 0.05 &&
       !only.muted &&
@@ -627,7 +751,16 @@ export const StageWave: React.FC<StageWaveProps> = ({
         const startFrac = Math.max(0, Math.min(1, viewStart / pyrDur));
         const endFrac = Math.max(startFrac + 0.0001, Math.min(1, viewEnd / pyrDur));
         const visFrac = endFrac - startFrac;
-        const lod = selectWaveLod(pyr, cssW, visFrac);
+        const rawLod = selectWaveLod(pyr, cssW, visFrac);
+        const effSculpt = resolveClipEffectiveSculpt(singleFullClip);
+        const { startFrac: clipStartFrac, endFrac: clipEndFrac } = computeClipWindowFracs(
+          singleFullClip,
+          pyrDur,
+        );
+        const lod =
+          effSculpt && !isIdentityWaveSculpt(effSculpt)
+            ? sculptWaveLod(rawLod, effSculpt, [clipStartFrac, clipEndFrac])
+            : rawLod;
         const spec = pyr.spectrogram ?? getSpectrogram(specKey) ?? getSpectrogram(pyr.id) ?? null;
         if (spec && !pyr.spectrogram) {
           pyr.spectrogram = spec;
@@ -781,6 +914,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
           }
         }
       }
+      const effSculpt = resolveClipEffectiveSculpt(c);
       drawPositionedClip({
         ctx,
         clip: c,
@@ -800,7 +934,128 @@ export const StageWave: React.FC<StageWaveProps> = ({
         activeMarkerId: activeWarpMarkerId,
         activeFadeSide: activeFadeDrag?.clipId === c.id ? activeFadeDrag.side : null,
         activeGainEnvIndex: activeGainEnv?.clipId === c.id ? activeGainEnv.index : null,
+        sculpt: effSculpt,
       });
+
+      // Subtle non-destructive Wave-Sculpt overlay (ghost envelope, macro curve, peak hover reticle)
+      if (spectralMode === 'wave' && !showAutomation && cssH >= 28) {
+        const cStart = Math.max(0, c.startTime || 0);
+        const cDur = Math.max(0.01, c.duration || 0.01);
+        const cEnd = cStart + cDur;
+        if (cEnd > viewStart && cStart < viewEnd) {
+          const clipX0 = ((cStart - viewStart) / span) * cssW;
+          const clipW = Math.max(1, (cDur / span) * cssW);
+          const visX0 = Math.max(0, clipX0);
+          const visX1 = Math.min(cssW, clipX0 + clipW);
+          const visW = Math.max(1, visX1 - visX0);
+          const hasEffSculpt = Boolean(effSculpt && !isIdentityWaveSculpt(effSculpt));
+          const ownSculpt = resolveClipOwnSculpt(c);
+          const hasOwnSculpt = !abCompareOriginal && !isIdentityWaveSculpt(ownSculpt);
+          const showCurveOverlay =
+            sculptMode === 'curve' &&
+            (stageTool === 'sculpt' ||
+              activeSculptNodeId !== null ||
+              (hasOwnSculpt &&
+                ownSculpt.nodes?.some(
+                  (n) => Math.abs(n.gainDb) > 0.05 || Math.abs(n.warpOffset) > 0.002,
+                )));
+          const showGranularOverlay =
+            sculptMode === 'granular' &&
+            (stageTool === 'sculpt' ||
+              activeSculptAnchorId !== null ||
+              heldSculptAnchor?.clipId === c.id ||
+              hoverSculptPeak?.clipId === c.id ||
+              hasOwnSculpt);
+
+          if (hasEffSculpt || showCurveOverlay || showGranularOverlay) {
+            const wColors = waveColors();
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(visX0, 0, visW, cssH);
+            ctx.clip();
+            ctx.translate(clipX0, 0);
+
+            // Faint dashed ghost outline of unsculpted original waveform
+            if (hasEffSculpt && pyr) {
+              const pyrDur = pyr.duration > 0 ? pyr.duration : cDur;
+              const { startFrac: sFrac, endFrac: eFrac } = computeClipWindowFracs(c, pyrDur);
+              const rawLod = selectWaveLod(pyr, Math.min(clipW, 512), eFrac - sFrac);
+              const binStart = Math.max(0, Math.floor(sFrac * rawLod.bins));
+              const binEnd = Math.max(binStart + 1, Math.min(rawLod.bins, Math.ceil(eFrac * rawLod.bins)));
+              const count = Math.min(256, Math.max(2, binEnd - binStart));
+              const ghostPeaks = new Float32Array(count);
+              const step = (binEnd - binStart) / count;
+              for (let i = 0; i < count; i++) {
+                const idx = Math.min(rawLod.bins - 1, Math.floor(binStart + i * step));
+                const pkL = Math.max(Math.abs(rawLod.maxsL[idx] || 0), Math.abs(rawLod.minsL[idx] || 0));
+                const pkR = rawLod.maxsR && rawLod.minsR
+                  ? Math.max(Math.abs(rawLod.maxsR[idx] || 0), Math.abs(rawLod.minsR[idx] || 0))
+                  : pkL;
+                ghostPeaks[i] = Math.max(pkL, pkR);
+              }
+              drawGhostEnvelope(
+                ctx,
+                ghostPeaks,
+                clipW / Math.max(1, count - 1),
+                cssH * 0.5,
+                cssH * 0.45,
+                wColors,
+              );
+            }
+
+            if (showCurveOverlay) {
+              drawSculptCurve(
+                ctx,
+                abCompareOriginal ? DEFAULT_WAVE_SCULPT : ownSculpt,
+                hasOwnSculpt,
+                activeSculptNodeId,
+                clipW,
+                cssH * 0.5,
+                cssH,
+                wColors,
+              );
+            }
+
+            if (showGranularOverlay) {
+              const anchors = abCompareOriginal ? [] : (ownSculpt.anchors ?? []);
+              for (const anchor of anchors) {
+                const ax = anchor.position * clipW;
+                const isAct = anchor.id === activeSculptAnchorId;
+                const ay = resolveAnchorCanvasY(anchor, cssH);
+                ctx.beginPath();
+                ctx.arc(ax, ay, isAct ? 5 : 3.5, 0, Math.PI * 2);
+                ctx.fillStyle = isAct ? wColors.nodeActive : wColors.curveActive;
+                ctx.fill();
+                ctx.lineWidth = 1.25;
+                ctx.strokeStyle = wColors.waveStroke;
+                ctx.stroke();
+              }
+              if (heldSculptAnchor && heldSculptAnchor.clipId === c.id) {
+                const hx = heldSculptAnchor.ratio * clipW;
+                const hy = Math.max(5, Math.min(cssH - 5, heldSculptAnchor.peakY));
+                ctx.beginPath();
+                ctx.arc(hx, hy, 8, 0, Math.PI * 2);
+                ctx.strokeStyle = wColors.nodeActive;
+                ctx.lineWidth = 1.75;
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(hx, hy, 4.5, 0, Math.PI * 2);
+                ctx.fillStyle = wColors.nodeActive;
+                ctx.fill();
+              } else if (hoverSculptPeak && hoverSculptPeak.clipId === c.id) {
+                drawHoverRing(
+                  ctx,
+                  { ratio: hoverSculptPeak.ratio, peakY: hoverSculptPeak.peakY },
+                  clipW,
+                  wColors,
+                );
+              }
+            }
+
+            ctx.restore();
+          }
+        }
+      }
     }
 
     if (stageClips.length > 1) {
@@ -870,6 +1125,14 @@ export const StageWave: React.FC<StageWaveProps> = ({
     hoveredClipId,
     slipPreview,
     activeFadeDrag,
+    activeSculptNodeId,
+    activeSculptAnchorId,
+    heldSculptAnchor,
+    hoverSculptPeak,
+    sculptMode,
+    abCompareOriginal,
+    resolveClipOwnSculpt,
+    resolveClipEffectiveSculpt,
     hasCompositeWave,
     compositeLayers,
     masterBaseLayers,
@@ -923,6 +1186,57 @@ export const StageWave: React.FC<StageWaveProps> = ({
         markerId: string;
         sourceSec: number;
         rect: DOMRect;
+        historyPushed: boolean;
+      }
+    | {
+        kind: 'sculptNode';
+        pointerId: number;
+        clip: DAWClip;
+        nodeId: string;
+        startX: number;
+        startY: number;
+        initialGainDb: number;
+        initialWarpOffset: number;
+        rect: DOMRect;
+        moved: boolean;
+        historyPushed: boolean;
+      }
+    | {
+        kind: 'sculptAnchor';
+        pointerId: number;
+        clip: DAWClip;
+        anchorId: string;
+        anchorsSnapshot: GranularPeakAnchor[];
+        pendingAnchor?: GranularPeakAnchor;
+        isNewAnchor: boolean;
+        grabSide: number;
+        startX: number;
+        startY: number;
+        initialGainDb: number;
+        initialTimeShift: number;
+        initialBend: number;
+        initialSmash: number;
+        initialSmooth: number;
+        initialSharpen: number;
+        rect: DOMRect;
+        moved: boolean;
+        historyPushed: boolean;
+      }
+    | {
+        kind: 'selectOrSculpt';
+        pointerId: number;
+        clip: DAWClip;
+        clipRatio: number;
+        localY: number;
+        originSec: number;
+        rawOriginSec: number;
+        startX: number;
+        startY: number;
+        isTouch: boolean;
+        shiftKey: boolean;
+        rect: DOMRect;
+        moved: boolean;
+        held: boolean;
       }
     | {
         kind: 'select';
@@ -1122,6 +1436,263 @@ export const StageWave: React.FC<StageWaveProps> = ({
       return null;
     },
     [stageClips, viewStart, viewEnd],
+  );
+
+  const sampleClipEnvelopeAt = useCallback(
+    (targetClip: DAWClip, clipRatio: number, heightPx: number) => {
+      const cDur = Math.max(0.01, targetClip.duration || 0.01);
+      const key = clipCacheKey(trackId, targetClip, stereoSplit, effectiveRev);
+      const pyr = pyramidsByKey[key] ?? getWavePyramid(key) ?? null;
+      const midY = heightPx * 0.5;
+      const ampH = Math.max(4, heightPx * 0.45);
+      if (!pyr) {
+        return {
+          peakMag: 0,
+          snappedRatio: clipRatio,
+          topY: midY,
+          bottomY: midY,
+          upperPeakY: midY - ampH * 0.25,
+          lowerPeakY: midY + ampH * 0.25,
+        };
+      }
+      const pyrDur = pyr.duration > 0 ? pyr.duration : cDur;
+      const { startFrac: sFrac, endFrac: eFrac } = computeClipWindowFracs(targetClip, pyrDur);
+      const rawLod = selectWaveLod(pyr, 512, eFrac - sFrac);
+      const effSculpt = resolveClipEffectiveSculpt(targetClip);
+      const lod =
+        effSculpt && !isIdentityWaveSculpt(effSculpt)
+          ? sculptWaveLod(rawLod, effSculpt, [sFrac, eFrac])
+          : rawLod;
+      const binStart = Math.max(0, Math.floor(sFrac * lod.bins));
+      const binEnd = Math.max(binStart + 1, Math.min(lod.bins, Math.ceil(eFrac * lod.bins)));
+      const spanBins = Math.max(1, binEnd - binStart);
+      const centerIdx = Math.max(
+        binStart,
+        Math.min(binEnd - 1, binStart + Math.floor(clipRatio * spanBins)),
+      );
+      let bestIdx = centerIdx;
+      let bestMag = -1;
+      for (let i = Math.max(binStart, centerIdx - 2); i <= Math.min(binEnd - 1, centerIdx + 2); i++) {
+        const mag = Math.max(Math.abs(lod.maxsL[i] || 0), Math.abs(lod.minsL[i] || 0));
+        if (mag > bestMag) {
+          bestMag = mag;
+          bestIdx = i;
+        }
+      }
+      const maxVal = Math.max(
+        Math.abs(lod.maxsL[bestIdx] || 0),
+        lod.maxsR ? Math.abs(lod.maxsR[bestIdx] || 0) : 0,
+      );
+      const minVal = Math.max(
+        Math.abs(lod.minsL[bestIdx] || 0),
+        lod.minsR ? Math.abs(lod.minsR[bestIdx] || 0) : 0,
+      );
+      const peakMag = Math.max(maxVal, minVal);
+      const snappedRatio = Math.max(0.002, Math.min(0.998, (bestIdx - binStart + 0.5) / spanBins));
+      const upperPeakY = Math.max(4, midY - maxVal * ampH);
+      const lowerPeakY = Math.min(heightPx - 4, midY + minVal * ampH);
+      return {
+        peakMag,
+        snappedRatio,
+        topY: upperPeakY,
+        bottomY: lowerPeakY,
+        upperPeakY,
+        lowerPeakY,
+      };
+    },
+    [trackId, stereoSplit, effectiveRev, pyramidsByKey, resolveClipEffectiveSculpt],
+  );
+
+  const buildSculptDrag = useCallback(
+    (
+      pointerId: number,
+      targetClip: DAWClip,
+      clipRatio: number,
+      localY: number,
+      startX: number,
+      startY: number,
+      rect: DOMRect,
+      shiftKey: boolean,
+      requireExisting = false,
+      isTouch = false,
+      forcedPosition?: number,
+    ):
+      | {
+          kind: 'sculptNode';
+          pointerId: number;
+          clip: DAWClip;
+          nodeId: string;
+          startX: number;
+          startY: number;
+          initialGainDb: number;
+          initialWarpOffset: number;
+          rect: DOMRect;
+          moved: boolean;
+          historyPushed: boolean;
+        }
+      | {
+          kind: 'sculptAnchor';
+          pointerId: number;
+          clip: DAWClip;
+          anchorId: string;
+          anchorsSnapshot: GranularPeakAnchor[];
+          pendingAnchor?: GranularPeakAnchor;
+          isNewAnchor: boolean;
+          grabSide: number;
+          startX: number;
+          startY: number;
+          initialGainDb: number;
+          initialTimeShift: number;
+          initialBend: number;
+          initialSmash: number;
+          initialSmooth: number;
+          initialSharpen: number;
+          rect: DOMRect;
+          moved: boolean;
+          historyPushed: boolean;
+        }
+      | null => {
+      const ownSculpt = resolveClipOwnSculpt(targetClip);
+      const spanSec = Math.max(0.001, viewEnd - viewStart);
+      const clipPxW = Math.max(1, ((targetClip.duration || 0.01) / spanSec) * rect.width);
+
+      if (sculptMode === 'curve') {
+        const nodes = ownSculpt.nodes?.length ? ownSculpt.nodes : DEFAULT_WAVE_SCULPT.nodes;
+        const resolved = resolveCurveNodePositions(nodes);
+        const nodeHitPx = isTouch ? 18 : 12;
+        let nearest = resolved[0]?.node;
+        let bestDist = Infinity;
+        for (const { node, x: effPos } of resolved) {
+          const dxPx = Math.abs((effPos - clipRatio) * clipPxW);
+          if (requireExisting) {
+            const ny = resolveCurveNodeCanvasY(node.gainDb, rect.height);
+            const dyPx = Math.abs(localY - ny);
+            if (dxPx > nodeHitPx || dyPx > nodeHitPx) continue;
+            const d2 = Math.hypot(dxPx, dyPx);
+            if (d2 < bestDist) {
+              bestDist = d2;
+              nearest = node;
+            }
+          } else if (dxPx < bestDist) {
+            bestDist = dxPx;
+            nearest = node;
+          }
+        }
+        if (!nearest || (requireExisting && (isIdentityWaveSculpt(ownSculpt) || !Number.isFinite(bestDist)))) {
+          return null;
+        }
+        return {
+          kind: 'sculptNode',
+          pointerId,
+          clip: targetClip,
+          nodeId: nearest.id,
+          startX,
+          startY,
+          initialGainDb: nearest.gainDb,
+          initialWarpOffset: nearest.warpOffset,
+          rect,
+          moved: false,
+          historyPushed: false,
+        };
+      }
+
+      const anchors = [...(ownSculpt.anchors ?? [])];
+      let hitAnchor: GranularPeakAnchor | null = null;
+      if (requireExisting) {
+        // Strict 2D hit-test around rendered existing anchor circles so space above/below stays free for region selection
+        const hitPx = isTouch ? 18 : 12;
+        let bestDist = Infinity;
+        for (const a of anchors) {
+          const dxPx = Math.abs((a.position - clipRatio) * clipPxW);
+          const ay = resolveAnchorCanvasY(a, rect.height);
+          const dyPx = Math.abs(localY - ay);
+          if (dxPx <= hitPx && dyPx <= hitPx) {
+            const d2 = Math.hypot(dxPx, dyPx);
+            if (d2 < bestDist) {
+              bestDist = d2;
+              hitAnchor = a;
+            }
+          }
+        }
+        if (!hitAnchor) return null;
+      } else {
+        const hitTolRatio = Math.max(0.009, (isTouch ? 20 : 14) / clipPxW);
+        let bestDist = hitTolRatio;
+        for (const a of anchors) {
+          const d = Math.abs(a.position - clipRatio);
+          if (d <= bestDist) {
+            bestDist = d;
+            hitAnchor = a;
+          }
+        }
+      }
+
+      const grabSide = localY < rect.height * 0.5 ? 1 : -1;
+      if (hitAnchor) {
+        return {
+          kind: 'sculptAnchor',
+          pointerId,
+          clip: targetClip,
+          anchorId: hitAnchor.id,
+          anchorsSnapshot: anchors,
+          isNewAnchor: false,
+          grabSide,
+          startX,
+          startY,
+          initialGainDb: hitAnchor.gainDb ?? 0,
+          initialTimeShift: hitAnchor.timeShift ?? 0,
+          initialBend: hitAnchor.bend ?? 0,
+          initialSmash: hitAnchor.smash ?? 0,
+          initialSmooth: hitAnchor.smooth ?? 0,
+          initialSharpen: hitAnchor.sharpen ?? 0,
+          rect,
+          moved: false,
+          historyPushed: false,
+        };
+      }
+
+      const env = sampleClipEnvelopeAt(targetClip, clipRatio, rect.height);
+      const polarity: 'both' | 'upper' | 'lower' =
+        trackId === 'master' || shiftKey ? 'both' : localY < rect.height * 0.5 ? 'upper' : 'lower';
+      const defaultRadius = Math.max(
+        GESTURE_CONFIG.newAnchorMinRadius,
+        Math.min(GESTURE_CONFIG.newAnchorMaxRadius, 14 / Math.max(80, clipPxW)),
+      );
+      const pendingAnchor: GranularPeakAnchor = {
+        id: `pk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        position: forcedPosition !== undefined ? forcedPosition : env.snappedRatio,
+        radius: defaultRadius,
+        gainDb: 0,
+        timeShift: 0,
+        bend: 0,
+        smash: 0,
+        smooth: 0,
+        sharpen: 0,
+        polarity,
+      };
+      return {
+        kind: 'sculptAnchor',
+        pointerId,
+        clip: targetClip,
+        anchorId: pendingAnchor.id,
+        anchorsSnapshot: anchors,
+        pendingAnchor,
+        isNewAnchor: true,
+        grabSide,
+        startX,
+        startY,
+        initialGainDb: 0,
+        initialTimeShift: 0,
+        initialBend: 0,
+        initialSmash: 0,
+        initialSmooth: 0,
+        initialSharpen: 0,
+        rect,
+        moved: false,
+        historyPushed: false,
+      };
+    },
+    [resolveClipOwnSculpt, viewStart, viewEnd, sculptMode, sampleClipEnvelopeAt, trackId],
   );
 
   const selectTrack = useCallback(() => {
@@ -1469,6 +2040,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
           markerId: hitPin.marker.id,
           sourceSec: hitPin.marker.sourceSec,
           rect,
+          historyPushed: false,
         };
         safeSetCapture(canvas, pointerId);
         attachWindowDrag();
@@ -1476,8 +2048,8 @@ export const StageWave: React.FC<StageWaveProps> = ({
       }
     }
 
-    // 5. Slip Tool or Alt+Drag Slip Clip Content
-    if (stageTool === 'slip' || e.altKey) {
+    // 5. Slip Tool or Alt+Drag Slip Clip Content (Alt+Drag in Sculpt mode is Smash!)
+    if (stageTool === 'slip' || (stageTool !== 'sculpt' && e.altKey)) {
       const clickSec = clientToSec(e.clientX, rect, false);
       const hitClip = findClipAtTime(stageClips, clickSec);
       if (hitClip) {
@@ -1549,9 +2121,137 @@ export const StageWave: React.FC<StageWaveProps> = ({
       }
     }
 
-    // 7. Smart Click+Hold / Drag-to-Select Region & Quick Click-to-Seek
+    // 6b. Dedicated Instant Wave-Sculpt Mode (`stageTool === 'sculpt'`)
+    if (stageTool === 'sculpt') {
+      const clickSec = clientToSec(e.clientX, rect, false);
+      const hitClip = findClipAtTime(stageClips, clickSec) ?? stageClips[0];
+      if (hitClip) {
+        const cDur = Math.max(0.01, hitClip.duration || 0.01);
+        const clipRatio = Math.max(0, Math.min(1, (clickSec - (hitClip.startTime || 0)) / cDur));
+        const localY = e.clientY - rect.top;
+        const sculptDrag = buildSculptDrag(
+          pointerId,
+          hitClip,
+          clipRatio,
+          localY,
+          e.clientX,
+          e.clientY,
+          rect,
+          e.shiftKey,
+          false,
+        );
+        if (sculptDrag) {
+          dragRef.current = sculptDrag;
+          if (sculptDrag.kind === 'sculptNode') setActiveSculptNodeId(sculptDrag.nodeId);
+          else setActiveSculptAnchorId(sculptDrag.anchorId);
+          safeSetCapture(canvas, pointerId);
+          attachWindowDrag();
+          return;
+        }
+      }
+    }
+
+    // 7. Smart Instant Wave-Sculpt + Click+Hold / Drag-to-Select Region & Quick Click-to-Seek
     const rawOriginSec = clientToSec(e.clientX, rect, false);
     const originSec = snapToGrid ? clientToSec(e.clientX, rect, true) : rawOriginSec;
+    const isTouchPointer = e.pointerType === 'touch' || isCoarse;
+
+    if (stageTool === 'select') {
+      const hitClip = findClipAtTime(stageClips, rawOriginSec);
+      if (hitClip) {
+        const cStart = hitClip.startTime || 0;
+        const cDur = Math.max(0.01, hitClip.duration || 0.01);
+        const clipRatio = Math.max(0, Math.min(1, (rawOriginSec - cStart) / cDur));
+        const localY = e.clientY - rect.top;
+
+        // 7a. Existing placed sculpt anchor or macro node hit (strict 2D) -> immediate direct sculpt/warp drag
+        const existingHit = buildSculptDrag(
+          pointerId,
+          hitClip,
+          clipRatio,
+          localY,
+          e.clientX,
+          e.clientY,
+          rect,
+          e.shiftKey,
+          true,
+          isTouchPointer,
+        );
+        if (existingHit) {
+          dragRef.current = existingHit;
+          if (existingHit.kind === 'sculptNode') setActiveSculptNodeId(existingHit.nodeId);
+          else setActiveSculptAnchorId(existingHit.anchorId);
+          safeSetCapture(canvas, pointerId);
+          attachWindowDrag();
+          return;
+        }
+
+        // 7b. Smart-Touch inside waveform body (matches wave/gestures.ts):
+        //   - Immediate horizontal drag before 150ms (|dx| >= |dy| * 0.85) -> creates area-selector
+        //   - Hold (>= 150ms) on EITHER Desktop or Mobile -> locks into wave-sculpt (drag ANY direction to warp/sculpt)
+        //   - Immediate vertical pull before 150ms (|dy| > |dx| / 0.85) -> instantly sculpts peak
+        const env = sampleClipEnvelopeAt(hitClip, clipRatio, rect.height);
+        const pad = isTouchPointer ? 14 : 9;
+        const inWaveBody =
+          env.peakMag > 0.02 && localY >= env.topY - pad && localY <= env.bottomY + pad;
+        if (inWaveBody) {
+          dragRef.current = {
+            kind: 'selectOrSculpt',
+            pointerId,
+            clip: hitClip,
+            clipRatio,
+            localY,
+            originSec,
+            rawOriginSec,
+            startX: e.clientX,
+            startY: e.clientY,
+            isTouch: isTouchPointer,
+            shiftKey: e.shiftKey,
+            rect,
+            moved: false,
+            held: false,
+          };
+          safeSetCapture(canvas, pointerId);
+          attachWindowDrag();
+          holdTimerRef.current = setTimeout(() => {
+            const cur = dragRef.current;
+            if (!cur || cur.kind !== 'selectOrSculpt' || cur.pointerId !== pointerId || cur.moved) {
+              return;
+            }
+            const promoted = buildSculptDrag(
+              pointerId,
+              cur.clip,
+              cur.clipRatio,
+              cur.localY,
+              cur.startX,
+              cur.startY,
+              cur.rect,
+              cur.shiftKey,
+              false,
+              cur.isTouch,
+            );
+            if (promoted) {
+              dragRef.current = promoted;
+              if (promoted.kind === 'sculptNode') {
+                setActiveSculptNodeId(promoted.nodeId);
+              } else {
+                setActiveSculptAnchorId(promoted.anchorId);
+                const holdEnv = sampleClipEnvelopeAt(cur.clip, cur.clipRatio, cur.rect.height);
+                const holdPeakY =
+                  cur.localY < cur.rect.height * 0.5 ? holdEnv.upperPeakY : holdEnv.lowerPeakY;
+                setHeldSculptAnchor({
+                  clipId: cur.clip.id,
+                  ratio: promoted.pendingAnchor?.position ?? holdEnv.snappedRatio,
+                  peakY: holdPeakY,
+                });
+              }
+            }
+          }, GESTURE_CONFIG.holdDelayMs);
+          return;
+        }
+      }
+    }
+
     dragRef.current = {
       kind: 'select',
       pointerId,
@@ -1584,14 +2284,185 @@ export const StageWave: React.FC<StageWaveProps> = ({
   };
 
   const processDragMove = (
-    e: { clientX: number; clientY: number; pointerId?: number; pointerType?: string },
+    e: {
+      clientX: number;
+      clientY: number;
+      pointerId?: number;
+      pointerType?: string;
+      altKey?: boolean;
+      shiftKey?: boolean;
+    },
     nativeEvent?: Event,
   ) => {
-    const active = dragRef.current;
+    let active = dragRef.current;
     if (!active || (e.pointerId ?? 0) !== active.pointerId) return;
     if (nativeEvent) {
       if (handledPointerEventsRef.current.has(nativeEvent)) return;
       handledPointerEventsRef.current.add(nativeEvent);
+    }
+
+    if (active.kind === 'selectOrSculpt') {
+      const dx = e.clientX - active.startX;
+      const dy = e.clientY - active.startY;
+      const adx = Math.abs(dx);
+      const ady = Math.abs(dy);
+      const thresh = active.isTouch ? GESTURE_CONFIG.touchMoveThresholdPx : GESTURE_CONFIG.tapMaxMovePx;
+      if (Math.hypot(dx, dy) < thresh) return;
+      clearHoldTimer();
+      const wantsAreaSelect = adx >= ady * 0.85;
+      if (!wantsAreaSelect) {
+        const promoted = buildSculptDrag(
+          active.pointerId,
+          active.clip,
+          active.clipRatio,
+          active.localY,
+          active.startX,
+          active.startY,
+          active.rect,
+          active.shiftKey || Boolean(e.shiftKey),
+          false,
+          active.isTouch,
+        );
+        if (promoted) {
+          dragRef.current = promoted;
+          active = promoted;
+          if (promoted.kind === 'sculptNode') setActiveSculptNodeId(promoted.nodeId);
+          else setActiveSculptAnchorId(promoted.anchorId);
+        }
+      } else {
+        setHeldSculptAnchor(null);
+        const selectDrag = {
+          kind: 'select' as const,
+          pointerId: active.pointerId,
+          originSec: active.originSec,
+          rawOriginSec: active.rawOriginSec,
+          startX: active.startX,
+          rect: active.rect,
+          moved: true,
+          held: false,
+        };
+        dragRef.current = selectDrag;
+        active = selectDrag;
+      }
+    }
+
+    if (active.kind === 'sculptNode') {
+      const dx = e.clientX - active.startX;
+      const dy = e.clientY - active.startY;
+      if (!active.moved && Math.hypot(dx, dy) >= 3) {
+        active.moved = true;
+      }
+      if (!active.moved) return;
+      if (!active.historyPushed) {
+        active.historyPushed = true;
+        beginHistoryGesture();
+        pushHistory();
+      }
+      const spanSec = Math.max(0.001, viewEnd - viewStart);
+      const clipPxW = Math.max(40, ((active.clip.duration || 0.01) / spanSec) * active.rect.width);
+      const normDy = -dy / Math.max(18, active.rect.height * 0.36);
+      const normDx = dx / clipPxW;
+      const nextGainDb = Math.max(
+        GESTURE_CONFIG.gainMinDb,
+        Math.min(
+          GESTURE_CONFIG.curveGainMaxDb,
+          Number((active.initialGainDb + normDy * 14).toFixed(1)),
+        ),
+      );
+      const nextWarp = Math.max(
+        -GESTURE_CONFIG.warpBound,
+        Math.min(
+          GESTURE_CONFIG.warpBound,
+          Number((active.initialWarpOffset + normDx / CURVE_WARP_FACTOR).toFixed(3)),
+        ),
+      );
+      const baseSculpt = resolveClipOwnSculpt(active.clip);
+      const baseNodes = baseSculpt.nodes?.length ? baseSculpt.nodes : DEFAULT_WAVE_SCULPT.nodes;
+      const nextNodes = baseNodes.map((n) =>
+        n.id === active.nodeId ? { ...n, gainDb: nextGainDb, warpOffset: nextWarp } : n,
+      );
+      commitClipOrTrackSculpt(active.clip, { mode: 'curve', nodes: nextNodes });
+      return;
+    }
+
+    if (active.kind === 'sculptAnchor') {
+      const dx = e.clientX - active.startX;
+      const dy = e.clientY - active.startY;
+      if (!active.moved) {
+        if (Math.hypot(dx, dy) < 3) return;
+        active.moved = true;
+        setHeldSculptAnchor(null);
+        if (active.isNewAnchor && active.pendingAnchor) {
+          let snap = [...active.anchorsSnapshot];
+          if (snap.length >= GESTURE_CONFIG.maxAnchors) {
+            snap = snap.slice(snap.length - (GESTURE_CONFIG.maxAnchors - 1));
+          }
+          snap.push(active.pendingAnchor);
+          active.anchorsSnapshot = snap;
+          active.isNewAnchor = false;
+        }
+      }
+      if (!active.historyPushed) {
+        active.historyPushed = true;
+        beginHistoryGesture();
+        pushHistory();
+      }
+      const spanSec = Math.max(0.001, viewEnd - viewStart);
+      const clipPxW = Math.max(40, ((active.clip.duration || 0.01) / spanSec) * active.rect.width);
+      const normDy = -dy / Math.max(18, active.rect.height * 0.36);
+      const polarityMode = trackId === 'master' ? 'both' : 'lobe';
+      const nextAnchors = active.anchorsSnapshot.map((anchor) => {
+        if (anchor.id !== active.anchorId) return anchor;
+        const verticalSign =
+          polarityMode === 'lobe' ? (anchor.polarity === 'lower' ? -1 : 1) : active.grabSide;
+        const signedVertical = normDy * verticalSign;
+        const anchorPxSpan = Math.max(
+          22,
+          (anchor.radius || GESTURE_CONFIG.defaultAnchorRadius) * clipPxW * 2.5,
+        );
+        const localNormDx = dx / anchorPxSpan;
+        const nextGainDb = Math.max(
+          GESTURE_CONFIG.gainMinDb,
+          Math.min(
+            GESTURE_CONFIG.gainMaxDb,
+            Number((active.initialGainDb + signedVertical * 16).toFixed(1)),
+          ),
+        );
+        const nextTimeShift = Math.max(
+          -0.65,
+          Math.min(0.65, Number((active.initialTimeShift + localNormDx * 0.48).toFixed(3))),
+        );
+        const nextBend = Math.max(
+          -1,
+          Math.min(
+            1,
+            Number((active.initialBend + localNormDx * GESTURE_CONFIG.bendFactor).toFixed(2)),
+          ),
+        );
+        const nextSharpen =
+          signedVertical > 0
+            ? Math.max(0, Math.min(1, Number((active.initialSharpen + signedVertical * 0.65).toFixed(2))))
+            : Math.max(0, Number((active.initialSharpen * Math.max(0, 1 + signedVertical * 0.6)).toFixed(2)));
+        const nextSmooth =
+          signedVertical < 0
+            ? Math.max(0, Math.min(1, Number((active.initialSmooth + Math.abs(signedVertical) * 0.65).toFixed(2))))
+            : Math.max(0, Number((active.initialSmooth * Math.max(0, 1 - signedVertical * 0.6)).toFixed(2)));
+        const nextSmash = e.altKey
+          ? Math.max(0, Math.min(1, Number((active.initialSmash + Math.abs(normDy) * 0.9).toFixed(2))))
+          : active.initialSmash;
+        return {
+          ...anchor,
+          gainDb: nextGainDb,
+          timeShift: nextTimeShift,
+          bend: nextBend,
+          sharpen: nextSharpen,
+          smooth: nextSmooth,
+          smash: nextSmash,
+        };
+      });
+      active.anchorsSnapshot = nextAnchors;
+      commitClipOrTrackSculpt(active.clip, { mode: 'granular', anchors: nextAnchors });
+      return;
     }
 
     if (active.kind === 'auto') {
@@ -1713,6 +2584,10 @@ export const StageWave: React.FC<StageWaveProps> = ({
     }
 
     if (active.kind === 'warpPin') {
+      if (!active.historyPushed) {
+        active.historyPushed = true;
+        beginHistoryGesture();
+      }
       const targetSec = clientToSec(e.clientX, active.rect, snapToGrid);
       const clampedTimeline = Math.max(
         active.clip.startTime + 0.02,
@@ -1805,6 +2680,9 @@ export const StageWave: React.FC<StageWaveProps> = ({
 
     if (active.kind === 'warpPin') {
       setActiveWarpMarkerId(null);
+      if (active.historyPushed) {
+        endHistoryGesture('local:warp');
+      }
       const latestClip = useDawStore
         .getState()
         .tracks.find((t) => t.id === trackId)
@@ -1813,6 +2691,58 @@ export const StageWave: React.FC<StageWaveProps> = ({
         dspHost.setClipWarpMarkers(trackId, latestClip.id, latestClip.warpMarkers);
       }
       suppressTrailingClick();
+      return;
+    }
+
+    if (active.kind === 'sculptNode') {
+      setActiveSculptNodeId(null);
+      if (active.historyPushed) {
+        endHistoryGesture('local:sculpt');
+      }
+      suppressTrailingClick();
+      if (!active.moved) {
+        selectTrack();
+        const targetSec = clientToSec(e.clientX, active.rect, false);
+        if (onSeek) onSeek(targetSec);
+        else {
+          dawEngine.seek(targetSec);
+          setPlayhead(targetSec, true);
+        }
+      }
+      return;
+    }
+
+    if (active.kind === 'sculptAnchor') {
+      setActiveSculptAnchorId(null);
+      setHeldSculptAnchor(null);
+      if (active.historyPushed) {
+        endHistoryGesture('local:sculpt');
+      }
+      suppressTrailingClick();
+      if (!active.moved) {
+        selectTrack();
+        const targetSec = clientToSec(e.clientX, active.rect, false);
+        if (onSeek) onSeek(targetSec);
+        else {
+          dawEngine.seek(targetSec);
+          setPlayhead(targetSec, true);
+        }
+      }
+      return;
+    }
+
+    if (active.kind === 'selectOrSculpt') {
+      setHeldSculptAnchor(null);
+      suppressTrailingClick();
+      if (!active.moved && !active.held) {
+        selectTrack();
+        const targetSec = clientToSec(e.clientX, active.rect, false);
+        if (onSeek) onSeek(targetSec);
+        else {
+          dawEngine.seek(targetSec);
+          setPlayhead(targetSec, true);
+        }
+      }
       return;
     }
 
@@ -1858,9 +2788,22 @@ export const StageWave: React.FC<StageWaveProps> = ({
     dragRef.current = null;
     safeReleaseCapture(canvasRef.current, pointerId);
     if (active.kind === 'autoCurve') setActiveCurvePointId(null);
-    if (active.kind === 'warpPin') setActiveWarpMarkerId(null);
+    if (active.kind === 'warpPin') {
+      setActiveWarpMarkerId(null);
+      if (active.historyPushed) endHistoryGesture('local:warp');
+    }
     if (active.kind === 'gainEnv') setActiveGainEnv(null);
     if (active.kind === 'slip') setSlipPreview(null);
+    if (active.kind === 'sculptNode') {
+      setActiveSculptNodeId(null);
+      if (active.historyPushed) endHistoryGesture('local:sculpt');
+    }
+    if (active.kind === 'sculptAnchor') {
+      setActiveSculptAnchorId(null);
+      setHeldSculptAnchor(null);
+      if (active.historyPushed) endHistoryGesture('local:sculpt');
+    }
+    if (active.kind === 'selectOrSculpt') setHeldSculptAnchor(null);
   };
 
   dragHandlersRef.current = {
@@ -1882,6 +2825,49 @@ export const StageWave: React.FC<StageWaveProps> = ({
       setHoveredClipId(hovered?.id ?? null);
       if (stageTool === 'split') setSplitGuideSec(hoverSec);
       else if (splitGuideSec !== null) setSplitGuideSec(null);
+
+      if (
+        interactive &&
+        !showAutomation &&
+        spectralMode === 'wave' &&
+        sculptMode === 'granular' &&
+        (stageTool === 'sculpt' || stageTool === 'select') &&
+        hovered
+      ) {
+        const cDur = Math.max(0.01, hovered.duration || 0.01);
+        const clipRatio = Math.max(0, Math.min(1, (hoverSec - (hovered.startTime || 0)) / cDur));
+        const localY = e.clientY - rect.top;
+        const env = sampleClipEnvelopeAt(hovered, clipRatio, rect.height);
+        const inside =
+          stageTool === 'sculpt' ||
+          (env.peakMag > 0.03 && localY >= env.topY - 7 && localY <= env.bottomY + 7);
+        if (inside && env.peakMag > 0.02) {
+          const polarity: 'both' | 'upper' | 'lower' =
+            trackId === 'master' ? 'both' : localY < rect.height * 0.5 ? 'upper' : 'lower';
+          const peakY = polarity === 'lower' ? env.lowerPeakY : env.upperPeakY;
+          const spanSec = Math.max(0.001, viewEnd - viewStart);
+          const clipPxW = Math.max(1, (cDur / spanSec) * rect.width);
+          const ownAnchors = resolveClipOwnSculpt(hovered).anchors ?? [];
+          const overCircle = ownAnchors.some((a) => {
+            const dxPx = Math.abs((a.position - clipRatio) * clipPxW);
+            const dyPx = Math.abs(localY - resolveAnchorCanvasY(a, rect.height));
+            return dxPx <= 12 && dyPx <= 12;
+          });
+          setHoverSculptPeak((prev) =>
+            prev &&
+            prev.clipId === hovered.id &&
+            Math.abs(prev.ratio - env.snappedRatio) < 0.002 &&
+            Math.abs(prev.peakY - peakY) < 1 &&
+            prev.overCircle === overCircle
+              ? prev
+              : { clipId: hovered.id, ratio: env.snappedRatio, peakY, polarity, overCircle },
+          );
+        } else if (hoverSculptPeak !== null) {
+          setHoverSculptPeak(null);
+        }
+      } else if (hoverSculptPeak !== null) {
+        setHoverSculptPeak(null);
+      }
     }
   };
 
@@ -1941,6 +2927,53 @@ export const StageWave: React.FC<StageWaveProps> = ({
       }
     }
 
+    // Double-click sculpt anchor -> delete anchor; double-click curve node / sculpt curve -> reset sculpt
+    if ((stageTool === 'sculpt' || stageTool === 'select') && spectralMode === 'wave' && !showAutomation) {
+      const clickSec = clientToSec(e.clientX, rect, false);
+      const hitClip = findClipAtTime(stageClips, clickSec);
+      if (hitClip) {
+        const cDur = Math.max(0.01, hitClip.duration || 0.01);
+        const clipRatio = Math.max(0, Math.min(1, (clickSec - (hitClip.startTime || 0)) / cDur));
+        const spanSec = Math.max(0.001, viewEnd - viewStart);
+        const clipPxW = Math.max(1, (cDur / spanSec) * rect.width);
+        const ownSculpt = resolveClipOwnSculpt(hitClip);
+        if (sculptMode === 'granular') {
+          const hitTol = Math.max(0.009, 14 / clipPxW);
+          const hitAnchor = (ownSculpt.anchors ?? []).find((a) => Math.abs(a.position - clipRatio) <= hitTol);
+          if (hitAnchor) {
+            beginHistoryGesture();
+            pushHistory();
+            commitClipOrTrackSculpt(hitClip, {
+              mode: 'granular',
+              anchors: (ownSculpt.anchors ?? []).filter((a) => a.id !== hitAnchor.id),
+            });
+            endHistoryGesture('local:sculpt');
+            return;
+          }
+        } else if (sculptMode === 'curve') {
+          const nodes = ownSculpt.nodes ?? [];
+          const hitNode = resolveCurveNodePositions(nodes).find(
+            ({ x: effPos }) => Math.abs((effPos - clipRatio) * clipPxW) <= 14,
+          );
+          if (hitNode || stageTool === 'sculpt') {
+            if (stageClips.length > 1) {
+              beginHistoryGesture();
+              pushHistory();
+              updateClipSculpt(trackId, hitClip.id, {
+                nodes: DEFAULT_WAVE_SCULPT.nodes.map((n) => ({ ...n })),
+              });
+              endHistoryGesture('local:sculpt');
+            } else {
+              beginHistoryGesture();
+              resetTrackSculpt(trackId);
+              endHistoryGesture('local:sculpt');
+            }
+            return;
+          }
+        }
+      }
+    }
+
     if (stageTool === 'warp') {
       const clickSec = clientToSec(e.clientX, rect, snapToGrid);
       const hitClip = findClipAtTime(stageClips, clickSec);
@@ -1984,10 +3017,82 @@ export const StageWave: React.FC<StageWaveProps> = ({
 
   const zoomWheelRef = useRef(onZoomWheel);
   zoomWheelRef.current = onZoomWheel;
+  const wheelSculptRef = useRef({
+    stageClips,
+    viewStart,
+    viewEnd,
+    spectralMode,
+    showAutomation,
+    sculptMode,
+    resolveClipOwnSculpt,
+    commitClipOrTrackSculpt,
+    pushHistory,
+  });
+  wheelSculptRef.current = {
+    stageClips,
+    viewStart,
+    viewEnd,
+    spectralMode,
+    showAutomation,
+    sculptMode,
+    resolveClipOwnSculpt,
+    commitClipOrTrackSculpt,
+    pushHistory,
+  };
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     return bindWheel(canvas, (e) => {
+      // Alt+Wheel over a granular sculpt anchor adjusts its radius
+      const ws = wheelSculptRef.current;
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        ws.spectralMode === 'wave' &&
+        !ws.showAutomation &&
+        ws.sculptMode === 'granular'
+      ) {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0) {
+          const spanSec = Math.max(0.001, ws.viewEnd - ws.viewStart);
+          const clickSec = ws.viewStart + ((e.clientX - rect.left) / rect.width) * spanSec;
+          const hitClip = findClipAtTime(ws.stageClips, clickSec);
+          if (hitClip) {
+            const cDur = Math.max(0.01, hitClip.duration || 0.01);
+            const clipRatio = Math.max(0, Math.min(1, (clickSec - (hitClip.startTime || 0)) / cDur));
+            const clipPxW = Math.max(1, (cDur / spanSec) * rect.width);
+            const own = ws.resolveClipOwnSculpt(hitClip);
+            const tol = Math.max(0.01, 18 / clipPxW);
+            const target = (own.anchors ?? []).find((a) => Math.abs(a.position - clipRatio) <= tol);
+            if (target) {
+              e.preventDefault();
+              const dir = e.deltaY < 0 ? 1 : -1;
+              const prevRadius = target.radius || GESTURE_CONFIG.defaultAnchorRadius;
+              const nextRadius = Math.max(
+                GESTURE_CONFIG.minAnchorRadius,
+                Math.min(
+                  GESTURE_CONFIG.maxAnchorRadius,
+                  Number((prevRadius + dir * GESTURE_CONFIG.wheelRadiusStep).toFixed(4)),
+                ),
+              );
+              if (Math.abs(nextRadius - prevRadius) > 1e-6) {
+                beginHistoryGesture();
+                ws.pushHistory();
+                ws.commitClipOrTrackSculpt(hitClip, {
+                  mode: 'granular',
+                  anchors: (own.anchors ?? []).map((a) =>
+                    a.id === target.id ? { ...a, radius: nextRadius } : a,
+                  ),
+                });
+                endHistoryGesture('local:sculpt');
+              }
+              return;
+            }
+          }
+        }
+      }
+
       const onZoom = zoomWheelRef.current;
       if (!onZoom || (!e.ctrlKey && !e.metaKey)) return;
       e.preventDefault();
@@ -2182,6 +3287,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
       onPointerLeave={() => {
         setHoveredClipId(null);
         setSplitGuideSec(null);
+        setHoverSculptPeak(null);
       }}
     >
       <canvas
@@ -2198,13 +3304,19 @@ export const StageWave: React.FC<StageWaveProps> = ({
             ? 'is-auto'
             : spectralMode !== 'wave'
               ? 'is-spec'
-              : stageTool === 'split'
-                ? 'is-split'
-                : stageTool === 'warp'
-                  ? 'is-warp'
-                  : stageTool === 'slip'
-                    ? 'is-slip'
-                    : ''
+              : stageTool === 'sculpt' ||
+                  hoverSculptPeak?.overCircle ||
+                  heldSculptAnchor !== null ||
+                  activeSculptAnchorId !== null ||
+                  activeSculptNodeId !== null
+                ? 'is-sculpt'
+                : stageTool === 'split'
+                  ? 'is-split'
+                  : stageTool === 'warp'
+                    ? 'is-warp'
+                    : stageTool === 'slip'
+                      ? 'is-slip'
+                      : ''
         }`}
         onClick={handleCanvasClick}
         onPointerDown={handlePointerDown}
