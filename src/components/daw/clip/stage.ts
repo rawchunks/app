@@ -1283,6 +1283,7 @@ export function drawPositionedClip(params: {
   activeMarkerId?: string | null;
   activeFadeSide?: 'in' | 'out' | null;
   activeGainEnvIndex?: number | null;
+  sculpt?: WaveSculptState;
 }): void {
   const {
     ctx,
@@ -1303,6 +1304,7 @@ export function drawPositionedClip(params: {
     activeMarkerId = null,
     activeFadeSide = null,
     activeGainEnvIndex = null,
+    sculpt,
   } = params;
 
   const span = Math.max(0.001, viewEnd - viewStart);
@@ -1338,8 +1340,9 @@ export function drawPositionedClip(params: {
 
     if (pyramid) {
       const pyrDur = pyramid.duration > 0 ? pyramid.duration : cDur;
-      const isClipScopedPyr = Math.abs(pyrDur - cDur) < Math.max(0.25, cDur * 0.05) && (clip.offset || 0) <= 0.01;
-      const effOffset = isClipScopedPyr ? Math.max(0, slipDeltaSec) : Math.max(0, (clip.offset || 0) + slipDeltaSec);
+      const { effOffset: baseOffset, startFrac: clipStartFrac, endFrac: clipEndFrac } =
+        computeClipWindowFracs(clip, pyrDur);
+      const effOffset = Math.max(0, baseOffset + slipDeltaSec);
       const startFrac = Math.max(0, Math.min(0.999, (effOffset + visStartInClip) / Math.max(0.01, pyrDur)));
       const endFrac = Math.max(startFrac + 0.0005, Math.min(1, (effOffset + visEndInClip) / Math.max(0.01, pyrDur)));
       const visFrac = endFrac - startFrac;
@@ -1366,7 +1369,19 @@ export function drawPositionedClip(params: {
         }
       }
 
-      const lod = selectWaveLod(pyramid, drawW, visFrac);
+      const rawLod = selectWaveLod(pyramid, drawW, visFrac);
+      const sculptWinStart =
+        slipDeltaSec === 0
+          ? clipStartFrac
+          : Math.max(0, Math.min(0.999, effOffset / Math.max(0.01, pyrDur)));
+      const sculptWinEnd =
+        slipDeltaSec === 0
+          ? clipEndFrac
+          : Math.max(sculptWinStart + 0.0005, Math.min(1, (effOffset + cDur) / Math.max(0.01, pyrDur)));
+      const lod =
+        sculpt && !isIdentityWaveSculpt(sculpt)
+          ? sculptWaveLod(rawLod, sculpt, [sculptWinStart, sculptWinEnd])
+          : rawLod;
       const hasStereoR = Boolean(lod.minsR && lod.maxsR && lod.rmsR);
       const splitStereo = stereoSplit && cssH >= 132 && hasStereoR && spectralMode !== 'spec';
       const waveAlpha = (spectralMode === 'spec' ? 0.24 : spectralMode === 'blend' ? 0.78 : 0.92) * clipAlpha;
