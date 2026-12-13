@@ -1534,8 +1534,8 @@ function applyModifier(
     const val = num !== null && num > 0 ? num : 1.0;
     next.rateModifier /= val;
   } else if (m === 'speed') {
-    // Decoupled from subRateModifier: accepts negative values for reverse playback!
-    if (num !== null && Number.isFinite(num) && num !== 0) {
+    // Decoupled from subRateModifier: accepts negative values for reverse playback; outer wins consistently
+    if (next.speed === undefined && num !== null && Number.isFinite(num) && num !== 0) {
       next.speed = num;
     }
   } else if (m === 'gain' && next.gain === undefined && num !== null) {
@@ -1553,17 +1553,48 @@ function applyModifier(
   } else if (m === 'scale' && next.scaleStr === undefined && str !== null) {
     next.scaleStr = str;
   } else if (m === 's' || m === 'sound') {
-    if (str !== null) next.synthSound = str.trim().toLowerCase();
+    if (next.synthSound === undefined && str !== null) next.synthSound = str.trim().toLowerCase();
   } else if (m === 'rev') {
     next.reversed = !next.reversed;
   } else if (m === 'degrade') {
-    next.degradeProb = 0.5;
+    if (next.degradeProb === undefined) next.degradeProb = 0.5;
   } else if (m === 'degradeby') {
-    next.degradeProb = num !== null ? Math.max(0, Math.min(1, num)) : 0.5;
+    if (next.degradeProb === undefined) {
+      next.degradeProb = num !== null ? Math.max(0, Math.min(1, num)) : 0.5;
+    }
   } else if (m === 'jux') {
-    next.jux = parseJuxTransformAst(args, rawArgText);
+    if (next.jux === undefined) next.jux = parseJuxTransformAst(args, rawArgText);
   }
   return next;
+}
+
+function collectTargetModifiers(target: ExprAst, ctx: ModifierContext): ModifierContext {
+  if (target.kind === 'chain') {
+    const nextCtx = applyModifier(ctx, target.method, target.args, target.rawArgText);
+    return collectTargetModifiers(target.target, nextCtx);
+  }
+  if (target.kind === 'call') {
+    const n = target.name.toLowerCase();
+    if (n === 's' || n === 'sound') {
+      const s = extractStringArg(target.args[0]);
+      if (s !== null && ctx.synthSound === undefined) {
+        return { ...ctx, synthSound: s.trim().toLowerCase() };
+      }
+      return ctx;
+    }
+    if (n === 'rev' && target.args.length >= 1) {
+      return collectTargetModifiers(target.args[0], { ...ctx, reversed: !ctx.reversed });
+    }
+    if ((n === 'fast' || n === 'slow') && target.args.length >= 2) {
+      const nextCtx = applyModifier(ctx, n, [target.args[0]], target.rawArgs[0] ?? '');
+      return collectTargetModifiers(target.args[1], nextCtx);
+    }
+    if (n === 'jux' && target.args.length >= 2) {
+      const nextCtx = applyModifier(ctx, 'jux', [target.args[0]], target.rawArgs[0] ?? '');
+      return collectTargetModifiers(target.args[1], nextCtx);
+    }
+  }
+  return ctx;
 }
 
 function hasAnyScientificPitch(text: string): boolean {
@@ -1592,14 +1623,11 @@ function hasAnyScientificPitch(text: string): boolean {
 function lowerAst(node: ExprAst, ctx: ModifierContext, outPlans: LayerPlan[]): void {
   if (node.kind === 'chain') {
     const m = node.method.toLowerCase();
-    // Handle `.note("...")` / `.n("...")` / `.chord("...")` chained on top of `s("sawtooth")`
+    // Handle `.note("...")` / `.n("...")` / `.chord("...")` chained on top of `s("sawtooth")...`
     if (m === 'note' || m === 'n' || m === 'chord') {
       const content = extractStringArg(node.args[0]) ?? node.rawArgText;
-      const synthSound =
-        node.target.kind === 'call' && (node.target.name === 's' || node.target.name === 'sound')
-          ? (extractStringArg(node.target.args[0])?.trim().toLowerCase() ?? ctx.synthSound)
-          : ctx.synthSound;
-      pushLeafPlan('note', content, { ...ctx, synthSound }, outPlans);
+      const mergedCtx = collectTargetModifiers(node.target, ctx);
+      pushLeafPlan('note', content, mergedCtx, outPlans);
       return;
     }
     const nextCtx = applyModifier(ctx, node.method, node.args, node.rawArgText);
