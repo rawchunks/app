@@ -633,7 +633,7 @@ onAudioFetched((url, raw) => {
   if (resolvedCanonicalPeaks.has(key)) return;
   const wavPeaks = extractBipolarPeaksFromWav(raw, 512, 0, undefined);
   if (wavPeaks) {
-    cacheCanonicalPeaks(url, key, wavPeaks);
+    cacheCanonicalPeaks([url], wavPeaks, false, canUseDawOpfs('normal'));
   }
 });
 
@@ -641,7 +641,7 @@ onAudioDecoded((url, decoded) => {
   const key = canonicalCacheKey(url, 0, undefined);
   if (resolvedCanonicalPeaks.has(key)) return;
   const bufPeaks = extractBipolarPeaksFromBuffer(decoded, 512, 0, undefined);
-  cacheCanonicalPeaks(url, key, bufPeaks);
+  cacheCanonicalPeaks([url], bufPeaks, false, canUseDawOpfs('normal'));
 });
 
 function resampleBipolarPeaks(source: BipolarPeaks, targetBins: number): BipolarPeaks {
@@ -702,12 +702,14 @@ function resampleBipolarPeaks(source: BipolarPeaks, targetBins: number): Bipolar
   return { mins, maxs, rms, low, mid, high, bins: count, duration: source.duration };
 }
 
-export function seedResolvedPeaks(url: string, raw: any): void {
-  if (!url || !raw) return;
+export function seedResolvedPeaks(url: string, raw: any, songId?: string): void {
+  const cleanUrl = typeof url === 'string' ? url.trim() : '';
+  const cleanSongId = typeof songId === 'string' ? songId.trim() : '';
+  const targets = collectTargets(cleanUrl, cleanSongId);
+  if (targets.length === 0 || !raw) return;
   const hydrated = hydratePeakRecord(raw);
   if (!hydrated) return;
-  const key = canonicalCacheKey(url, 0, undefined);
-  cacheCanonicalPeaks(url, key, hydrated);
+  cacheCanonicalPeaks(targets, hydrated, false, canUseDawOpfs('normal'));
 }
 
 function sliceBipolarPeaks(
@@ -740,24 +742,90 @@ function sliceBipolarPeaks(
   return resampleBipolarPeaks(sliced, targetBins);
 }
 
-export function readPeaks(url: string, bins = 512, offset = 0, duration?: number): BipolarPeaks | null {
-  if (!url) return null;
+export function readPeaks(
+  url: string,
+  bins = 512,
+  offset = 0,
+  duration?: number,
+  songId?: string,
+): BipolarPeaks | null {
+  const cleanUrl = typeof url === 'string' ? url.trim() : '';
+  const cleanSongId = typeof songId === 'string' ? songId.trim() : '';
+  const targets = collectTargets(cleanUrl, cleanSongId);
+  if (targets.length === 0) return null;
   ensureIdbHydrated();
-  const key = canonicalCacheKey(url, offset, duration);
-  const direct = resolvedCanonicalPeaks.get(key);
-  if (direct) return resampleBipolarPeaks(direct, bins);
 
-  const fullKey = canonicalCacheKey(url, 0, undefined);
-  const full = resolvedCanonicalPeaks.get(fullKey) ?? null;
-  if (full) {
-    if (offset === 0 && (duration === undefined || (full.duration > 0 && duration >= full.duration - 1.5))) {
-      return resampleBipolarPeaks(full, bins);
+  for (const target of targets) {
+    const key = canonicalCacheKey(target, offset, duration);
+    const direct = resolvedCanonicalPeaks.get(key);
+    if (direct) {
+      if (offset === 0 && duration === undefined && targets.length > 1) {
+        aliasTargetsIfMissing(targets, direct, false);
+      }
+      return resampleBipolarPeaks(direct, bins);
     }
-    const sliced = sliceBipolarPeaks(full, offset, duration, bins);
-    if (sliced) return sliced;
+
+    const fullKey = canonicalCacheKey(target, 0, undefined);
+    const full = resolvedCanonicalPeaks.get(fullKey) ?? null;
+    if (full) {
+      if (targets.length > 1) {
+        aliasTargetsIfMissing(targets, full, false);
+      }
+      if (offset === 0 && (duration === undefined || (full.duration > 0 && duration >= full.duration - 1.5))) {
+        return resampleBipolarPeaks(full, bins);
+      }
+      const sliced = sliceBipolarPeaks(full, offset, duration, bins);
+      if (sliced) return sliced;
+    }
   }
-  scheduleOpfsPeakWarmup(url, fullKey);
+
+  if (canUseDawOpfs('normal')) {
+    const primary = targets[0];
+    scheduleOpfsPeakWarmup(primary, canonicalCacheKey(primary, 0, undefined), targets);
+  }
   return null;
+}
+
+function subscribeToTask(task: Task, signal?: AbortSignal): Promise<BipolarPeaks> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  task.subscribers++;
+  if (!signal) {
+    return task.promise;
+  }
+  return new Promise<BipolarPeaks>((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      task.subscribers = Math.max(0, task.subscribers - 1);
+      if (!task.settled && task.subscribers === 0) {
+        for (const key of task.keys) {
+          if (canonicalPeakCache.get(key) === task) {
+            canonicalPeakCache.delete(key);
+          }
+        }
+        task.controller.abort(createAbortError(signal.reason));
+      }
+      reject(createAbortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    task.promise.then(
+      (peaks) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(peaks);
+      },
+      (err) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function extractBipolarPeaksFromUrl(
