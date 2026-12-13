@@ -2619,6 +2619,7 @@ export class DspHost {
       this.dirtyTelemetry = true;
       this.dirtyTime = true;
       this.scheduleUiFlush();
+      this.maybeStopOptInLogger();
       this.scheduleIdleSuspend();
       return;
     }
@@ -2638,6 +2639,7 @@ export class DspHost {
       this.dirtyTelemetry = true;
       this.dirtyTime = true;
       this.scheduleUiFlush();
+      this.maybeStopOptInLogger();
       this.scheduleIdleSuspend();
       return;
     }
@@ -3175,7 +3177,7 @@ export class DspHost {
         : (MONITOR_MODE_MAP[monitorMode] ?? 2);
     if (armed || monNum === 1) {
       this.armedTrackIds.add(trackId);
-      this.lowLatencyHint = true;
+      this.ensureOptInLoggerStarted();
       this.cancelIdleSuspend();
       void this.resumeAudio();
       if (this.workletNode) {
@@ -3183,6 +3185,7 @@ export class DspHost {
       }
     } else {
       this.armedTrackIds.delete(trackId);
+      this.maybeStopOptInLogger();
       if (this.armedTrackIds.size === 0 && !this.loggerActive && !this.activeRecording) {
         this.disconnectMicInput();
         if (!this.authPlaying) this.scheduleIdleSuspend();
@@ -3196,16 +3199,46 @@ export class DspHost {
     });
   }
 
+  private static resampleIrChannel(
+    src: Float32Array,
+    sourceSr: number,
+    targetSr: number,
+  ): Float32Array {
+    if (src.length <= 1 || Math.abs(sourceSr - targetSr) <= 1) return src;
+    const ratio = sourceSr / targetSr;
+    const outLen = Math.min(MAX_REVERB_IR_FRAMES, Math.max(1, Math.round(src.length / ratio)));
+    const out = new Float32Array(outLen);
+    const last = src.length - 1;
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = src[Math.max(0, Math.min(last, idx - 1))];
+      const s1 = src[Math.max(0, Math.min(last, idx))];
+      const s2 = src[Math.max(0, Math.min(last, idx + 1))];
+      const s3 = src[Math.max(0, Math.min(last, idx + 2))];
+      const a0 = -0.5 * s0 + 1.5 * s1 - 1.5 * s2 + 0.5 * s3;
+      const a1 = s0 - 2.5 * s1 + 2.0 * s2 - 0.5 * s3;
+      const a2 = -0.5 * s0 + 0.5 * s2;
+      const a3 = s1;
+      out[i] = ((a0 * frac + a1) * frac + a2) * frac + a3;
+    }
+    return out;
+  }
+
   public loadReverbIr(
     trackId: string,
     deviceId: string,
     buffer: AudioBuffer | Float32Array[],
-    _sampleRate?: number,
+    sampleRate?: number,
   ): void {
     const numId = this.getNumericTrackId(trackId);
     const slotId = this.getDeviceSlotId(trackId, deviceId);
     let ch0: Float32Array;
     let ch1: Float32Array | null = null;
+    let sourceSr = typeof sampleRate === 'number' && Number.isFinite(sampleRate) && sampleRate > 0
+      ? sampleRate
+      : undefined;
     if (Array.isArray(buffer)) {
       if (buffer.length === 0) return;
       ch0 = buffer[0];
@@ -3213,6 +3246,14 @@ export class DspHost {
     } else {
       ch0 = buffer.getChannelData(0);
       ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+      if (sourceSr === undefined && Number.isFinite(buffer.sampleRate) && buffer.sampleRate > 0) {
+        sourceSr = buffer.sampleRate;
+      }
+    }
+    const targetSr = Math.max(8000, this.telemetry.sampleRate || this.audioCtx?.sampleRate || 48000);
+    if (sourceSr !== undefined && Math.abs(sourceSr - targetSr) > 1) {
+      ch0 = DspHost.resampleIrChannel(ch0, sourceSr, targetSr);
+      if (ch1) ch1 = DspHost.resampleIrChannel(ch1, sourceSr, targetSr);
     }
     const maxFrames = Math.min(ch0.length, MAX_REVERB_IR_FRAMES);
     if (maxFrames <= 0) return;
@@ -3243,11 +3284,32 @@ export class DspHost {
     deviceId: string,
     irBase64: string,
     channels = 1,
+    sourceSampleRate?: number,
   ): void {
     const samples = decodeIrFloat32Base64(irBase64);
     const ch = channels === 2 ? 2 : 1;
     const frames = Math.min(Math.floor(samples.length / ch), MAX_REVERB_IR_FRAMES);
     if (frames <= 0) return;
+    const targetSr = Math.max(8000, this.telemetry.sampleRate || this.audioCtx?.sampleRate || 48000);
+    if (
+      typeof sourceSampleRate === 'number' &&
+      Number.isFinite(sourceSampleRate) &&
+      sourceSampleRate > 0 &&
+      Math.abs(sourceSampleRate - targetSr) > 1
+    ) {
+      const ch0 = new Float32Array(frames);
+      const ch1 = ch === 2 ? new Float32Array(frames) : null;
+      if (ch === 2 && ch1) {
+        for (let i = 0; i < frames; i++) {
+          ch0[i] = samples[i * 2];
+          ch1[i] = samples[i * 2 + 1];
+        }
+      } else {
+        ch0.set(samples.subarray(0, frames));
+      }
+      this.loadReverbIr(trackId, deviceId, ch1 ? [ch0, ch1] : [ch0], sourceSampleRate);
+      return;
+    }
     const trimmed = samples.length === frames * ch ? samples : samples.slice(0, frames * ch);
     const numId = this.getNumericTrackId(trackId);
     const slotId = this.getDeviceSlotId(trackId, deviceId);
