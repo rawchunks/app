@@ -757,12 +757,61 @@ export class ClipController {
   }
 
   /**
-   * Low-priority background stem preloader: after init(), decodes and streams non-active stems
-   * into WASM one clip at a time via paced 512KB `clip.chunk` slices (0 worklet xruns, 0 444MB bursts),
-   * so clicking any stem lane switches in <= 1 audio quantum (2.67ms).
+   * Synchronously promotes an already-decoded clip buffer from RAM (`pendingUploadBuffers` or
+   * `resolvedDecodedBuffers`) straight into WASM, flushing past any throttled background
+   * `uploadClipAsync` stream in < 15ms so Lane Play / Solo enters the 1-quantum hot-switch path.
+   */
+  public flushDecodedClipToHost(trackId: string, clipId: string): boolean {
+    if (!this.ctx.isInitialized || !this.ctx.host.isReady) return false;
+    const state = this.ctx.session.getState();
+    const track = state.tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (!track || !clip || !clip.url) return false;
+
+    const key = `${trackId}:${clipId}`;
+    const loadedEntry = this.clipLoads.get(key);
+    const playerLoaded =
+      loadedEntry?.url === clip.url &&
+      Boolean(this.graph.getTrackNodes(trackId)?.players.get(clipId)?.loaded);
+    if (this.ctx.host.isClipUploaded(key) && playerLoaded) {
+      return false;
+    }
+
+    const pending = this.pendingUploadBuffers.get(key);
+    const buffer =
+      (pending && pending.url === clip.url ? pending.buffer : undefined) ??
+      clip.buffer ??
+      getCachedDecodedAudioBuffer(clip.url) ??
+      undefined;
+    if (!buffer) return false;
+
+    const isReversed = Boolean(clip.reversed);
+    const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration, isReversed]);
+    this.clipLoads.set(key, {
+      trackId,
+      clipId,
+      url: clip.url,
+      startTime: clip.startTime,
+      offset: clip.offset,
+      duration: clip.duration,
+      signature,
+      reversed: isReversed,
+      loaded: true,
+      promise: Promise.resolve(),
+    });
+    this.attachClipPlayer(trackId, clipId, buffer, clip.startTime, clip.offset, clip.duration);
+    return this.ctx.host.isClipUploaded(key);
+  }
+
+  /**
+   * Two-phase background stem preloader:
+   * - Phase 1 (fetch + decode via `getDecodedAudioBuffer`): ALWAYS runs as soon as stems are synced,
+   *   even BEFORE `isInitialized && host.isReady`, populating `resolvedDecodedBuffers` + `pendingUploadBuffers`.
+   * - Phase 2 (WASM `uploadClipAsync` + `syncPlacementsToHost`): runs whenever `isInitialized && host.isReady`
+   *   via paced 512KB `clip.chunk` slices (0 worklet xruns, instant urgent flush on Lane Play / Solo).
    */
   public startBackgroundStemPreload(): Promise<void> {
-    if (this.ctx.offline || !this.ctx.isInitialized || !this.ctx.host.isReady) {
+    if (this.ctx.offline) {
       return Promise.resolve();
     }
     if (typeof OfflineAudioContext === 'undefined' && typeof AudioContext === 'undefined') {
@@ -778,6 +827,7 @@ export class ClipController {
       do {
         this.preloadAgain = false;
         const state = this.ctx.session.getState();
+        const hostReady = this.ctx.isInitialized && this.ctx.host.isReady;
         const hasSolo = state.tracks.some(
           (t) => t.id !== 'master' && t.mounted !== false && Boolean(t.mixer?.solo ?? t.solo),
         );
@@ -801,10 +851,31 @@ export class ClipController {
           for (const clip of track.clips) {
             if (!clip.url) continue;
             const key = `${track.id}:${clip.id}`;
-            const alreadyUploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
-            const playerLoaded = Boolean(this.graph.getTrackNodes(track.id)?.players.get(clip.id)?.loaded);
-            if (alreadyUploaded && playerLoaded) continue;
-            if (this.loading.has(key)) continue;
+            if (this.loading.has(key) || this.preloadingClips.has(key)) continue;
+            if (hostReady) {
+              const alreadyUploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
+              const playerLoaded =
+                this.clipLoads.get(key)?.url === clip.url &&
+                Boolean(this.graph.getTrackNodes(track.id)?.players.get(clip.id)?.loaded);
+              if (alreadyUploaded && playerLoaded) continue;
+            } else {
+              const cachedBuf = clip.buffer ?? getCachedDecodedAudioBuffer(clip.url);
+              if (cachedBuf) {
+                const pending = this.pendingUploadBuffers.get(key);
+                if (!pending || pending.url !== clip.url) {
+                  this.pendingUploadBuffers.set(key, {
+                    trackId: track.id,
+                    clipId: clip.id,
+                    url: clip.url,
+                    buffer: cachedBuf,
+                    startTime: clip.startTime,
+                    offset: clip.offset,
+                    duration: clip.duration,
+                  });
+                }
+                continue;
+              }
+            }
             const item: PreloadItem = {
               track,
               clip,
@@ -819,70 +890,201 @@ export class ClipController {
         const preloadBatch = async (items: PreloadItem[]) => {
           await Promise.allSettled(
             items.map(async ({ track, clip, key, priority }) => {
-              if (project !== this.ctx.project || !this.ctx.isInitialized || !this.ctx.host.isReady) {
+              if (project !== this.ctx.project) return;
+
+              // Phase 1: Fetch + decode into RAM (`resolvedDecodedBuffers` + `pendingUploadBuffers`)
+              const existingPending = this.pendingUploadBuffers.get(key);
+              let audioBuffer =
+                (existingPending && existingPending.url === clip.url ? existingPending.buffer : undefined) ??
+                clip.buffer ??
+                getCachedDecodedAudioBuffer(clip.url) ??
+                undefined;
+
+              if (!audioBuffer) {
+                const inFlightPreload = this.preloadingClips.get(key);
+                if (inFlightPreload && this.preloadingClipUrls.get(key) === clip.url) {
+                  await inFlightPreload;
+                  if (project !== this.ctx.project) return;
+                  const resolvedPending = this.pendingUploadBuffers.get(key);
+                  audioBuffer =
+                    (resolvedPending && resolvedPending.url === clip.url ? resolvedPending.buffer : undefined) ??
+                    getCachedDecodedAudioBuffer(clip.url) ??
+                    undefined;
+                } else {
+                  const decodeTask = (async () => {
+                    const decoded = await getDecodedAudioBuffer(clip.url, priority);
+                    if (project !== this.ctx.project) return;
+                    setCachedDecodedAudioBuffer(clip.url, decoded);
+                    const aliasedUrl = this.urlUpgrades.get(clip.url);
+                    if (aliasedUrl) {
+                      setCachedDecodedAudioBuffer(aliasedUrl, decoded);
+                    }
+                    const liveClip = this.ctx.session
+                      .getState()
+                      .tracks.find((t) => t.id === track.id)
+                      ?.clips.find((c) => c.id === clip.id);
+                    const effectiveUrl = aliasedUrl && liveClip?.url === aliasedUrl ? aliasedUrl : clip.url;
+                    if (!liveClip || liveClip.url === effectiveUrl) {
+                      this.pendingUploadBuffers.set(key, {
+                        trackId: track.id,
+                        clipId: clip.id,
+                        url: effectiveUrl,
+                        buffer: decoded,
+                        startTime: liveClip?.startTime ?? clip.startTime,
+                        offset: liveClip?.offset ?? clip.offset,
+                        duration: liveClip?.duration ?? clip.duration,
+                      });
+                    }
+                  })();
+                  this.preloadingClips.set(key, decodeTask);
+                  this.preloadingClipUrls.set(key, clip.url);
+                  try {
+                    await decodeTask;
+                  } catch (err) {
+                    if (!(err && typeof err === 'object' && 'name' in err && err.name === 'AbortError')) {
+                      console.warn(`[clips] Preload skipped for ${key}:`, err);
+                    }
+                    return;
+                  } finally {
+                    if (this.preloadingClips.get(key) === decodeTask) {
+                      this.preloadingClips.delete(key);
+                      this.preloadingClipUrls.delete(key);
+                    }
+                  }
+                  if (project !== this.ctx.project) return;
+                  const resolvedPending = this.pendingUploadBuffers.get(key);
+                  const aliasedUrl = this.urlUpgrades.get(clip.url);
+                  const targetUrl = aliasedUrl ?? clip.url;
+                  audioBuffer =
+                    (resolvedPending && (resolvedPending.url === clip.url || resolvedPending.url === targetUrl)
+                      ? resolvedPending.buffer
+                      : undefined) ??
+                    getCachedDecodedAudioBuffer(targetUrl) ??
+                    getCachedDecodedAudioBuffer(clip.url) ??
+                    undefined;
+                }
+              } else {
+                setCachedDecodedAudioBuffer(clip.url, audioBuffer);
+                if (!existingPending || existingPending.url !== clip.url) {
+                  this.pendingUploadBuffers.set(key, {
+                    trackId: track.id,
+                    clipId: clip.id,
+                    url: clip.url,
+                    buffer: audioBuffer,
+                    startTime: clip.startTime,
+                    offset: clip.offset,
+                    duration: clip.duration,
+                  });
+                }
+              }
+
+              if (!audioBuffer || project !== this.ctx.project) return;
+
+              // Phase 2: Stream decoded PCM into WASM whenever initialized & AudioWorklet ready
+              if (!this.ctx.isInitialized || !this.ctx.host.isReady) {
                 return;
               }
-              const pending = this.pendingUploadBuffers.get(key);
-              let audioBuffer = pending?.buffer ?? getCachedDecodedAudioBuffer(clip.url) ?? undefined;
-              if (!audioBuffer) {
-                try {
-                  audioBuffer = await getDecodedAudioBuffer(clip.url, priority);
-                } catch (err) {
-                  if (!(err && typeof err === 'object' && 'name' in err && err.name === 'AbortError')) {
-                    console.warn(`[clips] Preload skipped for ${key}:`, err);
-                  }
-                  return;
-                }
-                if (project !== this.ctx.project || !this.ctx.isInitialized || !this.ctx.host.isReady) {
-                  return;
-                }
-                setCachedDecodedAudioBuffer(clip.url, audioBuffer);
+
+              const liveTrack = this.ctx.session.getState().tracks.find((t) => t.id === track.id);
+              const liveClip = liveTrack?.clips.find((c) => c.id === clip.id);
+              if (!liveTrack || !liveClip || !liveClip.url) return;
+              const effectiveUrl = liveClip.url;
+              if (effectiveUrl !== clip.url && effectiveUrl !== this.urlUpgrades.get(clip.url)) {
+                return;
+              }
+
+              const alreadyUploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
+              const alreadyLoaded =
+                this.clipLoads.get(key)?.url === effectiveUrl &&
+                Boolean(this.graph.getTrackNodes(track.id)?.players.get(clip.id)?.loaded);
+              if (alreadyUploaded && alreadyLoaded) {
+                this.pendingUploadBuffers.delete(key);
+                return;
               }
 
               const sculpt = this.getEffectiveClipSculpt(track.id, clip.id);
-              const isReversed = Boolean(clip.reversed);
+              const isReversed = Boolean(liveClip.reversed);
               const hasActiveSculpt = Boolean(sculpt && !isIdentityWaveSculpt(sculpt));
-              const sculptedBuffer = hasActiveSculpt
-                ? applyWaveSculptToAudioBuffer(audioBuffer, sculpt)
-                : audioBuffer;
+              const useNativeWasm = hasActiveSculpt && canUseNativeWasmSculpt(sculpt);
+              const sculptMode: 'flat' | 'wasm' | 'js' = !hasActiveSculpt
+                ? 'flat'
+                : useNativeWasm
+                  ? 'wasm'
+                  : 'js';
+              let sculptedBuffer: AudioBuffer = audioBuffer;
+              let sculptedWindowKey: string | undefined;
+              let sculptHash = 'flat';
+              if (sculptMode === 'js') {
+                const { clipWindow, windowKey } = this.computeClipWindow(
+                  audioBuffer,
+                  liveClip.offset,
+                  liveClip.duration,
+                );
+                sculptedBuffer = applyWaveSculptToAudioBuffer(
+                  audioBuffer,
+                  sculpt,
+                  undefined,
+                  undefined,
+                  clipWindow,
+                );
+                sculptedWindowKey = windowKey;
+                sculptHash = `${JSON.stringify(sculpt)}|${windowKey}`;
+              }
               const effectiveBuffer = isReversed ? reverseAudioBuffer(sculptedBuffer) : sculptedBuffer;
-              const sculptHash = hasActiveSculpt ? JSON.stringify(sculpt) : 'flat';
-              const uploadSig = `${clip.url}|${effectiveBuffer.sampleRate}|${effectiveBuffer.numberOfChannels}|${effectiveBuffer.length}|${sculptHash}|${isReversed ? 'rev' : 'fwd'}`;
-              const signature = JSON.stringify([clip.url, clip.startTime, clip.offset, clip.duration, isReversed]);
+              const uploadSig = `${effectiveUrl}|${effectiveBuffer.sampleRate}|${effectiveBuffer.numberOfChannels}|${effectiveBuffer.length}|${sculptHash}|${isReversed ? 'rev' : 'fwd'}`;
+              const signature = JSON.stringify([
+                effectiveUrl,
+                liveClip.startTime,
+                liveClip.offset,
+                liveClip.duration,
+                isReversed,
+              ]);
 
-              await this.ctx.host.uploadClipAsync(key, clip.url, effectiveBuffer, uploadSig);
+              await this.ctx.host.uploadClipAsync(key, effectiveUrl, effectiveBuffer, uploadSig);
               if (project !== this.ctx.project || !this.ctx.isInitialized || !this.ctx.host.isReady) {
                 return;
               }
               if (!this.ctx.host.isClipUploaded(key)) return;
 
+              const postTrack = this.ctx.session.getState().tracks.find((t) => t.id === track.id);
+              const postClip = postTrack?.clips.find((c) => c.id === clip.id);
+              if (!postTrack || !postClip || postClip.url !== effectiveUrl) return;
+
               this.pendingUploadBuffers.delete(key);
+              const currentEntry = this.clipLoads.get(key);
+              const currentPlayer = this.graph.getTrackNodes(track.id)?.players.get(clip.id);
+              if (currentEntry?.signature === signature && currentEntry.loaded && currentPlayer?.loaded) {
+                return;
+              }
+
               this.clipLoads.set(key, {
                 trackId: track.id,
                 clipId: clip.id,
-                url: clip.url,
-                startTime: clip.startTime,
-                offset: clip.offset,
-                duration: clip.duration,
+                url: effectiveUrl,
+                startTime: postClip.startTime,
+                offset: postClip.offset,
+                duration: postClip.duration,
                 signature,
                 sculpt,
+                sculptMode,
+                ...(sculptMode === 'js' ? { sculptedBuffer, sculptedWindowKey } : {}),
                 reversed: isReversed,
                 loaded: true,
                 promise: Promise.resolve(),
               });
 
-              const nodes = this.graph.getOrCreateTrackNodes(track);
+              const nodes = this.graph.getOrCreateTrackNodes(postTrack);
               if (track.id !== 'master') {
                 this.calibrateTakeMakeupGain(track.id);
               }
-              const effectiveOffset = resolveOffset(effectiveBuffer.duration, clip.offset);
+              const effectiveOffset = resolveOffset(effectiveBuffer.duration, postClip.offset);
               nodes.players.set(clip.id, {
                 clipId: clip.id,
-                url: clip.url,
+                url: effectiveUrl,
                 loaded: true,
-                startTime: clip.startTime,
+                startTime: postClip.startTime,
                 offset: effectiveOffset,
-                duration: clip.duration,
+                duration: postClip.duration,
                 disposed: false,
               });
               this.syncPlacementsToHost(track.id);
