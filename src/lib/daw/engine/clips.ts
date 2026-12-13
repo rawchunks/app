@@ -706,6 +706,57 @@ export class ClipController {
   }
 
   /**
+   * Re-keys clip state from an `/api/editing/audio/...` proxy URL to its canonical direct R2 URL
+   * for the identical audio resource without tearing down already-uploaded WASM PCM.
+   */
+  public upgradeClipUrl(
+    trackId: string,
+    clipId: string,
+    previousUrl: string,
+    nextUrl: string,
+  ): boolean {
+    if (!previousUrl || !nextUrl || previousUrl === nextUrl) return false;
+    this.urlUpgrades.set(previousUrl, nextUrl);
+
+    const key = `${trackId}:${clipId}`;
+    const loadEntry = this.clipLoads.get(key);
+    if (loadEntry && loadEntry.url === previousUrl) {
+      loadEntry.url = nextUrl;
+      loadEntry.signature = JSON.stringify([
+        nextUrl,
+        loadEntry.startTime,
+        loadEntry.offset,
+        loadEntry.duration,
+        Boolean(loadEntry.reversed),
+      ]);
+    }
+
+    const pending = this.pendingUploadBuffers.get(key);
+    if (pending && pending.url === previousUrl) {
+      pending.url = nextUrl;
+    }
+
+    const player = this.graph.getTrackNodes(trackId)?.players.get(clipId);
+    if (player && player.url === previousUrl) {
+      player.url = nextUrl;
+    }
+
+    const meta = this.ctx.host.uploadedClipMeta.get(key);
+    if (meta && meta.url === previousUrl) {
+      meta.url = nextUrl;
+      if (meta.signature.startsWith(`${previousUrl}|`)) {
+        meta.signature = `${nextUrl}${meta.signature.slice(previousUrl.length)}`;
+      }
+    }
+
+    const uploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
+    const loaded =
+      this.clipLoads.get(key)?.url === nextUrl &&
+      Boolean(this.graph.getTrackNodes(trackId)?.players.get(clipId)?.loaded);
+    return uploaded && loaded;
+  }
+
+  /**
    * Low-priority background stem preloader: after init(), decodes and streams non-active stems
    * into WASM one clip at a time via paced 512KB `clip.chunk` slices (0 worklet xruns, 0 444MB bursts),
    * so clicking any stem lane switches in <= 1 audio quantum (2.67ms).
