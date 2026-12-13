@@ -108,6 +108,8 @@ export {
   FADE_CURVE_MAP,
   FILTER_KIND_MAP,
   FILTER_MODE_MAP,
+  GONIO_CORR_OFFSET,
+  GONIO_LRA_OFFSET,
   KIT_MODE_MAP,
   MOD_MODE_MAP,
   MOD_SHAPE_MAP,
@@ -120,6 +122,7 @@ export {
   SAMPLER_MODE_MAP,
   SAT_MODE_MAP,
   SCALE_MASK_MAP,
+  SCOPE_OFFSET,
   SEND_TAP_MAP,
   SPECTRUM_BINS,
   TELEMETRY_FLOATS,
@@ -3775,6 +3778,33 @@ export class DspHost {
     }
   }
 
+  public detachExternalPlugin(trackId: string, deviceId: string): void {
+    const key = `${trackId}:${deviceId}`;
+    const numId = trackId === 'master' ? 0 : this.trackIdToNum.get(trackId);
+    const slotId = this.deviceSlotIds.get(key);
+    if (numId !== undefined && slotId !== undefined) {
+      this.post({ type: 'device.remove', trackId: numId, slotId });
+    }
+    const hadLatency = this.externalSlotLatencySamples.delete(key);
+    this.externalSlotTailSamples.delete(key);
+    this.deviceSlotIds.delete(key);
+    this.addedDeviceSlots.delete(key);
+    this.slotUserBypassed.delete(key);
+    this.loadedReverbIrSig.delete(key);
+    this.instrumentWclapKeys.delete(key);
+    this.devicePluginIds.delete(key);
+    this.readyExternalSlots.delete(key);
+    this.mountedBuiltinSlots.delete(key);
+    this.pendingBuiltinMounts.delete(key);
+    if (trackId === 'master') {
+      const orderOps = this.buildMasterOrderOps();
+      if (orderOps.length > 0) this.post({ type: 'batch', ops: orderOps });
+    }
+    if (hadLatency) {
+      this.notifySlotLatencyListeners();
+    }
+  }
+
   public getExternalSlotKey(trackId: string, deviceId: string): string | null {
     const numId = trackId === 'master' ? 0 : this.trackIdToNum.get(trackId);
     const slotId = this.deviceSlotIds.get(`${trackId}:${deviceId}`);
@@ -3859,9 +3889,13 @@ export class DspHost {
         this.pendingStateLoadResolvers.delete(reqId);
         resolve(null);
       }, 1500);
-      this.pendingStateLoadResolvers.set(reqId, (params) => {
-        clearTimeout(timer);
-        resolve(params);
+      this.pendingStateLoadResolvers.set(reqId, {
+        trackId,
+        deviceId,
+        resolve: (params) => {
+          clearTimeout(timer);
+          resolve(params);
+        },
       });
       this.post(
         {
@@ -4051,7 +4085,11 @@ export class DspHost {
     if (!this.workletNode) {
       this.post(payload, transfer);
       this.readyExternalSlots.add(fullKey);
+      const prevLat = this.externalSlotLatencySamples.get(fullKey);
       this.externalSlotLatencySamples.set(fullKey, 0);
+      if (prevLat !== 0) {
+        this.notifySlotLatencyListeners();
+      }
       if (this.instrumentWclapKeys.has(fullKey)) {
         this.flushPendingSynthNotes(trackId);
       }
@@ -4080,7 +4118,22 @@ export class DspHost {
           clearTimeout(timer);
           this.readyExternalSlots.add(fullKey);
           if (typeof ack.latencySamples === 'number' && Number.isFinite(ack.latencySamples)) {
-            this.externalSlotLatencySamples.set(fullKey, Math.max(0, Math.round(ack.latencySamples)));
+            const lat = Math.max(0, Math.round(ack.latencySamples));
+            const prevLat = this.externalSlotLatencySamples.get(fullKey);
+            this.externalSlotLatencySamples.set(fullKey, lat);
+            if (prevLat !== lat) {
+              this.notifySlotLatencyListeners();
+            }
+          }
+          if (typeof ack.tailSamples === 'number' && Number.isFinite(ack.tailSamples)) {
+            this.externalSlotTailSamples.set(fullKey, Math.max(0, Math.round(ack.tailSamples)));
+          }
+          if (typeof ack.pdcSamples === 'number' && Number.isFinite(ack.pdcSamples)) {
+            this.telemetry.pdcSamples = Math.max(0, Math.round(ack.pdcSamples));
+            this.telemetry.pdcMs =
+              (this.telemetry.pdcSamples / Math.max(8000, this.telemetry.sampleRate)) * 1000;
+            this.dirtyTelemetry = true;
+            this.scheduleUiFlush();
           }
           if (this.instrumentWclapKeys.has(fullKey)) {
             this.flushPendingSynthNotes(trackId);
@@ -5338,7 +5391,13 @@ export class DspHost {
     this.mountedBuiltinSlots.clear();
     this.pendingBuiltinMounts.clear();
     this.readyExternalSlots.clear();
+    const hadLatencies = this.externalSlotLatencySamples.size > 0;
     this.externalSlotLatencySamples.clear();
+    this.externalSlotTailSamples.clear();
+    this.retrospectiveCaptureArmed = false;
+    if (hadLatencies) {
+      this.notifySlotLatencyListeners();
+    }
     this.pendingSynthNotes.clear();
     this.pendingHrirResolvers.clear();
     this.pendingWeightsResolvers.clear();
