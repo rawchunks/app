@@ -1,6 +1,7 @@
 import type { StateCreator } from 'zustand';
 import { toast } from 'sonner';
-import { extractBipolarPeaksFromUrl, seedResolvedPeaks } from '../../audio/peaks';
+import { extractBipolarPeaksFromUrl, readPeaks, seedResolvedPeaks } from '../../audio/peaks';
+import { getCachedDecodedAudioBuffer, setCachedDecodedAudioBuffer } from '../../audio/fetch';
 import { dawEngine } from '../engine';
 import { wclapHost } from '../wclap';
 import { getStemColor } from '../palette';
@@ -30,6 +31,68 @@ import { normalizeSectionEdits } from './sections';
 import { syncActiveSynthVersion } from './synths';
 import { consolidateCanonicalTracks, formatLayerDisplayName } from './tracks';
 import type { HistoryRuntime } from './history';
+
+const EDITING_AUDIO_PREFIX = '/api/editing/audio/';
+
+function extractEditingAudioPath(url: string | undefined): string | null {
+  if (!url || !url.includes(EDITING_AUDIO_PREFIX)) return null;
+  try {
+    const parsed = new URL(url, 'https://local.invalid');
+    if (!parsed.pathname.startsWith(EDITING_AUDIO_PREFIX)) return null;
+    const decodedRel = decodeURIComponent(parsed.pathname.slice(EDITING_AUDIO_PREFIX.length));
+    return decodedRel ? `/${decodedRel}` : null;
+  } catch (err) {
+    console.warn('[takes] Failed to parse editing audio proxy URL:', err);
+    return null;
+  }
+}
+
+function extractCanonicalPathname(url: string | undefined): string | null {
+  if (!url || url.includes(EDITING_AUDIO_PREFIX)) return null;
+  if (!url.startsWith('https://') && !url.startsWith('http://')) return null;
+  try {
+    return decodeURIComponent(new URL(url).pathname);
+  } catch (err) {
+    console.warn('[takes] Failed to parse canonical audio URL:', err);
+    return null;
+  }
+}
+
+function isProxyToCanonicalUpgrade(fromUrl: string | undefined, toUrl: string | undefined): boolean {
+  const proxyPath = extractEditingAudioPath(fromUrl);
+  if (!proxyPath) return false;
+  const canonicalPath = extractCanonicalPathname(toUrl);
+  if (!canonicalPath) return false;
+  return canonicalPath === proxyPath || canonicalPath.endsWith(proxyPath);
+}
+
+function areSameProxyEditingAudio(urlA: string | undefined, urlB: string | undefined): boolean {
+  const pathA = extractEditingAudioPath(urlA);
+  if (!pathA) return false;
+  const pathB = extractEditingAudioPath(urlB);
+  return pathB !== null && pathA === pathB;
+}
+
+function aliasAudioResourceCaches(fromUrl: string, toUrl: string): void {
+  if (!fromUrl || !toUrl || fromUrl === toUrl) return;
+  const existingBuf = getCachedDecodedAudioBuffer(fromUrl);
+  if (existingBuf) {
+    setCachedDecodedAudioBuffer(toUrl, existingBuf);
+  }
+  const existingPeaks = readPeaks(fromUrl);
+  if (existingPeaks && !readPeaks(toUrl)) {
+    seedResolvedPeaks(toUrl, {
+      mins: Array.from(existingPeaks.mins),
+      maxs: Array.from(existingPeaks.maxs),
+      rms: Array.from(existingPeaks.rms),
+      ...(existingPeaks.low ? { low: Array.from(existingPeaks.low) } : {}),
+      ...(existingPeaks.mid ? { mid: Array.from(existingPeaks.mid) } : {}),
+      ...(existingPeaks.high ? { high: Array.from(existingPeaks.high) } : {}),
+      bins: existingPeaks.bins,
+      duration: existingPeaks.duration,
+    });
+  }
+}
 
 export type TakesSlice = Pick<
   DAWState,
