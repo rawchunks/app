@@ -1175,6 +1175,7 @@ function evalMiniNode(
   cycleIndex: number,
   slotSeed: number,
   out: StrudelEvent[],
+  occurrenceIndex = 0,
 ): void {
   if (out.length >= 256 || endTime <= startTime) return;
 
@@ -1184,7 +1185,17 @@ function evalMiniNode(
 
     case 'parallel':
       for (let i = 0; i < node.lanes.length; i++) {
-        evalMiniNode(node.lanes[i], startTime, endTime, defaultType, scaleSpec, cycleIndex, slotSeed * 31 + i + 1, out);
+        evalMiniNode(
+          node.lanes[i],
+          startTime,
+          endTime,
+          defaultType,
+          scaleSpec,
+          cycleIndex,
+          slotSeed * 31 + i + 1,
+          out,
+          occurrenceIndex + i,
+        );
       }
       return;
 
@@ -1196,7 +1207,17 @@ function evalMiniNode(
       for (let i = 0; i < node.items.length; i++) {
         const it = node.items[i];
         const dur = (it.weight / totalWeight) * totalDur;
-        evalMiniNode(it.node, cursor, cursor + dur, defaultType, scaleSpec, cycleIndex, slotSeed * 37 + i + 1, out);
+        evalMiniNode(
+          it.node,
+          cursor,
+          cursor + dur,
+          defaultType,
+          scaleSpec,
+          cycleIndex,
+          slotSeed * 37 + i + 1,
+          out,
+          occurrenceIndex * Math.max(1, node.items.length) + i,
+        );
         cursor += dur;
       }
       return;
@@ -1206,14 +1227,35 @@ function evalMiniNode(
       if (node.items.length === 0) return;
       const chosenIdx = ((cycleIndex % node.items.length) + node.items.length) % node.items.length;
       const nextCycle = Math.floor(cycleIndex / node.items.length);
-      evalMiniNode(node.items[chosenIdx], startTime, endTime, defaultType, scaleSpec, nextCycle, slotSeed * 41 + chosenIdx + 1, out);
+      evalMiniNode(
+        node.items[chosenIdx],
+        startTime,
+        endTime,
+        defaultType,
+        scaleSpec,
+        nextCycle,
+        slotSeed * 41 + chosenIdx + 1,
+        out,
+        occurrenceIndex,
+      );
       return;
     }
 
     case 'choice': {
       if (node.items.length === 0) return;
-      const chosenIdx = ((cycleIndex % node.items.length) + node.items.length) % node.items.length;
-      evalMiniNode(node.items[chosenIdx], startTime, endTime, defaultType, scaleSpec, cycleIndex, slotSeed * 43 + chosenIdx + 1, out);
+      const n = node.items.length;
+      const chosenIdx = (((cycleIndex + occurrenceIndex) % n) + n) % n;
+      evalMiniNode(
+        node.items[chosenIdx],
+        startTime,
+        endTime,
+        defaultType,
+        scaleSpec,
+        cycleIndex,
+        slotSeed * 43 + chosenIdx + 1,
+        out,
+        occurrenceIndex,
+      );
       return;
     }
 
@@ -1230,6 +1272,7 @@ function evalMiniNode(
           cycleIndex,
           slotSeed * 53 + r + 1,
           out,
+          occurrenceIndex * mult + r,
         );
       }
       return;
@@ -1238,7 +1281,17 @@ function evalMiniNode(
     case 'slow': {
       const div = Math.max(1, node.div);
       if (div > 1 && ((cycleIndex % div) + div) % div !== 0) return;
-      evalMiniNode(node.child, startTime, endTime, defaultType, scaleSpec, Math.floor(cycleIndex / div), slotSeed * 59 + 1, out);
+      evalMiniNode(
+        node.child,
+        startTime,
+        endTime,
+        defaultType,
+        scaleSpec,
+        Math.floor(cycleIndex / div),
+        slotSeed * 59 + 1,
+        out,
+        occurrenceIndex,
+      );
       return;
     }
 
@@ -1251,18 +1304,19 @@ function evalMiniNode(
           Math.round(startTime * 10000);
         if (deterministicHash(seed) < node.prob) return;
       }
-      evalMiniNode(node.child, startTime, endTime, defaultType, scaleSpec, cycleIndex, slotSeed, out);
+      evalMiniNode(node.child, startTime, endTime, defaultType, scaleSpec, cycleIndex, slotSeed, out, occurrenceIndex);
       return;
     }
 
     case 'euclid': {
       if (node.n <= 0) {
-        evalMiniNode(node.child, startTime, endTime, defaultType, scaleSpec, cycleIndex, slotSeed, out);
+        evalMiniNode(node.child, startTime, endTime, defaultType, scaleSpec, cycleIndex, slotSeed, out, occurrenceIndex);
         return;
       }
       const n = Math.min(64, node.n);
       if (node.k <= 0) return;
       const stepDur = (endTime - startTime) / n;
+      let hitCount = 0;
       for (let i = 0; i < n; i++) {
         const idx = (((i - node.r) % n) + n) % n;
         if ((idx * node.k) % n < node.k) {
@@ -1275,7 +1329,9 @@ function evalMiniNode(
             cycleIndex,
             slotSeed * 61 + i + 1,
             out,
+            occurrenceIndex * Math.max(1, node.k) + hitCount,
           );
+          hitCount += 1;
         }
       }
       return;
