@@ -99,7 +99,6 @@ const FORBIDDEN_SUBSTRINGS: readonly string[] = [
   'musetric',
   'embeddings',
   'thirdweb',
-  'paypal',
   'zerohash',
   'splice',
   'loopcloud',

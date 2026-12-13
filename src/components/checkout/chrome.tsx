@@ -4,7 +4,6 @@ import { Button } from '@/components/ui/button';
 
 const INTERNAL_ERROR_PATTERNS = [
   /thirdweb/i,
-  /paypal/i,
   /entrypoint/i,
   /swig/i,
   /userop/i,
