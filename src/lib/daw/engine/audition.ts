@@ -38,6 +38,7 @@ export interface AuditionHooks {
   areAudibleClipsResident: () => boolean;
   ensureTrackClipsReady: (track: DAWTrack) => void;
   ensureAudibleClipsAttached: () => void;
+  flushDecodedClipToHost?: (trackId: string, clipId: string) => boolean;
 }
 
 export class AuditionController {
@@ -319,7 +320,7 @@ export class AuditionController {
       for (const id of ids) {
         const track = tracks.find((t) => t.id === id);
         if (!track || !Array.isArray(track.clips)) continue;
-        this.hooks.ensureTrackClipsReady(track);
+        this.flushTrackDecodedClips(track);
       }
     }
     // Single atomic mixer + master-placements batch (<= 2.67ms A/B switch)
@@ -327,6 +328,37 @@ export class AuditionController {
     if (this.ctx.host.isPlaying() && this.ctx.timeUpdateTimer === null) {
       this.hooks.startTimeTracker();
     }
+  }
+
+  private flushTrackDecodedClips(track: DAWTrack): void {
+    if (!this.ctx.isInitialized || !this.ctx.host.isReady) return;
+    if (this.hooks.flushDecodedClipToHost && Array.isArray(track.clips)) {
+      for (const clip of track.clips) {
+        if (clip.url) {
+          this.hooks.flushDecodedClipToHost(track.id, clip.id);
+        }
+      }
+    }
+    this.hooks.ensureTrackClipsReady(track);
+  }
+
+  private flushAudibleDecodedClips(): void {
+    if (!this.ctx.isInitialized || !this.ctx.host.isReady) return;
+    if (this.hooks.flushDecodedClipToHost) {
+      const state = this.ctx.session.getState();
+      for (const track of state.tracks) {
+        if (track.mounted === false || !Array.isArray(track.clips)) continue;
+        const isMuted = Boolean(track.mixer?.muted ?? track.muted);
+        const isSolo = Boolean(track.mixer?.solo ?? track.solo);
+        if (track.id !== 'master' && isMuted && !isSolo) continue;
+        for (const clip of track.clips) {
+          if (clip.url) {
+            this.hooks.flushDecodedClipToHost(track.id, clip.id);
+          }
+        }
+      }
+    }
+    this.hooks.ensureAudibleClipsAttached();
   }
 
   private ensureClipsLoading(track: DAWTrack): void {
@@ -371,7 +403,7 @@ export class AuditionController {
     this.ctx.session.setAuditionId(null);
 
     if (this.ctx.isInitialized && this.ctx.host.isReady) {
-      this.hooks.ensureAudibleClipsAttached();
+      this.flushAudibleDecodedClips();
     }
 
     if (
@@ -436,14 +468,14 @@ export class AuditionController {
       this.auditionTrackId = targetTrack.id;
       this.ctx.session.setAuditionId(targetTrack.id);
       if (this.ctx.isInitialized && this.ctx.host.isReady) {
-        this.hooks.ensureTrackClipsReady(targetTrack);
+        this.flushTrackDecodedClips(targetTrack);
       }
     } else {
       this.auditionTrackId = null;
       this.auditionLayerIds = null;
       this.ctx.session.setAuditionId(null);
       if (this.ctx.isInitialized && this.ctx.host.isReady) {
-        this.hooks.ensureAudibleClipsAttached();
+        this.flushAudibleDecodedClips();
       }
     }
 
@@ -520,7 +552,7 @@ export class AuditionController {
     if (this.ctx.isInitialized && this.ctx.host.isReady) {
       for (const id of ids) {
         const track = tracks.find((t) => t.id === id);
-        if (track) this.hooks.ensureTrackClipsReady(track);
+        if (track) this.flushTrackDecodedClips(track);
       }
     }
 
@@ -598,7 +630,7 @@ export class AuditionController {
     this.ctx.session.setAuditionId(trackId);
 
     if (this.ctx.isInitialized && this.ctx.host.isReady) {
-      this.hooks.ensureTrackClipsReady(track);
+      this.flushTrackDecodedClips(track);
     }
 
     // 1-quantum atomic hot-switch fast path when already playing & clips resident in WASM
