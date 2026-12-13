@@ -304,6 +304,75 @@ export async function downloadSong(url: string, filename: string, userAddress?: 
   }
 }
 
+export function fetchSongProjectDedup(
+  idOrSlug: string,
+  options?: {
+    creatorSlug?: string;
+    userAddress?: string;
+    isPrivate?: boolean;
+    queryClient?: QueryClient | null;
+    signal?: AbortSignal;
+  },
+): Promise<{ song: Song; meta: SongMeta }> {
+  const cleanCreator = options?.creatorSlug?.trim() || '';
+  const key = cleanCreator ? `${idOrSlug}|${cleanCreator.toLowerCase()}` : idOrSlug;
+  const cachedSong = getCachedSongRecord(idOrSlug);
+  const cachedMeta = getCachedSongMeta(idOrSlug);
+  if (cachedSong && cachedMeta) {
+    return Promise.resolve({ song: cachedSong, meta: cachedMeta });
+  }
+
+  let shared = inflightMeta.get(key);
+  if (!shared) {
+    const qs = cleanCreator ? `?creator=${encodeURIComponent(cleanCreator)}` : '';
+    const path = `/api/songs/${encodeURIComponent(idOrSlug)}${qs}`;
+    const viewer = options?.userAddress?.trim() || '';
+    const qc = options?.queryClient ?? activeQueryClient;
+
+    shared = (async () => {
+      let res: Response;
+      if (!options?.isPrivate) {
+        res = await api.fetch(path);
+        if ((res.status === 401 || res.status === 403 || res.status === 404) && viewer) {
+          res = await api.fetch(path, { userAddress: viewer });
+        }
+      } else {
+        res = await api.fetch(path, viewer ? { userAddress: viewer } : undefined);
+      }
+
+      let data: any = null;
+      try {
+        data = await res.json();
+      } catch (parseErr) {
+        console.warn('[songs] Failed to parse song detail JSON:', parseErr);
+      }
+
+      const rec = Array.isArray(data) ? data[0] : (data?.song || (data?.id ? data : null));
+      if (!res.ok || !rec?.id) {
+        throw new Error(data?.error || 'Track not found');
+      }
+
+      const fetchedSong = rec as Song;
+      const meta = extractSongMeta(data);
+      setCachedSongRecord(fetchedSong);
+      setCachedSongMeta(fetchedSong.id, meta);
+      if (fetchedSong.id !== idOrSlug) {
+        setCachedSongMeta(idOrSlug, meta);
+      }
+      qc?.setQueryData(keys.songs.detail(fetchedSong.id, viewer || undefined), fetchedSong);
+      qc?.setQueryData(keys.songs.meta(fetchedSong.id), meta);
+      return { song: fetchedSong, meta };
+    })().finally(() => {
+      if (inflightMeta.get(key) === shared) {
+        inflightMeta.delete(key);
+      }
+    });
+    inflightMeta.set(key, shared);
+  }
+
+  return raceWithSignal(shared, options?.signal);
+}
+
 export function prefetchSong(
   queryClient: QueryClient | null,
   song: Song | null | undefined,
