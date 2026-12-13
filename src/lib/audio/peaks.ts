@@ -155,19 +155,123 @@ class Gate {
   }
 }
 
+const remotePeaksGate = new Gate(REMOTE_PEAKS_MAX_CONCURRENCY);
+const wavFallbackGate = new Gate(MAX_PEAK_WAV_FALLBACK_CONCURRENCY);
+
 export function clearPeakMemoryCaches(): void {
   canonicalPeakCache.clear();
   resolvedCanonicalPeaks.clear();
   opfsPendingHydrations.clear();
   idbHydrationStarted = false;
+  dawOpfsActive = false;
 }
 
-const canonicalPeakCache = new Map<string, Promise<BipolarPeaks>>();
+const canonicalPeakCache = new Map<string, Task>();
 const resolvedCanonicalPeaks = new Map<string, BipolarPeaks>();
 const opfsPendingHydrations = new Set<string>();
 
 let idbHydrationStarted = false;
 let staleLocalStoragePurged = false;
+let dawOpfsActive = false;
+
+function isEditorRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const pathname = window.location?.pathname;
+  if (typeof pathname !== 'string') return false;
+  return pathname === '/editor' || pathname.startsWith('/editor/');
+}
+
+function canUseDawOpfs(priority: AudioLoadPriority = 'normal'): boolean {
+  if (priority === 'high' || dawOpfsActive || isEditorRoute()) return true;
+  return typeof indexedDB === 'undefined';
+}
+
+function songPeakKey(songId: string): string {
+  return `song:${songId}`;
+}
+
+function collectTargets(cleanUrl: string, cleanSongId: string): string[] {
+  const targets: string[] = [];
+  if (cleanUrl) targets.push(cleanUrl);
+  if (cleanSongId) {
+    const key = songPeakKey(cleanSongId);
+    if (!targets.includes(key)) targets.push(key);
+  }
+  return targets;
+}
+
+function isHttpAudioUrl(url: string): boolean {
+  return url.startsWith('https://') || url.startsWith('http://');
+}
+
+function buildRemotePeaksEndpoint(url: string, songId: string, bins: number): string | null {
+  const hasHttpUrl = isHttpAudioUrl(url);
+  if (!hasHttpUrl && !songId) return null;
+  const params = new URLSearchParams();
+  if (hasHttpUrl) params.set('url', url);
+  if (songId) params.set('songId', songId);
+  params.set('bins', String(bins));
+  return `${API_URL}/api/editing/peaks?${params.toString()}`;
+}
+
+function getAuthenticatedAddress(): string | undefined {
+  try {
+    const sub = api.getSignedSessionPayload?.()?.sub;
+    if (typeof sub === 'string' && sub.trim()) return sub.trim();
+  } catch (err) {
+    console.warn('[peaks] Failed to read signed session payload:', err);
+  }
+  try {
+    const addr = compose.wallets?.current?.()?.address;
+    if (typeof addr === 'string' && addr.trim()) return addr.trim();
+  } catch (err) {
+    console.warn('[peaks] Failed to read active wallet address:', err);
+  }
+  return undefined;
+}
+
+async function fetchRemotePeaks(endpoint: string, signal: AbortSignal): Promise<BipolarPeaks | null> {
+  return remotePeaksGate.run(async () => {
+    let authRetryUsed = false;
+    let userAddress: string | undefined;
+
+    for (let attempt = 0; attempt <= REMOTE_PEAKS_MAX_429_RETRIES; attempt++) {
+      if (signal.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      const resp = await api.fetch(
+        endpoint,
+        userAddress ? { signal, userAddress } : { signal },
+      );
+
+      if (resp.ok) {
+        const data = await resp.json();
+        return hydratePeakRecord(data);
+      }
+
+      if (resp.status === 401 && !authRetryUsed) {
+        const authAddr = getAuthenticatedAddress();
+        if (authAddr) {
+          authRetryUsed = true;
+          userAddress = authAddr;
+          attempt--;
+          continue;
+        }
+        return null;
+      }
+
+      if (resp.status === 429 && attempt < REMOTE_PEAKS_MAX_429_RETRIES) {
+        const retryAfterHeader = resp.headers?.get?.('retry-after') ?? null;
+        const delayMs = parseRetryAfterMs(retryAfterHeader);
+        await waitWithSignal(delayMs, signal);
+        continue;
+      }
+
+      return null;
+    }
+    return null;
+  }, signal);
+}
 
 /**
  * One-time migration cleanup on boot: deletes stale `peak:*` / `peak:lru` entries from
