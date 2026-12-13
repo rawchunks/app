@@ -1,6 +1,7 @@
 import {
   isIdentityWaveSculpt,
   mergeIntervals,
+  type DAWClip,
   type DAWTrack,
   type WaveSculptState,
 } from '../types';
@@ -18,8 +19,10 @@ import {
 import { computeMakeupGain, resolveOffset } from '../../audio/measure';
 import {
   applyWaveSculptToAudioBuffer,
+  canUseNativeWasmSculpt,
   composeWaveSculpts,
   getTrackOwnSculpt,
+  type SculptClipWindow,
 } from '../../audio/sculpt';
 import { stretchAudioBuffer } from '../stretch';
 import { createStereoAudioBuffer } from '../logger';
@@ -37,6 +40,9 @@ export interface ClipLoadEntry {
   duration?: number;
   signature: string;
   sculpt?: WaveSculptState;
+  sculptMode?: 'flat' | 'wasm' | 'js';
+  sculptedBuffer?: AudioBuffer;
+  sculptedWindowKey?: string;
   reversed?: boolean;
   loaded: boolean;
   promise: Promise<void>;
@@ -149,6 +155,9 @@ interface PendingUploadEntry {
 
 export class ClipController {
   public loading = new Map<string, Promise<void>>();
+  public preloadingClips = new Map<string, Promise<void>>();
+  private preloadingClipUrls = new Map<string, string>();
+  private urlUpgrades = new Map<string, string>();
   public clipLoads = new Map<string, ClipLoadEntry>();
   private pendingUploadBuffers = new Map<string, PendingUploadEntry>();
   public lastSyncedClipSig = new Map<string, string>();
@@ -394,6 +403,54 @@ export class ClipController {
     return !audibleIds.has(track.id);
   }
 
+  private computeClipWindow(
+    audioBuffer: AudioBuffer,
+    offset = 0,
+    duration?: number,
+  ): { clipWindow: SculptClipWindow; windowKey: string } {
+    const bufDur =
+      audioBuffer.duration > 0
+        ? audioBuffer.duration
+        : audioBuffer.sampleRate > 0
+          ? audioBuffer.length / audioBuffer.sampleRate
+          : 0;
+    const off = resolveOffset(bufDur, offset);
+    const maxSpan = Math.max(0.01, bufDur - off);
+    const dur = duration !== undefined && duration > 0 ? Math.min(duration, maxSpan) : maxSpan;
+    const clipWindow: SculptClipWindow = { offsetSec: off, durationSec: dur };
+    const windowKey = `${audioBuffer.sampleRate}|${audioBuffer.numberOfChannels}|${audioBuffer.length}|${off.toFixed(4)}|${dur.toFixed(4)}`;
+    return { clipWindow, windowKey };
+  }
+
+  private resolvePlacementAnchors(
+    trackId: string,
+    clipId: string,
+    clipAnchors?: DAWClip['anchors'],
+  ): DAWClip['anchors'] | undefined {
+    const effectiveSculpt = this.getEffectiveClipSculpt(trackId, clipId);
+    const sculptAnchors =
+      effectiveSculpt && canUseNativeWasmSculpt(effectiveSculpt)
+        ? (effectiveSculpt.anchors && effectiveSculpt.anchors.length > 0
+            ? effectiveSculpt.anchors
+            : effectiveSculpt.granularAnchors)
+        : undefined;
+    if (!sculptAnchors || sculptAnchors.length === 0) {
+      return clipAnchors && clipAnchors.length > 0 ? clipAnchors : undefined;
+    }
+    const mapped = sculptAnchors.map((a) => ({
+      position: Math.max(0, Math.min(1, Number(a.position) || 0)),
+      radius: Math.max(0.004, Math.min(0.5, Number(a.radius) || 0.02)),
+      gainDb: Math.max(-24, Math.min(24, Number(a.gainDb) || 0)),
+      timeShift: Math.max(-0.25, Math.min(0.25, Number(a.timeShift) || 0)),
+      bend: Math.max(-1, Math.min(1, Number(a.bend) || 0)),
+      smash: Math.max(0, Math.min(1, Number(a.smash) || 0)),
+      smooth: Math.max(0, Math.min(1, Number(a.smooth) || 0)),
+      sharpen: Math.max(0, Math.min(1, Number(a.sharpen) || 0)),
+    }));
+    if (!clipAnchors || clipAnchors.length === 0) return mapped;
+    return [...clipAnchors, ...mapped];
+  }
+
   private buildTrackPlacements(trackId: string): ClipPlacement[] {
     const nodes = this.graph.getTrackNodes(trackId);
     if (!nodes?.players) return [];
@@ -441,8 +498,7 @@ export class ClipController {
       const gainDb = storeClip?.gainDb ?? handle.gainDb;
       const pan = storeClip?.pan ?? handle.pan;
       const warpMarkers = storeClip?.warpMarkers ?? handle.warpMarkers;
-      const anchors =
-        storeClip?.anchors && storeClip.anchors.length > 0 ? storeClip.anchors : undefined;
+      const anchors = this.resolvePlacementAnchors(trackId, clipId, storeClip?.anchors);
       const gainEnvelope =
         storeClip?.gainEnvelope && storeClip.gainEnvelope.length > 0
           ? shiftGainEnvelopeForSegment(storeClip.gainEnvelope, 0)
@@ -502,22 +558,69 @@ export class ClipController {
       .tracks.find((t) => t.id === trackId)
       ?.clips.find((c) => c.id === clipId);
     const isReversed = Boolean(storeClip?.reversed);
-    const loadEntry = this.clipLoads.get(key);
-    if (loadEntry) {
+    let loadEntry = this.clipLoads.get(key);
+    if (!loadEntry) {
+      const entryUrl = storeClip?.url || this.pendingUploadBuffers.get(key)?.url || '';
+      loadEntry = {
+        trackId,
+        clipId,
+        url: entryUrl,
+        startTime,
+        offset,
+        duration,
+        signature: JSON.stringify([entryUrl, startTime, offset, duration, isReversed]),
+        reversed: isReversed,
+        loaded: true,
+        promise: Promise.resolve(),
+      };
+      this.clipLoads.set(key, loadEntry);
+    }
+
+    const hasActiveSculpt = Boolean(sculpt && !isIdentityWaveSculpt(sculpt));
+    const useNativeWasm = hasActiveSculpt && canUseNativeWasmSculpt(sculpt);
+    const nextMode: 'flat' | 'wasm' | 'js' = !hasActiveSculpt ? 'flat' : useNativeWasm ? 'wasm' : 'js';
+
+    const url = loadEntry.url || storeClip?.url || this.pendingUploadBuffers.get(key)?.url || '';
+    let effectiveBuffer: AudioBuffer = audioBuffer;
+
+    if (nextMode === 'js') {
+      const { clipWindow, windowKey } = this.computeClipWindow(audioBuffer, offset, duration);
+      const reusableTarget =
+        loadEntry.sculptMode === 'js' &&
+        loadEntry.sculptedBuffer &&
+        loadEntry.sculptedWindowKey === windowKey
+          ? loadEntry.sculptedBuffer
+          : undefined;
+      const sculptedBuffer = applyWaveSculptToAudioBuffer(
+        audioBuffer,
+        sculpt,
+        reusableTarget,
+        dirtyRange,
+        clipWindow,
+      );
       loadEntry.sculpt = sculpt;
+      loadEntry.sculptMode = 'js';
+      loadEntry.sculptedBuffer = sculptedBuffer;
+      loadEntry.sculptedWindowKey = windowKey;
       loadEntry.reversed = isReversed;
       loadEntry.loaded = true;
+      effectiveBuffer = isReversed ? reverseAudioBuffer(sculptedBuffer) : sculptedBuffer;
+      const uploadSig = `${url}|${effectiveBuffer.sampleRate}|${effectiveBuffer.numberOfChannels}|${effectiveBuffer.length}|${JSON.stringify(sculpt)}|${windowKey}|${isReversed ? 'rev' : 'fwd'}`;
+      this.ctx.host.uploadClip(key, url, effectiveBuffer, uploadSig);
+    } else {
+      loadEntry.sculpt = sculpt;
+      loadEntry.sculptMode = nextMode;
+      loadEntry.sculptedBuffer = undefined;
+      loadEntry.sculptedWindowKey = undefined;
+      loadEntry.reversed = isReversed;
+      loadEntry.loaded = true;
+      const rawSig = `${url}|${audioBuffer.sampleRate}|${audioBuffer.numberOfChannels}|${audioBuffer.length}|flat|${isReversed ? 'rev' : 'fwd'}`;
+      const existingMeta = this.ctx.host.uploadedClipMeta.get(key);
+      if (!existingMeta || existingMeta.signature !== rawSig) {
+        effectiveBuffer = isReversed ? reverseAudioBuffer(audioBuffer) : audioBuffer;
+        this.ctx.host.uploadClip(key, url, effectiveBuffer, rawSig);
+      }
     }
-    const hasActiveSculpt = Boolean(sculpt && !isIdentityWaveSculpt(sculpt));
-    const sculptedBuffer = hasActiveSculpt
-      ? applyWaveSculptToAudioBuffer(audioBuffer, sculpt, undefined, dirtyRange)
-      : audioBuffer;
-    const effectiveBuffer = isReversed ? reverseAudioBuffer(sculptedBuffer) : sculptedBuffer;
-
-    const sculptHash = hasActiveSculpt ? JSON.stringify(sculpt) : 'flat';
-    const url = loadEntry?.url ?? '';
-    const uploadSig = `${url}|${effectiveBuffer.sampleRate}|${effectiveBuffer.numberOfChannels}|${effectiveBuffer.length}|${sculptHash}|${isReversed ? 'rev' : 'fwd'}`;
-    this.ctx.host.uploadClip(key, url, effectiveBuffer, uploadSig);
 
     // If the AudioWorklet is not yet ready, hold a temporary reference so reuploadAllClipsToHost()
     // uploads the PCM the instant host.init() finishes, then releases the JS reference immediately!
