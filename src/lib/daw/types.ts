@@ -458,16 +458,18 @@ const SYNTH_WAVE_CODE_MAP: Readonly<Record<string, number>> = {
   tri: 1,
   saw: 2,
   sawtooth: 2,
-  supersaw: 2,
   square: 3,
   sq: 3,
   pulse: 3,
+  rhodes: 4,
+  epiano: 4,
+  supersaw: 5,
 };
 
 export function encodeSynthWave(wave?: string | number | null): number {
   if (typeof wave === 'number' && Number.isFinite(wave)) {
     const rounded = Math.round(wave);
-    return rounded >= 0 && rounded <= 3 ? rounded : -1;
+    return rounded >= 0 && rounded <= 5 ? rounded : -1;
   }
   if (typeof wave !== 'string') return -1;
   const key = wave.trim().toLowerCase();
@@ -592,7 +594,7 @@ export type WorkbenchTab = 'master' | 'eq' | 'bus' | 'fx' | 'instruments' | 'sta
 export type RightTab = 'create' | 'lyrics' | 'assistant';
 export type TypingTarget = 'keys' | 'drums' | null;
 export type SpectralMode = 'wave' | 'spec' | 'blend';
-export type StageTool = 'select' | 'split' | 'warp' | 'slip';
+export type StageTool = 'select' | 'sculpt' | 'split' | 'warp' | 'slip';
 
 export type WordFxPreset = 'delayThrow' | 'hallTail' | 'deess' | 'formant' | 'gainNudge';
 
@@ -888,7 +890,7 @@ export interface ProjectInput {
 }
 
 export type AutoPassMode = 'trim' | 'preview' | null;
-export type DawStageTool = 'select' | 'split' | 'warp' | 'slip';
+export type DawStageTool = StageTool;
 
 export interface DAWState {
   songId: string;
@@ -1466,6 +1468,9 @@ export const DEFAULT_SYNTH_PLUGIN_PARAMS: Readonly<Record<string, number>> = {
   '25': 1,
   '26': 0,
   '27': 0,
+  '28': -1,
+  '29': 20000,
+  '30': 20,
 };
 
 export const DEFAULT_ORBIT_PLUGIN_PARAMS: Readonly<Record<string, number>> = {

@@ -3,6 +3,7 @@ import { BEAT_STEPS, DRUM_STEPS } from '../notes';
 import { parseStrudelPattern } from '../strudel/parse';
 import { getDecodedAudioBuffer } from '../../audio/fetch';
 import { encodeDrumVoice, type DrumHitTrigger, type SynthNoteTrigger } from '../host';
+import { reverseAudioBuffer } from './clips';
 import type { EngineContext } from './context';
 
 export interface SamplerAuditionOptions {
@@ -14,6 +15,7 @@ export interface SamplerAuditionOptions {
   trackId?: string;
   clipKey?: string;
   url?: string;
+  reversed?: boolean;
 }
 
 export interface SynthGraphHooks {
@@ -326,10 +328,15 @@ export function buildStrudelEvents(
     const cycleEvents = patternCycles[cyc % patternCycles.length];
     const cycStart = cyc * cycleDurationSeconds;
     for (const ev of cycleEvents) {
-      const startSec = cycStart + ev.time * cycleDurationSeconds;
+      const isReversed = Boolean(ev.reversed || (ev.speed !== undefined && ev.speed < 0));
+      const normTime = isReversed ? Math.max(0, 1 - ev.time - ev.duration) : ev.time;
+      const startSec = cycStart + normTime * cycleDurationSeconds;
       const durSec = Math.max(0.05, ev.duration * cycleDurationSeconds);
       const velocity = Math.max(0.05, Math.min(1, ev.gain ?? 0.8));
-      const speedVal = ev.speed !== undefined && ev.speed > 0 ? ev.speed : 1;
+      const speedVal =
+        ev.speed !== undefined && Number.isFinite(ev.speed) && ev.speed !== 0
+          ? Math.abs(ev.speed)
+          : 1;
       const speedSemi = speedVal !== 1 ? 12 * Math.log2(speedVal) : 0;
       if (ev.room !== undefined && ev.room > maxRoom) maxRoom = Math.min(1, ev.room);
       if (ev.delay !== undefined && ev.delay > maxDelay) maxDelay = Math.min(1, ev.delay);
@@ -341,6 +348,7 @@ export function buildStrudelEvents(
           startSec,
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
           ...(Math.abs(speedSemi) > 0.01 ? { tuneSemi: Math.max(-24, Math.min(24, speedSemi)) } : {}),
+          ...(isReversed ? { reversed: true } : {}),
         });
       } else {
         const baseMidi = pitchToMidi(ev.value);
@@ -354,11 +362,15 @@ export function buildStrudelEvents(
           ...(ev.lpf !== undefined ? { lpfHz: Math.max(40, Math.min(20000, ev.lpf)) } : {}),
           ...(ev.hpf !== undefined ? { hpfHz: Math.max(20, Math.min(18000, ev.hpf)) } : {}),
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
+          ...(isReversed ? { reversed: true } : {}),
           gain: velocity,
         });
       }
     }
   }
+
+  synthNotes.sort((a, b) => (a.startSec ?? 0) - (b.startSec ?? 0));
+  drumHits.sort((a, b) => (a.startSec ?? 0) - (b.startSec ?? 0));
 
   return { synthNotes, drumHits, maxRoom, maxDelay };
 }
@@ -500,19 +512,43 @@ export class SynthController {
     await this.ctx.resumeAudioContext();
 
     let clipId: number | undefined;
+    let bufDur = 0;
+    const isReversed = Boolean(opts?.reversed);
     if (typeof source === 'string') {
-      const existingMeta = this.ctx.host.uploadedClipMeta.get(opts?.clipKey ?? source);
+      const baseKey = opts?.clipKey ?? `preview:sampler:${source}`;
+      const targetKey = isReversed ? `${baseKey}:rev` : (opts?.clipKey ?? source);
+      const existingMeta = this.ctx.host.uploadedClipMeta.get(targetKey);
       if (existingMeta) {
         clipId = existingMeta.clipId;
+        bufDur = existingMeta.durationSec;
       } else {
-        const buffer = await getDecodedAudioBuffer(source, 'high');
-        const clipKey = opts?.clipKey ?? `preview:sampler:${source}`;
-        clipId = this.ctx.host.uploadClip(clipKey, source, buffer).clipId;
+        const rawBuf = await getDecodedAudioBuffer(source, 'high');
+        bufDur = rawBuf.duration > 0 ? rawBuf.duration : rawBuf.length / Math.max(8000, rawBuf.sampleRate || 48000);
+        const uploadBuf = isReversed ? reverseAudioBuffer(rawBuf) : rawBuf;
+        const clipKey = isReversed ? targetKey : (opts?.clipKey ?? `preview:sampler:${source}`);
+        clipId = this.ctx.host.uploadClip(clipKey, source, uploadBuf).clipId;
       }
     } else {
       const url = opts?.url ?? 'preview://sampler';
-      const clipKey = opts?.clipKey ?? `preview:sampler:${source.length}:${source.sampleRate}`;
-      clipId = this.ctx.host.uploadClip(clipKey, url, source).clipId;
+      const baseKey = opts?.clipKey ?? `preview:sampler:${source.length}:${source.sampleRate}`;
+      const clipKey = isReversed ? `${baseKey}:rev` : baseKey;
+      bufDur = source.duration > 0 ? source.duration : source.length / Math.max(8000, source.sampleRate || 48000);
+      const existingMeta = isReversed ? this.ctx.host.uploadedClipMeta.get(clipKey) : undefined;
+      if (existingMeta) {
+        clipId = existingMeta.clipId;
+      } else {
+        const uploadBuf = isReversed ? reverseAudioBuffer(source) : source;
+        clipId = this.ctx.host.uploadClip(clipKey, url, uploadBuf).clipId;
+      }
+    }
+
+    let zoneStartSec = Math.max(0, opts?.startSec ?? 0);
+    let zoneEndSec = Math.max(0, opts?.endSec ?? 0);
+    if (isReversed && bufDur > 0 && (zoneStartSec > 0 || zoneEndSec > 0)) {
+      const rawStart = Math.min(bufDur, zoneStartSec);
+      const rawEnd = zoneEndSec > 0 ? Math.min(bufDur, zoneEndSec) : bufDur;
+      zoneStartSec = Math.max(0, bufDur - rawEnd);
+      zoneEndSec = Math.max(zoneStartSec, Math.min(bufDur, bufDur - rawStart));
     }
 
     const targetTrackId = this.resolveLiveAuditionTrackId(opts?.trackId);
@@ -527,8 +563,8 @@ export class SynthController {
         rootNote: 60,
         lowVel: 0,
         highVel: 1,
-        startSec: Math.max(0, opts?.startSec ?? 0),
-        endSec: Math.max(0, opts?.endSec ?? 0),
+        startSec: zoneStartSec,
+        endSec: zoneEndSec,
         loopMode: false,
         gainDb: 0,
         pan: opts?.pan ?? 0,
@@ -584,28 +620,41 @@ export class SynthController {
     const fireEvent = (ev: (typeof cycleEvents)[number]) => {
       if (seq !== this.auditionPatternSeq) return;
       const velocity = Math.max(0.05, Math.min(1, ev.gain ?? 0.8));
+      const isReversed = Boolean(ev.reversed || (ev.speed !== undefined && ev.speed < 0));
+      const speedVal =
+        ev.speed !== undefined && Number.isFinite(ev.speed) && ev.speed !== 0
+          ? Math.abs(ev.speed)
+          : 1;
+      const speedSemi = speedVal !== 1 ? 12 * Math.log2(speedVal) : 0;
       if (ev.type === 'sound') {
         this.ctx.host.triggerDrum(targetTrackId, {
           voice: ev.value,
           velocity,
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
+          ...(Math.abs(speedSemi) > 0.01 ? { tuneSemi: Math.max(-24, Math.min(24, speedSemi)) } : {}),
+          ...(isReversed ? { reversed: true } : {}),
         });
       } else {
+        const baseMidi = pitchToMidi(ev.value);
+        const shiftedMidi = Math.max(0, Math.min(127, Math.round(baseMidi + speedSemi)));
         this.ctx.host.triggerSynthNote(synthTargetId, {
-          midi: pitchToMidi(ev.value),
+          midi: shiftedMidi,
           velocity,
           durationSec: Math.max(0.05, ev.duration * cycleDurationSeconds),
           wave: ev.synthSound || 'triangle',
           ...(ev.lpf !== undefined ? { lpfHz: Math.max(40, Math.min(20000, ev.lpf)) } : {}),
           ...(ev.hpf !== undefined ? { hpfHz: Math.max(20, Math.min(18000, ev.hpf)) } : {}),
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
+          ...(isReversed ? { reversed: true } : {}),
           gain: velocity,
         });
       }
     };
 
     for (const ev of cycleEvents) {
-      const delayMs = Math.max(0, Math.round(ev.time * cycleDurationSeconds * 1000));
+      const isReversed = Boolean(ev.reversed || (ev.speed !== undefined && ev.speed < 0));
+      const normTime = isReversed ? Math.max(0, 1 - ev.time - ev.duration) : ev.time;
+      const delayMs = Math.max(0, Math.round(normTime * cycleDurationSeconds * 1000));
       if (delayMs === 0) {
         fireEvent(ev);
       } else {
