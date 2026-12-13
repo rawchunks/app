@@ -7,10 +7,12 @@ import {
   type AudioLoadPriority,
 } from './fetch';
 import { api, API_URL } from '../api/client';
+import { compose } from '../api/compose';
 import {
   readAllPeakRecords,
   readPeaksRecord,
   writePeaksRecord,
+  type PeakRecord,
 } from '../storage/media';
 
 export interface BipolarPeaks {
@@ -25,6 +27,133 @@ export interface BipolarPeaks {
 }
 
 const MAX_PEAK_CACHE_ENTRIES = 128;
+export const REMOTE_PEAKS_MAX_CONCURRENCY = 4;
+export const MAX_PEAK_WAV_FALLBACK_CONCURRENCY = 1;
+const REMOTE_PEAKS_MAX_429_RETRIES = 3;
+const RETRY_AFTER_MIN_MS = 500;
+const RETRY_AFTER_MAX_MS = 5000;
+const RETRY_AFTER_DEFAULT_MS = 1000;
+
+interface Ticket {
+  signal?: AbortSignal;
+  grant: () => void;
+  reject: (err: Error) => void;
+}
+
+interface Task {
+  promise: Promise<BipolarPeaks>;
+  controller: AbortController;
+  subscribers: number;
+  keys: string[];
+  settled: boolean;
+}
+
+function createAbortError(reason?: unknown): DOMException {
+  if (reason instanceof DOMException && reason.name === 'AbortError') return reason;
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return new DOMException(reason.message || 'Aborted peak extraction', 'AbortError');
+  }
+  return new DOMException('Aborted peak extraction', 'AbortError');
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && 'name' in err && (err as { name?: unknown }).name === 'AbortError');
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal?.reason));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function parseRetryAfterMs(raw: string | null): number {
+  if (!raw) return RETRY_AFTER_DEFAULT_MS;
+  const trimmed = raw.trim();
+  if (!trimmed) return RETRY_AFTER_DEFAULT_MS;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds)) {
+    return Math.max(RETRY_AFTER_MIN_MS, Math.min(RETRY_AFTER_MAX_MS, Math.round(seconds * 1000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(RETRY_AFTER_MIN_MS, Math.min(RETRY_AFTER_MAX_MS, Math.round(dateMs - Date.now())));
+  }
+  return RETRY_AFTER_DEFAULT_MS;
+}
+
+class Gate {
+  private active = 0;
+  private readonly queue: Ticket[] = [];
+  private readonly limit: number;
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  private pump(): void {
+    while (this.active < this.limit && this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      if (next.signal?.aborted) {
+        next.reject(createAbortError(next.signal.reason));
+        continue;
+      }
+      this.active++;
+      next.grant();
+    }
+  }
+
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    if (this.active < this.limit) {
+      this.active++;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const ticket: Ticket = {
+          signal,
+          grant: () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          reject: (err) => {
+            signal?.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        };
+        const onAbort = () => {
+          const idx = this.queue.indexOf(ticket);
+          if (idx !== -1) {
+            this.queue.splice(idx, 1);
+            reject(createAbortError(signal?.reason));
+          }
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        this.queue.push(ticket);
+      });
+    }
+    try {
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      return await fn();
+    } finally {
+      this.active = Math.max(0, this.active - 1);
+      this.pump();
+    }
+  }
+}
 
 export function clearPeakMemoryCaches(): void {
   canonicalPeakCache.clear();
