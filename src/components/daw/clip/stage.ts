@@ -999,11 +999,13 @@ export interface MasterCompositeLayer {
   clip: DAWClip;
   pyramid: WavePyramid;
   color: string;
+  sculpt?: WaveSculptState;
 }
 
 export interface MasterBaseLayer {
   clip: DAWClip;
   pyramid: WavePyramid;
+  sculpt?: WaveSculptState;
 }
 
 /**
@@ -1070,7 +1072,7 @@ export function drawMasterCompositeLayers(params: {
   const colTotalRms = new Float32Array(cols);
 
   for (let li = 0; li < layerCount; li++) {
-    const { track, clip, pyramid } = activeLayers[li];
+    const { track, clip, pyramid, sculpt } = activeLayers[li];
     const cStart = Math.max(0, clip.startTime || 0);
     const cDur = Math.max(0.01, clip.duration || pyramid.duration || span);
     const cEnd = cStart + cDur;
@@ -1079,15 +1081,19 @@ export function drawMasterCompositeLayers(params: {
     const clipGain = Math.pow(10, (Number.isFinite(clip.gainDb) ? Number(clip.gainDb) : 0) / 20);
     const weight = vol * clipGain * (audible.length === 0 ? 0.3 : 1);
 
+    const { effOffset: baseOffset, startFrac: clipStartFrac, endFrac: clipEndFrac } =
+      computeClipWindowFracs(clip, pyrDur);
     const visFrac = Math.max(0.0005, Math.min(1, span / pyrDur));
-    const lod = selectWaveLod(pyramid, cols, visFrac);
+    const rawLod = selectWaveLod(pyramid, cols, visFrac);
+    const lod =
+      sculpt && !isIdentityWaveSculpt(sculpt)
+        ? sculptWaveLod(rawLod, sculpt, [clipStartFrac, clipEndFrac])
+        : rawLod;
     const bins = lod.bins;
     const peaksArr = new Float32Array(cols);
     const rmsArr = new Float32Array(cols);
 
     if (bins > 0 && weight > 0.001) {
-      const isClipScoped = Math.abs(pyrDur - cDur) < Math.max(0.25, cDur * 0.05) && (clip.offset || 0) <= 0.01;
-      const baseOffset = isClipScoped ? 0 : Math.max(0, clip.offset || 0);
       for (let x = 0; x < cols; x++) {
         const t = viewStart + ((x + 0.5) / cols) * span;
         if (t < cStart || t > cEnd) continue;
@@ -1132,19 +1138,23 @@ export function drawMasterCompositeLayers(params: {
     masterRmsArr = new Float32Array(cols);
     const vol = Math.max(0, Math.min(2, masterVolume));
     for (const base of baseLayers) {
-      const { clip, pyramid } = base;
+      const { clip, pyramid, sculpt } = base;
       const cStart = Math.max(0, clip.startTime || 0);
       const cDur = Math.max(0.01, clip.duration || pyramid.duration || span);
       const cEnd = cStart + cDur;
       const pyrDur = Math.max(0.01, pyramid.duration || cDur);
       const clipGain = Math.pow(10, (Number.isFinite(clip.gainDb) ? Number(clip.gainDb) : 0) / 20);
       const weight = vol * clipGain;
+      const { effOffset: baseOffset, startFrac: clipStartFrac, endFrac: clipEndFrac } =
+        computeClipWindowFracs(clip, pyrDur);
       const visFrac = Math.max(0.0005, Math.min(1, span / pyrDur));
-      const lod = selectWaveLod(pyramid, cols, visFrac);
+      const rawLod = selectWaveLod(pyramid, cols, visFrac);
+      const lod =
+        sculpt && !isIdentityWaveSculpt(sculpt)
+          ? sculptWaveLod(rawLod, sculpt, [clipStartFrac, clipEndFrac])
+          : rawLod;
       const bins = lod.bins;
       if (bins <= 0 || weight <= 0.001) continue;
-      const isClipScoped = Math.abs(pyrDur - cDur) < Math.max(0.25, cDur * 0.05) && (clip.offset || 0) <= 0.01;
-      const baseOffset = isClipScoped ? 0 : Math.max(0, clip.offset || 0);
       for (let x = 0; x < cols; x++) {
         const t = viewStart + ((x + 0.5) / cols) * span;
         if (t < cStart || t > cEnd) continue;
