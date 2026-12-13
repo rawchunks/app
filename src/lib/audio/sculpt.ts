@@ -1007,11 +1007,50 @@ export function sculptMagnitudes(
   return out;
 }
 
+function allocateAudioBuffer(numChannels: number, length: number, sampleRate: number): AudioBuffer {
+  const chCount = Math.max(1, Math.round(numChannels || 1));
+  const frames = Math.max(1, Math.round(length || 1));
+  const sr = Math.max(8000, Math.round(sampleRate || 48000));
+  if (typeof AudioBuffer === 'function') {
+    try {
+      return new AudioBuffer({ numberOfChannels: chCount, length: frames, sampleRate: sr });
+    } catch {
+      // Fall through
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      return getDecodeContext().createBuffer(chCount, frames, sr);
+    } catch {
+      // Fall through
+    }
+  }
+  const channels = Array.from({ length: chCount }, () => new Float32Array(frames));
+  return {
+    sampleRate: sr,
+    length: frames,
+    duration: frames / sr,
+    numberOfChannels: chCount,
+    getChannelData: (ch: number) => channels[Math.max(0, Math.min(chCount - 1, ch))],
+    copyFromChannel: (dest: Float32Array, ch: number, bufferOffset = 0) => {
+      const src = channels[Math.max(0, Math.min(chCount - 1, ch))];
+      const count = Math.min(dest.length, Math.max(0, src.length - bufferOffset));
+      if (count > 0) dest.set(src.subarray(bufferOffset, bufferOffset + count), 0);
+    },
+    copyToChannel: (src: Float32Array, ch: number, bufferOffset = 0) => {
+      const dst = channels[Math.max(0, Math.min(chCount - 1, ch))];
+      const count = Math.min(src.length, Math.max(0, dst.length - bufferOffset));
+      if (count > 0) dst.set(src.subarray(0, count), bufferOffset);
+    },
+  } as unknown as AudioBuffer;
+}
+
 export function applyWaveSculptToAudioBuffer(
   source: AudioBuffer,
   sculpt?: WaveSculptState | null,
   targetBuffer?: AudioBuffer | null,
   range?: [number, number],
+  clipWindow?: SculptClipWindow,
 ): AudioBuffer {
   if (!source || typeof source.getChannelData !== 'function') return source;
   if (!sculpt || isIdentityWaveSculpt(sculpt)) {
@@ -1027,16 +1066,37 @@ export function applyWaveSculptToAudioBuffer(
   const numChannels = source.numberOfChannels;
   const length = source.length;
   const sampleRate = source.sampleRate;
-  const out =
+  const reuseTarget = Boolean(
     targetBuffer &&
-    targetBuffer !== source &&
-    targetBuffer.numberOfChannels === numChannels &&
-    targetBuffer.length === length &&
-    targetBuffer.sampleRate === sampleRate
-      ? targetBuffer
-      : typeof AudioBuffer === 'function'
-      ? new AudioBuffer({ numberOfChannels: numChannels, length, sampleRate })
-      : getDecodeContext().createBuffer(numChannels, length, sampleRate);
+      targetBuffer !== source &&
+      targetBuffer.numberOfChannels === numChannels &&
+      targetBuffer.length === length &&
+      targetBuffer.sampleRate === sampleRate,
+  );
+  const out = reuseTarget ? targetBuffer! : allocateAudioBuffer(numChannels, length, sampleRate);
+
+  // Zero-silence guard: if `range` is passed without an existing cached `targetBuffer`,
+  // ignore `range` and render the entire clip window so samples outside `range` are never 0.0
+  // and any other sculpt features outside `range` are rendered accurately.
+  const effectiveRange = reuseTarget ? range : undefined;
+
+  let winStart = 0;
+  let winEnd = length;
+  if (clipWindow && clipWindow.durationSec > 0 && length > 0 && sampleRate > 0) {
+    const rawStart = Math.round(Math.max(0, clipWindow.offsetSec || 0) * sampleRate);
+    const rawLen = Math.round(Math.max(0, clipWindow.durationSec) * sampleRate);
+    // Match resolveOffset pre-sliced buffer guard: if offset exceeds buffer duration, start at 0
+    const safeStart = rawStart >= length - Math.round(0.05 * sampleRate) ? 0 : rawStart;
+    winStart = Math.max(0, Math.min(length, safeStart));
+    winEnd = Math.max(winStart, Math.min(length, winStart + rawLen));
+  }
+  const winLen = winEnd - winStart;
+  if (winLen <= 0) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      out.getChannelData(ch).set(source.getChannelData(ch));
+    }
+    return out;
+  }
 
   const driveAmount = Math.max(0, Math.min(1, sculpt.drive || 0));
   const crestAmount = Math.max(-1, Math.min(1, sculpt.crest || 0));
@@ -1053,11 +1113,11 @@ export function applyWaveSculptToAudioBuffer(
   const sharpenLut = new Float32Array(LUT_SIZE);
   const regionLut = sculpt.region ? new Float32Array(LUT_SIZE) : null;
 
-  const lutStart = range
-    ? Math.max(0, Math.floor(Math.min(range[0], range[1]) * (LUT_SIZE - 1)) - 2)
+  const lutStart = effectiveRange
+    ? Math.max(0, Math.floor(Math.min(effectiveRange[0], effectiveRange[1]) * (LUT_SIZE - 1)) - 2)
     : 0;
-  const lutEnd = range
-    ? Math.min(LUT_SIZE - 1, Math.ceil(Math.max(range[0], range[1]) * (LUT_SIZE - 1)) + 2)
+  const lutEnd = effectiveRange
+    ? Math.min(LUT_SIZE - 1, Math.ceil(Math.max(effectiveRange[0], effectiveRange[1]) * (LUT_SIZE - 1)) + 2)
     : LUT_SIZE - 1;
 
   let hasWarp = false;
@@ -1103,16 +1163,32 @@ export function applyWaveSculptToAudioBuffer(
   const alphaSmoothLp = 1 - Math.exp((-2 * Math.PI * 1050) / safeSr);
   const dcBlockR = Math.exp((-2 * Math.PI * 18) / safeSr);
 
-  const startSample = range
-    ? Math.max(0, Math.floor(Math.min(range[0], range[1]) * (length - 1)))
-    : 0;
-  const endSample = range
-    ? Math.min(length, Math.ceil(Math.max(range[0], range[1]) * (length - 1)) + 1)
-    : length;
+  const startSample = effectiveRange
+    ? Math.max(
+        winStart,
+        winStart + Math.floor(Math.min(effectiveRange[0], effectiveRange[1]) * Math.max(0, winLen - 1)),
+      )
+    : winStart;
+  const endSample = effectiveRange
+    ? Math.min(
+        winEnd,
+        winStart + Math.ceil(Math.max(effectiveRange[0], effectiveRange[1]) * Math.max(0, winLen - 1)) + 1,
+      )
+    : winEnd;
 
   for (let ch = 0; ch < numChannels; ch++) {
     const srcData = source.getChannelData(ch);
     const dstData = out.getChannelData(ch);
+
+    // Copy samples outside the active clip window verbatim from source
+    if (!reuseTarget || !effectiveRange) {
+      if (winStart > 0) {
+        dstData.set(srcData.subarray(0, winStart), 0);
+      }
+      if (winEnd < length) {
+        dstData.set(srcData.subarray(winEnd), winEnd);
+      }
+    }
 
     let fastEnv = 0;
     let slowEnv = 0;
@@ -1131,7 +1207,7 @@ export function applyWaveSculptToAudioBuffer(
     let prevFoldF1 = -1;
 
     for (let i = startSample; i < endSample; i++) {
-      const normT = length > 1 ? i / (length - 1) : 0;
+      const normT = winLen > 1 ? (i - winStart) / (winLen - 1) : 0;
       const lutPos = normT * (LUT_SIZE - 1);
       const lutIdx = Math.min(LUT_SIZE - 2, Math.floor(lutPos));
       const lutFrac = lutPos - lutIdx;
@@ -1150,8 +1226,8 @@ export function applyWaveSculptToAudioBuffer(
         if (Math.abs(warpedNorm - normT) < 1e-6) {
           rawSample = srcData[i];
         } else {
-          const srcFrame = warpedNorm * (length - 1);
-          const f1 = Math.max(0, Math.min(length - 1, Math.floor(srcFrame)));
+          const srcFrame = winStart + warpedNorm * Math.max(0, winLen - 1);
+          const f1 = Math.max(winStart, Math.min(winEnd - 1, Math.floor(srcFrame)));
           const f0 = Math.max(0, f1 - 1);
           const f2 = Math.min(length - 1, f1 + 1);
           const f3 = Math.min(length - 1, f1 + 2);
