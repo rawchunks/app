@@ -1507,8 +1507,6 @@ export function warmOnramp(input: {
   prefetchIntent?: boolean;
   sdk?: boolean;
 }): void {
-  if (getCardProvider() !== 'stripe') return;
-
   if (input.sdk) {
     // Kick off the Stripe Embedded Components ESM script download only on card-checkout intent
     void preloadEmbeddedScript().catch(() => {});
@@ -1541,11 +1539,19 @@ export function warmOnramp(input: {
   });
 
   if (input.prefetchIntent && input.userAddress) {
+    const savedEmail = readSavedOnrampEmail(input.userAddress);
+    if (savedEmail) {
+      void configTask.then((cfg) => {
+        if (!cfg?.publishableKey || cfg.geo?.supported === false) return;
+        if (isCoordinatorAuthed(cfg.publishableKey, input.userAddress)) return;
+        void createLinkIntent(savedEmail, input.userAddress).catch(() => {});
+      });
+    }
     void Promise.all([configTask, customerTask]).then(([cfg, profile]) => {
-      if (!cfg?.publishableKey || !profile?.authenticated) return;
+      if (!cfg?.publishableKey || cfg.geo?.supported === false) return;
       if (isCoordinatorAuthed(cfg.publishableKey, input.userAddress)) return;
-      const email = profile.customer?.email?.trim() || readSavedOnrampEmail(input.userAddress);
-      if (!email) return;
+      const email = profile?.customer?.email?.trim() || readSavedOnrampEmail(input.userAddress);
+      if (!email || (savedEmail && email.toLowerCase() === savedEmail.toLowerCase())) return;
       void createLinkIntent(email, input.userAddress).catch(() => {});
     });
   }
