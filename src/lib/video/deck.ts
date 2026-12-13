@@ -396,6 +396,7 @@ export class Deck {
   }
 
   public getTime(): number {
+    if (this.pendingAudioSeek !== null) return this.pendingAudioSeek;
     return this.audio.currentTime || 0;
   }
 
@@ -409,21 +410,33 @@ export class Deck {
     if (locked) {
       const t = this.getTime();
       if (t < locked.startSec - 0.05 || t >= locked.endSec - 0.05) {
-        this.audio.currentTime = locked.startSec;
+        if (this.audio.readyState >= 1) {
+          this.pendingAudioSeek = null;
+          this.audio.currentTime = locked.startSec;
+        } else {
+          this.pendingAudioSeek = locked.startSec;
+        }
       }
+    } else if (this.pendingAudioSeek !== null && this.audio.readyState >= 1) {
+      const target = this.pendingAudioSeek;
+      this.pendingAudioSeek = null;
+      this.audio.currentTime = target;
     }
     bus.request('video');
     try {
       await this.audio.play();
-    } catch {
+    } catch (err) {
+      console.warn('[video/deck] Audio play rejected:', err);
       return;
     }
+    if (this.disposed) return;
     this.syncVideo(true);
     this.startLoop();
     this.onTick(this.getTime(), true);
   }
 
   public pause(): void {
+    this.audioBuffering = false;
     this.audio.pause();
     this.slots[0]?.pause();
     this.slots[1]?.pause();
@@ -435,7 +448,16 @@ export class Deck {
   public seek(sec: number): void {
     const dur = this.getDuration(sec);
     const clamped = Math.max(0, Math.min(dur > 0 ? dur : sec, sec));
-    this.audio.currentTime = clamped;
+    if (this.audio.readyState >= 1) {
+      this.pendingAudioSeek = null;
+      try {
+        this.audio.currentTime = clamped;
+      } catch (err) {
+        console.warn('[video/deck] Failed to seek audio:', err);
+      }
+    } else {
+      this.pendingAudioSeek = clamped;
+    }
     this.syncVideo(true);
     this.onTick(clamped, this.isPlaying());
   }
