@@ -723,6 +723,7 @@ export const Report: React.FC<Props> = ({
               <div className="check-wave-wrap">
                 <Preview
                   audioUrl={effectiveAudioUrl}
+                  songId={!isSampleMode ? song?.id : undefined}
                   timelineDuration={effectiveDuration}
                   height={42}
                   progress={localRatio}

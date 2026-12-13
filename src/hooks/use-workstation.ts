@@ -2,7 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { bus } from '@/lib/bus';
 import { canonical } from '@/lib/address';
-import { bindSongsQueryClient, fetchSong, forkVersion } from '@/lib/api/songs';
+import { api } from '@/lib/api/client';
+import {
+  bindSongsQueryClient,
+  extractSongMeta,
+  fetchSong,
+  forkVersion,
+  setCachedSongMeta,
+  setCachedSongRecord,
+} from '@/lib/api/songs';
 import { editorPath, videoPath } from '@/lib/routes';
 import {
   clearEditorSelection,
@@ -36,6 +44,8 @@ export function readCachedWorkstationSong(
     const hit = mySongs?.find((s) => s.id === id);
     if (hit) return hit;
   }
+  const publicProject = readProject(id, 'public');
+  if (publicProject?.song) return publicProject.song;
   const fromActive = store.getState().activeSong;
   if (fromActive?.id === id) return fromActive;
   const fromTrack = store.getState().tracks.find((t) => t.song.id === id)?.song;
@@ -97,14 +107,7 @@ export function useWorkstation({
       );
       return;
     }
-    if (!readAddress) {
-      if (!isReconnecting) {
-        setError(
-          kind === 'editing'
-            ? 'Connect your wallet to open this song'
-            : 'Connect the creator wallet to direct this video',
-        );
-      }
+    if (!readAddress && isReconnecting) {
       return;
     }
 
@@ -112,30 +115,61 @@ export function useWorkstation({
     let mounted = true;
     setError(null);
 
-    void fetchSong(songId, { userAddress: readAddress, signal: controller.signal })
-      .then(({ song: loaded, raw }) => {
-        if (!mounted || controller.signal.aborted) return;
-        setSong(loaded);
-        writeWorkstationSong(kind, loaded);
-        if (kind === 'editing' && Array.isArray(raw?.stems) && Array.isArray(raw?.takes)) {
-          const projectOwner = storageKey || readAddress;
-          const existing = readProject(loaded.id, projectOwner);
-          writeProject(
-            {
-              song: loaded,
-              stems: raw.stems,
-              takes: raw.takes,
-              commits: Array.isArray(raw?.commits) ? raw.commits : (existing?.commits ?? []),
-              ...(existing?.session ? { session: existing.session } : {}),
-            },
-            projectOwner,
-          );
-        }
-      })
-      .catch((err) => {
-        if (!mounted || controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : 'Could not open this song');
+    const hydrateLoaded = (loaded: Song, raw: any) => {
+      if (!mounted || controller.signal.aborted) return;
+      setSong(loaded);
+      writeWorkstationSong(kind, loaded);
+      if (kind === 'editing' && Array.isArray(raw?.stems) && Array.isArray(raw?.takes)) {
+        const projectOwner = storageKey || readAddress || 'public';
+        const existing = readProject(loaded.id, projectOwner);
+        writeProject(
+          {
+            song: loaded,
+            stems: raw.stems,
+            takes: raw.takes,
+            commits: Array.isArray(raw?.commits) ? raw.commits : (existing?.commits ?? []),
+            ...(existing?.session ? { session: existing.session } : {}),
+          },
+          projectOwner,
+        );
+      }
+    };
+
+    const loadPublicOrAuthed = async () => {
+      if (readAddress) {
+        const { song: loaded, raw } = await fetchSong(songId, {
+          userAddress: readAddress,
+          signal: controller.signal,
+        });
+        hydrateLoaded(loaded, raw);
+        return;
+      }
+      const response = await api.fetch(`/api/songs/${encodeURIComponent(songId)}`, {
+        signal: controller.signal,
       });
+      if (response.status === 401 || response.status === 403) {
+        if (!mounted || controller.signal.aborted) return;
+        setError(
+          kind === 'editing'
+            ? 'Connect your wallet to open this song'
+            : 'Connect the creator wallet to direct this video',
+        );
+        return;
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.song) {
+        throw new Error(data?.error || 'Could not open this song');
+      }
+      const loaded = data.song as Song;
+      setCachedSongRecord(loaded);
+      setCachedSongMeta(loaded.id, extractSongMeta(data));
+      hydrateLoaded(loaded, data);
+    };
+
+    void loadPublicOrAuthed().catch((err) => {
+      if (!mounted || controller.signal.aborted) return;
+      setError(err instanceof Error ? err.message : 'Could not open this song');
+    });
 
     return () => {
       mounted = false;
