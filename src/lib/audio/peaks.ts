@@ -834,8 +834,13 @@ export async function extractBipolarPeaksFromUrl(
   offset = 0,
   duration?: number,
   priority: AudioLoadPriority = 'normal',
+  songId?: string,
+  signal?: AbortSignal,
 ): Promise<BipolarPeaks> {
-  if (!url) throw new Error('Audio source is required');
+  const cleanUrl = typeof url === 'string' ? url.trim() : '';
+  const cleanSongId = typeof songId === 'string' ? songId.trim() : '';
+  const targets = collectTargets(cleanUrl, cleanSongId);
+  if (targets.length === 0) throw new Error('Audio source is required');
   if (
     !Number.isFinite(bins) ||
     bins < 1 ||
@@ -845,74 +850,184 @@ export async function extractBipolarPeaksFromUrl(
   ) {
     throw new Error('Invalid waveform range');
   }
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
   ensureIdbHydrated();
-  const syncCached = readPeaks(url, bins, offset, duration);
+  const syncCached = readPeaks(cleanUrl, bins, offset, duration, cleanSongId || undefined);
   if (syncCached) return syncCached;
 
-  const fullKey = canonicalCacheKey(url, 0, undefined);
-  if (canonicalPeakCache.has(fullKey)) {
-    const fullPeaks = await canonicalPeakCache.get(fullKey)!;
-    if (offset === 0 && (duration === undefined || (fullPeaks.duration > 0 && duration >= fullPeaks.duration - 1.5))) {
-      return resampleBipolarPeaks(fullPeaks, bins);
+  const allowOpfs = canUseDawOpfs(priority);
+  const keys = targets.map((t) => canonicalCacheKey(t, 0, undefined));
+
+  let task: Task | undefined;
+  for (const key of keys) {
+    const existing = canonicalPeakCache.get(key);
+    if (existing) {
+      task = existing;
+      break;
     }
-    const sliced = sliceBipolarPeaks(fullPeaks, offset, duration, bins);
-    if (sliced) return sliced;
   }
 
-  const isFullTrack = offset === 0 && duration === undefined;
-  const key = fullKey;
-
-  if (!canonicalPeakCache.has(key)) {
-    const canonicalBins = 512;
-    const pending = (async () => {
-      const opfsCached = await readPeakFromOpfs(url, 512, 0, undefined);
-      if (opfsCached) {
-        storeResolvedPeak(key, opfsCached);
-        return opfsCached;
+  if (task) {
+    for (const key of keys) {
+      if (!task.keys.includes(key)) {
+        task.keys.push(key);
+        if (!canonicalPeakCache.has(key)) {
+          canonicalPeakCache.set(key, task);
+        }
       }
-      const persisted = await readPeaksRecord(key);
-      if (persisted) {
+    }
+  } else {
+    const canonicalBins = 512;
+    const controller = new AbortController();
+    const taskSignal = controller.signal;
+    const taskKeys = [...keys];
+    const taskState: Task = {
+      promise: Promise.resolve({
+        mins: new Float32Array(0),
+        maxs: new Float32Array(0),
+        rms: new Float32Array(0),
+        bins: 0,
+        duration: 0,
+      }),
+      controller,
+      subscribers: 0,
+      keys: taskKeys,
+      settled: false,
+    };
+
+    const pending = (async (): Promise<BipolarPeaks> => {
+      if (taskSignal.aborted) throw createAbortError(taskSignal.reason);
+
+      if (allowOpfs) {
+        const opfsResults = await Promise.all(
+          targets.map(async (target) => ({
+            target,
+            cached: await readPeakFromOpfs(target, canonicalBins, 0, undefined),
+          })),
+        );
+        if (taskSignal.aborted) throw createAbortError(taskSignal.reason);
+        const opfsHit = opfsResults.find((item) => item.cached !== null);
+        if (opfsHit?.cached) {
+          const opfsCached = opfsHit.cached;
+          const record = serializePeakRecord(opfsCached, true);
+          const resampled = resampleBipolarPeaks(opfsCached, canonicalBins);
+          for (const key of taskState.keys) {
+            storeResolvedPeak(key, opfsCached);
+            if (key !== opfsHit.target) {
+              persistPeakToOpfs(key, canonicalBins, 0, undefined, resampled);
+              void writePeaksRecord(key, record).catch((err) => {
+                console.warn('[peaks] Failed to cross-index OPFS peaks in IndexedDB:', err);
+              });
+            }
+          }
+          return opfsCached;
+        }
+      }
+
+      const idbResults = await Promise.all(
+        keys.map(async (hitKey) => ({
+          hitKey,
+          persisted: await readPeaksRecord(hitKey),
+        })),
+      );
+      if (taskSignal.aborted) throw createAbortError(taskSignal.reason);
+      for (const { hitKey, persisted } of idbResults) {
+        if (!persisted) continue;
         const hydrated = hydratePeakRecord(persisted);
         if (hydrated) {
-          storeResolvedPeak(key, hydrated);
-          persistPeakToOpfs(url, 512, 0, undefined, resampleBipolarPeaks(hydrated, 512));
+          const record = serializePeakRecord(hydrated, true);
+          const resampled = allowOpfs ? resampleBipolarPeaks(hydrated, canonicalBins) : null;
+          for (const key of taskState.keys) {
+            storeResolvedPeak(key, hydrated);
+            if (key !== hitKey) {
+              void writePeaksRecord(key, record).catch((err) => {
+                console.warn('[peaks] Failed to cross-index waveform peaks in IndexedDB:', err);
+              });
+            }
+            if (resampled) {
+              persistPeakToOpfs(key, canonicalBins, 0, undefined, resampled);
+            }
+          }
           return hydrated;
         }
       }
-      const isHttpUrl = url.startsWith('https://') || url.startsWith('http://');
-      if (typeof window !== 'undefined' && isHttpUrl) {
-        const endpoint = `${API_URL}/api/editing/peaks?url=${encodeURIComponent(url)}&bins=${canonicalBins}`;
+
+      const endpoint = buildRemotePeaksEndpoint(cleanUrl, cleanSongId, canonicalBins);
+      if (endpoint && (typeof window !== 'undefined' || Boolean(cleanSongId))) {
         try {
-          const resp = await api.fetch(endpoint);
-          if (resp.ok) {
-            const data = await resp.json();
-            const remotePeaks = hydratePeakRecord(data);
-            if (remotePeaks) {
-              cacheCanonicalPeaks(url, key, remotePeaks, true);
-              return remotePeaks;
-            }
+          const remotePeaks = await fetchRemotePeaks(endpoint, taskSignal);
+          if (taskSignal.aborted) throw createAbortError(taskSignal.reason);
+          if (remotePeaks) {
+            cacheCanonicalPeaks(taskState.keys, remotePeaks, true, allowOpfs);
+            return remotePeaks;
           }
         } catch (err) {
+          if (isAbortError(err) || taskSignal.aborted) {
+            throw createAbortError(taskSignal.aborted ? taskSignal.reason : err);
+          }
           console.warn('[peaks] Remote peak lookup unavailable, decoding audio directly:', err);
         }
       }
 
-      const raw = await fetchAudioArrayBuffer(url, priority);
-      const wav = extractBipolarPeaksFromWav(raw, canonicalBins, 0, undefined);
-      if (wav) {
-        cacheCanonicalPeaks(url, key, wav);
-        return wav;
+      if (!cleanUrl) {
+        throw new Error('Waveform peaks unavailable');
       }
-      const decoded = await getDecodedAudioBuffer(url, priority);
-      const buf = extractBipolarPeaksFromBuffer(decoded, canonicalBins, 0, undefined);
-      cacheCanonicalPeaks(url, key, buf);
-      return buf;
-    })();
-    canonicalPeakCache.set(key, pending);
-    pending.catch(() => canonicalPeakCache.delete(key));
+
+      const runFallback = async (): Promise<BipolarPeaks> => {
+        if (taskSignal.aborted) throw createAbortError(taskSignal.reason);
+        const fetchPriority: AudioLoadPriority = priority === 'high' ? 'high' : 'low';
+        const raw = await fetchAudioArrayBuffer(cleanUrl, fetchPriority, {
+          ...(cleanSongId ? { songId: cleanSongId } : {}),
+          signal: taskSignal,
+        });
+        if (taskSignal.aborted) throw createAbortError(taskSignal.reason);
+        const wav = extractBipolarPeaksFromWav(raw, canonicalBins, 0, undefined);
+        if (wav) {
+          cacheCanonicalPeaks(taskState.keys, wav, false, allowOpfs);
+          return wav;
+        }
+        const decoded = await getDecodedAudioBuffer(cleanUrl, fetchPriority, {
+          ...(cleanSongId ? { songId: cleanSongId } : {}),
+          signal: taskSignal,
+        });
+        if (taskSignal.aborted) throw createAbortError(taskSignal.reason);
+        const buf = extractBipolarPeaksFromBuffer(decoded, canonicalBins, 0, undefined);
+        cacheCanonicalPeaks(taskState.keys, buf, false, allowOpfs);
+        return buf;
+      };
+
+      return priority === 'high'
+        ? await runFallback()
+        : await wavFallbackGate.run(runFallback, taskSignal);
+    })().finally(() => {
+      taskState.settled = true;
+      for (const key of taskState.keys) {
+        if (canonicalPeakCache.get(key) === taskState) {
+          canonicalPeakCache.delete(key);
+        }
+      }
+    });
+
+    pending.catch((err) => {
+      if (!isAbortError(err)) {
+        console.warn('[peaks] Peak extraction failed:', err);
+      }
+    });
+
+    taskState.promise = pending;
+    for (const key of taskKeys) {
+      canonicalPeakCache.set(key, taskState);
+    }
+    task = taskState;
   }
 
-  const fullPeaks = await canonicalPeakCache.get(key)!;
+  const fullPeaks = await subscribeToTask(task, signal);
+  if (targets.length > 1) {
+    aliasTargetsIfMissing(targets, fullPeaks, allowOpfs);
+  }
+  const isFullTrack = offset === 0 && duration === undefined;
   if (
     isFullTrack ||
     (offset === 0 && fullPeaks.duration > 0 && duration !== undefined && duration >= fullPeaks.duration - 1.5)
@@ -927,8 +1042,10 @@ export async function extractPeaksFromUrl(
   url: string,
   bins = 256,
   priority: AudioLoadPriority = 'normal',
+  songId?: string,
+  signal?: AbortSignal,
 ): Promise<number[]> {
-  return magnitudes(await extractBipolarPeaksFromUrl(url, bins, 0, undefined, priority));
+  return magnitudes(await extractBipolarPeaksFromUrl(url, bins, 0, undefined, priority, songId, signal));
 }
 
 export function contributions(master: number[], lanes: number[][]) {
