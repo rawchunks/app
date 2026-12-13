@@ -78,6 +78,11 @@ export interface HistoryRuntime {
   isApplying: () => boolean;
   runApplying: <T>(fn: () => T) => T;
   runApplyingAsync: <T>(fn: () => Promise<T>) => Promise<T>;
+  beginGesture: () => void;
+  endGesture: () => boolean;
+  isGestureActive: () => boolean;
+  hasGestureSnapshot: () => boolean;
+  markGestureSnapshot: () => void;
   markSkipNextPassive: () => void;
   consumeSkipNextPassive: () => boolean;
   getLastPassivePushAt: () => number;
@@ -87,6 +92,8 @@ export interface HistoryRuntime {
 
 export function createHistoryRuntime(): HistoryRuntime {
   let applyingDepth = 0;
+  let gestureDepth = 0;
+  let gestureHasSnapshot = false;
   let skipNextPassive = false;
   let lastPassivePushAt = 0;
 
@@ -108,6 +115,27 @@ export function createHistoryRuntime(): HistoryRuntime {
         applyingDepth = Math.max(0, applyingDepth - 1);
       }
     },
+    beginGesture: () => {
+      if (gestureDepth === 0) {
+        gestureHasSnapshot = false;
+      }
+      gestureDepth++;
+    },
+    endGesture: () => {
+      if (gestureDepth === 0) return false;
+      gestureDepth--;
+      if (gestureDepth === 0) {
+        const had = gestureHasSnapshot;
+        gestureHasSnapshot = false;
+        return had;
+      }
+      return false;
+    },
+    isGestureActive: () => gestureDepth > 0,
+    hasGestureSnapshot: () => gestureHasSnapshot,
+    markGestureSnapshot: () => {
+      gestureHasSnapshot = true;
+    },
     markSkipNextPassive: () => {
       skipNextPassive = true;
     },
@@ -122,6 +150,8 @@ export function createHistoryRuntime(): HistoryRuntime {
     },
     reset: () => {
       applyingDepth = 0;
+      gestureDepth = 0;
+      gestureHasSnapshot = false;
       skipNextPassive = false;
       lastPassivePushAt = 0;
     },
@@ -390,7 +420,20 @@ export function createHistorySlice(
         dawEngine.syncModRoutes(restoredModRoutes, restoredTracks);
         dawEngine.syncGlobalMods(restoredModMacros, restoredModSources, restoredGlobalModRoutes, restoredTracks);
         dawEngine.setAbCompare(Boolean(targetSnap.abCompareOriginal));
-        dawEngine.applyTrackSculpt('master');
+        const sculptTrackIds = new Set<string>(['master']);
+        for (const t of state.tracks) {
+          if (t.type !== 'sequencer' && t.type !== 'pianoroll' && t.type !== 'strudel') {
+            sculptTrackIds.add(t.id);
+          }
+        }
+        for (const t of restoredTracks) {
+          if (t.type !== 'sequencer' && t.type !== 'pianoroll' && t.type !== 'strudel') {
+            sculptTrackIds.add(t.id);
+          }
+        }
+        for (const tid of sculptTrackIds) {
+          dawEngine.applyTrackSculpt(tid);
+        }
         dawEngine.setMonitorState(restoredControlRoom);
         void wclapHost.hydrateTracks(restoredTracks, restoredAuxReturns, restoredAuxBuses);
         if (roomSync.getStatus() !== 'connected' && roomSync.getRole() !== 'viewer') {
@@ -405,19 +448,23 @@ export function createHistorySlice(
       future: [],
 
       pushHistory: () => {
+        if (runtime.isGestureActive()) {
+          if (runtime.hasGestureSnapshot()) return;
+          runtime.markGestureSnapshot();
+        }
         const snap = captureHistorySnapshot(get());
         runtime.markSkipNextPassive();
         set((state) => ({
           past: [...state.past.slice(-(MAX_HISTORY - 1)), snap],
           future: [],
         }));
-        if (roomSync.getRole() !== 'viewer') {
+        if (!runtime.isGestureActive() && roomSync.getRole() !== 'viewer') {
           syncStoreToLoro('local:edit', true);
         }
       },
 
       recordPassiveHistory: (previous) => {
-        if (runtime.isApplying() || isHydratingFromLoro()) return;
+        if (runtime.isApplying() || runtime.isGestureActive() || isHydratingFromLoro()) return;
         if (runtime.consumeSkipNextPassive()) return;
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const state = get();
@@ -577,6 +624,9 @@ export function createHistorySlice(
           dawEngine.syncModRoutes([], cleanTracks);
           dawEngine.clearGlobalMods();
           dawEngine.setAbCompare(false);
+          for (const t of cleanTracks) {
+            dawEngine.applyTrackSculpt(t.id);
+          }
           dawEngine.syncGraph();
           dawEngine.syncOriginals();
           if (roomSync.getRole() !== 'viewer') {

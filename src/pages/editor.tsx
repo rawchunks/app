@@ -39,6 +39,7 @@ import {
   bindLoroStoreSync,
   dawDoc,
   isApplyingHistory,
+  isHistoryGestureActive,
   isHydratingFromLoro,
   isMasterLocallyModified,
   roomSync,
@@ -423,10 +424,18 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
         return;
       }
 
+      if (isHistoryGestureActive()) {
+        if (docTimer !== null) {
+          clearTimeout(docTimer);
+          docTimer = null;
+        }
+        return;
+      }
+
       if (docTimer !== null) clearTimeout(docTimer);
       docTimer = setTimeout(() => {
         docTimer = null;
-        if (isHydratingFromLoro() || isApplyingHistory()) return;
+        if (isHydratingFromLoro() || isApplyingHistory() || isHistoryGestureActive()) return;
         if (roomSync.getStatus() === 'connected' && roomSync.getRole() === 'viewer') return;
         syncStoreToLoro('local:store', isLive);
       }, 45);

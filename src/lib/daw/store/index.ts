@@ -84,6 +84,27 @@ export function isApplyingHistory(): boolean {
   return historyRuntime.isApplying();
 }
 
+export function isHistoryGestureActive(): boolean {
+  return historyRuntime.isGestureActive();
+}
+
+export function beginHistoryGesture(): void {
+  if (!historyRuntime.isGestureActive() && roomSync.getRole() !== 'viewer') {
+    syncStoreToLoro('sync:gesture-base', false);
+  }
+  historyRuntime.beginGesture();
+}
+
+export function endHistoryGesture(origin = 'local:edit'): void {
+  const hadSnapshot = historyRuntime.endGesture();
+  if (hadSnapshot) {
+    historyRuntime.markSkipNextPassive();
+    if (roomSync.getRole() !== 'viewer') {
+      syncStoreToLoro(origin, true);
+    }
+  }
+}
+
 function mergeIncomingTracksWithLocalBuffers(
   incomingTracks: readonly DAWTrack[],
   currentTracks: readonly DAWTrack[],
@@ -395,7 +416,7 @@ export function hydrateStoreFromLoro(
       if (track.bus) dawEngine.updateTrackBus(track.id, track.bus);
       if (track.spatial) dawEngine.updateTrackSpatial(track.id, track.spatial);
       if (track.mixer) dawEngine.updateTrackMixer(track.id, track.mixer as any);
-      if (track.sculpt || track.clips.some((c) => Boolean(c.sculpt))) {
+      if (track.type !== 'sequencer' && track.type !== 'pianoroll' && track.type !== 'strudel') {
         dawEngine.applyTrackSculpt(track.id);
       }
     }
