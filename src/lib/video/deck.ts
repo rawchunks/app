@@ -490,7 +490,7 @@ export class Deck {
       const activeEl = this.slots[this.activeSlot];
       const masterReady = this.isSlotReady(activeEl);
       this.setSlotVisibility(this.activeSlot, masterReady);
-      this.syncElement(activeEl, songT, force);
+      this.syncElement(this.activeSlot, activeEl, songT, force);
       this.emitVisual({
         activeShotId: shotAtTime?.id ?? null,
         activeSectionId: shotAtTime?.sectionId ?? null,
@@ -511,7 +511,7 @@ export class Deck {
         this.setSlotVisibility(standbyIdx, false);
         const el = this.slots[this.activeSlot];
         this.setSlotVisibility(this.activeSlot, this.isSlotReady(el));
-        this.syncElement(el, localT, force);
+        this.syncElement(this.activeSlot, el, localT, force);
       } else if (this.slotUrl[standbyIdx] === clipUrl) {
         // Instant zero-flicker swap (or 250ms crossfade on dissolve/fade) to pre-buffered standby slot
         const smooth =
@@ -524,7 +524,7 @@ export class Deck {
         this.activeSlot = standbyIdx;
         const el = this.slots[this.activeSlot];
         this.setSlotVisibility(this.activeSlot, this.isSlotReady(el), smooth);
-        this.syncElement(el, localT, true);
+        this.syncElement(this.activeSlot, el, localT, true);
       } else {
         this.slots[standbyIdx]?.pause();
         this.setSlotVisibility(standbyIdx, false);
@@ -532,7 +532,7 @@ export class Deck {
         this.loadIntoSlot(this.activeSlot, clipUrl, localT, true);
         const el = this.slots[this.activeSlot];
         this.setSlotVisibility(this.activeSlot, this.isSlotReady(el));
-        this.syncElement(el, localT, true);
+        this.syncElement(this.activeSlot, el, localT, true);
       }
 
       // Lookahead pre-load next upcoming ready clip into standby slot
@@ -595,7 +595,12 @@ export class Deck {
 
   public dispose(): void {
     this.disposed = true;
+    this.audioBuffering = false;
+    this.pendingAudioSeek = null;
+    this.pendingSlotSeek = [null, null];
     this.stopLoop();
+    for (const cleanup of this.audioCleanups) cleanup();
+    this.audioCleanups = [];
     this.clearSlotListener(0);
     this.clearSlotListener(1);
     this.slots[0]?.pause();
