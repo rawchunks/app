@@ -713,6 +713,209 @@ export function sculptBipolarPeaks(source: BipolarPeaks, sculpt?: WaveSculptStat
   };
 }
 
+/**
+ * Pure WaveLod deformer for 2D/WebGPU stage rendering.
+ * Short-circuits by reference on identity sculpts (0 allocations).
+ * When `windowRange = [startFrac, endFrac]` is supplied for trimmed/offset clips,
+ * deforms strictly bins inside the clip window using local `t ∈ [0, 1]` and leaves
+ * out-of-window bins verbatim untouched.
+ */
+export function sculptWaveLod(
+  lod: WaveLod,
+  sculpt?: WaveSculptState | null,
+  windowRange?: readonly [number, number],
+): WaveLod {
+  if (!sculpt || isIdentityWaveSculpt(sculpt) || lod.bins <= 0) return lod;
+
+  const count = lod.bins;
+  const wStart = windowRange ? Math.max(0, Math.min(1, Math.min(windowRange[0], windowRange[1]))) : 0;
+  const wEnd = windowRange ? Math.max(wStart, Math.min(1, Math.max(windowRange[0], windowRange[1]))) : 1;
+  if (wEnd - wStart <= 1e-6) return lod;
+
+  const binStart = Math.max(0, Math.floor(wStart * count));
+  const binEnd = Math.max(binStart + 1, Math.min(count, Math.ceil(wEnd * count)));
+  const binSpan = binEnd - binStart;
+
+  const minsL = new Float32Array(lod.minsL);
+  const maxsL = new Float32Array(lod.maxsL);
+  const rmsL = new Float32Array(lod.rmsL);
+  const hasR = Boolean(lod.minsR && lod.maxsR && lod.rmsR);
+  const minsR = hasR ? new Float32Array(lod.minsR!) : undefined;
+  const maxsR = hasR ? new Float32Array(lod.maxsR!) : undefined;
+  const rmsR = hasR ? new Float32Array(lod.rmsR!) : undefined;
+
+  const driveAmount = Math.max(0, Math.min(1, sculpt.drive || 0));
+  const crestAmount = Math.max(-1, Math.min(1, sculpt.crest || 0));
+  const textureAmount = Math.max(-1, Math.min(1, sculpt.texture || 0));
+  const span = binSpan > 2 ? 1.5 / (binSpan - 1) : 0;
+
+  const sampleWindowArray = (arr: Float32Array, normPos: number): number => {
+    if (binSpan <= 1) return arr[binStart] ?? 0;
+    const clampedPos = Math.max(0, Math.min(1, normPos));
+    const exact = binStart + clampedPos * (binSpan - 1);
+    const i1 = Math.max(binStart, Math.min(binEnd - 1, Math.floor(exact)));
+    const i0 = Math.max(binStart, i1 - 1);
+    const i2 = Math.min(binEnd - 1, i1 + 1);
+    const i3 = Math.min(binEnd - 1, i1 + 2);
+    const frac = exact - i1;
+    return catmullRom(arr[i0], arr[i1], arr[i2], arr[i3], frac);
+  };
+
+  const deformChannelBin = (
+    srcMins: Float32Array,
+    srcMaxs: Float32Array,
+    srcRms: Float32Array,
+    dstMins: Float32Array,
+    dstMaxs: Float32Array,
+    dstRms: Float32Array,
+    bin: number,
+    warpedTime: number,
+    gainLinear: number,
+    upperGainLinear: number,
+    lowerGainLinear: number,
+    fadeMultiplier: number,
+    bend: number,
+    smash: number,
+    smooth: number,
+    sharpen: number,
+    localDrive: number,
+    localCrest: number,
+    localTexture: number,
+  ) => {
+    const rawMin = sampleWindowArray(srcMins, warpedTime);
+    const rawMax = sampleWindowArray(srcMaxs, warpedTime);
+    const rawRms = sampleWindowArray(srcRms, warpedTime);
+
+    const leftMin = span > 0 ? sampleWindowArray(srcMins, Math.max(0, warpedTime - span)) : rawMin;
+    const rightMin = span > 0 ? sampleWindowArray(srcMins, Math.min(1, warpedTime + span)) : rawMin;
+    const leftMax = span > 0 ? sampleWindowArray(srcMaxs, Math.max(0, warpedTime - span)) : rawMax;
+    const rightMax = span > 0 ? sampleWindowArray(srcMaxs, Math.min(1, warpedTime + span)) : rawMax;
+    const leftRms = span > 0 ? sampleWindowArray(srcRms, Math.max(0, warpedTime - span)) : rawRms;
+    const rightRms = span > 0 ? sampleWindowArray(srcRms, Math.min(1, warpedTime + span)) : rawRms;
+
+    const avgMinMag = 0.25 * Math.abs(leftMin) + 0.5 * Math.abs(rawMin) + 0.25 * Math.abs(rightMin);
+    const avgMaxMag = 0.25 * Math.abs(leftMax) + 0.5 * Math.abs(rawMax) + 0.25 * Math.abs(rightMax);
+    const avgRms = 0.25 * leftRms + 0.5 * rawRms + 0.25 * rightRms;
+
+    const detailMin = Math.abs(rawMin) - avgMinMag;
+    const detailMax = Math.abs(rawMax) - avgMaxMag;
+
+    const detailGain = Math.max(
+      0.12,
+      (1 - smooth * 0.82) * (1 + sharpen * 1.45 + Math.max(0, localCrest) * 0.6),
+    );
+    const upGain = upperGainLinear * fadeMultiplier;
+    const loGain = lowerGainLinear * fadeMultiplier;
+    const effUpGain = upGain * (1 - smooth * 0.14);
+    const effLoGain = loGain * (1 - smooth * 0.14);
+
+    let nextMax = Math.max(0, avgMaxMag * effUpGain + detailMax * detailGain * Math.min(2.6, effUpGain));
+    let nextMin = -Math.max(0, avgMinMag * effLoGain + detailMin * detailGain * Math.min(2.6, effLoGain));
+
+    const textureFactor = Math.max(0.2, Math.min(1.85, 1 + (localTexture + bend * 0.35) * 0.45));
+    let nextRms =
+      (rawRms * (1 - smooth * 0.65) + avgRms * (smooth * 0.65)) *
+      gainLinear *
+      fadeMultiplier *
+      textureFactor;
+
+    if (smash > 0.01) {
+      const omega = 1 + smash * 4.2;
+      const foldMin = -Math.abs(Math.sin(Math.abs(nextMin) * omega * (Math.PI * 0.5)));
+      const foldMax = Math.abs(Math.sin(nextMax * omega * (Math.PI * 0.5)));
+      nextMin = nextMin * (1 - smash * 0.72) + foldMin * (smash * 0.72);
+      nextMax = nextMax * (1 - smash * 0.72) + foldMax * (smash * 0.72);
+      nextRms = Math.min(Math.max(Math.abs(nextMin), Math.abs(nextMax)), nextRms * (1 + smash * 0.25));
+    }
+
+    if (localDrive > 0.001) {
+      const k = 1 + localDrive * 3.5;
+      const norm = Math.tanh(k);
+      nextMin = Math.tanh(nextMin * k) / norm;
+      nextMax = Math.tanh(nextMax * k) / norm;
+      nextRms = Math.min(Math.max(Math.abs(nextMin), Math.abs(nextMax)), Math.tanh(nextRms * k) / norm);
+    }
+
+    dstMins[bin] = Math.max(-1.52, Math.min(0, nextMin));
+    dstMaxs[bin] = Math.max(0, Math.min(1.52, nextMax));
+    dstRms[bin] = Math.max(0, Math.min(Math.max(-dstMins[bin], dstMaxs[bin]), nextRms));
+  };
+
+  for (let bin = binStart; bin < binEnd; bin++) {
+    const t = binSpan > 1 ? (bin - binStart) / (binSpan - 1) : 0;
+    const {
+      gainLinear,
+      upperGainLinear,
+      lowerGainLinear,
+      warpedTime,
+      fadeMultiplier,
+      bend,
+      smash,
+      smooth,
+      sharpen,
+    } = evaluateSculptField(sculpt, t);
+
+    const regionW = evaluateRegionMask(sculpt.region, t);
+    const localDrive = driveAmount * regionW;
+    const localCrest = crestAmount * regionW;
+    const localTexture = textureAmount * regionW;
+
+    deformChannelBin(
+      lod.minsL,
+      lod.maxsL,
+      lod.rmsL,
+      minsL,
+      maxsL,
+      rmsL,
+      bin,
+      warpedTime,
+      gainLinear,
+      upperGainLinear,
+      lowerGainLinear,
+      fadeMultiplier,
+      bend,
+      smash,
+      smooth,
+      sharpen,
+      localDrive,
+      localCrest,
+      localTexture,
+    );
+
+    if (hasR && minsR && maxsR && rmsR) {
+      deformChannelBin(
+        lod.minsR!,
+        lod.maxsR!,
+        lod.rmsR!,
+        minsR,
+        maxsR,
+        rmsR,
+        bin,
+        warpedTime,
+        gainLinear,
+        upperGainLinear,
+        lowerGainLinear,
+        fadeMultiplier,
+        bend,
+        smash,
+        smooth,
+        sharpen,
+        localDrive,
+        localCrest,
+        localTexture,
+      );
+    }
+  }
+
+  return {
+    bins: count,
+    minsL,
+    maxsL,
+    rmsL,
+    ...(hasR ? { minsR, maxsR, rmsR } : {}),
+  };
+}
+
 export function sculptMagnitudes(
   values: number[],
   sculpt?: WaveSculptState,
