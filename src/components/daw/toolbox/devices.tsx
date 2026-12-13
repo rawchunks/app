@@ -15,11 +15,13 @@ import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
 import { dawEngine } from '@/lib/daw/engine';
 import {
+  DELAY_DIV_MAP,
   dspHost,
   encodeIrFloat32Base64,
   getDeviceParamRange,
   normalizeDeviceParam,
 } from '@/lib/daw/host';
+import { bindWheel } from '@/lib/dom/wheel';
 import { midiHost } from '@/lib/daw/midi';
 import { decodeAudioFile } from '@/lib/audio/peaks';
 import {
@@ -51,6 +53,7 @@ import { colorAlpha, readPluginPalette } from '@/components/daw/theme';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ensureMasterChainDevices, getMasterEqDevice } from './chain';
 import { SculptScope, SpectrumEqCanvas } from './master';
+import { requestInstrumentModal } from './shared';
 
 export interface DeviceEditorProps {
   track: DAWTrack;
@@ -120,7 +123,7 @@ const EQ8_PRESETS: Record<string, { label: string; hpfHz: number; gains: number[
   airyLead: { label: 'AIRY LEAD', hpfHz: 95, gains: [-2.0, -0.8, -2.4, -0.4, 0.8, 2.2, -0.6, 2.8] },
   warmBass: { label: 'WARM BASS', hpfHz: 30, gains: [2.6, 1.4, -1.8, -0.6, 1.2, 0.5, -1.2, -1.5] },
   punchDrums: { label: 'PUNCH DRM', hpfHz: 28, gains: [2.2, 0.6, -2.2, -0.8, 1.6, 2.0, 1.0, 1.4] },
-  flat: { label: 'FLAT', hpfHz: 30, gains: [0, 0, 0, 0, 0, 0, 0, 0] },
+  flat: { label: 'FLAT', hpfHz: 0, gains: [0, 0, 0, 0, 0, 0, 0, 0] },
 };
 
 const SCULPT_PRESETS = [
@@ -685,6 +688,9 @@ const SaturatorCurveCanvas: React.FC<{ drive: number; mode: string; bias: number
       let y = biased;
       if (mode === 'fold') {
         y = Math.sin(biased * k * 1.4);
+      } else if (mode === 'bitcrush') {
+        const steps = Math.max(2, Math.round(Math.pow(2, 4.2 - drive * 3.0)));
+        y = Math.round(biased * steps) / steps;
       } else if (mode === 'hard') {
         y = Math.max(-0.85, Math.min(0.85, biased * (1 + drive * 3))) / 0.85;
       } else if (mode === 'diode') {
@@ -726,13 +732,17 @@ const PluginReadoutChip: React.FC<{ instanceId: string; param: PluginParamSpec }
           ? raw > 1 ? `${raw.toFixed(1)} Hz` : '—'
           : param.unit === 'ct'
             ? `${raw >= 0 ? '+' : ''}${raw.toFixed(1)} ct`
-            : param.unit === 'ms'
-              ? `${raw.toFixed(2)} ms`
-              : param.unit === 'dB'
-                ? `${raw > 0 ? '+' : ''}${raw.toFixed(1)} dB`
-                : param.min < 0 && param.max <= 1
-                  ? `${raw >= 0 ? '+' : ''}${raw.toFixed(2)}`
-                  : `${Math.round(raw * 100)}%`;
+            : param.unit === 'st'
+              ? `${raw >= 0 ? '+' : ''}${raw.toFixed(1)} st`
+              : param.unit === 'deg'
+                ? `${Math.round(raw)}°`
+                : param.unit === 'ms'
+                  ? `${param.min < 0 && raw > 0 ? '+' : ''}${raw.toFixed(2)} ms`
+                  : param.unit === 'dB'
+                    ? `${raw > 0 ? '+' : ''}${raw.toFixed(1)} dB`
+                    : param.min < 0 && param.max <= 1
+                      ? `${raw >= 0 ? '+' : ''}${raw.toFixed(2)}`
+                      : `${Math.round(raw * 100)}%`;
       valRef.current.textContent = formatted;
     };
     sync();
@@ -795,10 +805,42 @@ export interface PluginShelfBrowserProps {
   onSelectPlugin: (manifest: PluginManifest) => void | Promise<void>;
 }
 
-function formatPluginLatencyMs(samples?: number): string {
+function formatPluginLatencyMs(samples?: number, sampleRate = 48000): string {
   if (typeof samples !== 'number' || samples <= 0) return '0ms';
-  const ms = samples / 48;
+  const sr = sampleRate > 8000 ? sampleRate : 48000;
+  const ms = samples / (sr / 1000);
   return `${Number.isInteger(ms) ? ms : ms.toFixed(1)}ms`;
+}
+
+function toPinkRelativeErbOffsets(rawDb: ArrayLike<number>): Float32Array {
+  const len = ERB_CENTER_HZ.length;
+  const rel = new Float32Array(len);
+  let activeSum = 0;
+  let activeCount = 0;
+  for (let i = 0; i < len; i++) {
+    const v = Number(rawDb[i]);
+    if (!Number.isFinite(v) || v <= -84) {
+      rel[i] = Number.NaN;
+      continue;
+    }
+    const pinkDb = -10 * Math.log10(Math.max(20, ERB_CENTER_HZ[i]) / 1000);
+    const offset = v - pinkDb;
+    rel[i] = offset;
+    activeSum += offset;
+    activeCount += 1;
+  }
+  if (activeCount === 0) {
+    return new Float32Array(len);
+  }
+  const mean = activeSum / activeCount;
+  for (let i = 0; i < len; i++) {
+    if (!Number.isFinite(rel[i])) {
+      rel[i] = 0;
+    } else {
+      rel[i] = Math.max(-24, Math.min(24, Number((rel[i] - mean).toFixed(2))));
+    }
+  }
+  return rel;
 }
 
 function formatShelfCategoryLabel(cat: string, totalCount: number): string {
@@ -1017,7 +1059,7 @@ export const PluginShelfBrowser: React.FC<PluginShelfBrowserProps> = ({
       ) : (
         <div className="wb-wclap-grid">
           {visiblePlugins.map((plugin) => {
-            const latencyMs = formatPluginLatencyMs(plugin.latencySamples);
+            const latencyMs = formatPluginLatencyMs(plugin.latencySamples, dspHost.sampleRate || 48000);
             const cleanSummary = sanitizePluginCopy(PLUGIN_USER_SUMMARIES[plugin.id] ?? plugin.summary);
             return (
               <Tooltip key={plugin.id} title={`Load ${plugin.name}`} description={cleanSummary} className="wb-tip">
@@ -1086,6 +1128,7 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   const [assetBusy, setAssetBusy] = useState(false);
   const [hasSavedPreset, setHasSavedPreset] = useState(false);
   const [useWebviewUi, setUseWebviewUi] = useState(false);
+  const [, setLatencyTick] = useState(0);
   const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
   );
@@ -1107,7 +1150,17 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   }, []);
 
   useEffect(() => {
+    if (typeof dspHost.subscribeSlotLatency !== 'function') return;
+    return dspHost.subscribeSlotLatency(() => {
+      setLatencyTick((t) => (t + 1) & 0x7fffffff);
+    });
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
+    if (!device.pluginId) {
+      setActiveManifest(null);
+    }
     fetchPluginShelf()
       .then((list) => {
         if (cancelled) return;
@@ -1116,6 +1169,8 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
           const existingInst = wclapHost.getInstance(device.id);
           const found = existingInst?.manifest ?? list.find((p) => p.id === device.pluginId) ?? null;
           setActiveManifest(found);
+        } else {
+          setActiveManifest(null);
         }
       })
       .catch((err) => {
@@ -1306,8 +1361,8 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
         onUpdateDevice({ stateBase64: nextState, preset: file.name.slice(0, 18) });
         setHasSavedPreset(true);
       }
-      wclapHost.setParam(device.id, 'model', 3);
-      onUpdateParams({ model: 3 });
+      wclapHost.setParam(device.id, '2', 3);
+      onUpdateParams({ '2': 3 });
       toast.success(`Loaded Amp Model: ${file.name}`);
     } catch (err) {
       toast.error(sanitizeUiError(err, 'Could not load amp model file'));
@@ -1331,6 +1386,8 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
         onUpdateDevice({ stateBase64: nextState });
         setHasSavedPreset(true);
       }
+      wclapHost.setParam(device.id, '6', 4);
+      onUpdateParams({ '6': 4 });
       toast.success(`Loaded Cab Tone: ${file.name}`);
     } catch (err) {
       toast.error(sanitizeUiError(err, 'Could not decode cabinet impulse file'));
@@ -1344,15 +1401,10 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
     setAssetBusy(true);
     try {
       const liveErb = dspHost.getTrackErbMasking(track.id);
-      const curve = new Float32Array(ERB_CENTER_HZ.length);
-      if (liveErb && liveErb.length >= ERB_CENTER_HZ.length) {
-        curve.set(liveErb.subarray(0, ERB_CENTER_HZ.length));
-      } else {
-        // Pink-tilted neutral studio reference target if playback is stopped
-        for (let i = 0; i < ERB_CENTER_HZ.length; i++) {
-          curve[i] = Number((-14 - (i / Math.max(1, ERB_CENTER_HZ.length - 1)) * 12).toFixed(2));
-        }
-      }
+      const curve =
+        liveErb && liveErb.length >= ERB_CENTER_HZ.length
+          ? toPinkRelativeErbOffsets(liveErb)
+          : new Float32Array(ERB_CENTER_HZ.length);
       const nextState = await wclapHost.setBalanceReferenceCurve(device.id, curve);
       if (nextState) {
         writeSavedPluginPreset(activeManifest.id, nextState);
@@ -1375,8 +1427,8 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
       const left = decoded.getChannelData(0);
       const right = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : left;
       const metrics = analyzeReferenceMetrics(left, right, decoded.sampleRate || 48000);
-      // Resample 31-band LTAS onto the 32 ERB center frequencies
-      const erbCurve = new Float32Array(ERB_CENTER_HZ.length);
+      // Resample 31-band LTAS onto the 32 ERB center frequencies, then convert to zero-mean pink-relative dB offsets
+      const rawErb = new Float32Array(ERB_CENTER_HZ.length);
       for (let i = 0; i < ERB_CENTER_HZ.length; i++) {
         const hz = ERB_CENTER_HZ[i];
         let bestIdx = 0;
@@ -1388,8 +1440,9 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
             bestIdx = j;
           }
         }
-        erbCurve[i] = metrics.ltas31Db[bestIdx] ?? -24;
+        rawErb[i] = metrics.ltas31Db[bestIdx] ?? -24;
       }
+      const erbCurve = toPinkRelativeErbOffsets(rawErb);
       const nextState = await wclapHost.setBalanceReferenceCurve(device.id, erbCurve);
       if (nextState) {
         writeSavedPluginPreset(activeManifest.id, nextState);
@@ -1479,7 +1532,7 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
       const inst = wclapHost.getInstance(device.id);
       const locked = inst?.params.get('7');
       if (typeof locked === 'number' && Number.isFinite(locked)) {
-        setPhaseLockedMs(Math.max(0, Math.min(5.33, locked)));
+        setPhaseLockedMs(Math.max(-5.33, Math.min(5.33, locked)));
       }
     };
     syncPhase();
@@ -1498,6 +1551,8 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
     const isPhase = uiKind === 'phase' || activeManifest.id === 'space.rawchunks.phase';
     const isSplit = uiKind === 'split' || activeManifest.id === 'space.rawchunks.split';
     const isOrbit = uiKind === 'space' || activeManifest.id === 'space.rawchunks.space';
+    const isMtrans = uiKind === 'mtrans' || activeManifest.id === 'space.rawchunks.mtrans';
+    const mtransBroadband = isMtrans && numParam(device.params, '15', 0) >= 0.5;
     const allWritableParams = activeManifest.params.filter((p) => !p.readonly);
     const splitSectionIds: Record<'xover' | 'low' | 'mid' | 'high', readonly number[]> = {
       xover: [0, 1, 2, 18, 19],
@@ -1505,9 +1560,17 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
       mid: [8, 9, 10, 11, 12],
       high: [13, 14, 15, 16, 17],
     };
+    const mtransUnusedIn1Band = new Set([0, 1, 2, 3, 6, 7]);
     const writableParams = isSplit
       ? allWritableParams.filter((p) => splitSectionIds[splitSection].includes(p.id))
-      : allWritableParams;
+      : mtransBroadband
+        ? allWritableParams.filter((p) => !mtransUnusedIn1Band.has(p.id))
+        : allWritableParams;
+    const liveLatencySamples =
+      dspHost.getSlotLatencySamples(track.id, device.id) ??
+      wclapHost.getInstance(device.id)?.latencySamples ??
+      activeManifest.latencySamples;
+    const liveSampleRate = dspHost.sampleRate || 48000;
     const readonlyParams = activeManifest.params.filter(
       (p) =>
         p.readonly &&
@@ -1529,9 +1592,9 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
           <div className="wb-dev-subbar-left">
             <Cpu size={12} className="is-cyan" />
             <strong>{activeManifest.name}</strong>
-            {typeof activeManifest.latencySamples === 'number' && (
+            {typeof liveLatencySamples === 'number' && (
               <span className="wb-chain-latency">
-                {formatPluginLatencyMs(activeManifest.latencySamples)}
+                {formatPluginLatencyMs(liveLatencySamples, liveSampleRate)}
               </span>
             )}
             {paramPageCount > 1 && (
@@ -1593,13 +1656,16 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
                   type="button"
                   className="wb-btn-xs is-cyan"
                   onClick={() => {
-                    const clamped = Math.max(0, Math.min(5.33, Number(phaseLockedMs.toFixed(3))));
+                    const delaySpec = activeManifest.params.find((p) => p.id === 0 || p.key === '0');
+                    const minDelay = typeof delaySpec?.min === 'number' && Number.isFinite(delaySpec.min) ? delaySpec.min : -5.33;
+                    const maxDelay = typeof delaySpec?.max === 'number' && Number.isFinite(delaySpec.max) ? delaySpec.max : 5.33;
+                    const clamped = Math.max(minDelay, Math.min(maxDelay, Number(phaseLockedMs.toFixed(3))));
                     wclapHost.setParam(device.id, '0', clamped);
                     wclapHost.setParam(device.id, '3', 0);
                     onUpdateParams({ '0': clamped, '3': 0 });
                   }}
                 >
-                  SYNC {phaseLockedMs.toFixed(2)}ms
+                  SYNC {phaseLockedMs >= 0 ? '+' : ''}{phaseLockedMs.toFixed(2)}ms
                 </button>
               </Tooltip>
             )}
@@ -1812,8 +1878,19 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
           {visibleWritableParams.map((p) => {
             const key = p.key ?? String(p.id);
             const cur = numParam(device.params, key, p.defaultValue ?? p.default ?? p.min);
+            const paramLabel =
+              mtransBroadband && p.id === 4
+                ? 'ATTACK'
+                : mtransBroadband && p.id === 5
+                  ? 'SUSTAIN'
+                  : p.name.toUpperCase();
             if (p.stepped && Array.isArray(p.labels) && p.labels.length > 0) {
-              const activeIdx = Math.max(0, Math.min(p.labels.length - 1, Math.round(cur)));
+              const base = Number.isFinite(p.min) ? p.min : 0;
+              const step = typeof p.step === 'number' && p.step > 0 ? p.step : 1;
+              const activeIdx = Math.max(
+                0,
+                Math.min(p.labels.length - 1, Math.round((cur - base) / step)),
+              );
               const mappedLabels = p.labels.map((lbl) => formatSteppedLabel(lbl, p.labels));
               const pillChars = mappedLabels.reduce((sum, item) => sum + item.short.length, 0);
               const maxShortLen = mappedLabels.reduce((mx, item) => Math.max(mx, item.short.length), 0);
@@ -1823,15 +1900,16 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
               if (needsSelect) {
                 return (
                   <div key={key} className="wb-param-stepped">
-                    <span className="wb-param-slider-lbl">{p.name.toUpperCase()}</span>
+                    <span className="wb-param-slider-lbl">{paramLabel}</span>
                     <select
                       className="wb-mini-select wb-stepped-select"
                       aria-label={p.name}
                       value={activeIdx}
                       onChange={(e) => {
                         const nextIdx = Number(e.target.value);
-                        wclapHost.setParam(device.id, key, nextIdx);
-                        onUpdateParams({ [key]: nextIdx });
+                        const nextVal = base + nextIdx * step;
+                        wclapHost.setParam(device.id, key, nextVal);
+                        onUpdateParams({ [key]: nextVal });
                       }}
                     >
                       {mappedLabels.map((mapped, idx) => (
@@ -1845,18 +1923,19 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
               }
               return (
                 <div key={key} className="wb-param-stepped">
-                  <span className="wb-param-slider-lbl">{p.name.toUpperCase()}</span>
+                  <span className="wb-param-slider-lbl">{paramLabel}</span>
                   <div className="wb-stepped-pills">
                     {mappedLabels.map((mapped, idx) => {
                       const lbl = p.labels?.[idx] ?? String(idx);
+                      const nextVal = base + idx * step;
                       return (
                         <Tooltip key={lbl} title={`${p.name}: ${mapped.full}`}>
                           <button
                             type="button"
                             className={`wb-preset-pill ${activeIdx === idx ? 'active' : ''}`}
                             onClick={() => {
-                              wclapHost.setParam(device.id, key, idx);
-                              onUpdateParams({ [key]: idx });
+                              wclapHost.setParam(device.id, key, nextVal);
+                              onUpdateParams({ [key]: nextVal });
                             }}
                           >
                             {mapped.short}
@@ -1871,7 +1950,7 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
             return (
               <ParamSlider
                 key={key}
-                label={p.name.toUpperCase()}
+                label={paramLabel}
                 value={cur}
                 min={p.min}
                 max={p.max}
@@ -1907,40 +1986,63 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
 export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   const { track, device, midiLearnMode = false, onUpdateParams } = props;
   const tracks = useDawStore((s) => s.tracks);
+  const songDuration = useDawStore((s) => s.duration);
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
+  const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
+  const setActiveWorkbenchTab = useDawStore((s) => s.setActiveWorkbenchTab);
+  const openSynthModal = useDawStore((s) => s.openSynthModal);
   const pushHistory = useDawStore((s) => s.pushHistory);
   const [selectedEqBandId, setSelectedEqBandId] = useState<string>('b3');
-  const [eqMobilePage, setEqMobilePage] = useState<0 | 1>(0);
+  const [eqMobilePage, setEqMobilePage] = useState<0 | 1 | 2>(0);
   const [loadingIr, setLoadingIr] = useState<boolean>(false);
   const isMobileViewport = useMobile();
   const stretchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stretchSeqRef = useRef<number>(0);
+  const lastLufsRef = useRef<number>(-14);
   const irInputRef = useRef<HTMLInputElement | null>(null);
-  const genericBoundsRef = useRef<Map<string, { min: number; max: number }>>(new Map());
 
   useEffect(() => {
     return () => {
+      stretchSeqRef.current += 1;
       if (stretchTimerRef.current) {
         clearTimeout(stretchTimerRef.current);
         stretchTimerRef.current = null;
       }
     };
-  }, []);
+  }, [track.id]);
 
   const p = device.params;
   const midiProps = { trackId: track.id, deviceId: device.id, midiLearnMode };
 
   if (device.kind === 'sculpt') {
+    const maxClipEnd = track.clips.reduce(
+      (mx, c) => Math.max(mx, (Number(c.startTime) || 0) + (Number(c.duration) || 0)),
+      0,
+    );
+    const trackDurationSec = Math.max(
+      1,
+      maxClipEnd > 0 ? maxClipEnd : songDuration > 0 ? songDuration : 60,
+    );
+    const maxFadeSec = Math.max(
+      0.5,
+      Math.min(60, Number((trackDurationSec * 0.45).toFixed(1))),
+    );
+    const fadeInSec = Math.max(0, Math.min(maxFadeSec, numParam(p, 'fadeIn', 0)));
+    const fadeOutSec = Math.max(0, Math.min(maxFadeSec, numParam(p, 'fadeOut', 0)));
     const sculpt: WaveSculptState = {
       ...DEFAULT_WAVE_SCULPT,
       crest: numParam(p, 'crest', 0),
       texture: numParam(p, 'texture', 0),
       drive: numParam(p, 'drive', 0),
-      fadeIn: numParam(p, 'fadeIn', 0),
-      fadeOut: numParam(p, 'fadeOut', 0),
+      fadeIn: Math.min(0.45, fadeInSec / trackDurationSec),
+      fadeOut: Math.min(0.45, fadeOutSec / trackDurationSec),
     };
-    const isActive = !isIdentityWaveSculpt(sculpt);
+    const isActive = !isIdentityWaveSculpt(sculpt) || fadeInSec > 0 || fadeOutSec > 0;
     const applyPatch = (patch: Partial<Pick<WaveSculptState, 'crest' | 'texture' | 'drive' | 'fadeIn' | 'fadeOut'>>) => {
-      onUpdateParams(patch as Record<string, number>);
+      onUpdateParams({
+        ...(patch as Record<string, number>),
+        durationHint: trackDurationSec,
+      });
     };
 
     return (
@@ -1958,7 +2060,14 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                   className="wb-preset-pill"
                   onClick={() => {
                     if (pr.id === 'flat') {
-                      onUpdateParams({ crest: 0, texture: 0, drive: 0, fadeIn: 0, fadeOut: 0 });
+                      onUpdateParams({
+                        crest: 0,
+                        texture: 0,
+                        drive: 0,
+                        fadeIn: 0,
+                        fadeOut: 0,
+                        durationHint: trackDurationSec,
+                      });
                     } else {
                       applyPatch({ crest: pr.crest, texture: pr.texture, drive: pr.drive });
                     }
@@ -1976,7 +2085,14 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               className="wb-btn-xs"
               disabled={!isActive}
               onClick={() => {
-                onUpdateParams({ crest: 0, texture: 0, drive: 0, fadeIn: 0, fadeOut: 0 });
+                onUpdateParams({
+                  crest: 0,
+                  texture: 0,
+                  drive: 0,
+                  fadeIn: 0,
+                  fadeOut: 0,
+                  durationHint: trackDurationSec,
+                });
               }}
             >
               <RotateCcw size={10} /> RESET
@@ -1992,8 +2108,8 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             <ParamSlider {...midiProps} paramKey="crest" label="CREST" value={sculpt.crest} min={-1} max={1} step={0.02} defaultValue={0} color="var(--primary)" format={(v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`} onChange={(v) => applyPatch({ crest: v })} />
             <ParamSlider {...midiProps} paramKey="texture" label="TEXTURE" value={sculpt.texture} min={-1} max={1} step={0.02} defaultValue={0} color="var(--accent)" format={(v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`} onChange={(v) => applyPatch({ texture: v })} />
             <ParamSlider {...midiProps} paramKey="drive" label="DRIVE" value={sculpt.drive} min={0} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => applyPatch({ drive: v })} />
-            <ParamSlider {...midiProps} paramKey="fadeIn" label="FADE IN" value={sculpt.fadeIn} min={0} max={0.45} step={0.01} defaultValue={0} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => applyPatch({ fadeIn: v })} />
-            <ParamSlider {...midiProps} paramKey="fadeOut" label="FADE OUT" value={sculpt.fadeOut} min={0} max={0.45} step={0.01} defaultValue={0} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => applyPatch({ fadeOut: v })} />
+            <ParamSlider {...midiProps} paramKey="fadeIn" label="FADE IN" value={fadeInSec} min={0} max={maxFadeSec} step={maxFadeSec <= 5 ? 0.05 : 0.1} defaultValue={0} color="var(--accent)" format={(v) => (v <= 0.01 ? 'OFF' : `${v.toFixed(1)}s`)} onChange={(v) => applyPatch({ fadeIn: v })} />
+            <ParamSlider {...midiProps} paramKey="fadeOut" label="FADE OUT" value={fadeOutSec} min={0} max={maxFadeSec} step={maxFadeSec <= 5 ? 0.05 : 0.1} defaultValue={0} color="var(--secondary)" format={(v) => (v <= 0.01 ? 'OFF' : `${v.toFixed(1)}s`)} onChange={(v) => applyPatch({ fadeOut: v })} />
           </div>
         </div>
       </div>
@@ -2004,7 +2120,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
     const bands = extractEq8Bands(p);
     const activeBand = bands.find((b) => b.id === selectedEqBandId) ?? bands[2];
     const bandNum = Number(activeBand.label) || 3;
-    const hpfHz = numParam(p, 'hpfHz', 30);
+    const hpfHz = numParam(p, 'hpfHz', 0);
     const linearPhase = boolParam(p, 'linearPhase', false);
     const bandMode = strParam(p, `b${bandNum}Mode`, 'stereo').toLowerCase();
     const dynThreshold = numParam(p, `b${bandNum}DynThreshold`, -18);
@@ -2068,9 +2184,9 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               type="button"
               className="wb-btn-xs"
               aria-label="Switch EQ parameter page"
-              onClick={() => setEqMobilePage((pg) => (pg === 0 ? 1 : 0))}
+              onClick={() => setEqMobilePage((pg) => (pg === 0 ? 1 : pg === 1 ? 2 : 0))}
             >
-              {eqMobilePage === 0 ? '1/2' : '2/2'}
+              {eqMobilePage + 1}/3
             </button>
           </div>
           <div className="wb-eq8-main">
@@ -2097,16 +2213,65 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               />
             </div>
             <div className="wb-eq8-side">
+              {eqMobilePage === 2 && (
+                <div className="wb-eq8-m-p3-row" role="group" aria-label={`Band ${bandNum} mode and phase`}>
+                  <select
+                    className="wb-mini-select"
+                    aria-label={`Band ${bandNum} filter type`}
+                    value={activeBand.type}
+                    onChange={(e) => updateEqParams({ [`b${bandNum}Type`]: e.target.value })}
+                  >
+                    {EQ_BAND_TYPES.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="wb-mini-select"
+                    aria-label={`Band ${bandNum} stereo routing`}
+                    value={bandMode}
+                    onChange={(e) => updateEqParams({ [`b${bandNum}Mode`]: e.target.value })}
+                  >
+                    {EQ_BAND_MODES.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className={`wb-btn-xs ${linearPhase ? 'is-green' : ''}`}
+                    aria-pressed={linearPhase}
+                    onClick={() => updateEqParams({ linearPhase: !linearPhase })}
+                  >
+                    LIN Ø
+                  </button>
+                  <button
+                    type="button"
+                    className={`wb-btn-xs ${dynSidechain ? 'is-cyan' : ''}`}
+                    aria-pressed={dynSidechain}
+                    onClick={() => updateEqParams({ [`b${bandNum}DynSidechain`]: !dynSidechain })}
+                  >
+                    SC
+                  </button>
+                </div>
+              )}
               <div className="wb-eq8-ctrl-grid">
                 {eqMobilePage === 0 ? (
                   <>
                     <ParamSlider {...midiProps} paramKey={`b${bandNum}Freq`} label={`B${bandNum} FREQ`} value={activeBand.freq} min={20} max={18000} logScale defaultValue={EQ8_DEFAULTS[bandNum - 1]?.freq ?? 1000} color="var(--primary)" format={formatFreqHz} onChange={(v) => updateEqParams({ [`b${bandNum}Freq`]: v })} />
                     <ParamSlider {...midiProps} paramKey={`b${bandNum}Gain`} label={`B${bandNum} GAIN`} value={activeBand.gainDb} min={-12} max={12} step={0.1} defaultValue={0} color="var(--mint)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}Gain`]: v })} />
                   </>
-                ) : (
+                ) : eqMobilePage === 1 ? (
                   <>
                     <ParamSlider {...midiProps} paramKey={`b${bandNum}Q`} label={`B${bandNum} Q`} value={activeBand.q} min={0.3} max={12} step={0.1} defaultValue={1.0} color="var(--amber)" format={(v) => v.toFixed(1)} onChange={(v) => updateEqParams({ [`b${bandNum}Q`]: v })} />
-                    <ParamSlider {...midiProps} paramKey="hpfHz" label="HPF" value={hpfHz} min={20} max={400} logScale defaultValue={30} color="var(--accent)" format={(v) => `${Math.round(v)}Hz`} onChange={(v) => updateEqParams({ hpfHz: v })} />
+                    <ParamSlider {...midiProps} paramKey="hpfHz" label="HPF" value={hpfHz} min={0} max={400} step={1} defaultValue={0} color="var(--accent)" format={(v) => (v < 18 ? 'OFF' : `${Math.round(v)}Hz`)} onChange={(v) => updateEqParams({ hpfHz: v < 18 ? 0 : v })} />
+                  </>
+                ) : (
+                  <>
+                    <ParamSlider {...midiProps} paramKey={`b${bandNum}DynThreshold`} label="DYN THR" value={dynThreshold} min={-60} max={0} step={0.5} defaultValue={-18} color="var(--primary)" format={(v) => `${v.toFixed(0)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynThreshold`]: v })} />
+                    <ParamSlider {...midiProps} paramKey={`b${bandNum}DynRange`} label="DYN RNG" value={dynRange} min={-18} max={18} step={0.5} defaultValue={0} color="var(--amber)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynRange`]: v })} />
                   </>
                 )}
               </div>
@@ -2258,7 +2423,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               <ParamSlider {...midiProps} paramKey={`b${bandNum}Freq`} label={`B${bandNum} FREQ`} value={activeBand.freq} min={20} max={18000} logScale defaultValue={EQ8_DEFAULTS[bandNum - 1]?.freq ?? 1000} color="var(--primary)" format={formatFreqHz} onChange={(v) => updateEqParams({ [`b${bandNum}Freq`]: v })} />
               <ParamSlider {...midiProps} paramKey={`b${bandNum}Gain`} label={`B${bandNum} GAIN`} value={activeBand.gainDb} min={-12} max={12} step={0.1} defaultValue={0} color="var(--mint)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}Gain`]: v })} />
               <ParamSlider {...midiProps} paramKey={`b${bandNum}Q`} label={`B${bandNum} Q`} value={activeBand.q} min={0.3} max={12} step={0.1} defaultValue={1.0} color="var(--amber)" format={(v) => v.toFixed(1)} onChange={(v) => updateEqParams({ [`b${bandNum}Q`]: v })} />
-              <ParamSlider {...midiProps} paramKey="hpfHz" label="HPF" value={hpfHz} min={20} max={400} logScale defaultValue={30} color="var(--accent)" format={(v) => `${Math.round(v)}Hz`} onChange={(v) => updateEqParams({ hpfHz: v })} />
+              <ParamSlider {...midiProps} paramKey="hpfHz" label="HPF" value={hpfHz} min={0} max={400} step={1} defaultValue={0} color="var(--accent)" format={(v) => (v < 18 ? 'OFF' : `${Math.round(v)}Hz`)} onChange={(v) => updateEqParams({ hpfHz: v < 18 ? 0 : v })} />
               <ParamSlider {...midiProps} paramKey={`b${bandNum}DynThreshold`} label="DYN THR" value={dynThreshold} min={-60} max={0} step={0.5} defaultValue={-18} color="var(--primary)" format={(v) => `${v.toFixed(0)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynThreshold`]: v })} />
               <ParamSlider {...midiProps} paramKey={`b${bandNum}DynRange`} label="DYN RNG" value={dynRange} min={-18} max={18} step={0.5} defaultValue={0} color="var(--amber)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynRange`]: v })} />
             </div>
@@ -2369,7 +2534,11 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
     const driveDb = numParam(p, 'driveDb', 0);
     const releaseMs = numParam(p, 'releaseMs', 80);
     const lookaheadMs = numParam(p, 'lookaheadMs', 2);
-    const targetLufs = numParam(p, 'targetLufs', numParam(p, 'lufsTarget', -14));
+    const targetLufs = numParam(p, 'targetLufs', numParam(p, 'lufsTarget', 0));
+    const lufsActive = targetLufs < -0.5;
+    if (lufsActive) {
+      lastLufsRef.current = Math.max(-24, Math.min(-6, targetLufs));
+    }
     const clipEnable = boolParam(p, 'clipEnable', false);
     const clipKnee = numParam(p, 'clipKnee', 0);
     const liftDb = numParam(p, 'liftDb', 0);
@@ -2415,6 +2584,19 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
           </div>
           <div className="wb-pill-strip">
             <Tooltip
+              title={lufsActive ? 'Disable LUFS Auto-Level Target' : 'Enable LUFS Auto-Level Target'}
+              description="Toggle loudness auto-gain servo targeting -24 to -6 LUFS"
+            >
+              <button
+                type="button"
+                className={`wb-btn-xs ${lufsActive ? 'is-green' : ''}`}
+                aria-pressed={lufsActive}
+                onClick={() => onUpdateParams({ targetLufs: lufsActive ? 0 : lastLufsRef.current })}
+              >
+                LUFS {lufsActive ? 'ON' : 'OFF'}
+              </button>
+            </Tooltip>
+            <Tooltip
               title="4× Oversampled Clipper"
               description="Engage the 4× oversampled hard/soft mastering clipper ahead of the limiter"
             >
@@ -2449,7 +2631,22 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
           <ParamSlider {...midiProps} paramKey="liftDb" label="UPWARD LIFT" value={liftDb} min={0} max={12} step={0.2} defaultValue={0} color="var(--mint)" format={(v) => `+${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ liftDb: v })} />
           <ParamSlider {...midiProps} paramKey="releaseMs" label="RELEASE" value={releaseMs} min={10} max={500} step={5} defaultValue={80} color="var(--primary)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ releaseMs: v })} />
           <ParamSlider {...midiProps} paramKey="lookaheadMs" label="LOOKAHEAD" value={lookaheadMs} min={0} max={10} step={0.2} defaultValue={2} color="var(--primary)" format={(v) => `${v.toFixed(1)}ms`} onChange={(v) => onUpdateParams({ lookaheadMs: v })} />
-          <ParamSlider {...midiProps} paramKey="targetLufs" label="TARGET" value={targetLufs} min={-24} max={-6} step={0.5} defaultValue={-14} color="var(--mint)" format={(v) => `${v.toFixed(1)} LUFS`} onChange={(v) => onUpdateParams({ targetLufs: v })} />
+          <ParamSlider
+            {...midiProps}
+            paramKey="targetLufs"
+            label="TARGET"
+            value={lufsActive ? targetLufs : lastLufsRef.current}
+            min={-24}
+            max={-6}
+            step={0.5}
+            defaultValue={-14}
+            color="var(--mint)"
+            format={(v) => (lufsActive ? `${v.toFixed(1)} LUFS` : 'OFF')}
+            onChange={(v) => {
+              lastLufsRef.current = v;
+              onUpdateParams({ targetLufs: v });
+            }}
+          />
         </div>
       </div>
     );
@@ -2639,17 +2836,20 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
       <div data-guide="fx.module.distortion" className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
           <div className="wb-pill-strip">
-            {(['tape', 'tube', 'diode', 'soft', 'hard', 'fold'] as const).map((m) => (
-              <Tooltip key={m} title={`${m.toUpperCase()} Saturation`} description={`Switch waveshaper curve to ${m} harmonics`}>
-                <button
-                  type="button"
-                  className={`wb-preset-pill ${mode === m ? 'active' : ''}`}
-                  onClick={() => onUpdateParams({ mode: m })}
-                >
-                  {m.toUpperCase()}
-                </button>
-              </Tooltip>
-            ))}
+            {(['tape', 'tube', 'diode', 'soft', 'hard', 'fold', 'bitcrush'] as const).map((m) => {
+              const label = m === 'bitcrush' ? 'CRUSH' : m.toUpperCase();
+              return (
+                <Tooltip key={m} title={`${label} Saturation`} description={`Switch waveshaper curve to ${m === 'bitcrush' ? 'bitcrushed' : m} harmonics`}>
+                  <button
+                    type="button"
+                    className={`wb-preset-pill ${mode === m ? 'active' : ''}`}
+                    onClick={() => onUpdateParams({ mode: m })}
+                  >
+                    {label}
+                  </button>
+                </Tooltip>
+              );
+            })}
           </div>
         </div>
         <div className="wb-dev-split-scope">
@@ -2658,7 +2858,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
           </div>
           <div className="wb-param-grid-3">
             <ParamSlider {...midiProps} paramKey="drive" label="DRIVE" value={drive} min={0} max={1} step={0.02} defaultValue={0.25} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ drive: v })} />
-            <ParamSlider {...midiProps} paramKey="bias" label="BIAS" value={bias} min={-0.5} max={0.5} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => v.toFixed(2)} onChange={(v) => onUpdateParams({ bias: v })} />
+            <ParamSlider {...midiProps} paramKey="bias" label="BIAS" value={bias} min={-1} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => v.toFixed(2)} onChange={(v) => onUpdateParams({ bias: v })} />
             <ParamSlider {...midiProps} paramKey="tone" label="TONE" value={numParam(p, 'tone', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ tone: v })} />
             {mode === 'tape' && (
               <>
@@ -2823,10 +3023,13 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             onChange={(v) => {
               onUpdateParams({ stretch: v });
               if (stretchTimerRef.current) clearTimeout(stretchTimerRef.current);
+              const seq = ++stretchSeqRef.current;
               const targetTrackId = track.id;
               stretchTimerRef.current = setTimeout(() => {
                 stretchTimerRef.current = null;
+                if (seq !== stretchSeqRef.current) return;
                 void dawEngine.applyTrackTimeStretch(targetTrackId, v).catch((err) => {
+                  if (seq !== stretchSeqRef.current) return;
                   toast.error(sanitizeUiError(err, 'Clip stretch failed'));
                 });
               }, 180);
@@ -2843,7 +3046,17 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   if (device.kind === 'modulator') {
     const mode = strParam(p, 'mode', 'chorus');
     const shape = strParam(p, 'shape', 'sine');
+    const sync = boolParam(p, 'sync', false);
+    const division = strParam(p, 'division', '1/4');
     const phaserStages = numParam(p, 'phaserStages', 6) <= 4 ? 4 : 6;
+    const modShapes = [
+      { id: 'sine', label: 'SIN', desc: 'sine waveform' },
+      { id: 'triangle', label: 'TRI', desc: 'triangle waveform' },
+      { id: 'saw', label: 'SAW', desc: 'sawtooth waveform' },
+      { id: 'square', label: 'SQU', desc: 'square waveform' },
+      { id: 'snh', label: 'S&H', desc: 'stepped sample-and-hold modulation' },
+      { id: 'env', label: 'ENV', desc: 'envelope follower dynamics' },
+    ] as const;
     return (
       <div data-guide="fx.module.chorus" className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
@@ -2857,6 +3070,30 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             ))}
           </div>
           <div className="wb-pill-strip">
+            <Tooltip title="Tempo Sync" description="Lock modulation speed to project BPM rhythmic divisions">
+              <button
+                type="button"
+                className={`wb-btn-xs ${sync ? 'is-green' : ''}`}
+                aria-pressed={sync}
+                onClick={() => onUpdateParams({ sync: !sync })}
+              >
+                SYNC
+              </button>
+            </Tooltip>
+            <Tooltip title="Sync Division" description="Choose the rhythmic division for tempo-synced modulation">
+              <select
+                className="wb-mini-select"
+                aria-label="Modulator sync division"
+                value={division}
+                onChange={(e) => onUpdateParams({ division: e.target.value, sync: true })}
+              >
+                {Object.keys(DELAY_DIV_MAP).map((div) => (
+                  <option key={div} value={div}>
+                    {div}
+                  </option>
+                ))}
+              </select>
+            </Tooltip>
             {mode === 'phaser' && (
               <>
                 <Tooltip title="4-Stage Phaser" description="Warm vintage 4-stage all-pass phaser sweep">
@@ -2879,17 +3116,17 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                 </Tooltip>
               </>
             )}
-            {(['sine', 'triangle', 'saw', 'square'] as const).map((s) => (
-              <Tooltip key={s} title={`LFO Shape: ${s.toUpperCase()}`} description={`Modulate using a ${s} waveform`}>
-                <button type="button" className={`wb-btn-xs ${shape === s ? 'is-cyan' : ''}`} onClick={() => onUpdateParams({ shape: s })}>
-                  {s.slice(0, 3).toUpperCase()}
+            {modShapes.map((s) => (
+              <Tooltip key={s.id} title={`LFO Shape: ${s.label}`} description={`Modulate using ${s.desc}`}>
+                <button type="button" className={`wb-btn-xs ${shape === s.id ? 'is-cyan' : ''}`} onClick={() => onUpdateParams({ shape: s.id })}>
+                  {s.label}
                 </button>
               </Tooltip>
             ))}
           </div>
         </div>
         <div className="wb-param-grid-4">
-          <ParamSlider {...midiProps} paramKey="rateHz" label="RATE" value={numParam(p, 'rateHz', 1.5)} min={0.05} max={14} step={0.05} defaultValue={1.5} color="var(--accent)" format={(v) => `${v.toFixed(2)}Hz`} onChange={(v) => onUpdateParams({ rateHz: v })} />
+          <ParamSlider {...midiProps} paramKey="rateHz" label="RATE" value={numParam(p, 'rateHz', 1.5)} min={0.05} max={14} step={0.05} defaultValue={1.5} color="var(--accent)" format={(v) => (sync ? division : `${v.toFixed(2)}Hz`)} onChange={(v) => onUpdateParams({ rateHz: v, sync: false })} />
           <ParamSlider {...midiProps} paramKey="depth" label="DEPTH" value={numParam(p, 'depth', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ depth: v })} />
           <ParamSlider {...midiProps} paramKey="phase" label="PHASE" value={numParam(p, 'phase', 0)} min={0} max={360} step={5} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v)}°`} onChange={(v) => onUpdateParams({ phase: v })} />
           <ParamSlider {...midiProps} paramKey="wet" label="MIX" value={numParam(p, 'wet', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />
@@ -2902,40 +3139,27 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
     return <WclapHubEditor {...props} />;
   }
 
-  // Generic numeric controls for drums/sampler device slots with stable bounds
+  const isDrumsSlot = device.kind === 'drums';
+  const slotTitle = isDrumsSlot ? 'Drums Sequencer' : 'Multi-Zone Sampler';
   return (
-    <div className="wb-dev-body active-module">
-      <div className="wb-param-grid-4">
-        {Object.entries(p)
-          .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
-          .slice(0, 8)
-          .map(([k, rawVal]) => {
-            const val = rawVal as number;
-            const boundKey = `${device.id}:${k}`;
-            let bounds = genericBoundsRef.current.get(boundKey);
-            if (!bounds) {
-              const min = val < 0 ? Math.min(-1, Math.floor(val * 2)) : 0;
-              const max = val > 1 ? Math.ceil(val * 2) : 1;
-              bounds = { min, max };
-              genericBoundsRef.current.set(boundKey, bounds);
+    <div className="wb-dev-body wb-dev-jump active-module">
+      <div className="wb-dev-empty">
+        <span>{slotTitle} controls live in the Instruments workspace.</span>
+        <button
+          type="button"
+          className="wb-btn-xs is-cyan"
+          onClick={() => {
+            setSelectedTrackId(track.id);
+            setActiveWorkbenchTab('instruments');
+            if (isDrumsSlot) {
+              openSynthModal('sequencer');
+            } else {
+              requestAnimationFrame(() => requestInstrumentModal('sampler'));
             }
-            const span = Math.max(0.01, bounds.max - bounds.min);
-            const step = span <= 2 ? 0.01 : span <= 24 ? 0.1 : 1;
-            return (
-              <ParamSlider
-                key={k}
-                {...midiProps}
-                paramKey={k}
-                label={k.toUpperCase()}
-                value={val}
-                min={bounds.min}
-                max={bounds.max}
-                step={step}
-                color="var(--primary)"
-                onChange={(next) => onUpdateParams({ [k]: next })}
-              />
-            );
-          })}
+          }}
+        >
+          {isDrumsSlot ? 'OPEN DRUMS' : 'OPEN SAMPLER'}
+        </button>
       </div>
     </div>
   );
@@ -2997,6 +3221,14 @@ function evalBandGainDb(band: EqBand, freqHz: number): number {
   if (band.type === 'bandpass') {
     const bw = Math.max(0.25, 1.1 / q);
     return Math.max(-18, -12 * (1 - Math.exp(-0.5 * (oct / bw) * (oct / bw))));
+  }
+  if (band.type === 'tilt') {
+    const g = Math.max(-24, Math.min(24, band.gainDb));
+    if (Math.abs(g) < 1e-4) return 0;
+    const a = Math.pow(10, g * 0.025);
+    const r = Math.max(10, freqHz) / f0;
+    const magSq = (a * a * r * r + 1) / (r * r + a * a);
+    return 10 * Math.log10(Math.max(1e-12, magSq));
   }
   const bw = Math.max(0.18, 1.1 / q);
   return band.gainDb * Math.exp(-0.5 * (oct / bw) * (oct / bw));
@@ -3076,6 +3308,10 @@ const MaskingEqCanvas: React.FC<MaskingEqCanvasProps> = ({
   bandsRef.current = bands;
   const collisionsRef = useRef(collisions);
   collisionsRef.current = collisions;
+  const activeBandIdRef = useRef(activeBandId);
+  activeBandIdRef.current = activeBandId;
+  const onChangeBandRef = useRef(onChangeBand);
+  onChangeBandRef.current = onChangeBand;
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -3281,6 +3517,22 @@ const MaskingEqCanvas: React.FC<MaskingEqCanvasProps> = ({
     };
   }, [draw]);
 
+  useEffect(() => {
+    draw();
+  }, [bands, collisions, draw]);
+
+  useEffect(() => {
+    return bindWheel(canvasRef.current, (e) => {
+      const b = bandsRef.current.find((item) => item.id === activeBandIdRef.current);
+      if (!b) return;
+      e.preventDefault();
+      const nextQ = Number(
+        Math.max(0.3, Math.min(12, b.q + (e.deltaY < 0 ? 0.25 : -0.25))).toFixed(2),
+      );
+      onChangeBandRef.current(b.id, { q: nextQ });
+    });
+  }, []);
+
   const mapPointerToBand = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -3315,13 +3567,13 @@ const MaskingEqCanvas: React.FC<MaskingEqCanvasProps> = ({
         bestId = b.id;
       }
     }
-    dragBandRef.current = bestId;
     onSelectBand(bestId);
+    if (bestDist > 26) {
+      return;
+    }
+    dragBandRef.current = bestId;
     onDragStart();
     e.currentTarget.setPointerCapture(e.pointerId);
-    if (bestDist > 26) {
-      onChangeBand(bestId, { freq: pt.freq, gainDb: pt.gainDb, enabled: true });
-    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -3341,13 +3593,6 @@ const MaskingEqCanvas: React.FC<MaskingEqCanvasProps> = ({
     }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    const b = bands.find((item) => item.id === activeBandId);
-    if (!b) return;
-    const nextQ = Number(Math.max(0.3, Math.min(12, b.q + (e.deltaY < 0 ? 0.25 : -0.25))).toFixed(2));
-    onChangeBand(b.id, { q: nextQ });
-  };
-
   return (
     <canvas
       ref={canvasRef}
@@ -3357,7 +3602,6 @@ const MaskingEqCanvas: React.FC<MaskingEqCanvasProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
-      onWheel={handleWheel}
     />
   );
 };
@@ -3687,6 +3931,20 @@ export const MaskingEqView: React.FC<MaskingEqViewProps> = ({
       <div className="wb-mask-eq-main">
         {mobile ? (
           <div className="wb-mask-eq-hdr is-mobile">
+            {tracks.length > 1 && (
+              <select
+                className="wb-mini-select wb-mask-eq-m-select"
+                aria-label="Target EQ track"
+                value={activeTrackId}
+                onChange={(e) => setSelectedTrackId(e.target.value)}
+              >
+                {tracks.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {formatTrackBadgeCode(t)}
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               className="wb-mini-select wb-mask-eq-m-select"
               aria-label="Active EQ band"
@@ -3722,6 +3980,23 @@ export const MaskingEqView: React.FC<MaskingEqViewProps> = ({
                   ))}
               </select>
             )}
+            <button
+              type="button"
+              className={`wb-btn-xs ${linearPhase ? 'is-green' : ''}`}
+              aria-label="Linear phase EQ"
+              aria-pressed={linearPhase}
+              onClick={() => {
+                const dev = ensureEqDevice();
+                if (!dev || !activeTrack) return;
+                updateTrackDevice(activeTrack.id, dev.id, {
+                  enabled: true,
+                  bypassed: false,
+                  params: { ...dev.params, linearPhase: !linearPhase },
+                });
+              }}
+            >
+              LIN Ø
+            </button>
             <button
               type="button"
               className={`wb-btn-xs ${activeBand.enabled ? 'is-green' : ''}`}
