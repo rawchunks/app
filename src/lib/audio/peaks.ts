@@ -307,17 +307,20 @@ purgeStaleLocalStoragePeaks();
 function ensureIdbHydrated(): void {
   if (idbHydrationStarted || typeof indexedDB === 'undefined') return;
   idbHydrationStarted = true;
-  void readAllPeakRecords().then((records) => {
-    for (const { key, record } of records) {
-      if (!resolvedCanonicalPeaks.has(key)) {
-        const hydrated = hydratePeakRecord(record);
-        if (hydrated) {
-          storeResolvedPeak(key, hydrated);
-          canonicalPeakCache.set(key, Promise.resolve(hydrated));
+  void readAllPeakRecords()
+    .then((records) => {
+      for (const { key, record } of records) {
+        if (!resolvedCanonicalPeaks.has(key)) {
+          const hydrated = hydratePeakRecord(record);
+          if (hydrated) {
+            storeResolvedPeak(key, hydrated);
+          }
         }
       }
-    }
-  });
+    })
+    .catch((err) => {
+      console.warn('[peaks] Failed to hydrate waveform peaks from IndexedDB:', err);
+    });
 }
 
 function envelope(
@@ -481,7 +484,10 @@ function persistPeakToOpfs(
   }
   const encoded = new TextEncoder().encode(payload);
   void import('../daw/worker/pool')
-    .then(({ opfsStore }) => opfsStore.put(key, encoded, 'application/json'))
+    .then(({ opfsStore }) => {
+      dawOpfsActive = true;
+      return opfsStore.put(key, encoded, 'application/json');
+    })
     .catch((err) => {
       console.warn('[peaks] Failed to cache waveform peaks in OPFS:', err);
     });
@@ -495,6 +501,7 @@ async function readPeakFromOpfs(
 ): Promise<BipolarPeaks | null> {
   try {
     const { opfsStore } = await import('../daw/worker/pool');
+    dawOpfsActive = true;
     const res = await opfsStore.get(peakStorageKey(url, bins, offset, duration));
     if (!res.bytes || res.bytes.byteLength === 0) return null;
     const rawStr = new TextDecoder().decode(res.bytes);
