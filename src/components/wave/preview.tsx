@@ -19,6 +19,7 @@ import {
 export interface PreviewProps {
   height?: number;
   audioUrl?: string;
+  songId?: string;
   timelineDuration?: number;
   peaks?: number[];
   progress?: number;
@@ -29,14 +30,15 @@ export interface PreviewProps {
   showSelection?: false;
 }
 
-function readMagnitudes(url?: string): number[] {
-  const peaks = url ? readPeaks(url, 256) : null;
+function readMagnitudes(url?: string, songId?: string): number[] {
+  const peaks = url || songId ? readPeaks(url || '', 256, 0, undefined, songId) : null;
   return peaks ? peaksToMagnitudes(peaks) : [];
 }
 
 export const Preview: React.FC<PreviewProps> = ({
   height,
   audioUrl,
+  songId,
   peaks: customPeaks,
   progress,
   previewRange,
@@ -53,7 +55,7 @@ export const Preview: React.FC<PreviewProps> = ({
   } | null>(null);
 
   const [loadedPeaks, setLoadedPeaks] = useState<number[]>(() =>
-    customPeaks?.length ? customPeaks : readMagnitudes(audioUrl),
+    customPeaks?.length ? customPeaks : readMagnitudes(audioUrl, songId),
   );
 
   useEffect(() => {
@@ -61,27 +63,33 @@ export const Preview: React.FC<PreviewProps> = ({
       setLoadedPeaks((prev) => (prev === customPeaks ? prev : customPeaks));
       return;
     }
-    const syncPeaks = readMagnitudes(audioUrl);
+    const syncPeaks = readMagnitudes(audioUrl, songId);
     setLoadedPeaks((prev) =>
       prev === syncPeaks || (prev.length === 0 && syncPeaks.length === 0) ? prev : syncPeaks,
     );
-    if (syncPeaks.length > 0 || !audioUrl) {
+    if (syncPeaks.length > 0 || (!audioUrl && !songId)) {
       return;
     }
 
     let isMounted = true;
+    let externalAbortRetries = 0;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
     const loadPeaks = () => {
-      extractPeaksFromUrl(audioUrl, 256, 'normal')
+      if (!isMounted || controller.signal.aborted) return;
+      extractPeaksFromUrl(audioUrl || '', 256, 'normal', songId, controller.signal)
         .then((p) => {
-          if (isMounted && p.length > 0) {
+          if (isMounted && !controller.signal.aborted && p.length > 0) {
             setLoadedPeaks(p);
           }
         })
         .catch((err) => {
-          if (!isMounted) return;
+          if (!isMounted || controller.signal.aborted) return;
           if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') {
-            retryTimer = setTimeout(loadPeaks, 80);
+            if (externalAbortRetries < 1) {
+              externalAbortRetries++;
+              retryTimer = setTimeout(loadPeaks, 250);
+            }
             return;
           }
           console.warn('Peak extraction error:', err);
@@ -90,9 +98,10 @@ export const Preview: React.FC<PreviewProps> = ({
     loadPeaks();
     return () => {
       isMounted = false;
+      controller.abort();
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [customPeaks, audioUrl]);
+  }, [customPeaks, audioUrl, songId]);
 
   const activePeaks = customPeaks && customPeaks.length > 0 ? customPeaks : loadedPeaks;
 

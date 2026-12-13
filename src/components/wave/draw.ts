@@ -1,5 +1,10 @@
 import { readTheme } from '../../lib/theme';
-import { evaluateSculptField, type WaveSculptMode, type WaveSculptState } from '../../lib/audio/sculpt';
+import {
+  evaluateSculptField,
+  resolveCurveNodePositions,
+  type WaveSculptMode,
+  type WaveSculptState,
+} from '../../lib/audio/sculpt';
 
 export interface WaveColors {
   bg: string;
@@ -539,7 +544,7 @@ export function drawSculptCurve(
 ): void {
   if (sculpt.nodes.length === 0) return;
   const ampScale = midY * 0.78;
-  const sortedNodes = [...sculpt.nodes].sort((a, b) => a.position - b.position);
+  const resolvedNodes = resolveCurveNodePositions(sculpt.nodes);
   ctx.strokeStyle = hasSculpt ? colors.curveActive : colors.curveIdle;
   ctx.lineWidth = hasSculpt ? 1.75 : 1.1;
   ctx.beginPath();
@@ -555,8 +560,7 @@ export function drawSculptCurve(
   }
   ctx.stroke();
 
-  sortedNodes.forEach((node) => {
-    const effPos = Math.max(0.01, Math.min(0.99, node.position + (node.warpOffset || 0)));
+  resolvedNodes.forEach(({ node, x: effPos }) => {
     const nx = effPos * virtualW;
     const ny = Math.max(5, Math.min(h - 5, midY - (node.gainDb / 18) * ampScale));
     const isNodeActive = activeNodeId === node.id;
