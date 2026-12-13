@@ -1198,7 +1198,7 @@ export class ClipController {
     this.syncOriginals();
 
     // 5. Stream remaining stems into WASM asynchronously at low priority
-    if (this.ctx.isInitialized && this.ctx.host.isReady) {
+    if (!this.ctx.offline) {
       void this.startBackgroundStemPreload();
     }
   }
@@ -1214,13 +1214,18 @@ export class ClipController {
       const key = `${track.id}:${clip.id}`;
       const loaded = Boolean(nodes?.players.get(clip.id)?.loaded);
       const uploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
-      if ((!loaded || !uploaded) && !this.loading.has(key)) {
-        const cached = getCachedDecodedAudioBuffer(clip.url);
-        if (cached && this.ctx.host.isReady) {
-          this.attachClipPlayer(track.id, clip.id, cached, clip.startTime, clip.offset, clip.duration);
-        } else {
-          if (this.clipLoads.get(key)?.loaded) this.clipLoads.delete(key);
-          void this.hooks.loadClip(track.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+      if (!loaded || !uploaded) {
+        if (this.flushDecodedClipToHost(track.id, clip.id)) {
+          continue;
+        }
+        if (!this.loading.has(key)) {
+          const cached = getCachedDecodedAudioBuffer(clip.url);
+          if (cached && this.ctx.host.isReady) {
+            this.attachClipPlayer(track.id, clip.id, cached, clip.startTime, clip.offset, clip.duration);
+          } else {
+            if (this.clipLoads.get(key)?.loaded) this.clipLoads.delete(key);
+            void this.hooks.loadClip(track.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+          }
         }
       } else {
         const entry = this.clipLoads.get(key);
@@ -1255,13 +1260,18 @@ export class ClipController {
         const playerLoaded =
           loadedUrl === clip.url && Boolean(this.graph.getTrackNodes(t.id)?.players.get(clip.id)?.loaded);
         const uploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
-        if ((!playerLoaded || !uploaded) && !this.loading.has(key)) {
-          const cached = getCachedDecodedAudioBuffer(clip.url);
-          if (cached && this.ctx.host.isReady) {
-            this.attachClipPlayer(t.id, clip.id, cached, clip.startTime, clip.offset, clip.duration);
-          } else {
-            if (this.clipLoads.get(key)?.loaded) this.clipLoads.delete(key);
-            void this.hooks.loadClip(t.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+        if (!playerLoaded || !uploaded) {
+          if (this.flushDecodedClipToHost(t.id, clip.id)) {
+            continue;
+          }
+          if (!this.loading.has(key)) {
+            const cached = getCachedDecodedAudioBuffer(clip.url);
+            if (cached && this.ctx.host.isReady) {
+              this.attachClipPlayer(t.id, clip.id, cached, clip.startTime, clip.offset, clip.duration);
+            } else {
+              if (this.clipLoads.get(key)?.loaded) this.clipLoads.delete(key);
+              void this.hooks.loadClip(t.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+            }
           }
         }
       }
