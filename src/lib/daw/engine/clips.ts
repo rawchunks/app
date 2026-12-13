@@ -1374,7 +1374,26 @@ export class ClipController {
           ? 'high'
           : 'normal';
 
-      const audioBuffer = await getDecodedAudioBuffer(url, priority);
+      let audioBuffer: AudioBuffer | undefined = getCachedDecodedAudioBuffer(url) ?? undefined;
+      if (!audioBuffer) {
+        const inFlightPreload = this.preloadingClips.get(key);
+        if (inFlightPreload && this.preloadingClipUrls.get(key) === url) {
+          try {
+            await inFlightPreload;
+          } catch (err) {
+            console.warn(`[clips] In-flight preload failed for ${key}, retrying:`, err);
+          }
+          if (project !== this.ctx.project || this.clipLoads.get(key) !== entry) return;
+          const pending = this.pendingUploadBuffers.get(key);
+          audioBuffer =
+            (pending && pending.url === url ? pending.buffer : undefined) ??
+            getCachedDecodedAudioBuffer(url) ??
+            undefined;
+        }
+      }
+      if (!audioBuffer) {
+        audioBuffer = await getDecodedAudioBuffer(url, priority);
+      }
       if (project !== this.ctx.project || this.clipLoads.get(key) !== entry) return;
       setCachedDecodedAudioBuffer(url, audioBuffer);
       this.attachClipPlayer(
@@ -1447,7 +1466,10 @@ export class ClipController {
   public syncTrackClips(track: DAWTrack, skipOriginals = false): void {
     const trackId = track.id;
     const clipsList = track.clips ?? [];
-    const clipSig = clipsList
+    const trackSculptSig = track.sculpt
+      ? `${track.sculpt.mode ?? ''}:${JSON.stringify(track.sculpt.nodes ?? [])}:${JSON.stringify(track.sculpt.anchors ?? [])}`
+      : '';
+    const clipSig = `${trackSculptSig}#${clipsList
       .map((c) => {
         const warpSig = c.warpMarkers?.map((m) => `${m.timelineSec}:${m.sourceSec}`).join(',') ?? '';
         const gainEnvSig =
@@ -1461,9 +1483,12 @@ export class ClipController {
           c.anchors
             ?.map((a) => `${a.position}:${a.radius}:${a.gainDb}:${a.timeShift}:${a.bend}:${a.smash}:${a.smooth}:${a.sharpen}`)
             .join(',') ?? '';
-        return `${c.id}|${c.url}|${c.startTime}|${c.offset}|${c.duration}|${c.fadeIn ?? 0}|${c.fadeOut ?? 0}|${c.fadeCurve ?? ''}|${fadeShapeSig}|${c.gainDb ?? 0}|${c.pan ?? 0}|${c.muted ? 1 : 0}|${c.reversed ? 1 : 0}|${warpSig}|${gainEnvSig}|${devSig}|${anchorSig}`;
+        const clipSculptSig = c.sculpt
+          ? `${c.sculpt.mode ?? ''}:${JSON.stringify(c.sculpt.nodes ?? [])}:${JSON.stringify(c.sculpt.anchors ?? [])}`
+          : '';
+        return `${c.id}|${c.url}|${c.startTime}|${c.offset}|${c.duration}|${c.fadeIn ?? 0}|${c.fadeOut ?? 0}|${c.fadeCurve ?? ''}|${fadeShapeSig}|${c.gainDb ?? 0}|${c.pan ?? 0}|${c.muted ? 1 : 0}|${c.reversed ? 1 : 0}|${warpSig}|${gainEnvSig}|${devSig}|${anchorSig}|${clipSculptSig}`;
       })
-      .join(';');
+      .join(';')}`;
     const nodes = this.graph.getTrackNodes(trackId);
 
     // Zero Multi-GB Leak: skip lazy muted stems until unmuted, soloed, or focused!
@@ -1484,6 +1509,9 @@ export class ClipController {
       if (!wantedIds.has(clipId)) {
         this.clipLoads.delete(key);
         this.loading.delete(key);
+        this.preloadingClips.delete(key);
+        this.preloadingClipUrls.delete(key);
+        this.pendingUploadBuffers.delete(key);
         this.ctx.host.removeClip(key);
       }
     }
@@ -1529,6 +1557,8 @@ export class ClipController {
         if (existing && existing.url !== clip.url) {
           this.clipLoads.delete(key);
           this.loading.delete(key);
+          this.preloadingClips.delete(key);
+          this.preloadingClipUrls.delete(key);
           this.pendingUploadBuffers.delete(key);
           this.ctx.host.removeClip(key);
         }
@@ -1566,8 +1596,8 @@ export class ClipController {
       if (!skipOriginals) {
         this.syncOriginals();
       }
-    } else if (lazySkip && this.ctx.isInitialized && this.ctx.host.isReady) {
-      // Queue background low-priority chunked preload for stems added after init()
+    } else if (lazySkip && !this.ctx.offline) {
+      // Queue background preload (Phase 1 decode even pre-init; Phase 2 WASM upload once ready)
       void this.startBackgroundStemPreload();
     }
   }
@@ -1620,9 +1650,23 @@ export class ClipController {
         this.graph.updateTrackSpatial(track.id, track.spatial);
       }
 
+      const hadSculpt = [...this.clipLoads.values()].some(
+        (e) =>
+          e.trackId === track.id &&
+          (e.sculptMode === 'js' ||
+            e.sculptMode === 'wasm' ||
+            (e.sculpt !== undefined && !isIdentityWaveSculpt(e.sculpt))),
+      );
       const hasSculptNow =
-        !isIdentityWaveSculpt(track.sculpt) || track.clips.some((c) => !isIdentityWaveSculpt(c.sculpt));
-      if (hasSculptNow) {
+        !isIdentityWaveSculpt(track.sculpt) ||
+        track.clips.some((c) => !isIdentityWaveSculpt(c.sculpt)) ||
+        (track.id !== 'master' &&
+          Boolean(getTrackOwnSculpt(tracks.find((t) => t.id === 'master')))) ||
+        (track.id === 'master' &&
+          this.ctx.session
+            .getState()
+            .sectionEdits.some((e) => Boolean(e.sculpt && !isIdentityWaveSculpt(e.sculpt))));
+      if (hasSculptNow || hadSculpt !== hasSculptNow) {
         this.applyTrackSculpt(track.id);
       }
     }
@@ -1634,7 +1678,7 @@ export class ClipController {
     // Single atomic mixer + master-placements batch for all tracks (eliminates O(N^2) mixer posts)
     this.lastMasterSegmentsKey = '';
     this.hooks.updateTrackMixer('master');
-    if (this.ctx.isInitialized && this.ctx.host.isReady) {
+    if (!this.ctx.offline) {
       void this.startBackgroundStemPreload();
     }
   }
