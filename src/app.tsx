@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ArrowLeft } from 'lucide-react';
 import { GuideProvider } from '@/components/guide/tour';
@@ -228,6 +229,7 @@ export const App: React.FC = () => {
   const viewSongRef = useRef(viewSong);
   viewSongRef.current = viewSong;
   const lastSyncedSongIdRef = useRef<string | null>(store.getState().activeSong?.id ?? null);
+  const viewTransitionActiveRef = useRef(false);
 
   useEffect(() => {
     return useStore.subscribe(
@@ -272,16 +274,40 @@ export const App: React.FC = () => {
         const prefersReduced =
           typeof window !== 'undefined' &&
           window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        const hasActiveVideo = Boolean(
+          nextActive.video?.trim() ||
+            document.querySelector('.song-bg-video'),
+        );
         const doc = document as Document & { startViewTransition?: (cb: () => void) => { finished: Promise<void> } };
-        if (!prefersReduced && typeof doc.startViewTransition === 'function') {
+        if (
+          !prefersReduced &&
+          !viewTransitionActiveRef.current &&
+          !hasActiveVideo &&
+          typeof doc.startViewTransition === 'function'
+        ) {
           try {
+            viewTransitionActiveRef.current = true;
             document.documentElement.dataset.songTransition = s.transitionDirection;
-            const vt = doc.startViewTransition(applySwitch);
-            vt?.finished?.finally(() => {
-              delete document.documentElement.dataset.songTransition;
+            const vt = doc.startViewTransition(() => {
+              flushSync(applySwitch);
             });
+            if (vt?.finished) {
+              void vt.finished
+                .catch((err) => {
+                  console.warn('[app] Song view transition ended early:', err);
+                })
+                .finally(() => {
+                  viewTransitionActiveRef.current = false;
+                  delete document.documentElement.dataset.songTransition;
+                });
+            } else {
+              viewTransitionActiveRef.current = false;
+              delete document.documentElement.dataset.songTransition;
+            }
             return;
-          } catch {
+          } catch (err) {
+            console.warn('[app] Failed to start song view transition:', err);
+            viewTransitionActiveRef.current = false;
             delete document.documentElement.dataset.songTransition;
           }
         }

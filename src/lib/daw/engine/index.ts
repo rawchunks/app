@@ -253,6 +253,12 @@ export class Engine {
         this.pauseTransport();
         void this.host.suspendAudio();
       });
+      this.host.registerRebuildHooks({
+        beforeRebuild: () => {
+          wclapHost.destroyAll({ skipHostRemove: true });
+        },
+        afterRebuild: () => this.rehydrateEngineGraph(),
+      });
     }
   }
 
@@ -281,104 +287,130 @@ export class Engine {
       await this.host.init();
       await this.context.resumeAudioContext();
       this.context.isInitialized = true;
-
-      this.host.setBpm(this.context.pendingBpm);
-      this.host.setLoop(this.context.loopEnabled, this.context.loopStart, this.context.loopEnd);
-      if (this.context.pendingSeekSeconds > 0) {
-        this.host.setTransport('seek', this.context.pendingSeekSeconds);
-      }
-
-      const state = this.context.session.getState();
-      if (Array.isArray(state.tempoMap) && state.tempoMap.length > 0) {
-        this.host.setTempoMap(state.tempoMap);
-      }
-      if (Array.isArray(state.meterMap) && state.meterMap.length > 0) {
-        this.host.setMeterMap(state.meterMap);
-      }
-      if (Array.isArray(state.vcaGroups) && state.vcaGroups.length > 0) {
-        this.syncVcaGroups(state.vcaGroups);
-      }
-      if (state.dimSolo !== undefined) {
-        this.host.setDimSolo(Boolean(state.dimSolo));
-      }
-      for (const t of state.tracks) {
-        this.graph.getOrCreateTrackNodes(t);
-        if (t.fx) this.updateTrackFx(t.id, t.fx);
-        this.updateTrackDevices(t.id, t.devices ?? []);
-        const initBlobs =
-          t.clips.find((c) => Array.isArray(c.pitchBlobs) && c.pitchBlobs.length > 0)?.pitchBlobs ??
-          t.pitchBlobs;
-        const initPitchDev = (t.devices ?? []).find((d) => d.kind === 'pitch');
-        if (initPitchDev && initBlobs && initBlobs.length > 0) {
-          void this.host.setPitchBlobs(t.id, initPitchDev.id, initBlobs);
-        }
-        if (t.bus) this.updateTrackBus(t.id, t.bus);
-        if (t.spatial) this.updateTrackSpatial(t.id, t.spatial);
-        if (
-          t.type === 'pianoroll' ||
-          t.type === 'sequencer' ||
-          t.type === 'strudel' ||
-          Boolean(t.instrumentKind) ||
-          (Array.isArray(t.samplerZones) && t.samplerZones.length > 0) ||
-          (Boolean(t.activeVersionId) && t.sequencerVoices !== undefined)
-        ) {
-          this.scheduleTrack(t);
-        }
-      }
-      if (state.auxReturns) {
-        this.graph.syncAuxReturns(state.auxReturns);
-      }
-      if (state.auxBuses && Object.keys(state.auxBuses).length > 0) {
-        this.syncAuxBuses(state.auxBuses);
-      }
-      if (state.metronomeEnabled !== undefined) {
-        this.host.setMetronome(Boolean(state.metronomeEnabled));
-      }
-      if (state.monoMaster !== undefined) {
-        this.graph.updateTrackBus('master', { mono: Boolean(state.monoMaster) });
-      }
-      if (Array.isArray(state.automationLanes)) {
-        for (const lane of state.automationLanes) {
-          this.host.setAutomationLane(lane);
-        }
-      }
-      if (Array.isArray(state.modRoutes) && state.modRoutes.length > 0) {
-        this.host.syncModRoutes(state.modRoutes, state.tracks);
-      }
-      if (
-        (Array.isArray(state.modMacros) && state.modMacros.length > 0) ||
-        (Array.isArray(state.modSources) && state.modSources.length > 0) ||
-        (Array.isArray(state.globalModRoutes) && state.globalModRoutes.length > 0)
-      ) {
-        this.syncGlobalMods(
-          state.modMacros ?? [],
-          state.modSources ?? [],
-          state.globalModRoutes ?? [],
-          state.tracks,
-        );
-      }
-      if (state.controlRoom) {
-        this.host.setMonitorState(state.controlRoom);
-        if (Array.isArray(state.controlRoom.calBands)) {
-          for (const b of state.controlRoom.calBands) {
-            this.host.setMonitorCalBand(b.band, b.freq, b.gainDb, b.q);
-          }
-        }
-        this.host.setMonitorTalkbackDim(Boolean(state.controlRoom.talkbackDim));
-        this.host.setMonitorMute(Boolean(state.controlRoom.muted));
-      }
-      if (state.abCompareOriginal) {
-        this.host.setAbCompare(true);
-      }
-      void wclapHost.hydrateTracks(state.tracks, state.auxReturns, state.auxBuses);
-      this.clips.reuploadAllClipsToHost();
-      this.updateTrackMixer('master');
-      this.syncSectionEdits(state.sectionEdits);
+      await this.rehydrateEngineGraph();
     })().finally(() => {
       this.initInFlight = null;
     });
 
     return this.initInFlight;
+  }
+
+  /**
+   * Re-synchronizes the entire live session graph (transport, tempo/meter maps, tracks, clips,
+   * stock devices, WCLAPs, aux returns/buses, spatial, automation, mod routes, control room,
+   * and mic arming) into the AudioWorklet WASM engine after cold init or low-latency rebuild.
+   */
+  public async rehydrateEngineGraph(): Promise<void> {
+    const state = this.context.session.getState();
+    const bpm = this.context.pendingBpm || state.bpm || 120;
+    this.host.setBpm(bpm);
+    if (Array.isArray(state.timeSignature) && state.timeSignature.length === 2) {
+      this.host.setTimeSignature(state.timeSignature[0], state.timeSignature[1]);
+    }
+    this.host.setLoop(this.context.loopEnabled, this.context.loopStart, this.context.loopEnd);
+    const restoreSec = Math.max(this.context.pendingSeekSeconds, this.host.getPlayhead());
+    if (restoreSec > 0) {
+      this.host.setTransport('seek', restoreSec);
+    }
+
+    if (Array.isArray(state.tempoMap) && state.tempoMap.length > 0) {
+      this.host.setTempoMap(state.tempoMap);
+    }
+    if (Array.isArray(state.meterMap) && state.meterMap.length > 0) {
+      this.host.setMeterMap(state.meterMap);
+    }
+    if (Array.isArray(state.vcaGroups) && state.vcaGroups.length > 0) {
+      this.syncVcaGroups(state.vcaGroups);
+    }
+    if (state.dimSolo !== undefined) {
+      this.host.setDimSolo(Boolean(state.dimSolo));
+    }
+
+    this.clips.lastSyncedMixerSig.clear();
+    this.clips.lastSyncedFxSig.clear();
+    this.clips.lastSyncedSculptSig.clear();
+
+    let hasArmedTrack = false;
+    for (const t of state.tracks) {
+      this.graph.getOrCreateTrackNodes(t);
+      if (t.fx) this.updateTrackFx(t.id, t.fx);
+      this.graph.updateTrackDevices(t.id, t.devices ?? []);
+      const initBlobs =
+        t.clips.find((c) => Array.isArray(c.pitchBlobs) && c.pitchBlobs.length > 0)?.pitchBlobs ??
+        t.pitchBlobs;
+      const initPitchDev = (t.devices ?? []).find((d) => d.kind === 'pitch');
+      if (initPitchDev && initBlobs && initBlobs.length > 0) {
+        void this.host.setPitchBlobs(t.id, initPitchDev.id, initBlobs);
+      }
+      if (t.bus) this.updateTrackBus(t.id, t.bus);
+      if (t.spatial) this.updateTrackSpatial(t.id, t.spatial);
+      if (t.armed || t.recordArmed) {
+        hasArmedTrack = true;
+        this.host.setRecordArm(t.id, true, t.monitor ?? 'auto');
+      }
+      if (
+        t.type === 'pianoroll' ||
+        t.type === 'sequencer' ||
+        t.type === 'strudel' ||
+        Boolean(t.instrumentKind) ||
+        (Array.isArray(t.samplerZones) && t.samplerZones.length > 0) ||
+        (Boolean(t.activeVersionId) && t.sequencerVoices !== undefined)
+      ) {
+        this.scheduleTrack(t);
+      }
+    }
+    if (hasArmedTrack) {
+      void this.host.ensureMicInputConnected();
+    }
+    if (state.auxReturns) {
+      this.graph.syncAuxReturns(state.auxReturns);
+    }
+    if (state.auxBuses && Object.keys(state.auxBuses).length > 0) {
+      this.syncAuxBuses(state.auxBuses);
+    }
+    if (state.metronomeEnabled !== undefined) {
+      this.host.setMetronome(Boolean(state.metronomeEnabled));
+    }
+    if (state.monoMaster !== undefined) {
+      this.graph.updateTrackBus('master', { mono: Boolean(state.monoMaster) });
+    }
+    if (Array.isArray(state.automationLanes)) {
+      for (const lane of state.automationLanes) {
+        this.host.setAutomationLane(lane);
+      }
+    }
+    if (Array.isArray(state.modRoutes) && state.modRoutes.length > 0) {
+      this.host.syncModRoutes(state.modRoutes, state.tracks);
+    }
+    if (
+      (Array.isArray(state.modMacros) && state.modMacros.length > 0) ||
+      (Array.isArray(state.modSources) && state.modSources.length > 0) ||
+      (Array.isArray(state.globalModRoutes) && state.globalModRoutes.length > 0)
+    ) {
+      this.syncGlobalMods(
+        state.modMacros ?? [],
+        state.modSources ?? [],
+        state.globalModRoutes ?? [],
+        state.tracks,
+      );
+    }
+    if (state.controlRoom) {
+      this.host.setMonitorState(state.controlRoom);
+      if (Array.isArray(state.controlRoom.calBands)) {
+        for (const b of state.controlRoom.calBands) {
+          this.host.setMonitorCalBand(b.band, b.freq, b.gainDb, b.q);
+        }
+      }
+      this.host.setMonitorTalkbackDim(Boolean(state.controlRoom.talkbackDim));
+      this.host.setMonitorMute(Boolean(state.controlRoom.muted));
+    }
+    if (state.abCompareOriginal) {
+      this.host.setAbCompare(true);
+    }
+    void wclapHost.hydrateTracks(state.tracks, state.auxReturns, state.auxBuses);
+    this.clips.reuploadAllClipsToHost();
+    this.updateTrackMixer('master');
+    this.syncSectionEdits(state.sectionEdits);
   }
 
   public subscribeTelemetry(listener: (frame: Telemetry) => void): () => void {
@@ -517,7 +549,11 @@ export class Engine {
     if (
       !this.initInFlight &&
       this.host.isReady &&
-      devices.some((d) => d.kind === 'wclap' && Boolean(d.pluginId) && !wclapHost.getInstance(d.id))
+      devices.some((d) => {
+        if (d.kind !== 'wclap' || !d.pluginId) return false;
+        const inst = wclapHost.getInstance(d.id);
+        return !inst || inst.manifest.id !== d.pluginId;
+      })
     ) {
       const state = this.context.session.getState();
       void wclapHost.hydrateTracks(state.tracks, state.auxReturns, state.auxBuses);
@@ -558,6 +594,14 @@ export class Engine {
     monitorMode: TrackMonitorMode | 0 | 1 | 2 = 'auto',
   ): void {
     this.host.setRecordArm(trackId, armed, monitorMode);
+  }
+
+  public setRetrospectiveCaptureArmed(armed: boolean): void {
+    this.host.setRetrospectiveCaptureArmed(armed);
+  }
+
+  public isRetrospectiveCaptureArmed(): boolean {
+    return this.host.isRetrospectiveCaptureArmed();
   }
 
   public setAbCompare(bypassAllFx: boolean): void {
