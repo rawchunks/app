@@ -1,5 +1,13 @@
+import type { WaveLod } from '@/lib/daw/render/wave';
 import { getDecodeContext } from './decode';
 import type { BipolarPeaks } from './peaks';
+
+export interface SculptClipWindow {
+  offsetSec: number;
+  durationSec: number;
+}
+
+export const CURVE_WARP_FACTOR = 0.45;
 
 export type WaveSculptMode = 'granular' | 'curve';
 export type GranularTool = 'grab' | 'smash' | 'smooth' | 'sharpen' | 'bend';
@@ -101,6 +109,37 @@ export function isIdentityWaveSculpt(sculpt?: WaveSculptState | null): boolean {
   }
   return (sculpt.nodes || []).every(
     (n) => Math.abs(n.gainDb || 0) <= 0.05 && Math.abs(n.warpOffset || 0) <= 0.002,
+  );
+}
+
+/**
+ * Returns true when `sculpt` is non-identity and 100% representable by
+ * `@rawchunks/dsp@0.4.1` native 64-bit WASM `Placement::anchors` (instant <1ms
+ * placement update with zero JS PCM re-render or buffer re-upload).
+ */
+export function canUseNativeWasmSculpt(sculpt?: WaveSculptState | null): boolean {
+  if (!sculpt || isIdentityWaveSculpt(sculpt)) return false;
+  if (Math.abs(sculpt.crest || 0) > 0.005) return false;
+  if (Math.abs(sculpt.drive || 0) > 0.005) return false;
+  if (Math.abs(sculpt.texture || 0) > 0.005) return false;
+  if ((sculpt.fadeIn || 0) > 0.002 || (sculpt.fadeOut || 0) > 0.002) return false;
+  if (sculpt.region != null) return false;
+  if (
+    (sculpt.nodes || []).some(
+      (n) => Math.abs(n.gainDb || 0) > 0.05 || Math.abs(n.warpOffset || 0) > 0.002,
+    )
+  ) {
+    return false;
+  }
+  const anchors =
+    sculpt.anchors && sculpt.anchors.length > 0 ? sculpt.anchors : sculpt.granularAnchors;
+  if (!anchors || anchors.length === 0) return false;
+  return anchors.every(
+    (a) =>
+      (!a.polarity || a.polarity === 'both') &&
+      Math.abs(a.timeShift || 0) <= 0.25 &&
+      (a.gainDb ?? 0) >= -24 &&
+      (a.gainDb ?? 0) <= 24,
   );
 }
 
