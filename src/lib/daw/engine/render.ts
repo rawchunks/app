@@ -1933,6 +1933,25 @@ export class RenderController {
           }),
         );
       }
+      for (const zone of track.samplerZones ?? []) {
+        const zUrl = typeof zone.url === 'string' ? zone.url.trim() : '';
+        if (!zUrl || buffers.has(zUrl)) continue;
+        const cached = getCachedDecodedAudioBuffer(zUrl);
+        if (cached) {
+          buffers.set(zUrl, cached);
+          continue;
+        }
+        try {
+          buffers.set(
+            zUrl,
+            await getDecodedAudioBuffer(zUrl, 'high', {
+              songId: (state as SessionState & { songId?: string }).songId,
+            }),
+          );
+        } catch (err) {
+          console.warn(`[render] skipped unreachable sampler zone URL (${zUrl}):`, err);
+        }
+      }
     }
 
     const masterRefUrl = masterTrackForRef?.originalUrl ?? masterTrackForRef?.clips[0]?.url;
@@ -2077,8 +2096,16 @@ export class RenderController {
                 } else {
                   const kind = isOn === 0 ? 1 : 0;
                   clap.queueRawNote(kind, pitch, vel, chan, offset);
-                  if (isOn === 1 && bend !== 0) {
-                    clap.queueRawNote(4, pitch, bend, chan, offset, 2);
+                  if (isOn === 1) {
+                    if (Number.isFinite(bend) && bend !== 0) {
+                      clap.queueRawNote(4, pitch, bend, chan, offset, 2);
+                    }
+                    if (Number.isFinite(slide) && Math.abs(slide - 0.5) > 1e-6) {
+                      clap.queueRawNote(4, pitch, slide, chan, offset, 5);
+                    }
+                    if (Number.isFinite(pressure) && pressure !== 0) {
+                      clap.queueRawNote(4, pitch, pressure, chan, offset, 6);
+                    }
                   }
                 }
               }
@@ -2432,6 +2459,7 @@ export class RenderController {
           wasm.device_set_param(numId, slotId, 1, wrapEncoded[1] ?? 0.0);
           wasm.device_set_param(numId, slotId, 2, 0);
           wasm.device_set_param(numId, slotId, 3, 1.0);
+          wasm.device_set_param(numId, slotId, 4, dev.pluginId === SYNTH_PLUGIN_ID ? 1.0 : 0.0);
           return;
         }
 
@@ -2469,6 +2497,8 @@ export class RenderController {
         for (const p of numericParams) {
           clapInst.queueParam(p.id, p.value);
         }
+        clapInst.flushPendingParams();
+        clapInst.refreshLatencyAndTail();
         clapSlots.set(`${numId}:${slotId}`, clapInst);
         const list = trackClapInsts.get(trackId) ?? [];
         list.push(clapInst);
@@ -2476,12 +2506,18 @@ export class RenderController {
 
         wasm.device_add(numId, slotId, DEVICE_KIND_TO_RUST.wclap, insertIndex);
         wasm.device_set_bypass(numId, slotId, 0);
-        // Set ONLY canonical External wrapper params (0=mix, 1=output_db, 2=latency, 3=active);
+        // Set ONLY canonical External wrapper params (0=mix, 1=output_db, 2=latency, 3=active, 4=accepts_strudel);
         // NEVER leak numeric CLAP param IDs ('0'..'N') into the Rust External wrapper!
         wasm.device_set_param(numId, slotId, 0, wrapEncoded[0] ?? 1.0);
         wasm.device_set_param(numId, slotId, 1, wrapEncoded[1] ?? 0.0);
         wasm.device_set_param(numId, slotId, 2, clapInst.latencySamples);
         wasm.device_set_param(numId, slotId, 3, 1.0);
+        wasm.device_set_param(
+          numId,
+          slotId,
+          4,
+          (clapInst.pluginId || dev.pluginId) === SYNTH_PLUGIN_ID ? 1.0 : 0.0,
+        );
         if (clapInst.tailSamples > 0) {
           wasm.external_set_tail?.(numId, slotId, clapInst.tailSamples);
         }
@@ -2607,17 +2643,45 @@ export class RenderController {
                     ? track.sculpt
                     : undefined;
               const clipSculpt = bypassFx ? undefined : composeWaveSculpts(ownSculpt, composedSectionSculpt);
-              const sculptedBuf =
-                clipSculpt && !isIdentityWaveSculpt(clipSculpt)
-                  ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
-                  : rawBuf;
               const isReversed = Boolean(clip.reversed);
+              const hasActiveSculpt = Boolean(clipSculpt && !isIdentityWaveSculpt(clipSculpt));
+              const useNativeWasmSculpt = hasActiveSculpt && canUseNativeWasmSculpt(clipSculpt);
+              const rawSculptAnchors = useNativeWasmSculpt
+                ? (clipSculpt!.anchors && clipSculpt!.anchors.length > 0
+                    ? clipSculpt!.anchors
+                    : clipSculpt!.granularAnchors) ?? []
+                : [];
+              const nativeSculptAnchors = rawSculptAnchors.map((a) => ({
+                position: Math.max(0, Math.min(1, Number(a.position) || 0)),
+                radius: Math.max(0.004, Math.min(0.5, Number(a.radius) || 0.02)),
+                gainDb: Math.max(-24, Math.min(24, Number(a.gainDb) || 0)),
+                timeShift: Math.max(-0.25, Math.min(0.25, Number(a.timeShift) || 0)),
+                bend: Math.max(-1, Math.min(1, Number(a.bend) || 0)),
+                smash: Math.max(0, Math.min(1, Number(a.smash) || 0)),
+                smooth: Math.max(0, Math.min(1, Number(a.smooth) || 0)),
+                sharpen: Math.max(0, Math.min(1, Number(a.sharpen) || 0)),
+              }));
+              const mergedAnchors =
+                nativeSculptAnchors.length > 0
+                  ? [...(clip.anchors ?? []), ...nativeSculptAnchors]
+                  : clip.anchors;
+              const off = resolveOffset(rawBuf.duration, clip.offset);
+              const maxSpan = Math.max(0.01, rawBuf.duration - off);
+              const winDur =
+                clip.duration !== undefined && clip.duration > 0 ? Math.min(clip.duration, maxSpan) : maxSpan;
+              const sculptedBuf =
+                hasActiveSculpt && !useNativeWasmSculpt
+                  ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt, undefined, undefined, {
+                      offsetSec: off,
+                      durationSec: winDur,
+                    })
+                  : rawBuf;
               const effBuf = isReversed ? reverseAudioBuffer(sculptedBuf) : sculptedBuf;
               const wasmClipId = recordUploadedClip(
                 track.id,
                 clip.id,
                 ensureUploadedClip(
-                  `${track.id}:${clip.id}:${clipSculpt ? 'sculpt' : 'raw'}:${isReversed ? 'rev' : 'fwd'}`,
+                  `${track.id}:${clip.id}:${hasActiveSculpt && !useNativeWasmSculpt ? 'sculpt' : 'raw'}:${isReversed ? 'rev' : 'fwd'}`,
                   effBuf,
                 ),
               );
@@ -2648,7 +2712,7 @@ export class RenderController {
                     gainDb: clip.gainDb,
                     pan: clip.pan,
                     warpMarkers: clip.warpMarkers,
-                    anchors: clip.anchors,
+                    anchors: mergedAnchors,
                     ...(segShiftSec > 1e-6 ? { envShiftSec: segShiftSec } : {}),
                     ...(shiftedEnv && shiftedEnv.length > 0 ? { gainEnvelope: shiftedEnv } : {}),
                     ...(clip.devices && clip.devices.length > 0 ? { devices: clip.devices } : {}),
@@ -2678,17 +2742,45 @@ export class RenderController {
                 : isMaster
                   ? composeWaveSculpts(ownSculpt, composedSectionSculpt)
                   : composeWaveSculpts(masterSculpt, ownSculpt);
-              const sculptedBuf =
-                clipSculpt && !isIdentityWaveSculpt(clipSculpt)
-                  ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt)
-                  : rawBuf;
               const isReversed = Boolean(clip.reversed);
+              const hasActiveSculpt = Boolean(clipSculpt && !isIdentityWaveSculpt(clipSculpt));
+              const useNativeWasmSculpt = hasActiveSculpt && canUseNativeWasmSculpt(clipSculpt);
+              const rawSculptAnchors = useNativeWasmSculpt
+                ? (clipSculpt!.anchors && clipSculpt!.anchors.length > 0
+                    ? clipSculpt!.anchors
+                    : clipSculpt!.granularAnchors) ?? []
+                : [];
+              const nativeSculptAnchors = rawSculptAnchors.map((a) => ({
+                position: Math.max(0, Math.min(1, Number(a.position) || 0)),
+                radius: Math.max(0.004, Math.min(0.5, Number(a.radius) || 0.02)),
+                gainDb: Math.max(-24, Math.min(24, Number(a.gainDb) || 0)),
+                timeShift: Math.max(-0.25, Math.min(0.25, Number(a.timeShift) || 0)),
+                bend: Math.max(-1, Math.min(1, Number(a.bend) || 0)),
+                smash: Math.max(0, Math.min(1, Number(a.smash) || 0)),
+                smooth: Math.max(0, Math.min(1, Number(a.smooth) || 0)),
+                sharpen: Math.max(0, Math.min(1, Number(a.sharpen) || 0)),
+              }));
+              const mergedAnchors =
+                nativeSculptAnchors.length > 0
+                  ? [...(clip.anchors ?? []), ...nativeSculptAnchors]
+                  : clip.anchors;
+              const off = resolveOffset(rawBuf.duration, clip.offset);
+              const maxSpan = Math.max(0.01, rawBuf.duration - off);
+              const winDur =
+                clip.duration !== undefined && clip.duration > 0 ? Math.min(clip.duration, maxSpan) : maxSpan;
+              const sculptedBuf =
+                hasActiveSculpt && !useNativeWasmSculpt
+                  ? applyWaveSculptToAudioBuffer(rawBuf, clipSculpt, undefined, undefined, {
+                      offsetSec: off,
+                      durationSec: winDur,
+                    })
+                  : rawBuf;
               const effBuf = isReversed ? reverseAudioBuffer(sculptedBuf) : sculptedBuf;
               const wasmClipId = recordUploadedClip(
                 track.id,
                 clip.id,
                 ensureUploadedClip(
-                  `${track.id}:${clip.id}:${clipSculpt ? 'sculpt' : 'raw'}:${isReversed ? 'rev' : 'fwd'}`,
+                  `${track.id}:${clip.id}:${hasActiveSculpt && !useNativeWasmSculpt ? 'sculpt' : 'raw'}:${isReversed ? 'rev' : 'fwd'}`,
                   effBuf,
                 ),
               );
@@ -2725,7 +2817,7 @@ export class RenderController {
                 gainDb: clip.gainDb,
                 pan: clip.pan,
                 warpMarkers: clip.warpMarkers,
-                anchors: clip.anchors,
+                anchors: mergedAnchors,
                 ...(clip.gainEnvelope && clip.gainEnvelope.length > 0
                   ? { gainEnvelope: shiftGainEnvelopeForSegment(clip.gainEnvelope, 0) }
                   : {}),
@@ -3015,13 +3107,37 @@ export class RenderController {
                   loopNum,
                 );
               }
-              const explicitCid =
-                typeof z.clipId === 'number'
-                  ? z.clipId
-                  : typeof z.clipId === 'string'
-                    ? uploadedClipIdByTrackClip.get(`${track.id}:${z.clipId}`)
+              // NEVER reuse live dspHost numeric clipIds offline; resolve strictly via string clipKey/url -> offline clipId
+              const zWithKey = z as typeof z & { clipKey?: string };
+              const strKey =
+                typeof zWithKey.clipKey === 'string' && zWithKey.clipKey.trim().length > 0
+                  ? zWithKey.clipKey.trim()
+                  : typeof z.clipId === 'string' && (z.clipId as string).trim().length > 0
+                    ? (z.clipId as string).trim()
                     : undefined;
-              const cid = explicitCid ?? defaultCid;
+              let resolvedCid: number | undefined = strKey
+                ? uploadedClipIdByTrackClip.get(strKey) ??
+                  uploadedClipIdByTrackClip.get(`${track.id}:${strKey}`) ??
+                  uploadedClipIds.get(strKey)
+                : undefined;
+              if (resolvedCid === undefined && typeof z.url === 'string' && z.url.trim().length > 0) {
+                const zUrl = z.url.trim();
+                const matchingClip = track.clips.find((c) => c.url === zUrl);
+                if (matchingClip) {
+                  resolvedCid = uploadedClipIdByTrackClip.get(`${track.id}:${matchingClip.id}`);
+                }
+                if (resolvedCid === undefined) {
+                  const zoneBuf = buffers.get(zUrl);
+                  if (zoneBuf) {
+                    resolvedCid = recordUploadedClip(
+                      track.id,
+                      `__zone_${zIdx}`,
+                      ensureUploadedClip(`sampler-zone:${zUrl}`, zoneBuf),
+                    );
+                  }
+                }
+              }
+              const cid = resolvedCid ?? defaultCid;
               if (cid !== undefined && typeof wasm.sampler_set_zone_clip === 'function') {
                 wasm.sampler_set_zone_clip(numId, smSlotId, zIdx, cid >>> 0);
               }
