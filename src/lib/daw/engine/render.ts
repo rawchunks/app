@@ -929,6 +929,37 @@ export class ClapOfflineInstance {
     }
   }
 
+  public flushPendingParams(): boolean {
+    if (this.pendingCount <= 0 || !this.fnParamFlush) return false;
+    this.refreshViews();
+    const count = Math.min(this.pendingCount, MAX_CLAP_EVENTS);
+    this.pendingCount = 0;
+    for (let i = 0; i < count; i++) {
+      const base = this.eventsPoolPtr + i * 48;
+      this.dv.setUint32(base + 0, 48, true);
+      this.dv.setUint32(base + 4, 0, true);
+      this.dv.setUint16(base + 8, 0, true);
+      this.dv.setUint16(base + 10, this.pendingKinds[i] === 1 ? 6 : 5, true);
+      this.dv.setUint32(base + 12, 0, true);
+      this.dv.setUint32(base + 16, this.pendingIds[i], true);
+      this.dv.setUint32(base + 20, 0, true);
+      this.dv.setInt32(base + 24, -1, true);
+      this.dv.setInt16(base + 28, -1, true);
+      this.dv.setInt16(base + 30, -1, true);
+      this.dv.setInt16(base + 32, -1, true);
+      this.dv.setFloat64(base + 40, this.pendingVals[i], true);
+      this.evOrder[i] = i;
+    }
+    this.activeEventCount = count;
+    try {
+      this.fnParamFlush(this.pluginPtr, this.inEventsPtr, this.outEventsPtr);
+    } finally {
+      this.activeEventCount = 0;
+      this.refreshViews();
+    }
+    return true;
+  }
+
   public scheduleNote(
     startSec: number,
     durationSec: number,
@@ -986,39 +1017,42 @@ export class ClapOfflineInstance {
           exprVal: mpe.pitchBend,
         });
       }
-      if (typeof mpe.wave === 'number' && Number.isFinite(mpe.wave) && mpe.wave >= 0) {
-        this.scheduledNotes.push({
-          sample: startSample,
-          kind: 'expr',
-          midi: key,
-          velocity: vel,
-          channel: ch,
-          exprId: 3,
-          exprVal: Math.max(0, Math.min(3, Math.round(mpe.wave))) + 1,
-        });
+      if (this.pluginId === SYNTH_PLUGIN_ID) {
+        if (typeof mpe.wave === 'number' && Number.isFinite(mpe.wave) && mpe.wave >= 0) {
+          this.scheduledNotes.push({
+            sample: startSample,
+            kind: 'param',
+            midi: key,
+            velocity: vel,
+            channel: ch,
+            paramId: 28, // Note Wave (0.4.1 CLAP_EVENT_PARAM_VALUE)
+            paramVal: Math.max(-1, Math.min(5, Math.round(mpe.wave))),
+          });
+        }
+        if (typeof mpe.lpfHz === 'number' && Number.isFinite(mpe.lpfHz) && mpe.lpfHz > 20 && mpe.lpfHz < 19999) {
+          this.scheduledNotes.push({
+            sample: startSample,
+            kind: 'param',
+            midi: key,
+            velocity: vel,
+            channel: ch,
+            paramId: 29, // Note LPF (0.4.1 CLAP_EVENT_PARAM_VALUE)
+            paramVal: Math.max(20, Math.min(20000, mpe.lpfHz)),
+          });
+        }
+        if (typeof mpe.hpfHz === 'number' && Number.isFinite(mpe.hpfHz) && mpe.hpfHz > 20) {
+          this.scheduledNotes.push({
+            sample: startSample,
+            kind: 'param',
+            midi: key,
+            velocity: vel,
+            channel: ch,
+            paramId: 30, // Note HPF (0.4.1 CLAP_EVENT_PARAM_VALUE)
+            paramVal: Math.max(20, Math.min(16000, mpe.hpfHz)),
+          });
+        }
       }
-      if (typeof mpe.hpfHz === 'number' && Number.isFinite(mpe.hpfHz) && mpe.hpfHz > 20) {
-        this.scheduledNotes.push({
-          sample: startSample,
-          kind: 'expr',
-          midi: key,
-          velocity: vel,
-          channel: ch,
-          exprId: 4,
-          exprVal: Math.max(20, Math.min(16000, mpe.hpfHz)),
-        });
-      }
-      if (typeof mpe.lpfHz === 'number' && Number.isFinite(mpe.lpfHz) && mpe.lpfHz > 20 && mpe.lpfHz < 19999) {
-        this.scheduledNotes.push({
-          sample: startSample,
-          kind: 'expr',
-          midi: key,
-          velocity: vel,
-          channel: ch,
-          exprId: 5,
-          exprVal: Math.max(20, Math.min(20000, mpe.lpfHz)),
-        });
-      } else if (typeof mpe.slide === 'number' && Number.isFinite(mpe.slide) && Math.abs(mpe.slide - 0.5) > 0.005) {
+      if (typeof mpe.slide === 'number' && Number.isFinite(mpe.slide) && Math.abs(mpe.slide - 0.5) > 0.005) {
         this.scheduledNotes.push({
           sample: startSample,
           kind: 'expr',
