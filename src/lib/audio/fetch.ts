@@ -222,6 +222,7 @@ export function abortBackgroundAudioFetches(immediate = false): void {
       queued.abort();
     }
     for (const [, entry] of inFlightFetches) {
+      entry.queued = null;
       entry.controller.abort(new DOMException('Aborted background audio fetch', 'AbortError'));
     }
     inFlightFetches.clear();
