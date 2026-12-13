@@ -71,6 +71,86 @@ function resampleChannelLinear(
 const POLYPHASE_OS_LATENCY_SAMPLES = 28;
 const EQ_LINEAR_PHASE_DEFAULT_LATENCY = 256;
 
+const STALE_DEVICE_PARAM_ALIASES: Partial<Record<DeviceKind, readonly string[]>> = {
+  comp: ['thresholdDb', 'kneeDb'],
+  saturator: ['mix'],
+};
+
+function stripStaleDeviceAliases(
+  kind: DeviceKind,
+  params: Record<string, number | string | boolean>,
+): Record<string, number | string | boolean> {
+  const stale = STALE_DEVICE_PARAM_ALIASES[kind];
+  if (!stale || stale.length === 0) return params;
+  let dirty = false;
+  for (const key of stale) {
+    if (key in params) {
+      dirty = true;
+      break;
+    }
+  }
+  if (!dirty) return params;
+  const cleaned: Record<string, number | string | boolean> = { ...params };
+  if (kind === 'comp') {
+    if (cleaned.threshold === undefined && cleaned.thresholdDb !== undefined) {
+      cleaned.threshold = cleaned.thresholdDb;
+    }
+    if (cleaned.knee === undefined && cleaned.kneeDb !== undefined) {
+      cleaned.knee = cleaned.kneeDb;
+    }
+  } else if (kind === 'saturator') {
+    if (cleaned.wet === undefined && cleaned.mix !== undefined) {
+      cleaned.wet = cleaned.mix;
+    }
+  }
+  for (const key of stale) {
+    delete cleaned[key];
+  }
+  return cleaned;
+}
+
+function updateDeviceParamsCanonical(
+  trackId: string,
+  deviceId: string,
+  kind: DeviceKind,
+  patch: Record<string, number | string | boolean>,
+  updateTrackDevice: (
+    trackId: string,
+    deviceId: string,
+    partial: Partial<Device> & { params?: Record<string, number | string | boolean> },
+  ) => void,
+  extraPartial?: Partial<Device>,
+): void {
+  const cleanedPatch = stripStaleDeviceAliases(kind, patch);
+  const stale = STALE_DEVICE_PARAM_ALIASES[kind];
+  const st = useDawStore.getState();
+  const track = st.tracks.find((t) => t.id === trackId);
+  const existing = track?.devices?.find((d) => d.id === deviceId);
+  const hasStoredStale = Boolean(
+    existing && stale && stale.some((key) => key in (existing.params ?? {})),
+  );
+  if (hasStoredStale && track && existing) {
+    const nextParams = stripStaleDeviceAliases(kind, {
+      ...(existing.params ?? {}),
+      ...cleanedPatch,
+    });
+    const nextDevices = (track.devices ?? []).map((d) =>
+      d.id === deviceId
+        ? { ...d, ...extraPartial, params: nextParams }
+        : d,
+    );
+    useDawStore.setState((s) => ({
+      tracks: s.tracks.map((t) => (t.id === trackId ? { ...t, devices: nextDevices } : t)),
+    }));
+    dawEngine.updateTrackDevices(trackId, nextDevices);
+    return;
+  }
+  updateTrackDevice(trackId, deviceId, {
+    ...extraPartial,
+    params: cleanedPatch,
+  });
+}
+
 function isOversamplingActive(raw: unknown): boolean {
   if (raw === undefined || raw === null) return false;
   if (typeof raw === 'number') return raw >= 2;
@@ -187,7 +267,15 @@ export const Rack: React.FC<RackProps> = ({
   const [modOpen, setModOpen] = useState<boolean>(false);
   const [modRouteCount, setModRouteCount] = useState<number>(0);
   const [installingPluginId, setInstallingPluginId] = useState<string | null>(null);
+  const [, setLatencyTick] = useState<number>(0);
   const refInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (typeof dspHost.subscribeSlotLatency !== 'function') return;
+    return dspHost.subscribeSlotLatency(() => {
+      setLatencyTick((t) => (t + 1) & 0x7fffffff);
+    });
+  }, []);
 
   // Sync store MIDI mappings into midiHost & drive mapped FX params live
   useEffect(() => {
@@ -196,9 +284,23 @@ export const Rack: React.FC<RackProps> = ({
 
   useEffect(() => {
     return midiHost.onMappedParam((mapping, value) => {
-      updateTrackDevice(mapping.trackId, mapping.deviceId, {
-        params: { [mapping.paramKey]: value },
-      });
+      const targetDev = useDawStore
+        .getState()
+        .tracks.find((t) => t.id === mapping.trackId)
+        ?.devices?.find((d) => d.id === mapping.deviceId);
+      if (targetDev) {
+        updateDeviceParamsCanonical(
+          mapping.trackId,
+          mapping.deviceId,
+          targetDev.kind,
+          { [mapping.paramKey]: value },
+          updateTrackDevice,
+        );
+      } else {
+        updateTrackDevice(mapping.trackId, mapping.deviceId, {
+          params: { [mapping.paramKey]: value },
+        });
+      }
     });
   }, [updateTrackDevice]);
 
@@ -352,12 +454,18 @@ export const Rack: React.FC<RackProps> = ({
         useDawStore.getState().tracks.find((t) => t.id === currentTrack.id) ?? currentTrack;
       const existing = (latestTrack.devices ?? []).find((d) => d.kind === kind);
       const target = existing ?? addTrackDevice(currentTrack.id, kind, presetTag);
-      updateTrackDevice(currentTrack.id, target.id, {
-        enabled: true,
-        bypassed: false,
-        preset: presetTag,
-        params: { ...target.params, ...params },
-      });
+      updateDeviceParamsCanonical(
+        currentTrack.id,
+        target.id,
+        kind,
+        params,
+        updateTrackDevice,
+        {
+          enabled: true,
+          bypassed: false,
+          preset: presetTag,
+        },
+      );
       return target;
     };
 
@@ -636,7 +744,7 @@ export const Rack: React.FC<RackProps> = ({
                 const isOn = dev.enabled && !dev.bypassed;
                 const latencyMs = estimateSlotLatencyMs(
                   dev,
-                  dspHost.getTelemetry().sampleRate || 48000,
+                  dspHost.sampleRate || dspHost.getTelemetry().sampleRate || 48000,
                   currentTrack.id,
                 );
                 return (
@@ -826,8 +934,27 @@ export const Rack: React.FC<RackProps> = ({
             track={currentTrack}
             device={activeDevice}
             midiLearnMode={midiLearnMode}
-            onUpdateParams={(patch) => updateTrackDevice(currentTrack.id, activeDevice.id, { params: patch })}
-            onUpdateDevice={(partial) => updateTrackDevice(currentTrack.id, activeDevice.id, partial)}
+            onUpdateParams={(patch) =>
+              updateDeviceParamsCanonical(
+                currentTrack.id,
+                activeDevice.id,
+                activeDevice.kind,
+                patch,
+                updateTrackDevice,
+              )
+            }
+            onUpdateDevice={(partial) =>
+              partial.params
+                ? updateDeviceParamsCanonical(
+                    currentTrack.id,
+                    activeDevice.id,
+                    activeDevice.kind,
+                    partial.params,
+                    updateTrackDevice,
+                    partial,
+                  )
+                : updateTrackDevice(currentTrack.id, activeDevice.id, partial)
+            }
             onOpenStage={onOpenStage}
           />
         )}
