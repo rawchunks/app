@@ -527,6 +527,8 @@ function defaultFanPosition(
   };
 }
 
+const MAX_ORBIT_HZ = 4;
+
 function getActiveOrbitDevices(track?: DAWTrack | null): Device[] {
   if (!track?.devices?.length) return [];
   return track.devices.filter(
@@ -534,22 +536,85 @@ function getActiveOrbitDevices(track?: DAWTrack | null): Device[] {
   );
 }
 
-function readOrbitHzFromTrack(track?: DAWTrack | null): number {
+export function readOrbitHzFromTrack(track?: DAWTrack | null): number {
   if (typeof track?.spatial?.orbitHz === 'number' && Number.isFinite(track.spatial.orbitHz)) {
-    return clamp(track.spatial.orbitHz, 0, 2);
+    return clamp(track.spatial.orbitHz, 0, MAX_ORBIT_HZ);
   }
   const orbitDevs = getActiveOrbitDevices(track);
   for (const dev of orbitDevs) {
     const liveVal = wclapHost.getInstance(dev.id)?.params.get('4');
     if (typeof liveVal === 'number' && Number.isFinite(liveVal)) {
-      return clamp(liveVal, 0, 2);
+      return clamp(liveVal, 0, MAX_ORBIT_HZ);
     }
     const storedVal = Number(dev.params?.['4'] ?? dev.params?.orbitHz);
     if (Number.isFinite(storedVal)) {
-      return clamp(storedVal, 0, 2);
+      return clamp(storedVal, 0, MAX_ORBIT_HZ);
     }
   }
   return 0;
+}
+
+export function syncTrackOrbitPlugin(
+  track: DAWTrack,
+  nextSpatial: Spatial,
+  orbitHz: number,
+  updateTrackDevice: (
+    trackId: string,
+    deviceId: string,
+    partial: Partial<Device> & { params?: Record<string, number | string | boolean> },
+  ) => void,
+  opts?: { persistDevice?: boolean; keyframes?: OrbitKeyframe[] },
+): void {
+  const orbitDevs = getActiveOrbitDevices(track);
+  if (orbitDevs.length === 0) return;
+
+  const clampedHz = clamp(orbitHz, 0, MAX_ORBIT_HZ);
+  const isStereo = nextSpatial.mode === 'stereo';
+  const modeVal = nextSpatial.mode === 'hoa' ? 0 : 1;
+  const mixVal = nextSpatial.enabled && !isStereo ? 1 : 0;
+  for (const dev of orbitDevs) {
+    wclapHost.setParam(dev.id, 0, clamp(nextSpatial.azimuth, -180, 180));
+    wclapHost.setParam(dev.id, 1, clamp(nextSpatial.elevation, -90, 90));
+    wclapHost.setParam(dev.id, 2, clamp(nextSpatial.distance, MIN_STAGE_DIST, MAX_STAGE_DIST));
+    wclapHost.setParam(dev.id, 3, clamp(nextSpatial.spread, 0, 1));
+    wclapHost.setParam(dev.id, 4, clampedHz);
+    wclapHost.setParam(dev.id, 5, clamp(nextSpatial.roomSize, 0, 1));
+    wclapHost.setParam(dev.id, 6, modeVal);
+    wclapHost.setParam(dev.id, 7, mixVal);
+
+    if (opts?.persistDevice) {
+      updateTrackDevice(track.id, dev.id, {
+        params: {
+          ...dev.params,
+          '0': clamp(nextSpatial.azimuth, -180, 180),
+          '1': clamp(nextSpatial.elevation, -90, 90),
+          '2': clamp(nextSpatial.distance, MIN_STAGE_DIST, MAX_STAGE_DIST),
+          '3': clamp(nextSpatial.spread, 0, 1),
+          '4': clampedHz,
+          '5': clamp(nextSpatial.roomSize, 0, 1),
+          '6': modeVal,
+          '7': mixVal,
+        },
+      });
+    }
+
+    if (opts?.keyframes !== undefined) {
+      const traj: OrbitTrajectoryKeyframe[] = opts.keyframes.map((k) => ({
+        timeSec: k.time,
+        azimuthDeg: k.azimuth,
+        elevationDeg: k.elevation,
+        distance: k.distance,
+      }));
+      void wclapHost
+        .setOrbitKeyframes(dev.id, traj)
+        .then((nextStateBase64) => {
+          if (nextStateBase64) {
+            updateTrackDevice(track.id, dev.id, { stateBase64: nextStateBase64 });
+          }
+        })
+        .catch((err) => console.warn('[Spatial] orbit keyframes sync failed:', err));
+    }
+  }
 }
 
 function polarToGround(
@@ -733,55 +798,7 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
       orbitHz: number,
       opts?: { persistDevice?: boolean; keyframes?: OrbitKeyframe[] },
     ) => {
-      const orbitDevs = getActiveOrbitDevices(track);
-      if (orbitDevs.length === 0) return;
-
-      const isStereo = nextSpatial.mode === 'stereo';
-      const modeVal = nextSpatial.mode === 'hoa' ? 0 : 1;
-      const mixVal = nextSpatial.enabled && !isStereo ? 1 : 0;
-      for (const dev of orbitDevs) {
-        wclapHost.setParam(dev.id, 0, clamp(nextSpatial.azimuth, -180, 180));
-        wclapHost.setParam(dev.id, 1, clamp(nextSpatial.elevation, -90, 90));
-        wclapHost.setParam(dev.id, 2, clamp(nextSpatial.distance, MIN_STAGE_DIST, MAX_STAGE_DIST));
-        wclapHost.setParam(dev.id, 3, clamp(nextSpatial.spread, 0, 1));
-        wclapHost.setParam(dev.id, 4, clamp(orbitHz, 0, 2));
-        wclapHost.setParam(dev.id, 5, clamp(nextSpatial.roomSize, 0, 1));
-        wclapHost.setParam(dev.id, 6, modeVal);
-        wclapHost.setParam(dev.id, 7, mixVal);
-
-        if (opts?.persistDevice) {
-          updateTrackDevice(track.id, dev.id, {
-            params: {
-              ...dev.params,
-              '0': clamp(nextSpatial.azimuth, -180, 180),
-              '1': clamp(nextSpatial.elevation, -90, 90),
-              '2': clamp(nextSpatial.distance, MIN_STAGE_DIST, MAX_STAGE_DIST),
-              '3': clamp(nextSpatial.spread, 0, 1),
-              '4': clamp(orbitHz, 0, 2),
-              '5': clamp(nextSpatial.roomSize, 0, 1),
-              '6': modeVal,
-              '7': mixVal,
-            },
-          });
-        }
-
-        if (opts?.keyframes !== undefined) {
-          const traj: OrbitTrajectoryKeyframe[] = opts.keyframes.map((k) => ({
-            timeSec: k.time,
-            azimuthDeg: k.azimuth,
-            elevationDeg: k.elevation,
-            distance: k.distance,
-          }));
-          void wclapHost
-            .setOrbitKeyframes(dev.id, traj)
-            .then((nextStateBase64) => {
-              if (nextStateBase64) {
-                updateTrackDevice(track.id, dev.id, { stateBase64: nextStateBase64 });
-              }
-            })
-            .catch((err) => console.warn('[Spatial] orbit keyframes sync failed:', err));
-        }
-      }
+      syncTrackOrbitPlugin(track, nextSpatial, orbitHz, updateTrackDevice, opts);
     },
     [updateTrackDevice],
   );
@@ -800,11 +817,14 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
       const nextOrbitHz = clamp(
         opts?.orbitHz ?? partial.orbitHz ?? readOrbitHzFromTrack(track),
         0,
-        2,
+        MAX_ORBIT_HZ,
       );
-      const nextMode = partial.mode ?? base.mode;
+      const promotingFromStereo =
+        partial.enabled === true && !partial.mode && base.mode === 'stereo';
+      const nextMode = promotingFromStereo ? 'binaural' : (partial.mode ?? base.mode);
       const nextPartial: Partial<Spatial> = {
         ...partial,
+        ...(promotingFromStereo ? { mode: 'binaural' as const, binaural: true } : {}),
         ...(nextMode === 'stereo' ? { mode: 'stereo' as const, binaural: false } : {}),
         ...(opts?.orbitHz !== undefined ? { orbitHz: nextOrbitHz } : {}),
       };
@@ -1470,6 +1490,24 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
     toast.success(`Reset 3D position: ${activeNode?.code || selectedTrack.name}`);
   };
 
+  const handleResetAllTracks = () => {
+    if (stageTracks.length === 0) return;
+    pushHistory();
+    for (const t of stageTracks) {
+      commitTrackSpatial(
+        t,
+        {
+          ...DEFAULT_SPATIAL,
+          enabled: false,
+          roomPreset: 'static',
+          orbitKeyframes: [],
+        },
+        { orbitHz: 0, persistDevice: true, syncKeyframes: true },
+      );
+    }
+    toast.success(`Reset 3D stage (${stageTracks.length} track${stageTracks.length === 1 ? '' : 's'})`);
+  };
+
   const handleModeSelect = (nextMode: 'hoa' | 'binaural' | 'stereo') => {
     if (!selectedTrack) return;
     pushHistory();
@@ -1523,6 +1561,10 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
                 handleResetTrack();
                 return;
               }
+              if (val === 'reset-all') {
+                handleResetAllTracks();
+                return;
+              }
               if (val.startsWith('stage:')) {
                 const sid = val.slice(6) as StagePresetId;
                 const foundStage = STAGE_PRESETS.find((p) => p.id === sid);
@@ -1551,6 +1593,7 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
               ))}
             </optgroup>
             <option value="reset">Reset 3D</option>
+            <option value="reset-all">Reset All 3D</option>
           </select>
           <button
             type="button"
@@ -1629,6 +1672,11 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
                 </button>
               </Tooltip>
             ))}
+            <Tooltip title="Reset All Stage Tracks" description="Reset 3D position, orbit, and room settings for every track on stage">
+              <button type="button" className="wb-preset-pill" onClick={handleResetAllTracks}>
+                Reset All
+              </button>
+            </Tooltip>
           </div>
 
           <div className="wb-pill-strip wb-spatial-presets" role="group" aria-label="3D Orbit presets">
@@ -1761,14 +1809,14 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
               </label>
             </Tooltip>
 
-            <Tooltip title="3D Orbit Rate" description="Continuous horizontal orbit rotation speed (0–2 Hz)">
+            <Tooltip title="3D Orbit Rate" description={`Continuous horizontal orbit rotation speed (0–${MAX_ORBIT_HZ} Hz)`}>
               <label className="wb-sp-ctrl">
                 <span>ORBIT {activeOrbitHz.toFixed(2)} Hz</span>
                 <input
                   type="range"
                   aria-label="3D Orbit Rate"
                   min={0}
-                  max={2}
+                  max={MAX_ORBIT_HZ}
                   step={0.05}
                   value={activeOrbitHz}
                   onChange={(e) =>

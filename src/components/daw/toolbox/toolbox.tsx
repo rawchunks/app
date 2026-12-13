@@ -34,7 +34,7 @@ import { Mixer } from './mixer';
 import type { ManualToolId } from './preview';
 import { Rack } from './rack';
 import { Sampler, type SamplerVoiceCapture } from './sampler';
-import { SpatialStage } from './spatial';
+import { SpatialStage, readOrbitHzFromTrack, syncTrackOrbitPlugin } from './spatial';
 
 export type { ManualToolId, SamplerVoiceCapture };
 export type ManualToolTab = ManualToolId;
@@ -347,7 +347,10 @@ export const Toolbox: React.FC<ToolboxProps> = ({
   const hasAnySolo = useMemo(() => tracks.some((t) => t.solo || t.mixer?.solo), [tracks]);
   const quantBars = QUANT_OPTIONS[quantIdx];
   const spatialTrack = selectedTrack ?? tracks[0];
-  const isBinaural = (spatialTrack?.spatial ?? DEFAULT_SPATIAL).binaural;
+  const spatialState = spatialTrack?.spatial ?? DEFAULT_SPATIAL;
+  const isBinaural = Boolean(
+    spatialState.enabled && spatialState.mode !== 'stereo' && spatialState.binaural !== false,
+  );
 
   const masterTrack = tracks.find((t) => t.id === 'master');
   const eqDev = getMasterEqDevice(masterTrack);
@@ -894,14 +897,29 @@ export const Toolbox: React.FC<ToolboxProps> = ({
                     type="button"
                     className={`wb-meta-link ${isBinaural ? 'is-cyan' : ''}`}
                     aria-pressed={isBinaural}
-                    onClick={() =>
-                      spatialTrack &&
-                      updateTrackSpatial(spatialTrack.id, {
-                        enabled: true,
-                        binaural: !isBinaural,
-                        mode: !isBinaural ? 'binaural' : 'stereo',
-                      })
-                    }
+                    onClick={() => {
+                      if (!spatialTrack) return;
+                      const nextEnabled = !isBinaural;
+                      const nextPartial = {
+                        enabled: nextEnabled,
+                        binaural: nextEnabled,
+                        mode: (nextEnabled ? 'binaural' : 'stereo') as 'binaural' | 'stereo',
+                      };
+                      const nextSpatial = {
+                        ...DEFAULT_SPATIAL,
+                        ...spatialTrack.spatial,
+                        ...nextPartial,
+                        orbitKeyframes: spatialTrack.spatial?.orbitKeyframes ?? [],
+                      };
+                      updateTrackSpatial(spatialTrack.id, nextPartial);
+                      syncTrackOrbitPlugin(
+                        spatialTrack,
+                        nextSpatial,
+                        readOrbitHzFromTrack(spatialTrack),
+                        updateTrackDevice,
+                        { persistDevice: true },
+                      );
+                    }}
                   >
                     ● {isBinaural ? '3D SPATIAL' : 'SPEAKERS'}
                   </button>
