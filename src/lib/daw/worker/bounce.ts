@@ -2436,7 +2436,13 @@ export async function handleBounceRequest(
         const tsigNum = msg.timeSigNum ?? 4;
         const tsigDen = msg.timeSigDen ?? 4;
         const clapSlots = new Map<string, ClapWorkerInstance>();
-        const slotMeta: Array<{ trackNumId: number; slotId: number; latencySamples: number; tailSamples: number }> = [];
+        const slotMeta: Array<{
+          trackNumId: number;
+          slotId: number;
+          pluginId: string;
+          latencySamples: number;
+          tailSamples: number;
+        }> = [];
 
         if (msg.wclapSlots && msg.wclapSlots.length > 0) {
           const wasiImports = createWorkerWasiImports();
@@ -2489,6 +2495,8 @@ export async function handleBounceRequest(
                 }
               }
             }
+            clapInst.flushPendingParams();
+            clapInst.refreshLatencyAndTail();
             if (clapInst.hasNotePorts && slot.notes) {
               for (const n of slot.notes) {
                 clapInst.scheduleNote(n.startSec, n.durationSec, n.midi, n.velocity, n.channel ?? 0, {
@@ -2507,6 +2515,7 @@ export async function handleBounceRequest(
             slotMeta.push({
               trackNumId: slot.trackNumId,
               slotId: slot.slotId,
+              pluginId: clapInst.pluginId || slot.pluginId || '',
               latencySamples: clapInst.latencySamples,
               tailSamples: clapInst.tailSamples,
             });
@@ -2555,10 +2564,16 @@ export async function handleBounceRequest(
               (fn as (...a: number[]) => unknown)(...cmd.args);
             }
           }
-          // Sync real queried `clap.latency` and `clap.tail` onto every mounted external slot
+          // Sync real queried `clap.latency`, `clap.tail`, and `accepts_strudel` onto every mounted external slot
           for (const sl of slotMeta) {
-            if (sl.latencySamples > 0 && typeof wasm.device_set_param === 'function') {
+            if (typeof wasm.device_set_param === 'function') {
               wasm.device_set_param(sl.trackNumId, sl.slotId, 2, sl.latencySamples);
+              wasm.device_set_param(
+                sl.trackNumId,
+                sl.slotId,
+                4,
+                sl.pluginId === SYNTH_PLUGIN_ID ? 1.0 : 0.0,
+              );
             }
             if (sl.tailSamples > 0 && typeof wasm.external_set_tail === 'function') {
               wasm.external_set_tail(sl.trackNumId, sl.slotId, sl.tailSamples);
