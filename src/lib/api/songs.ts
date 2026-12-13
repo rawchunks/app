@@ -442,52 +442,30 @@ export function prefetchSong(
       const img = new Image();
       img.decoding = 'async';
       img.src = song.image;
-    } catch { /* Ignore image preload failure */ }
+    } catch (err) {
+      console.warn('[songs] Image preload failed:', err);
+    }
   }
 
   if (!getCachedSongMeta(song.id) && !inflightMeta.has(song.id)) {
-    const p = api
-      .fetch(`/api/songs/${encodeURIComponent(song.id)}`, !song.public && userAddress ? { userAddress } : undefined)
-      .then(async (res) => {
-        if (!res.ok) return null;
-        const data = await res.json();
-        const rec = Array.isArray(data) ? data[0] : (data?.song || data);
-        if (rec?.id) {
-          setCachedSongRecord(rec as Song);
-          queryClient?.setQueryData(keys.songs.detail(song.id, userAddress), rec as Song);
-        }
-        const meta = extractSongMeta(data);
-        setCachedSongMeta(song.id, meta);
-        queryClient?.setQueryData(keys.songs.meta(song.id), meta);
-        return meta;
-      })
-      .catch(() => null)
-      .finally(() => {
-        inflightMeta.delete(song.id);
-      });
-    inflightMeta.set(song.id, p);
+    void fetchSongProjectDedup(song.id, {
+      userAddress,
+      isPrivate: !song.public,
+      queryClient,
+    }).catch((err) => {
+      console.warn('[songs] Prefetch song metadata failed:', err);
+    });
   }
 
   const cachedLyrics = getCachedLyrics(song.id);
   if ((!cachedLyrics || cachedLyrics.status === 'transcribing') && !inflightLyrics.has(song.id)) {
-    const p = fetchPublicLyrics(song.id, {
+    void fetchLyricsDedup(song.id, {
       userAddress: userAddress || undefined,
       isPrivate: !song.public,
-    })
-      .then((data) => {
-        if (data?.status === 'cached' || data?.status === 'none') {
-          setCachedLyrics(song.id, data);
-          if (data.songId && data.songId !== song.id) {
-            setCachedLyrics(data.songId, data);
-          }
-          queryClient?.setQueryData(keys.songs.lyrics(song.id), data);
-        }
-        return data;
-      })
-      .catch(() => null)
-      .finally(() => {
-        inflightLyrics.delete(song.id);
-      });
-    inflightLyrics.set(song.id, p);
+      queryClient,
+      bypassCache: cachedLyrics?.status === 'transcribing',
+    }).catch((err) => {
+      console.warn('[songs] Prefetch lyrics failed:', err);
+    });
   }
 }
