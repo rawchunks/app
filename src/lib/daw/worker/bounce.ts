@@ -1196,7 +1196,8 @@ export class ClapWorkerInstance {
     const blockEnd = blockStart + frames;
 
     if (!this.notesSorted && this.scheduledNotes.length > 0) {
-      const kindOrder = (k: WorkerClapNoteEvent['kind']) => (k === 'off' ? 0 : k === 'on' ? 1 : 2);
+      const kindOrder = (k: WorkerClapNoteEvent['kind']) =>
+        k === 'off' ? 0 : k === 'param' ? 1 : k === 'on' ? 2 : 3;
       this.scheduledNotes.sort((a, b) => a.sample - b.sample || kindOrder(a.kind) - kindOrder(b.kind));
       this.notesSorted = true;
       this.noteCursor = 0;
@@ -1210,8 +1211,9 @@ export class ClapWorkerInstance {
     this.pendingCount = 0;
     for (let i = 0; i < paramCount; i++) {
       const base = this.eventsPoolPtr + evIdx * 48;
+      const sampleOffset = Math.min(Math.max(0, frames - 1), this.pendingOffsets[i]) >>> 0;
       this.dv.setUint32(base + 0, 48, true);
-      this.dv.setUint32(base + 4, Math.min(frames - 1, this.pendingOffsets[i]) >>> 0, true);
+      this.dv.setUint32(base + 4, sampleOffset, true);
       this.dv.setUint16(base + 8, 0, true);
       this.dv.setUint16(base + 10, this.pendingKinds[i] === 1 ? 6 : 5, true);
       this.dv.setUint32(base + 12, 0, true);
@@ -1222,6 +1224,9 @@ export class ClapWorkerInstance {
       this.dv.setInt16(base + 30, -1, true);
       this.dv.setInt16(base + 32, -1, true);
       this.dv.setFloat64(base + 40, this.pendingVals[i], true);
+      this.evOrder[evIdx] = evIdx;
+      this.evTimes[evIdx] = sampleOffset;
+      this.evRanks[evIdx] = 1;
       evIdx++;
     }
 
@@ -1243,6 +1248,7 @@ export class ClapWorkerInstance {
           this.dv.setInt16(base + 28, rn.key, true);
           this.dv.setUint16(base + 30, 0, true);
           this.dv.setFloat64(base + 32, rn.value, true);
+          this.evRanks[evIdx] = 3;
         } else {
           this.dv.setUint32(base + 0, 40, true);
           this.dv.setUint32(base + 4, sampleOffset, true);
@@ -1255,7 +1261,10 @@ export class ClapWorkerInstance {
           this.dv.setInt16(base + 24, rn.key, true);
           this.dv.setUint16(base + 26, 0, true);
           this.dv.setFloat64(base + 32, rn.value, true);
+          this.evRanks[evIdx] = rn.kind === 0 ? 2 : 0;
         }
+        this.evOrder[evIdx] = evIdx;
+        this.evTimes[evIdx] = sampleOffset;
         evIdx++;
       }
       this.rawNotes.length = 0;
@@ -1267,11 +1276,25 @@ export class ClapWorkerInstance {
       this.scheduledNotes[this.noteCursor].sample < blockEnd
     ) {
       const note = this.scheduledNotes[this.noteCursor++];
-      const sampleOffset = Math.max(0, Math.min(frames - 1, note.sample - blockStart));
+      const sampleOffset = Math.max(0, Math.min(frames - 1, note.sample - blockStart)) >>> 0;
       const base = this.eventsPoolPtr + evIdx * 48;
-      if (note.kind === 'expr') {
+      if (note.kind === 'param') {
+        this.dv.setUint32(base + 0, 48, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
+        this.dv.setUint16(base + 8, 0, true);
+        this.dv.setUint16(base + 10, 5, true); // CLAP_EVENT_PARAM_VALUE
+        this.dv.setUint32(base + 12, 0, true);
+        this.dv.setUint32(base + 16, (note.paramId ?? 0) >>> 0, true);
+        this.dv.setUint32(base + 20, 0, true);
+        this.dv.setInt32(base + 24, -1, true);
+        this.dv.setInt16(base + 28, -1, true);
+        this.dv.setInt16(base + 30, -1, true);
+        this.dv.setInt16(base + 32, -1, true);
+        this.dv.setFloat64(base + 40, note.value ?? 0, true);
+        this.evRanks[evIdx] = 1;
+      } else if (note.kind === 'expr') {
         this.dv.setUint32(base + 0, 40, true);
-        this.dv.setUint32(base + 4, sampleOffset >>> 0, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
         this.dv.setUint16(base + 8, 0, true);
         this.dv.setUint16(base + 10, 4, true); // CLAP_EVENT_NOTE_EXPRESSION
         this.dv.setUint32(base + 12, 0, true);
@@ -1282,9 +1305,10 @@ export class ClapWorkerInstance {
         this.dv.setInt16(base + 28, note.midi, true);
         this.dv.setUint16(base + 30, 0, true);
         this.dv.setFloat64(base + 32, note.value ?? 0, true);
+        this.evRanks[evIdx] = 3;
       } else {
         this.dv.setUint32(base + 0, 40, true);
-        this.dv.setUint32(base + 4, sampleOffset >>> 0, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
         this.dv.setUint16(base + 8, 0, true);
         this.dv.setUint16(base + 10, note.kind === 'on' ? 0 : 1, true);
         this.dv.setUint32(base + 12, 0, true);
@@ -1294,8 +1318,27 @@ export class ClapWorkerInstance {
         this.dv.setInt16(base + 24, note.midi, true);
         this.dv.setUint16(base + 26, 0, true);
         this.dv.setFloat64(base + 32, note.velocity, true);
+        this.evRanks[evIdx] = note.kind === 'on' ? 2 : 0;
       }
+      this.evOrder[evIdx] = evIdx;
+      this.evTimes[evIdx] = sampleOffset;
       evIdx++;
+    }
+
+    // Stable insertion-sort merged block events by ascending sampleOffset, then off -> param -> on -> expr
+    for (let k = 1; k < evIdx; k++) {
+      const idxKey = this.evOrder[k];
+      const tKey = this.evTimes[idxKey];
+      const rKey = this.evRanks[idxKey];
+      let j = k;
+      while (j > 0) {
+        const prevIdx = this.evOrder[j - 1];
+        const prevT = this.evTimes[prevIdx];
+        if (prevT < tKey || (prevT === tKey && this.evRanks[prevIdx] <= rKey)) break;
+        this.evOrder[j] = prevIdx;
+        j--;
+      }
+      this.evOrder[j] = idxKey;
     }
     this.activeEventCount = evIdx;
 
@@ -1451,8 +1494,16 @@ async function instantiateIsolatedWorkerWasm(
               } else {
                 const kind = isOn === 0 ? 1 : 0;
                 clap.queueRawNote(kind, pitch, vel, chan, offset);
-                if (isOn === 1 && bend !== 0) {
-                  clap.queueRawNote(4, pitch, bend, chan, offset, 2);
+                if (isOn === 1) {
+                  if (Number.isFinite(bend) && bend !== 0) {
+                    clap.queueRawNote(4, pitch, bend, chan, offset, 2);
+                  }
+                  if (Number.isFinite(slide) && Math.abs(slide - 0.5) > 1e-6) {
+                    clap.queueRawNote(4, pitch, slide, chan, offset, 5);
+                  }
+                  if (Number.isFinite(pressure) && pressure !== 0) {
+                    clap.queueRawNote(4, pitch, pressure, chan, offset, 6);
+                  }
                 }
               }
             }
