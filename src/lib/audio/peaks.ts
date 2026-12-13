@@ -512,15 +512,17 @@ async function readPeakFromOpfs(
   }
 }
 
-function scheduleOpfsPeakWarmup(url: string, fullKey: string): void {
+function scheduleOpfsPeakWarmup(url: string, fullKey: string, aliasTargets: string[]): void {
   if (opfsPendingHydrations.has(fullKey) || resolvedCanonicalPeaks.has(fullKey)) return;
   opfsPendingHydrations.add(fullKey);
   void readPeakFromOpfs(url, 512, 0, undefined)
     .then((opfsCached) => {
-      if (opfsCached && !resolvedCanonicalPeaks.has(fullKey)) {
-        storeResolvedPeak(fullKey, opfsCached);
-        if (!canonicalPeakCache.has(fullKey)) {
-          canonicalPeakCache.set(fullKey, Promise.resolve(opfsCached));
+      if (opfsCached) {
+        for (const target of aliasTargets) {
+          const targetKey = canonicalCacheKey(target, 0, undefined);
+          if (!resolvedCanonicalPeaks.has(targetKey)) {
+            storeResolvedPeak(targetKey, opfsCached);
+          }
         }
       }
     })
@@ -572,12 +574,9 @@ function storeResolvedPeak(key: string, peaks: BipolarPeaks): void {
   resolvedCanonicalPeaks.set(key, peaks);
 }
 
-function cacheCanonicalPeaks(url: string, key: string, peaks: BipolarPeaks, rounded = false): void {
-  storeResolvedPeak(key, peaks);
-  canonicalPeakCache.set(key, Promise.resolve(peaks));
-  persistPeakToOpfs(url, 512, 0, undefined, resampleBipolarPeaks(peaks, 512));
+function serializePeakRecord(peaks: BipolarPeaks, rounded: boolean): PeakRecord {
   const mapVal = (arr: Float32Array) => (rounded ? Array.from(arr, roundPeakVal) : Array.from(arr));
-  void writePeaksRecord(key, {
+  return {
     mins: mapVal(peaks.mins),
     maxs: mapVal(peaks.maxs),
     rms: mapVal(peaks.rms),
@@ -586,7 +585,47 @@ function cacheCanonicalPeaks(url: string, key: string, peaks: BipolarPeaks, roun
     ...(peaks.high ? { high: mapVal(peaks.high) } : {}),
     duration: rounded ? roundPeakVal(peaks.duration) : peaks.duration,
     updatedAt: Date.now(),
-  });
+  };
+}
+
+function cacheCanonicalPeaks(
+  targets: string[],
+  peaks: BipolarPeaks,
+  rounded = false,
+  allowOpfs = canUseDawOpfs('normal'),
+): void {
+  if (targets.length === 0) return;
+  const record = serializePeakRecord(peaks, rounded);
+  const opfsPeaks = allowOpfs ? resampleBipolarPeaks(peaks, 512) : null;
+  for (const target of targets) {
+    const key = canonicalCacheKey(target, 0, undefined);
+    storeResolvedPeak(key, peaks);
+    if (opfsPeaks) {
+      persistPeakToOpfs(target, 512, 0, undefined, opfsPeaks);
+    }
+    void writePeaksRecord(key, record).catch((err) => {
+      console.warn('[peaks] Failed to persist waveform peaks in IndexedDB:', err);
+    });
+  }
+}
+
+function aliasTargetsIfMissing(targets: string[], peaks: BipolarPeaks, allowOpfs = false): void {
+  if (targets.length <= 1) return;
+  let record: PeakRecord | null = null;
+  let opfsPeaks: BipolarPeaks | null = null;
+  for (const target of targets) {
+    const key = canonicalCacheKey(target, 0, undefined);
+    if (resolvedCanonicalPeaks.has(key)) continue;
+    storeResolvedPeak(key, peaks);
+    if (!record) record = serializePeakRecord(peaks, true);
+    void writePeaksRecord(key, record).catch((err) => {
+      console.warn('[peaks] Failed to cross-index waveform peaks in IndexedDB:', err);
+    });
+    if (allowOpfs) {
+      if (!opfsPeaks) opfsPeaks = resampleBipolarPeaks(peaks, 512);
+      persistPeakToOpfs(target, 512, 0, undefined, opfsPeaks);
+    }
+  }
 }
 
 onAudioFetched((url, raw) => {
