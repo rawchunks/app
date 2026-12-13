@@ -424,6 +424,9 @@ export function getDecodedAudioBuffer(
   opts?: AudioFetchOptions,
 ): Promise<AudioBuffer> {
   if (!url) return Promise.reject(new Error('Audio source is required'));
+  if (opts?.signal?.aborted) {
+    return Promise.reject(createAbortError(opts.signal.reason));
+  }
   cancelPendingAudioFetchAbort();
   const cached = decodedBufferCache.get(url);
   if (cached) {
@@ -431,17 +434,26 @@ export function getDecodedAudioBuffer(
     decodedBufferCache.delete(url);
     decodedBufferCache.set(url, cached);
     if (priority === 'high') {
-      void fetchAudioArrayBuffer(url, 'high', opts).catch((err) => {
-        console.warn('[audio/fetch] high-priority audio prefetch warning:', err);
+      void fetchAudioArrayBuffer(url, 'high', opts?.songId ? { songId: opts.songId } : undefined).catch((err) => {
+        if (!isAbortError(err)) {
+          console.warn('[audio/fetch] high-priority audio prefetch warning:', err);
+        }
       });
     }
-    return cached;
+    return attachDecodeSubscriber(url, cached, opts?.signal);
   }
   const syncBuffer = getCachedDecodedAudioBuffer(url);
   if (syncBuffer) {
     return Promise.resolve(syncBuffer);
   }
-  const pending = fetchAudioArrayBuffer(url, priority, opts).then(async (raw) => {
+  const controller = new AbortController();
+  const pending = fetchAudioArrayBuffer(url, priority, {
+    ...(opts?.songId ? { songId: opts.songId } : {}),
+    signal: controller.signal,
+  }).then(async (raw) => {
+    if (controller.signal.aborted) {
+      throw createAbortError(controller.signal.reason);
+    }
     for (const listener of rawListeners) {
       try {
         listener(url, raw);
@@ -450,6 +462,9 @@ export function getDecodedAudioBuffer(
       }
     }
     const decoded = await decodeAudioBuffer(raw);
+    if (controller.signal.aborted) {
+      throw createAbortError(controller.signal.reason);
+    }
     setCachedDecodedAudioBuffer(url, decoded);
     for (const listener of decodedListeners) {
       try {
@@ -460,16 +475,32 @@ export function getDecodedAudioBuffer(
     }
     return decoded;
   });
+  const entry: Decode = {
+    promise: pending,
+    controller,
+    subscribers: 0,
+    settled: false,
+  };
   decodedBufferCache.delete(url);
   while (decodedBufferCache.size >= MAX_DECODED_BUFFER_CACHE_ENTRIES) {
     const oldest = decodedBufferCache.keys().next().value;
     if (oldest !== undefined) decodedBufferCache.delete(oldest);
     else break;
   }
-  decodedBufferCache.set(url, pending);
-  pending.catch((err) => {
-    console.warn('[audio/fetch] decoded buffer promise failed:', err);
-    decodedBufferCache.delete(url);
-  });
-  return pending;
+  decodedBufferCache.set(url, entry);
+  pending.then(
+    () => {
+      entry.settled = true;
+    },
+    (err) => {
+      entry.settled = true;
+      if (!isAbortError(err)) {
+        console.warn('[audio/fetch] decoded buffer promise failed:', err);
+      }
+      if (decodedBufferCache.get(url) === entry) {
+        decodedBufferCache.delete(url);
+      }
+    },
+  );
+  return attachDecodeSubscriber(url, entry, opts?.signal);
 }
