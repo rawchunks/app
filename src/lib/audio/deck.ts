@@ -624,6 +624,7 @@ export class AudioDeck {
     if (duration > 0) {
       this.duration = duration;
     }
+    this.clearRetryTimer();
     this.isPlaying = true;
     this.pendingPlay = false;
 
@@ -631,12 +632,16 @@ export class AudioDeck {
     if (this.activeDeck.readyState >= 1) {
       this.pendingSeek = null;
       if (targetOffset === 0 || Math.abs(this.activeDeck.currentTime - targetOffset) > 0.05) {
+        this.lastSeekTarget = targetOffset;
         try {
           this.activeDeck.currentTime = targetOffset;
-        } catch {}
+        } catch (err) {
+          console.warn('[audio/deck] Failed to set start offset on play:', err);
+        }
       }
     } else {
       this.pendingSeek = targetOffset;
+      this.lastSeekTarget = targetOffset;
     }
 
     this.startDeckEnvelope(this.activeDeck);
@@ -653,24 +658,29 @@ export class AudioDeck {
           this.pendingPlay = true;
           return;
         }
-        console.warn('Playback interrupted or blocked by browser policy:', err);
+        console.warn('[audio/deck] Playback interrupted or blocked by browser policy:', err);
         this.isPlaying = false;
         this.pendingPlay = false;
+        this.setBuffering(false);
         if (this.onEndCallback) this.onEndCallback();
       });
     }
   }
 
   public pause() {
+    this.clearRetryTimer();
     this.cancelActiveFade();
     this.isPlaying = false;
     this.pendingPlay = false;
+    this.setBuffering(false);
     const el = this.activeDeck;
     if (el.paused) {
       try {
         el.pause();
         el.volume = this.masterVolume;
-      } catch {}
+      } catch (err) {
+        console.warn('[audio/deck] Failed to pause deck:', err);
+      }
       return;
     }
     const startVol = el.volume > 0 ? el.volume : this.masterVolume;
@@ -680,14 +690,18 @@ export class AudioDeck {
         if (this.isPlaying || this.activeDeck !== el) return false;
         try {
           el.volume = clampUnit(Math.cos(t * Math.PI * 0.5) * startVol);
-        } catch {}
+        } catch (err) {
+          console.warn('[audio/deck] Failed to fade deck on pause:', err);
+        }
         return true;
       },
       () => {
         try {
           el.pause();
           el.volume = this.masterVolume;
-        } catch {}
+        } catch (err) {
+          console.warn('[audio/deck] Failed to finalize pause:', err);
+        }
       },
     );
   }
@@ -695,11 +709,17 @@ export class AudioDeck {
   public seek(seconds: number) {
     if (isNaN(seconds)) return;
     const target = Math.max(0, seconds);
+    this.lastSeekTarget = target;
     if (this.activeDeck.readyState >= 1) {
       this.pendingSeek = null;
       try {
         this.activeDeck.currentTime = target;
-      } catch {}
+      } catch (err) {
+        console.warn('[audio/deck] Failed to seek active deck:', err);
+      }
+      if (!this.activeDeck.seeking && Math.abs(this.activeDeck.currentTime - target) < 0.001) {
+        this.lastSeekTarget = null;
+      }
     } else {
       this.pendingSeek = target;
     }
@@ -713,12 +733,19 @@ export class AudioDeck {
     if (this.fadeRafId === null) {
       try {
         this.activeDeck.volume = this.masterVolume;
-      } catch {}
+      } catch (err) {
+        console.warn('[audio/deck] Failed to set volume:', err);
+      }
     }
   }
 
   public position(): number | null {
-    return this.pendingSeek === null && !this.resetting ? this.activeDeck.currentTime : null;
+    if (this.resetting) return null;
+    if (this.pendingSeek !== null) return this.pendingSeek;
+    if (this.activeDeck.seeking && this.lastSeekTarget !== null) {
+      return this.lastSeekTarget;
+    }
+    return this.activeDeck.currentTime;
   }
 
   public getIsPlaying(): boolean {
