@@ -443,7 +443,11 @@ export class AudioDeck {
    */
   public stopImmediate(hard = false) {
     this.trackSwitchId++;
+    this.clearRetryTimer();
+    this.retryCount = 0;
     this.isAutoOverlap = false;
+    this.lastSeekTarget = null;
+    this.setBuffering(false);
 
     if (
       !hard &&
@@ -469,7 +473,9 @@ export class AudioDeck {
       try {
         this.activeDeck.pause();
         this.activeDeck.currentTime = 0;
-      } catch {}
+      } catch (err) {
+        console.warn('[audio/deck] Failed to reset incoming deck:', err);
+      }
       this.resetting = false;
 
       const startVol = outgoing.volume > 0 ? outgoing.volume : this.masterVolume;
@@ -479,13 +485,16 @@ export class AudioDeck {
           if (this.fadeOutDeck !== outgoing) return false;
           try {
             outgoing.volume = clampUnit(Math.cos(t * Math.PI * 0.5) * startVol);
-          } catch {}
+          } catch (err) {
+            console.warn('[audio/deck] Failed to fade outgoing deck:', err);
+          }
           return true;
         },
         () => {
           stopDeckSilent(outgoing);
           if (this.fadeOutDeck === outgoing) {
             this.fadeOutDeck = null;
+            this.flushPendingPreload();
           }
         },
       );
@@ -500,23 +509,43 @@ export class AudioDeck {
     try {
       this.activeDeck.pause();
       this.activeDeck.currentTime = 0;
-    } catch {}
+    } catch (err) {
+      console.warn('[audio/deck] Failed to pause active deck:', err);
+    }
     try {
       this.standbyDeck.pause();
       this.standbyDeck.currentTime = 0;
-    } catch {}
+    } catch (err) {
+      console.warn('[audio/deck] Failed to pause standby deck:', err);
+    }
     this.resetting = false;
   }
 
   public reset() {
+    this.pendingPreloadUrl = null;
+    this.lastSeekTarget = null;
+    this.fadeOutDeck = null;
     this.stopImmediate(true);
+    this.pendingSeek = null;
     this.duration = 0;
+    for (const el of [this.deckA, this.deckB]) {
+      try {
+        el.removeAttribute('src');
+        el.load();
+      } catch (err) {
+        console.warn('[audio/deck] Failed to clear deck source on reset:', err);
+      }
+    }
   }
 
   public load(url: string, allowAutoOverlap = false) {
     if (!url) return;
     this.trackSwitchId++;
+    this.clearRetryTimer();
+    this.retryCount = 0;
     this.isAutoOverlap = allowAutoOverlap;
+    this.lastSeekTarget = null;
+    this.setBuffering(false);
     const resolved = resolveUrl(url);
     const activeResolved = resolveUrl(this.activeDeck.src);
 
@@ -545,8 +574,11 @@ export class AudioDeck {
       try {
         this.activeDeck.pause();
         this.activeDeck.currentTime = 0;
-      } catch {}
+      } catch (err) {
+        console.warn('[audio/deck] Failed to reset matched active deck:', err);
+      }
       this.resetting = false;
+      this.flushPendingPreload();
       return;
     }
 
@@ -554,25 +586,33 @@ export class AudioDeck {
       try {
         this.activeDeck.pause();
         this.activeDeck.currentTime = 0;
-      } catch {}
+      } catch (err) {
+        console.warn('[audio/deck] Failed to pause outgoing deck on standby swap:', err);
+      }
       const prev = this.activeDeck;
       this.activeDeck = this.standbyDeck;
       this.standbyDeck = prev;
       try {
         this.activeDeck.pause();
         this.activeDeck.currentTime = 0;
-      } catch {}
+      } catch (err) {
+        console.warn('[audio/deck] Failed to reset swapped active deck:', err);
+      }
       this.resetting = false;
+      this.flushPendingPreload();
       return;
     }
 
     try {
       this.activeDeck.pause();
       this.activeDeck.currentTime = 0;
-    } catch {}
+    } catch (err) {
+      console.warn('[audio/deck] Failed to reset active deck before load:', err);
+    }
     this.activeDeck.src = url;
     this.activeDeck.load();
     this.resetting = false;
+    this.flushPendingPreload();
   }
 
   public play(offset = 0, duration = 0) {
