@@ -371,9 +371,12 @@ export class AudioDeck {
       () => {
         try {
           incoming.volume = this.masterVolume;
-        } catch {}
+        } catch (err) {
+          console.warn('[audio/deck] Failed to restore incoming volume:', err);
+        }
         stopDeckSilent(outgoing);
         this.fadeOutDeck = null;
+        this.flushPendingPreload();
       },
     );
   }
@@ -390,17 +393,48 @@ export class AudioDeck {
     this.onEndCallback = cb;
   }
 
+  public setOnBuffering(cb: ((buffering: boolean) => void) | null): () => void {
+    this.onBufferingCallback = cb;
+    return () => {
+      if (this.onBufferingCallback === cb) {
+        this.onBufferingCallback = null;
+      }
+    };
+  }
+
+  public setOnError(cb: ((err: Event) => void) | null): () => void {
+    this.onErrorCallback = cb;
+    return () => {
+      if (this.onErrorCallback === cb) {
+        this.onErrorCallback = null;
+      }
+    };
+  }
+
+  public isBuffering(): boolean {
+    return this.buffering;
+  }
+
   public preloadNext(url: string) {
     if (!url) return;
     const resolved = resolveUrl(url);
     if (!resolved) return;
-    if (resolveUrl(this.standbyDeck.src) === resolved) return;
-    if (this.fadeOutDeck === this.standbyDeck) return;
+    if (resolveUrl(this.standbyDeck.src) === resolved) {
+      this.pendingPreloadUrl = null;
+      return;
+    }
+    if (this.fadeOutDeck === this.standbyDeck) {
+      this.pendingPreloadUrl = url;
+      return;
+    }
+    this.pendingPreloadUrl = null;
     try {
       stopDeckSilent(this.standbyDeck);
       this.standbyDeck.src = url;
       this.standbyDeck.load();
-    } catch {}
+    } catch (err) {
+      console.warn('[audio/deck] Standby preload failed:', err);
+    }
   }
 
   /**
