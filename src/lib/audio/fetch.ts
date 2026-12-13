@@ -33,12 +33,125 @@ interface InFlightFetch {
   promise: Promise<ArrayBuffer>;
   controller: AbortController;
   isHigh: boolean;
+  subscribers: number;
+  queued: QueuedFetch | null;
+}
+
+interface Decode {
+  promise: Promise<AudioBuffer>;
+  controller: AbortController;
+  subscribers: number;
+  settled: boolean;
 }
 
 const backgroundQueue: QueuedFetch[] = [];
 const inFlightFetches = new Map<string, InFlightFetch>();
-const decodedBufferCache = new Map<string, Promise<AudioBuffer>>();
+const decodedBufferCache = new Map<string, Decode>();
 const resolvedDecodedBuffers = new Map<string, AudioBuffer>();
+
+function createAbortError(reason?: unknown): DOMException {
+  if (reason instanceof DOMException && reason.name === 'AbortError') return reason;
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return new DOMException(reason.message || 'Aborted audio fetch', 'AbortError');
+  }
+  return new DOMException('Aborted audio fetch', 'AbortError');
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && 'name' in err && (err as { name?: unknown }).name === 'AbortError');
+}
+
+function attachFetchSubscriber(
+  url: string,
+  entry: InFlightFetch,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  entry.subscribers++;
+  if (!signal) {
+    return entry.promise;
+  }
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+      if (entry.subscribers === 0 && inFlightFetches.get(url) === entry) {
+        if (entry.queued) {
+          const queued = entry.queued;
+          entry.queued = null;
+          const idx = backgroundQueue.indexOf(queued);
+          if (idx !== -1) backgroundQueue.splice(idx, 1);
+          queued.abort();
+        } else {
+          inFlightFetches.delete(url);
+          entry.controller.abort(createAbortError(signal.reason));
+        }
+      }
+      reject(createAbortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (buf) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(buf);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function attachDecodeSubscriber(
+  url: string,
+  entry: Decode,
+  signal?: AbortSignal,
+): Promise<AudioBuffer> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  entry.subscribers++;
+  if (!signal) {
+    return entry.promise;
+  }
+  return new Promise<AudioBuffer>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+      if (!entry.settled && entry.subscribers === 0 && decodedBufferCache.get(url) === entry) {
+        decodedBufferCache.delete(url);
+        entry.controller.abort(createAbortError(signal.reason));
+      }
+      reject(createAbortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (decoded) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(decoded);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 const rawListeners = new Set<(url: string, raw: ArrayBuffer) => void>();
 const decodedListeners = new Set<(url: string, decoded: AudioBuffer) => void>();
