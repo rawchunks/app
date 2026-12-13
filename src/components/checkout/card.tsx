@@ -48,6 +48,7 @@ import {
   isDocumentRequiredFault,
   markCoordinatorAuthed,
   peekCoordinator,
+  peekLinkIntent,
   peekOnrampConfig,
   peekOnrampCustomer,
   peekOnrampQuote,
@@ -377,23 +378,49 @@ export const Card: React.FC<Props> = ({
   );
   const initialQuote = useMemo(
     () =>
-      peekOnrampQuote({
-        network,
-        destinationAmount,
-        sourceCurrency: initialCurrency,
-      }),
+      peekOnrampQuote(
+        {
+          network,
+          destinationAmount,
+          sourceCurrency: initialCurrency,
+        },
+        { allowStale: true },
+      ),
     [destinationAmount, initialCurrency, network],
   );
+  const initialEmail = useMemo(
+    () => initialProfile?.customer?.email?.trim() || readSavedOnrampEmail(walletAddress) || '',
+    [initialProfile?.customer?.email, walletAddress],
+  );
+  const initialPrefetchedIntentId = useMemo(() => {
+    if (
+      !initialProfile?.authenticated ||
+      !initialProfile.customer ||
+      !initialConfig?.publishableKey ||
+      !initialCoordinator ||
+      isCoordinatorAuthed(initialConfig.publishableKey, walletAddress) ||
+      !isValidEmail(initialEmail)
+    ) {
+      return null;
+    }
+    const cached = peekLinkIntent(initialEmail, walletAddress);
+    return cached?.exists && cached.authIntentId ? cached.authIntentId : null;
+  }, [
+    initialConfig?.publishableKey,
+    initialCoordinator,
+    initialEmail,
+    initialProfile?.authenticated,
+    initialProfile?.customer,
+    walletAddress,
+  ]);
 
   const [config, setConfig] = useState<Config | null>(initialConfig);
   const [coordinator, setCoordinator] = useState<Coordinator | null>(initialCoordinator);
   const [customer, setCustomer] = useState<Customer | null>(initialProfile?.customer ?? null);
   const [quote, setQuote] = useState<Quote | null>(initialQuote);
 
-  const [email, setEmail] = useState<string>(
-    () => initialProfile?.customer?.email?.trim() || readSavedOnrampEmail(walletAddress) || '',
-  );
-  const [authIntentId, setAuthIntentId] = useState<string | null>(null);
+  const [email, setEmail] = useState<string>(() => initialEmail);
+  const [authIntentId, setAuthIntentId] = useState<string | null>(() => initialPrefetchedIntentId);
   const [selectedToken, setSelectedToken] = useState<string | null>(
     () => initialProfile?.customer?.paymentTokens?.[0]?.id ?? null,
   );
@@ -415,6 +442,9 @@ export const Card: React.FC<Props> = ({
         amountMajor: Number.parseFloat(destinationAmount),
         sourceCurrency: initialCurrency,
       });
+    }
+    if (initialPrefetchedIntentId) {
+      return 'auth';
     }
     if (!initialProfile?.authenticated) {
       return 'email';
@@ -483,6 +513,8 @@ export const Card: React.FC<Props> = ({
   const emailSwitchedRef = useRef(false);
   const emailDirtyRef = useRef(false);
   const pendingExchangeRef = useRef<Promise<unknown> | null>(null);
+  const prefetchedAuthIntentRef = useRef<string | null>(initialPrefetchedIntentId);
+  const retriedAuthIntentRef = useRef<string | null>(null);
   const completingRef = useRef(false);
   const completedRef = useRef(false);
   const scopeKeyRef = useRef(`${network}:${walletAddress}`);
@@ -649,6 +681,19 @@ export const Card: React.FC<Props> = ({
             setEmail(knownEmail);
           }
 
+          const alreadyAuthed = isCoordinatorAuthed(cfg.publishableKey, walletAddress);
+          const hadCachedIntent =
+            !alreadyAuthed && isValidEmail(knownEmail)
+              ? Boolean(peekLinkIntent(knownEmail, walletAddress))
+              : false;
+          // Overlap Link intent fetch with coordinator boot so Link mounts on the first ready tick
+          const intentTask =
+            !alreadyAuthed && isValidEmail(knownEmail)
+              ? createLinkIntent(knownEmail, walletAddress, { signal: controller.signal })
+                  .then((intent) => ({ ok: true as const, intent }))
+                  .catch((intentErr) => ({ ok: false as const, intentErr }))
+              : null;
+
           const booted = await coordTask;
           if (
             controller.signal.aborted ||
@@ -669,21 +714,19 @@ export const Card: React.FC<Props> = ({
           }
 
           // #313 Returning-user 0ms re-auth fast-path (reuses prefetched Link intent if present)
-          if (isValidEmail(knownEmail)) {
-            try {
-              const intent = await createLinkIntent(knownEmail, walletAddress, {
-                signal: controller.signal,
-              });
-              if (controller.signal.aborted || emailSwitchedRef.current) return;
-              if (intent.exists && intent.authIntentId) {
-                setAuthIntentId(intent.authIntentId);
+          if (intentTask) {
+            const outcome = await intentTask;
+            if (controller.signal.aborted || emailSwitchedRef.current) return;
+            if (outcome.ok) {
+              if (outcome.intent.exists && outcome.intent.authIntentId) {
+                prefetchedAuthIntentRef.current = hadCachedIntent ? outcome.intent.authIntentId : null;
+                setAuthIntentId(outcome.intent.authIntentId);
                 setStep('auth');
                 return;
               }
-            } catch (intentErr) {
-              if (controller.signal.aborted) return;
+            } else {
               // Fall back cleanly to email form
-              setError(cleanError(intentErr, 'Sign in to your checkout account to continue.'));
+              setError(cleanError(outcome.intentErr, 'Sign in to your checkout account to continue.'));
             }
           }
           setStep('email');
@@ -710,14 +753,25 @@ export const Card: React.FC<Props> = ({
   useEffect(() => {
     if (!targetNetwork) return;
     if (config?.geo?.supported === false) return;
-    const cached = peekOnrampQuote({
+    const fresh = peekOnrampQuote({
       network,
       destinationAmount,
       sourceCurrency,
     });
-    if (cached) {
-      setQuote(cached);
+    if (fresh) {
+      setQuote(fresh);
       return;
+    }
+    const stale = peekOnrampQuote(
+      {
+        network,
+        destinationAmount,
+        sourceCurrency,
+      },
+      { allowStale: true },
+    );
+    if (stale) {
+      setQuote(stale);
     }
 
     const controller = new AbortController();
@@ -996,6 +1050,25 @@ export const Card: React.FC<Props> = ({
         // When el === null (silent Link cookie re-auth), embedMounted stays false so spinner renders!
       } catch (err) {
         if (!active || authGenRef.current !== gen) return;
+        const retryEmail = emailRef.current.trim();
+        if (
+          prefetchedAuthIntentRef.current === authIntentId &&
+          retriedAuthIntentRef.current !== authIntentId &&
+          isValidEmail(retryEmail)
+        ) {
+          retriedAuthIntentRef.current = authIntentId;
+          prefetchedAuthIntentRef.current = null;
+          try {
+            const freshIntent = await createLinkIntent(retryEmail, walletAddress, { fresh: true });
+            if (!active || authGenRef.current !== gen) return;
+            if (freshIntent.exists && freshIntent.authIntentId) {
+              setAuthIntentId(freshIntent.authIntentId);
+              return;
+            }
+          } catch {
+            // Fall through to surface the error cleanly below
+          }
+        }
         setError(cleanError(err, 'Could not start checkout verification. Please try again.'));
         setAuthIntentId(null);
         setStep('email');
@@ -1298,9 +1371,10 @@ export const Card: React.FC<Props> = ({
     }
 
     try {
+      const hadCachedIntent = Boolean(peekLinkIntent(trimmed, walletAddress));
       const [booted, intent] = await Promise.all([
         ensureCoordinator(),
-        createLinkIntent(trimmed, walletAddress, { fresh: true }),
+        createLinkIntent(trimmed, walletAddress),
       ]);
       if (!booted) {
         throw new Fault(
@@ -1312,9 +1386,11 @@ export const Card: React.FC<Props> = ({
       }
       writeSavedOnrampEmail(trimmed, walletAddress);
       if (intent.exists && intent.authIntentId) {
+        prefetchedAuthIntentRef.current = hadCachedIntent ? intent.authIntentId : null;
         setAuthIntentId(intent.authIntentId);
         setStep('auth');
       } else {
+        prefetchedAuthIntentRef.current = null;
         setAuthIntentId(null);
         setStep('register');
       }
