@@ -86,6 +86,7 @@ export const SongConsole: React.FC<SongConsoleProps> = ({
     >
       <Waveform
         audioUrl={song.url}
+        songId={song.id}
         timelineDuration={effectiveDuration}
         interactive={false}
         showSelection={false}

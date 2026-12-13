@@ -16,21 +16,19 @@ import { useSession } from '@/hooks/use-session';
 import { useCreatorSocial, useSongComments } from '@/hooks/use-social';
 import { useSongs } from '@/hooks/use-songs';
 import { useMobile, useViewport } from '@/hooks/use-viewport';
-import { api } from '@/lib/api/client';
 import {
-  extractSongMeta,
+  fetchLyricsDedup,
+  fetchSongProjectDedup,
   getCachedLyrics,
   getCachedSongMeta,
   getCachedSongRecord,
   prefetchSong,
-  setCachedLyrics,
-  setCachedSongMeta,
-  setCachedSongRecord,
   type SongMeta,
 } from '@/lib/api/songs';
 import { audio } from '@/lib/audio/deck';
+import { abortBackgroundAudioFetches } from '@/lib/audio/fetch';
 import { address as formatAddress } from '@/lib/format';
-import { fetchPublicLyrics, type PublicLyrics } from '@/lib/lyrics/api';
+import type { PublicLyrics } from '@/lib/lyrics/api';
 import { findActiveLine } from '@/lib/lyrics/sync';
 import { normalizeSlugKey } from '@/lib/routes';
 import type { Comment, Song } from '@/lib/schema';
@@ -45,52 +43,6 @@ export interface Props {
   songSlug: string;
   songId?: string;
   onBack: () => void;
-}
-
-interface SharedRequest<T> {
-  promise: Promise<T>;
-  controller: AbortController;
-  subscribers: number;
-}
-
-const inFlightSongRequests = new Map<string, SharedRequest<{ song: Song; meta: SongMeta }>>();
-const inFlightLyricsRequests = new Map<string, SharedRequest<PublicLyrics | null>>();
-
-function acquireSharedRequest<T>(
-  map: Map<string, SharedRequest<T>>,
-  key: string,
-  factory: (signal: AbortSignal) => Promise<T>,
-): { promise: Promise<T>; release: () => void } {
-  let entry = map.get(key);
-  if (!entry) {
-    const controller = new AbortController();
-    const promise = factory(controller.signal).finally(() => {
-      if (map.get(key)?.promise === promise) {
-        map.delete(key);
-      }
-    });
-    entry = { promise, controller, subscribers: 0 };
-    map.set(key, entry);
-  }
-  entry.subscribers += 1;
-  const activeEntry = entry;
-  let released = false;
-  return {
-    promise: activeEntry.promise,
-    release: () => {
-      if (released) return;
-      released = true;
-      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
-      if (activeEntry.subscribers === 0) {
-        queueMicrotask(() => {
-          if (activeEntry.subscribers === 0 && map.get(key) === activeEntry) {
-            activeEntry.controller.abort();
-            map.delete(key);
-          }
-        });
-      }
-    },
-  };
 }
 
 function matchesCreatorSlug(song: Song, creatorSlug: string): boolean {
@@ -158,7 +110,8 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
   const [desktopPane, setDesktopPane] = useState<CompanionTab | null>('lyrics');
   const [videoPaneOpen, setVideoPaneOpen] = useState<CompanionTab | null>(null);
   const [showVideoCaptions, setShowVideoCaptions] = useState(false);
-  const [videoActivated, setVideoActivated] = useState(false);
+  const [seekSeq, setSeekSeq] = useState(0);
+  const [audioBuffering, setAudioBuffering] = useState<boolean>(() => audio.isBuffering?.() ?? false);
   const [mobilePane, setMobilePane] = useState<MobileStagePane>('stage');
 
   const stageSectionRef = useRef<HTMLElement | null>(null);
@@ -217,22 +170,77 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
   const resolvedSongId = song?.id ?? songId ?? null;
   const canonicalCreatorKey = useMemo(() => normalizeSlugKey(creatorSlug), [creatorSlug]);
   const canonicalSongSlugKey = useMemo(() => normalizeSlugKey(songSlug), [songSlug]);
-  const songResetKey = resolvedSongId || `${canonicalCreatorKey}:${canonicalSongSlugKey}`;
+  const routeKey = songId
+    ? `id:${songId}`
+    : `slug:${canonicalCreatorKey}:${canonicalSongSlugKey}`;
+
+  const routeEntryRef = useRef<{
+    routeKey: string;
+    lookupKey: string;
+    creatorParam: string;
+    isPrivate: boolean;
+  } | null>(null);
+
+  if (!routeEntryRef.current || routeEntryRef.current.routeKey !== routeKey) {
+    const initialId = songId ?? matchedBaseSong?.id ?? null;
+    routeEntryRef.current = {
+      routeKey,
+      lookupKey: initialId || songSlug,
+      creatorParam: initialId ? '' : canonicalCreatorKey,
+      isPrivate: Boolean(matchedBaseSong && matchedBaseSong.public === false),
+    };
+  }
+
+  const lastRouteRef = useRef<string | null>(null);
+  const lastVersionRef = useRef<string | null>(null);
 
   useEffect(() => {
-    setSelectedVersionId(null);
+    abortBackgroundAudioFetches(true);
+  }, []);
+
+  useEffect(() => {
+    setAudioBuffering(audio.isBuffering?.() ?? false);
+    const unsubscribe = audio.setOnBuffering?.((buffering) => {
+      setAudioBuffering(buffering);
+    });
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      } else {
+        audio.setOnBuffering?.(null);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const routeChanged = lastRouteRef.current !== null && lastRouteRef.current !== routeKey;
+    const versionChanged =
+      lastVersionRef.current !== null && lastVersionRef.current !== selectedVersionId;
+    lastRouteRef.current = routeKey;
+    lastVersionRef.current = routeChanged ? null : selectedVersionId;
+
+    if (!routeChanged && !versionChanged) return;
+
+    if (routeChanged) {
+      abortBackgroundAudioFetches(true);
+      setSelectedVersionId(null);
+    }
     setColdError(null);
     setLockedTimestampSec(null);
     setActiveComment(null);
     setNotesPage(0);
-    setVideoActivated(false);
-    setRemoteSong(resolvedSongId ? getCachedSongRecord(resolvedSongId) : null);
-    setSongMeta(resolvedSongId ? getCachedSongMeta(resolvedSongId) : null);
+    setSeekSeq(0);
+
+    const targetId = routeChanged
+      ? (songId ?? matchedBaseSong?.id ?? null)
+      : (selectedVersionId ?? resolvedSongId);
+    setRemoteSong(targetId ? getCachedSongRecord(targetId) : null);
+    setSongMeta(targetId ? getCachedSongMeta(targetId) : null);
     setLyricsData(
-      (resolvedSongId ? getCachedLyrics(resolvedSongId) : null) ??
+      (targetId ? getCachedLyrics(targetId) : null) ??
         (songSlug ? getCachedLyrics(songSlug) : null),
     );
-  }, [songResetKey]);
+  }, [routeKey, selectedVersionId]);
 
   useEffect(() => {
     const upcoming = store.peekNextSong();
@@ -241,58 +249,42 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
     }
   }, [song?.id, queue, readAddress, queryClient]);
 
-  const songLookupKey = resolvedSongId || songSlug;
-  const lookupCreatorParam = resolvedSongId ? '' : canonicalCreatorKey;
-  const isKnownPrivateSong = song ? song.public === false : false;
+  const songLookupKey = selectedVersionId || routeEntryRef.current.lookupKey;
+  const lookupCreatorParam = selectedVersionId ? '' : routeEntryRef.current.creatorParam;
+  const isKnownPrivateSong = selectedVersionId
+    ? Boolean(song && song.public === false)
+    : routeEntryRef.current.isPrivate;
   const viewerKey = readAddress?.trim().toLowerCase() || '';
   const songRequestFingerprint = `${songLookupKey}|${lookupCreatorParam}|${isKnownPrivateSong ? viewerKey : ''}`;
 
   useEffect(() => {
     if (!songLookupKey) return;
-    if (
-      resolvedSongId &&
-      fetchedSongKeyRef.current === resolvedSongId &&
-      getCachedSongMeta(resolvedSongId)
-    ) {
-      return;
+    const cacheId = selectedVersionId || resolvedSongId || null;
+    if (cacheId) {
+      const cachedRecord = getCachedSongRecord(cacheId);
+      const cachedMeta = getCachedSongMeta(cacheId);
+      if (cachedRecord && cachedMeta) {
+        fetchedSongKeyRef.current = cacheId;
+        setRemoteSong(cachedRecord);
+        setSongMeta(cachedMeta);
+        setColdLoading(false);
+        setColdError(null);
+        return;
+      }
     }
+
+    const controller = new AbortController();
     let active = true;
     if (!song) setColdLoading(true);
     setColdError(null);
 
-    const qs = lookupCreatorParam ? `?creator=${encodeURIComponent(lookupCreatorParam)}` : '';
-    const path = `/api/songs/${encodeURIComponent(songLookupKey)}${qs}`;
-
-    const req = acquireSharedRequest(inFlightSongRequests, songRequestFingerprint, async (signal) => {
-      let res: Response;
-      if (!isKnownPrivateSong) {
-        res = await api.fetch(path, { signal });
-        if ((res.status === 401 || res.status === 403 || res.status === 404) && viewerKey && !signal.aborted) {
-          res = await api.fetch(path, { userAddress: viewerKey, signal });
-        }
-      } else {
-        res = await api.fetch(path, {
-          ...(viewerKey ? { userAddress: viewerKey } : {}),
-          signal,
-        });
-      }
-      let data: any = null;
-      try {
-        data = await res.json();
-      } catch (parseErr) {
-        if (!signal.aborted) {
-          console.warn('[song] Failed to parse song detail JSON:', parseErr);
-        }
-      }
-      if (!res.ok || !data?.song) throw new Error(data?.error || 'Track not found');
-      const fetchedSong = data.song as Song;
-      const meta = extractSongMeta(data);
-      setCachedSongRecord(fetchedSong);
-      setCachedSongMeta(fetchedSong.id, meta);
-      return { song: fetchedSong, meta };
-    });
-
-    void req.promise
+    void fetchSongProjectDedup(songLookupKey, {
+      creatorSlug: lookupCreatorParam || undefined,
+      userAddress: viewerKey || undefined,
+      isPrivate: isKnownPrivateSong,
+      queryClient,
+      signal: controller.signal,
+    })
       .then(({ song: fetchedSong, meta }) => {
         if (!active) return;
         fetchedSongKeyRef.current = fetchedSong.id;
@@ -312,76 +304,48 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
 
     return () => {
       active = false;
-      req.release();
+      controller.abort();
     };
-  }, [songRequestFingerprint]);
+  }, [songRequestFingerprint, queryClient]);
 
   const lyricsRequestFingerprint = `${songLookupKey}|${lookupCreatorParam}|${isKnownPrivateSong ? viewerKey : ''}`;
 
   useEffect(() => {
     if (!songLookupKey) return;
+    const cacheId = selectedVersionId || resolvedSongId || null;
     const cached =
-      (resolvedSongId ? getCachedLyrics(resolvedSongId) : null) ??
+      (cacheId ? getCachedLyrics(cacheId) : null) ??
       getCachedLyrics(songLookupKey);
-    if (cached && cached.status === 'cached') {
-      fetchedLyricsKeyRef.current = cached.songId || songLookupKey;
+    if (cached && (cached.status === 'cached' || cached.status === 'none')) {
+      fetchedLyricsKeyRef.current = cached.songId || cacheId || songLookupKey;
       setLyricsData(cached);
       return;
     }
-    if (resolvedSongId && fetchedLyricsKeyRef.current === resolvedSongId) {
+    if (cacheId && fetchedLyricsKeyRef.current === cacheId) {
       return;
     }
 
     let active = true;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
-    let releaseCurrent: (() => void) | null = null;
+    let currentController: AbortController | null = null;
     let attempts = 0;
 
     const loadLyrics = (pollAttempt: number) => {
       if (!active) return;
-      const params = new URLSearchParams();
-      if (lookupCreatorParam && lookupCreatorParam !== 'song') {
-        params.set('creator', lookupCreatorParam);
-      }
-      const qs = params.toString() ? `?${params.toString()}` : '';
-      const path = `/api/lyrics/${encodeURIComponent(songLookupKey)}${qs}`;
-      const key = `${lyricsRequestFingerprint}:${pollAttempt}`;
-
-      const req = acquireSharedRequest(inFlightLyricsRequests, key, async (signal) => {
-        if (!isKnownPrivateSong) {
-          const publicRes = await api.fetch(path, { signal });
-          if (publicRes.ok) {
-            return (await publicRes.json()) as PublicLyrics;
-          }
-          if (
-            !viewerKey ||
-            (publicRes.status !== 401 && publicRes.status !== 403 && publicRes.status !== 404)
-          ) {
-            return null;
-          }
-        }
-        if (signal.aborted) return null;
-        return fetchPublicLyrics(songLookupKey, {
-          creatorSlug: lookupCreatorParam || undefined,
-          userAddress: viewerKey || undefined,
-          isPrivate: isKnownPrivateSong,
-        });
-      });
-      releaseCurrent = req.release;
-
-      void req.promise
+      currentController = new AbortController();
+      void fetchLyricsDedup(songLookupKey, {
+        creatorSlug: lookupCreatorParam || undefined,
+        userAddress: viewerKey || undefined,
+        isPrivate: isKnownPrivateSong,
+        queryClient,
+        signal: currentController.signal,
+        bypassCache: pollAttempt > 0,
+      })
         .then((data) => {
           if (!active || !data) return;
           setLyricsData(data);
           if (data.status === 'cached' || data.status === 'none') {
-            fetchedLyricsKeyRef.current = data.songId || resolvedSongId || songLookupKey;
-            setCachedLyrics(songLookupKey, data);
-            if (resolvedSongId && resolvedSongId !== songLookupKey) {
-              setCachedLyrics(resolvedSongId, data);
-            }
-            if (data.songId && data.songId !== songLookupKey) {
-              setCachedLyrics(data.songId, data);
-            }
+            fetchedLyricsKeyRef.current = data.songId || cacheId || songLookupKey;
           }
           if (data.status === 'transcribing' && attempts < 12) {
             attempts += 1;
@@ -399,10 +363,10 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
 
     return () => {
       active = false;
-      releaseCurrent?.();
+      currentController?.abort();
       if (pollTimer) clearTimeout(pollTimer);
     };
-  }, [lyricsRequestFingerprint]);
+  }, [lyricsRequestFingerprint, queryClient]);
 
   const albumCover = useMemo(() => {
     if (!song) return null;
@@ -432,11 +396,6 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
 
   const isActiveTrack = Boolean(song?.id && activeSong?.id === song.id);
   const isPlayingThis = isActiveTrack && isPlaying;
-  useEffect(() => {
-    if (isPlayingThis && !videoActivated) {
-      setVideoActivated(true);
-    }
-  }, [isPlayingThis, videoActivated]);
   const isPreviewActive = isActiveTrack && isPreview && Boolean(previewWindow);
   const canPlayFullThis = Boolean(
     song &&
@@ -626,18 +585,15 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
       if (s.activeSong?.id !== song.id) {
         const alreadyInQueue =
           s.queue.some((q) => q.id === song.id) && (s.userQueue.length > 0 || s.contextQueue.length > 0);
-        void store
-          .playSong(
-            song,
-            alreadyInQueue ? undefined : defaultContextSongs,
-            null,
-            alreadyInQueue ? undefined : `song:${song.id}`,
-            false,
-            alreadyInQueue ? undefined : playContextMeta(song),
-          )
-          .then((ok) => {
-            if (ok) store.setPlayhead(playheadSec);
-          });
+        void store.playSong(
+          song,
+          alreadyInQueue ? undefined : defaultContextSongs,
+          null,
+          alreadyInQueue ? undefined : `song:${song.id}`,
+          false,
+          alreadyInQueue ? undefined : playContextMeta(song),
+          playheadSec,
+        );
       } else {
         store.setPlayhead(playheadSec);
         if (!s.isPlaying) void store.setPlaying(true);
@@ -665,12 +621,14 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
         setLocalRatio(clamped);
         setPreviewElapsed(offsetSec);
         setLockedTimestampSec(targetSec);
+        setSeekSeq((n) => n + 1);
         playAndSeek(offsetSec);
         return;
       }
 
       setLocalRatio(clamped);
       setLockedTimestampSec(targetSec);
+      setSeekSeq((n) => n + 1);
       playAndSeek(targetSec);
     },
     [song, effectiveDuration, isPreviewMode, activePreview, openPreviewDialog, playAndSeek],
@@ -769,7 +727,8 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
   }
 
   const coverSrc = song.image?.trim() || albumCover?.trim() || null;
-  const hasSavedVideo = Boolean(song.video && song.video.trim());
+  const backdropVideoUrl = song.video?.trim() || null;
+  const hasSavedVideo = Boolean(backdropVideoUrl);
   const hasLyrics = cleanLyricLines.length > 0;
   const isTranscribingLyrics = lyricsData?.status === 'transcribing' && !hasLyrics;
   const tags = normalizeTags(song.tags).slice(0, 3);
@@ -819,11 +778,13 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
       data-mobile-pane={mobilePane}
     >
       <Backdrop
-        videoUrl={videoActivated || !coverSrc ? song.video : null}
+        videoUrl={backdropVideoUrl}
         coverSrc={coverSrc}
         currentSec={currentSec}
         isPlaying={isPlayingThis}
         previewStartSec={activePreview?.start ?? null}
+        seekSeq={seekSeq}
+        audioBuffering={isActiveTrack && audioBuffering}
       />
 
       <div className="song-foreground">
