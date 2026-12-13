@@ -2226,17 +2226,22 @@ export class DspHost {
     this.telemetry.lufsMomentary = Number.isFinite(view[10]) ? view[10] : -70;
     this.telemetry.lufsShortTerm = Number.isFinite(view[11]) ? view[11] : -70;
     this.telemetry.lufsIntegrated = Number.isFinite(view[12]) ? view[12] : -70;
+    const corrOff = this.goniometerOffset;
+    const lraOff = corrOff + (GONIO_LRA_OFFSET - GONIO_CORR_OFFSET);
     const lraHeader = Number.isFinite(view[13]) ? view[13] : 0;
-    const lraGonio = view.length > 665 && Number.isFinite(view[665]) ? view[665] : 0;
+    const lraGonio = view.length > lraOff && Number.isFinite(view[lraOff]) ? view[lraOff] : 0;
     this.telemetry.lra = Math.abs(lraGonio) > 1e-6 || Math.abs(lraHeader) < 1e-6 ? lraGonio : lraHeader;
     this.telemetry.truePeakLeft = Number.isFinite(view[14]) ? view[14] : -96;
     this.telemetry.truePeakRight = Number.isFinite(view[15]) ? view[15] : -96;
     this.telemetry.truePeakMax = Math.max(this.telemetry.truePeakLeft, this.telemetry.truePeakRight);
     const phaseHeader = Number.isFinite(view[16]) ? Math.max(-1, Math.min(1, view[16])) : 0;
-    const corrGonio = view.length > 664 && Number.isFinite(view[664]) ? Math.max(-1, Math.min(1, view[664])) : phaseHeader;
+    const corrGonio =
+      view.length > corrOff && Number.isFinite(view[corrOff])
+        ? Math.max(-1, Math.min(1, view[corrOff]))
+        : phaseHeader;
     this.telemetry.phase = phaseHeader;
     this.telemetry.correlation =
-      view.length > 664 && (Math.abs(view[664]) > 1e-6 || Math.abs(phaseHeader) < 1e-6)
+      view.length > corrOff && (Math.abs(view[corrOff]) > 1e-6 || Math.abs(phaseHeader) < 1e-6)
         ? corrGonio
         : phaseHeader;
     this.telemetry.timestamp = now;
