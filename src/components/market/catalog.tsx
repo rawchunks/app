@@ -200,7 +200,7 @@ export interface CatalogProps {
   onRetry: () => void;
   onClearFilters: () => void;
   onLoadMore?: () => void;
-  onPlaySong: (song: Song, contextSongs: Song[], contextId: string) => void;
+  onPlaySong: (song: Song, contextSongs: Song[], contextId: string) => Promise<boolean> | void;
   onSelectVersion: (family: string, version: Song, versions: Song[], contextId: string) => void;
   onSelectGenre: (genre: string) => void;
   onSelectCreator: (address: string) => void;
@@ -449,17 +449,16 @@ export function useMarketCatalog(
   displayedRef.current = displayedSongs;
 
   const playSong = useCallback(
-    (song: Song, contextSongs?: Song[], contextId = 'market:feed') => {
+    (song: Song, contextSongs?: Song[], contextId = 'market:feed'): Promise<boolean> => {
       const st = store.getState();
       if (
         st.isPlaying &&
         st.activeSong?.id === song.id &&
         (st.activeContextId ?? 'market:feed') === contextId
       ) {
-        void store.setPlaying(false);
-        return;
+        return store.setPlaying(false);
       }
-      void store.playSong(song, contextSongs?.length ? contextSongs : displayedRef.current, null, contextId);
+      return store.playSong(song, contextSongs?.length ? contextSongs : displayedRef.current, null, contextId);
     },
     [],
   );

@@ -12,11 +12,11 @@ import {
 } from '@/lib/storage/account';
 import {
   readCachedCredits,
-  readCachedPayPalClientId,
+  readCachedCreditsConfig,
   writeCachedCredits,
-  writeCachedPayPalClientId,
+  writeCachedCreditsConfig,
 } from '@/lib/storage/catalog';
-import { creditsApi, DEFAULT_PAYPAL_CLIENT_ID, purchaseCacheKey, zeroCredits, type CreditBalance } from '@/lib/credits';
+import { creditsApi, purchaseCacheKey, zeroCredits, type CreditBalance } from '@/lib/credits';
 
 const CREDITS_STALE_MS = 30_000;
 const CREDITS_POLL_MS = 60_000;
@@ -31,16 +31,15 @@ export interface CompletedTopUp {
 }
 
 function normalizeBalance(raw: Partial<CreditBalance> | null | undefined, owner: string | null): CreditBalance {
-  const cachedPayPal = readCachedPayPalClientId();
+  const cachedConfig = readCachedCreditsConfig();
   const base = owner ? zeroCredits : zeroCredits;
   return {
     ...base,
     ...raw,
     availableAtomics: raw?.availableAtomics ?? base.availableAtomics,
-    promo: raw?.promo ?? cachedPayPal?.promo,
-    packs: raw?.packs?.length ? raw.packs : (cachedPayPal?.packs ?? []),
-    paypalClientId: raw?.paypalClientId || cachedPayPal?.paypalClientId || DEFAULT_PAYPAL_CLIENT_ID,
-    environment: raw?.environment || cachedPayPal?.environment || 'sandbox',
+    promo: raw?.promo ?? cachedConfig?.promo,
+    packs: raw?.packs?.length ? raw.packs : (cachedConfig?.packs ?? []),
+    environment: raw?.environment || cachedConfig?.environment || 'sandbox',
   };
 }
 
@@ -92,8 +91,7 @@ export function useCreditAccount() {
       });
       const balance = normalizeBalance(rawBalance, reqOwner);
       writeCachedCredits(reqOwner, balance);
-      writeCachedPayPalClientId(
-        balance.paypalClientId,
+      writeCachedCreditsConfig(
         balance.environment || 'sandbox',
         balance.packs,
         balance.promo,
@@ -111,8 +109,7 @@ export function useCreditAccount() {
     queryFn: async (): Promise<CreditBalance> => {
       const data = await creditsApi<Partial<CreditBalance>>('promo');
       const normalized = normalizeBalance(data, null);
-      writeCachedPayPalClientId(
-        normalized.paypalClientId,
+      writeCachedCreditsConfig(
         normalized.environment || 'sandbox',
         normalized.packs,
         normalized.promo,
