@@ -21,9 +21,30 @@ const TTL_MS = 10 * 60 * 1000;
 const metaCache = new Map<string, CacheEntry<SongMeta>>();
 const lyricsCache = new Map<string, CacheEntry<PublicLyrics>>();
 const songCache = new Map<string, CacheEntry<Song>>();
-const inflightMeta = new Map<string, Promise<SongMeta | null>>();
+const inflightMeta = new Map<string, Promise<{ song: Song; meta: SongMeta }>>();
 const inflightLyrics = new Map<string, Promise<PublicLyrics | null>>();
 let activeQueryClient: QueryClient | null = null;
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 export function bindSongsQueryClient(client: QueryClient | null): void {
   if (client) activeQueryClient = client;
