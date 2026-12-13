@@ -30,6 +30,7 @@ import { getCachedDecodedAudioBuffer, getDecodedAudioBuffer } from '../../audio/
 import { computeMakeupGain, resolveOffset } from '../../audio/measure';
 import {
   applyWaveSculptToAudioBuffer,
+  canUseNativeWasmSculpt,
   composeWaveSculpts,
   getTrackOwnSculpt,
 } from '../../audio/sculpt';
@@ -425,7 +426,7 @@ const AUTO_TARGET_TO_RUST: Record<string, number> = {
 };
 
 const MAX_CLAP_BLOCK = 1024;
-const MAX_CLAP_EVENTS = 128;
+const MAX_CLAP_EVENTS = 512;
 const CLAP_PARAM_IS_READONLY = 1 << 3;
 export const CLAP_PARAM_IS_MODULATABLE = 1 << 10;
 const PARAM_KIND_MOD = 1;
@@ -439,12 +440,14 @@ interface OfflineClapParamMeta {
 
 interface OfflineClapNoteEvent {
   sample: number;
-  kind: 'on' | 'off' | 'expr';
+  kind: 'on' | 'off' | 'expr' | 'param';
   midi: number;
   velocity: number;
   channel: number;
   exprId?: number;
   exprVal?: number;
+  paramId?: number;
+  paramVal?: number;
 }
 
 let cachedEngineModule: Promise<WebAssembly.Module> | null = null;
@@ -510,6 +513,9 @@ export class ClapOfflineInstance {
   private fnLoadHrir: ((p: number, ptr: number, len: number) => number) | null = null;
   private fnLoadWeights: ((p: number, ptr: number, len: number) => number) | null = null;
   private fnParamGetValue: ((p: number, id: number, outPtr: number) => number) | null = null;
+  private fnParamFlush: ((p: number, inEv: number, outEv: number) => void) | null = null;
+  private fnGetLatency: ((p: number) => number) | null = null;
+  private fnGetTail: ((p: number) => number) | null = null;
   private paramMetaById = new Map<number, OfflineClapParamMeta>();
   private paramBaseValues = new Map<number, number>();
   private inLPtr: number;
@@ -519,6 +525,8 @@ export class ClapOfflineInstance {
   private outLPtr: number;
   private outRPtr: number;
   private eventsPoolPtr: number;
+  private inEventsPtr: number;
+  private outEventsPtr: number;
   private transportPtr: number;
   private processPtr: number;
   private valBufPtr: number;
@@ -533,6 +541,9 @@ export class ClapOfflineInstance {
   private pendingOffsets = new Uint32Array(MAX_CLAP_EVENTS);
   private pendingKinds = new Uint8Array(MAX_CLAP_EVENTS);
   private pendingCount = 0;
+  private evOrder = new Uint16Array(MAX_CLAP_EVENTS);
+  private evTimes = new Uint32Array(MAX_CLAP_EVENTS);
+  private evRanks = new Uint8Array(MAX_CLAP_EVENTS);
   private rawNotes: OfflineClapRawNote[] = [];
   private scheduledNotes: OfflineClapNoteEvent[] = [];
   private noteCursor = 0;
@@ -677,10 +688,14 @@ export class ClapOfflineInstance {
       const countIdx = dvPar.getUint32(paramsExtPtr + 0, true);
       const infoIdx = dvPar.getUint32(paramsExtPtr + 4, true);
       const getValIdx = dvPar.getUint32(paramsExtPtr + 8, true);
+      const flushIdx = dvPar.getUint32(paramsExtPtr + 20, true);
       const countFn = countIdx ? (this.table.get(countIdx) as (p: number) => number) : null;
       const infoFn = infoIdx ? (this.table.get(infoIdx) as (p: number, idx: number, outPtr: number) => number) : null;
       if (getValIdx) {
         this.fnParamGetValue = this.table.get(getValIdx) as (p: number, id: number, outPtr: number) => number;
+      }
+      if (flushIdx) {
+        this.fnParamFlush = this.table.get(flushIdx) as (p: number, inEv: number, outEv: number) => void;
       }
       if (countFn && infoFn) {
         const count = countFn(this.pluginPtr) >>> 0;
@@ -707,21 +722,24 @@ export class ClapOfflineInstance {
     const latExtPtr = this.fnGetExt(this.pluginPtr, latIdStr) >>> 0;
     this.free(latIdStr);
     if (latExtPtr) {
-      const getLatFn = this.table.get(
-        new DataView(this.memory.buffer).getUint32(latExtPtr + 0, true),
-      ) as (p: number) => number;
-      this.latencySamples = getLatFn(this.pluginPtr) >>> 0;
+      const getLatIdx = new DataView(this.memory.buffer).getUint32(latExtPtr + 0, true);
+      if (getLatIdx) {
+        this.fnGetLatency = this.table.get(getLatIdx) as (p: number) => number;
+        this.latencySamples = this.fnGetLatency(this.pluginPtr) >>> 0;
+      }
     }
 
     const tailIdStr = writeCStr(this.memory, this.alloc, 'clap.tail');
     const tailExtPtr = this.fnGetExt(this.pluginPtr, tailIdStr) >>> 0;
     this.free(tailIdStr);
     if (tailExtPtr) {
-      const getTailFn = this.table.get(
-        new DataView(this.memory.buffer).getUint32(tailExtPtr + 0, true),
-      ) as ((p: number) => number) | undefined;
-      if (getTailFn) {
-        this.tailSamples = getTailFn(this.pluginPtr) >>> 0;
+      const getTailIdx = new DataView(this.memory.buffer).getUint32(tailExtPtr + 0, true);
+      if (getTailIdx) {
+        const getTailFn = this.table.get(getTailIdx) as ((p: number) => number) | undefined;
+        if (getTailFn) {
+          this.fnGetTail = getTailFn;
+          this.tailSamples = getTailFn(this.pluginPtr) >>> 0;
+        }
       }
     }
 
@@ -761,8 +779,8 @@ export class ClapOfflineInstance {
     const inAudioBufPtr = allocZeroed(this.memory, this.alloc, 48);
     const outAudioBufPtr = allocZeroed(this.memory, this.alloc, 24);
     this.eventsPoolPtr = allocZeroed(this.memory, this.alloc, MAX_CLAP_EVENTS * 48);
-    const inEventsPtr = allocZeroed(this.memory, this.alloc, 12);
-    const outEventsPtr = allocZeroed(this.memory, this.alloc, 8);
+    this.inEventsPtr = allocZeroed(this.memory, this.alloc, 12);
+    this.outEventsPtr = allocZeroed(this.memory, this.alloc, 8);
     this.transportPtr = allocZeroed(this.memory, this.alloc, 104);
     this.processPtr = allocZeroed(this.memory, this.alloc, 40);
     this.valBufPtr = allocZeroed(this.memory, this.alloc, 8);
@@ -770,7 +788,7 @@ export class ClapOfflineInstance {
     const trampInst = new WebAssembly.Instance(getEventsTrampolineModule(), {
       env: {
         s: () => this.activeEventCount,
-        g: (_listPtr: number, index: number) => this.eventsPoolPtr + (index >>> 0) * 48,
+        g: (_listPtr: number, index: number) => this.eventsPoolPtr + this.evOrder[index >>> 0] * 48,
         p: () => 0,
       },
     });
@@ -794,11 +812,11 @@ export class ClapOfflineInstance {
     dvSetup.setUint32(inAudioBufPtr + 24 + 8, 2, true);
     dvSetup.setUint32(outAudioBufPtr + 0, outChanPtrs, true);
     dvSetup.setUint32(outAudioBufPtr + 8, 2, true);
-    dvSetup.setUint32(inEventsPtr + 0, 0, true);
-    dvSetup.setUint32(inEventsPtr + 4, baseTableIdx, true);
-    dvSetup.setUint32(inEventsPtr + 8, baseTableIdx + 1, true);
-    dvSetup.setUint32(outEventsPtr + 0, 0, true);
-    dvSetup.setUint32(outEventsPtr + 4, baseTableIdx + 2, true);
+    dvSetup.setUint32(this.inEventsPtr + 0, 0, true);
+    dvSetup.setUint32(this.inEventsPtr + 4, baseTableIdx, true);
+    dvSetup.setUint32(this.inEventsPtr + 8, baseTableIdx + 1, true);
+    dvSetup.setUint32(this.outEventsPtr + 0, 0, true);
+    dvSetup.setUint32(this.outEventsPtr + 4, baseTableIdx + 2, true);
     dvSetup.setUint32(this.transportPtr + 0, 104, true);
     dvSetup.setUint32(this.transportPtr + 4, 0, true);
     dvSetup.setUint16(this.transportPtr + 8, 0, true);
@@ -809,8 +827,8 @@ export class ClapOfflineInstance {
     dvSetup.setUint32(this.processPtr + 20, outAudioBufPtr, true);
     dvSetup.setUint32(this.processPtr + 24, 1, true);
     dvSetup.setUint32(this.processPtr + 28, 1, true);
-    dvSetup.setUint32(this.processPtr + 32, inEventsPtr, true);
-    dvSetup.setUint32(this.processPtr + 36, outEventsPtr, true);
+    dvSetup.setUint32(this.processPtr + 32, this.inEventsPtr, true);
+    dvSetup.setUint32(this.processPtr + 36, this.outEventsPtr, true);
 
     this.refreshViews();
   }
@@ -896,7 +914,19 @@ export class ClapOfflineInstance {
         }
       }
     }
+    if (ok) {
+      this.refreshLatencyAndTail();
+    }
     return ok;
+  }
+
+  public refreshLatencyAndTail(): void {
+    if (this.fnGetLatency) {
+      this.latencySamples = this.fnGetLatency(this.pluginPtr) >>> 0;
+    }
+    if (this.fnGetTail) {
+      this.tailSamples = this.fnGetTail(this.pluginPtr) >>> 0;
+    }
   }
 
   public scheduleNote(
