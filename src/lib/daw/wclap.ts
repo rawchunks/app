@@ -176,6 +176,7 @@ export interface PluginTelemetrySnapshot {
   outPeak: number;
   grDb: number;
   bypassed: boolean;
+  cpuPct?: number;
   params?: Record<string, number>;
   detectedHz?: number;
   cents?: number;
@@ -305,6 +306,7 @@ interface ExtendedDspHostBridge {
     ) => Promise<void>,
   ) => void;
   sendExternalNote?: (trackId: string, deviceId: string, event: ClapNoteEventPayload) => void;
+  detachExternalPlugin?: (trackId: string, deviceId: string) => void;
   saveExternalState?: (trackId: string, deviceId: string) => Promise<string | null>;
   loadExternalState?: (
     trackId: string,
@@ -1370,14 +1372,14 @@ export function migrateRetiredDevice(dev: Device): Device {
   switch (dev.pluginId) {
     case 'space.rawchunks.tape': {
       const drive = clampMigrated(readMigratedNum(p, ['0', 'drive'], 0.35), 0, 1);
-      const bias = clampMigrated(readMigratedNum(p, ['1', 'bias'], 0.15), -0.5, 0.5);
+      const bias = clampMigrated(readMigratedNum(p, ['1', 'bias'], 0.15), -1, 1);
       const rawTone = readMigratedNum(p, ['2', 'tone', 'toneHz'], 11500);
       const tone =
         rawTone <= 1
           ? clampMigrated(rawTone, 0, 1)
           : clampMigrated((rawTone - 1200) / 16800, 0, 1);
-      const bump = clampMigrated(readMigratedNum(p, ['3', 'bump', 'headBump'], 0.5), 0, 1);
-      const flutter = clampMigrated(readMigratedNum(p, ['6', 'flutter', 'wowFlutter'], 0.25), 0, 1);
+      const bump = clampMigrated(readMigratedNum(p, ['bump', 'headBump'], 0.5), 0, 1);
+      const flutter = clampMigrated(readMigratedNum(p, ['3', 'flutter', 'wowFlutter'], 0.25), 0, 1);
       const wet = clampMigrated(readMigratedNum(p, ['4', 'mix', 'wet'], 1), 0, 1);
       const outputDb = clampMigrated(readMigratedNum(p, ['5', 'output', 'outputDb'], 0), -18, 12);
       return {
@@ -1401,7 +1403,7 @@ export function migrateRetiredDevice(dev: Device): Device {
     case 'space.rawchunks.fold': {
       const folds = clampMigrated(readMigratedNum(p, ['0', 'folds', 'drive'], 2.2), 1, 6);
       const drive = clampMigrated((folds - 1) / 5, 0, 1);
-      const bias = clampMigrated(readMigratedNum(p, ['1', 'symmetry', 'bias'], 0), -0.5, 0.5);
+      const bias = clampMigrated(readMigratedNum(p, ['1', 'symmetry', 'bias'], 0), -1, 1);
       const subBlend = clampMigrated(readMigratedNum(p, ['2', 'sub', 'subBlend'], 0), 0, 1);
       const tiltDb = clampMigrated(readMigratedNum(p, ['3', 'tilt', 'tiltDb'], 0), -9, 9);
       const tone = clampMigrated(0.5 + tiltDb / 18, 0, 1);
@@ -1508,6 +1510,7 @@ export function migrateRetiredDevice(dev: Device): Device {
           '9': mix,
           '10': 1,
           '11': ceiling,
+          '15': 1,
         },
       };
     }
@@ -1547,12 +1550,19 @@ export function migrateRetiredTrackDevices<
       clipsChanged = true;
       return { ...c, devices: cRes.devices };
     });
-    if (!devRes.changed && !clipsChanged) return t;
+    const frozenRes =
+      t.frozen && Array.isArray(t.frozen.devices) && t.frozen.devices.length > 0
+        ? migrateRetiredDevices(t.frozen.devices)
+        : { devices: [], changed: false };
+    if (!devRes.changed && !clipsChanged && !frozenRes.changed) return t;
     changed = true;
     return {
       ...t,
       ...(devRes.changed ? { devices: devRes.devices } : {}),
       ...(clipsChanged ? { clips: nextClips } : {}),
+      ...(frozenRes.changed && t.frozen
+        ? { frozen: { ...t.frozen, devices: frozenRes.devices } }
+        : {}),
     };
   });
 
@@ -2095,6 +2105,7 @@ export class WclapHost {
           outPeak: m.outPeak,
           grDb,
           bypassed: m.bypassed,
+          ...(typeof m.cpuPct === 'number' && Number.isFinite(m.cpuPct) ? { cpuPct: m.cpuPct } : {}),
           ...(hasTelemetryParams ? { params: telemetryParams } : {}),
           ...(m.detectedHz !== undefined ? { detectedHz: m.detectedHz } : {}),
           ...(m.cents !== undefined ? { cents: m.cents } : {}),
@@ -2320,7 +2331,7 @@ export class WclapHost {
 
     const latencySamples =
       ack.latencySamples ?? probe?.latencySamples ?? manifest.latencySamples ?? 0;
-    const tailSamples = probe?.tailSamples ?? manifest.tailSamples ?? 0;
+    const tailSamples = ack.tailSamples ?? probe?.tailSamples ?? manifest.tailSamples ?? 0;
     const sidechain =
       probe?.sidechain ?? resolvedCapabilities.sidechain ?? manifest.sidechain ?? false;
 
@@ -2830,7 +2841,8 @@ export class WclapHost {
     );
   }
 
-  destroy(instanceId: string): void {
+  destroy(instanceId: string, opts?: { skipHostRemove?: boolean }): void {
+    const inst = this.instances.get(instanceId);
     this.instanceGenerations.set(instanceId, (this.instanceGenerations.get(instanceId) ?? 0) + 1);
     const pendingTimer = this.pendingUnmounts.get(instanceId);
     if (pendingTimer) {
@@ -2846,14 +2858,18 @@ export class WclapHost {
     this.pendingInstantiations.delete(instanceId);
     this.telemetryListeners.delete(instanceId);
     this.hostManagedIds.delete(instanceId);
+    if (inst && !opts?.skipHostRemove) {
+      const bridge = dspHost as unknown as ExtendedDspHostBridge;
+      bridge.detachExternalPlugin?.(inst.trackId, inst.slotId);
+    }
   }
 
-  destroyTrack(trackId: string): void {
+  destroyTrack(trackId: string, opts?: { skipHostRemove?: boolean }): void {
     this.pendingTrackMounts.delete(trackId);
     this.pendingTrackNotes.delete(trackId);
     for (const [id, inst] of [...this.instances.entries()]) {
       if (inst.trackId === trackId) {
-        this.destroy(id);
+        this.destroy(id, opts);
       }
     }
   }
@@ -3156,7 +3172,7 @@ export class WclapHost {
     }
   }
 
-  destroyAll(): void {
+  destroyAll(opts?: { skipHostRemove?: boolean }): void {
     this.pendingTrackMounts.clear();
     this.pendingTrackNotes.clear();
     const allIds = new Set<string>([
@@ -3164,7 +3180,7 @@ export class WclapHost {
       ...this.pendingInstantiations.keys(),
     ]);
     for (const id of allIds) {
-      this.destroy(id);
+      this.destroy(id, opts);
     }
   }
 }

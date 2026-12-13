@@ -382,6 +382,7 @@ function renderPluginVisualizer(
       : rawIn > 1
         ? Math.min(1, rawIn / 10)
         : Math.max(0, rawIn);
+    const profileLite = readParam(p, ['1', 'profile'], 0) >= 0.5;
     const modelIdx = hasExtendedLayout ? Math.max(0, Math.min(3, Math.round(readParam(p, ['2', 'model'], 1)))) : 1;
     const bass = hasExtendedLayout
       ? Math.max(-1, Math.min(1, readParam(p, ['3', 'bass'], 0) / 12))
@@ -396,6 +397,8 @@ function renderPluginVisualizer(
       0,
       Math.min(4, Math.round(readParam(p, hasExtendedLayout ? ['6', 'cab', 'cabinet'] : ['4', 'cab', 'cabinet'], 0))),
     );
+    const gateDb = Math.max(-80, Math.min(-20, readParam(p, ['7', 'gate'], -65)));
+    const sag = Math.max(0, Math.min(1, readParam(p, ['9', 'sag'], 0)));
     const cabLabel = CAB_LABELS[cabIdx];
     const modelLabel = AMP_MODELS[modelIdx];
 
@@ -406,12 +409,26 @@ function renderPluginVisualizer(
     for (let px = 4; px <= plotW - 4; px++) {
       const t = (px - 4) / Math.max(1, plotW - 8);
       const x = t * 2 - 1;
-      const asym = Math.tanh((x + 0.14 * drive) * tubeGain) - Math.tanh(0.14 * drive * tubeGain) * 0.35;
-      const cy = h * 0.52 - Math.max(-1, Math.min(1, asym)) * (h * 0.32);
+      const rawAsym = Math.tanh((x + 0.14 * drive) * tubeGain) - Math.tanh(0.14 * drive * tubeGain) * 0.35;
+      // 0.4.1 Power-amp Sag softens peaks symmetrically with slight droop compression
+      const sagged = rawAsym * (1 - sag * 0.3 * Math.min(1, Math.abs(rawAsym)));
+      const cy = h * 0.52 - Math.max(-1, Math.min(1, sagged)) * (h * 0.32);
       if (px === 4) ctx.moveTo(px, cy);
       else ctx.lineTo(px, cy);
     }
     ctx.stroke();
+
+    // Subtle Gate threshold indicator line (param 7: -80..-20 dB)
+    const gateNorm = (gateDb + 80) / 60;
+    const gateY = Math.max(20, Math.min(h - 14, h - 14 - gateNorm * (h - 36)));
+    ctx.strokeStyle = colorAlpha(pal.secondary, 0.42);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(4, gateY);
+    ctx.lineTo(plotW - 4, gateY);
+    ctx.stroke();
+    ctx.setLineDash([]);
 
     const evalCabDb = (normX: number): number => {
       if (cabIdx === 3) return 0;
@@ -471,22 +488,29 @@ function renderPluginVisualizer(
 
     ctx.fillStyle = pal.amber;
     ctx.font = '600 10px monospace';
-    drawClampedText(ctx, `AMP · ${modelLabel} · ${cabLabel}`, 6, 13, maxHeaderW);
+    drawClampedText(
+      ctx,
+      `AMP · ${modelLabel} · ${cabLabel}${profileLite ? ' · LITE' : ''}${sag > 0.01 ? ` · SAG ${Math.round(sag * 100)}%` : ''}`,
+      6,
+      13,
+      maxHeaderW,
+    );
 
     if (plotW >= 150) {
       ctx.fillStyle = pal.inkSec;
       ctx.font = '600 9px monospace';
       drawClampedText(
         ctx,
-        `B:${Math.round((bass + 1) * 5)} M:${Math.round((mid + 1) * 5)} T:${Math.round((treble + 1) * 5)}`,
+        `B:${Math.round((bass + 1) * 5)} M:${Math.round((mid + 1) * 5)} T:${Math.round((treble + 1) * 5)} · GT:${Math.round(gateDb)}dB · ${profileLite ? 'LITE' : 'FULL'}`,
         6,
         h - 3,
         maxHeaderW,
       );
     }
   } else if (state.uiKind === 'denoise') {
-    const reduction = Math.max(0, Math.min(1, readParam(p, ['0', 'reduction'], 0.55)));
-    const voiceFocus = Math.max(0, Math.min(1, readParam(p, ['1', 'voiceFocus', 'focus'], 0.65)));
+    const reduction = Math.max(0, Math.min(1, readParam(p, ['0', 'reduction'], 0.65)));
+    const voiceFocus = Math.max(0, Math.min(1, readParam(p, ['1', 'voiceFocus', 'focus'], 0.5)));
+    const breath = Math.max(0, Math.min(1, readParam(p, ['7', 'breath'], 0)));
     const splitX = Math.round(plotW * 0.54);
 
     const floorY = 20 + reduction * (h - 34);
@@ -506,7 +530,8 @@ function renderPluginVisualizer(
       const nx = (px - 4) / Math.max(1, splitX - 10);
       const speechWindow =
         Math.exp(-Math.pow((nx - 0.45) / (0.24 - voiceFocus * 0.08), 2)) * (0.45 + voiceFocus * 0.55);
-      const atten = (1 - reduction) * 0.45 + speechWindow * 0.55;
+      const breathLift = breath * 0.35 * Math.exp(-Math.pow((nx - 0.78) / 0.16, 2));
+      const atten = (1 - reduction) * 0.45 + speechWindow * 0.55 + breathLift;
       const y = h - 10 - Math.max(0.05, Math.min(1, atten)) * (h - 28);
       ctx.lineTo(px, y);
     }
@@ -521,12 +546,31 @@ function renderPluginVisualizer(
       const nx = (px - 4) / Math.max(1, splitX - 10);
       const speechWindow =
         Math.exp(-Math.pow((nx - 0.45) / (0.24 - voiceFocus * 0.08), 2)) * (0.45 + voiceFocus * 0.55);
-      const atten = (1 - reduction) * 0.45 + speechWindow * 0.55;
+      const breathLift = breath * 0.35 * Math.exp(-Math.pow((nx - 0.78) / 0.16, 2));
+      const atten = (1 - reduction) * 0.45 + speechWindow * 0.55 + breathLift;
       const y = h - 10 - Math.max(0.05, Math.min(1, atten)) * (h - 28);
       if (px === 4) ctx.moveTo(px, y);
       else ctx.lineTo(px, y);
     }
     ctx.stroke();
+
+    if (breath > 0.01) {
+      ctx.strokeStyle = colorAlpha(pal.amber, 0.72);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      const bx0 = Math.round(4 + (splitX - 10) * 0.58);
+      for (let px = bx0; px <= splitX - 6; px++) {
+        const nx = (px - 4) / Math.max(1, splitX - 10);
+        const speechWindow =
+          Math.exp(-Math.pow((nx - 0.45) / (0.24 - voiceFocus * 0.08), 2)) * (0.45 + voiceFocus * 0.55);
+        const breathLift = breath * 0.35 * Math.exp(-Math.pow((nx - 0.78) / 0.16, 2));
+        const atten = (1 - reduction) * 0.45 + speechWindow * 0.55 + breathLift;
+        const y = h - 10 - Math.max(0.05, Math.min(1, atten)) * (h - 28);
+        if (px === bx0) ctx.moveTo(px, y);
+        else ctx.lineTo(px, y);
+      }
+      ctx.stroke();
+    }
 
     const traceW = Math.max(16, plotW - splitX - 4);
     const liveNrDb =
@@ -568,7 +612,7 @@ function renderPluginVisualizer(
     ctx.font = '600 10px monospace';
     drawClampedText(
       ctx,
-      `CLEAN · ${studioMode ? 'STUDIO' : 'STD'} · RED ${Math.round(reduction * 100)}% · REV ${Math.round(dereverb * 100)}% · NR -${liveNrDb.toFixed(1)}dB${deltaActive ? ' · Δ' : ''}`,
+      `CLEAN · ${studioMode ? 'STUDIO' : 'STD'} · RED ${Math.round(reduction * 100)}% · REV ${Math.round(dereverb * 100)}%${breath > 0.01 ? ` · BRTH ${Math.round(breath * 100)}%` : ''} · NR -${liveNrDb.toFixed(1)}dB${deltaActive ? ' · Δ' : ''}`,
       6,
       13,
       maxHeaderW,
@@ -871,7 +915,7 @@ function renderPluginVisualizer(
     const invert = readParam(p, ['2', 'invert', 'polarity'], 0) >= 0.5;
     const autoLock = readParam(p, ['3', 'autoLock'], 0) >= 0.5;
     const corr = Math.max(-1, Math.min(1, readParam(p, ['6', 'correlation'], 1)));
-    const lockedMs = Math.max(0, Math.min(5.33, readParam(p, ['7', 'lockedMs'], delayMs)));
+    const lockedMs = Math.max(-5.33, Math.min(5.33, readParam(p, ['7', 'lockedMs'], delayMs)));
     const activeDelayMs = autoLock ? lockedMs : delayMs;
 
     const cx = plotW * 0.34;
@@ -890,28 +934,42 @@ function renderPluginVisualizer(
     ctx.lineTo(cx + Math.cos(rad) * r, cy + Math.sin(rad) * r);
     ctx.stroke();
 
-    // Right-side correlation meter (-1 .. +1)
+    // Right-side correlation meter (-1 .. +1) and signed lead/lag delay bar (-5.33 .. +5.33 ms)
     const barX = Math.round(plotW * 0.56);
     const barW = Math.max(28, plotW - barX - 8);
-    const barY = cy - 4;
+    const barY = cy - 9;
     const midX = barX + barW * 0.5;
     ctx.fillStyle = colorAlpha(pal.ink, 0.12);
     ctx.fillRect(barX, barY, barW, 8);
     ctx.strokeStyle = colorAlpha(pal.ink, 0.3);
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(midX, barY - 3);
-    ctx.lineTo(midX, barY + 11);
+    ctx.moveTo(midX, barY - 2);
+    ctx.lineTo(midX, barY + 10);
     ctx.stroke();
     const corrPx = (corr * 0.5) * barW;
     ctx.fillStyle = corr >= 0.25 ? pal.primary : corr >= -0.1 ? pal.amber : pal.danger;
     ctx.fillRect(corrPx >= 0 ? midX : midX + corrPx, barY, Math.max(2, Math.abs(corrPx)), 8);
 
+    // Signed lead/lag bar (-5.33 .. +5.33 ms)
+    const delayBarY = cy + 5;
+    ctx.fillStyle = colorAlpha(pal.ink, 0.1);
+    ctx.fillRect(barX, delayBarY, barW, 6);
+    ctx.strokeStyle = colorAlpha(pal.ink, 0.3);
+    ctx.beginPath();
+    ctx.moveTo(midX, delayBarY - 2);
+    ctx.lineTo(midX, delayBarY + 8);
+    ctx.stroke();
+    const delayPx = (activeDelayMs / 5.33) * (barW * 0.5);
+    ctx.fillStyle = activeDelayMs < -0.005 ? pal.secondary : pal.accent;
+    ctx.fillRect(delayPx >= 0 ? midX : midX + delayPx, delayBarY, Math.max(2, Math.abs(delayPx)), 6);
+
+    const delaySign = activeDelayMs > 0.005 && autoLock ? '+' : '';
     ctx.fillStyle = invert ? pal.secondary : autoLock ? pal.accent : pal.primary;
     ctx.font = '600 10px monospace';
     drawClampedText(
       ctx,
-      `PHASE · ${deg.toFixed(0)}° · ${activeDelayMs.toFixed(2)}ms · r=${corr.toFixed(2)}${autoLock ? ' · LOCK' : ''}${invert ? ' · Ø' : ''}`,
+      `PHASE · ${deg.toFixed(0)}° · ${delaySign}${activeDelayMs.toFixed(2)}ms · r=${corr.toFixed(2)}${autoLock ? ' · LOCK' : ''}${invert ? ' · Ø' : ''}`,
       6,
       13,
       maxHeaderW,
@@ -943,15 +1001,19 @@ function renderPluginVisualizer(
     );
   } else if (state.uiKind === 'synth') {
     const engineIdx = Math.max(0, Math.min(4, Math.round(readParam(p, ['0', 'engine'], 0))));
-    const shape = Math.max(0, Math.min(1, readParam(p, ['1', 'shape'], 0.25)));
+    const shape = Math.max(0, Math.min(1, readParam(p, ['1', 'shape'], 0.65)));
     const detune = Math.max(0, Math.min(50, readParam(p, ['3', 'detune'], 8)));
     const filtMode = Math.max(0, Math.min(3, Math.round(readParam(p, ['6', 'filterMode'], 0))));
     const cutoffHz = Math.max(40, Math.min(18000, readParam(p, ['7', 'cutoff'], 4200)));
-    const res = Math.max(0, Math.min(0.95, readParam(p, ['8', 'resonance'], 0.18)));
+    const res = Math.max(0, Math.min(0.95, readParam(p, ['8', 'resonance'], 0.2)));
     const ampAtk = Math.max(0.001, Math.min(4, readParam(p, ['11', 'ampAttack'], 0.008)));
     const ampDec = Math.max(0.005, Math.min(6, readParam(p, ['12', 'ampDecay'], 0.35)));
     const ampSus = Math.max(0, Math.min(1, readParam(p, ['13', 'ampSustain'], 0.72)));
     const ampRel = Math.max(0.005, Math.min(8, readParam(p, ['14', 'ampRelease'], 0.28)));
+    const voiceModeIdx = Math.max(0, Math.min(2, Math.round(readParam(p, ['27', 'voiceMode'], 0))));
+    const noteWave = Math.max(-1, Math.min(5, Math.round(readParam(p, ['28', 'noteWave'], -1))));
+    const noteLpfHz = Math.max(20, Math.min(20000, readParam(p, ['29', 'noteLpf'], 20000)));
+    const noteHpfHz = Math.max(20, Math.min(16000, readParam(p, ['30', 'noteHpf'], 20)));
 
     const splitX = Math.round(plotW * 0.44);
     const midY = Math.round((h + 14) * 0.5);
@@ -1071,19 +1133,32 @@ function renderPluginVisualizer(
     ctx.stroke();
 
     const engNames = ['VA DUAL', 'TZFM', 'WAVETABLE', 'SUPERSAW', 'RHODES FM'] as const;
+    const voiceModeNames = ['POLY', 'MONO', 'LEG'] as const;
+    const noteWaveNames = ['SIN', 'TRI', 'SAW', 'SQR', 'RHO', 'SSW'] as const;
     const cutStr = cutoffHz >= 1000 ? `${(cutoffHz / 1000).toFixed(1)}kHz` : `${Math.round(cutoffHz)}Hz`;
+    const noteBadges: string[] = [];
+    if (noteWave >= 0 && noteWave < noteWaveNames.length) {
+      noteBadges.push(`NW:${noteWaveNames[noteWave]}`);
+    }
+    if (noteLpfHz < 19900) {
+      noteBadges.push(`NLPF:${noteLpfHz >= 1000 ? `${(noteLpfHz / 1000).toFixed(1)}k` : Math.round(noteLpfHz)}`);
+    }
+    if (noteHpfHz > 25) {
+      noteBadges.push(`NHPF:${noteHpfHz >= 1000 ? `${(noteHpfHz / 1000).toFixed(1)}k` : Math.round(noteHpfHz)}`);
+    }
     ctx.fillStyle = pal.primary;
     ctx.font = '600 10px monospace';
     drawClampedText(
       ctx,
-      `SYNTH · ${engNames[engineIdx]} · ${cutStr} · Q ${Math.round(res * 100)}%`,
+      `SYNTH · ${engNames[engineIdx]} · ${voiceModeNames[voiceModeIdx]} · ${cutStr} · Q ${Math.round(res * 100)}%${noteBadges.length > 0 ? ` · ${noteBadges.join(' ')}` : ''}`,
       6,
       13,
       maxHeaderW,
     );
   } else if (state.uiKind === 'mtrans') {
-    const lowXo = Math.max(60, Math.min(800, readParam(p, ['0', 'lowXo'], 200)));
+    const lowXo = Math.max(60, Math.min(800, readParam(p, ['0', 'lowXo'], 220)));
     const highXo = Math.max(1200, Math.min(10000, readParam(p, ['1', 'highXo'], 3200)));
+    const singleBand = readParam(p, ['15', 'bands'], 0) >= 0.5;
     const bands = [
       {
         label: 'LOW',
@@ -1105,10 +1180,6 @@ function renderPluginVisualizer(
     const midY = Math.round(h * 0.56);
     const maxBarH = Math.max(10, Math.min(midY - 18, h - midY - 12));
     const innerW = Math.max(48, plotW - 12);
-    const logMin = Math.log10(40);
-    const logMax = Math.log10(16000);
-    const x1 = 6 + ((Math.log10(lowXo) - logMin) / (logMax - logMin)) * innerW;
-    const x2 = 6 + ((Math.log10(highXo) - logMin) / (logMax - logMin)) * innerW;
 
     ctx.strokeStyle = colorAlpha(pal.ink, 0.22);
     ctx.lineWidth = 1;
@@ -1117,42 +1188,70 @@ function renderPluginVisualizer(
     ctx.lineTo(6 + innerW, midY + 0.5);
     ctx.stroke();
 
-    ctx.strokeStyle = colorAlpha(pal.accent, 0.45);
-    ctx.setLineDash([3, 2]);
-    ctx.beginPath();
-    ctx.moveTo(x1, 18);
-    ctx.lineTo(x1, h - 12);
-    ctx.moveTo(x2, 18);
-    ctx.lineTo(x2, h - 12);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    const zones: Array<[number, number]> = [
-      [6, x1],
-      [x1, x2],
-      [x2, 6 + innerW],
-    ];
-    bands.forEach((b, idx) => {
-      const [z0, z1] = zones[idx];
-      const zw = Math.max(14, z1 - z0);
-      const bw = Math.max(4, Math.min(16, (zw - 10) * 0.44));
-      const cx = (z0 + z1) * 0.5;
+    if (singleBand) {
+      // 0.4.1 1-Band zero-dispersion broadband transient response
+      const b = bands[0];
+      const cx = 6 + innerW * 0.5;
+      const bw = Math.max(10, Math.min(28, innerW * 0.16));
 
       const attH = Math.round(Math.abs(b.att) * maxBarH);
       ctx.fillStyle = b.att >= 0 ? pal.primary : pal.amber;
-      ctx.fillRect(cx - bw - 1.5, b.att >= 0 ? midY - attH : midY, bw, Math.max(2, attH));
+      ctx.fillRect(cx - bw - 3, b.att >= 0 ? midY - attH : midY, bw, Math.max(2, attH));
 
       const susH = Math.round(Math.abs(b.sus) * maxBarH);
       ctx.fillStyle = b.sus >= 0 ? pal.accent : pal.secondary;
-      ctx.fillRect(cx + 1.5, b.sus >= 0 ? midY - susH : midY, bw, Math.max(2, susH));
+      ctx.fillRect(cx + 3, b.sus >= 0 ? midY - susH : midY, bw, Math.max(2, susH));
 
       ctx.save();
       ctx.fillStyle = pal.inkSec;
       ctx.font = '600 9px monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(b.label, cx, h - 2);
+      ctx.fillText('ATK', cx - bw * 0.5 - 3, h - 2);
+      ctx.fillText('SUS', cx + bw * 0.5 + 3, h - 2);
       ctx.restore();
-    });
+    } else {
+      const logMin = Math.log10(40);
+      const logMax = Math.log10(16000);
+      const x1 = 6 + ((Math.log10(lowXo) - logMin) / (logMax - logMin)) * innerW;
+      const x2 = 6 + ((Math.log10(highXo) - logMin) / (logMax - logMin)) * innerW;
+
+      ctx.strokeStyle = colorAlpha(pal.accent, 0.45);
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.moveTo(x1, 18);
+      ctx.lineTo(x1, h - 12);
+      ctx.moveTo(x2, 18);
+      ctx.lineTo(x2, h - 12);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const zones: Array<[number, number]> = [
+        [6, x1],
+        [x1, x2],
+        [x2, 6 + innerW],
+      ];
+      bands.forEach((b, idx) => {
+        const [z0, z1] = zones[idx];
+        const zw = Math.max(14, z1 - z0);
+        const bw = Math.max(4, Math.min(16, (zw - 10) * 0.44));
+        const cx = (z0 + z1) * 0.5;
+
+        const attH = Math.round(Math.abs(b.att) * maxBarH);
+        ctx.fillStyle = b.att >= 0 ? pal.primary : pal.amber;
+        ctx.fillRect(cx - bw - 1.5, b.att >= 0 ? midY - attH : midY, bw, Math.max(2, attH));
+
+        const susH = Math.round(Math.abs(b.sus) * maxBarH);
+        ctx.fillStyle = b.sus >= 0 ? pal.accent : pal.secondary;
+        ctx.fillRect(cx + 1.5, b.sus >= 0 ? midY - susH : midY, bw, Math.max(2, susH));
+
+        ctx.save();
+        ctx.fillStyle = pal.inkSec;
+        ctx.font = '600 9px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(b.label, cx, h - 2);
+        ctx.restore();
+      });
+    }
 
     const hard = Math.max(0, Math.min(1, readParam(p, ['12', 'hard'], 0)));
     const delta = readParam(p, ['13', 'delta'], 0) >= 0.5;
@@ -1161,16 +1260,19 @@ function renderPluginVisualizer(
     ctx.font = '600 10px monospace';
     drawClampedText(
       ctx,
-      `MTRANS · XO ${Math.round(lowXo)}Hz / ${(highXo / 1000).toFixed(1)}kHz · SPD ${Math.round(speed * 100)}%${hard > 0.02 ? ` · HRD ${Math.round(hard * 100)}%` : ''}${delta ? ' · Δ' : ''}`,
+      singleBand
+        ? `MTRANS · 1-BAND · SPD ${Math.round(speed * 100)}%${hard > 0.02 ? ` · HRD ${Math.round(hard * 100)}%` : ''}${delta ? ' · Δ' : ''}`
+        : `MTRANS · XO ${Math.round(lowXo)}Hz / ${(highXo / 1000).toFixed(1)}kHz · SPD ${Math.round(speed * 100)}%${hard > 0.02 ? ` · HRD ${Math.round(hard * 100)}%` : ''}${delta ? ' · Δ' : ''}`,
       6,
       13,
       maxHeaderW,
     );
   } else if (state.uiKind === 'vocoder') {
     const modeIdx = Math.max(0, Math.min(2, Math.round(readParam(p, ['0', 'mode'], 0))));
-    const chordIdx = Math.max(0, Math.min(3, Math.round(readParam(p, ['2', 'chord'], 0))));
+    const chordIdx = Math.max(0, Math.min(3, Math.round(readParam(p, ['2', 'chord'], 1))));
     const formantSt = Math.max(-12, Math.min(12, readParam(p, ['5', 'formant'], 0)));
     const unvoiced = Math.max(0, Math.min(1, readParam(p, ['6', 'unvoiced'], 0.35)));
+    const carrierIdx = Math.max(0, Math.min(2, Math.round(readParam(p, ['14', 'carrier'], 1))));
     const bands = 24;
     const innerW = Math.max(36, plotW - 12);
     const barStep = innerW / bands;
@@ -1210,12 +1312,13 @@ function renderPluginVisualizer(
     }
 
     const modeLabels = ['INT', 'SC MOD', 'SC CAR'] as const;
+    const carrierLabels = ['MIDI', 'CHORD', 'EXT'] as const;
     const chordLabels = ['SAW', '5TH', 'MIN', 'MAJ'] as const;
     ctx.fillStyle = pal.accent;
     ctx.font = '600 10px monospace';
     drawClampedText(
       ctx,
-      `VOCODER · ${modeLabels[modeIdx]} · ${chordLabels[chordIdx]} · FMT ${formantSt >= 0 ? '+' : ''}${formantSt.toFixed(1)}st`,
+      `VOCODER · ${carrierLabels[carrierIdx]} · ${modeLabels[modeIdx]} · ${chordLabels[chordIdx]} · FMT ${formantSt >= 0 ? '+' : ''}${formantSt.toFixed(1)}st`,
       6,
       13,
       maxHeaderW,
