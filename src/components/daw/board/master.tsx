@@ -586,6 +586,24 @@ export const MasterStage: React.FC<MasterStageProps> = ({
                 </button>
               </Tooltip>
               <Tooltip
+                title={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                description="Solo Master output"
+              >
+                <button
+                  type="button"
+                  className={`c1-msr-btn ${masterTrack?.solo ? 's-on' : ''}`}
+                  aria-label={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                  aria-pressed={Boolean(masterTrack?.solo)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleSelectMaster();
+                    updateTrackMixer('master', { solo: !masterTrack?.solo });
+                  }}
+                >
+                  S
+                </button>
+              </Tooltip>
+              <Tooltip
                 title={isMono ? 'Mono Sum Active' : 'Sum to Mono'}
                 description="Sum Master output to mono"
               >
@@ -689,6 +707,24 @@ export const MasterStage: React.FC<MasterStageProps> = ({
                     }}
                   >
                     M
+                  </button>
+                </Tooltip>
+                <Tooltip
+                  title={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                  description="Solo Master output"
+                >
+                  <button
+                    type="button"
+                    className={`c1-msr-btn ${masterTrack?.solo ? 's-on' : ''}`}
+                    aria-label={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                    aria-pressed={Boolean(masterTrack?.solo)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSelectMaster();
+                      updateTrackMixer('master', { solo: !masterTrack?.solo });
+                    }}
+                  >
+                    S
                   </button>
                 </Tooltip>
                 <span className="c1-desktop-only c1-compact-msr-extra">
@@ -895,6 +931,24 @@ export const MasterStage: React.FC<MasterStageProps> = ({
                           M
                         </button>
                       </Tooltip>
+                      <Tooltip
+                        title={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                        description="Solo Master output"
+                      >
+                        <button
+                          type="button"
+                          className={`c1-msr-btn ${masterTrack?.solo ? 's-on' : ''}`}
+                          aria-label={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                          aria-pressed={Boolean(masterTrack?.solo)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelectMaster();
+                            updateTrackMixer('master', { solo: !masterTrack?.solo });
+                          }}
+                        >
+                          S
+                        </button>
+                      </Tooltip>
                     </div>
 
                     <div className="c1-mst-bus-btns">
@@ -1080,6 +1134,23 @@ export const MasterStage: React.FC<MasterStageProps> = ({
                         </button>
                       </Tooltip>
                       <Tooltip
+                        title={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                        description="Solo Master output"
+                      >
+                        <button
+                          type="button"
+                          className={`c1-msr-btn ${masterTrack?.solo ? 's-on' : ''}`}
+                          aria-label={masterTrack?.solo ? 'Unsolo Master' : 'Solo Master'}
+                          aria-pressed={Boolean(masterTrack?.solo)}
+                          onClick={() => {
+                            handleSelectMaster();
+                            updateTrackMixer('master', { solo: !masterTrack?.solo });
+                          }}
+                        >
+                          S
+                        </button>
+                      </Tooltip>
+                      <Tooltip
                         title={isMono ? 'Mono Sum Active' : 'Sum Master to Mono (Σ)'}
                         description="Check mono phase compatibility"
                       >
@@ -1176,7 +1247,7 @@ export const MasterStage: React.FC<MasterStageProps> = ({
                       />
                     </div>
                   )}
-                  {!isAutoExpanded && masterRemixTakes.length === 0 && <TrackMeter trackId="master" stereo />}
+                  {!isAutoExpanded && <TrackMeter trackId="master" stereo />}
                 </>
               )}
 
