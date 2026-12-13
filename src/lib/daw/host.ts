@@ -1743,18 +1743,21 @@ export class DspHost {
   public async ensureMicInputConnected(): Promise<boolean> {
     if (!this.audioCtx || !this.workletNode) return false;
     if (this.micSourceNode && this.micStream) return true;
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      return false;
-    }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-      });
-      this.micStream = stream;
+      let stream = this.micStream;
+      if (!stream || stream.active === false) {
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+          return false;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
+        this.micStream = stream;
+      }
       const src = this.audioCtx.createMediaStreamSource(stream);
       src.connect(this.workletNode);
       this.micSourceNode = src;
@@ -1813,11 +1816,52 @@ export class DspHost {
     }
   }
 
+  private ensureOptInLoggerStarted(): void {
+    if (!audioLogger.getState().active) {
+      void audioLogger.start(this.telemetry.sampleRate);
+    }
+    if (this !== dspHost && !this.loggerActive) {
+      void this.setLoggerActive(true);
+    }
+  }
+
+  private maybeStopOptInLogger(): void {
+    if (
+      this.retrospectiveCaptureArmed ||
+      this.activeRecording ||
+      this.armedTrackIds.size > 0 ||
+      this.authPlaying
+    ) {
+      return;
+    }
+    if (audioLogger.getState().active) {
+      audioLogger.stop();
+    }
+    if (this !== dspHost && this.loggerActive) {
+      void this.setLoggerActive(false);
+    }
+  }
+
+  public setRetrospectiveCaptureArmed(armed: boolean): void {
+    const next = Boolean(armed);
+    this.retrospectiveCaptureArmed = next;
+    if (next) {
+      this.ensureOptInLoggerStarted();
+    } else {
+      this.maybeStopOptInLogger();
+    }
+  }
+
+  public isRetrospectiveCaptureArmed(): boolean {
+    return this.retrospectiveCaptureArmed;
+  }
+
   public setCaptureActive(active: boolean): void {
     this.activeRecording = Boolean(active);
     this.post({ type: this.activeRecording ? 'capture.start' : 'capture.stop' });
     this.post({ type: 'transport.recording', recording: this.activeRecording });
     if (this.activeRecording) {
+      this.ensureOptInLoggerStarted();
       this.cancelIdleSuspend();
       void this.resumeAudio();
       if (this.workletNode) {
@@ -1826,6 +1870,7 @@ export class DspHost {
       if (this.isSabCaptureActive()) this.scheduleUiFlush();
     } else {
       if (this.transport.mode === 'sab') this.drainCaptureRing();
+      this.maybeStopOptInLogger();
       if (!this.loggerActive && this.armedTrackIds.size === 0) {
         this.disconnectMicInput();
       }
@@ -1846,6 +1891,25 @@ export class DspHost {
       if (typeof msg.sampleRate === 'number' && msg.sampleRate > 0) {
         this.telemetry.sampleRate = msg.sampleRate;
       }
+      if (
+        typeof msg.goniometerOffset === 'number' &&
+        Number.isFinite(msg.goniometerOffset) &&
+        msg.goniometerOffset >= 0
+      ) {
+        this.goniometerOffset = Math.floor(msg.goniometerOffset);
+      } else {
+        this.goniometerOffset = GONIO_CORR_OFFSET;
+      }
+      if (
+        typeof msg.scopeOffset === 'number' &&
+        Number.isFinite(msg.scopeOffset) &&
+        msg.scopeOffset >= 0
+      ) {
+        this.scopeOffset = Math.floor(msg.scopeOffset);
+      } else {
+        this.scopeOffset = SCOPE_OFFSET;
+      }
+      this.telemetry.scopeOffset = this.scopeOffset;
       if (typeof msg.pdcSamples === 'number') {
         this.telemetry.pdcSamples = msg.pdcSamples;
         this.telemetry.pdcMs = (msg.pdcSamples / Math.max(8000, this.telemetry.sampleRate)) * 1000;
@@ -2056,10 +2120,29 @@ export class DspHost {
     }
 
     if (msg.type === 'wclap.state.loaded' && typeof msg.reqId === 'string') {
-      const resolver = this.pendingStateLoadResolvers.get(msg.reqId);
-      if (resolver) {
+      if (typeof msg.pdcSamples === 'number' && Number.isFinite(msg.pdcSamples)) {
+        this.telemetry.pdcSamples = Math.max(0, Math.round(msg.pdcSamples));
+        this.telemetry.pdcMs =
+          (this.telemetry.pdcSamples / Math.max(8000, this.telemetry.sampleRate)) * 1000;
+        this.dirtyTelemetry = true;
+        this.scheduleUiFlush();
+      }
+      const entry = this.pendingStateLoadResolvers.get(msg.reqId);
+      if (entry) {
         this.pendingStateLoadResolvers.delete(msg.reqId);
-        resolver(msg.params && typeof msg.params === 'object' ? msg.params : null);
+        const fullKey = `${entry.trackId}:${entry.deviceId}`;
+        if (typeof msg.latencySamples === 'number' && Number.isFinite(msg.latencySamples)) {
+          const lat = Math.max(0, Math.round(msg.latencySamples));
+          const prevLat = this.externalSlotLatencySamples.get(fullKey);
+          this.externalSlotLatencySamples.set(fullKey, lat);
+          if (prevLat !== lat) {
+            this.notifySlotLatencyListeners();
+          }
+        }
+        if (typeof msg.tailSamples === 'number' && Number.isFinite(msg.tailSamples)) {
+          this.externalSlotTailSamples.set(fullKey, Math.max(0, Math.round(msg.tailSamples)));
+        }
+        entry.resolve(msg.params && typeof msg.params === 'object' ? msg.params : null);
       }
       return;
     }
