@@ -1,4 +1,5 @@
 import { colorAlpha, readPluginPalette } from '@/components/daw/theme';
+import { sculptWaveLod } from '@/lib/audio/sculpt';
 import { computeAutoCrossfades, evaluateFadeGain } from '@/lib/daw/clips';
 import { dawEngine } from '@/lib/daw/engine';
 import { createStereoAudioBuffer } from '@/lib/daw/logger';
@@ -18,17 +19,19 @@ import {
 import { applySpectralEdit, type SpectralEditRequest } from '@/lib/daw/spectral';
 import { useDawStore } from '@/lib/daw/store';
 import { stretchAudioBuffer, warpAudioBuffer } from '@/lib/daw/stretch';
-import type {
-  AutomationLane,
-  ClipGainPoint,
-  DAWClip,
-  DAWTrack,
-  FadeCurve,
-  SpectralMode,
-  SpectralTool,
-  StageTool,
-  WarpMarker,
-  WarpMode,
+import {
+  isIdentityWaveSculpt,
+  type AutomationLane,
+  type ClipGainPoint,
+  type DAWClip,
+  type DAWTrack,
+  type FadeCurve,
+  type SpectralMode,
+  type SpectralTool,
+  type StageTool,
+  type WarpMarker,
+  type WarpMode,
+  type WaveSculptState,
 } from '@/lib/daw/types';
 import { opfsStore } from '@/lib/daw/worker/pool';
 
@@ -975,6 +978,20 @@ export function drawClipGainEnvelope(
     ctx.stroke();
   });
   ctx.restore();
+}
+
+export function computeClipWindowFracs(
+  clip: DAWClip,
+  pyrDuration: number,
+): { effOffset: number; startFrac: number; endFrac: number } {
+  const cDur = Math.max(0.01, clip.duration || pyrDuration || 0.01);
+  const pyrDur = Math.max(0.01, pyrDuration > 0 ? pyrDuration : cDur);
+  const clipOff = Math.max(0, clip.offset || 0);
+  const isPreSliced = clipOff > 0.01 && pyrDur < clipOff + cDur - 0.05;
+  const effOffset = isPreSliced ? 0 : clipOff;
+  const startFrac = Math.max(0, Math.min(0.999, effOffset / pyrDur));
+  const endFrac = Math.max(startFrac + 0.0005, Math.min(1, (effOffset + cDur) / pyrDur));
+  return { effOffset, startFrac, endFrac };
 }
 
 export interface MasterCompositeLayer {
