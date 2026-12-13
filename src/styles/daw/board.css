@@ -1604,11 +1604,20 @@
     cursor: pointer;
   }
 
+  .c1-stage-wave-canvas.is-sculpt {
+    cursor: grab;
+  }
+
+  .c1-stage-wave-canvas.is-sculpt:active {
+    cursor: grabbing;
+  }
+
   .c1-stage-wave-canvas.is-split {
     cursor: col-resize;
   }
 
-  .c1-stage-wave-canvas.is-warp {
+  .c1-stage-wave-canvas.is-warp,
+  .c1-stage-wave-canvas.is-slip {
     cursor: ew-resize;
   }
 
@@ -3301,11 +3310,43 @@
     }
   }
 
-  /* Coarse-Pointer Popover Sheets Only (preserve compact 3-band timeline proportions) */
+  /* Coarse-Pointer Touch Targets & Non-Overlapping Hit-Slop (preserves 390×664 3-band geometry) */
   @media (pointer: coarse) {
     .board-mobile-tool-item,
     .board-take-sheet-item {
-      min-height: 38px;
+      min-height: var(--touch-target);
+    }
+
+    .c1-track-strip-left .c1-btn-sm,
+    .c1-track-strip-left .board-add-trigger,
+    .c1-stage-more-btn,
+    .c1-track-lane.is-multi-track .c1-msr-btn {
+      position: relative;
+    }
+
+    .c1-track-strip-left .c1-btn-sm::after,
+    .c1-track-strip-left .board-add-trigger::after {
+      content: '';
+      position: absolute;
+      inset: -10px -2px;
+    }
+
+    .c1-stage-more-btn::after {
+      content: '';
+      position: absolute;
+      inset: -10px -9px;
+    }
+
+    .c1-track-lane.is-multi-track .c1-msr-btn::after {
+      content: '';
+      position: absolute;
+      inset: -13px -1px;
+    }
+
+    .c1-sec-block::after {
+      content: '';
+      position: absolute;
+      inset: -14px 0;
     }
   }
 }

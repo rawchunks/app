@@ -293,7 +293,9 @@ export const LaneStage: React.FC<LaneStageProps> = ({
     : trackItem.activeVersionId || null;
   const isSynthVersionActiveOnStem =
     trackItem.type === 'stem' && Boolean(activeSynthVerId && trackItem.sequencerVoices?.length);
-  const isTrackSculpted = !isIdentityWaveSculpt(trackItem.sculpt);
+  const isTrackSculpted =
+    !isIdentityWaveSculpt(trackItem.sculpt) ||
+    trackItem.clips.some((c) => !isIdentityWaveSculpt(c.sculpt));
   const canDeleteLaneOrTake =
     Boolean(activeLayerTakeId) || !hasOriginal || laneLayerTakes.length > 0;
   const canMergeLane = Boolean(activeLayerTakeId) || !hasOriginal;

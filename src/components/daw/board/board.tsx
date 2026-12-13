@@ -13,6 +13,7 @@ import {
   MoveHorizontal,
   Music2,
   Plus,
+  RotateCcw,
   Scissors,
   SlidersHorizontal,
   Sparkles,
@@ -20,6 +21,7 @@ import {
   TrendingUp,
   Type,
   Volume2,
+  Waves,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -100,6 +102,7 @@ const SPECTRAL_VIEW_MODES: ReadonlyArray<{ id: SpectralMode; label: string; desc
 
 const STAGE_TOOLS: ReadonlyArray<{ id: StageTool; label: string; shortLabel: string; desc: string }> = [
   { id: 'select', label: 'Select', shortLabel: 'SEL', desc: 'Select & drag clips' },
+  { id: 'sculpt', label: 'Sculpt', shortLabel: 'SCP', desc: 'Grab & sculpt waveform peaks directly' },
   { id: 'split', label: 'Split', shortLabel: 'SPL', desc: 'Split clip at cursor' },
   { id: 'warp', label: 'Warp', shortLabel: 'WRP', desc: 'Place & drag warp pins' },
   { id: 'slip', label: 'Slip', shortLabel: 'SLP', desc: 'Slip audio inside clip' },
@@ -199,6 +202,8 @@ export const Board: React.FC<BoardProps> = ({
   const moveClip = useDawStore((s) => s.moveClip);
   const toggleTake = useDawStore((s) => s.toggleTake);
   const toggleTakeLanes = useDawStore((s) => s.toggleTakeLanes);
+  const setSculptMode = useDawStore((s) => s.setSculptMode);
+  const resetTrackSculpt = useDawStore((s) => s.resetTrackSculpt);
 
   const selectTrack = useCallback(
     (trackId: string) => {
@@ -2297,6 +2302,67 @@ export const Board: React.FC<BoardProps> = ({
             ))}
           </div>
 
+          {(() => {
+            const sculptTargetTrack =
+              tracks.find((t) => t.id === (selectedTrackId || 'master')) ?? tracks[0];
+            const hasActiveSculpt = Boolean(
+              sculptTargetTrack &&
+                (!isIdentityWaveSculpt(sculptTargetTrack.sculpt) ||
+                  sculptTargetTrack.clips.some((c) => !isIdentityWaveSculpt(c.sculpt))),
+            );
+            if (stageTool !== 'sculpt' && !hasActiveSculpt) return null;
+            return (
+              <div
+                className="c1-spec-group"
+                role="group"
+                data-guide="board.sculpt-mode"
+                aria-label="Wave sculpt mode"
+              >
+                <Tooltip
+                  title="Granular Peak Sculpt"
+                  description="Grab and shape individual waveform peaks directly"
+                >
+                  <button
+                    type="button"
+                    className={`c1-btn c1-btn-xs ${sculptMode === 'granular' ? 'c1-btn-cyan' : ''}`}
+                    aria-pressed={sculptMode === 'granular'}
+                    onClick={() => setSculptMode('granular')}
+                  >
+                    G
+                  </button>
+                </Tooltip>
+                <Tooltip
+                  title="Smooth Curve Sculpt"
+                  description="Shape macro 4-node gain and timing contour"
+                >
+                  <button
+                    type="button"
+                    className={`c1-btn c1-btn-xs ${sculptMode === 'curve' ? 'c1-btn-cyan' : ''}`}
+                    aria-pressed={sculptMode === 'curve'}
+                    onClick={() => setSculptMode('curve')}
+                  >
+                    C
+                  </button>
+                </Tooltip>
+                {hasActiveSculpt && sculptTargetTrack && (
+                  <Tooltip
+                    title={`Reset ${sculptTargetTrack.name} Wave Sculpt`}
+                    description="Restore sculpted waveform peaks and curve to neutral"
+                  >
+                    <button
+                      type="button"
+                      className="c1-btn c1-btn-xs"
+                      aria-label={`Reset ${sculptTargetTrack.name} wave sculpt`}
+                      onClick={() => resetTrackSculpt(sculptTargetTrack.id)}
+                    >
+                      <RotateCcw size={10} />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            );
+          })()}
+
           <Tooltip
             title={vocalTuneActive ? 'Vocal Tune (ON)' : 'Vocal Tune'}
             description="Toggle formant-preserving scale-locked vocal pitch correction"
@@ -2407,7 +2473,7 @@ export const Board: React.FC<BoardProps> = ({
           <div className="c1-mobile-only c1-stage-tool-wrap">
             <Tooltip
               title="Stage Tools"
-              description="Spectrogram, clip tools (Split, Warp, Slip), and Vocal Tune"
+              description="Spectrogram, clip tools (Sculpt, Split, Warp, Slip), and Vocal Tune"
             >
               <button
                 ref={stageToolBtnRef}
@@ -2556,7 +2622,9 @@ export const Board: React.FC<BoardProps> = ({
                       setIsStageToolMenuOpen(false);
                     }}
                   >
-                    {tool.id === 'split' ? (
+                    {tool.id === 'sculpt' ? (
+                      <Waves size={14} />
+                    ) : tool.id === 'split' ? (
                       <Scissors size={14} />
                     ) : tool.id === 'warp' ? (
                       <SlidersHorizontal size={14} />
@@ -2569,11 +2637,36 @@ export const Board: React.FC<BoardProps> = ({
                     <span className="board-take-sheet-meta">{tool.desc}</span>
                   </button>
                 ))}
+                {allExtractedTakes.length > 0 && (
+                  <>
+                    {allExtractedTakes.map((tk) => (
+                      <button
+                        key={tk.id}
+                        type="button"
+                        role="menuitem"
+                        className={`board-mobile-tool-item ${activeExtractedTake?.id === tk.id ? 'active' : ''}`}
+                        onClick={() => {
+                          setIsStageToolMenuOpen(false);
+                          void playExtractedTake(tk);
+                        }}
+                      >
+                        <Layers size={14} />
+                        <span>
+                          Take: {taskBadgeLabel(tk.task)} #{tk.take_number}
+                        </span>
+                        <span className="board-take-sheet-meta">
+                          {activeExtractedTake?.id === tk.id ? 'Active' : 'Audition'}
+                        </span>
+                      </button>
+                    ))}
+                  </>
+                )}
               </div>
             </Popover>
           </div>
 
-          {allExtractedTakes.length > 0 && !(isMasterFocused && activeExtractedTake) && (
+          {allExtractedTakes.length > 0 &&
+            !(isMasterFocused && activeExtractedTake && allExtractedTakes.length > 2) && (
             <>
               <Tooltip
                 title="Pending Takes"
@@ -2583,11 +2676,12 @@ export const Board: React.FC<BoardProps> = ({
                   ref={vaultBtnRef}
                   type="button"
                   data-guide="board.take-vault"
-                  className="c1-btn c1-btn-xs c1-btn-cyan c1-desktop-only"
+                  className="c1-btn c1-btn-xs c1-btn-cyan"
                   onClick={() => setIsVaultOpen((prev) => !prev)}
                 >
                   <Layers size={10} />
-                  <span>TAKES ({allExtractedTakes.length})</span>
+                  <span className="c1-desktop-only">TAKES ({allExtractedTakes.length})</span>
+                  <span className="c1-mobile-only">T({allExtractedTakes.length})</span>
                 </button>
               </Tooltip>
               <Popover
@@ -2626,14 +2720,45 @@ export const Board: React.FC<BoardProps> = ({
         <div className="c1-track-strip-right">
           <span
             data-guide="board.takes-status"
-            className={`c1-strip-meta ${automationVisible || stageTool === 'warp' ? 'is-amber' : stageTool === 'split' ? 'c1-text-cyan' : ''}`}
+            title={
+              stageTool === 'sculpt'
+                ? sculptMode === 'curve'
+                  ? 'Wave Sculpt (Curve) · Drag 4 nodes · Double-click to reset'
+                  : 'Wave Sculpt · Drag peaks · Alt+drag Smash · Alt+wheel Radius · Double-click Delete'
+                : stageTool === 'split'
+                  ? 'Razor Split · Click clip or press S'
+                  : stageTool === 'warp'
+                    ? 'Warp Pins · Double-click to add · Drag to snap · Right-click to delete'
+                    : stageTool === 'slip'
+                      ? 'Slip Content · Drag clip waveform left or right'
+                      : undefined
+            }
+            className={`c1-strip-meta ${automationVisible || stageTool === 'warp' ? 'is-amber' : stageTool === 'split' || stageTool === 'sculpt' ? 'c1-text-cyan' : ''}`}
           >
-            {stageTool === 'split' ? (
-              'RAZOR SPLIT · CLICK CLIP OR PRESS S'
+            {stageTool === 'sculpt' ? (
+              <span className="c1-desktop-only">
+                <span className="c1-strip-meta-full">
+                  {sculptMode === 'curve' ? 'CURVE · DRAG NODES' : 'SCULPT · DRAG PEAKS'}
+                </span>
+                <span className="c1-strip-meta-short">
+                  {sculptMode === 'curve' ? 'CURVE' : 'SCULPT'}
+                </span>
+              </span>
+            ) : stageTool === 'split' ? (
+              <span className="c1-desktop-only">
+                <span className="c1-strip-meta-full">SPLIT · CLICK OR S</span>
+                <span className="c1-strip-meta-short">SPLIT</span>
+              </span>
             ) : stageTool === 'warp' ? (
-              'WARP PINS · DBL-CLICK ADD · DRAG SNAP · R-CLICK DEL'
+              <span className="c1-desktop-only">
+                <span className="c1-strip-meta-full">WARP · DBL-CLICK PIN</span>
+                <span className="c1-strip-meta-short">WARP</span>
+              </span>
             ) : stageTool === 'slip' ? (
-              'SLIP CONTENT · DRAG CLIP WAVEFORM LEFT OR RIGHT'
+              <span className="c1-desktop-only">
+                <span className="c1-strip-meta-full">SLIP · DRAG AUDIO</span>
+                <span className="c1-strip-meta-short">SLIP</span>
+              </span>
             ) : automationVisible ? (
               `${activeTrackLabel} ${focusedAutoTargetMeta?.shortLabel ?? 'VOL'} AUTO · ${activeAutoNodes} NODES${
                 activeLoop
