@@ -1047,6 +1047,7 @@ export class DspHost {
         }>;
         capabilities?: ClapCapabilities;
         notePorts?: ClapNotePortsMeta;
+        webviewUri?: string;
         mode: string;
       }) => void;
       reject: (err: Error) => void;
@@ -1061,6 +1062,10 @@ export class DspHost {
       resolve: (params: Record<string, number> | null) => void;
     }
   >();
+  private pendingWebviewReceiveResolvers = new Map<string, (ok: boolean) => void>();
+  private pendingWebviewResourceResolvers = new Map<string, (res: WclapWebviewResource) => void>();
+  private wclapWebviewListeners = new Set<(msg: WclapWebviewMessage) => void>();
+  private slotIdToIdentity = new Map<number, { trackId: string; deviceId: string }>();
   private pendingPerfResolvers = new Map<string, (stats: Record<string, number>) => void>();
   private pluginTelemetryListeners = new Set<
     (meters: Record<string, PluginTelemetryMeter>) => void
@@ -1258,6 +1263,11 @@ export class DspHost {
     return this.uploadedClipMeta.has(clipKey);
   }
 
+  public hasTrackPlacement(trackId: string, clipId: string): boolean {
+    const list = this.trackPlacementClipIds.get(trackId);
+    return Boolean(list && list.includes(clipId));
+  }
+
   public get sampleRate(): number {
     return this.audioCtx?.sampleRate || this.telemetry.sampleRate || 48000;
   }
@@ -1357,6 +1367,7 @@ export class DspHost {
     if (existing !== undefined) return existing;
     const slot = this.nextSlotId++;
     this.deviceSlotIds.set(key, slot);
+    this.slotIdToIdentity.set(slot, { trackId, deviceId });
     return slot;
   }
 
@@ -2140,7 +2151,68 @@ export class DspHost {
           params: Array.isArray(msg.params) ? msg.params : undefined,
           capabilities: msg.capabilities && typeof msg.capabilities === 'object' ? msg.capabilities : undefined,
           notePorts: msg.notePorts && typeof msg.notePorts === 'object' ? msg.notePorts : undefined,
+          webviewUri: typeof msg.webviewUri === 'string' && msg.webviewUri.length > 0 ? msg.webviewUri : undefined,
           mode: String(msg.mode || 'clap-c-abi'),
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'wclap.webview.send') {
+      const numericTrackId = typeof msg.trackId === 'number' ? msg.trackId >>> 0 : 0;
+      const slotId = typeof msg.slotId === 'number' ? msg.slotId >>> 0 : 0;
+      const identity = this.slotIdToIdentity.get(slotId);
+      const trackId = identity?.trackId ?? this.numToTrackId.get(numericTrackId) ?? String(numericTrackId);
+      const deviceId = identity?.deviceId ?? '';
+      const rawData = msg.data;
+      let data: ArrayBuffer | null = null;
+      if (rawData instanceof ArrayBuffer) {
+        data = rawData;
+      } else if (ArrayBuffer.isView(rawData)) {
+        const copy = new Uint8Array(rawData.byteLength);
+        copy.set(new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength));
+        data = copy.buffer;
+      }
+      if (data) {
+        const event: WclapWebviewMessage = { trackId, deviceId, numericTrackId, slotId, data };
+        for (const listener of this.wclapWebviewListeners) {
+          try {
+            listener(event);
+          } catch (err) {
+            console.warn('[dsp-host] wclap webview listener error:', err);
+          }
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'wclap.webview.received' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingWebviewReceiveResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingWebviewReceiveResolvers.delete(msg.reqId);
+        resolver(Boolean(msg.ok));
+      }
+      return;
+    }
+
+    if (msg.type === 'wclap.webview.resource.res' && typeof msg.reqId === 'string') {
+      const resolver = this.pendingWebviewResourceResolvers.get(msg.reqId);
+      if (resolver) {
+        this.pendingWebviewResourceResolvers.delete(msg.reqId);
+        const rawData = msg.data;
+        let data: ArrayBuffer | null = null;
+        if (rawData instanceof ArrayBuffer) {
+          data = rawData;
+        } else if (ArrayBuffer.isView(rawData)) {
+          const copy = new Uint8Array(rawData.byteLength);
+          copy.set(new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength));
+          data = copy.buffer;
+        }
+        resolver({
+          ok: Boolean(msg.ok && data),
+          path: typeof msg.path === 'string' ? msg.path : '',
+          mediaType: typeof msg.mediaType === 'string' ? msg.mediaType : '',
+          data,
         });
       }
       return;
