@@ -29,14 +29,6 @@ export const MUSCRIPTOR_CHUNK_FRAMES = 500;
 export const MUSCRIPTOR_CHUNK_HOP = 250;
 const MUSCRIPTOR_PREROLL_SEC = MUSCRIPTOR_PREROLL_SAMPLES / MUSCRIPTOR_SAMPLE_RATE;
 const MUSCRIPTOR_NUM_KEYS = 88;
-
-export const BASIC_PITCH_SAMPLE_RATE = 22050;
-const BASIC_PITCH_FFT_HOP = 256;
-/** Canonical ~2.0 s window length (43844 samples @ 22050 Hz = 1.9884 s, 172 frames). */
-const BASIC_PITCH_WINDOW_SAMPLES = 43844;
-const BASIC_PITCH_OVERLAP_FRAMES = 30;
-const BASIC_PITCH_HOP_FRAMES = 142;
-const BASIC_PITCH_HOP_SAMPLES = BASIC_PITCH_HOP_FRAMES * BASIC_PITCH_FFT_HOP;
 const MIDI_OFFSET = 21;
 
 export type MirExecutionProvider = 'webgpu' | 'webnn' | 'wasm';
@@ -2046,91 +2038,58 @@ export async function handleMirRequest(
         };
       }
 
-      case 'runBasicPitch': {
+      case 'runMuscriptor': {
         const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        const { session, provider, ort } = await ensureSession('basic-pitch', MIR_MODEL_URLS.basicPitch);
-        const mono = msg.mono22050;
-        const inputName = session.inputNames[0];
-        // Full-track overlapping ~2.0 s windows (zero duration cap!)
-        const numWindows = Math.max(1, Math.ceil(mono.length / BASIC_PITCH_HOP_SAMPLES));
-        const totalExpectedFrames = Math.max(1, Math.ceil(mono.length / BASIC_PITCH_FFT_HOP));
-        const frameProbs = new Float32Array(totalExpectedFrames * 88);
-        const onsetProbs = new Float32Array(totalExpectedFrames * 88);
-        const halfOverlap = BASIC_PITCH_OVERLAP_FRAMES >> 1;
-
-        const winBuf = new Float32Array(BASIC_PITCH_WINDOW_SAMPLES);
-        for (let w = 0; w < numWindows; w++) {
-          const sampleStart = w * BASIC_PITCH_HOP_SAMPLES;
-          winBuf.fill(0);
-          const avail = Math.min(BASIC_PITCH_WINDOW_SAMPLES, Math.max(0, mono.length - sampleStart));
-          if (avail > 0) {
-            winBuf.set(mono.subarray(sampleStart, sampleStart + avail), 0);
-          }
-
-          let tensor: import('onnxruntime-web').Tensor | null = null;
-          let outputs: Record<string, import('onnxruntime-web').Tensor> | null = null;
-          try {
-            tensor = new ort.Tensor('float32', winBuf, [1, BASIC_PITCH_WINDOW_SAMPLES, 1]);
-            outputs = await session.run({ [inputName]: tensor });
-
-            let noteTensor: Float32Array | null = null;
-            let onsetTensor: Float32Array | null = null;
-            for (const [key, out] of Object.entries(outputs)) {
-              const dims = out.dims;
-              const lastDim = dims[dims.length - 1];
-              const k = key.toLowerCase();
-              if (lastDim === 88) {
-                const data = await readTensorAsFloat32(out);
-                if (k.includes('onset')) onsetTensor = data;
-                else if (k.includes('note') || k.includes('frame') || !noteTensor) noteTensor = data;
-                else if (!onsetTensor) onsetTensor = data;
-              }
-            }
-            if (!noteTensor) continue;
-            const outFrames = Math.floor(noteTensor.length / 88);
-            const effectiveOnsets = onsetTensor ?? noteTensor;
-            const baseFrame = Math.floor(sampleStart / BASIC_PITCH_FFT_HOP);
-            const trimStart = w === 0 ? 0 : Math.min(halfOverlap, Math.max(0, outFrames - 1));
-            const trimEnd =
-              w === numWindows - 1
-                ? outFrames
-                : Math.min(outFrames, BASIC_PITCH_HOP_FRAMES + halfOverlap);
-
-            for (let f = trimStart; f < trimEnd; f++) {
-              const dstFrame = baseFrame + f;
-              if (dstFrame >= totalExpectedFrames) break;
-              const srcOff = f * 88;
-              const dstOff = dstFrame * 88;
-              for (let p = 0; p < 88; p++) {
-                frameProbs[dstOff + p] = Math.max(frameProbs[dstOff + p], noteTensor[srcOff + p]);
-                onsetProbs[dstOff + p] = Math.max(onsetProbs[dstOff + p], effectiveOnsets[srcOff + p]);
-              }
-            }
-          } finally {
-            disposeTensor(tensor);
-            if (outputs) {
-              for (const out of Object.values(outputs)) {
-                disposeTensor(out);
-              }
-            }
-          }
+        const { session, provider, ort } = await ensureSession(
+          'muscriptor',
+          MIR_MODEL_URLS.muscriptor,
+          16_000,
+          MUSCRIPTOR_SHA256,
+        );
+        const mono = msg.mono24000;
+        if (mono.length === 0) {
+          const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          return {
+            response: {
+              id: msg.id,
+              ok: true,
+              kind: 'runMuscriptor',
+              notes: [],
+              provider,
+              totalFrames: 0,
+              windowsProcessed: 0,
+              durationMs: Math.max(0, Number((t1 - t0).toFixed(2))),
+            },
+            transfer: [],
+          };
         }
 
-        const notes = decodePolyphonicPosteriors(frameProbs, onsetProbs, totalExpectedFrames, msg.bpm, {
+        const paddedMono = new Float32Array(MUSCRIPTOR_PREROLL_SAMPLES + mono.length);
+        paddedMono.set(mono, MUSCRIPTOR_PREROLL_SAMPLES);
+        const mel = computeMuscriptorLogMel(paddedMono, MUSCRIPTOR_SAMPLE_RATE, MUSCRIPTOR_N_MELS);
+        const instrumentId = resolveMuscriptorInstrumentId(msg.instrument);
+        const { roll, windowsProcessed } = await inferMuscriptorChunked(session, ort, mel, {
+          instrumentId,
+          windowFrames: MUSCRIPTOR_CHUNK_FRAMES,
+          hopFrames: MUSCRIPTOR_CHUNK_HOP,
+        });
+        const notes = decodeMuscriptorPianoRoll(roll, msg.bpm, {
           onsetThreshold: msg.onsetThreshold,
           frameThreshold: msg.frameThreshold,
-          minNoteFrames: msg.minNoteFrames,
+          offsetThreshold: msg.offsetThreshold,
+          minNoteSec: msg.minNoteSec,
+          prerollSec: MUSCRIPTOR_PREROLL_SEC,
         });
         const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         return {
           response: {
             id: msg.id,
             ok: true,
-            kind: 'runBasicPitch',
+            kind: 'runMuscriptor',
             notes,
             provider,
-            totalFrames: totalExpectedFrames,
-            windowsProcessed: numWindows,
+            totalFrames: mel.frames,
+            windowsProcessed,
             durationMs: Math.max(0, Number((t1 - t0).toFixed(2))),
           },
           transfer: [],
