@@ -3046,6 +3046,17 @@ export class DspHost {
 
   public removeClip(clipKey: string): void {
     this.pendingChunkUploads.delete(clipKey);
+    const sep = clipKey.indexOf(':');
+    if (sep > 0) {
+      const trackId = clipKey.slice(0, sep);
+      const clipId = clipKey.slice(sep + 1);
+      const list = this.trackPlacementClipIds.get(trackId);
+      if (list) {
+        const next = list.filter((id) => id !== clipId);
+        if (next.length > 0) this.trackPlacementClipIds.set(trackId, next);
+        else this.trackPlacementClipIds.delete(trackId);
+      }
+    }
     const meta = this.uploadedClipMeta.get(clipKey);
     if (!meta) return;
     this.post({ type: 'clip.remove', clipId: meta.clipId });
