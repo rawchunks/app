@@ -3948,6 +3948,79 @@ export class DspHost {
     };
   }
 
+  public subscribeWclapWebview(
+    listener: (msg: WclapWebviewMessage) => void,
+  ): () => void {
+    this.wclapWebviewListeners.add(listener);
+    return () => {
+      this.wclapWebviewListeners.delete(listener);
+    };
+  }
+
+  public sendWclapWebviewReceive(
+    trackId: string,
+    deviceId: string,
+    data: ArrayBuffer | Uint8Array,
+  ): Promise<boolean> {
+    if (!this.workletNode) return Promise.resolve(false);
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    const reqId = `wwv-recv-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingWebviewReceiveResolvers.delete(reqId);
+        resolve(false);
+      }, 1500);
+      this.pendingWebviewReceiveResolvers.set(reqId, (ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      });
+      this.post(
+        {
+          type: 'wclap.webview.receive',
+          reqId,
+          trackId: numId,
+          slotId,
+          data: copy.buffer,
+        },
+        [copy.buffer],
+      );
+    });
+  }
+
+  public requestWclapWebviewResource(
+    trackId: string,
+    deviceId: string,
+    path: string,
+  ): Promise<WclapWebviewResource> {
+    if (!this.workletNode || !path) {
+      return Promise.resolve({ ok: false, path: path || '', mediaType: '', data: null });
+    }
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    const reqId = `wwv-res-${++this.reqCounter}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingWebviewResourceResolvers.delete(reqId);
+        resolve({ ok: false, path, mediaType: '', data: null });
+      }, 1500);
+      this.pendingWebviewResourceResolvers.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.post({
+        type: 'wclap.webview.resource',
+        reqId,
+        trackId: numId,
+        slotId,
+        path,
+      });
+    });
+  }
+
   public setExternalParam(trackId: string, deviceId: string, paramId: number, value: number): void {
     const numId = this.getNumericTrackId(trackId);
     const slotId = this.getDeviceSlotId(trackId, deviceId);
