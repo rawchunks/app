@@ -104,6 +104,232 @@ export function resolveMuscriptorInstrumentId(instrument?: string | null): numbe
   return MUSCRIPTOR_INSTRUMENT_IDS[key] ?? 0;
 }
 
+const melFilterbankCache = new Map<string, Filterbank>();
+let fftBitRev2048: Uint16Array | null = null;
+let fftHann2048: Float32Array | null = null;
+let fftCosTables2048: Float64Array[] | null = null;
+let fftSinTables2048: Float64Array[] | null = null;
+
+function ensureFftTables2048(): void {
+  if (fftBitRev2048 && fftHann2048 && fftCosTables2048 && fftSinTables2048) return;
+  const n = MUSCRIPTOR_N_FFT;
+  const bits = 11; // 2^11 = 2048
+  const bitRev = new Uint16Array(n);
+  for (let i = 0; i < n; i++) {
+    let x = i;
+    let r = 0;
+    for (let b = 0; b < bits; b++) {
+      r = (r << 1) | (x & 1);
+      x >>= 1;
+    }
+    bitRev[i] = r;
+  }
+  const hann = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1));
+  }
+  const cosTables: Float64Array[] = [];
+  const sinTables: Float64Array[] = [];
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const cosT = new Float64Array(half);
+    const sinT = new Float64Array(half);
+    const step = (-2 * Math.PI) / len;
+    for (let j = 0; j < half; j++) {
+      cosT[j] = Math.cos(step * j);
+      sinT[j] = Math.sin(step * j);
+    }
+    cosTables.push(cosT);
+    sinTables.push(sinT);
+  }
+  fftBitRev2048 = bitRev;
+  fftHann2048 = hann;
+  fftCosTables2048 = cosTables;
+  fftSinTables2048 = sinTables;
+}
+
+function computeRfftPower2048(
+  padded: Float32Array,
+  frameStart: number,
+  re: Float64Array,
+  im: Float64Array,
+  mag2: Float32Array,
+): void {
+  ensureFftTables2048();
+  const n = MUSCRIPTOR_N_FFT;
+  const bitRev = fftBitRev2048!;
+  const hann = fftHann2048!;
+  const cosTables = fftCosTables2048!;
+  const sinTables = fftSinTables2048!;
+
+  for (let i = 0; i < n; i++) {
+    re[bitRev[i]] = padded[frameStart + i] * hann[i];
+    im[bitRev[i]] = 0;
+  }
+
+  for (let stage = 0, len = 2; len <= n; stage++, len <<= 1) {
+    const half = len >> 1;
+    const cosT = cosTables[stage];
+    const sinT = sinTables[stage];
+    for (let i = 0; i < n; i += len) {
+      for (let j = 0; j < half; j++) {
+        const uIdx = i + j;
+        const vIdx = uIdx + half;
+        const c = cosT[j];
+        const s = sinT[j];
+        const vr = re[vIdx];
+        const vi = im[vIdx];
+        const tr = vr * c - vi * s;
+        const ti = vr * s + vi * c;
+        const ur = re[uIdx];
+        const ui = im[uIdx];
+        re[uIdx] = ur + tr;
+        im[uIdx] = ui + ti;
+        re[vIdx] = ur - tr;
+        im[vIdx] = ui - ti;
+      }
+    }
+  }
+
+  const bins = (n >> 1) + 1;
+  for (let k = 0; k < bins; k++) {
+    const rk = re[k];
+    const ik = im[k];
+    mag2[k] = rk * rk + ik * ik;
+  }
+}
+
+function getMuscriptorMelFilterbank(
+  sr = MUSCRIPTOR_SAMPLE_RATE,
+  nFft = MUSCRIPTOR_N_FFT,
+  nMels = MUSCRIPTOR_N_MELS,
+): Filterbank {
+  const key = `${sr}:${nFft}:${nMels}`;
+  const cached = melFilterbankCache.get(key);
+  if (cached) return cached;
+
+  const nBins = (nFft >> 1) + 1;
+  const freqs = new Float64Array(nBins);
+  const binHz = sr / nFft;
+  for (let k = 0; k < nBins; k++) {
+    freqs[k] = k * binHz;
+  }
+
+  const hiHz = Math.min(sr * 0.48, 11_500.0);
+  const loMel = 2595.0 * Math.log10(1.0 + 27.5 / 700.0);
+  const hiMel = 2595.0 * Math.log10(1.0 + hiHz / 700.0);
+  const hz = new Float64Array(nMels + 2);
+  for (let i = 0; i < nMels + 2; i++) {
+    const melPt = loMel + ((hiMel - loMel) * i) / (nMels + 1);
+    hz[i] = 700.0 * (Math.pow(10.0, melPt / 2595.0) - 1.0);
+  }
+
+  const starts = new Int32Array(nMels);
+  const lengths = new Int32Array(nMels);
+  const offsets = new Int32Array(nMels);
+  const flatWeights: number[] = [];
+  const row = new Float64Array(nBins);
+
+  for (let m = 0; m < nMels; m++) {
+    const lo = hz[m];
+    const c = hz[m + 1];
+    const hi = hz[m + 2];
+    const upDen = Math.max(c - lo, 1e-6);
+    const dnDen = Math.max(hi - c, 1e-6);
+    let sum = 0;
+    for (let k = 0; k < nBins; k++) {
+      const f = freqs[k];
+      const w = Math.max(0.0, Math.min((f - lo) / upDen, (hi - f) / dnDen));
+      row[k] = w;
+      sum += w;
+    }
+    if (sum <= 0.0) {
+      let bestK = 0;
+      let bestDist = Infinity;
+      for (let k = 0; k < nBins; k++) {
+        const d = Math.abs(freqs[k] - c);
+        if (d < bestDist) {
+          bestDist = d;
+          bestK = k;
+        }
+      }
+      row[bestK] = 1.0;
+    }
+    const slaney = 2.0 / Math.max(hi - lo, 1e-6);
+    let first = -1;
+    let last = -1;
+    for (let k = 0; k < nBins; k++) {
+      if (row[k] > 0.0) {
+        if (first < 0) first = k;
+        last = k;
+      }
+    }
+    starts[m] = first < 0 ? 0 : first;
+    lengths[m] = first < 0 ? 0 : last - first + 1;
+    offsets[m] = flatWeights.length;
+    if (first >= 0) {
+      for (let k = first; k <= last; k++) {
+        flatWeights.push(Math.fround(row[k] * slaney));
+      }
+    }
+  }
+
+  const fb: Filterbank = {
+    starts,
+    lengths,
+    weights: Float32Array.from(flatWeights),
+    offsets,
+  };
+  melFilterbankCache.set(key, fb);
+  return fb;
+}
+
+/**
+ * Bit-exact centered 288-bin Slaney log-mel spectrogram at 50 Hz (`n_fft=2048, hop=480 @ 24 kHz`),
+ * matching `backend/editing/transcribe.ts` and `backend/worker/retrain/muscriptor.py`.
+ */
+export function computeMuscriptorLogMel(
+  mono: Float32Array,
+  sampleRate = MUSCRIPTOR_SAMPLE_RATE,
+  nMels = MUSCRIPTOR_N_MELS,
+): Spectrogram {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+    throw new Error(`Invalid sample rate for transcription preprocessing: ${sampleRate}`);
+  }
+  const arr =
+    Math.abs(sampleRate - MUSCRIPTOR_SAMPLE_RATE) < 1
+      ? mono
+      : resampleMonoPcm(mono, sampleRate, MUSCRIPTOR_SAMPLE_RATE);
+
+  const halfWin = MUSCRIPTOR_N_FFT >> 1;
+  const padded = new Float32Array(arr.length + MUSCRIPTOR_N_FFT);
+  padded.set(arr, halfWin);
+
+  const frames = Math.floor((padded.length - MUSCRIPTOR_N_FFT) / MUSCRIPTOR_HOP) + 1;
+  const data = new Float32Array(frames * nMels);
+  const fb = getMuscriptorMelFilterbank(MUSCRIPTOR_SAMPLE_RATE, MUSCRIPTOR_N_FFT, nMels);
+  const re = new Float64Array(MUSCRIPTOR_N_FFT);
+  const im = new Float64Array(MUSCRIPTOR_N_FFT);
+  const mag2 = new Float32Array((MUSCRIPTOR_N_FFT >> 1) + 1);
+
+  for (let fi = 0; fi < frames; fi++) {
+    computeRfftPower2048(padded, fi * MUSCRIPTOR_HOP, re, im, mag2);
+    const outBase = fi * nMels;
+    for (let m = 0; m < nMels; m++) {
+      const startBin = fb.starts[m];
+      const len = fb.lengths[m];
+      const wOff = fb.offsets[m];
+      let acc = 0;
+      for (let j = 0; j < len; j++) {
+        acc += mag2[startBin + j] * fb.weights[wOff + j];
+      }
+      data[outBase + m] = Math.log1p(1000.0 * Math.max(acc, 0.0));
+    }
+  }
+
+  return { data, frames, bins: nMels };
+}
+
 function midiToPitchName(midi: number): string {
   const pc = ((midi % 12) + 12) % 12;
   const oct = Math.floor(midi / 12) - 1;
