@@ -330,6 +330,11 @@ export function computeMuscriptorLogMel(
   return { data, frames, bins: nMels };
 }
 
+function sigmoidClamped(x: number): number {
+  const c = x < -40 ? -40 : x > 40 ? 40 : x;
+  return 1 / (1 + Math.exp(-c));
+}
+
 function midiToPitchName(midi: number): string {
   const pc = ((midi % 12) + 12) % 12;
   const oct = Math.floor(midi / 12) - 1;
@@ -375,6 +380,96 @@ async function readTensorAsFloat32(tensor: unknown): Promise<Float32Array<ArrayB
   const out = new Float32Array(new ArrayBuffer(len * 4));
   for (let i = 0; i < len; i++) out[i] = Number(raw[i]) || 0;
   return out;
+}
+
+/**
+ * Decodes `[T, 88]` onset/frame/offset/velocity posteriors into sorted 88-key (MIDI 21..108)
+ * DAW 16th-note `PianoRollNote[]` steps with optional zero-context pre-roll subtraction.
+ */
+export function decodeMuscriptorPianoRoll(
+  roll: Roll,
+  bpm: number,
+  opts?: {
+    frameSec?: number;
+    onsetThreshold?: number;
+    frameThreshold?: number;
+    offsetThreshold?: number;
+    minNoteSec?: number;
+    prerollSec?: number;
+  },
+): PianoRollNote[] {
+  const tLen = roll.frames;
+  if (tLen <= 0) return [];
+  const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 120;
+  const frameSec = opts?.frameSec ?? 1 / MUSCRIPTOR_FPS;
+  const onsetThresh = opts?.onsetThreshold ?? 0.5;
+  const frameThresh = opts?.frameThreshold ?? 0.4;
+  const offsetThresh = opts?.offsetThreshold ?? 0.5;
+  const minNoteSec = opts?.minNoteSec ?? 0;
+  const prerollSec = Math.max(0, opts?.prerollSec ?? 0);
+  const stepsPerSec = (safeBpm / 60) * 4;
+  const stride = MUSCRIPTOR_NUM_KEYS;
+  const notes: PianoRollNote[] = [];
+
+  for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+    const midi = MIDI_OFFSET + k;
+    let t = 0;
+    while (t < tLen) {
+      const onCur = roll.onset[t * stride + k] ?? 0;
+      const isOnset =
+        onCur >= onsetThresh &&
+        (t === 0 || onCur >= (roll.onset[(t - 1) * stride + k] ?? 0)) &&
+        (t === tLen - 1 || onCur > (roll.onset[(t + 1) * stride + k] ?? 0));
+      if (!isOnset) {
+        t++;
+        continue;
+      }
+      const startF = t;
+      const rawVel = roll.velocity[t * stride + k] ?? 0.75;
+      const clampedVel = rawVel < 0 ? 0 : rawVel > 1 ? 1 : rawVel;
+      const midiVel = Math.max(1, Math.min(127, Math.round(clampedVel * 127)));
+      t++;
+      while (t < tLen && (roll.frame[t * stride + k] ?? 0) >= frameThresh) {
+        const offCur = roll.offset[t * stride + k] ?? 0;
+        if (
+          offCur >= offsetThresh &&
+          (t === tLen - 1 || offCur >= (roll.offset[(t + 1) * stride + k] ?? 0))
+        ) {
+          t++;
+          break;
+        }
+        const reOn = roll.onset[t * stride + k] ?? 0;
+        if (
+          reOn >= onsetThresh &&
+          reOn > (roll.onset[(t - 1) * stride + k] ?? 0) &&
+          (t === tLen - 1 || reOn > (roll.onset[(t + 1) * stride + k] ?? 0))
+        ) {
+          break;
+        }
+        t++;
+      }
+      const endF = Math.max(startF + 1, t);
+      const rawStartSec = startF * frameSec - prerollSec;
+      const rawEndSec = endF * frameSec - prerollSec;
+      if (rawEndSec <= 0) continue;
+      const startSec = Math.max(0, rawStartSec);
+      const endSec = Math.max(startSec + frameSec, rawEndSec);
+      const durationSec = endSec - startSec;
+      if (durationSec + 1e-6 >= minNoteSec) {
+        notes.push({
+          id: `ms-${midi}-${notes.length + 1}`,
+          midi,
+          pitch: midiToPitchName(midi),
+          startTime: Number((startSec * stepsPerSec).toFixed(3)),
+          duration: Number(Math.max(0.25, durationSec * stepsPerSec).toFixed(3)),
+          velocity: Number((midiVel / 127).toFixed(3)),
+        });
+      }
+    }
+  }
+
+  notes.sort((a, b) => a.startTime - b.startTime || a.midi - b.midi);
+  return notes;
 }
 
 /**
