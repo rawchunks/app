@@ -18,6 +18,7 @@ import { isBracketOnlyLine } from '@/lib/lyrics/blocks';
 import { getTagDescription } from '@/lib/lyrics/tags';
 import {
   buildDisplayAlignment,
+  computeTagRanges,
   isLyricsAlignmentDirty,
   resolveEffectiveLyricsSculpt,
 } from './align';
@@ -834,52 +835,111 @@ export const Canvas: React.FC<CanvasProps> = ({
           <div className="toolbox-lyrics-sidepanel-footer">
             <div className="lyrics-edit-footer-left">
               {displayAlignment ? (
-                <Tooltip title="Done editing" description="Return to synced playback view and re-sync if changed">
-                  <button
-                    type="button"
-                    className="toolbox-lyrics-mode-btn is-edit-pill active"
-                    onClick={finishEditingLyrics}
-                  >
-                    <Check size={11} />
-                    <span>DONE</span>
-                  </button>
-                </Tooltip>
-              ) : onExtractLyrics && !hasLyricsText ? (
-                <Tooltip title="Extract vocals" description="Transcribe lyrics directly from track vocals">
-                  <button
-                    type="button"
-                    className="toolbox-lyrics-mode-btn is-edit-pill"
-                    disabled={isTranscribingLyrics}
-                    onClick={onExtractLyrics}
-                  >
-                    <Sparkles size={11} />
-                    <span>{isTranscribingLyrics ? 'EXTRACTING...' : 'EXTRACT VOCALS'}</span>
-                  </button>
-                </Tooltip>
-              ) : hasLyricsText ? (
-                <Tooltip title="Sync timeline" description="Align lyrics words to vocal timestamps">
-                  <button
-                    type="button"
-                    className="toolbox-lyrics-mode-btn is-edit-pill"
-                    disabled={isAligningLyrics}
-                    onClick={() => void triggerAlignLyrics(lyrics)}
-                  >
-                    <Check size={11} />
-                    <span>{isAligningLyrics ? 'SYNCING...' : 'SYNC TIMELINE'}</span>
-                  </button>
-                </Tooltip>
+                <>
+                  <Tooltip title="Done editing" description="Return to synced playback view and re-sync if changed">
+                    <button
+                      type="button"
+                      className="toolbox-lyrics-mode-btn is-edit-pill active"
+                      onClick={finishEditingLyrics}
+                    >
+                      <Check size={11} />
+                      <span>DONE</span>
+                    </button>
+                  </Tooltip>
+                  {onExtractLyrics && (
+                    <Tooltip title="Transcribe vocals" description="Re-transcribe lyrics and word timestamps from track vocals">
+                      <button
+                        type="button"
+                        className="toolbox-lyrics-mode-btn is-edit-pill"
+                        disabled={isTranscribingLyrics || isAligningLyrics}
+                        onClick={onExtractLyrics}
+                      >
+                        <Sparkles size={11} />
+                        <span>{isTranscribingLyrics ? 'TRANSCRIBING...' : 'TRANSCRIBE'}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                </>
+              ) : onExtractLyrics || hasLyricsText ? (
+                <>
+                  {onExtractLyrics && (
+                    <Tooltip title="Transcribe vocals" description="Transcribe lyrics and word timestamps directly from track vocals">
+                      <button
+                        type="button"
+                        className="toolbox-lyrics-mode-btn is-edit-pill active"
+                        disabled={isTranscribingLyrics || isAligningLyrics}
+                        onClick={onExtractLyrics}
+                      >
+                        <Sparkles size={11} />
+                        <span>{isTranscribingLyrics ? 'TRANSCRIBING...' : 'TRANSCRIBE'}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                  {hasLyricsText && (
+                    <Tooltip title="Align text" description="Align your edited lyrics text to vocal timestamps">
+                      <button
+                        type="button"
+                        className="toolbox-lyrics-mode-btn is-edit-pill"
+                        disabled={isAligningLyrics || isTranscribingLyrics}
+                        onClick={() => void triggerAlignLyrics(lyrics)}
+                      >
+                        <Check size={11} />
+                        <span>{isAligningLyrics ? 'ALIGNING...' : 'ALIGN TEXT'}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                </>
               ) : (
                 <span className="lyrics-editor-hint">PLAIN TEXT</span>
               )}
               {mode === 'panel' && !isMobile && onOpenCreate && (() => {
                 const probeTime = selection ? (selection.start + selection.end) / 2 : playhead;
-                const matchedScoreSection = songScore?.sections?.find(
-                  (sec) => probeTime >= sec.startSec && probeTime <= sec.endSec,
-                ) ?? songScore?.sections?.[0];
-                const rawPageTag =
-                  activeEditPage.label !== 'ALL' && !activeEditPage.label.startsWith('P')
-                    ? activeEditPage.label
-                    : matchedScoreSection?.label || 'Section';
+                const hasNamedEditPage =
+                  activeEditPage.label !== 'ALL' && !activeEditPage.label.startsWith('P');
+                const pageKey = hasNamedEditPage
+                  ? formatSectionLabel(activeEditPage.label).toLowerCase()
+                  : '';
+                const scoreSections = songScore?.sections ?? [];
+                const pageMatchedScoreSection = hasNamedEditPage
+                  ? scoreSections.find(
+                      (sec) => formatSectionLabel(sec.label).toLowerCase() === pageKey,
+                    ) ??
+                    scoreSections.find((sec) => {
+                      const k = formatSectionLabel(sec.label).toLowerCase();
+                      return k.startsWith(pageKey) || pageKey.startsWith(k);
+                    })
+                  : undefined;
+
+                let pageTagRange: { start: number; end: number } | undefined;
+                if (hasNamedEditPage && !pageMatchedScoreSection && displayAlignment?.lines?.length) {
+                  const tagRanges = computeTagRanges(displayAlignment.lines);
+                  for (const [lineIdx, range] of tagRanges.entries()) {
+                    const line = displayAlignment.lines[lineIdx];
+                    if (!line) continue;
+                    const tagKey = formatSectionLabel(line.text).toLowerCase();
+                    if (
+                      (lineIdx >= activeEditPage.startLine && lineIdx < activeEditPage.endLine) ||
+                      tagKey === pageKey
+                    ) {
+                      pageTagRange = range;
+                      break;
+                    }
+                  }
+                }
+
+                const fallbackScoreSection =
+                  scoreSections.find((sec) => probeTime >= sec.startSec && probeTime <= sec.endSec) ??
+                  scoreSections[0];
+                const resolvedRange = pageMatchedScoreSection
+                  ? { start: pageMatchedScoreSection.startSec, end: pageMatchedScoreSection.endSec }
+                  : pageTagRange
+                    ? pageTagRange
+                    : fallbackScoreSection
+                      ? { start: fallbackScoreSection.startSec, end: fallbackScoreSection.endSec }
+                      : null;
+                const rawPageTag = hasNamedEditPage
+                  ? activeEditPage.label
+                  : fallbackScoreSection?.label || 'Section';
                 const activeSectionLabel = formatSectionLabel(rawPageTag);
                 return (
                   <Tooltip
@@ -891,10 +951,14 @@ export const Canvas: React.FC<CanvasProps> = ({
                       className="toolbox-lyrics-mode-btn is-edit-pill deck-desktop-only"
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (!selection && matchedScoreSection && matchedScoreSection.endSec > matchedScoreSection.startSec) {
+                        if (
+                          resolvedRange &&
+                          resolvedRange.end > resolvedRange.start &&
+                          (hasNamedEditPage || !selection)
+                        ) {
                           setSelection({
-                            start: Number(matchedScoreSection.startSec.toFixed(2)),
-                            end: Number(matchedScoreSection.endSec.toFixed(2)),
+                            start: Number(resolvedRange.start.toFixed(2)),
+                            end: Number(resolvedRange.end.toFixed(2)),
                           });
                         }
                         onOpenCreate();

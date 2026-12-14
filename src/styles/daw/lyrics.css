@@ -531,10 +531,29 @@
     color: var(--accent);
   }
 
+  .lyrics-sync-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
   .lyrics-modal-sync-badge.is-synced {
     background: color-mix(in srgb, var(--primary) 14%, transparent);
     border: 1px solid color-mix(in srgb, var(--primary) 50%, transparent);
     color: var(--primary);
+  }
+
+  .lyrics-modal-sync-badge.is-secondary {
+    background: color-mix(in srgb, var(--text) 5%, transparent);
+    border: 1px solid var(--border-hi);
+    color: var(--ink-dim);
+    cursor: pointer;
+  }
+
+  .lyrics-modal-sync-badge.is-secondary:hover {
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    color: var(--accent);
   }
 
   /* Compact Desktop Lyrics Toolbar & Footer (narrow right deck, e.g. 1024×768 / 1280×720) */
@@ -819,14 +838,29 @@
     }
   }
 
-  /* Comfortable overlay modal controls on coarse pointers without bloating compact 3-band dock */
+  /* >=44px overlay modal controls + non-overlapping hit-slop on compact 3-band dock */
   @media (pointer: coarse) {
     .toolbox-lyrics-sidepanel.is-overlay-mode .toolbox-lyrics-mode-btn,
     .toolbox-lyrics-sidepanel.is-overlay-mode .toolbox-lyrics-tag-btn,
     .toolbox-lyrics-sidepanel.is-overlay-mode .lyrics-pager-btn,
-    .toolbox-lyrics-sidepanel.is-overlay-mode .lyrics-follow-btn {
-      min-height: 36px;
-      min-width: 36px;
+    .toolbox-lyrics-sidepanel.is-overlay-mode .lyrics-follow-btn,
+    .lyrics-modal-sync-badge {
+      min-height: var(--touch-target);
+      min-width: var(--touch-target);
+    }
+
+    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-mode-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-pager-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-btn {
+      position: relative;
+    }
+
+    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-mode-btn::after,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-pager-btn::after,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-btn::after {
+      content: '';
+      position: absolute;
+      inset: -6px -1px;
     }
   }
 }

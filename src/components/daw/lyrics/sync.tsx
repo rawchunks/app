@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, Loader2, RefreshCw } from 'lucide-react';
+import { CheckCircle2, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { Tooltip } from '@/components/ui/tooltip';
 
 export interface LyricsSyncProps {
@@ -30,8 +30,8 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
   const iconSize = pill ? 11 : 12;
 
   if (isTranscribing || isAligning) {
-    const label = isTranscribing ? 'Extracting lyrics...' : 'Syncing lyrics...';
-    const text = isTranscribing ? 'EXTRACTING' : 'SYNCING';
+    const label = isTranscribing ? 'Transcribing lyrics...' : 'Aligning lyrics...';
+    const text = isTranscribing ? 'TRANSCRIBING...' : 'ALIGNING...';
     return (
       <Tooltip title={label}>
         <span
@@ -46,73 +46,104 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
     );
   }
 
-  if (isDirty && hasLyricsText && onAlign) {
+  const renderTranscribeBtn = (primary: boolean) => {
+    if (!onExtract) return null;
     return (
-      <Tooltip title="Re-sync lyrics to timeline">
+      <Tooltip title="Transcribe lyrics and word timestamps from vocals">
         <button
           type="button"
-          className={`${baseClass} is-extract`}
+          className={`${baseClass} ${primary ? 'is-extract' : 'is-secondary'}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onExtract();
+          }}
+          aria-label="Transcribe lyrics"
+        >
+          {primary ? (
+            <span className="deck-sync-dot is-cyan" aria-hidden="true" />
+          ) : (
+            <Sparkles size={iconSize} aria-hidden="true" />
+          )}
+          <span>TRANSCRIBE</span>
+        </button>
+      </Tooltip>
+    );
+  };
+
+  const renderAlignBtn = (primary: boolean) => {
+    if (!hasLyricsText || !onAlign) return null;
+    return (
+      <Tooltip title="Align edited lyrics text to vocal timestamps">
+        <button
+          type="button"
+          className={`${baseClass} ${primary ? 'is-extract' : 'is-secondary'}`}
           onClick={(e) => {
             e.stopPropagation();
             onAlign(lyrics);
           }}
-          aria-label="Re-sync lyrics"
+          aria-label="Align lyrics text"
         >
-          <RefreshCw size={iconSize} />
-          <span>SYNC</span>
+          <RefreshCw size={iconSize} aria-hidden="true" />
+          <span>ALIGN TEXT</span>
         </button>
       </Tooltip>
+    );
+  };
+
+  if (isDirty && hasLyricsText && (onAlign || onExtract)) {
+    return (
+      <span className="lyrics-sync-group">
+        {renderAlignBtn(true)}
+        {renderTranscribeBtn(!onAlign)}
+      </span>
     );
   }
 
   if (hasAlignedLines) {
     return (
-      <Tooltip title="Synced with vocals — click to re-align">
-        {onAlign && hasLyricsText ? (
-          <button
-            type="button"
-            className={`${baseClass} is-synced`}
-            aria-label="Lyrics synced"
-            onClick={(e) => {
-              e.stopPropagation();
-              onAlign(lyrics);
-            }}
-          >
-            <span className="deck-sync-dot" aria-hidden="true" />
-            <span>SYNC</span>
-            {!pill && <CheckCircle2 size={iconSize} />}
-          </button>
-        ) : (
-          <span
-            className={`${baseClass} is-synced`}
-            aria-label="Lyrics synced"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <span className="deck-sync-dot" aria-hidden="true" />
-            <span>SYNC</span>
-          </span>
-        )}
-      </Tooltip>
+      <span className="lyrics-sync-group">
+        <Tooltip title="Synced with vocals — click to re-align">
+          {onAlign && hasLyricsText ? (
+            <button
+              type="button"
+              className={`${baseClass} is-synced`}
+              aria-label="Lyrics synced"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAlign(lyrics);
+              }}
+            >
+              <span className="deck-sync-dot" aria-hidden="true" />
+              <span>SYNC</span>
+              {!pill && <CheckCircle2 size={iconSize} />}
+            </button>
+          ) : (
+            <span
+              className={`${baseClass} is-synced`}
+              aria-label="Lyrics synced"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <span className="deck-sync-dot" aria-hidden="true" />
+              <span>SYNC</span>
+            </span>
+          )}
+        </Tooltip>
+        {renderTranscribeBtn(false)}
+      </span>
+    );
+  }
+
+  if (onExtract) {
+    return (
+      <span className="lyrics-sync-group">
+        {renderTranscribeBtn(true)}
+        {renderAlignBtn(false)}
+      </span>
     );
   }
 
   if (hasLyricsText && onAlign) {
-    return (
-      <Tooltip title="Sync lyrics to audio">
-        <button
-          type="button"
-          className={`${baseClass} is-extract`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onAlign(lyrics);
-          }}
-          aria-label="Sync lyrics"
-        >
-          <RefreshCw size={iconSize} />
-          <span>SYNC</span>
-        </button>
-      </Tooltip>
-    );
+    return renderAlignBtn(true);
   }
 
   if (hasLyricsText) {
@@ -130,22 +161,5 @@ export const LyricsSync: React.FC<LyricsSyncProps> = ({
     );
   }
 
-  if (!onExtract) return null;
-
-  return (
-    <Tooltip title="Transcribe lyrics from vocals">
-      <button
-        type="button"
-        className={`${baseClass} is-extract`}
-        onClick={(e) => {
-          e.stopPropagation();
-          onExtract();
-        }}
-        aria-label="Extract lyrics"
-      >
-        <span className="deck-sync-dot is-cyan" aria-hidden="true" />
-        <span>SYNC</span>
-      </button>
-    </Tooltip>
-  );
+  return null;
 };
