@@ -1846,6 +1846,179 @@ function detectWasmSimd(): boolean {
   }
 }
 
+/**
+ * Runs bounded sliding-window raised-cosine OLA ONNX inference (`win=500, hop=250`) within
+ * the trained 10 s RoPE horizon, enforcing strict `try/finally` `.dispose()` on EVERY tensor.
+ */
+export async function inferMuscriptorChunked(
+  session: OrtSession,
+  ort: OrtModule,
+  mel: Spectrogram,
+  options?: {
+    instrumentId?: number;
+    windowFrames?: number;
+    hopFrames?: number;
+  },
+): Promise<{ roll: Roll; windowsProcessed: number }> {
+  const totalFrames = mel.frames;
+  if (totalFrames <= 0) {
+    return {
+      roll: {
+        onset: new Float32Array(0),
+        frame: new Float32Array(0),
+        offset: new Float32Array(0),
+        velocity: new Float32Array(0),
+        frames: 0,
+      },
+      windowsProcessed: 0,
+    };
+  }
+
+  const win = Math.max(16, Math.floor(options?.windowFrames ?? MUSCRIPTOR_CHUNK_FRAMES));
+  const hop = Math.max(1, Math.min(win - 1, Math.floor(options?.hopFrames ?? MUSCRIPTOR_CHUNK_HOP)));
+  const instId = Math.max(
+    0,
+    Math.min(MUSCRIPTOR_INSTRUMENTS.length - 1, Math.floor(options?.instrumentId ?? 0)),
+  );
+  const inputNames = session.inputNames ?? [];
+  const outputNames = session.outputNames ?? [];
+  const melInputName = inputNames.includes('log_mel') ? 'log_mel' : (inputNames[0] ?? 'log_mel');
+  const instInputName = inputNames.includes('instrument_id')
+    ? 'instrument_id'
+    : (inputNames[1] ?? 'instrument_id');
+
+  const runChunk = async (s0: number, e0: number): Promise<Roll> => {
+    const chunkFrames = e0 - s0;
+    const chunkMel = mel.data.slice(s0 * mel.bins, e0 * mel.bins);
+    const instArr = new BigInt64Array([BigInt(instId)]);
+    let melTensor: import('onnxruntime-web').Tensor | null = null;
+    let instTensor: import('onnxruntime-web').Tensor | null = null;
+    let outputs: Record<string, import('onnxruntime-web').Tensor> | null = null;
+    try {
+      melTensor = new ort.Tensor('float32', chunkMel, [1, chunkFrames, mel.bins]);
+      instTensor = new ort.Tensor('int64', instArr, [1]);
+      outputs = await session.run({
+        [melInputName]: melTensor,
+        [instInputName]: instTensor,
+      });
+
+      const onOut = outputs.onset_logits ?? outputs[outputNames[0] ?? 'onset_logits'];
+      const frOut = outputs.frame_logits ?? outputs[outputNames[1] ?? 'frame_logits'];
+      const offOut = outputs.offset_logits ?? outputs[outputNames[2] ?? 'offset_logits'];
+      const velOut = outputs.velocity_pred ?? outputs[outputNames[3] ?? 'velocity_pred'];
+      if (!onOut || !frOut || !offOut || !velOut) {
+        throw new Error(
+          'MuScriptor ONNX outputs must include onset_logits, frame_logits, offset_logits, velocity_pred',
+        );
+      }
+
+      const expectedLen = chunkFrames * MUSCRIPTOR_NUM_KEYS;
+      const [onRaw, frRaw, offRaw, velRaw] = await Promise.all([
+        readTensorAsFloat32(onOut),
+        readTensorAsFloat32(frOut),
+        readTensorAsFloat32(offOut),
+        readTensorAsFloat32(velOut),
+      ]);
+      if (
+        onRaw.length !== expectedLen ||
+        frRaw.length !== expectedLen ||
+        offRaw.length !== expectedLen ||
+        velRaw.length !== expectedLen
+      ) {
+        throw new Error(
+          `Unexpected MuScriptor ONNX output size: expected ${expectedLen} values per head`,
+        );
+      }
+
+      const onset = new Float32Array(expectedLen);
+      const frame = new Float32Array(expectedLen);
+      const offset = new Float32Array(expectedLen);
+      const velocity = new Float32Array(expectedLen);
+      for (let i = 0; i < expectedLen; i++) {
+        onset[i] = sigmoidClamped(onRaw[i]);
+        frame[i] = sigmoidClamped(frRaw[i]);
+        offset[i] = sigmoidClamped(offRaw[i]);
+        const v = velRaw[i];
+        velocity[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+      return { onset, frame, offset, velocity, frames: chunkFrames };
+    } finally {
+      disposeTensor(melTensor);
+      disposeTensor(instTensor);
+      if (outputs) {
+        for (const out of Object.values(outputs)) {
+          disposeTensor(out);
+        }
+      }
+    }
+  };
+
+  if (totalFrames <= win) {
+    const roll = await runChunk(0, totalFrames);
+    return { roll, windowsProcessed: 1 };
+  }
+
+  const starts: number[] = [];
+  let pos = 0;
+  while (pos + win < totalFrames) {
+    starts.push(pos);
+    pos += hop;
+  }
+  const tailStart = Math.max(0, totalFrames - win);
+  if (starts.length === 0 || starts[starts.length - 1] !== tailStart) {
+    starts.push(tailStart);
+  }
+
+  const totalSize = totalFrames * MUSCRIPTOR_NUM_KEYS;
+  const outOn = new Float32Array(totalSize);
+  const outFr = new Float32Array(totalSize);
+  const outOff = new Float32Array(totalSize);
+  const outVel = new Float32Array(totalSize);
+  let prevEnd = 0;
+
+  for (const s0 of starts) {
+    const e0 = Math.min(totalFrames, s0 + win);
+    const chunk = await runChunk(s0, e0);
+    if (prevEnd === 0) {
+      outOn.set(chunk.onset, s0 * MUSCRIPTOR_NUM_KEYS);
+      outFr.set(chunk.frame, s0 * MUSCRIPTOR_NUM_KEYS);
+      outOff.set(chunk.offset, s0 * MUSCRIPTOR_NUM_KEYS);
+      outVel.set(chunk.velocity, s0 * MUSCRIPTOR_NUM_KEYS);
+      prevEnd = e0;
+      continue;
+    }
+    const ov = prevEnd - s0;
+    if (ov > 0) {
+      for (let fi = 0; fi < ov; fi++) {
+        const alpha = 0.5 * (1 - Math.cos((Math.PI * (fi + 0.5)) / ov));
+        const invA = 1 - alpha;
+        const dstBase = (s0 + fi) * MUSCRIPTOR_NUM_KEYS;
+        const srcBase = fi * MUSCRIPTOR_NUM_KEYS;
+        for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+          outOn[dstBase + k] = invA * outOn[dstBase + k] + alpha * chunk.onset[srcBase + k];
+          outFr[dstBase + k] = invA * outFr[dstBase + k] + alpha * chunk.frame[srcBase + k];
+          outOff[dstBase + k] = invA * outOff[dstBase + k] + alpha * chunk.offset[srcBase + k];
+          outVel[dstBase + k] = invA * outVel[dstBase + k] + alpha * chunk.velocity[srcBase + k];
+        }
+      }
+    }
+    if (e0 > prevEnd) {
+      const srcOff = Math.max(0, ov) * MUSCRIPTOR_NUM_KEYS;
+      const dstOff = prevEnd * MUSCRIPTOR_NUM_KEYS;
+      outOn.set(chunk.onset.subarray(srcOff), dstOff);
+      outFr.set(chunk.frame.subarray(srcOff), dstOff);
+      outOff.set(chunk.offset.subarray(srcOff), dstOff);
+      outVel.set(chunk.velocity.subarray(srcOff), dstOff);
+    }
+    prevEnd = e0;
+  }
+
+  return {
+    roll: { onset: outOn, frame: outFr, offset: outOff, velocity: outVel, frames: totalFrames },
+    windowsProcessed: starts.length,
+  };
+}
+
 export async function handleMirRequest(
   msg: MirWorkerRequest,
 ): Promise<{ response: MirWorkerResponse; transfer: Transferable[] }> {
