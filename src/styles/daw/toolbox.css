@@ -983,7 +983,7 @@
 
   .wb-sculpt-sliders {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     row-gap: clamp(5px, 2.4cqh, 11px);
     column-gap: clamp(8px, 1.4cqw, 12px);
   }
@@ -5820,8 +5820,40 @@
   }
 
   .wb-mask-eq-hdr.is-mobile {
-    gap: 4px;
+    gap: 3px;
     width: 100%;
+  }
+
+  .wb-mask-eq-hdr.is-mobile .wb-btn-xs {
+    padding: 0 5px;
+    flex: 0 0 auto;
+  }
+
+  .wb-eq8-m-p3-row {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .wb-eq8-m-p3-row .wb-mini-select {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .wb-eq8-m-p3-row .wb-btn-xs {
+    flex: 0 0 auto;
+    padding: 0 5px;
+  }
+
+  .wb-dev-jump .wb-dev-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 100%;
   }
 
   .wb-mask-eq-m-select {
@@ -7289,14 +7321,6 @@
       margin-left: 4px;
     }
 
-    .modal-inner-card:has(.strudel-split-workspace) .wb-btn-xs,
-    .modal-inner-card:has(.strudel-split-workspace) .wb-preset-pill,
-    .modal-inner-card:has(.strudel-split-workspace) .wb-mini-select {
-      min-height: 28px;
-      min-width: 0;
-      padding: 2px 7px;
-    }
-
     .modal-inner-card:has(.strudel-split-workspace) .daw-ui-toolbar {
       padding: 4px 6px;
       gap: 4px;
@@ -7423,6 +7447,24 @@
       justify-content: flex-start;
       padding: 0 2px;
       line-height: 14px;
+    }
+
+    .wb-panel-card.is-mobile .wb-m-pill,
+    .wb-panel-card.is-mobile .wb-m-match-pill,
+    .wb-panel-card.is-mobile .wb-btn-xs,
+    .wb-panel-card.is-mobile .wb-preset-pill,
+    .wb-panel-card.is-mobile .wb-chain-page-btn {
+      position: relative;
+    }
+
+    .wb-panel-card.is-mobile .wb-m-pill::after,
+    .wb-panel-card.is-mobile .wb-m-match-pill::after,
+    .wb-panel-card.is-mobile .wb-btn-xs::after,
+    .wb-panel-card.is-mobile .wb-preset-pill::after,
+    .wb-panel-card.is-mobile .wb-chain-page-btn::after {
+      content: '';
+      position: absolute;
+      inset: -6px -1px;
     }
   }
 }

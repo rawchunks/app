@@ -3121,16 +3121,36 @@
   }
 
   /* ==========================================================================
-     COARSE-POINTER ERGONOMICS (Popover Sheets Only — Zero DAW Header/Deck Bloat!)
+     COARSE-POINTER ERGONOMICS (>=44px Sheet/Modal Targets + Non-Overlapping Hit-Slop)
      ========================================================================== */
   @media (pointer: coarse) {
     .c1-m-sheet-btn,
     .c1-hdr-menu-item,
     .c1-invite-option,
+    .c1-palette-row,
+    .c1-palette-close,
+    .c1-palette-page-btn,
     .editor-bpm-nudge,
     .editor-bpm-preset-btn,
     .editor-bpm-tap-btn {
-      min-height: 36px;
+      min-height: var(--touch-target);
+    }
+
+    .c1-palette-close,
+    .c1-palette-page-btn {
+      min-width: var(--touch-target);
+    }
+
+    .c1-m-hdr-btn,
+    .c1-mobile-deck-pill {
+      position: relative;
+    }
+
+    .c1-m-hdr-btn::after,
+    .c1-mobile-deck-pill::after {
+      content: '';
+      position: absolute;
+      inset: -7px -2px;
     }
   }
 }
