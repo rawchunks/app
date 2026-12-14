@@ -4853,6 +4853,16 @@ export class DspHost {
     this.dispatchRealtimeNoteCmd(cmd);
   }
 
+  public clearSamplerZones(trackId: string, deviceId?: string): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = deviceId ? this.getDeviceSlotId(trackId, deviceId) : 0;
+    this.post({
+      type: 'sampler.zones.clear',
+      trackId: numId,
+      slotId,
+    });
+  }
+
   public setSamplerZone(
     trackId: string,
     zoneIndex: number,
@@ -4869,20 +4879,31 @@ export class DspHost {
         : zone.loopMode === 'forward' || zone.loopMode === true
           ? 1
           : 0;
+    const lowVel = Math.max(0, Math.min(1, Number.isFinite(zone.lowVel) ? zone.lowVel! : 0));
+    const highVel = Math.max(lowVel, Math.min(1, Number.isFinite(zone.highVel) ? zone.highVel! : 1));
     this.post({
       type: 'sampler.zone.set',
       trackId: numId,
       slotId,
-      zoneIdx: Math.max(0, Math.min(15, Math.round(zoneIndex))),
+      zoneIdx: Math.max(0, Math.min(63, Math.round(zoneIndex))),
       startSample: Math.max(0, Math.round(zone.startSample || 0)),
       endSample: Math.max(0, Math.round(zone.endSample || 0)),
       rootNote: Math.max(0, Math.min(127, Math.round(zone.rootNote ?? 60))),
       lowKey: Math.max(0, Math.min(127, Math.round(zone.lowKey ?? 0))),
       highKey: Math.max(0, Math.min(127, Math.round(zone.highKey ?? 127))),
+      lowVel,
+      highVel,
       gainDb: Math.max(-60, Math.min(24, Number.isFinite(zone.gainDb) ? zone.gainDb : 0)),
       pan: Math.max(-1, Math.min(1, Number.isFinite(zone.pan) ? zone.pan : 0)),
       loopMode: loopNum,
+      reversed: Boolean(zone.reversed),
       ...(zone.clipId !== undefined ? { clipId: zone.clipId } : {}),
+      ...(zone.rrGroup !== undefined || zone.rrIndex !== undefined
+        ? {
+            rrGroup: Math.max(0, Math.min(16, Math.round(zone.rrGroup ?? 0))),
+            rrIndex: Math.max(0, Math.min(255, Math.round(zone.rrIndex ?? 0))),
+          }
+        : {}),
     });
   }
 
