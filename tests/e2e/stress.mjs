@@ -202,10 +202,14 @@ async function runAudioAndCodecSuite(browserName, browserType) {
         }
       }
 
-      // Mount live OffscreenCanvas Worker UI for Bus Glue (4th plugin) and verify non-blank pixel rendering
-      const glueInst = clapInstances.find((c) => c.manifest.id.includes('glue')) || clapInstances[0];
+      // Mount live OffscreenCanvas Worker UI for active Sculptor (or Denoise/Orbit fallback) and verify non-blank pixel rendering
+      const uiInst =
+        clapInstances.find((c) => c.manifest.id === 'space.rawchunks.sculptor') ||
+        clapInstances.find((c) => c.manifest.id === 'space.rawchunks.denoise') ||
+        clapInstances.find((c) => c.manifest.id === 'space.rawchunks.space') ||
+        clapInstances[0];
       const uiCanvas = document.getElementById('e2e-wclap-canvas');
-      const unmountUi = wclapMod.wclapHost.mountUiCanvas(glueInst.instanceId, uiCanvas);
+      const unmountUi = wclapMod.wclapHost.mountUiCanvas(uiInst.instanceId, uiCanvas);
 
       // Add 10 automation lanes with 12 breakpoints each
       for (let i = 0; i < 10; i++) {
@@ -359,15 +363,21 @@ async function runAudioAndCodecSuite(browserName, browserType) {
       `${browserName}: expected ${stressResult.expectedClapCount} real CLAP plugins from shelf.json, got ${stressResult.clapPlugins.length}`,
     );
     assert(
-      stressResult.clapPlugins.some((p) => p.id.includes('glue') && p.latencySamples >= 64),
-      `${browserName}: Bus Glue did not report real lookahead latency`,
+      stressResult.clapPlugins.some(
+        (p) =>
+          (p.id === 'space.rawchunks.sculptor' ||
+            p.id === 'space.rawchunks.denoise' ||
+            p.id === 'space.rawchunks.space') &&
+          p.latencySamples >= 64,
+      ),
+      `${browserName}: Active high-latency WCLAP (sculptor/denoise/space) did not report real latency >= 64 samples`,
     );
     assert(stressResult.perf.worklet.quantumCount >= 1000, `${browserName}: too few worklet quantums (${stressResult.perf.worklet.quantumCount})`);
     assert(
       stressResult.perf.worklet.activeClapPlugins === stressResult.expectedClapCount,
       `${browserName}: expected ${stressResult.expectedClapCount} active CLAP plugins in worklet, got ${stressResult.perf.worklet.activeClapPlugins}`,
     );
-    assert(stressResult.perf.worklet.pdcSamples >= 1536, `${browserName}: expected PDC >= 1536 (STFT pitch + glue), got ${stressResult.perf.worklet.pdcSamples}`);
+    assert(stressResult.perf.worklet.pdcSamples >= 1536, `${browserName}: expected PDC >= 1536 (STFT pitch + sculptor/denoise/align), got ${stressResult.perf.worklet.pdcSamples}`);
     assert(
       stressResult.perf.worklet.avgMs < stressResult.perf.worklet.budgetMs * 0.6,
       `${browserName}: Worklet avgMs (${stressResult.perf.worklet.avgMs} ms) exceeded 60% of budget (${stressResult.perf.worklet.budgetMs} ms)`,

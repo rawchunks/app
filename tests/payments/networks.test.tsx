@@ -125,7 +125,7 @@ test("fetches the configured facilitator URL and passes cancellation", async () 
   vi.stubGlobal("fetch", fetch);
   const controller = new AbortController();
   await discoverRegistry("https://custom.test", controller.signal, "testnet");
-  expect(fetch.mock.calls[0][0]).toBe("https://custom.test/api/x402/facilitator/chains");
+  expect(fetch.mock.calls[0][0]).toBe("https://custom.test/chains");
   expect(fetch.mock.calls[0][1].signal).toBe(controller.signal);
 });
 

@@ -97,12 +97,15 @@ import {
   Fault,
   fetchOnrampConfig,
   fetchOnrampCustomer,
+  fetchOnrampQuote,
+  getCardProvider,
   isCoordinatorAuthError,
   markCoordinatorAuthed,
   normalizeCanonicalEcdsaSignature,
   peekLinkIntent,
   peekOnrampConfig,
   peekOnrampCustomer,
+  peekOnrampQuote,
   resetOnrampState,
   sanitizeSessionError,
   signEip3009Authorization,
@@ -337,6 +340,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   resetOnrampState();
+  vi.unstubAllEnvs();
   delete (window as any).loadCryptoOnrampAndInitialize;
 });
 
@@ -634,6 +638,14 @@ describe('Core utilities, appearance, signing, and EU/US stepForCustomer (R9-2, 
     }
   });
 
+  test('getCardProvider is Stripe-only regardless of env overrides', () => {
+    expect(getCardProvider()).toBe('stripe');
+    vi.stubEnv('VITE_CARD_PROVIDER', 'paypal');
+    expect(getCardProvider()).toBe('stripe');
+    vi.stubEnv('VITE_CARD_PROVIDER', '');
+    expect(getCardProvider()).toBe('stripe');
+  });
+
   test('stripeNetwork supports Base and Solana only (no Tempo)', () => {
     expect(stripeNetwork('eip155:8453')).toBe('base');
     expect(stripeNetwork('eip155:84532')).toBe('base');
@@ -769,6 +781,83 @@ describe('Core utilities, appearance, signing, and EU/US stepForCustomer (R9-2, 
     );
     expect(peekLinkIntent('artist@example.com', EVM_WALLET)).toBeNull();
     expect(peekOnrampCustomer(EVM_WALLET)).toBeNull();
+  });
+
+  test('Instant Stripe pre-warm: normalizes quoteKey("10") === quoteKey("10.00"), SWR peek, prefetches Link intent for saved email when unauthenticated, and reuses prefetched intent on submit with silent fresh retry', async () => {
+    const coord = makeCoordinator();
+    mock.loadCryptoOnrampAndInitialize.mockResolvedValue(coord);
+    writeSavedOnrampEmail('saved@example.com', EVM_WALLET);
+    let intentCalls = 0;
+    mock.apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/onramp/config') return jsonRes(makeConfig());
+      if (path.startsWith('/api/onramp/customer')) return jsonRes({ authenticated: false, customer: null });
+      if (path.startsWith('/api/onramp/quote')) return jsonRes(makeQuote());
+      if (path === '/api/onramp/link/intent') {
+        intentCalls += 1;
+        return jsonRes({ exists: true, authIntentId: `ai_saved_${intentCalls}` });
+      }
+      return jsonRes({});
+    });
+
+    warmOnramp({
+      userAddress: EVM_WALLET,
+      network: BASE_SEPOLIA,
+      walletAddress: EVM_WALLET,
+      prefetchIntent: true,
+      sdk: true,
+    });
+
+    await waitFor(() => {
+      expect(peekOnrampQuote({ network: BASE_SEPOLIA, destinationAmount: '10.00', sourceCurrency: 'usd' })).not.toBeNull();
+      expect(peekOnrampQuote({ network: BASE_SEPOLIA, destinationAmount: '10', sourceCurrency: 'usd' })).not.toBeNull();
+      expect(peekLinkIntent('saved@example.com', EVM_WALLET)?.authIntentId).toBe('ai_saved_1');
+      expect(mock.loadCryptoOnrampAndInitialize).toHaveBeenCalledTimes(1);
+    });
+
+    // Submitting the saved email in Card MUST reuse the prefetched intent (0 extra /link/intent calls!)
+    // AND if coordinator.authenticate rejects the cached intent, Card silently retries ONCE with a fresh intent
+    let authAttempts = 0;
+    coord.authenticate = vi.fn(async (intentId: string) => {
+      authAttempts += 1;
+      if (intentId === 'ai_saved_1') {
+        throw new Error('expired_intent');
+      }
+      const el = document.createElement('div');
+      el.textContent = `Link Mounted (${intentId})`;
+      return el;
+    });
+
+    const view = render(
+      React.createElement(Card, {
+        purpose: 'topup',
+        network: BASE_SEPOLIA,
+        walletAddress: EVM_WALLET,
+        destinationAmount: '10.00',
+        onCancel: vi.fn(),
+      }),
+    );
+
+    // Frame-1 order summary already displays normalized cached quote fee ($0.50) without waiting
+    expect(screen.getByText('$10.50')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /CONTINUE WITH LINK/i }));
+    await waitFor(() => expect(screen.getByText('Link Mounted (ai_saved_2)')).toBeTruthy());
+    expect(authAttempts).toBe(2);
+    expect(intentCalls).toBe(2);
+
+    // Verify stale-while-revalidate quote peek after 15s TTL expires (within 45s SWR window)
+    const nowSpy = vi.spyOn(Date, 'now');
+    const baseNow = Date.now();
+    nowSpy.mockReturnValue(baseNow);
+    resetOnrampState();
+    await fetchOnrampQuote({ network: BASE_SEPOLIA, destinationAmount: '10', sourceCurrency: 'usd' });
+    nowSpy.mockReturnValue(baseNow + 20_000);
+    expect(peekOnrampQuote({ network: BASE_SEPOLIA, destinationAmount: '10.00', sourceCurrency: 'usd' })).toBeNull();
+    expect(
+      peekOnrampQuote({ network: BASE_SEPOLIA, destinationAmount: '10.00', sourceCurrency: 'usd' }, { allowStale: true }),
+    ).not.toBeNull();
+    nowSpy.mockRestore();
+    view.unmount();
   });
 });
 

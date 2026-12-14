@@ -36,7 +36,10 @@ vi.mock('react', async original => {
     }
   };
 });
-vi.mock('../src/lib/api/client', () => ({ api: service }));
+vi.mock('../src/lib/api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/api/client')>();
+  return { ...actual, api: service };
+});
 vi.mock('../src/hooks/use-address', () => ({ useSelectedUserAddress: () => ({ accountId: service.accountId, userAddress: service.accountId, isReconnecting: false }) }));
 vi.mock('../src/hooks/use-disclaimer', () => ({ useDisclaimerConsent: () => ({ hasConsented: true, isLoading: false }) }));
 
