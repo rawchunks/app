@@ -1828,10 +1828,19 @@ export function isDrumStem(track?: Pick<DAWTrack, 'type' | 'layerName' | 'stemTy
 }
 
 export function isMasterLocallyModified(
-  state: Pick<DAWState, 'tracks' | 'sectionEdits' | 'duration'>,
+  state: Pick<DAWState, 'tracks' | 'sectionEdits' | 'duration'> & {
+    automationLanes?: readonly AutomationLane[];
+  },
 ): boolean {
   const master = state.tracks.find((t) => t.id === 'master');
   if (state.sectionEdits.some((e) => isSectionEditModified(e))) return true;
+  if (
+    state.automationLanes?.some(
+      (lane) => lane.trackId === 'master' && Array.isArray(lane.points) && lane.points.length > 0,
+    )
+  ) {
+    return true;
+  }
   if (!master) return false;
   const sculpted =
     !isIdentityWaveSculpt(master.sculpt) ||
