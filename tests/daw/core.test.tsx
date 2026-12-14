@@ -1511,10 +1511,20 @@ describe('Slice 1.4 — Core Audit Fixes (Items 1–7)', () => {
     const derivedBuf = makeFakeAudioBuffer(derivedTone, derivedTone, sr);
     vi.spyOn(stretchMod, 'warpAudioBuffer').mockResolvedValue(derivedBuf);
 
-    const cached = await renderWarpedClipCache('t-warp', warpedClip, 'elastic');
-    expect(cached).not.toBeNull();
-    expect(cached?.buffer).toBe(derivedBuf);
-    expect(applySpy).not.toHaveBeenCalled();
+    let blobSeq = 0;
+    const createUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => `blob:test-core-${++blobSeq}`);
+    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    try {
+      const cached = await renderWarpedClipCache('t-warp', warpedClip, 'elastic');
+      expect(cached).not.toBeNull();
+      expect(cached?.buffer).toBe(derivedBuf);
+      expect(applySpy).not.toHaveBeenCalled();
+    } finally {
+      createUrlSpy.mockRestore();
+      revokeUrlSpy.mockRestore();
+    }
 
     const storedClip = useDawStore.getState().tracks.find((t) => t.id === 't-warp')?.clips[0];
     expect(storedClip?.url).toBe('blob:original-unwarped');
