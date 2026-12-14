@@ -94,3 +94,18 @@ export function mapCalibrationProfileToPreset(profile: string): CalPreset | null
   if (!presetId) return null;
   return CAL_PRESETS.find((p) => p.id === presetId) ?? null;
 }
+
+export function expandCalBandsForMonitor(
+  bands: readonly ControlRoomCalBand[],
+): ControlRoomCalBand[] {
+  const byBand = new Map<number, ControlRoomCalBand>();
+  for (const b of bands) {
+    const idx = Math.max(0, Math.min(MONITOR_CAL_BAND_COUNT - 1, Math.round(b.band)));
+    byBand.set(idx, { ...b, band: idx });
+  }
+  const full: ControlRoomCalBand[] = [];
+  for (let i = 0; i < MONITOR_CAL_BAND_COUNT; i++) {
+    full.push(byBand.get(i) ?? { band: i, freq: 1000, gainDb: 0, q: 1.0 });
+  }
+  return full;
+}
