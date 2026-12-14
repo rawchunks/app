@@ -666,6 +666,7 @@ export interface DrumHitTrigger {
   pan?: number;
   tuneSemi?: number;
   decayScale?: number;
+  durationSec?: number;
   startSec?: number;
   reversed?: boolean;
 }
@@ -679,9 +680,24 @@ export interface SamplerZoneConfig {
   highVel?: number;
   startSec?: number;
   endSec?: number;
-  loopMode?: boolean;
+  loopMode?: SamplerLoopMode | boolean | number;
   gainDb?: number;
   pan?: number;
+}
+
+export interface WclapWebviewMessage {
+  trackId: string;
+  deviceId: string;
+  numericTrackId: number;
+  slotId: number;
+  data: ArrayBuffer;
+}
+
+export interface WclapWebviewResource {
+  ok: boolean;
+  path: string;
+  mediaType: string;
+  data: ArrayBuffer | null;
 }
 
 export interface TrackMixerPayload {
