@@ -175,12 +175,13 @@ const SCULPT_PRESETS: ReadonlyArray<{
   texture: number;
   drive: number;
   fadeIn: number;
+  fadeOut: number;
 }> = [
-  { id: 'punch', label: 'PUNCH', desc: 'Boost transient punch and subtle harmonic weight', crest: 0.35, texture: 0.1, drive: 0.15, fadeIn: 0 },
-  { id: 'warm', label: 'WARM', desc: 'Smooth body warmth with a gentle fade envelope', crest: 0.18, texture: 0.12, drive: 0.08, fadeIn: 0.04 },
-  { id: 'crisp', label: 'CRISP', desc: 'Highlight upper presence and crisp attack detail', crest: 0.22, texture: 0.28, drive: 0.1, fadeIn: 0 },
-  { id: 'grit', label: 'GRIT', desc: 'Drive harmonic saturation with tighter punch', crest: 0.3, texture: -0.15, drive: 0.45, fadeIn: 0 },
-  { id: 'flat', label: 'FLAT', desc: 'Reset all wave sculpt shaping back to neutral', crest: 0, texture: 0, drive: 0, fadeIn: 0 },
+  { id: 'punch', label: 'PUNCH', desc: 'Boost transient punch and subtle harmonic weight', crest: 0.35, texture: 0.1, drive: 0.15, fadeIn: 0, fadeOut: 0 },
+  { id: 'warm', label: 'WARM', desc: 'Smooth body warmth with a gentle fade envelope', crest: 0.18, texture: 0.12, drive: 0.08, fadeIn: 0.04, fadeOut: 0 },
+  { id: 'crisp', label: 'CRISP', desc: 'Highlight upper presence and crisp attack detail', crest: 0.22, texture: 0.28, drive: 0.1, fadeIn: 0, fadeOut: 0 },
+  { id: 'grit', label: 'GRIT', desc: 'Drive harmonic saturation with tighter punch', crest: 0.3, texture: -0.15, drive: 0.45, fadeIn: 0, fadeOut: 0 },
+  { id: 'flat', label: 'FLAT', desc: 'Reset all wave sculpt shaping back to neutral', crest: 0, texture: 0, drive: 0, fadeIn: 0, fadeOut: 0 },
 ];
 
 function hzToLogNorm(hz: number, minHz: number, maxHz: number): number {
@@ -1750,6 +1751,7 @@ export const Master: React.FC<MasterProps> = ({
                           texture: preset.texture,
                           drive: preset.drive,
                           fadeIn: preset.fadeIn,
+                          fadeOut: preset.fadeOut,
                         });
                       }
                     }}
@@ -1946,11 +1948,11 @@ export const Master: React.FC<MasterProps> = ({
                   </div>
                 </Tooltip>
 
-                <Tooltip title="Fade Envelope" description="Smooth intro fade-in ramp · Double-click to reset">
+                <Tooltip title="Fade-In Envelope" description="Smooth intro fade-in ramp · Double-click to reset">
                   <div className="wb-eq4-item" style={{ '--band-color': 'var(--accent)' } as React.CSSProperties}>
                     <div className="wb-eq4-head">
-                      <span className="wb-sculpt-k">FADE</span>
-                      <span className="wb-eq4-db">{(sculpt.fadeIn * 10).toFixed(1)}s</span>
+                      <span className="wb-sculpt-k">FADE IN</span>
+                      <span className="wb-eq4-db">{Math.round(sculpt.fadeIn * 100)}%</span>
                     </div>
                     <div className="wb-color-slider is-sq">
                       <div
@@ -1959,13 +1961,38 @@ export const Master: React.FC<MasterProps> = ({
                       />
                       <input
                         type="range"
-                        aria-label="Wave Sculpt Fade"
+                        aria-label="Wave Sculpt Fade In"
                         min={0}
                         max={0.45}
                         step={0.01}
                         value={sculpt.fadeIn}
                         onChange={(e) => updateTrackSculpt('master', { fadeIn: parseFloat(e.target.value) })}
                         onDoubleClick={() => updateTrackSculpt('master', { fadeIn: 0 })}
+                      />
+                    </div>
+                  </div>
+                </Tooltip>
+
+                <Tooltip title="Fade-Out Envelope" description="Smooth outro fade-out ramp · Double-click to reset">
+                  <div className="wb-eq4-item" style={{ '--band-color': 'var(--secondary)' } as React.CSSProperties}>
+                    <div className="wb-eq4-head">
+                      <span className="wb-sculpt-k">FADE OUT</span>
+                      <span className="wb-eq4-db">{Math.round(sculpt.fadeOut * 100)}%</span>
+                    </div>
+                    <div className="wb-color-slider is-sq">
+                      <div
+                        className="wb-color-slider-fill"
+                        style={{ width: `${(sculpt.fadeOut / 0.45) * 100}%` }}
+                      />
+                      <input
+                        type="range"
+                        aria-label="Wave Sculpt Fade Out"
+                        min={0}
+                        max={0.45}
+                        step={0.01}
+                        value={sculpt.fadeOut}
+                        onChange={(e) => updateTrackSculpt('master', { fadeOut: parseFloat(e.target.value) })}
+                        onDoubleClick={() => updateTrackSculpt('master', { fadeOut: 0 })}
                       />
                     </div>
                   </div>
