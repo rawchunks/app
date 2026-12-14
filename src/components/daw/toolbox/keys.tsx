@@ -1499,7 +1499,12 @@ export const Keys: React.FC<KeysProps> = ({
         }
         if (localBuf) {
           try {
-            const { notes: localNotes } = await transcribePolyphonicOnnx(localBuf, bpm, 12);
+            const instrumentHint = sourceTrack.stemType || sourceTrack.instrumentKind;
+            const { notes: localNotes } = await transcribePolyphonicOnnx(
+              localBuf,
+              bpm,
+              instrumentHint ? { instrument: instrumentHint } : undefined,
+            );
             imported = localNotes
               .filter((n) => n.startTime < MAX_TOTAL_STEPS)
               .slice(0, 128)

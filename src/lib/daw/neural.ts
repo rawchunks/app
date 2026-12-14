@@ -8,34 +8,50 @@
 import type { PianoRollNote } from './types';
 import {
   ACOUSTIC_EMBEDDING_DIM,
-  BASIC_PITCH_SAMPLE_RATE,
   MIR_ANALYSIS_SAMPLE_RATE,
   MIR_MODEL_URLS,
   MODEL_CDN,
+  MUSCRIPTOR_INSTRUMENTS,
+  MUSCRIPTOR_N_MELS,
+  MUSCRIPTOR_SAMPLE_RATE,
+  MUSCRIPTOR_SHA256,
+  computeMuscriptorLogMel,
+  decodeMuscriptorPianoRoll,
   decodePolyphonicPosteriors,
   extractAcousticEmbeddingPcm,
+  resolveMuscriptorInstrumentId,
   type DetectedChord,
   type KeyChordsResult,
   type MelodyF0Result,
   type MelodyFrame,
   type MirExecutionProvider,
   type MirWorkerResponse,
+  type Roll,
+  type Spectrogram,
   type TempoBeatResult,
 } from './worker/mir';
 import { callMirWorker } from './worker/pool';
 
 export {
   ACOUSTIC_EMBEDDING_DIM,
-  BASIC_PITCH_SAMPLE_RATE,
   MIR_ANALYSIS_SAMPLE_RATE,
   MIR_MODEL_URLS,
   MODEL_CDN,
+  MUSCRIPTOR_INSTRUMENTS,
+  MUSCRIPTOR_N_MELS,
+  MUSCRIPTOR_SAMPLE_RATE,
+  MUSCRIPTOR_SHA256,
+  computeMuscriptorLogMel,
+  decodeMuscriptorPianoRoll,
   decodePolyphonicPosteriors,
+  resolveMuscriptorInstrumentId,
   type DetectedChord,
   type KeyChordsResult,
   type MelodyF0Result,
   type MelodyFrame,
   type MirExecutionProvider,
+  type Roll,
+  type Spectrogram,
   type TempoBeatResult,
 };
 
@@ -91,26 +107,33 @@ async function resampleToMono(audioBuffer: AudioBuffer, targetRate: number): Pro
 
 /**
  * Full-track polyphonic neural Audio-to-MIDI transcription off the main thread
- * using overlapping ~2.0 s windows (zero duration cap, zero tensor leaks).
+ * using bounded 500-frame raised-cosine OLA windows (zero duration cap, zero tensor leaks).
  */
 export async function transcribePolyphonicOnnx(
   audioBuffer: AudioBuffer,
   bpm = 120,
-  optsOrIgnoredCap?: number | { onsetThreshold?: number; frameThreshold?: number; minNoteFrames?: number },
+  opts?: {
+    instrument?: string;
+    onsetThreshold?: number;
+    frameThreshold?: number;
+    offsetThreshold?: number;
+    minNoteSec?: number;
+  },
 ): Promise<{ notes: PianoRollNote[]; provider: MirExecutionProvider; windowsProcessed: number }> {
-  const opts = typeof optsOrIgnoredCap === 'object' && optsOrIgnoredCap !== null ? optsOrIgnoredCap : undefined;
-  const mono = await resampleToMono(audioBuffer, BASIC_PITCH_SAMPLE_RATE);
+  const mono = await resampleToMono(audioBuffer, MUSCRIPTOR_SAMPLE_RATE);
 
   const res = await callMirWorker<
-    Extract<MirWorkerResponse, { ok: true; kind: 'runBasicPitch' }>
+    Extract<MirWorkerResponse, { ok: true; kind: 'runMuscriptor' }>
   >(
     {
-      kind: 'runBasicPitch',
-      mono22050: mono,
+      kind: 'runMuscriptor',
+      mono24000: mono,
       bpm,
+      instrument: opts?.instrument,
       onsetThreshold: opts?.onsetThreshold,
       frameThreshold: opts?.frameThreshold,
-      minNoteFrames: opts?.minNoteFrames,
+      offsetThreshold: opts?.offsetThreshold,
+      minNoteSec: opts?.minNoteSec,
     },
     [mono.buffer],
   );
