@@ -1,21 +1,34 @@
 /**
  * Dedicated Static Vite `?worker` — Client Neural Audio-to-MIDI Inference (`worker/mir.ts`)
  * - Powered by `onnxruntime-web` (`['webgpu', 'webnn', 'wasm']` execution providers, zero COOP/COEP)
- * - Uses verified live Apache-2.0 Basic Pitch ONNX weights (zero dead 404 bucket URLs)
- * - Full-track overlapping ~2.0 s windowing with strict `try/finally` `.dispose()` on EVERY tensor
+ * - Uses verified first-party MIT `muscriptor-webgpu-int8.onnx` on R2 CDN with fail-closed SHA-256 integrity
+ * - Bounded 500-frame raised-cosine OLA chunking (`hop=250`) with strict `try/finally` `.dispose()` on EVERY tensor
  */
 
 import { SHARP_NOTES } from '../../audio/theory';
 import type { PianoRollNote } from '../types';
 
-export const MODEL_CDN =
-  'https://raw.githubusercontent.com/spotify/basic-pitch/main/basic_pitch/saved_models/icassp_2022';
+export const MODEL_CDN = 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/models';
 
 export const MIR_MODEL_URLS = {
-  basicPitch: [`${MODEL_CDN}/nmp.onnx`],
+  muscriptor: [`${MODEL_CDN}/muscriptor-webgpu-int8.onnx`],
 } as const;
 
+export const MUSCRIPTOR_SHA256 =
+  'd78b777f7fe16dfe808c87ab636c084908684fe2920eeaf99bf70d2903ea8f43';
+
 const MODEL_CACHE_NAME = 'studio-mir-models-cache';
+
+export const MUSCRIPTOR_SAMPLE_RATE = 24000;
+export const MUSCRIPTOR_N_FFT = 2048;
+export const MUSCRIPTOR_HOP = 480;
+export const MUSCRIPTOR_FPS = MUSCRIPTOR_SAMPLE_RATE / MUSCRIPTOR_HOP;
+export const MUSCRIPTOR_N_MELS = 288;
+export const MUSCRIPTOR_PREROLL_SAMPLES = 2400;
+export const MUSCRIPTOR_CHUNK_FRAMES = 500;
+export const MUSCRIPTOR_CHUNK_HOP = 250;
+const MUSCRIPTOR_PREROLL_SEC = MUSCRIPTOR_PREROLL_SAMPLES / MUSCRIPTOR_SAMPLE_RATE;
+const MUSCRIPTOR_NUM_KEYS = 88;
 
 export const BASIC_PITCH_SAMPLE_RATE = 22050;
 const BASIC_PITCH_FFT_HOP = 256;
@@ -27,6 +40,69 @@ const BASIC_PITCH_HOP_SAMPLES = BASIC_PITCH_HOP_FRAMES * BASIC_PITCH_FFT_HOP;
 const MIDI_OFFSET = 21;
 
 export type MirExecutionProvider = 'webgpu' | 'webnn' | 'wasm';
+
+export interface Spectrogram {
+  data: Float32Array;
+  frames: number;
+  bins: number;
+}
+
+export interface Roll {
+  onset: Float32Array;
+  frame: Float32Array;
+  offset: Float32Array;
+  velocity: Float32Array;
+  frames: number;
+}
+
+interface Filterbank {
+  starts: Int32Array;
+  lengths: Int32Array;
+  weights: Float32Array;
+  offsets: Int32Array;
+}
+
+export const MUSCRIPTOR_INSTRUMENTS = [
+  'mix',
+  'piano',
+  'guitar',
+  'bass',
+  'strings',
+  'brass',
+  'winds',
+  'synth',
+  'vocals',
+] as const;
+
+const MUSCRIPTOR_INSTRUMENT_IDS: Record<string, number> = {
+  mix: 0,
+  all: 0,
+  full: 0,
+  other: 0,
+  master: 0,
+  piano: 1,
+  keyboard: 1,
+  keys: 1,
+  pianoroll: 1,
+  guitar: 2,
+  bass: 3,
+  strings: 4,
+  brass: 5,
+  winds: 6,
+  woodwinds: 6,
+  synth: 7,
+  vocals: 8,
+  voice: 8,
+  lead: 8,
+  backing: 8,
+  backing_vocals: 8,
+};
+
+export function resolveMuscriptorInstrumentId(instrument?: string | null): number {
+  if (!instrument) return 0;
+  const key = instrument.trim().toLowerCase();
+  return MUSCRIPTOR_INSTRUMENT_IDS[key] ?? 0;
+}
 
 function midiToPitchName(midi: number): string {
   const pc = ((midi % 12) + 12) % 12;
