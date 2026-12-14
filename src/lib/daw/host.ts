@@ -28,6 +28,7 @@ import {
   type MeterNode,
   type ModRoute,
   type PitchBlob,
+  type SamplerLoopMode,
   type SamplerZone,
   type SendSlot,
   type Spatial,
@@ -36,6 +37,7 @@ import {
   type TrackMonitorMode,
   type TrackTelemetry,
 } from './types';
+import { expandCalBandsForMonitor, MONITOR_CAL_BAND_COUNT } from './monitor';
 import type {
   ClapCapabilities,
   ClapNoteEventPayload,
@@ -145,8 +147,8 @@ export interface ParamRange {
 
 export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string, ParamRange>>>> = {
   eq: {
-    hpfHz: { min: 20, max: 1000 },
-    hpf: { min: 20, max: 1000 },
+    hpfHz: { min: 0, max: 1000 },
+    hpf: { min: 0, max: 1000 },
     outputDb: { min: -24, max: 24 },
     outputGainDb: { min: -24, max: 24 },
     low: { min: -24, max: 24 },
@@ -309,12 +311,19 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
   },
   sampler: {
     attack: { min: 0.001, max: 4 },
-    decay: { min: 0.001, max: 4 },
+    decay: { min: 0.005, max: 4 },
     sustain: { min: 0, max: 1 },
-    release: { min: 0.001, max: 6 },
-    cutoff: { min: 20, max: 20000 },
-    resonance: { min: 0.1, max: 18 },
+    release: { min: 0.005, max: 6 },
+    cutoff: { min: 40, max: 20000 },
+    resonance: { min: 0.5, max: 10 },
     gain: { min: 0, max: 2 },
+    playbackMode: { min: 0, max: 3 },
+    mode: { min: 0, max: 3 },
+    grainMs: { min: 10, max: 250 },
+    density: { min: 1, max: 32 },
+    jitter: { min: 0, max: 1 },
+    detune: { min: 0, max: 50 },
+    spread: { min: 0, max: 1 },
   },
   exciter: {
     cutoffHz: { min: 2500, max: 14000 },
@@ -431,7 +440,13 @@ export function normalizeDeviceParam(
   return Math.max(0, Math.min(1, (rawValue - range.min) / (range.max - range.min)));
 }
 
-export function scaleDeviceAutomationPoint(
+const MS_TO_SEC_AUTOMATION_KEYS: Partial<Record<DeviceKind, ReadonlySet<string>>> = {
+  comp: new Set(['attackMs', 'releaseMs']),
+  limiter: new Set(['releaseMs']),
+  delay: new Set(['timeMs']),
+};
+
+export function scaleDeviceAutomationUiValue(
   kind: DeviceKind | 'spatial' | undefined,
   paramKey: string,
   normValue: number,
@@ -444,6 +459,19 @@ export function scaleDeviceAutomationPoint(
   }
   const clamped = Math.max(0, Math.min(1, safeNorm + trimOffset));
   return range.min + clamped * (range.max - range.min);
+}
+
+export function scaleDeviceAutomationPoint(
+  kind: DeviceKind | 'spatial' | undefined,
+  paramKey: string,
+  normValue: number,
+  trimOffset = 0,
+): number {
+  const raw = scaleDeviceAutomationUiValue(kind, paramKey, normValue, trimOffset);
+  if (kind && kind !== 'spatial' && MS_TO_SEC_AUTOMATION_KEYS[kind]?.has(paramKey)) {
+    return raw / 1000;
+  }
+  return raw;
 }
 
 export interface PushNotePayload {
