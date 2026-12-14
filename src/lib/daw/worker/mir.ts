@@ -1610,12 +1610,14 @@ export type MirWorkerRequest =
   | { id: number; kind: 'probe' }
   | {
       id: number;
-      kind: 'runBasicPitch';
-      mono22050: Float32Array;
+      kind: 'runMuscriptor';
+      mono24000: Float32Array;
       bpm: number;
+      instrument?: string;
       onsetThreshold?: number;
       frameThreshold?: number;
-      minNoteFrames?: number;
+      offsetThreshold?: number;
+      minNoteSec?: number;
     }
   | { id: number; kind: 'detectTempoAndBeats'; mono: Float32Array; sampleRate: number }
   | {
@@ -1634,7 +1636,7 @@ export type MirWorkerResponse =
   | {
       id: number;
       ok: true;
-      kind: 'runBasicPitch';
+      kind: 'runMuscriptor';
       notes: PianoRollNote[];
       provider: MirExecutionProvider;
       totalFrames: number;
@@ -1725,6 +1727,7 @@ async function fetchModelBytesWithCache(
           return null;
         })
       : null;
+  let integrityFailed = false;
   for (const url of urls) {
     if (cache) {
       const hit = await cache.match(url).catch((err) => {
@@ -1747,6 +1750,7 @@ async function fetchModelBytesWithCache(
       const bytes = new Uint8Array(await res.arrayBuffer());
       if (bytes.byteLength < minBytes) continue;
       if (!(await verifyOnnxSha256(bytes, expectedSha256))) {
+        integrityFailed = true;
         console.warn('[mir] Model SHA-256 verification failed for:', url);
         continue;
       }
@@ -1760,6 +1764,9 @@ async function fetchModelBytesWithCache(
       console.warn('[mir] Model fetch attempt failed:', err);
       continue;
     }
+  }
+  if (integrityFailed) {
+    throw new Error('Model SHA-256 integrity verification failed');
   }
   throw new Error('Could not load audio analysis model');
 }
