@@ -220,6 +220,17 @@
     color: var(--accent);
   }
 
+  .deck-sync-pill.is-secondary {
+    border-color: var(--border-hi);
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+    color: var(--ink-dim);
+  }
+
+  .deck-sync-pill.is-secondary:hover {
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    color: var(--accent);
+  }
+
   .deck-sync-dot {
     width: 6px;
     height: 6px;
@@ -3280,19 +3291,36 @@
     }
   }
 
-  /* Comfortable modal/sheet touch targets on coarse pointers without overflowing compact modals */
+  /* Coarse-pointer >=44px modal/sheet controls + non-overlapping hit-slop for compact deck bars */
   @media (pointer: coarse) {
     .toolbox-prompt-page-btn,
     .toolbox-prompt-clear-btn,
-    .toolbox-prompt-quick-tag {
-      min-height: 36px;
-      min-width: 36px;
+    .toolbox-prompt-quick-tag,
+    .toolbox-param-modal-footer button {
+      min-height: var(--touch-target);
+      min-width: var(--touch-target);
     }
 
+    .deck-tab,
+    .deck-op-btn,
+    .deck-mobile-pager-arrow,
+    .deck-lang-btn,
+    .deck-sync-pill,
     .toolbox-param-step-btn,
-    .toolbox-param-chip,
-    .toolbox-param-input {
-      min-height: 28px;
+    .toolbox-param-chip {
+      position: relative;
+    }
+
+    .deck-tab::after,
+    .deck-op-btn::after,
+    .deck-mobile-pager-arrow::after,
+    .deck-lang-btn::after,
+    .deck-sync-pill::after,
+    .toolbox-param-step-btn::after,
+    .toolbox-param-chip::after {
+      content: '';
+      position: absolute;
+      inset: -6px -1px;
     }
   }
 }

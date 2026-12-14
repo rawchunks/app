@@ -1092,7 +1092,13 @@ export const Deck: React.FC<DeckProps> = ({
                           onParametersChange({
                             ...parameters,
                             isolateMode: 'single',
-                            separatorMode: separatorMode === '6stem' || separatorMode === 'drum_kit' ? 'pro-vocals' : separatorMode,
+                            separatorMode:
+                              separatorMode === '6stem' ||
+                              separatorMode === 'drum_kit' ||
+                              separatorMode === 'dereverb' ||
+                              separatorMode === 'debleed'
+                                ? 'pro-vocals'
+                                : separatorMode,
                           });
                         }
                         onSelectTask(op.id);
