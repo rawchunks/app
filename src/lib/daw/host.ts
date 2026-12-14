@@ -5345,7 +5345,7 @@ export class DspHost {
     this.post({
       type: 'vca.gain',
       vcaIdx: Math.max(0, Math.min(15, Math.round(vcaIdx))),
-      gain: Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 1.0)),
+      gain: Math.max(0, Math.min(2.0, Number.isFinite(gain) ? gain : 1.0)),
     });
   }
 
@@ -5354,6 +5354,14 @@ export class DspHost {
       type: 'vca.mute',
       vcaIdx: Math.max(0, Math.min(15, Math.round(vcaIdx))),
       muted: Boolean(muted),
+    });
+  }
+
+  public setVcaSolo(vcaIdx: number, solo: boolean): void {
+    this.post({
+      type: 'vca.solo',
+      vcaIdx: Math.max(0, Math.min(15, Math.round(vcaIdx))),
+      solo: Boolean(solo),
     });
   }
 
