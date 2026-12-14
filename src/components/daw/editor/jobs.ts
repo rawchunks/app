@@ -9,7 +9,7 @@ import { parseWav } from '@/lib/audio/decode';
 import { SHARP_NOTES } from '@/lib/audio/theory';
 import { openGate } from '@/lib/gate';
 import { alignEditorLyrics, fetchEditorLyrics, syncEditorLyrics } from '@/lib/lyrics/api';
-import { collapseWhitespace } from '@/lib/lyrics/blocks';
+import { shouldSyncPolledLyrics } from '../lyrics/align';
 import { encodeFlacLossless } from '@/lib/daw/encode';
 import { editingClient } from '@/lib/daw/client';
 import { dawEngine } from '@/lib/daw/engine';
@@ -192,6 +192,8 @@ export interface ProvenanceDisclosure {
     model?: string | null;
   }>;
   softBinding: { algorithm: string; boundStemCount: number } | null;
+  verified?: boolean;
+  c2paManifestId?: string;
 }
 
 const ATOMICS_PER_CREDIT = 10_000n;
@@ -1106,6 +1108,7 @@ export function useLyrics({ song, readAddress, effectiveAddress, addressRef, sco
       const scope = scopeRef.current;
       const seq = ++lyricsReqSeqRef.current;
       const vocalLanguage = useDawStore.getState().vocalLanguage;
+      const lyricsAtStart = useDawStore.getState().lyrics ?? '';
 
       void (async () => {
         try {
@@ -1121,19 +1124,24 @@ export function useLyrics({ song, readAddress, effectiveAddress, addressRef, sco
             return;
           }
           const store = useDawStore.getState();
+          const prevAlignment = store.lyricsAlignment;
+          const prevLyrics = store.lyrics ?? '';
+          if (
+            typeof data.lyrics === 'string' &&
+            data.lyrics.trim() &&
+            data.lyrics.trim() !== '[Instrumental]'
+          ) {
+            if (shouldSyncPolledLyrics(prevLyrics, lyricsAtStart, data.lyrics, prevAlignment ?? null)) {
+              store.setLyrics(data.lyrics);
+            }
+            store.setLyricsStatus({ hasExistingLyrics: true });
+          }
           if (
             data.alignment &&
             Array.isArray(data.alignment.lines) &&
             data.alignment.lines.some((l) => typeof l?.start === 'number')
           ) {
             store.setLyricsAlignment(data.alignment);
-          }
-          if (typeof data.lyrics === 'string' && data.lyrics.trim() && data.lyrics.trim() !== '[Instrumental]') {
-            const prev = store.lyrics ?? '';
-            if (!prev || collapseWhitespace(prev) === collapseWhitespace(data.lyrics)) {
-              store.setLyrics(data.lyrics);
-            }
-            store.setLyricsStatus({ hasExistingLyrics: true });
           }
           if ((data.status === 'transcribing' || data.status === 'aligning') && attempt < 20) {
             store.setLyricsStatus({

@@ -17,7 +17,12 @@ import { api } from '@/lib/api/client';
 import { fetchWip, saveWip } from '@/lib/api/editing';
 import { keys } from '@/lib/api/keys';
 import { fetchSongScore } from '@/lib/daw/client';
-import { isApplyingHistory, isHydratingFromLoro, useDawStore } from '@/lib/daw/store';
+import {
+  isApplyingHistory,
+  isHistoryGestureActive,
+  isHydratingFromLoro,
+  useDawStore,
+} from '@/lib/daw/store';
 import { dawEngine } from '@/lib/daw/engine';
 import { volumeToAutomationNorm } from '@/lib/daw/host';
 import { midiHost } from '@/lib/daw/midi';
@@ -296,13 +301,8 @@ export function useHydrate({
       const storageAddress = accountId || readAddress || 'public';
       const scope = scopeRef.current;
 
-      if (!effectiveAddress) {
-        wipHydratedRef.current = true;
-        applyPendingSelection(true);
-        return;
-      }
-
       const fetchAndHydrateRemoteWip = async (): Promise<boolean> => {
+        if (!effectiveAddress) return true;
         try {
           const wipRes = await fetchWip(song.id, effectiveAddress);
           if (wipRes.status === 404) {
@@ -464,7 +464,7 @@ export function useHydrate({
           sessionRef.current = true;
         }
         syncStems(history.stems);
-        if (Array.isArray(history.stemRefreshTasks) && history.stemRefreshTasks.length > 0) {
+        if (effectiveAddress && Array.isArray(history.stemRefreshTasks) && history.stemRefreshTasks.length > 0) {
           useDawStore.getState().watchStemRefreshTasks(song.id, history.stemRefreshTasks, effectiveAddress);
         }
         if (hydrateWip && lastWipRef.current) {
@@ -622,7 +622,7 @@ export function useHydrate({
 
   // Fetch structured SongScore (sections, chords, beats, time signature) via React Query cache
   useEffect(() => {
-    if (!song.id || !readAddress || deletedSongIds.has(song.id)) return;
+    if (!song.id || deletedSongIds.has(song.id)) return;
     let cancelled = false;
     const targetSongId = song.id;
     const targetUrl = song.url;
@@ -801,6 +801,7 @@ export function useAutosave({
       if (
         isHydratingFromLoro() ||
         isApplyingHistory() ||
+        isHistoryGestureActive() ||
         state.past !== previous.past ||
         state.future !== previous.future
       ) {
@@ -839,6 +840,7 @@ export function useAutosave({
             wipHydratedRef.current &&
             !isHydratingFromLoro() &&
             !isApplyingHistory() &&
+            !isHistoryGestureActive() &&
             useDawStore.getState().songId === songId
           ) {
             useDawStore.getState().recordPassiveHistory(base);

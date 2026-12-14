@@ -318,3 +318,22 @@ export function computeTagRanges(
   }
   return ranges;
 }
+
+export function shouldSyncPolledLyrics(
+  currentLyrics: string,
+  lyricsAtPollStart: string,
+  polledLyrics: string,
+  currentAlignment: LyricsAlignment | null | undefined,
+): boolean {
+  const next = polledLyrics.trim();
+  if (!next || next === '[Instrumental]') return false;
+  const cur = currentLyrics.trim();
+  if (!cur) return true;
+  if (collapseWhitespace(currentLyrics) !== collapseWhitespace(lyricsAtPollStart)) {
+    return false;
+  }
+  if (isLyricsAlignmentDirty(currentLyrics, currentAlignment ?? null)) {
+    return false;
+  }
+  return true;
+}
