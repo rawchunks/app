@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MasterStage } from '@/components/daw/board/master';
 import { linearToLogSlider, logSliderToLinear, TakeCompStrip } from '@/components/daw/board/overlays';
 import { StageWave } from '@/components/daw/clip/clip';
-import { setPhaseLockedGroupIds } from '@/components/daw/clip/stage';
+import { clipCacheKey, setPhaseLockedGroupIds } from '@/components/daw/clip/stage';
 import { buildCurrentBranchSnapshot, commitToBranchState } from '@/components/daw/editor/branch';
 import { useCommands, useShortcuts } from '@/components/daw/editor/lifecycle';
 import { computeBlobPitchCurve, extractBlobPitchContour } from '@/components/daw/toolbox/blobs';
@@ -18,10 +18,24 @@ import { Mixer } from '@/components/daw/toolbox/mixer';
 import { resolveSlotLatencySamples } from '@/components/daw/toolbox/rack';
 import { Toolbox, type ManualToolTab } from '@/components/daw/toolbox/toolbox';
 import { fetchAudioArrayBuffer } from '@/lib/audio/fetch';
+import { AudioDeck } from '@/lib/audio/deck';
 import { dawEngine } from '@/lib/daw/engine';
 import { computeReversedOffset, reverseAudioBuffer, subtractRegionsFromPlacement } from '@/lib/daw/engine/clips';
-import { dspHost, shiftGainEnvelopeForSegment } from '@/lib/daw/host';
-import { useDawStore } from '@/lib/daw/store';
+import { buildStrudelEvents } from '@/lib/daw/engine/synths';
+import { DspHost, dspHost, shiftGainEnvelopeForSegment } from '@/lib/daw/host';
+import { audioLogger } from '@/lib/daw/logger';
+import { buildStockDeviceParamMaps, type MatchChainParams } from '@/lib/daw/match';
+import { parseStrudelPattern } from '@/lib/daw/strudel/parse';
+import { setModifier } from '@/lib/daw/strudel/modify';
+import { buildWavePyramidFromPeaks } from '@/lib/daw/render/wave';
+import {
+  beginHistoryGesture,
+  dawDoc,
+  endHistoryGesture,
+  roomSync,
+  syncStoreToLoro,
+  useDawStore,
+} from '@/lib/daw/store';
 import {
   createDefaultBus,
   createDefaultDevice,
@@ -1448,5 +1462,648 @@ describe('Slice 1.6 Audit-2 State, Migration & Mock Fixes (A2-1..A2-5)', () => {
       postSpy.mockRestore();
       uploadSpy.mockRestore();
     }
+  });
+});
+
+describe('Regression #16: Layer 2 (@rawchunks/dsp@0.4.1 Host, WCLAP, Match, Strudel & AudioDeck)', () => {
+  afterEach(() => {
+    useDawStore.getState().resetDaw();
+    vi.restoreAllMocks();
+  });
+
+  it('buildStockDeviceParamMaps emits strictly canonical comp/saturator keys without alias keys', () => {
+    const sample: MatchChainParams = {
+      eqBands: Array.from({ length: 8 }, (_, idx) => ({
+        enabled: true,
+        type: 'bell' as const,
+        freq: 80 * Math.pow(2, idx),
+        gainDb: idx % 2 === 0 ? 1.5 : -1.0,
+        q: 1.2,
+      })),
+      comp: {
+        thresholdDb: -16.5,
+        ratio: 3.5,
+        attackMs: 12,
+        releaseMs: 140,
+        kneeDb: 5,
+        makeupDb: 2,
+        mix: 0.85,
+      },
+      saturator: {
+        mode: 'tape',
+        drive: 0.4,
+        mix: 0.65,
+        tone: 0.55,
+      },
+      limiter: {
+        ceilingDb: -0.5,
+        gainDb: 2.5,
+        liftDb: 1.0,
+        releaseMs: 80,
+        clipKnee: 0.25,
+      },
+      stereoWidth: 1.05,
+    };
+
+    const maps = buildStockDeviceParamMaps(sample);
+    expect(maps.comp.threshold).toBe(-16.5);
+    expect(maps.comp.knee).toBe(5);
+    expect('thresholdDb' in maps.comp).toBe(false);
+    expect('kneeDb' in maps.comp).toBe(false);
+
+    expect(maps.saturator.wet).toBe(0.65);
+    expect('mix' in maps.saturator).toBe(false);
+  });
+
+  it('migrates retired Tape (param 3 -> flutter, widened bias), Fold (widened bias), Transient (15: 1-Band), and frozen.devices', () => {
+    const tapeDev: Device = {
+      id: 'dev-tape',
+      kind: 'wclap',
+      pluginId: 'space.rawchunks.tape',
+      name: 'Tape',
+      enabled: true,
+      bypassed: false,
+      params: { '0': 0.5, '1': -0.85, '2': 9600, '3': 0.72, '4': 0.9, '5': -2, headBump: 0.33 },
+    };
+    const migTape = migrateRetiredDevice(tapeDev);
+    expect(migTape.kind).toBe('saturator');
+    expect(migTape.params.flutter).toBeCloseTo(0.72, 4);
+    expect(migTape.params.bump).toBeCloseTo(0.33, 4);
+    expect(migTape.params.bias).toBeCloseTo(-0.85, 4);
+
+    const foldDev: Device = {
+      id: 'dev-fold',
+      kind: 'wclap',
+      pluginId: 'space.rawchunks.fold',
+      name: 'Fold',
+      enabled: true,
+      bypassed: false,
+      params: { '0': 3.5, '1': 0.9, '2': 0.2, '3': 3, '4': 0.8, '5': 0 },
+    };
+    const migFold = migrateRetiredDevice(foldDev);
+    expect(migFold.kind).toBe('saturator');
+    expect(migFold.params.bias).toBeCloseTo(0.9, 4);
+
+    const transDev: Device = {
+      id: 'dev-trans',
+      kind: 'wclap',
+      pluginId: 'space.rawchunks.transient',
+      name: 'Transient',
+      enabled: true,
+      bypassed: false,
+      params: { '0': 0.4, '1': -0.2, '2': -1, '5': 0.85 },
+    };
+    const migTrans = migrateRetiredDevice(transDev);
+    expect(migTrans.pluginId).toBe('space.rawchunks.mtrans');
+    expect(migTrans.params['15']).toBe(1);
+
+    const frozenTrack: DAWTrack = {
+      id: 'trk-frz',
+      name: 'Frozen',
+      type: 'stem',
+      color: '#4ef5b8',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      fx: { reverb: 0, delay: 0, eqLow: 0, eqMid: 0, eqHigh: 0, filter: 1 },
+      clips: [],
+      devices: [],
+      frozen: {
+        opfsKey: 'frz:1',
+        clips: [],
+        devices: [transDev],
+      },
+    };
+    const trackRes = migrateRetiredTrackDevices([frozenTrack]);
+    expect(trackRes.changed).toBe(true);
+    expect(trackRes.tracks[0].frozen?.opfsKey).toBe('frz:1');
+    expect(trackRes.tracks[0].frozen?.devices[0].pluginId).toBe('space.rawchunks.mtrans');
+    expect(trackRes.tracks[0].frozen?.devices[0].params['15']).toBe(1);
+  });
+
+  it('WclapHost.destroy calls dspHost.detachExternalPlugin unless skipHostRemove is set', () => {
+    const detachSpy = vi.spyOn(dspHost, 'detachExternalPlugin').mockImplementation(() => {});
+    const instancesMap = (wclapHost as unknown as { instances: Map<string, unknown> }).instances;
+    instancesMap.set('slot-detach-a', {
+      instanceId: 'slot-detach-a',
+      trackId: 'trk-a',
+      slotId: 'slot-detach-a',
+      manifest: { id: 'space.rawchunks.sculptor', params: [] },
+      params: new Map(),
+      latencySamples: 512,
+      tailSamples: 0,
+      sidechain: false,
+      capabilities: {},
+      notePorts: {},
+      ready: true,
+    });
+    instancesMap.set('slot-detach-b', {
+      instanceId: 'slot-detach-b',
+      trackId: 'trk-b',
+      slotId: 'slot-detach-b',
+      manifest: { id: 'space.rawchunks.denoise', params: [] },
+      params: new Map(),
+      latencySamples: 960,
+      tailSamples: 0,
+      sidechain: false,
+      capabilities: {},
+      notePorts: {},
+      ready: true,
+    });
+
+    wclapHost.destroy('slot-detach-a');
+    expect(detachSpy).toHaveBeenCalledTimes(1);
+    expect(detachSpy).toHaveBeenCalledWith('trk-a', 'slot-detach-a');
+
+    detachSpy.mockClear();
+    wclapHost.destroyAll({ skipHostRemove: true });
+    expect(detachSpy).not.toHaveBeenCalled();
+    expect(instancesMap.has('slot-detach-b')).toBe(false);
+  });
+
+  it('DspHost.setLowLatencyMonitor rehydrates graph, setRecordArm preserves lowLatencyHint, audioLogger arms opt-in, wclap.state.loaded updates latency listeners, and loadReverbIr resamples', async () => {
+    const host = new DspHost();
+    const hostAny = host as unknown as Record<string, unknown>;
+    const posted: Array<Record<string, unknown>> = [];
+    hostAny.ready = true;
+    hostAny.audioCtx = {
+      state: 'running',
+      sampleRate: 48000,
+      close: vi.fn().mockResolvedValue(undefined),
+      resume: vi.fn().mockResolvedValue(undefined),
+      suspend: vi.fn().mockResolvedValue(undefined),
+    };
+    const postSpy = vi.spyOn(hostAny as { post: (m: Record<string, unknown>) => void }, 'post').mockImplementation((msg) => {
+      posted.push(msg);
+    });
+    let loggerRunning = false;
+    const stateSpy = vi.spyOn(audioLogger, 'getState').mockImplementation(() => ({
+      active: loggerRunning,
+      sampleRate: 48000,
+      bufferedSeconds: 0,
+      maxSeconds: 60,
+      level: 0,
+      clipping: false,
+      deviceLabel: null,
+    }));
+    const startSpy = vi.spyOn(audioLogger, 'start').mockImplementation(() => {
+      loggerRunning = true;
+    });
+    const stopSpy = vi.spyOn(audioLogger, 'stop').mockImplementation(() => {
+      loggerRunning = false;
+    });
+
+    // 1. setRecordArm must NOT mutate lowLatencyHint, and must start/stop audioLogger cleanly
+    expect(host.isLowLatencyMonitor()).toBe(false);
+    host.setRecordArm('trk-arm', true);
+    expect(host.isLowLatencyMonitor()).toBe(false);
+    expect(startSpy).toHaveBeenCalledWith(48000);
+    host.setRecordArm('trk-arm', false);
+    expect(stopSpy).toHaveBeenCalled();
+
+    // Retrospective capture opt-in arm/disarm
+    startSpy.mockClear();
+    stopSpy.mockClear();
+    host.setRetrospectiveCaptureArmed(true);
+    expect(host.isRetrospectiveCaptureArmed()).toBe(true);
+    expect(startSpy).toHaveBeenCalledWith(48000);
+    host.setRetrospectiveCaptureArmed(false);
+    expect(host.isRetrospectiveCaptureArmed()).toBe(false);
+    expect(stopSpy).toHaveBeenCalled();
+
+    // 2. wclap.state.loaded updates slot latency, tail, pdcSamples, and notifies subscribeSlotLatency
+    const latencyListener = vi.fn();
+    const unsubLat = host.subscribeSlotLatency(latencyListener);
+    const pendingStateLoadResolvers = hostAny.pendingStateLoadResolvers as Map<
+      string,
+      { resolve: (p: Record<string, number> | null) => void; trackId: string; deviceId: string }
+    >;
+    const resolveLoad = vi.fn();
+    pendingStateLoadResolvers.set('req-77', {
+      resolve: resolveLoad,
+      trackId: 'trk-w',
+      deviceId: 'dev-sculptor',
+    });
+    (hostAny as { handleWorkletMessage: (m: Record<string, unknown>) => void }).handleWorkletMessage({
+      type: 'wclap.state.loaded',
+      reqId: 'req-77',
+      params: { '6': 1 },
+      latencySamples: 64,
+      tailSamples: 256,
+      pdcSamples: 64,
+    });
+    expect(resolveLoad).toHaveBeenCalledWith({ '6': 1 });
+    expect(host.getSlotLatencySamples('trk-w', 'dev-sculptor')).toBe(64);
+    expect(host.getSlotTailSamples('trk-w', 'dev-sculptor')).toBe(256);
+    expect(host.getTelemetry().pdcSamples).toBe(64);
+    expect(latencyListener).toHaveBeenCalledTimes(1);
+    unsubLat();
+
+    // 3. loadReverbIr resamples 44.1 kHz IR to 48 kHz target rate
+    posted.length = 0;
+    const ir441 = new Float32Array(441);
+    for (let i = 0; i < ir441.length; i++) ir441[i] = Math.exp(-i / 100);
+    host.loadReverbIr('trk-rev', 'dev-rev', {
+      sampleRate: 44100,
+      length: 441,
+      duration: 441 / 44100,
+      numberOfChannels: 1,
+      getChannelData: () => ir441,
+    } as unknown as AudioBuffer);
+    const irMsg = posted.find((m) => m.type === 'reverb.loadIr') as
+      | { channels?: number; samples?: Float32Array }
+      | undefined;
+    expect(irMsg).toBeDefined();
+    expect(irMsg!.channels).toBe(1);
+    expect(irMsg!.samples!.length).toBe(480);
+
+    // 4. setLowLatencyMonitor runs beforeRebuild, clears mirrors, rebuilds via init(), and runs afterRebuild
+    host.uploadedClipMeta.set('trk-w:c1', { clipId: 1, sampleRate: 48000, frames: 100, durationSec: 0.01 });
+    const order: string[] = [];
+    const unreg = host.registerRebuildHooks({
+      beforeRebuild: () => {
+        order.push('before');
+      },
+      afterRebuild: async () => {
+        order.push('after');
+      },
+    });
+    const initSpy = vi.spyOn(host, 'init').mockImplementation(async () => {
+      order.push('init');
+      hostAny.ready = true;
+    });
+    await host.setLowLatencyMonitor(true);
+    expect(order).toEqual(['before', 'init', 'after']);
+    expect(host.uploadedClipMeta.size).toBe(0);
+    expect(host.getSlotLatencySamples('trk-w', 'dev-sculptor')).toBeUndefined();
+    unreg();
+    initSpy.mockRestore();
+    postSpy.mockRestore();
+    stateSpy.mockRestore();
+    startSpy.mockRestore();
+    stopSpy.mockRestore();
+  });
+
+  it('Strudel supports chained s().lpf().fast().note(), top-level |, [bd|sd]*4 alternation, multi-line setModifier, and .speed(-1) reverse across synths.ts', async () => {
+    // 1. Chained s().lpf().fast().note() preserves all target modifiers
+    const chained = parseStrudelPattern('s("sawtooth").lpf(1200).fast(2).note("c3 e3 g3")');
+    expect(chained.effectiveBarRate).toBe(2);
+    expect(chained.events).toHaveLength(3);
+    expect(chained.events.every((e) => e.synthSound === 'sawtooth' && e.lpf === 1200)).toBe(true);
+    expect(chained.events.map((e) => e.value)).toEqual(['C3', 'E3', 'G3']);
+
+    // 2. Outer-wins precedence across chained modifiers
+    const outerWins = parseStrudelPattern('s("sine").lpf(900).speed(0.5).note("c3").s("rhodes").lpf(2200).speed(-1)');
+    expect(outerWins.events[0].synthSound).toBe('rhodes');
+    expect(outerWins.events[0].lpf).toBe(2200);
+    expect(outerWins.events[0].speed).toBe(-1);
+
+    // 3. Top-level `|` before whitespace AND deterministic per-hit alternation for `[bd|sd]*4`
+    const topChoice = parseStrudelPattern('s("bd sd | cp hh")');
+    expect(topChoice.cycleCount).toBe(2);
+    expect(topChoice.cycles[0].map((e) => e.value)).toEqual(['bd', 'sd']);
+    expect(topChoice.cycles[1].map((e) => e.value)).toEqual(['cp', 'hh']);
+
+    const fastChoice = parseStrudelPattern('s("[bd|sd]*4")');
+    expect(fastChoice.cycles[0].map((e) => e.value)).toEqual(['bd', 'sd', 'bd', 'sd']);
+    expect(fastChoice.cycles[1].map((e) => e.value)).toEqual(['sd', 'bd', 'sd', 'bd']);
+
+    // 4. Multi-line setModifier handles trailing comments and multi-expression programs cleanly
+    expect(setModifier('s("bd*4") // main kick', 'lpf', 1200)).toBe('s("bd*4").lpf(1200) // main kick');
+    const multiMod = setModifier('s("bd*4")\nnote("c3 e3")', 'speed', -1);
+    expect(multiMod).toContain('stack(');
+    expect(multiMod).toContain(').speed(-1)');
+    const multiParsed = parseStrudelPattern(multiMod);
+    expect(multiParsed.events.length).toBe(6);
+    expect(multiParsed.events.every((e) => e.reversed === true && e.speed === -1)).toBe(true);
+
+    // 5. buildStrudelEvents honors ev.reversed + Math.abs(ev.speed) pitch shift
+    const revBuilt = buildStrudelEvents('note("c3 e3 g3").speed(-2)', 120, 2);
+    expect(revBuilt.synthNotes.length).toBeGreaterThanOrEqual(3);
+    // Reversed order in cycle 0: G3 -> E3 -> C3, all shifted +12 st by Math.abs(-2)
+    expect(revBuilt.synthNotes.slice(0, 3).map((n) => n.midi)).toEqual([67, 64, 60]);
+    expect(revBuilt.synthNotes[0].reversed).toBe(true);
+
+    const revDrums = buildStrudelEvents('s("bd sd").speed(-2)', 120, 2);
+    expect(revDrums.drumHits.slice(0, 2).map((h) => h.voice)).toEqual(['sd', 'bd']);
+    expect(revDrums.drumHits[0].tuneSemi).toBeCloseTo(12, 3);
+    expect(revDrums.drumHits[0].reversed).toBe(true);
+
+    // 6. triggerSampler({ reversed: true }) reverses PCM and mirrors [startSec, endSec]
+    const rampL = new Float32Array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
+    const rampBuf = {
+      sampleRate: 8000,
+      length: 8,
+      duration: 8 / 8000,
+      numberOfChannels: 2,
+      getChannelData: () => rampL,
+    } as unknown as AudioBuffer;
+    let uploadedRevBuf: AudioBuffer | null = null;
+    let uploadedRevKey = '';
+    let capturedZones: Array<{ startSec?: number; endSec?: number }> = [];
+    const engineAny = dawEngine as unknown as {
+      context: { resumeAudioContext: () => Promise<void> };
+    };
+    const initSpy = vi.spyOn(dawEngine, 'init').mockResolvedValue(undefined);
+    const resumeCtxSpy = vi.spyOn(engineAny.context, 'resumeAudioContext').mockResolvedValue(undefined);
+    const uploadSpy = vi
+      .spyOn(dawEngine.host, 'uploadClip')
+      .mockImplementation((key: string, _url: string, buf: AudioBuffer) => {
+        uploadedRevKey = key;
+        uploadedRevBuf = buf;
+        return { clipId: 55, sampleRate: buf.sampleRate, frames: buf.length, durationSec: buf.duration };
+      });
+    const zonesSpy = vi.spyOn(dawEngine.host, 'setSamplerZones').mockImplementation((_tid, zones) => {
+      capturedZones = zones;
+    });
+    const trigSpy = vi.spyOn(dawEngine.host, 'triggerSamplerNote').mockImplementation(() => {});
+
+    await dawEngine.triggerSampler(rampBuf, {
+      clipKey: 'test-ramp',
+      reversed: true,
+      startSec: 0.000125,
+      endSec: 0.00075,
+    });
+    expect(uploadedRevKey).toBe('test-ramp:rev');
+    expect(uploadedRevBuf).not.toBeNull();
+    expect(uploadedRevBuf!.getChannelData(0)[0]).toBeCloseTo(0.8, 5);
+    expect(uploadedRevBuf!.getChannelData(0)[7]).toBeCloseTo(0.1, 5);
+    expect(capturedZones[0].startSec).toBeCloseTo(0.00025, 6);
+    expect(capturedZones[0].endSec).toBeCloseTo(0.000875, 6);
+    initSpy.mockRestore();
+    resumeCtxSpy.mockRestore();
+    uploadSpy.mockRestore();
+    zonesSpy.mockRestore();
+    trigSpy.mockRestore();
+  });
+
+  it('AudioDeck.reset clears src on both deckA and deckB plus pendingSeek and fadeOutDeck', () => {
+    const deck = new AudioDeck();
+    const deckAny = deck as unknown as {
+      deckA: HTMLAudioElement;
+      deckB: HTMLAudioElement;
+      pendingSeek: number | null;
+      fadeOutDeck: HTMLAudioElement | null;
+    };
+    const loadSpyA = vi.spyOn(deckAny.deckA, 'load').mockImplementation(() => {});
+    const loadSpyB = vi.spyOn(deckAny.deckB, 'load').mockImplementation(() => {});
+    vi.spyOn(deckAny.deckA, 'pause').mockImplementation(() => {});
+    vi.spyOn(deckAny.deckB, 'pause').mockImplementation(() => {});
+
+    deckAny.deckA.src = 'https://example.test/song-a.mp3';
+    deckAny.deckB.src = 'https://example.test/song-b.mp3';
+    deckAny.pendingSeek = 12.5;
+    deckAny.fadeOutDeck = deckAny.deckB;
+    expect(deck.hasSource()).toBe(true);
+
+    deck.reset();
+    expect(deck.hasSource()).toBe(false);
+    expect(deckAny.deckA.getAttribute('src')).toBeNull();
+    expect(deckAny.deckB.getAttribute('src')).toBeNull();
+    expect(deckAny.pendingSeek).toBeNull();
+    expect(deckAny.fadeOutDeck).toBeNull();
+    expect(loadSpyA).toHaveBeenCalled();
+    expect(loadSpyB).toHaveBeenCalled();
+  });
+
+  it('Smart-Touch on 65px waveform lane: immediate horizontal drag creates region, 150ms hold sculpts/warps, existing anchor drag warps without selecting', () => {
+    vi.useFakeTimers();
+    const applySpy = vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'seek').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAllTracks').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackBus').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncSectionEdits').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncModRoutes').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setAbCompare').mockImplementation(() => {});
+
+    useDawStore.getState().initProject('song-smart', 'Smart Touch Song', 100, 'https://example.test/smart.wav');
+    useDawStore.setState({ bpm: 120, timeSignature: [4, 4], snapToGrid: false });
+    const masterTrack = useDawStore.getState().tracks[0];
+    const masterClip = masterTrack.clips[0];
+
+    // Seed high-amplitude waveform pyramid (peakMag = 0.85 -> upperPeakY ~ 7px, lowerPeakY ~ 58px on 65px lane)
+    const bins = 256;
+    const mins = new Float32Array(bins).fill(-0.85);
+    const maxs = new Float32Array(bins).fill(0.85);
+    const rms = new Float32Array(bins).fill(0.55);
+    buildWavePyramidFromPeaks(clipCacheKey('master', masterClip, false, 0), mins, maxs, rms, 100);
+
+    const view = render(
+      <StageWave
+        songId="song-smart"
+        track={useDawStore.getState().tracks[0]}
+        trackId="master"
+        totalDuration={100}
+        viewStart={0}
+        viewEnd={100}
+        color="#4ef5b8"
+        stageTool="select"
+      />,
+    );
+    const canvas = view.container.querySelector('canvas.c1-stage-wave-canvas') as HTMLCanvasElement;
+    mockCanvasBox(canvas, 400, 65);
+
+    // 1. Immediate horizontal drag right over the upper peak (y=15 on 65px lane) MUST create a region selection (NOT sculpt!)
+    act(() => {
+      fireEvent.pointerDown(canvas, { pointerId: 1, button: 0, clientX: 80, clientY: 15, pointerType: 'mouse' });
+      fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 160, clientY: 18, pointerType: 'mouse' });
+      fireEvent.pointerUp(canvas, { pointerId: 1, clientX: 160, clientY: 18, pointerType: 'mouse' });
+    });
+    expect(useDawStore.getState().selection).toEqual({ start: 20, end: 40 });
+    expect(useDawStore.getState().tracks[0].sculpt?.anchors ?? []).toHaveLength(0);
+
+    // Clear selection, then 2. Click & HOLD >= 150ms + horizontal drag MUST lock into wave-sculpt/warp (NOT select!)
+    useDawStore.getState().setSelection(null);
+    act(() => {
+      fireEvent.pointerDown(canvas, { pointerId: 2, button: 0, clientX: 200, clientY: 15, pointerType: 'mouse' });
+      vi.advanceTimersByTime(170);
+      fireEvent.pointerMove(canvas, { pointerId: 2, clientX: 240, clientY: 15, pointerType: 'mouse' });
+      fireEvent.pointerUp(canvas, { pointerId: 2, clientX: 240, clientY: 15, pointerType: 'mouse' });
+    });
+    expect(useDawStore.getState().selection).toBeNull();
+    const afterHoldAnchors = useDawStore.getState().tracks[0].sculpt?.anchors ?? [];
+    expect(afterHoldAnchors).toHaveLength(1);
+    expect(Math.abs(afterHoldAnchors[0].timeShift)).toBeGreaterThan(0.01);
+
+    // Re-render with updated track so placed anchor is in props
+    view.rerender(
+      <StageWave
+        songId="song-smart"
+        track={useDawStore.getState().tracks[0]}
+        trackId="master"
+        totalDuration={100}
+        viewStart={0}
+        viewEnd={100}
+        color="#4ef5b8"
+        stageTool="select"
+      />,
+    );
+    mockCanvasBox(canvas, 400, 65);
+
+    // 3. Direct click on the ALREADY-PLACED anchor dot + horizontal drag MUST warp it directly (zero region selected)
+    const placed = useDawStore.getState().tracks[0].sculpt!.anchors![0];
+    const ax = placed.position * 400;
+    const ay = Math.max(5, Math.min(60, 32.5 - Math.min(0.44, Math.max(0.12, 0.24 + (placed.gainDb / 36) * 0.2)) * 65));
+    const prevShift = placed.timeShift;
+    act(() => {
+      fireEvent.pointerDown(canvas, { pointerId: 3, button: 0, clientX: ax, clientY: ay, pointerType: 'mouse' });
+      fireEvent.pointerMove(canvas, { pointerId: 3, clientX: ax - 24, clientY: ay, pointerType: 'mouse' });
+      fireEvent.pointerUp(canvas, { pointerId: 3, clientX: ax - 24, clientY: ay, pointerType: 'mouse' });
+    });
+    expect(useDawStore.getState().selection).toBeNull();
+    expect(useDawStore.getState().tracks[0].sculpt!.anchors![0].timeShift).not.toBeCloseTo(prevShift, 2);
+
+    applySpy.mockRestore();
+    view.unmount();
+    vi.useRealTimers();
+    useDawStore.getState().resetDaw();
+  });
+
+  it('Atomic Cmd+Z / Ctrl+Z undo reverts multi-frame wave-sculpt & warp-pin drags in 1 step across Master & Stem (both local Zustand and Loro)', () => {
+    const applySpy = vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAllTracks').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackBus').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAuxReturns').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMetronome').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setDimSolo').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncGraph').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'clearAutomation').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncSectionEdits').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncModRoutes').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncGlobalMods').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setAbCompare').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => {});
+
+    useDawStore.getState().initProject('song-undo-sculpt', 'Undo Sculpt', 60, 'https://example.test/m.wav');
+    const stemTrack: DAWTrack = {
+      ...structuredClone(useDawStore.getState().tracks[0]),
+      id: 'stem-vocals',
+      name: 'VOCALS',
+      type: 'stem',
+      clips: [
+        {
+          id: 'clip-vocals',
+          name: 'VOCALS',
+          url: 'https://example.test/voc.wav',
+          startTime: 0,
+          offset: 0,
+          duration: 60,
+        },
+      ],
+    };
+    useDawStore.setState((s) => ({ tracks: [...s.tracks, stemTrack], past: [], future: [] }));
+    dawDoc.reset();
+    syncStoreToLoro('sync:init', false);
+
+    // 1. Multi-frame stem sculpt gesture (simulating a >400ms drag with passive-history attempts mid-drag)
+    beginHistoryGesture();
+    useDawStore.getState().pushHistory();
+    for (let step = 1; step <= 8; step++) {
+      const prev = useDawStore.getState();
+      useDawStore.getState().updateTrackSculpt('stem-vocals', {
+        mode: 'granular',
+        anchors: [
+          {
+            id: 'pk-stem-1',
+            position: 0.4,
+            radius: 0.05,
+            gainDb: step * 1.5,
+            timeShift: step * 0.04,
+            bend: step * 0.05,
+            smash: 0,
+            smooth: 0,
+            sharpen: 0.3,
+            polarity: 'upper',
+          },
+        ],
+      });
+      // Passive history MUST be suppressed while gesture is active
+      useDawStore.getState().recordPassiveHistory(prev);
+    }
+    endHistoryGesture('local:sculpt');
+
+    expect(useDawStore.getState().past).toHaveLength(1);
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'stem-vocals')?.sculpt?.anchors).toHaveLength(1);
+
+    // 1 single local undo MUST clear stem sculpt AND invoke dawEngine.applyTrackSculpt('stem-vocals')
+    applySpy.mockClear();
+    expect(useDawStore.getState().undo()).toBe(true);
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'stem-vocals')?.sculpt?.anchors ?? []).toHaveLength(0);
+    expect(applySpy).toHaveBeenCalledWith('stem-vocals');
+
+    // 2. Multi-frame warp-pin gesture (10 upsertClipWarpMarker calls) collapses into 1 single undo step
+    useDawStore.getState().clearHistory();
+    beginHistoryGesture();
+    for (let i = 1; i <= 10; i++) {
+      useDawStore.getState().upsertClipWarpMarker('master', 'clip-master', {
+        id: 'wp-1',
+        sourceSec: 10,
+        timelineSec: 10 + i * 0.15,
+      });
+    }
+    endHistoryGesture('local:warp');
+    expect(useDawStore.getState().past).toHaveLength(1);
+    expect(useDawStore.getState().undo()).toBe(true);
+    expect(useDawStore.getState().tracks[0].clips[0].warpMarkers ?? []).toHaveLength(0);
+
+    // 3. Connected Loro collaborative room mode: 1 single undo reverts sculpt back to flat AND calls applyTrackSculpt
+    useDawStore.getState().clearHistory();
+    dawDoc.reset();
+    syncStoreToLoro('sync:init', false);
+    const statusSpy = vi.spyOn(roomSync, 'getStatus').mockReturnValue('connected');
+    const roleSpy = vi.spyOn(roomSync, 'getRole').mockReturnValue('editor');
+
+    beginHistoryGesture();
+    useDawStore.getState().pushHistory();
+    useDawStore.getState().updateTrackSculpt('stem-vocals', {
+      mode: 'granular',
+      anchors: [
+        {
+          id: 'pk-loro-1',
+          position: 0.5,
+          radius: 0.04,
+          gainDb: 9,
+          timeShift: 0.2,
+          bend: 0.15,
+          smash: 0,
+          smooth: 0,
+          sharpen: 0.4,
+          polarity: 'upper',
+        },
+      ],
+    });
+    endHistoryGesture('local:sculpt');
+
+    expect(dawDoc.canUndo()).toBe(true);
+    applySpy.mockClear();
+    expect(useDawStore.getState().undo()).toBe(true);
+    const undoneStem = useDawStore.getState().tracks.find((t) => t.id === 'stem-vocals');
+    expect(undoneStem?.sculpt?.anchors ?? []).toHaveLength(0);
+    expect(undoneStem?.clips[0].sculpt?.anchors ?? []).toHaveLength(0);
+    expect(applySpy).toHaveBeenCalledWith('stem-vocals');
+
+    // Redo restores it cleanly in 1 step
+    expect(useDawStore.getState().redo()).toBe(true);
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'stem-vocals')?.sculpt?.anchors).toHaveLength(1);
+
+    statusSpy.mockRestore();
+    roleSpy.mockRestore();
+    applySpy.mockRestore();
+    useDawStore.getState().resetDaw();
   });
 });
