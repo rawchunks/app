@@ -4225,6 +4225,7 @@ export class DspHost {
     }>;
     capabilities?: ClapCapabilities;
     notePorts?: ClapNotePortsMeta;
+    webviewUri?: string;
     mode: string;
   }> {
     const numId = this.getNumericTrackId(trackId);
