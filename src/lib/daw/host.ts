@@ -4737,6 +4737,7 @@ export class DspHost {
           timeSec: p.time,
           value: scaleDeviceAutomationPoint('spatial', pKey, p.value, trim),
           curve: p.curve ?? 0,
+          ...(p.curveMode ? { curveMode: p.curveMode } : {}),
         })),
       });
       return;
@@ -4773,6 +4774,7 @@ export class DspHost {
           timeSec: p.time,
           value: scaleDeviceAutomationPoint(inferredKind, pKey, p.value, trim),
           curve: p.curve ?? 0,
+          ...(p.curveMode ? { curveMode: p.curveMode } : {}),
         })),
       });
       return;
@@ -4788,6 +4790,7 @@ export class DspHost {
         timeSec: p.time,
         value: scaleAutomationPoint(targetParam, p.value, lane.trimOffset || 0),
         curve: p.curve ?? 0,
+        ...(p.curveMode ? { curveMode: p.curveMode } : {}),
       })),
     });
   }
