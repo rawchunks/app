@@ -4932,6 +4932,7 @@ export class DspHost {
       ...(note.hpfHz !== undefined ? { hpfHz: note.hpfHz } : {}),
       ...(note.pan !== undefined ? { pan: note.pan } : {}),
       ...(note.gain !== undefined ? { gain: note.gain } : {}),
+      ...(note.reversed ? { reversed: true } : {}),
     };
     const readyNow = this.isTrackInstrumentReady(trackId);
     if (!readyNow) {
@@ -5006,6 +5007,7 @@ export class DspHost {
         ...n,
         midi: effectiveMidi,
         ...(slideLpf !== undefined ? { lpfHz: slideLpf } : {}),
+        ...(n.reversed ? { reversed: true } : {}),
         wave: encodeSynthWave(n.wave),
       };
     });
