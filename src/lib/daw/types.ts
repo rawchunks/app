@@ -972,6 +972,7 @@ export interface DAWState {
   setTempoMap: (nodes: TempoNode[]) => void;
   meterMap: MeterNode[];
   setMeterMap: (nodes: MeterNode[]) => void;
+  setTimeSignature: (sig: [number, number]) => void;
   markers: Marker[];
   setMarkers: (markers: Marker[]) => void;
   addMarker: (marker: Omit<Marker, 'id'> & { id?: string }) => Marker;
@@ -980,6 +981,7 @@ export interface DAWState {
   setVcaGroups: (groups: VcaStrip[]) => void;
   setVcaGain: (vcaIdx: number, gain: number) => void;
   setVcaMute: (vcaIdx: number, muted: boolean) => void;
+  setVcaSolo: (vcaIdx: number, solo: boolean) => void;
   modMacros: [number, number, number, number];
   setModMacro: (idx: number, value: number) => void;
   modSources: GlobalModSource[];
@@ -1095,6 +1097,8 @@ export interface DAWState {
     seed?: { lanes?: readonly TakeLane[]; sourceUrls?: Record<string, string> },
   ) => void;
   addInstrumentTrack: (kind: InstrumentKind, name?: string) => DAWTrack;
+  freezeTrack: (trackId: string) => Promise<boolean>;
+  unfreezeTrack: (trackId: string) => Promise<boolean>;
   setTrackAutoMode: (trackId: string, mode: AutoMode) => void;
 
   // Project & Transport actions
@@ -1309,6 +1313,7 @@ export function createDefaultVcaGroups(): VcaStrip[] {
     name: `VCA ${index + 1}`,
     gain: 1,
     muted: false,
+    solo: false,
   }));
 }
 
@@ -1425,10 +1430,10 @@ export const DEFAULT_DEVICE_PARAMS: Record<DeviceKind, Record<string, number | s
     resonance: 0.707,
     gain: 1.0,
     playbackMode: 'repitch',
-    grainMs: 55,
-    density: 4,
-    jitter: 0.35,
-    detune: 0.12,
+    grainMs: 60,
+    density: 8,
+    jitter: 0.15,
+    detune: 5,
     spread: 0.35,
   },
   filter: {
