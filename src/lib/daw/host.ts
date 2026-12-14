@@ -5049,10 +5049,27 @@ export class DspHost {
     this.post({ type: 'drum.schedule', trackId: numId, clear, hits: encoded });
   }
 
-  public setSamplerZones(trackId: string, zones: SamplerZoneConfig[]): void {
+  public setSamplerZones(
+    trackId: string,
+    zones: SamplerZoneConfig[],
+    deviceId?: string,
+  ): void {
     const numId = this.getNumericTrackId(trackId);
-    this.ensureInstrumentDevice(trackId, 'sampler');
-    this.post({ type: 'sampler.zones', trackId: numId, zones });
+    const slotId = deviceId
+      ? this.getDeviceSlotId(trackId, deviceId)
+      : this.ensureInstrumentDevice(trackId, 'sampler');
+    const normalized = zones.slice(0, 64).map((z) => ({
+      ...z,
+      loopMode:
+        typeof z.loopMode === 'number'
+          ? Math.max(0, Math.min(2, Math.round(z.loopMode)))
+          : z.loopMode === 'pingpong'
+            ? 2
+            : z.loopMode === 'forward' || z.loopMode === true
+              ? 1
+              : 0,
+    }));
+    this.post({ type: 'sampler.zones', trackId: numId, slotId, zones: normalized });
   }
 
   public triggerSamplerNote(trackId: string, midi: number, velocity = 0.9, pan = 0): void {
@@ -5180,9 +5197,9 @@ export class DspHost {
       type: 'sampler.zone.rr',
       trackId: numId,
       slotId,
-      zoneIdx: Math.max(0, Math.min(15, Math.round(zoneIdx))),
-      rrGroup: Math.max(0, Math.round(rrGroup)),
-      rrIndex: Math.max(0, Math.round(rrIndex)),
+      zoneIdx: Math.max(0, Math.min(63, Math.round(zoneIdx))),
+      rrGroup: Math.max(0, Math.min(16, Math.round(rrGroup))),
+      rrIndex: Math.max(0, Math.min(255, Math.round(rrIndex))),
     });
   }
 
