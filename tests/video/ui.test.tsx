@@ -956,11 +956,11 @@ describe('Video Page UI Flows', () => {
     expect(screen.queryByText(/Producer/i)).toBeNull();
 
     // Paginated Director Chat shows latest page first & navigates Earlier/Newer
-    expect(screen.getByText('Direction note #6')).toBeTruthy();
+    expect(await screen.findByText('Direction note #6')).toBeTruthy();
     expect(screen.queryByText('Direction note #1')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Earlier messages' }));
-    expect(screen.getByText('Direction note #1')).toBeTruthy();
+    expect(await screen.findByText('Direction note #1')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Jump to latest messages' })).toBeTruthy();
   });
 });
