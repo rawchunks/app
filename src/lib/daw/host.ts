@@ -5026,6 +5026,10 @@ export class DspHost {
       ...(hit.pan !== undefined ? { pan: hit.pan } : {}),
       ...(hit.tuneSemi !== undefined ? { tuneSemi: hit.tuneSemi } : {}),
       ...(hit.decayScale !== undefined ? { decayScale: hit.decayScale } : {}),
+      ...(hit.durationSec !== undefined && Number.isFinite(hit.durationSec)
+        ? { durationSec: Math.max(0, hit.durationSec) }
+        : {}),
+      ...(hit.reversed ? { reversed: true } : {}),
     });
   }
 
@@ -5037,6 +5041,10 @@ export class DspHost {
     const encoded = hits.map((h) => ({
       ...h,
       voice: encodeDrumVoice(h.voice),
+      ...(h.durationSec !== undefined && Number.isFinite(h.durationSec)
+        ? { durationSec: Math.max(0, h.durationSec) }
+        : {}),
+      ...(h.reversed ? { reversed: true } : {}),
     }));
     this.post({ type: 'drum.schedule', trackId: numId, clear, hits: encoded });
   }
