@@ -176,3 +176,134 @@ export function upsertWindowAutomationLane(opts: {
     points: deduped,
   };
 }
+
+export function findWclapWetParamKey(
+  params: Record<string, number | string | boolean> | undefined,
+): string | null {
+  if (!params) return null;
+  for (const key of Object.keys(params)) {
+    const lower = key.trim().toLowerCase();
+    if (lower === 'wet' || lower === 'mix' || lower === 'drywet' || lower === 'dry_wet') {
+      return key;
+    }
+  }
+  return null;
+}
+
+export function isDeviceParamAutomatable(kind: DeviceKind, paramKey: string): boolean {
+  if (kind === 'wclap') {
+    return paramKey.trim().length > 0 && Number.isFinite(Number(paramKey));
+  }
+  return resolveDeviceParamId(kind, paramKey) !== null;
+}
+
+export function getBaseDeviceParamValue(device: Device, paramKey: string): number {
+  const raw = device.params?.[paramKey];
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'boolean') return raw ? 1 : 0;
+  const def = (DEFAULT_DEVICE_PARAMS[device.kind] as Record<string, unknown> | undefined)?.[paramKey];
+  if (typeof def === 'number' && Number.isFinite(def)) return def;
+  if (typeof def === 'boolean') return def ? 1 : 0;
+  if (device.kind === 'eq' && paramKey.endsWith('Gain')) return 0;
+  if (device.kind === 'eq' && paramKey.endsWith('Q')) return 1;
+  if (device.kind === 'eq' && paramKey.endsWith('DynRange')) return 0;
+  if (device.kind === 'eq' && paramKey.endsWith('DynThreshold')) return -18;
+  const range = getDeviceParamRange(device.kind, paramKey);
+  return range ? range.min : 0;
+}
+
+export function readScopedDevice(
+  trackId: string,
+  device: Device,
+  automationLanes: readonly AutomationLane[],
+  selection: { start: number; end: number } | null | undefined,
+  duration: number,
+): Device {
+  const win = getActiveSectionSelection(selection, duration);
+  if (!win) return device;
+  const prefix = `device:${device.id}:`;
+  const matching = automationLanes.filter(
+    (l) => l.trackId === trackId && (l.deviceId === device.id || l.param.startsWith(prefix)),
+  );
+  if (matching.length === 0) return device;
+  const mid = (win.start + win.end) * 0.5;
+  const nextParams: Record<string, number | string | boolean> = { ...(device.params ?? {}) };
+  let changed = false;
+  for (const lane of matching) {
+    const pKey = lane.paramKey || (lane.param.startsWith(prefix) ? lane.param.slice(prefix.length) : '');
+    if (!pKey) continue;
+    const norm = evaluateAutomationLaneNorm(lane, mid);
+    if (norm === null) continue;
+    nextParams[pKey] = scaleDeviceAutomationUiValue(device.kind, pKey, norm, 0);
+    changed = true;
+  }
+  return changed ? { ...device, params: nextParams } : device;
+}
+
+export function readScopedTrackMixer(
+  track: DAWTrack | undefined,
+  automationLanes: readonly AutomationLane[],
+  selection: { start: number; end: number } | null | undefined,
+  duration: number,
+): { volume: number; pan: number } {
+  const baseVol = track?.mixer?.volume ?? track?.volume ?? VOLUME_BOUNDS.default;
+  const basePan = track?.mixer?.pan ?? track?.pan ?? 0;
+  if (!track) return { volume: baseVol, pan: basePan };
+  const win = getActiveSectionSelection(selection, duration);
+  if (!win) return { volume: baseVol, pan: basePan };
+  const mid = (win.start + win.end) * 0.5;
+  const volLane = automationLanes.find(
+    (l) => l.trackId === track.id && (l.param === 'volume' || l.param === 'volumeDb'),
+  );
+  const panLane = automationLanes.find((l) => l.trackId === track.id && l.param === 'pan');
+  const volNorm = evaluateAutomationLaneNorm(volLane, mid);
+  const panNorm = evaluateAutomationLaneNorm(panLane, mid);
+  return {
+    volume: volNorm !== null ? scaleAutomationPoint('volume', volNorm) : baseVol,
+    pan: panNorm !== null ? scaleAutomationPoint('pan', panNorm) : basePan,
+  };
+}
+
+export function readScopedTrackBus(
+  track: DAWTrack | undefined,
+  automationLanes: readonly AutomationLane[],
+  selection: { start: number; end: number } | null | undefined,
+  duration: number,
+): Bus {
+  const base: Bus = { ...DEFAULT_BUS, ...(track?.bus ?? {}) };
+  if (!track) return base;
+  const win = getActiveSectionSelection(selection, duration);
+  if (!win) return base;
+  const mid = (win.start + win.end) * 0.5;
+  const next: Bus = { ...base };
+  for (const key of ['width', 'trimDb', 'hpfHz', 'sendA', 'sendB'] as const) {
+    const lane = automationLanes.find((l) => l.trackId === track.id && l.param === key);
+    const norm = evaluateAutomationLaneNorm(lane, mid);
+    if (norm !== null) {
+      next[key] = scaleAutomationPoint(key, norm);
+    }
+  }
+  return next;
+}
+
+export function readScopedTrackSpatial(
+  track: DAWTrack | undefined,
+  automationLanes: readonly AutomationLane[],
+  selection: { start: number; end: number } | null | undefined,
+  duration: number,
+): Spatial {
+  const base: Spatial = { ...DEFAULT_SPATIAL, ...(track?.spatial ?? {}) };
+  if (!track) return base;
+  const win = getActiveSectionSelection(selection, duration);
+  if (!win) return base;
+  const mid = (win.start + win.end) * 0.5;
+  const next: Spatial = { ...base };
+  for (const key of SPATIAL_WINDOW_PARAMS) {
+    const lane = automationLanes.find((l) => l.trackId === track.id && l.param === `spatial:${key}`);
+    const norm = evaluateAutomationLaneNorm(lane, mid);
+    if (norm !== null) {
+      next[key] = scaleDeviceAutomationUiValue('spatial', key, norm, 0);
+    }
+  }
+  return next;
+}
