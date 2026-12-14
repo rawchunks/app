@@ -544,6 +544,7 @@ export interface AutomationPoint {
   time: number;
   value: number;
   curve?: number;
+  curveMode?: 'quad' | 'step' | 'smoothstep';
 }
 
 export interface AutomationLane {
