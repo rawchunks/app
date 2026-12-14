@@ -181,6 +181,7 @@ export interface VcaStrip {
   name: string;
   gain: number;
   muted: boolean;
+  solo: boolean;
   color?: string;
 }
 
@@ -200,6 +201,9 @@ export interface ControlRoomState {
   checkMode: MonitorCheckMode;
   crossfeed: number;
   dim: boolean;
+  dimDb: number;
+  monitorLevelDb: number;
+  refDelta: boolean;
   talkbackDim: boolean;
   muted: boolean;
   calId?: string;
@@ -216,6 +220,9 @@ export function createDefaultControlRoomState(): ControlRoomState {
     checkMode: 'stereo',
     crossfeed: 0,
     dim: false,
+    dimDb: -12,
+    monitorLevelDb: 0,
+    refDelta: false,
     talkbackDim: false,
     muted: false,
     calId: 'flat',
