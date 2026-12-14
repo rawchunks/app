@@ -88,6 +88,7 @@ export interface SamplerZone {
   gainDb: number;
   pan: number;
   loopMode: SamplerLoopMode | boolean;
+  reversed?: boolean;
   rrGroup?: number;
   rrIndex?: number;
 }
