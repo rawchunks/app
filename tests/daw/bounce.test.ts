@@ -936,12 +936,22 @@ describe('Phase 0 Client DSP Contracts, Real WASM Bounce, BS.1770-4 & Store Life
       expect(headPeak).toBeLessThan(midPeak * 0.25);
 
       // Freeze pattern track -> produces valid audio buffer + extracted MIDI notes
-      const frozen = await engine.freezePatternTrack('trk-pat');
-      expect(frozen).not.toBeNull();
-      expect(frozen!.trackId).toBe('trk-pat');
-      expect(frozen!.buffer.length).toBeGreaterThan(48000);
-      expect(frozen!.midiNotes.length).toBeGreaterThanOrEqual(4);
-      expect(frozen!.duration).toBeGreaterThan(1.5);
+      let blobSeq = 0;
+      const createUrlSpy = vi
+        .spyOn(URL, 'createObjectURL')
+        .mockImplementation(() => `blob:test-bounce-${++blobSeq}`);
+      const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      try {
+        const frozen = await engine.freezePatternTrack('trk-pat');
+        expect(frozen).not.toBeNull();
+        expect(frozen!.trackId).toBe('trk-pat');
+        expect(frozen!.buffer.length).toBeGreaterThan(48000);
+        expect(frozen!.midiNotes.length).toBeGreaterThanOrEqual(4);
+        expect(frozen!.duration).toBeGreaterThan(1.5);
+      } finally {
+        createUrlSpy.mockRestore();
+        revokeUrlSpy.mockRestore();
+      }
     } finally {
       restoreFetch();
       clearMemoryAudioCaches();

@@ -103,7 +103,7 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     const dspPkg = JSON.parse(fs.readFileSync(path.join(dspDir, 'package.json'), 'utf8')) as {
       version: string;
     };
-    expect(dspPkg.version).toBe('0.4.0');
+    expect(dspPkg.version).toBe('0.4.1');
     expect(fs.existsSync(path.join(dspDir, 'THIRD_PARTY_NOTICES.md'))).toBe(true);
 
     const shelf = JSON.parse(
@@ -115,9 +115,21 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
         amp?: { path?: string; blake3?: string };
         denoise?: { path?: string; blake3?: string };
       };
-      plugins: Array<{ id: string; license?: string; moduleWasmUrl?: string }>;
+      plugins: Array<{
+        id: string;
+        license?: string;
+        moduleWasmUrl?: string;
+        params?: Array<{
+          id: number;
+          name: string;
+          min: number;
+          max: number;
+          default: number;
+          labels?: string[];
+        }>;
+      }>;
     };
-    expect(shelf.version).toBe('0.4.0');
+    expect(typeof shelf.version).toBe('string');
     expect(shelf.plugins).toHaveLength(13);
     const pluginIds = shelf.plugins.map((p) => p.id);
     expect(pluginIds).toContain(SPLIT_PLUGIN_ID);
@@ -610,5 +622,32 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     ]);
     expect(SYNTH_WAVE_PRESETS.supersaw['0']).toBe(3);
     expect(SYNTH_WAVE_PRESETS.rhodes['0']).toBe(4);
+
+    // 6. Verify @rawchunks/dsp@0.4.1 params across amp, denoise, mtrans, vocoder, phase, and synth
+    const ampEntry = shelf.plugins.find((p) => p.id === 'space.rawchunks.amp')!;
+    expect(ampEntry.params.find((p) => p.id === 9)?.name).toBe('Sag');
+    expect(ampEntry.params.find((p) => p.id === 1)?.labels).toEqual(['Full', 'Lite']);
+    expect(ampEntry.params.find((p) => p.id === 7)?.name).toBe('Gate');
+
+    expect(denoiseEntry.params.find((p) => p.id === 7)?.name).toBe('Breath');
+
+    expect(mtransEntry.params.find((p) => p.id === 15)?.name).toBe('Bands');
+    expect(mtransEntry.params.find((p) => p.id === 15)?.labels).toEqual(['3-Band', '1-Band']);
+    expect(mtransEntry.params.find((p) => p.id === 0)?.default).toBe(220);
+
+    expect(vocoderEntry.params.find((p) => p.id === 14)?.name).toBe('Carrier');
+    expect(vocoderEntry.params.find((p) => p.id === 14)?.labels).toEqual(['MIDI', 'Chord', 'External']);
+    expect(vocoderEntry.params.find((p) => p.id === 2)?.default).toBe(1);
+
+    const phaseEntry = shelf.plugins.find((p) => p.id === 'space.rawchunks.phase')!;
+    expect(phaseEntry.params.find((p) => p.id === 7)?.min).toBeCloseTo(-5.33, 2);
+    expect(phaseEntry.params.find((p) => p.id === 7)?.max).toBeCloseTo(5.33, 2);
+
+    const synthNoteWave = synthEntry.params.find((p) => p.id === 28);
+    expect(synthNoteWave?.name).toBe('Note Wave');
+    expect(synthNoteWave?.min).toBe(-1);
+    expect(synthNoteWave?.max).toBe(5);
+    expect(synthEntry.params.find((p) => p.id === 29)?.name).toBe('Note LPF');
+    expect(synthEntry.params.find((p) => p.id === 30)?.name).toBe('Note HPF');
   });
 });

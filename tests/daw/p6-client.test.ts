@@ -166,7 +166,6 @@ function makeSessionWrapper(overrides: Partial<SessionContextValue> = {}): React
       spentAtomics: '0',
       suspendedAtomics: '0',
       packs: [],
-      paypalClientId: '',
       environment: 'sandbox',
     },
     creditsLoading: false,
