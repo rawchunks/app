@@ -307,3 +307,80 @@ export function readScopedTrackSpatial(
   }
   return next;
 }
+
+export function buildTrackWindowLane(
+  track: DAWTrack,
+  param: TrackWindowParam,
+  rawValue: number,
+  existingLane: AutomationLane | null | undefined,
+  win: SectionWindow,
+): AutomationLane {
+  const baseRaw =
+    param === 'volume'
+      ? (track.mixer?.volume ?? track.volume ?? VOLUME_BOUNDS.default)
+      : param === 'pan'
+        ? (track.mixer?.pan ?? track.pan ?? 0)
+        : param === 'width'
+          ? (track.bus?.width ?? DEFAULT_BUS.width)
+          : param === 'trimDb'
+            ? (track.bus?.trimDb ?? DEFAULT_BUS.trimDb)
+            : param === 'hpfHz'
+              ? (track.bus?.hpfHz ?? DEFAULT_BUS.hpfHz)
+              : param === 'sendA'
+                ? (track.bus?.sendA ?? DEFAULT_BUS.sendA)
+                : (track.bus?.sendB ?? DEFAULT_BUS.sendB);
+  return upsertWindowAutomationLane({
+    existingLane,
+    trackId: track.id,
+    param,
+    start: win.start,
+    end: win.end,
+    valueNorm: automationValueToNorm(param, rawValue),
+    baseNorm: automationValueToNorm(param, baseRaw),
+  });
+}
+
+export function buildDeviceParamWindowLane(
+  trackId: string,
+  device: Device,
+  paramKey: string,
+  rawValue: number,
+  existingLane: AutomationLane | null | undefined,
+  win: SectionWindow,
+  explicitBaseRaw?: number,
+): AutomationLane {
+  const baseRaw = explicitBaseRaw !== undefined ? explicitBaseRaw : getBaseDeviceParamValue(device, paramKey);
+  const param = `device:${device.id}:${paramKey}`;
+  return upsertWindowAutomationLane({
+    existingLane,
+    trackId,
+    param,
+    deviceId: device.id,
+    paramKey,
+    start: win.start,
+    end: win.end,
+    valueNorm: normalizeDeviceParam(device.kind, paramKey, rawValue),
+    baseNorm: normalizeDeviceParam(device.kind, paramKey, baseRaw),
+  });
+}
+
+export function buildSpatialWindowLane(
+  track: DAWTrack,
+  key: SpatialWindowParam,
+  rawValue: number,
+  existingLane: AutomationLane | null | undefined,
+  win: SectionWindow,
+): AutomationLane {
+  const baseSpatial = { ...DEFAULT_SPATIAL, ...(track.spatial ?? {}) };
+  const baseRaw = baseSpatial[key];
+  const param = `spatial:${key}`;
+  return upsertWindowAutomationLane({
+    existingLane,
+    trackId: track.id,
+    param,
+    start: win.start,
+    end: win.end,
+    valueNorm: normalizeDeviceParam('spatial', key, rawValue),
+    baseNorm: normalizeDeviceParam('spatial', key, baseRaw),
+  });
+}
