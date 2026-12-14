@@ -473,7 +473,7 @@ export function decodeMuscriptorPianoRoll(
 }
 
 /**
- * Polyphonic hysteresis note decoder over Basic Pitch 88-key frame & onset posteriors.
+ * Polyphonic hysteresis note decoder over 50 Hz 88-key frame & onset posteriors.
  * Supports simultaneous chords across all 88 piano keys (MIDI 21..108).
  */
 export function decodePolyphonicPosteriors(
@@ -486,11 +486,11 @@ export function decodePolyphonicPosteriors(
   const onsetThresh = opts?.onsetThreshold ?? 0.5;
   const frameThresh = opts?.frameThreshold ?? 0.3;
   const minNoteFrames = opts?.minNoteFrames ?? 5;
-  const secPerFrame = BASIC_PITCH_FFT_HOP / BASIC_PITCH_SAMPLE_RATE;
+  const secPerFrame = 1 / MUSCRIPTOR_FPS;
   const stepsPerSec = (bpm / 60) * 4;
   const notes: PianoRollNote[] = [];
 
-  for (let pitchIdx = 0; pitchIdx < 88; pitchIdx++) {
+  for (let pitchIdx = 0; pitchIdx < MUSCRIPTOR_NUM_KEYS; pitchIdx++) {
     const midi = MIDI_OFFSET + pitchIdx;
     let activeStart = -1;
     let peakConf = 0;
@@ -503,7 +503,7 @@ export function decodePolyphonicPosteriors(
         const startSec = activeStart * secPerFrame;
         const durSec = lenFrames * secPerFrame;
         notes.push({
-          id: `bp-${midi}-${notes.length + 1}`,
+          id: `ms-${midi}-${notes.length + 1}`,
           midi,
           pitch: midiToPitchName(midi),
           startTime: Number((startSec * stepsPerSec).toFixed(3)),
@@ -517,11 +517,11 @@ export function decodePolyphonicPosteriors(
     };
 
     for (let f = 0; f < numFrames; f++) {
-      const idx = f * 88 + pitchIdx;
+      const idx = f * MUSCRIPTOR_NUM_KEYS + pitchIdx;
       const fp = frameProbs[idx] ?? 0;
       const op = onsetProbs[idx] ?? 0;
-      const prevOp = f > 0 ? (onsetProbs[(f - 1) * 88 + pitchIdx] ?? 0) : 0;
-      const nextOp = f + 1 < numFrames ? (onsetProbs[(f + 1) * 88 + pitchIdx] ?? 0) : 0;
+      const prevOp = f > 0 ? (onsetProbs[(f - 1) * MUSCRIPTOR_NUM_KEYS + pitchIdx] ?? 0) : 0;
+      const nextOp = f + 1 < numFrames ? (onsetProbs[(f + 1) * MUSCRIPTOR_NUM_KEYS + pitchIdx] ?? 0) : 0;
       const isOnsetPeak = op >= onsetThresh && op >= prevOp && op >= nextOp;
 
       if (isOnsetPeak) {
