@@ -2561,6 +2561,7 @@ export async function handleBounceRequest(
                   hpfHz: n.hpfHz,
                   pan: n.pan,
                   gain: n.gain,
+                  reversed: n.reversed,
                 });
               }
             }
