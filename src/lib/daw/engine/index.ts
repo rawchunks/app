@@ -1591,6 +1591,10 @@ export class Engine {
     this.host.setPlacementFxParam(trackId, clipId, slotId, paramId, value);
   }
 
+  public clearSamplerZones(trackId: string, deviceId?: string): void {
+    this.host.clearSamplerZones(trackId, deviceId);
+  }
+
   public setSamplerZoneRoundRobin(
     trackId: string,
     deviceId: string,
