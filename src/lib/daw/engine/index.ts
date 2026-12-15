@@ -626,8 +626,8 @@ export class Engine {
     this.host.syncModRoutes(routes, tracks ?? this.context.session.getState().tracks);
   }
 
-  public setAutomationLane(lane: AutomationLane): void {
-    this.host.setAutomationLane(lane);
+  public setAutomationLane(lane: AutomationLane, deviceKind?: DeviceKind): void {
+    this.host.setAutomationLane(lane, deviceKind);
   }
 
   public clearAutomation(trackId: string, target?: string): void {
