@@ -692,6 +692,15 @@ function createSandboxedWasiImports(): WebAssembly.Imports {
   };
 }
 
+function isRelativeWebviewPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('//')) return false;
+  const colonIdx = trimmed.indexOf(':');
+  const slashIdx = trimmed.indexOf('/');
+  if (colonIdx >= 0 && (slashIdx < 0 || colonIdx < slashIdx)) return false;
+  return true;
+}
+
 function readCStr(memory: WebAssembly.Memory, ptr: number, maxLen = 256): string {
   if (!ptr || ptr >= memory.buffer.byteLength) return '';
   const u8 = new Uint8Array(memory.buffer, ptr, Math.min(maxLen, memory.buffer.byteLength - ptr));
@@ -1056,9 +1065,130 @@ export async function probeWclapModule(
       session.free(infoBuf);
     }
 
-    // 5. clap.state & opt-in draft clap.webview
+    // 5. clap.state & official clap.webview/3 (get_uri + relative get_resource via clap_ostream_t)
     const stateExtPtr = queryExtension(session, 'clap.state');
-    const webviewExtPtr = queryExtension(session, 'clap.webview');
+    const webviewExtPtr = queryExtension(session, 'clap.webview/3');
+    let webviewUri: string | undefined;
+    let webviewHtml: string | undefined;
+
+    if (webviewExtPtr !== 0) {
+      const dvWv = new DataView(session.memory.buffer);
+      const getUriIdx = dvWv.getUint32(webviewExtPtr + 0, true);
+      const getResIdx = dvWv.getUint32(webviewExtPtr + 4, true);
+
+      let rawUri = '';
+      if (getUriIdx !== 0) {
+        const getUriFn = session.table.get(getUriIdx) as
+          | ((p: number, uriPtr: number, cap: number) => number)
+          | null;
+        if (typeof getUriFn === 'function') {
+          let cap = 1024;
+          let uriPtr = allocZeroed(session.memory, session.alloc, cap);
+          try {
+            if (uriPtr) {
+              let need = getUriFn(session.pluginPtr, uriPtr, cap >>> 0) | 0;
+              if (need > cap && need <= 65536) {
+                session.free(uriPtr);
+                cap = need + 1;
+                uriPtr = allocZeroed(session.memory, session.alloc, cap);
+                if (uriPtr) {
+                  need = getUriFn(session.pluginPtr, uriPtr, cap >>> 0) | 0;
+                }
+              }
+              if (uriPtr && need >= 0) {
+                rawUri = readCStr(session.memory, uriPtr, cap).trim();
+              }
+            }
+          } finally {
+            if (uriPtr) session.free(uriPtr);
+          }
+        }
+      }
+
+      if (rawUri) {
+        if (isAllowedWebviewUrl(rawUri)) {
+          webviewUri = rawUri;
+        } else if (isRelativeWebviewPath(rawUri) && getResIdx !== 0) {
+          const getResFn = session.table.get(getResIdx) as
+            | ((
+                p: number,
+                pathPtr: number,
+                mimePtr: number,
+                mimeCap: number,
+                ostreamPtr: number,
+              ) => number)
+            | null;
+          if (typeof getResFn === 'function') {
+            const chunks: Uint8Array[] = [];
+            let totalLen = 0;
+            const streamTramp = new WebAssembly.Instance(getStreamTrampolineModule(), {
+              env: {
+                w: (_streamPtr: number, bufPtr: number, size: bigint): bigint => {
+                  const n = Number(size);
+                  if (
+                    n <= 0 ||
+                    totalLen + n > CLAP_MAX_STATE_BYTES ||
+                    bufPtr <= 0 ||
+                    bufPtr + n > session.memory.buffer.byteLength
+                  ) {
+                    return -1n;
+                  }
+                  const slice = new Uint8Array(session.memory.buffer, bufPtr, n).slice();
+                  chunks.push(slice);
+                  totalLen += n;
+                  return BigInt(n);
+                },
+                r: (): bigint => 0n,
+              },
+            });
+            const streamIdx = session.table.grow(1);
+            session.table.set(streamIdx, streamTramp.exports.w as Function);
+            const pathPtr = writeCStr(session.memory, session.alloc, rawUri);
+            const mimeCap = 256;
+            const mimePtr = allocZeroed(session.memory, session.alloc, mimeCap);
+            const ostreamPtr = session.alloc(8);
+            try {
+              if (pathPtr && mimePtr && ostreamPtr) {
+                const dvStream = new DataView(session.memory.buffer);
+                dvStream.setUint32(ostreamPtr + 0, 0, true);
+                dvStream.setUint32(ostreamPtr + 4, streamIdx, true);
+                const ok =
+                  getResFn(
+                    session.pluginPtr,
+                    pathPtr,
+                    mimePtr,
+                    mimeCap >>> 0,
+                    ostreamPtr,
+                  ) | 0;
+                const mediaType = readCStr(session.memory, mimePtr, mimeCap).trim().toLowerCase();
+                if (ok !== 0 && totalLen > 0 && (!mediaType || mediaType.includes('html'))) {
+                  const merged = new Uint8Array(totalLen);
+                  let offset = 0;
+                  for (const c of chunks) {
+                    merged.set(c, offset);
+                    offset += c.byteLength;
+                  }
+                  const decoded = new TextDecoder('utf-8').decode(merged);
+                  if (decoded.trim().length > 0) {
+                    webviewUri = rawUri;
+                    webviewHtml = decoded;
+                  }
+                }
+              }
+            } finally {
+              if (pathPtr) session.free(pathPtr);
+              if (mimePtr) session.free(mimePtr);
+              if (ostreamPtr) session.free(ostreamPtr);
+            }
+          }
+        }
+      }
+    }
+
+    const hasRealWebview = Boolean(
+      (webviewHtml && webviewHtml.trim().length > 0) ||
+      (webviewUri && isAllowedWebviewUrl(webviewUri)),
+    );
 
     // 6. Spec-exact core CLAP 1.2 transport (`clap_process_t.transport` + `CLAP_EVENT_TRANSPORT`, NO fake `clap.transport` query!)
     const hasTransport =
@@ -1102,9 +1232,11 @@ export async function probeWclapModule(
         state: stateExtPtr !== 0,
         transport: hasTransport,
         isInstrument,
-        webview: webviewExtPtr !== 0,
+        webview: hasRealWebview,
       },
       notePorts,
+      ...(webviewUri ? { webviewUri } : {}),
+      ...(webviewHtml ? { webviewHtml } : {}),
     };
   } finally {
     session.cleanup();
