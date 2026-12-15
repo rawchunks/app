@@ -246,6 +246,7 @@ interface OfflineEngineWasm {
     timeSec: number,
     value: number,
     curve: number,
+    curveMode: number,
   ): number;
   automation_add_point_curved?(
     trackIdx: number,
@@ -255,6 +256,7 @@ interface OfflineEngineWasm {
     timeSec: number,
     value: number,
     curve: number,
+    curveMode: number,
   ): number;
   track_add_note(
     trackId: number,
@@ -267,6 +269,7 @@ interface OfflineEngineWasm {
     hpfHz: number,
     pan: number,
     gain: number,
+    reversed: number,
   ): number;
   event_push_note?(
     trackId: number,
@@ -287,7 +290,10 @@ interface OfflineEngineWasm {
     pan: number,
     tuneSemi: number,
     decayScale: number,
+    durationSec: number,
+    reversed: number,
   ): number;
+  sampler_clear_zones?(trackId: number, slotId: number): number;
   sampler_add_zone(
     trackId: number,
     clipId: number,
@@ -311,9 +317,12 @@ interface OfflineEngineWasm {
     rootNote: number,
     lowKey: number,
     highKey: number,
+    lowVel: number,
+    highVel: number,
     gainDb: number,
     pan: number,
     loopMode: number,
+    reversed: number,
   ): number;
   sampler_set_zone_clip?(
     trackIdx: number,
@@ -332,6 +341,10 @@ interface OfflineEngineWasm {
   engine_drum_set_choke_group?(trackId: number, voice: number, group: number): void;
   tempo_clear?(): void;
   tempo_add_node?(beat: number, bpm: number, curve: number): void;
+  tempo_sec_to_beat?(sec: number): number;
+  tempo_bpm_at_sec?(sec: number): number;
+  tempo_bar_at_beat?(beat: number): number;
+  tempo_bar_start_beat?(beat: number): number;
   meter_clear?(): void;
   meter_add_node?(bar: number, num: number, den: number): void;
   placement_gain_clear?(trackId: number, placementIdx: number): void;
@@ -354,6 +367,7 @@ interface OfflineEngineWasm {
   track_set_vca?(trackId: number, vcaIdx: number): void;
   vca_set_gain?(vcaIdx: number, gain: number): number;
   vca_set_mute?(vcaIdx: number, muted: number): number;
+  vca_set_solo?(vcaIdx: number, solo: number): number;
   mod_clear?(): void;
   mod_set_source?(id: number, kind: number, p0: number, p1: number, p2: number, p3: number): number;
   mod_add_route?(
@@ -975,6 +989,7 @@ export class ClapOfflineInstance {
       hpfHz?: number;
       pan?: number;
       gain?: number;
+      reversed?: boolean;
     },
   ): void {
     const startSample = Math.max(0, Math.round(startSec * this.sampleRate));
@@ -983,6 +998,17 @@ export class ClapOfflineInstance {
     const key = Math.max(0, Math.min(127, Math.round(midi)));
     const ch = Math.max(0, Math.min(15, Math.round(channel)));
     this.scheduledNotes.push({ sample: startSample, kind: 'on', midi: key, velocity: vel, channel: ch });
+    if (this.pluginId === SYNTH_PLUGIN_ID) {
+      this.scheduledNotes.push({
+        sample: startSample,
+        kind: 'param',
+        midi: key,
+        velocity: vel,
+        channel: ch,
+        paramId: 31, // STRUDEL_PARAM_REVERSE
+        paramVal: mpe?.reversed ? 1.0 : 0.0,
+      });
+    }
     if (mpe) {
       if (typeof mpe.gain === 'number' && Number.isFinite(mpe.gain) && Math.abs(mpe.gain - 1.0) > 1e-4) {
         this.scheduledNotes.push({
