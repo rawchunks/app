@@ -45,6 +45,10 @@ export interface WorkerCodecWasmExports {
   blobs_set_list?(trackId: number, slotId: number, ptr: number, count: number): number;
   reverb_load_ir?(trackId: number, slotId: number, ptr: number, frames: number, channels: number): number;
   engine_set_render_quality?(offline: number): void;
+  tempo_sec_to_beat?(sec: number): number;
+  tempo_bpm_at_sec?(sec: number): number;
+  tempo_bar_at_beat?(beat: number): number;
+  tempo_bar_start_beat?(beat: number): number;
   clip_begin(clipId: number, channels: number, frames: number, sampleRate: number): void;
   clip_write_chunk(clipId: number, channel: number, dstOffset: number, count: number): number;
   device_set_param?(trackId: number, slotId: number, paramId: number, value: number): number;
@@ -104,6 +108,7 @@ export interface OfflineBounceWclapNote {
   hpfHz?: number;
   pan?: number;
   gain?: number;
+  reversed?: boolean;
 }
 
 export interface OfflineBounceWclapSlot {
