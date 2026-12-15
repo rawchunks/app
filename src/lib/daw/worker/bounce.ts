@@ -1196,6 +1196,12 @@ export class ClapWorkerInstance {
     frames: number,
     scSrcL?: Float32Array | null,
     scSrcR?: Float32Array | null,
+    transportResolver?: {
+      secToBeat?: (sec: number) => number;
+      bpmAtSec?: (sec: number) => number;
+      barAtBeat?: (beat: number) => number;
+      barStartBeat?: (beat: number) => number;
+    },
   ): boolean {
     this.refreshViews();
     this.inL.set(srcL.subarray(offset, offset + frames), 0);
@@ -1361,9 +1367,17 @@ export class ClapWorkerInstance {
 
     // Populate live CLAP 1.2 ClapEventTransport for tempo-synced plugins
     const posSec = blockStart / Math.max(8000, this.sampleRate);
-    const posBeats = posSec * (this.bpm / 60);
+    const liveBpmRaw = transportResolver?.bpmAtSec?.(posSec);
+    const liveBpm = typeof liveBpmRaw === 'number' && Number.isFinite(liveBpmRaw) && liveBpmRaw > 0 ? liveBpmRaw : this.bpm;
+    const rawBeats = transportResolver?.secToBeat?.(posSec);
+    const posBeats = typeof rawBeats === 'number' && Number.isFinite(rawBeats) ? Math.max(0, rawBeats) : posSec * (liveBpm / 60);
     const beatsPerBar = this.tsigNum * (4 / Math.max(1, this.tsigDen));
-    const barNumber = Math.floor(posBeats / Math.max(0.25, beatsPerBar));
+    const hasBarFns = Boolean(transportResolver?.barAtBeat && transportResolver?.barStartBeat);
+    const barNumber = hasBarFns
+      ? (transportResolver!.barAtBeat!(posBeats) | 0)
+      : Math.floor(posBeats / Math.max(0.25, beatsPerBar));
+    const rawBarStart = hasBarFns ? transportResolver!.barStartBeat!(posBeats) : barNumber * beatsPerBar;
+    const barStartBeats = Number.isFinite(rawBarStart) ? Math.max(0, rawBarStart) : barNumber * beatsPerBar;
     const fixedFactor = 2147483648;
     const writeI64 = (off: number, v: number) => {
       const r = Math.round(v);
@@ -1373,9 +1387,9 @@ export class ClapWorkerInstance {
     this.dv.setUint32(this.transportPtr + 16, 1 | 2 | 4 | 8 | 16, true);
     writeI64(this.transportPtr + 24, posBeats * fixedFactor);
     writeI64(this.transportPtr + 32, posSec * fixedFactor);
-    this.dv.setFloat64(this.transportPtr + 40, this.bpm, true);
+    this.dv.setFloat64(this.transportPtr + 40, liveBpm, true);
     this.dv.setFloat64(this.transportPtr + 48, 0, true);
-    writeI64(this.transportPtr + 88, barNumber * beatsPerBar * fixedFactor);
+    writeI64(this.transportPtr + 88, barStartBeats * fixedFactor);
     this.dv.setInt32(this.transportPtr + 96, barNumber | 0, true);
     this.dv.setUint16(this.transportPtr + 100, this.tsigNum & 0xffff, true);
     this.dv.setUint16(this.transportPtr + 102, this.tsigDen & 0xffff, true);
@@ -1404,11 +1418,17 @@ export class ClapWorkerInstance {
     frames: number,
     scSrcL?: Float32Array | null,
     scSrcR?: Float32Array | null,
+    transportResolver?: {
+      secToBeat?: (sec: number) => number;
+      bpmAtSec?: (sec: number) => number;
+      barAtBeat?: (beat: number) => number;
+      barStartBeat?: (beat: number) => number;
+    },
   ): boolean {
     let offset = 0;
     while (offset < frames) {
       const count = Math.min(MAX_CLAP_BLOCK, frames - offset);
-      if (!this.processSubBlock(srcL, srcR, dstL, dstR, offset, count, scSrcL, scSrcR)) {
+      if (!this.processSubBlock(srcL, srcR, dstL, dstR, offset, count, scSrcL, scSrcR, transportResolver)) {
         return false;
       }
       offset += count;
