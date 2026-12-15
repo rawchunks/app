@@ -937,10 +937,17 @@ export class MidiHost {
     };
   }
 
-  public onEvent(listener: (packet: UmpPacket) => void): () => void {
+  public onEvent(
+    listener: (packet: UmpPacket) => void,
+    options?: { handlesDrums?: boolean },
+  ): () => void {
     this.listeners.add(listener);
+    if (options?.handlesDrums) {
+      this.drumAudioListeners.add(listener);
+    }
     return () => {
       this.listeners.delete(listener);
+      this.drumAudioListeners.delete(listener);
     };
   }
 
