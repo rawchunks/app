@@ -446,8 +446,32 @@ export class Engine {
     this.context.setBpm(bpm);
   }
 
+  private rescheduleTimedTracks(): void {
+    const state = this.context.session.getState();
+    for (const track of state.tracks) {
+      if (track.frozen) continue;
+      const code = track.patternCode ?? track.strudelCode ?? '';
+      const hasStrudel =
+        track.type === 'strudel' || track.instrumentKind === 'pattern' || Boolean(code.trim());
+      const hasSequencer =
+        track.type === 'sequencer' ||
+        track.instrumentKind === 'drums' ||
+        (Boolean(track.activeVersionId) &&
+          (track.drumPattern !== undefined || track.sequencerVoices !== undefined));
+      const hasPiano =
+        track.type === 'pianoroll' ||
+        track.instrumentKind === 'keys' ||
+        (Boolean(track.activeVersionId) &&
+          (track.midiNotes !== undefined || track.pianoRollNotes !== undefined));
+      if (hasStrudel || hasSequencer || hasPiano) {
+        this.scheduleTrack(track);
+      }
+    }
+  }
+
   public setTimeSignature(num: number, den: number): void {
     this.host.setTimeSignature(num, den);
+    this.rescheduleTimedTracks();
   }
 
   public setLoop(loop: boolean, start = 0, end = 30): void {
