@@ -2078,6 +2078,18 @@ export async function inspectLocalWclapFile(file: File): Promise<PluginManifest>
     probe = null;
   }
 
+  const probeWebviewHtml =
+    typeof probe?.webviewHtml === 'string' && probe.webviewHtml.trim().length > 0
+      ? probe.webviewHtml
+      : undefined;
+  const probeWebviewUrl =
+    typeof probe?.webviewUri === 'string' && isAllowedWebviewUrl(probe.webviewUri)
+      ? probe.webviewUri.trim()
+      : undefined;
+  const hasRealWebview = Boolean(
+    probe?.capabilities.webview && (probeWebviewHtml || probeWebviewUrl),
+  );
+
   return {
     id: probe?.id || slugifyLocalPluginId(baseName),
     name: probe?.name || baseName,
@@ -2094,10 +2106,15 @@ export async function inspectLocalWclapFile(file: File): Promise<PluginManifest>
         ? probe.description
         : `Custom audio plugin (${(bytes.byteLength / 1024).toFixed(1)} KB)`,
     wasmBytes: bytes,
-    uiMode: probe?.capabilities.webview ? 'webview' : 'offscreen-canvas',
+    uiMode: hasRealWebview ? 'webview' : 'offscreen-canvas',
+    ...(probeWebviewHtml ? { webviewHtml: probeWebviewHtml } : {}),
+    ...(probeWebviewUrl ? { uiUrl: probeWebviewUrl } : {}),
     uiKind: 'generic',
     params: probe?.params ?? [],
-    capabilities: probe?.capabilities ?? { ...DEFAULT_CAPABILITIES },
+    capabilities: {
+      ...(probe?.capabilities ?? { ...DEFAULT_CAPABILITIES }),
+      webview: hasRealWebview,
+    },
     notePorts: probe?.notePorts ?? { ...EMPTY_NOTE_PORTS },
   };
 }
