@@ -21,6 +21,7 @@ import {
   type WasmExports,
 } from '@rawchunks/dsp';
 import { dspHost } from './host';
+import { isAllowedWebviewUrl } from './plugins';
 import { readThemePalette } from './theme';
 import { opfsStore } from './worker/pool';
 import {
@@ -169,6 +170,8 @@ export interface WclapProbeResult {
   wclapBridgeCompat: WclapBridgeCompatibility;
   capabilities: ClapCapabilities;
   notePorts: ClapNotePortsMeta;
+  webviewUri?: string;
+  webviewHtml?: string;
 }
 
 export interface PluginTelemetrySnapshot {
@@ -277,7 +280,18 @@ interface ExtendedDspHostBridge {
     }>;
     capabilities?: ClapCapabilities;
     notePorts?: ClapNotePortsMeta;
+    webviewUri?: string;
     mode: string;
+  }>;
+  requestWclapWebviewResource?: (
+    trackId: string,
+    deviceId: string,
+    path: string,
+  ) => Promise<{
+    ok: boolean;
+    path: string;
+    mediaType: string;
+    data: ArrayBuffer | null;
   }>;
   loadHrir?: (bytes: Uint8Array | ArrayBuffer) => Promise<{
     ok: boolean;
