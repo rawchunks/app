@@ -815,12 +815,26 @@ export class SynthController {
    * directly into the 64-bit WASM synth/drum engine.
    */
   public scheduleStrudel(trackId: string, patternCode: string, bpm?: number): void {
+    const state = this.ctx.session.getState();
+    const track = state.tracks.find((t) => t.id === trackId);
+    if (track?.frozen) {
+      this.strudelScheduleIds.delete(trackId);
+      this.strudelScheduledKeys.delete(trackId);
+      this.activePianoMpeCues.delete(trackId);
+      this.ctx.host.scheduleSynthNotes(trackId, [], true);
+      this.ctx.host.scheduleDrumHits(trackId, [], true);
+      return;
+    }
+
     if (bpm && bpm > 0) {
       this.ctx.setBpm(bpm);
     }
     const trimmedCode = patternCode ? patternCode.trim() : '';
-    const effectiveBpm = Math.round((bpm && bpm > 0 ? bpm : this.ctx.pendingBpm || 120) * 100) / 100;
-    const scheduleKey = `${trimmedCode}@${effectiveBpm}`;
+    const effectiveBpm = Math.round((bpm && bpm > 0 ? bpm : this.ctx.pendingBpm || state.bpm || 120) * 100) / 100;
+    const timeSig = state.timeSignature ?? [4, 4];
+    const meterSig = (state.meterMap ?? []).map((m) => `${m.bar}:${m.num}/${m.den}`).join(',');
+    const tempoSig = (state.tempoMap ?? []).map((n) => `${n.beat}:${n.bpm}:${n.curve ?? 0}`).join(',');
+    const scheduleKey = `${trimmedCode}@${effectiveBpm}|${timeSig[0]}/${timeSig[1]}|${meterSig}|${tempoSig}`;
 
     if (trimmedCode && this.strudelScheduledKeys.get(trackId) === scheduleKey && this.strudelScheduleIds.has(trackId)) {
       return;
@@ -828,6 +842,7 @@ export class SynthController {
 
     this.strudelScheduleIds.delete(trackId);
     this.strudelScheduledKeys.delete(trackId);
+    this.activePianoMpeCues.delete(trackId);
 
     if (!trimmedCode) {
       this.ctx.host.scheduleSynthNotes(trackId, [], true);
@@ -838,11 +853,15 @@ export class SynthController {
     const { synthNotes, drumHits, maxRoom, maxDelay } = buildStrudelEvents(
       patternCode,
       effectiveBpm,
-      this.ctx.session.getState().duration || 60,
+      state.duration || 60,
+      {
+        timeSignature: timeSig,
+        meterMap: state.meterMap,
+        tempoMap: state.tempoMap,
+      },
     );
     if (!synthNotes.length && !drumHits.length) return;
 
-    const track = this.ctx.session.getState().tracks.find((t) => t.id === trackId);
     this.graph.getOrCreateTrackNodes(track ?? trackId);
 
     if (maxRoom > 0 || maxDelay > 0) {
@@ -858,6 +877,24 @@ export class SynthController {
       );
       if (!hasTrackInst) {
         void this.ctx.host.ensureSynthPlugin(trackId, synthNotes[0]?.wave);
+      }
+      const mpeCues: Array<{ startSec: number; midi: number; pitchBend: number; slide: number; pressure: number }> = [];
+      for (const n of synthNotes) {
+        const bend = typeof n.pitchBend === 'number' && Number.isFinite(n.pitchBend) ? n.pitchBend : 0;
+        const fracBend = bend - Math.trunc(bend);
+        if (Math.abs(fracBend) > 1e-4) {
+          mpeCues.push({
+            startSec: n.startSec ?? 0,
+            midi: Math.max(0, Math.min(127, Math.round(n.midi + Math.trunc(bend)))),
+            pitchBend: fracBend,
+            slide: 0.5,
+            pressure: 0,
+          });
+        }
+      }
+      if (mpeCues.length > 0) {
+        mpeCues.sort((a, b) => a.startSec - b.startSec);
+        this.activePianoMpeCues.set(trackId, mpeCues);
       }
     }
     this.ctx.host.scheduleSynthNotes(trackId, synthNotes, true);
