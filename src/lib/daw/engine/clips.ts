@@ -919,7 +919,8 @@ export class ClipController {
               const playerLoaded =
                 this.clipLoads.get(key)?.url === clip.url &&
                 Boolean(this.graph.getTrackNodes(track.id)?.players.get(clip.id)?.loaded);
-              if (alreadyUploaded && playerLoaded) continue;
+              const placed = this.hasHostPlacement(track.id, clip.id, clip.muted);
+              if (alreadyUploaded && playerLoaded && placed) continue;
             } else {
               const cachedBuf = clip.buffer ?? getCachedDecodedAudioBuffer(clip.url);
               if (cachedBuf) {
@@ -1061,6 +1062,9 @@ export class ClipController {
                 Boolean(this.graph.getTrackNodes(track.id)?.players.get(clip.id)?.loaded);
               if (alreadyUploaded && alreadyLoaded) {
                 this.pendingUploadBuffers.delete(key);
+                if (!this.hasHostPlacement(track.id, liveClip.id, liveClip.muted)) {
+                  this.syncPlacementsToHost(track.id);
+                }
                 return;
               }
 
@@ -1116,6 +1120,9 @@ export class ClipController {
               const currentEntry = this.clipLoads.get(key);
               const currentPlayer = this.graph.getTrackNodes(track.id)?.players.get(clip.id);
               if (currentEntry?.signature === signature && currentEntry.loaded && currentPlayer?.loaded) {
+                if (!this.hasHostPlacement(track.id, postClip.id, postClip.muted)) {
+                  this.syncPlacementsToHost(track.id);
+                }
                 return;
               }
 
