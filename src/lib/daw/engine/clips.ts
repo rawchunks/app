@@ -1713,7 +1713,10 @@ export class ClipController {
       if (isSynthOnly || Boolean(track.instrumentKind)) {
         this.hooks.scheduleTrack(track);
       }
-      if (!isSynthOnly || track.clips.length > 0) {
+      const hasLoadedClips =
+        nodes.players.size > 0 ||
+        [...this.clipLoads.keys()].some((k) => k.startsWith(`${track.id}:`));
+      if (!isSynthOnly || track.clips.length > 0 || hasLoadedClips) {
         this.syncTrackClips(track, true);
       }
       if (track.fx) {
