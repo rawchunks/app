@@ -1,10 +1,16 @@
-import { isSynthPluginDevice, type DAWTrack } from '../types';
+import { isSynthPluginDevice, type DAWTrack, type MeterNode, type TempoNode } from '../types';
 import { BEAT_STEPS, DRUM_STEPS } from '../notes';
+import { beatToSeconds, secondsPerBar } from '../snap';
 import { parseStrudelPattern } from '../strudel/parse';
 import { getDecodedAudioBuffer } from '../../audio/fetch';
 import { encodeDrumVoice, type DrumHitTrigger, type SynthNoteTrigger } from '../host';
-import { reverseAudioBuffer } from './clips';
 import type { EngineContext } from './context';
+
+export interface StrudelTimingOptions {
+  timeSignature?: [number, number];
+  meterMap?: readonly MeterNode[];
+  tempoMap?: readonly TempoNode[];
+}
 
 export interface SamplerAuditionOptions {
   midi?: number;
@@ -57,11 +63,16 @@ export function pitchToMidi(pitch: string): number {
   return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
 }
 
-function durationTokenToSeconds(duration: string | number, bpm: number): number {
+function durationTokenToSeconds(
+  duration: string | number,
+  bpm: number,
+  timeSignature: [number, number] = [4, 4],
+): number {
   if (typeof duration === 'number' && Number.isFinite(duration)) return Math.max(0.02, duration);
   const spb = 60 / Math.max(20, bpm || 120);
   const token = String(duration || '8n').trim().toLowerCase();
-  if (token === '1m' || token === '1n') return spb * 4;
+  if (token === '1m') return secondsPerBar(bpm || 120, timeSignature);
+  if (token === '1n') return spb * 4;
   if (token === '2n') return spb * 2;
   if (token === '4n') return spb;
   if (token === '8n') return spb * 0.5;
@@ -305,6 +316,7 @@ export function buildStrudelEvents(
   patternCode: string,
   bpm: number,
   duration: number,
+  timing?: StrudelTimingOptions,
 ): { synthNotes: SynthNoteTrigger[]; drumHits: DrumHitTrigger[]; maxRoom: number; maxDelay: number } {
   const trimmedCode = patternCode ? patternCode.trim() : '';
   if (!trimmedCode) return { synthNotes: [], drumHits: [], maxRoom: 0, maxDelay: 0 };
@@ -313,25 +325,83 @@ export function buildStrudelEvents(
   if (!patternCycles.flat().length) return { synthNotes: [], drumHits: [], maxRoom: 0, maxDelay: 0 };
 
   const effectiveBpm = Math.max(20, Math.min(360, bpm || 120));
-  const baseCycleSeconds = (60 / effectiveBpm) * 4;
   const effectiveRate = Math.max(0.1, parsed.effectiveBarRate || 1.0);
-  const cycleDurationSeconds = baseCycleSeconds / effectiveRate;
-  const totalDur = Math.max(cycleDurationSeconds * patternCycles.length, duration || 60);
-  const totalCyclesToEmit = Math.min(128, Math.max(patternCycles.length, Math.ceil(totalDur / cycleDurationSeconds)));
+  const fallbackSig: [number, number] =
+    Array.isArray(timing?.timeSignature) && timing.timeSignature.length === 2
+      ? timing.timeSignature
+      : timing?.meterMap?.[0]
+        ? [timing.meterMap[0].num, timing.meterMap[0].den]
+        : [4, 4];
+
+  const sortedMeters: Array<{ bar: number; num: number; den: number }> =
+    timing?.meterMap && timing.meterMap.length > 0
+      ? [...timing.meterMap]
+          .map((m) => ({
+            bar: Math.max(0, Math.round(m.bar || 0)),
+            num: Math.max(1, Math.round(m.num || 4)),
+            den: Math.max(1, Math.round(m.den || 4)),
+          }))
+          .sort((a, b) => a.bar - b.bar)
+      : [
+          {
+            bar: 0,
+            num: Math.max(1, Math.round(fallbackSig[0] || 4)),
+            den: Math.max(1, Math.round(fallbackSig[1] || 4)),
+          },
+        ];
+  if (sortedMeters[0].bar > 0) {
+    sortedMeters.unshift({
+      bar: 0,
+      num: Math.max(1, Math.round(fallbackSig[0] || 4)),
+      den: Math.max(1, Math.round(fallbackSig[1] || 4)),
+    });
+  }
+  const hasTempoMap = Boolean(timing?.tempoMap && timing.tempoMap.length > 0);
+  const barBeatsAt = (barIdx: number): number => {
+    let cur = sortedMeters[0];
+    for (let i = 1; i < sortedMeters.length; i++) {
+      if (sortedMeters[i].bar <= barIdx) cur = sortedMeters[i];
+      else break;
+    }
+    return cur.num * (4 / cur.den);
+  };
+  const barStartBeatCache: number[] = [0];
+  const barStartBeat = (barIdx: number): number => {
+    while (barStartBeatCache.length <= barIdx) {
+      const prevBar = barStartBeatCache.length - 1;
+      barStartBeatCache.push(barStartBeatCache[prevBar] + barBeatsAt(prevBar));
+    }
+    return barStartBeatCache[barIdx];
+  };
+  const secAtBarPos = (barPos: number): number => {
+    const safeBar = Math.max(0, barPos);
+    const bInt = Math.floor(safeBar);
+    const bFrac = safeBar - bInt;
+    const beat = barStartBeat(bInt) + bFrac * barBeatsAt(bInt);
+    return hasTempoMap
+      ? beatToSeconds(beat, timing?.tempoMap, effectiveBpm)
+      : (beat * 60) / effectiveBpm;
+  };
+
+  const baseCycleSeconds = secondsPerBar(effectiveBpm, fallbackSig) / effectiveRate;
+  const minPatternDur = Math.max(baseCycleSeconds * patternCycles.length, secAtBarPos(patternCycles.length / effectiveRate));
+  const totalDur = Math.max(minPatternDur, duration || 60);
 
   const synthNotes: SynthNoteTrigger[] = [];
   const drumHits: DrumHitTrigger[] = [];
   let maxRoom = 0;
   let maxDelay = 0;
 
-  for (let cyc = 0; cyc < totalCyclesToEmit; cyc++) {
+  for (let cyc = 0; cyc < 128; cyc++) {
+    const cycStartSec = secAtBarPos(cyc / effectiveRate);
+    if (cyc >= patternCycles.length && cycStartSec >= totalDur - 1e-6) break;
     const cycleEvents = patternCycles[cyc % patternCycles.length];
-    const cycStart = cyc * cycleDurationSeconds;
     for (const ev of cycleEvents) {
       const isReversed = Boolean(ev.reversed || (ev.speed !== undefined && ev.speed < 0));
-      const normTime = isReversed ? Math.max(0, 1 - ev.time - ev.duration) : ev.time;
-      const startSec = cycStart + normTime * cycleDurationSeconds;
-      const durSec = Math.max(0.05, ev.duration * cycleDurationSeconds);
+      const normTime = ev.time;
+      const startSec = secAtBarPos((cyc + normTime) / effectiveRate);
+      const endSec = secAtBarPos((cyc + normTime + ev.duration) / effectiveRate);
+      const durSec = Math.max(0.05, endSec - startSec);
       const velocity = Math.max(0.05, Math.min(1, ev.gain ?? 0.8));
       const speedVal =
         ev.speed !== undefined && Number.isFinite(ev.speed) && ev.speed !== 0
@@ -346,19 +416,23 @@ export function buildStrudelEvents(
           voice: ev.value,
           velocity,
           startSec,
+          durationSec: durSec,
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
           ...(Math.abs(speedSemi) > 0.01 ? { tuneSemi: Math.max(-24, Math.min(24, speedSemi)) } : {}),
           ...(isReversed ? { reversed: true } : {}),
         });
       } else {
         const baseMidi = pitchToMidi(ev.value);
-        const shiftedMidi = Math.max(0, Math.min(127, Math.round(baseMidi + speedSemi)));
+        const exactMidi = Math.max(0, Math.min(127, baseMidi + speedSemi));
+        const shiftedMidi = Math.round(exactMidi);
+        const fracBend = exactMidi - shiftedMidi;
         synthNotes.push({
           midi: shiftedMidi,
           velocity,
           startSec,
           durationSec: durSec,
           wave: ev.synthSound || 'triangle',
+          ...(Math.abs(fracBend) > 1e-4 ? { pitchBend: fracBend } : {}),
           ...(ev.lpf !== undefined ? { lpfHz: Math.max(40, Math.min(20000, ev.lpf)) } : {}),
           ...(ev.hpf !== undefined ? { hpfHz: Math.max(20, Math.min(18000, ev.hpf)) } : {}),
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
