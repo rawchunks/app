@@ -996,6 +996,31 @@ export class MidiHost {
       if (this.retroRing.length > 4096) {
         this.retroRing.splice(0, this.retroRing.length - 4096);
       }
+      if (stockKind === 'drums') {
+        if (this.drumAudioListeners.size > 0) {
+          return;
+        }
+        const voiceIdx = midiNoteToDrumVoice(pitch);
+        const voiceMix = this.storeBridge?.getDrumVoiceMix?.(trackId, voiceIdx);
+        if (voiceMix?.muted) return;
+        const voiceVol =
+          voiceMix && Number.isFinite(voiceMix.volume)
+            ? Math.max(0, Math.min(1.5, voiceMix.volume))
+            : 1;
+        if (voiceVol <= 0.001) return;
+        const scaledVel = Math.max(0.05, Math.min(1, vel * voiceVol));
+        dspHost.pushNote(trackId, {
+          pitch,
+          velocity: scaledVel,
+          isOn: 1,
+          channel: ch,
+          pitchBend: this.channelPitchBend[ch],
+          slide: this.channelSlide[ch],
+          pressure: this.channelPressure[ch],
+          kind: 'drums',
+        });
+        return;
+      }
       dspHost.pushNote(trackId, {
         pitch,
         velocity: vel,
@@ -1036,6 +1061,9 @@ export class MidiHost {
       });
       if (this.sustainPedal[ch] === 1) {
         this.sustainedChannelNotes[ch].add(pitch);
+        return;
+      }
+      if (stockKind === 'drums' && this.drumAudioListeners.size > 0) {
         return;
       }
       dspHost.pushNote(trackId, {
