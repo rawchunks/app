@@ -5646,6 +5646,7 @@ export class DspHost {
     this.loopEnabled = false;
     this.uploadedClipMeta.clear();
     this.deviceSlotIds.clear();
+    this.slotIdToIdentity.clear();
     this.addedDeviceSlots.clear();
     this.lastTrackDeviceOrder.clear();
     this.masterUserDeviceIds = [];
@@ -5672,6 +5673,8 @@ export class DspHost {
     this.pendingSynthNotes.clear();
     this.pendingHrirResolvers.clear();
     this.pendingWeightsResolvers.clear();
+    this.pendingWebviewReceiveResolvers.clear();
+    this.pendingWebviewResourceResolvers.clear();
     this.auxATrackId = null;
     this.auxBTrackId = null;
     this.abCompareActive = false;
