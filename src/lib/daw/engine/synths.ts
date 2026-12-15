@@ -518,12 +518,13 @@ export class SynthController {
       this.graph.getOrCreateTrackNodes(targetTrackId);
     }
     await this.ctx.host.ensureSynthPlugin(targetTrackId, wave);
-    const bpm = this.ctx.pendingBpm || this.ctx.session.getState().bpm || 120;
+    const state = this.ctx.session.getState();
+    const bpm = this.ctx.pendingBpm || state.bpm || 120;
     const safeVel = Number.isFinite(velocity) ? Math.max(0.01, Math.min(1, velocity)) : 0.8;
     this.ctx.host.triggerSynthNote(targetTrackId, {
       midi: pitchToMidi(pitch),
       velocity: safeVel,
-      durationSec: durationTokenToSeconds(duration, bpm),
+      durationSec: durationTokenToSeconds(duration, bpm, state.timeSignature ?? [4, 4]),
       ...(wave ? { wave } : {}),
     });
   }
@@ -585,65 +586,64 @@ export class SynthController {
     await this.graph.init();
     await this.ctx.resumeAudioContext();
 
-    let clipId: number | undefined;
-    let bufDur = 0;
+    let clipId: number;
+    let sampleRate = this.ctx.host.sampleRate || 48000;
+    let totalFrames = 0;
     const isReversed = Boolean(opts?.reversed);
+
     if (typeof source === 'string') {
-      const baseKey = opts?.clipKey ?? `preview:sampler:${source}`;
-      const targetKey = isReversed ? `${baseKey}:rev` : (opts?.clipKey ?? source);
-      const existingMeta = this.ctx.host.uploadedClipMeta.get(targetKey);
+      const targetKey = opts?.clipKey ?? `preview:sampler:${source}`;
+      const existingMeta =
+        this.ctx.host.uploadedClipMeta.get(targetKey) ??
+        this.ctx.host.uploadedClipMeta.get(source);
       if (existingMeta) {
         clipId = existingMeta.clipId;
-        bufDur = existingMeta.durationSec;
+        sampleRate = existingMeta.sampleRate || sampleRate;
+        totalFrames = existingMeta.frames;
       } else {
         const rawBuf = await getDecodedAudioBuffer(source, 'high');
-        bufDur = rawBuf.duration > 0 ? rawBuf.duration : rawBuf.length / Math.max(8000, rawBuf.sampleRate || 48000);
-        const uploadBuf = isReversed ? reverseAudioBuffer(rawBuf) : rawBuf;
-        const clipKey = isReversed ? targetKey : (opts?.clipKey ?? `preview:sampler:${source}`);
-        clipId = this.ctx.host.uploadClip(clipKey, source, uploadBuf).clipId;
+        sampleRate = rawBuf.sampleRate || sampleRate;
+        totalFrames = rawBuf.length;
+        clipId = this.ctx.host.uploadClip(targetKey, source, rawBuf).clipId;
       }
     } else {
       const url = opts?.url ?? 'preview://sampler';
-      const baseKey = opts?.clipKey ?? `preview:sampler:${source.length}:${source.sampleRate}`;
-      const clipKey = isReversed ? `${baseKey}:rev` : baseKey;
-      bufDur = source.duration > 0 ? source.duration : source.length / Math.max(8000, source.sampleRate || 48000);
-      const existingMeta = isReversed ? this.ctx.host.uploadedClipMeta.get(clipKey) : undefined;
+      const clipKey = opts?.clipKey ?? `preview:sampler:${source.length}:${source.sampleRate}`;
+      sampleRate = source.sampleRate || sampleRate;
+      totalFrames = source.length;
+      const existingMeta = this.ctx.host.uploadedClipMeta.get(clipKey);
       if (existingMeta) {
         clipId = existingMeta.clipId;
       } else {
-        const uploadBuf = isReversed ? reverseAudioBuffer(source) : source;
-        clipId = this.ctx.host.uploadClip(clipKey, url, uploadBuf).clipId;
+        clipId = this.ctx.host.uploadClip(clipKey, url, source).clipId;
       }
     }
 
-    let zoneStartSec = Math.max(0, opts?.startSec ?? 0);
-    let zoneEndSec = Math.max(0, opts?.endSec ?? 0);
-    if (isReversed && bufDur > 0 && (zoneStartSec > 0 || zoneEndSec > 0)) {
-      const rawStart = Math.min(bufDur, zoneStartSec);
-      const rawEnd = zoneEndSec > 0 ? Math.min(bufDur, zoneEndSec) : bufDur;
-      zoneStartSec = Math.max(0, bufDur - rawEnd);
-      zoneEndSec = Math.max(zoneStartSec, Math.min(bufDur, bufDur - rawStart));
-    }
+    const startSample = Math.max(0, Math.round((opts?.startSec ?? 0) * sampleRate));
+    const endSample =
+      opts?.endSec && opts.endSec > 0
+        ? Math.max(startSample, Math.min(totalFrames || Math.round(opts.endSec * sampleRate), Math.round(opts.endSec * sampleRate)))
+        : totalFrames;
 
     const targetTrackId = this.resolveLiveAuditionTrackId(opts?.trackId);
     if (targetTrackId !== 'master') {
       this.graph.getOrCreateTrackNodes(targetTrackId);
     }
-    this.ctx.host.setSamplerZones(targetTrackId, [
-      {
-        clipId,
-        lowNote: 0,
-        highNote: 127,
-        rootNote: 60,
-        lowVel: 0,
-        highVel: 1,
-        startSec: zoneStartSec,
-        endSec: zoneEndSec,
-        loopMode: false,
-        gainDb: 0,
-        pan: opts?.pan ?? 0,
-      },
-    ]);
+    this.ctx.host.clearSamplerZones(targetTrackId);
+    this.ctx.host.setSamplerZone(targetTrackId, 0, {
+      clipId,
+      startSample,
+      endSample,
+      rootNote: 60,
+      lowKey: 0,
+      highKey: 127,
+      lowVel: 0,
+      highVel: 1,
+      gainDb: 0,
+      pan: opts?.pan ?? 0,
+      loopMode: 'off',
+      reversed: isReversed,
+    });
     this.ctx.host.triggerSamplerNote(
       targetTrackId,
       opts?.midi ?? 60,
