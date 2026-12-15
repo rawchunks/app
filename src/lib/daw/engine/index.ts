@@ -1554,10 +1554,15 @@ export class Engine {
 
   public setTempoMap(nodes: readonly TempoNode[]): void {
     this.host.setTempoMap(nodes);
+    this.rescheduleTimedTracks();
   }
 
   public setMeterMap(nodes: readonly MeterNode[]): void {
+    if (nodes.length > 0) {
+      this.host.setTimeSignature(nodes[0].num, nodes[0].den);
+    }
     this.host.setMeterMap(nodes);
+    this.rescheduleTimedTracks();
   }
 
   public setPlacementGainEnvelope(
