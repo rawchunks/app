@@ -1118,70 +1118,6 @@ export class Engine {
     return this.auditionBufferActive;
   }
 
-  /**
-   * Freezes a Pattern Code track to a bit-accurate bounced audio clip + extracted MIDI notes
-   * using the isolated 64-bit Rust/WASM offline renderer.
-   */
-  public async freezePatternTrack(trackId: string): Promise<{
-    trackId: string;
-    clipId: string;
-    url: string;
-    duration: number;
-    buffer: AudioBuffer;
-    midiNotes: PianoRollNote[];
-  } | null> {
-    const state = this.context.session.getState();
-    const track = state.tracks.find((t) => t.id === trackId);
-    if (!track) return null;
-    const code = (track.patternCode ?? track.strudelCode ?? '').trim();
-    if (!code) return null;
-
-    const bpm = this.context.pendingBpm || state.bpm || 120;
-    const parsed = parseStrudelPattern(code);
-    const barSec = (60 / Math.max(20, bpm)) * 4;
-    const rate = Math.max(0.125, parsed.effectiveBarRate || 1.0);
-    const cyclesDur = (Math.max(1, parsed.cycleCount) * barSec) / rate;
-    const freezeDur = Math.max(barSec, Math.min(Math.max(barSec * 4, cyclesDur), state.duration || 32));
-
-    const { synthNotes } = buildStrudelEvents(code, bpm, freezeDur);
-    const stepSec = 60 / Math.max(20, bpm) / BEAT_STEPS;
-    const midiNotes: PianoRollNote[] = synthNotes.map((n, idx) => {
-      const midi = Math.max(0, Math.min(127, Math.round(n.midi)));
-      const pc = ((midi % 12) + 12) % 12;
-      const oct = Math.floor(midi / 12) - 1;
-      return {
-        id: `frz-note-${idx}-${Date.now().toString(36)}`,
-        pitch: `${SHARP_NOTES[pc]}${oct}`,
-        midi,
-        startTime: Number(((n.startSec ?? 0) / stepSec).toFixed(4)),
-        duration: Math.max(0.25, Number(((n.durationSec ?? stepSec) / stepSec).toFixed(4))),
-        velocity: Math.max(0.05, Math.min(1, n.velocity ?? 0.8)),
-      };
-    });
-
-    const blob = await this.renderer.render([trackId], freezeDur, false, 0);
-    const ab = await blob.arrayBuffer();
-    const wav = parseWav(ab, { strict: false });
-    if (!wav || wav.totalFrames === 0) return null;
-    const left = new Float32Array(wav.totalFrames);
-    const right = new Float32Array(wav.totalFrames);
-    for (let i = 0; i < wav.totalFrames; i++) {
-      left[i] = wav.readSample(i, 0);
-      right[i] = wav.readSample(i, Math.min(1, wav.channels - 1));
-    }
-    const buffer = createStereoAudioBuffer(left, right, wav.sampleRate);
-    const clipId = `freeze-${trackId}-${Date.now().toString(36)}`;
-    const applied = await this.applyAudioBufferToClip(trackId, clipId, buffer);
-    return {
-      trackId,
-      clipId: applied.clipId,
-      url: applied.url,
-      duration: applied.duration,
-      buffer,
-      midiNotes,
-    };
-  }
-
   public playNote(
     pitch: string,
     duration: string | number = '8n',
@@ -1686,10 +1622,15 @@ export class Engine {
     this.host.setVcaMute(vcaIdx, muted);
   }
 
+  public setVcaSolo(vcaIdx: number, solo: boolean): void {
+    this.host.setVcaSolo(vcaIdx, solo);
+  }
+
   public syncVcaGroups(groups: readonly VcaStrip[]): void {
     for (const g of groups) {
       this.host.setVcaGain(g.index, g.gain);
       this.host.setVcaMute(g.index, Boolean(g.muted));
+      this.host.setVcaSolo(g.index, Boolean(g.solo));
     }
   }
 
