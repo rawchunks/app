@@ -773,7 +773,7 @@ export function exportDawProjectBytes(project: DawProjectExportInput): Uint8Arra
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<MetaData>`,
     `  <Title>${escapeXml(project.title || 'Untitled')}</Title>`,
-    `  <Application name="RawChunks" version="2.2.0"/>`,
+    `  <Application name="Rawchunks" version="2.2.0"/>`,
     `</MetaData>`,
     '',
   ].join('\n');
@@ -881,7 +881,7 @@ export function exportDawProjectBytes(project: DawProjectExportInput): Uint8Arra
   const projectXml = [
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<Project version="0.12.0">`,
-    `  <Application name="RawChunks" version="2.2.0"/>`,
+    `  <Application name="Rawchunks" version="2.2.0"/>`,
     `  <Transport>`,
     `    <Tempo value="${project.bpm.toFixed(2)}" unit="bpm"/>`,
     `    <TimeSignature numerator="${project.timeSignature[0]}" denominator="${project.timeSignature[1]}"/>`,
