@@ -156,3 +156,7 @@ export function resolveEditCredits({
   const unit = positiveCredits(options.tiers?.[effectiveTier]?.credits);
   return unit !== null ? unit * batchSize : null;
 }
+
+export function resolveComposerCredits(options?: Options['editing']): number | null {
+  return positiveCredits(options?.composer?.credits);
+}
