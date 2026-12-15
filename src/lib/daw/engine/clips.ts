@@ -730,7 +730,8 @@ export class ClipController {
       const key = `${trackId}:${clip.id}`;
       const uploaded = !this.ctx.host.hasWorklet || this.ctx.host.isClipUploaded(key);
       const loaded = Boolean(nodes?.players.get(clip.id)?.loaded);
-      if (!uploaded || !loaded) return false;
+      const placed = this.hasHostPlacement(trackId, clip.id, clip.muted);
+      if (!uploaded || !loaded || !placed) return false;
     }
     return true;
   }
@@ -831,6 +832,10 @@ export class ClipController {
       loadedEntry?.url === clip.url &&
       Boolean(this.graph.getTrackNodes(trackId)?.players.get(clipId)?.loaded);
     if (this.ctx.host.isClipUploaded(key) && playerLoaded) {
+      if (!this.hasHostPlacement(trackId, clip.id, clip.muted)) {
+        this.syncPlacementsToHost(trackId);
+        return true;
+      }
       return false;
     }
 
