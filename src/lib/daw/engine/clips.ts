@@ -232,6 +232,59 @@ export class ClipController {
     return undefined;
   }
 
+  private revokeBlobUrlIfUnused(url: string | undefined): void {
+    if (!url || !url.startsWith('blob:')) return;
+    if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+    for (const entry of this.clipLoads.values()) {
+      if (entry.url === url) return;
+    }
+    for (const pending of this.pendingUploadBuffers.values()) {
+      if (pending.url === url) return;
+    }
+    const state = this.ctx.session.getState() as SessionState & {
+      past?: Array<{ tracks?: DAWTrack[]; localTakes?: Array<{ url?: string; audio_url?: string }> }>;
+      future?: Array<{ tracks?: DAWTrack[]; localTakes?: Array<{ url?: string; audio_url?: string }> }>;
+    };
+    const trackRefsUrl = (t: DAWTrack): boolean => {
+      if (t.originalUrl === url) return true;
+      for (const c of t.clips ?? []) {
+        if (c.url === url) return true;
+      }
+      for (const c of t.frozen?.clips ?? []) {
+        if (c.url === url) return true;
+      }
+      for (const lane of t.takeLanes ?? []) {
+        if (lane.sourceUrl === url) return true;
+        for (const c of lane.sourceClips ?? []) {
+          if (c.url === url) return true;
+        }
+      }
+      return false;
+    };
+    for (const t of state.tracks ?? []) {
+      if (trackRefsUrl(t)) return;
+    }
+    for (const tk of state.takes ?? []) {
+      if (tk.url === url || (tk as { audio_url?: string }).audio_url === url) return;
+    }
+    for (const snap of [...(state.past ?? []), ...(state.future ?? [])]) {
+      for (const t of snap.tracks ?? []) {
+        if (trackRefsUrl(t)) return;
+      }
+      for (const tk of snap.localTakes ?? []) {
+        if (tk.url === url || tk.audio_url === url) return;
+      }
+    }
+    URL.revokeObjectURL(url);
+  }
+
+  private hasHostPlacement(trackId: string, clipId: string, muted?: boolean): boolean {
+    if (trackId === 'master' || muted || !this.ctx.host.hasWorklet) return true;
+    return typeof this.ctx.host.hasTrackPlacement === 'function'
+      ? this.ctx.host.hasTrackPlacement(trackId, clipId)
+      : true;
+  }
+
   /**
    * Commits an edited or newly recorded `AudioBuffer` directly onto a track clip:
    * encodes to WAV blob URL, caches decoded PCM, uploads immediately to WASM, and updates placements.
@@ -262,6 +315,7 @@ export class ClipController {
     const track = state.tracks.find((t) => t.id === trackId);
     const existingClip = track?.clips.find((c) => c.id === clipId);
     const key = `${trackId}:${clipId}`;
+    const prevLoadUrl = this.clipLoads.get(key)?.url;
     const startTime =
       explicitStartTime !== undefined && Number.isFinite(explicitStartTime)
         ? Math.max(0, explicitStartTime)
@@ -280,6 +334,9 @@ export class ClipController {
       loaded: true,
       promise: Promise.resolve(),
     });
+    if (prevLoadUrl && prevLoadUrl !== url) {
+      this.revokeBlobUrlIfUnused(prevLoadUrl);
+    }
     this.lastSyncedClipSig.delete(trackId);
     this.attachClipPlayer(trackId, clipId, buffer, startTime, offset, effectiveDur);
 
