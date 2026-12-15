@@ -2180,8 +2180,8 @@ function buildMultichannelAdmBwf(
   // 1. `bext` Broadcast Wave v2 chunk (602 bytes with EBU R128 loudness & max true peak)
   const bext = new Uint8Array(602);
   const bextDv = new DataView(bext.buffer);
-  writeAsciiFixed(bext, 0, 256, programmeName || 'RawChunks ADM BWF Master');
-  writeAsciiFixed(bext, 256, 32, 'RawChunks Studio');
+  writeAsciiFixed(bext, 0, 256, programmeName || 'Rawchunks ADM BWF Master');
+  writeAsciiFixed(bext, 256, 32, 'Rawchunks Studio');
   writeAsciiFixed(bext, 288, 32, 'RC-ADM-BWF');
   const nowIso = new Date().toISOString();
   const dateParts = parseIsoDateParts(originationDate);
