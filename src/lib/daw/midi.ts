@@ -67,6 +67,64 @@ export interface MidiStoreBridge {
   getSelectedTrackId?: () => string;
   getTrackInstrumentKind?: (trackId: string) => MidiInstrumentKind | undefined;
   getDeviceKind?: (trackId: string, deviceId: string) => string | undefined;
+  getDrumVoiceMix?: (trackId: string, voiceIdx: number) => { muted: boolean; volume: number } | undefined;
+}
+
+/**
+ * Canonical GM percussion MIDI note (`0..127`) -> 16-voice drum pad index (`0..15`).
+ * Exact 1:1 mirror of Rust `Drums::midi_to_voice` (`packages/dsp/crates/core/src/devices/drums.rs`).
+ */
+export function midiNoteToDrumVoice(note: number): number {
+  const pitch = Math.max(0, Math.min(127, Math.round(note)));
+  if (pitch < 16) return pitch;
+  switch (pitch) {
+    case 35:
+      return 15; // Acoustic Bass / Sub (Perc 2)
+    case 36:
+      return 0; // Kick
+    case 37:
+      return 5; // Rimshot
+    case 38:
+    case 40:
+      return 1; // Snare (Acoustic / Electric)
+    case 39:
+      return 4; // Hand Clap
+    case 41:
+    case 43:
+      return 6; // Low Tom
+    case 42:
+    case 44:
+      return 2; // Closed / Pedal Hi-Hat
+    case 45:
+    case 47:
+      return 7; // Mid Tom
+    case 46:
+      return 3; // Open Hi-Hat
+    case 48:
+    case 50:
+      return 8; // High Tom
+    case 49:
+    case 52:
+    case 55:
+    case 57:
+      return 10; // Crash
+    case 51:
+    case 53:
+    case 59:
+      return 9; // Ride
+    case 56:
+      return 11; // Cowbell
+    case 62:
+      return 14; // Perc 1
+    case 63:
+      return 15; // Perc 2
+    case 70:
+      return 13; // Shaker
+    case 75:
+      return 12; // Clave
+    default:
+      return pitch & 15;
+  }
 }
 
 interface CompiledMidiMapping {
