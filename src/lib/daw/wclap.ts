@@ -2498,6 +2498,49 @@ export class WclapHost {
     const sidechain =
       probe?.sidechain ?? resolvedCapabilities.sidechain ?? manifest.sidechain ?? false;
 
+    let resolvedWebviewHtml =
+      (typeof manifest.webviewHtml === 'string' && manifest.webviewHtml.trim().length > 0
+        ? manifest.webviewHtml
+        : undefined) ??
+      (typeof probe?.webviewHtml === 'string' && probe.webviewHtml.trim().length > 0
+        ? probe.webviewHtml
+        : undefined);
+    const resolvedUiUrl =
+      (typeof manifest.uiUrl === 'string' && isAllowedWebviewUrl(manifest.uiUrl)
+        ? manifest.uiUrl.trim()
+        : undefined) ??
+      (typeof probe?.webviewUri === 'string' && isAllowedWebviewUrl(probe.webviewUri)
+        ? probe.webviewUri.trim()
+        : undefined) ??
+      (typeof ack.webviewUri === 'string' && isAllowedWebviewUrl(ack.webviewUri)
+        ? ack.webviewUri.trim()
+        : undefined);
+
+    if (
+      !resolvedWebviewHtml &&
+      !resolvedUiUrl &&
+      typeof ack.webviewUri === 'string' &&
+      isRelativeWebviewPath(ack.webviewUri) &&
+      typeof hostBridge.requestWclapWebviewResource === 'function'
+    ) {
+      const resource = await hostBridge
+        .requestWclapWebviewResource(trackId, slotId, ack.webviewUri.trim())
+        .catch(() => null);
+      if (
+        resource?.ok &&
+        resource.data &&
+        resource.data.byteLength > 0 &&
+        (!resource.mediaType || resource.mediaType.toLowerCase().includes('html'))
+      ) {
+        const decoded = new TextDecoder('utf-8').decode(new Uint8Array(resource.data));
+        if (decoded.trim().length > 0) {
+          resolvedWebviewHtml = decoded;
+        }
+      }
+    }
+
+    const hasResolvedWebview = Boolean(resolvedWebviewHtml || resolvedUiUrl);
+
     const resolvedManifest: PluginManifest = {
       ...manifest,
       name: ack.name || probe?.name || manifest.name,
@@ -2505,11 +2548,15 @@ export class WclapHost {
       latencySamples,
       tailSamples,
       sidechain,
+      uiMode: hasResolvedWebview ? 'webview' : 'offscreen-canvas',
+      ...(resolvedWebviewHtml ? { webviewHtml: resolvedWebviewHtml } : {}),
+      ...(resolvedUiUrl ? { uiUrl: resolvedUiUrl } : {}),
       params: resolvedParams,
       capabilities: {
         ...resolvedCapabilities,
         tail: resolvedCapabilities.tail ?? tailSamples > 0,
         sidechain,
+        webview: hasResolvedWebview,
       },
       notePorts: resolvedNotePorts,
     };
