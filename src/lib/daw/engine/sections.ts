@@ -89,8 +89,15 @@ export class SectionController {
       });
     }
 
-    // Push sample-accurate section volume automation to WASM host
-    if (activeEdits.length > 0) {
+    // Push sample-accurate section volume automation to WASM host (skip if user/window master volume lane exists)
+    const existingMasterVolLane = (this.ctx.session.getState().automationLanes ?? []).some(
+      (lane) =>
+        lane.id !== '__section_vol__' &&
+        lane.trackId === 'master' &&
+        (lane.param === 'volume' || lane.param === 'volumeDb') &&
+        lane.points.length > 0,
+    );
+    if (activeEdits.length > 0 && !existingMasterVolLane) {
       const unityNorm = volumeToAutomationNorm(1.0);
       const points: Array<{ id: string; time: number; value: number }> = [{ id: 'sec-0', time: 0, value: unityNorm }];
       for (const edit of activeEdits) {
