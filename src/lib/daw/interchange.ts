@@ -1255,11 +1255,14 @@ export function encodeMidi(
       });
     } else if (code) {
       const parsed = parseStrudelPattern(code);
-      const barTicks = ppq * (timeSignature[0] || 4);
+      const num = Math.max(1, Math.round(timeSignature[0] || 4));
+      const den = Math.max(1, Math.round(timeSignature[1] || 4));
+      const rate = Math.max(0.1, parsed.effectiveBarRate || 1.0);
+      const cycleTicks = (ppq * num * (4 / den)) / rate;
       parsed.cycles.forEach((cyc, cIdx) => {
         for (const ev of cyc) {
-          const startTick = Math.round((cIdx + ev.time) * barTicks);
-          const endTick = Math.max(startTick + 30, Math.round((cIdx + ev.time + ev.duration) * barTicks));
+          const startTick = Math.round((cIdx + ev.time) * cycleTicks);
+          const endTick = Math.max(startTick + 30, Math.round((cIdx + ev.time + ev.duration) * cycleTicks));
           const vel = Math.max(1, Math.min(127, Math.round((ev.gain ?? 0.8) * 127)));
           let midi: number;
           if (ev.type === 'note') {
