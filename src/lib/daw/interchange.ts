@@ -1562,7 +1562,7 @@ export function exportMusicXml(
   tracks: DAWTrack[],
   bpm = 120,
   timeSignature: [number, number] = [4, 4],
-  title = 'RawChunks Score',
+  title = 'Rawchunks Score',
   score?: SongScore | null,
 ): string {
   const divisions = 4; // 16th-note subdivisions per quarter note
