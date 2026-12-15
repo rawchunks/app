@@ -1302,6 +1302,8 @@ export class ClipController {
         const buf = entry ? getCachedDecodedAudioBuffer(entry.url) : null;
         if (entry && buf && entry.sculpt !== expectedSculpt) {
           this.attachClipPlayer(track.id, clip.id, buf, entry.startTime, entry.offset, entry.duration);
+        } else if (!this.hasHostPlacement(track.id, clip.id, clip.muted)) {
+          this.syncPlacementsToHost(track.id);
         }
       }
     }
