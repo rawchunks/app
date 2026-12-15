@@ -127,12 +127,35 @@ function buildSandboxedSrcdoc(rawHtml: string): string {
 }
 
 /**
- * Mounts an opt-in sandboxed `<iframe sandbox="allow-scripts">` plugin view.
- * Strictly omits `allow-same-origin`, `allow-top-navigation`, `allow-popups`, and `allow-forms`
- * and restricts communication to structured numeric parameter/telemetry messages.
+ * Mounts an opt-in sandboxed `<iframe sandbox="allow-scripts">` `clap.webview/3` plugin view.
+ * Strictly omits `allow-same-origin`, `allow-top-navigation`, `allow-popups`, and `allow-forms`,
+ * rejects missing/empty HTML or disallowed URLs (never mounts an empty fallback iframe), and
+ * bridges binary `ArrayBuffer` `clap.webview/3` messages alongside parameter/telemetry updates.
  */
 export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWebviewBridge {
-  const { container, instanceId, title, html, url, initialParams, width, height, onParamChange } = options;
+  const {
+    container,
+    instanceId,
+    title,
+    html,
+    url,
+    initialParams,
+    width,
+    height,
+    onParamChange,
+    onBinaryMessage,
+    onResourceRequest,
+  } = options;
+
+  const trimmedHtml = typeof html === 'string' ? html.trim() : '';
+  const trimmedUrl = typeof url === 'string' ? url.trim() : '';
+  const hasValidHtml = trimmedHtml.length > 0;
+  const hasValidUrl = trimmedUrl.length > 0 && isAllowedWebviewUrl(trimmedUrl);
+
+  if (!hasValidHtml && !hasValidUrl) {
+    throw new Error('Plugin view requires non-empty HTML or an allowed https:, blob:, or data:text/html URL');
+  }
+
   const doc = container.ownerDocument;
   const iframe = doc.createElement('iframe');
   iframe.setAttribute('sandbox', WEBVIEW_SANDBOX_ATTR);
@@ -144,29 +167,100 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
   iframe.style.height = height ? `${Math.max(64, Math.round(height))}px` : '100%';
   iframe.style.background = 'var(--surface-0)';
 
-  const resolvedSurface = tokenColor('--surface-0', '--surface-studio');
-  const fallbackBg = resolvedSurface.startsWith('var(') ? 'black' : resolvedSurface;
-
-  if (typeof html === 'string' && html.trim().length > 0) {
-    iframe.srcdoc = buildSandboxedSrcdoc(html);
-  } else if (typeof url === 'string' && isAllowedWebviewUrl(url)) {
-    iframe.src = url.trim();
+  if (hasValidHtml) {
+    iframe.srcdoc = buildSandboxedSrcdoc(html!);
   } else {
-    iframe.srcdoc = buildSandboxedSrcdoc(`<body style="margin:0;background:${fallbackBg}"></body>`);
+    iframe.src = trimmedUrl;
   }
 
   const win = doc.defaultView ?? (typeof window !== 'undefined' ? window : null);
   const channel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
   let disposed = false;
+  let loaded = false;
+  const pendingBinary: ArrayBuffer[] = [];
+
+  const sendStructured = (payload: Record<string, unknown>, transfer?: Transferable[]): void => {
+    if (disposed) return;
+    try {
+      if (channel) {
+        if (transfer && transfer.length > 0) {
+          channel.port1.postMessage(payload, transfer);
+        } else {
+          channel.port1.postMessage(payload);
+        }
+      } else if (transfer && transfer.length > 0) {
+        iframe.contentWindow?.postMessage(payload, '*', transfer);
+      } else {
+        iframe.contentWindow?.postMessage(payload, '*');
+      }
+    } catch (err) {
+      console.warn('[pluginui] Could not post message to plugin view:', err);
+    }
+  };
+
+  const deliverBinary = (buffer: ArrayBuffer): void => {
+    if (disposed) return;
+    const targetWin = iframe.contentWindow;
+    if (!loaded || !targetWin) {
+      if (pendingBinary.length < 64) {
+        pendingBinary.push(buffer);
+      }
+      return;
+    }
+    try {
+      targetWin.postMessage(buffer, '*', [buffer]);
+    } catch {
+      try {
+        targetWin.postMessage(buffer, '*');
+      } catch (err) {
+        console.warn('[pluginui] Could not post binary clap.webview/3 payload:', err);
+      }
+    }
+  };
 
   const handleInbound = (data: unknown): void => {
-    if (disposed || !data || typeof data !== 'object') return;
+    if (disposed || data == null) return;
+    if (data instanceof ArrayBuffer) {
+      onBinaryMessage?.(data);
+      return;
+    }
+    if (ArrayBuffer.isView(data)) {
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      onBinaryMessage?.(copy.buffer);
+      return;
+    }
+    if (typeof data !== 'object') return;
     const msg = data as Record<string, unknown>;
     if (msg.type === 'param' && (typeof msg.paramId === 'string' || typeof msg.paramId === 'number')) {
       const value = Number(msg.value);
       if (Number.isFinite(value)) {
         onParamChange?.(String(msg.paramId), value);
       }
+      return;
+    }
+    if (msg.type === 'resource' && typeof msg.path === 'string' && onResourceRequest) {
+      const reqId = typeof msg.reqId === 'string' || typeof msg.reqId === 'number' ? msg.reqId : undefined;
+      void onResourceRequest(msg.path)
+        .then((res) => {
+          if (disposed) return;
+          const transfer = res.data instanceof ArrayBuffer ? [res.data] : undefined;
+          sendStructured(
+            {
+              type: 'resource',
+              instanceId,
+              ...(reqId !== undefined ? { reqId } : {}),
+              path: res.path,
+              ok: res.ok,
+              mediaType: res.mediaType,
+              data: res.data,
+            },
+            transfer,
+          );
+        })
+        .catch((err) => {
+          console.warn('[pluginui] Plugin webview resource request failed:', err);
+        });
     }
   };
 
@@ -175,13 +269,14 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
   }
 
   const onWindowMessage = (ev: MessageEvent): void => {
-    if (ev.source !== iframe.contentWindow) return;
+    if (!iframe.contentWindow || ev.source !== iframe.contentWindow) return;
     handleInbound(ev.data);
   };
   win?.addEventListener('message', onWindowMessage);
 
   const onLoad = (): void => {
     if (disposed || !iframe.contentWindow) return;
+    loaded = true;
     try {
       if (channel) {
         iframe.contentWindow.postMessage(
@@ -198,37 +293,36 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
     } catch (err) {
       console.warn('[pluginui] Could not deliver init message to plugin view:', err);
     }
+    while (pendingBinary.length > 0) {
+      const next = pendingBinary.shift();
+      if (next) deliverBinary(next);
+    }
   };
   iframe.addEventListener('load', onLoad);
   container.appendChild(iframe);
-
-  const send = (payload: Record<string, unknown>): void => {
-    if (disposed) return;
-    try {
-      if (channel) {
-        channel.port1.postMessage(payload);
-      } else {
-        iframe.contentWindow?.postMessage(payload, '*');
-      }
-    } catch (err) {
-      console.warn('[pluginui] Could not post message to plugin view:', err);
-    }
-  };
 
   return {
     iframe,
     sandbox: iframe.getAttribute('sandbox') ?? WEBVIEW_SANDBOX_ATTR,
     postParam: (paramId: string, value: number) => {
       if (Number.isFinite(value)) {
-        send({ type: 'param', instanceId, paramId, value });
+        sendStructured({ type: 'param', instanceId, paramId, value });
       }
     },
     postTelemetry: (snap) => {
-      send({ type: 'telemetry', instanceId, ...snap });
+      sendStructured({ type: 'telemetry', instanceId, ...snap });
+    },
+    postBinary: (data: ArrayBuffer | Uint8Array) => {
+      if (disposed) return;
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      deliverBinary(copy.buffer);
     },
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      pendingBinary.length = 0;
       iframe.removeEventListener('load', onLoad);
       win?.removeEventListener('message', onWindowMessage);
       if (channel) {
