@@ -86,6 +86,10 @@ const SEPARATOR_MODELS = new Set([
   'dereverb',
   'debleed',
   'duet',
+  'msst-mimo-6stem',
+  'msst-drum-kit',
+  'msst-dereverb',
+  'msst-debleed',
   'msst-6stem-clean',
   'msst-drumkit-5piece-clean',
   'msst-dereverb-clean',
@@ -96,20 +100,107 @@ export function isFullSongTake(take?: Take | null): boolean {
   return Boolean(
     take &&
     (take.task === 'remix' || take.task === 'complete') &&
-    (take.provenance?.target === 'master' || (take.stem_id && (take.stem_id.startsWith('stem-master') || take.stem_id.startsWith('stm-master')))) &&
+    isMasterTargetTake(take) &&
     !take.provenance?.region &&
     take.editing_start == null
   );
 }
 
 export function pending(take: Take): boolean {
-  return (
-    !take.provenance?.mergedInto &&
-    take.task !== 'merge' &&
-    take.task !== 'text2music' &&
-    !SEPARATOR_MODELS.has(take.model ?? '') &&
-    !(take.is_active && (take.provenance?.region || take.editing_start != null || isLayerTake(take) || isFullSongTake(take)))
-  );
+  if (take.is_active) return false;
+  if (take.provenance?.mergedInto) return false;
+  if (take.task === 'merge' || take.task === 'text2music') return false;
+  if (SEPARATOR_MODELS.has(take.model ?? '')) return false;
+  const isStemSeparation =
+    take.task === 'extract' &&
+    take.provenance?.target === 'stem' &&
+    !take.provenance?.region &&
+    take.editing_start == null;
+  if (isStemSeparation) return false;
+  return true;
+}
+
+export function extractTakeIdFromLaneId(laneId: string): string | null {
+  if (laneId.startsWith('take-lane-')) return laneId.slice('take-lane-'.length) || null;
+  if (laneId.startsWith('vtake-') && !laneId.startsWith('vtake-org-')) {
+    return laneId.slice('vtake-'.length) || null;
+  }
+  return null;
+}
+
+export function pruneStaleTakeLanes<T extends DAWTrack>(
+  tracks: T[],
+  takes: readonly Take[],
+  duration: number,
+  options?: { authoritative?: boolean; forcePruneIds?: ReadonlySet<string> },
+): T[] {
+  const hasTakes = takes.length > 0 || Boolean(options?.authoritative);
+  const forcePrune = options?.forcePruneIds;
+  if (!hasTakes && (!forcePrune || forcePrune.size === 0)) return tracks;
+  const pendingById = new Map<string, Take>();
+  for (const tk of takes) {
+    if (pending(tk)) pendingById.set(tk.id, tk);
+  }
+  const safeDur = duration > 0 ? duration : 60;
+  return tracks.map((track) => {
+    const rawLanes = track.takeLanes;
+    if (!Array.isArray(rawLanes) || rawLanes.length === 0) return track;
+    const prunedLaneIds = new Set<string>();
+    const keptLanes = rawLanes.filter((lane) => {
+      const refTakeId = extractTakeIdFromLaneId(lane.id);
+      if (!refTakeId) return true;
+      if (forcePrune?.has(refTakeId)) {
+        prunedLaneIds.add(lane.id);
+        return false;
+      }
+      if (!hasTakes) return true;
+      const tk = pendingById.get(refTakeId);
+      if (!tk) {
+        prunedLaneIds.add(lane.id);
+        return false;
+      }
+      // Master section takes mount as overlay tracks via toggleTake — never as master.takeLanes
+      if (track.id === 'master' && lane.id.startsWith('take-lane-') && !isFullSongTake(tk)) {
+        prunedLaneIds.add(lane.id);
+        return false;
+      }
+      return true;
+    });
+    if (prunedLaneIds.size === 0) return track;
+
+    const onlyOriginalLeft =
+      keptLanes.length <= 1 &&
+      keptLanes.every((lane) => lane.id.startsWith('orig-') || lane.id.startsWith('vtake-org-'));
+    const nextLanes = onlyOriginalLeft ? [] : keptLanes;
+    const nextExpanded = onlyOriginalLeft ? false : track.takeLanesExpanded;
+
+    const dropAllCompClips = onlyOriginalLeft;
+    const survivingClips = track.clips.filter((c) => {
+      if (!c.takeLaneId) return true;
+      if (dropAllCompClips) return false;
+      return !prunedLaneIds.has(c.takeLaneId);
+    });
+    let nextClips = survivingClips;
+    if (nextClips.length === 0 && (track.originalUrl || track.clips[0]?.url)) {
+      const url = track.originalUrl || track.clips[0]!.url;
+      nextClips = [
+        {
+          id: track.id === 'master' ? 'clip-master' : `clip-${track.id}`,
+          name: track.id === 'master' ? 'Master Output' : track.name,
+          url,
+          startTime: 0,
+          offset: 0,
+          duration: safeDur,
+        },
+      ];
+    }
+    return {
+      ...track,
+      takeLanes: nextLanes,
+      takeLanesExpanded: nextExpanded,
+      clips: nextClips,
+    };
+  });
 }
 
 export function masterArrangement(
