@@ -208,9 +208,6 @@ export async function submitSampleLicense(
 }
 
 export type SeparatorMode =
-  | 'pro-vocals'
-  | 'hybrid'
-  | 'standard'
   | '6stem'
   | 'drum_kit'
   | 'dereverb'
