@@ -1264,6 +1264,7 @@ export class MidiHost {
     }
     this.activeInputs.clear();
     this.listeners.clear();
+    this.drumAudioListeners.clear();
     this.deviceListeners.clear();
     this.mappedParamListeners.clear();
     this.learnState = null;
