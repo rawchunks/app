@@ -2168,7 +2168,23 @@ export class RenderController {
           const scR = hasSc
             ? new Float32Array(buf, offlineWasm.get_ext_sc_right_ptr!() >>> 0, frames)
             : null;
-          return clap.processBlock(inL, inR, outL, outR, frames, scL, scR) ? 1 : 0;
+          const barResolver =
+            typeof offlineWasm.tempo_bar_at_beat === 'function' &&
+            typeof offlineWasm.tempo_bar_start_beat === 'function'
+              ? {
+                  secToBeat:
+                    typeof offlineWasm.tempo_sec_to_beat === 'function'
+                      ? (s: number) => offlineWasm!.tempo_sec_to_beat!(s)
+                      : undefined,
+                  bpmAtSec:
+                    typeof offlineWasm.tempo_bpm_at_sec === 'function'
+                      ? (s: number) => offlineWasm!.tempo_bpm_at_sec!(s)
+                      : undefined,
+                  barAtBeat: (b: number) => offlineWasm!.tempo_bar_at_beat!(b),
+                  barStartBeat: (b: number) => offlineWasm!.tempo_bar_start_beat!(b),
+                }
+              : undefined;
+          return clap.processBlock(inL, inR, outL, outR, frames, scL, scR, barResolver) ? 1 : 0;
         });
     offlineWasm = wasm;
 
@@ -2198,13 +2214,17 @@ export class RenderController {
           );
         }
       }
+      const soloedVcaIndices = new Set<number>();
       if (Array.isArray(state.vcaGroups)) {
         for (const vca of state.vcaGroups) {
           const idx = Math.max(0, Math.min(15, Math.round(vca.index)));
-          wasm.vca_set_gain?.(idx, Math.max(0, Math.min(2, Number.isFinite(vca.gain) ? vca.gain : 1)));
+          wasm.vca_set_gain?.(idx, Math.max(0, Math.min(2.0, Number.isFinite(vca.gain) ? vca.gain : 1)));
           wasm.vca_set_mute?.(idx, vca.muted ? 1 : 0);
+          wasm.vca_set_solo?.(idx, vca.solo ? 1 : 0);
+          if (vca.solo) soloedVcaIndices.add(idx);
         }
       }
+      const hasVcaSolo = soloedVcaIndices.size > 0;
       if (
         options?.ditherBits !== undefined ||
         options?.ditherShape !== undefined ||
@@ -2346,11 +2366,19 @@ export class RenderController {
         }
         const explicitMuted = Boolean(track.mixer?.muted ?? track.muted) || track.mounted === false;
         const isDirectSolo = directSoloIds.has(track.id);
-        const isEffectiveSolo = effectiveSoloIds.has(track.id);
+        const isVcaSoloed =
+          hasVcaSolo &&
+          typeof track.bus?.vcaIndex === 'number' &&
+          soloedVcaIndices.has(Math.round(track.bus.vcaIndex));
+        const isEffectiveSolo = effectiveSoloIds.has(track.id) || isVcaSoloed;
         const isExplicitlyMuted = explicitMuted && !isDirectSolo && !ancestorBusOfSoloIds.has(track.id);
         const isSoloSafe = Boolean(track.bus?.soloSafe);
         const isAuxFeed = hasExtraAuxSolo && auxFeedIds.has(track.id) && !isExplicitlyMuted && !isEffectiveSolo;
-        const wasmSolo = hasExtraAuxSolo && track.id !== 'master' && isEffectiveSolo && !isExplicitlyMuted;
+        const wasmSolo =
+          (hasExtraAuxSolo || hasVcaSolo) &&
+          track.id !== 'master' &&
+          effectiveSoloIds.has(track.id) &&
+          !isExplicitlyMuted;
 
         if (!requestedIdSet.has(track.id)) {
           // Routing dependency (bus / aux / sidechain / feeder / child of a soloed bus)
@@ -2362,7 +2390,7 @@ export class RenderController {
             const ancestorDimmed = !bypassFx && hasDimmedAncestorBus(track.id, trackById, effectiveSoloIds);
             return {
               audible: true,
-              gainScale: hasExtraAuxSolo || ancestorDimmed ? 1.0 : DIM_SOLO_GAIN,
+              gainScale: hasExtraAuxSolo || hasVcaSolo || ancestorDimmed ? 1.0 : DIM_SOLO_GAIN,
               wasmSolo: false,
             };
           }
@@ -2385,7 +2413,7 @@ export class RenderController {
             const ancestorDimmed = !bypassFx && hasDimmedAncestorBus(track.id, trackById, effectiveSoloIds);
             return {
               audible: true,
-              gainScale: hasExtraAuxSolo || ancestorDimmed ? 1.0 : DIM_SOLO_GAIN,
+              gainScale: hasExtraAuxSolo || hasVcaSolo || ancestorDimmed ? 1.0 : DIM_SOLO_GAIN,
               wasmSolo: false,
             };
           }
@@ -3118,22 +3146,27 @@ export class RenderController {
           const renderHorizon = Math.max(duration, state.duration || duration);
           const instMounted = mountedInstruments.get(track.id);
 
-          // Sampler zones (supports 16-zone samplerZones with loopMode + default first uploaded clip)
-          if (track.samplerZones && track.samplerZones.length > 0) {
+          // Sampler zones (supports 64-zone samplerZones with velocity layers, reverse, RR & loopMode)
+          const allSamplerDevs = (track.devices ?? []).filter((d) => d.kind === 'sampler');
+          const activeSamplerDev = allSamplerDevs.find((d) => d.enabled && !d.bypassed);
+          const hasExplicitDisabledSampler = allSamplerDevs.length > 0 && !activeSamplerDev;
+          if (!track.frozen && !hasExplicitDisabledSampler && track.samplerZones && track.samplerZones.length > 0) {
             if (!instMounted?.has('sampler')) {
               const smSlot = getSlotId(track.id, '__inst_sampler__');
               wasm.device_add(numId, smSlot, DEVICE_KIND_TO_RUST.sampler, 0);
               markInstrument(track.id, 'sampler');
             }
-            const samplerDev = (track.devices ?? []).find((d) => d.kind === 'sampler');
-            const smSlotId = getSlotId(track.id, samplerDev?.id ?? '__inst_sampler__');
+            const smSlotId = getSlotId(track.id, activeSamplerDev?.id ?? '__inst_sampler__');
+            wasm.sampler_clear_zones?.(numId, smSlotId);
             const firstClip = track.clips[0];
             const defaultCid =
               (firstClip ? uploadedClipIdByTrackClip.get(`${track.id}:${firstClip.id}`) : undefined) ??
               firstUploadedClipIdByTrack.get(track.id);
-            track.samplerZones.slice(0, 16).forEach((z, zIdx) => {
+            track.samplerZones.slice(0, 64).forEach((z, zIdx) => {
               const loopNum =
                 z.loopMode === 'pingpong' ? 2 : z.loopMode === 'forward' || z.loopMode === true ? 1 : 0;
+              const lowVel = Math.max(0, Math.min(1, Number.isFinite(z.lowVel) ? z.lowVel! : 0));
+              const highVel = Math.max(lowVel, Math.min(1, Number.isFinite(z.highVel) ? z.highVel! : 1));
               if (typeof wasm.sampler_set_zone === 'function') {
                 wasm.sampler_set_zone(
                   numId,
@@ -3144,9 +3177,12 @@ export class RenderController {
                   z.rootNote >>> 0,
                   z.lowKey >>> 0,
                   z.highKey >>> 0,
+                  lowVel,
+                  highVel,
                   z.gainDb ?? 0,
                   z.pan ?? 0,
                   loopNum,
+                  z.reversed ? 1 : 0,
                 );
               }
               // NEVER reuse live dspHost numeric clipIds offline; resolve strictly via string clipKey/url -> offline clipId
@@ -3191,12 +3227,12 @@ export class RenderController {
                   numId,
                   smSlotId,
                   zIdx,
-                  Math.max(0, Math.min(8, Math.round(z.rrGroup ?? 0))),
-                  Math.max(0, Math.min(7, Math.round(z.rrIndex ?? 0))),
+                  Math.max(0, Math.min(16, Math.round(z.rrGroup ?? 0))),
+                  Math.max(0, Math.min(255, Math.round(z.rrIndex ?? 0))),
                 );
               }
             });
-          } else if (instMounted?.has('sampler')) {
+          } else if (!track.frozen && !hasExplicitDisabledSampler && instMounted?.has('sampler')) {
             const firstClip = track.clips[0];
             const cid =
               (firstClip ? uploadedClipIdByTrackClip.get(`${track.id}:${firstClip.id}`) : undefined) ??
@@ -3274,7 +3310,7 @@ export class RenderController {
                     n.midi,
                     n.velocity,
                     mpeChannel,
-                    hasMpe || waveCode >= 0 || explicitLpfHz !== undefined || n.hpfHz !== undefined || n.pan !== undefined || n.gain !== undefined
+                    hasMpe || waveCode >= 0 || explicitLpfHz !== undefined || n.hpfHz !== undefined || n.pan !== undefined || n.gain !== undefined || n.reversed
                       ? {
                           ...(hasMpe ? { pitchBend: bend, slide, pressure } : {}),
                           ...(waveCode >= 0 ? { wave: waveCode } : {}),
@@ -3282,6 +3318,7 @@ export class RenderController {
                           ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
                           ...(n.pan !== undefined ? { pan: n.pan } : {}),
                           ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                          ...(n.reversed ? { reversed: true } : {}),
                         }
                       : undefined,
                   );
@@ -3299,6 +3336,7 @@ export class RenderController {
                     ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
                     ...(n.pan !== undefined ? { pan: n.pan } : {}),
                     ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                    ...(n.reversed ? { reversed: true } : {}),
                   });
                 }
 
@@ -3350,6 +3388,7 @@ export class RenderController {
                     n.hpfHz ?? 0,
                     n.pan ?? 0,
                     n.gain ?? 1,
+                    n.reversed ? 1 : 0,
                   );
                 }
               }
@@ -3383,6 +3422,8 @@ export class RenderController {
                   h.pan ?? 0,
                   h.tuneSemi ?? 0,
                   h.decayScale ?? 1,
+                  h.durationSec ?? 0,
+                  h.reversed ? 1 : 0,
                 );
               }
             }
@@ -3394,7 +3435,11 @@ export class RenderController {
             !track.frozen &&
             (track.type === 'strudel' || track.instrumentKind === 'pattern' || Boolean(patternCode.trim()))
           ) {
-            const { synthNotes, drumHits } = buildStrudelEvents(patternCode, bpm, renderHorizon);
+            const { synthNotes, drumHits } = buildStrudelEvents(patternCode, bpm, renderHorizon, {
+              timeSignature: state.timeSignature,
+              meterMap: state.meterMap,
+              tempoMap: state.tempoMap,
+            });
             if (synthNotes.length > 0) {
               let noteClaps = (trackClapInsts.get(track.id) ?? []).filter((c) => c.hasNotePorts);
               let instClaps = noteClaps.filter((c) => c.isInstrument || isInstrumentPlugin(c.pluginId));
@@ -3425,11 +3470,15 @@ export class RenderController {
               for (const n of synthNotes) {
                 const waveCode = encodeSynthWave(n.wave);
                 const overrides = {
+                  ...(typeof n.pitchBend === 'number' && Math.abs(n.pitchBend) > 1e-4
+                    ? { pitchBend: n.pitchBend }
+                    : {}),
                   ...(waveCode >= 0 ? { wave: waveCode } : {}),
                   ...(n.lpfHz !== undefined ? { lpfHz: n.lpfHz } : {}),
                   ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
                   ...(n.pan !== undefined ? { pan: n.pan } : {}),
                   ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                  ...(n.reversed ? { reversed: true } : {}),
                 };
                 for (const nc of noteClaps) {
                   nc.scheduleNote(n.startSec ?? 0, n.durationSec ?? 0.25, n.midi, n.velocity, 0, overrides);
@@ -3454,6 +3503,7 @@ export class RenderController {
                   n.hpfHz ?? 0,
                   n.pan ?? 0,
                   n.gain ?? 1,
+                  n.reversed ? 1 : 0,
                 );
               }
             }
@@ -3473,6 +3523,8 @@ export class RenderController {
                   h.pan ?? 0,
                   h.tuneSemi ?? 0,
                   h.decayScale ?? 1,
+                  h.durationSec ?? 0,
+                  h.reversed ? 1 : 0,
                 );
               }
             }
@@ -3660,9 +3712,11 @@ export class RenderController {
         }
       }
 
-      // 4. Apply automation lanes (curved Bezier + DeviceParam target) + section edit volume automation
+      // 4. Apply automation lanes (Quad/Step/Smoothstep Curves + DeviceParam target) + section edit volume automation
       if (!dry) {
         let hasMasterVolAuto = false;
+        const resolveAutoCurveMode = (mode?: string): number =>
+          mode === 'step' ? 1 : mode === 'smoothstep' ? 2 : 0;
         const addAutoPoint = (
           tid: number,
           tgt: number,
@@ -3671,11 +3725,12 @@ export class RenderController {
           tSec: number,
           val: number,
           curve: number,
+          curveMode = 0,
         ) => {
           if (typeof wasm.automation_add_point_curved === 'function') {
-            wasm.automation_add_point_curved(tid, tgt, slotId, paramId, tSec, val, curve);
+            wasm.automation_add_point_curved(tid, tgt, slotId, paramId, tSec, val, curve, curveMode);
           } else {
-            wasm.automation_add_point(tid, tgt, slotId, paramId, tSec, val, curve);
+            wasm.automation_add_point(tid, tgt, slotId, paramId, tSec, val, curve, curveMode);
           }
         };
         for (const lane of state.automationLanes ?? []) {
@@ -3705,6 +3760,7 @@ export class RenderController {
                 pt.time,
                 scaleDeviceAutomationPoint('spatial', pKey, pt.value, trim),
                 pt.curve ?? 0,
+                resolveAutoCurveMode(pt.curveMode),
               );
             }
             continue;
@@ -3740,6 +3796,7 @@ export class RenderController {
                 pt.time,
                 scaleDeviceAutomationPoint(targetDev.kind, pKey, pt.value, trim),
                 pt.curve ?? 0,
+                resolveAutoCurveMode(pt.curveMode),
               );
             }
             continue;
@@ -3761,6 +3818,7 @@ export class RenderController {
               pt.time,
               scaleAutomationPoint(lane.param, pt.value, lane.trimOffset || 0),
               pt.curve ?? 0,
+              resolveAutoCurveMode(pt.curveMode),
             );
           }
         }
@@ -3768,14 +3826,14 @@ export class RenderController {
         if (includeMasterClip && !masterBusMuted && activeSectionEdits.length > 0 && !hasMasterVolAuto) {
           const sortedEdits = [...activeSectionEdits].sort((a, b) => a.region.start - b.region.start);
           const unityNorm = volumeToAutomationNorm(1.0);
-          wasm.automation_add_point(0, 0, 0, 0, 0, scaleAutomationPoint('volume', unityNorm), 0);
+          wasm.automation_add_point(0, 0, 0, 0, 0, scaleAutomationPoint('volume', unityNorm), 0, 0);
           for (const edit of sortedEdits) {
             const editVol = scaleAutomationPoint('volume', volumeToAutomationNorm(edit.volume ?? 1.0));
             const unityVol = scaleAutomationPoint('volume', unityNorm);
-            wasm.automation_add_point(0, 0, 0, 0, Math.max(0, edit.region.start - 0.01), unityVol, 0);
-            wasm.automation_add_point(0, 0, 0, 0, edit.region.start, editVol, 0);
-            wasm.automation_add_point(0, 0, 0, 0, Math.max(edit.region.start, edit.region.end - 0.01), editVol, 0);
-            wasm.automation_add_point(0, 0, 0, 0, edit.region.end, unityVol, 0);
+            wasm.automation_add_point(0, 0, 0, 0, Math.max(0, edit.region.start - 0.01), unityVol, 0, 0);
+            wasm.automation_add_point(0, 0, 0, 0, edit.region.start, editVol, 0, 0);
+            wasm.automation_add_point(0, 0, 0, 0, Math.max(edit.region.start, edit.region.end - 0.01), editVol, 0, 0);
+            wasm.automation_add_point(0, 0, 0, 0, edit.region.end, unityVol, 0, 0);
           }
         }
       }
