@@ -5379,6 +5379,14 @@ export class DspHost {
       state.checkMode !== undefined
         ? (MONITOR_CHECK_MAP[state.checkMode] ?? 0)
         : 0;
+    const dimDb = Math.max(
+      -30,
+      Math.min(-3, Number.isFinite(state.dimDb) ? state.dimDb! : -12),
+    );
+    const monitorLevelDb = Math.max(
+      -60,
+      Math.min(6, Number.isFinite(state.monitorLevelDb) ? state.monitorLevelDb! : 0),
+    );
     this.post({
       type: 'monitor.state',
       refClipId: state.refClipId !== undefined ? state.refClipId : -1,
@@ -5387,6 +5395,9 @@ export class DspHost {
       checkMode,
       crossfeed: Math.max(0, Math.min(1, Number(state.crossfeed) || 0)),
       dim: Boolean(state.dim),
+      dimDb,
+      monitorLevelDb,
+      refDelta: Boolean(state.refDelta),
     });
     if (state.talkbackDim !== undefined) {
       this.setMonitorTalkbackDim(Boolean(state.talkbackDim));
@@ -5395,7 +5406,7 @@ export class DspHost {
       this.setMonitorMute(Boolean(state.muted));
     }
     if (Array.isArray(state.calBands)) {
-      for (const band of state.calBands) {
+      for (const band of expandCalBandsForMonitor(state.calBands)) {
         this.setMonitorCalBand(band.band, band.freq, band.gainDb, band.q);
       }
     }
@@ -5404,7 +5415,7 @@ export class DspHost {
   public setMonitorCalBand(band: number, freq: number, gainDb: number, q: number): void {
     this.post({
       type: 'monitor.calBand',
-      band: Math.max(0, Math.min(7, Math.round(band))),
+      band: Math.max(0, Math.min(MONITOR_CAL_BAND_COUNT - 1, Math.round(band))),
       freq: Math.max(20, Math.min(20000, Number(freq) || 1000)),
       gainDb: Math.max(-24, Math.min(24, Number(gainDb) || 0)),
       q: Math.max(0.1, Math.min(18, Number(q) || 1.0)),
