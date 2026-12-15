@@ -13,7 +13,6 @@ import type {
   GlobalModSource,
   MeterNode,
   ModRoute,
-  PianoRollNote,
   PitchBlob,
   SectionEditRegion,
   SendSlot,
@@ -24,11 +23,9 @@ import type {
   VcaStrip,
   WaveSculptState,
 } from '../types';
-import { parseWav } from '../../audio/decode';
 import { getCachedDecodedAudioBuffer, getDecodedAudioBuffer } from '../../audio/fetch';
 import { computeMakeupGain, resolveOffset } from '../../audio/measure';
 import { clearPeakMemoryCaches } from '../../audio/peaks';
-import { SHARP_NOTES } from '../../audio/theory';
 import { audioLogger, createStereoAudioBuffer } from '../logger';
 import {
   CAS_CHUNK_BYTES,
@@ -39,8 +36,6 @@ import {
   type CasAssetManifest,
 } from '../cas';
 import { opfsStore } from '../worker/pool';
-import { BEAT_STEPS } from '../notes';
-import { parseStrudelPattern } from '../strudel/parse';
 import { clearWavePyramids } from '../render/wave';
 import { bus } from '../../bus';
 import type { DspHost, TrackMixerPayload } from '../host';
@@ -61,7 +56,7 @@ import {
 } from './context';
 import { TrackGraph, resolveAudibleTracks, type TrackAudioNodes } from './graph';
 import { SectionController } from './sections';
-import { SynthController, buildStrudelEvents, type SamplerAuditionOptions } from './synths';
+import { SynthController, type SamplerAuditionOptions } from './synths';
 import { ClipController } from './clips';
 import { AuditionController } from './audition';
 import {
@@ -217,6 +212,7 @@ export class Engine {
       ensureTrackClipsReady: (track) =>
         this.clips.ensureTrackClipsReady(track, this.graph.getTrackNodes(track.id)),
       ensureAudibleClipsAttached: () => this.clips.ensureAudibleClipsAttached(),
+      flushDecodedClipToHost: (trackId, clipId) => this.clips.flushDecodedClipToHost(trackId, clipId),
     });
     this.graph.setAuditionFilterGetter(() => this.audition.getFilter());
     this.renderer = new RenderController(this.context, () => this.pauseTransport());
@@ -396,13 +392,6 @@ export class Engine {
     }
     if (state.controlRoom) {
       this.host.setMonitorState(state.controlRoom);
-      if (Array.isArray(state.controlRoom.calBands)) {
-        for (const b of state.controlRoom.calBands) {
-          this.host.setMonitorCalBand(b.band, b.freq, b.gainDb, b.q);
-        }
-      }
-      this.host.setMonitorTalkbackDim(Boolean(state.controlRoom.talkbackDim));
-      this.host.setMonitorMute(Boolean(state.controlRoom.muted));
     }
     if (state.abCompareOriginal) {
       this.host.setAbCompare(true);
