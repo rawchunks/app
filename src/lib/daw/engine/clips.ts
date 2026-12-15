@@ -1573,17 +1573,21 @@ export class ClipController {
     }
 
     const wantedIds = new Set(clipsList.map((c) => c.id));
+    let placementMetadataUpdated = false;
+    const removedBlobUrls: string[] = [];
 
-    for (const [key] of [...this.clipLoads.entries()]) {
+    for (const [key, entry] of [...this.clipLoads.entries()]) {
       if (!key.startsWith(`${trackId}:`)) continue;
       const clipId = key.slice(trackId.length + 1);
       if (!wantedIds.has(clipId)) {
+        if (entry.url?.startsWith('blob:')) removedBlobUrls.push(entry.url);
         this.clipLoads.delete(key);
         this.loading.delete(key);
         this.preloadingClips.delete(key);
         this.preloadingClipUrls.delete(key);
         this.pendingUploadBuffers.delete(key);
         this.ctx.host.removeClip(key);
+        placementMetadataUpdated = true;
       }
     }
 
@@ -1592,11 +1596,11 @@ export class ClipController {
         if (!wantedIds.has(clipId)) {
           handle.disposed = true;
           nodes.players.delete(clipId);
+          placementMetadataUpdated = true;
         }
       }
     }
 
-    let placementMetadataUpdated = false;
     if (!lazySkip) {
       for (const clip of clipsList) {
         if (!clip.url) continue;
@@ -1626,6 +1630,7 @@ export class ClipController {
           continue;
         }
         if (existing && existing.url !== clip.url) {
+          if (existing.url?.startsWith('blob:')) removedBlobUrls.push(existing.url);
           this.clipLoads.delete(key);
           this.loading.delete(key);
           this.preloadingClips.delete(key);
@@ -1634,7 +1639,10 @@ export class ClipController {
           this.ctx.host.removeClip(key);
         }
 
-        const cachedBuffer = clip.buffer ?? getCachedDecodedAudioBuffer(clip.url);
+        const cachedBuffer =
+          clip.buffer ??
+          getCachedDecodedAudioBuffer(clip.url) ??
+          (clip.opfsKey ? getCachedDecodedAudioBuffer(`opfs://${clip.opfsKey}`) : null);
         if (cachedBuffer) {
           const entry: ClipLoadEntry = {
             trackId,
@@ -1651,9 +1659,15 @@ export class ClipController {
           this.clipLoads.set(key, entry);
           this.attachClipPlayer(trackId, clip.id, cachedBuffer, clip.startTime, clip.offset, clip.duration);
         } else {
-          void this.hooks.loadClip(trackId, clip.id, clip.url, clip.startTime, clip.offset, clip.duration);
+          const loadUrl =
+            clip.opfsKey && clip.url.startsWith('blob:') ? `opfs://${clip.opfsKey}` : clip.url;
+          void this.hooks.loadClip(trackId, clip.id, loadUrl, clip.startTime, clip.offset, clip.duration);
         }
       }
+    }
+
+    for (const staleUrl of removedBlobUrls) {
+      this.revokeBlobUrlIfUnused(staleUrl);
     }
 
     this.lastSyncedClipSig.set(trackId, clipSig);
