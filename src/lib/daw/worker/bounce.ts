@@ -1561,7 +1561,23 @@ async function instantiateIsolatedWorkerWasm(
         const scR = hasSc
           ? new Float32Array(buf, exportsRef.get_ext_sc_right_ptr!() >>> 0, frames)
           : null;
-        return clap.processBlock(inL, inR, outL, outR, frames, scL, scR) ? 1 : 0;
+        const barResolver =
+          typeof exportsRef.tempo_bar_at_beat === 'function' &&
+          typeof exportsRef.tempo_bar_start_beat === 'function'
+            ? {
+                secToBeat:
+                  typeof exportsRef.tempo_sec_to_beat === 'function'
+                    ? (s: number) => exportsRef!.tempo_sec_to_beat!(s)
+                    : undefined,
+                bpmAtSec:
+                  typeof exportsRef.tempo_bpm_at_sec === 'function'
+                    ? (s: number) => exportsRef!.tempo_bpm_at_sec!(s)
+                    : undefined,
+                barAtBeat: (b: number) => exportsRef!.tempo_bar_at_beat!(b),
+                barStartBeat: (b: number) => exportsRef!.tempo_bar_start_beat!(b),
+              }
+            : undefined;
+        return clap.processBlock(inL, inR, outL, outR, frames, scL, scR, barResolver) ? 1 : 0;
       },
     },
   });
