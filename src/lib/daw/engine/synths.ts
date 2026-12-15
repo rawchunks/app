@@ -954,19 +954,27 @@ export class SynthController {
 
   public scheduleSamplerZones(track: DAWTrack): void {
     if (track.frozen) return;
-    if (!Array.isArray(track.samplerZones) || track.samplerZones.length === 0) return;
+    const allSamplerDevs = (track.devices ?? []).filter((d) => d.kind === 'sampler');
+    const activeSamplerDev = allSamplerDevs.find((d) => d.enabled && !d.bypassed);
+    if (allSamplerDevs.length > 0 && !activeSamplerDev) return;
+    const devId = activeSamplerDev?.id ?? '__inst_sampler__';
+    if (!Array.isArray(track.samplerZones) || track.samplerZones.length === 0) {
+      if (activeSamplerDev || track.instrumentKind === 'sampler') {
+        this.ctx.host.clearSamplerZones(track.id, activeSamplerDev?.id);
+      }
+      return;
+    }
     this.graph.getOrCreateTrackNodes(track);
-    const samplerDev = (track.devices ?? []).find((d) => d.kind === 'sampler');
-    const devId = samplerDev?.id ?? '__inst_sampler__';
-    track.samplerZones.slice(0, 16).forEach((zone, idx) => {
-      this.ctx.host.setSamplerZone(track.id, idx, zone, samplerDev?.id);
+    this.ctx.host.clearSamplerZones(track.id, activeSamplerDev?.id);
+    track.samplerZones.slice(0, 64).forEach((zone, idx) => {
+      this.ctx.host.setSamplerZone(track.id, idx, zone, activeSamplerDev?.id);
       if (zone.rrGroup !== undefined || zone.rrIndex !== undefined) {
         this.ctx.host.setSamplerZoneRoundRobin(
           track.id,
           devId,
           idx,
-          Math.max(0, Math.min(8, Math.round(zone.rrGroup ?? 0))),
-          Math.max(0, Math.min(7, Math.round(zone.rrIndex ?? 0))),
+          Math.max(0, Math.min(16, Math.round(zone.rrGroup ?? 0))),
+          Math.max(0, Math.min(255, Math.round(zone.rrIndex ?? 0))),
         );
       }
     });
