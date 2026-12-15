@@ -676,8 +676,9 @@ export class SynthController {
     const cycleEvents = parsed.cycles.length > 0 ? parsed.cycles[0] : parsed.events;
     if (!cycleEvents.length) return;
 
-    const effectiveBpm = Math.max(20, Math.min(360, bpm && bpm > 0 ? bpm : this.ctx.pendingBpm || 120));
-    const baseCycleSeconds = (60 / effectiveBpm) * 4;
+    const state = this.ctx.session.getState();
+    const effectiveBpm = Math.max(20, Math.min(360, bpm && bpm > 0 ? bpm : this.ctx.pendingBpm || state.bpm || 120));
+    const baseCycleSeconds = secondsPerBar(effectiveBpm, state.timeSignature ?? [4, 4]);
     const effectiveRate = Math.max(0.1, parsed.effectiveBarRate || 1.0);
     const cycleDurationSeconds = baseCycleSeconds / effectiveRate;
     const targetTrackId = this.resolveLiveAuditionTrackId(trackId);
@@ -700,22 +701,27 @@ export class SynthController {
           ? Math.abs(ev.speed)
           : 1;
       const speedSemi = speedVal !== 1 ? 12 * Math.log2(speedVal) : 0;
+      const durSec = Math.max(0.05, ev.duration * cycleDurationSeconds);
       if (ev.type === 'sound') {
         this.ctx.host.triggerDrum(targetTrackId, {
           voice: ev.value,
           velocity,
+          durationSec: durSec,
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
           ...(Math.abs(speedSemi) > 0.01 ? { tuneSemi: Math.max(-24, Math.min(24, speedSemi)) } : {}),
           ...(isReversed ? { reversed: true } : {}),
         });
       } else {
         const baseMidi = pitchToMidi(ev.value);
-        const shiftedMidi = Math.max(0, Math.min(127, Math.round(baseMidi + speedSemi)));
+        const exactMidi = Math.max(0, Math.min(127, baseMidi + speedSemi));
+        const shiftedMidi = Math.round(exactMidi);
+        const fracBend = exactMidi - shiftedMidi;
         this.ctx.host.triggerSynthNote(synthTargetId, {
           midi: shiftedMidi,
           velocity,
-          durationSec: Math.max(0.05, ev.duration * cycleDurationSeconds),
+          durationSec: durSec,
           wave: ev.synthSound || 'triangle',
+          ...(Math.abs(fracBend) > 1e-4 ? { pitchBend: fracBend } : {}),
           ...(ev.lpf !== undefined ? { lpfHz: Math.max(40, Math.min(20000, ev.lpf)) } : {}),
           ...(ev.hpf !== undefined ? { hpfHz: Math.max(20, Math.min(18000, ev.hpf)) } : {}),
           ...(ev.pan !== undefined ? { pan: Math.max(-1, Math.min(1, ev.pan)) } : {}),
@@ -726,9 +732,7 @@ export class SynthController {
     };
 
     for (const ev of cycleEvents) {
-      const isReversed = Boolean(ev.reversed || (ev.speed !== undefined && ev.speed < 0));
-      const normTime = isReversed ? Math.max(0, 1 - ev.time - ev.duration) : ev.time;
-      const delayMs = Math.max(0, Math.round(normTime * cycleDurationSeconds * 1000));
+      const delayMs = Math.max(0, Math.round(ev.time * cycleDurationSeconds * 1000));
       if (delayMs === 0) {
         fireEvent(ev);
       } else {
