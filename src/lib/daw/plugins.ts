@@ -10,7 +10,6 @@
 import {
   colorAlpha,
   readPluginPalette,
-  tokenColor,
   type TokenPalette,
 } from '@/components/daw/theme';
 
@@ -57,7 +56,14 @@ const AMP_MODELS = ['CLEAN', 'CRUNCH', 'LEAD', 'USER'] as const;
 
 const WEBVIEW_SANDBOX_ATTR = 'allow-scripts' as const;
 const WEBVIEW_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none';" as const;
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none';" as const;
+
+export interface PluginWebviewResource {
+  ok: boolean;
+  path: string;
+  mediaType: string;
+  data: ArrayBuffer | null;
+}
 
 export interface MountPluginWebviewOptions {
   container: HTMLElement;
@@ -69,6 +75,8 @@ export interface MountPluginWebviewOptions {
   width?: number;
   height?: number;
   onParamChange?: (paramId: string, value: number) => void;
+  onBinaryMessage?: (data: ArrayBuffer) => void;
+  onResourceRequest?: (path: string) => Promise<PluginWebviewResource>;
 }
 
 export interface PluginWebviewBridge {
@@ -82,17 +90,27 @@ export interface PluginWebviewBridge {
     bypassed: boolean;
     params?: Record<string, number>;
   }) => void;
+  postBinary: (data: ArrayBuffer | Uint8Array) => void;
   dispose: () => void;
 }
 
-function isAllowedWebviewUrl(raw: string): boolean {
+export function isAllowedWebviewUrl(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   try {
-    const parsed = new URL(trimmed, 'https://rawchunks.invalid');
-    return parsed.protocol === 'https:' || parsed.protocol === 'blob:';
-  } catch (err) {
-    console.warn('[pluginui] Rejected invalid plugin view URL:', err);
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'blob:') {
+      return true;
+    }
+    if (parsed.protocol === 'data:') {
+      const lower = trimmed.toLowerCase();
+      return (
+        (lower.startsWith('data:text/html,') || lower.startsWith('data:text/html;')) &&
+        trimmed.includes(',')
+      );
+    }
+    return false;
+  } catch {
     return false;
   }
 }
