@@ -565,6 +565,7 @@ export function exportMidiFile(
 export class MidiHost {
   private access: MIDIAccess | null = null;
   private listeners = new Set<(packet: UmpPacket) => void>();
+  private drumAudioListeners = new Set<(packet: UmpPacket) => void>();
   private deviceListeners = new Set<(devices: MidiDeviceInfo[]) => void>();
   private mappedParamListeners = new Set<
     (mapping: MidiMapping, value: number, normalized: number) => void
@@ -669,6 +670,16 @@ export class MidiHost {
       getDeviceKind: (trackId, deviceId) => {
         const track = useDawStore.getState().tracks.find((t) => t.id === trackId);
         return track?.devices?.find((d) => d.id === deviceId)?.kind;
+      },
+      getDrumVoiceMix: (trackId, voiceIdx) => {
+        const track = useDawStore.getState().tracks.find((t) => t.id === trackId);
+        const voices = track?.drumPattern ?? track?.sequencerVoices;
+        const v = voices?.[voiceIdx];
+        if (!v) return undefined;
+        return {
+          muted: Boolean(v.muted),
+          volume: typeof v.volume === 'number' && Number.isFinite(v.volume) ? v.volume : 1,
+        };
       },
     };
     const cur = useDawStore.getState();
