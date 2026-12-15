@@ -1735,7 +1735,7 @@ export function exportMusicXmlBlob(
   tracks: DAWTrack[],
   bpm = 120,
   timeSignature: [number, number] = [4, 4],
-  title = 'RawChunks Score',
+  title = 'Rawchunks Score',
   score?: SongScore | null,
 ): Blob {
   return new Blob([exportMusicXml(tracks, bpm, timeSignature, title, score)], {
