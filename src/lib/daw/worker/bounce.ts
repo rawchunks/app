@@ -1059,6 +1059,7 @@ export class ClapWorkerInstance {
       hpfHz?: number;
       pan?: number;
       gain?: number;
+      reversed?: boolean;
     },
   ): void {
     const startSample = Math.max(0, Math.round(startSec * this.sampleRate));
@@ -1067,6 +1068,17 @@ export class ClapWorkerInstance {
     const key = Math.max(0, Math.min(127, Math.round(midi)));
     const ch = Math.max(0, Math.min(15, Math.round(channel)));
     this.scheduledNotes.push({ sample: startSample, kind: 'on', midi: key, velocity: vel, channel: ch });
+    if (this.pluginId === SYNTH_PLUGIN_ID) {
+      this.scheduledNotes.push({
+        sample: startSample,
+        kind: 'param',
+        midi: key,
+        velocity: 0,
+        channel: ch,
+        paramId: 31, // STRUDEL_PARAM_REVERSE
+        value: mpe?.reversed ? 1.0 : 0.0,
+      });
+    }
     if (mpe) {
       if (typeof mpe.gain === 'number' && Number.isFinite(mpe.gain) && Math.abs(mpe.gain - 1.0) > 1e-4) {
         this.scheduledNotes.push({
