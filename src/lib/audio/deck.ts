@@ -497,6 +497,51 @@ export class AudioDeck {
     });
   }
 
+  private handlePlayRejection(deck: HTMLAudioElement, switchId: number, err: unknown): void {
+    if (switchId !== this.trackSwitchId || deck !== this.activeDeck || !this.isPlaying || this.resetting) {
+      return;
+    }
+    const errName = err instanceof DOMException || err instanceof Error ? err.name : '';
+    if (errName === 'AbortError') {
+      if (deck.readyState < 2) {
+        this.pendingPlay = true;
+        this.armStallWatchdog(deck);
+      }
+      return;
+    }
+    if (deck.readyState < 2) {
+      this.pendingPlay = true;
+      this.armStallWatchdog(deck);
+      return;
+    }
+    if (errName === 'NotAllowedError') {
+      console.warn('[audio/deck] Playback blocked by browser autoplay policy:', err);
+      this.clearRetryTimer();
+      this.clearStallWatchdog();
+      this.cancelFadeFrame();
+      this.isPlaying = false;
+      this.pendingPlay = false;
+      this.setBuffering(false);
+      this.onExternalPauseCallback?.();
+      return;
+    }
+    const resumePos =
+      this.pendingSeek ??
+      this.lastSeekTarget ??
+      (Number.isFinite(deck.currentTime) && deck.currentTime > 0 ? deck.currentTime : 0);
+    if (this.scheduleRecovery(deck, resumePos, `play rejected (${errName || 'unknown'})`)) {
+      return;
+    }
+    console.warn('[audio/deck] Playback interrupted past recovery budget:', err);
+    this.clearRetryTimer();
+    this.clearStallWatchdog();
+    this.cancelFadeFrame();
+    this.isPlaying = false;
+    this.pendingPlay = false;
+    this.setBuffering(false);
+    this.onErrorCallback?.(new Event('error'));
+  }
+
   private cancelActiveFade() {
     this.cancelFadeFrame();
     if (this.fadeOutDeck) {
@@ -508,6 +553,8 @@ export class AudioDeck {
   /**
    * Applies a smooth sine fade-in on start, or an equal-power (sin/cos) crossfade
    * when transitioning from an outgoing deck on manual switch or auto-advance.
+   * When document.hidden is true, completes immediately at masterVolume so background
+   * playback never stalls at reduced gain while requestAnimationFrame is suspended.
    */
   private startDeckEnvelope(incoming: HTMLAudioElement) {
     this.cancelFadeFrame();
@@ -516,6 +563,18 @@ export class AudioDeck {
       this.fadeOutDeck && this.fadeOutDeck !== incoming && !this.fadeOutDeck.paused
         ? this.fadeOutDeck
         : null;
+
+    if (isDocumentHidden()) {
+      if (this.fadeOutDeck && this.fadeOutDeck !== incoming) {
+        stopDeckSilent(this.fadeOutDeck);
+      }
+      this.fadeOutDeck = null;
+      try {
+        incoming.volume = this.masterVolume;
+      } catch {}
+      this.flushPendingPreload();
+      return;
+    }
 
     if (!outgoing) {
       if (this.fadeOutDeck && this.fadeOutDeck !== incoming) {
@@ -530,8 +589,10 @@ export class AudioDeck {
 
       this.ramp(
         140,
+        'in',
         (t) => {
-          const inGain = baseGain + Math.sin(t * Math.PI * 0.5) * (this.masterVolume - baseGain);
+          const currentStart = this.masterVolume * 0.22;
+          const inGain = currentStart + Math.sin(t * Math.PI * 0.5) * (this.masterVolume - currentStart);
           try {
             incoming.volume = clampUnit(inGain);
           } catch {}
@@ -554,6 +615,7 @@ export class AudioDeck {
 
     this.ramp(
       durationMs,
+      'in',
       (t) => {
         const angle = t * Math.PI * 0.5;
         try {
