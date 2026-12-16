@@ -912,10 +912,12 @@ export class AudioDeck {
       this.duration = duration;
     }
     this.clearRetryTimer();
+    this.clearStallWatchdog();
     this.isPlaying = true;
     this.pendingPlay = false;
 
     const targetOffset = Math.max(0, offset);
+    this.lastProgressTime = targetOffset;
     if (this.activeDeck.readyState >= 1) {
       this.pendingSeek = null;
       if (targetOffset === 0 || Math.abs(this.activeDeck.currentTime - targetOffset) > 0.05) {
@@ -931,25 +933,18 @@ export class AudioDeck {
       this.lastSeekTarget = targetOffset;
     }
 
+    activatePlaybackAudioSession();
     this.startDeckEnvelope(this.activeDeck);
 
     const currentSwitchId = this.trackSwitchId;
     const deck = this.activeDeck;
+    if (deck.readyState < 3) {
+      this.armStallWatchdog(deck);
+    }
     const playPromise = deck.play();
     if (playPromise !== undefined) {
       playPromise.catch((err) => {
-        if (currentSwitchId !== this.trackSwitchId || deck !== this.activeDeck || !this.isPlaying) {
-          return;
-        }
-        if (deck.readyState < 2) {
-          this.pendingPlay = true;
-          return;
-        }
-        console.warn('[audio/deck] Playback interrupted or blocked by browser policy:', err);
-        this.isPlaying = false;
-        this.pendingPlay = false;
-        this.setBuffering(false);
-        if (this.onEndCallback) this.onEndCallback();
+        this.handlePlayRejection(deck, currentSwitchId, err);
       });
     }
   }
