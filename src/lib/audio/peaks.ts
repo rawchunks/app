@@ -181,6 +181,20 @@ function isEditorRoute(): boolean {
   return pathname === '/editor' || pathname.startsWith('/editor/');
 }
 
+function isAuthenticatedWorkstationRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const pathname = window.location?.pathname;
+  if (typeof pathname !== 'string') return false;
+  return (
+    pathname === '/video' ||
+    pathname.startsWith('/video/') ||
+    pathname === '/editor' ||
+    pathname.startsWith('/editor/') ||
+    pathname === '/studio' ||
+    pathname.startsWith('/studio/')
+  );
+}
+
 function canUseDawOpfs(priority: AudioLoadPriority = 'normal'): boolean {
   if (priority === 'high' || dawOpfsActive || isEditorRoute()) return true;
   return typeof indexedDB === 'undefined';
