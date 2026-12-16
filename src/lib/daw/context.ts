@@ -182,11 +182,12 @@ function detectWindowedKeyAndChords(
 function extractBarGrooveFromBuffer(
   buffer: AudioBuffer,
   bpm: number,
-  barStartSec: number
+  barStartSec: number,
+  timeSignature: [number, number] = [4, 4],
 ): { grooveLow: string; grooveMid: string; grooveHigh: string; openSpectrum: string } | null {
   const rate = buffer.sampleRate;
   const channel = buffer.getChannelData(0);
-  const barSec = (60 / Math.max(40, Math.min(240, bpm))) * 4;
+  const barSec = secondsPerBar(Math.max(40, Math.min(240, bpm)), timeSignature);
   const maxStart = Math.max(0, buffer.duration - barSec);
   const startSec = Math.max(0, Math.min(barStartSec, maxStart));
   const startSample = Math.floor(startSec * rate);
