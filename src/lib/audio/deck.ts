@@ -667,6 +667,15 @@ export class AudioDeck {
     };
   }
 
+  public setOnExternalPause(cb: (() => void) | null): () => void {
+    this.onExternalPauseCallback = cb;
+    return () => {
+      if (this.onExternalPauseCallback === cb) {
+        this.onExternalPauseCallback = null;
+      }
+    };
+  }
+
   public isBuffering(): boolean {
     return this.buffering;
   }
@@ -675,7 +684,7 @@ export class AudioDeck {
     if (!url) return;
     const resolved = resolveUrl(url);
     if (!resolved) return;
-    if (resolveUrl(this.standbyDeck.src) === resolved) {
+    if (resolveUrl(this.standbyBaseUrl || this.standbyDeck.src) === resolved) {
       this.pendingPreloadUrl = null;
       return;
     }
@@ -686,6 +695,7 @@ export class AudioDeck {
     this.pendingPreloadUrl = null;
     try {
       stopDeckSilent(this.standbyDeck);
+      this.standbyBaseUrl = url;
       this.standbyDeck.src = url;
       this.standbyDeck.load();
     } catch (err) {
