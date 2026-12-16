@@ -710,13 +710,17 @@ export class AudioDeck {
   public stopImmediate(hard = false) {
     this.trackSwitchId++;
     this.clearRetryTimer();
+    this.clearStallWatchdog();
     this.retryCount = 0;
     this.isAutoOverlap = false;
     this.lastSeekTarget = null;
+    this.lastProgressTime = 0;
+    this.recoveryProgressAnchor = 0;
     this.setBuffering(false);
 
     if (
       !hard &&
+      !isDocumentHidden() &&
       !this.activeDeck.paused &&
       this.activeDeck.currentTime > 0 &&
       typeof requestAnimationFrame !== 'undefined' &&
@@ -728,8 +732,11 @@ export class AudioDeck {
       }
 
       const outgoing = this.activeDeck;
+      const prevBase = this.baseSourceUrl;
       this.activeDeck = this.standbyDeck;
       this.standbyDeck = outgoing;
+      this.baseSourceUrl = this.standbyBaseUrl;
+      this.standbyBaseUrl = prevBase;
       this.fadeOutDeck = outgoing;
 
       this.resetting = true;
@@ -747,6 +754,7 @@ export class AudioDeck {
       const startVol = outgoing.volume > 0 ? outgoing.volume : this.masterVolume;
       this.ramp(
         300,
+        'out',
         (t) => {
           if (this.fadeOutDeck !== outgoing) return false;
           try {
@@ -790,6 +798,8 @@ export class AudioDeck {
   public reset() {
     this.pendingPreloadUrl = null;
     this.lastSeekTarget = null;
+    this.baseSourceUrl = '';
+    this.standbyBaseUrl = '';
     this.fadeOutDeck = null;
     this.stopImmediate(true);
     this.pendingSeek = null;
@@ -808,20 +818,26 @@ export class AudioDeck {
     if (!url) return;
     this.trackSwitchId++;
     this.clearRetryTimer();
+    this.clearStallWatchdog();
     this.retryCount = 0;
     this.isAutoOverlap = allowAutoOverlap;
     this.lastSeekTarget = null;
+    this.lastProgressTime = 0;
+    this.recoveryProgressAnchor = 0;
     this.setBuffering(false);
     const resolved = resolveUrl(url);
-    const activeResolved = resolveUrl(this.activeDeck.src);
+    const activeResolved = resolveUrl(this.baseSourceUrl || this.activeDeck.src);
 
     if (!this.activeDeck.paused && Boolean(activeResolved) && activeResolved !== resolved) {
       if (this.fadeOutDeck && this.fadeOutDeck !== this.activeDeck) {
         stopDeckSilent(this.fadeOutDeck);
       }
       const previousDeck = this.activeDeck;
+      const prevBase = this.baseSourceUrl;
       this.activeDeck = this.standbyDeck;
       this.standbyDeck = previousDeck;
+      this.baseSourceUrl = this.standbyBaseUrl;
+      this.standbyBaseUrl = prevBase;
       this.fadeOutDeck = previousDeck;
     } else if (!this.fadeOutDeck || this.fadeOutDeck.paused) {
       this.cancelActiveFade();
@@ -833,10 +849,11 @@ export class AudioDeck {
     this.pendingSeek = 0;
     this.duration = 0;
 
-    const currentActiveResolved = resolveUrl(this.activeDeck.src);
-    const currentStandbyResolved = resolveUrl(this.standbyDeck.src);
+    const currentActiveResolved = resolveUrl(this.baseSourceUrl || this.activeDeck.src);
+    const currentStandbyResolved = resolveUrl(this.standbyBaseUrl || this.standbyDeck.src);
 
     if (currentActiveResolved === resolved) {
+      this.baseSourceUrl = url;
       try {
         this.activeDeck.pause();
         this.activeDeck.currentTime = 0;
@@ -856,8 +873,11 @@ export class AudioDeck {
         console.warn('[audio/deck] Failed to pause outgoing deck on standby swap:', err);
       }
       const prev = this.activeDeck;
+      const prevBase = this.baseSourceUrl;
       this.activeDeck = this.standbyDeck;
       this.standbyDeck = prev;
+      this.baseSourceUrl = url;
+      this.standbyBaseUrl = prevBase;
       try {
         this.activeDeck.pause();
         this.activeDeck.currentTime = 0;
@@ -875,6 +895,7 @@ export class AudioDeck {
     } catch (err) {
       console.warn('[audio/deck] Failed to reset active deck before load:', err);
     }
+    this.baseSourceUrl = url;
     this.activeDeck.src = url;
     this.activeDeck.load();
     this.resetting = false;
