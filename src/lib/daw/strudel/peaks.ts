@@ -1,4 +1,6 @@
 import type { BipolarPeaks } from '../../audio/peaks';
+import { BEAT_STEPS } from '../notes';
+import { secondsPerBar, secondsPerBeat } from '../snap';
 import type { DAWTrack } from '../types';
 import { parseStrudelPattern } from './parse';
 
@@ -10,10 +12,17 @@ const trackLayerPeaksCache = new Map<string, number[]>();
  * Synthesizes real bipolar waveform peaks directly from a parsed Strudel pattern
  * so live-coding tracks display an accurate acoustic envelope.
  */
-export function synthesizeStrudelBipolarPeaks(code: string, bins = 512, bpm = 120): BipolarPeaks {
+export function synthesizeStrudelBipolarPeaks(
+  code: string,
+  bins = 512,
+  bpm = 120,
+  timeSignature: [number, number] = [4, 4],
+): BipolarPeaks {
   const count = Math.max(16, Math.floor(bins));
   const safeBpm = Math.max(30, bpm || 120);
-  const cacheKey = `${count}:${safeBpm}:${code || ''}`;
+  const sigNum = Math.max(1, Math.round(timeSignature[0] || 4));
+  const sigDen = Math.max(1, Math.round(timeSignature[1] || 4));
+  const cacheKey = `${count}:${safeBpm}:${sigNum}/${sigDen}:${code || ''}`;
   const cached = strudelPeaksCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -30,7 +39,7 @@ export function synthesizeStrudelBipolarPeaks(code: string, bins = 512, bpm = 12
   const rate = Math.max(0.125, parsed.effectiveBarRate || 1.0);
   const patternCycles = parsed.cycles.length > 0 ? parsed.cycles : [parsed.events];
   const hasAnyEvents = patternCycles.some((cyc) => cyc.length > 0);
-  const duration = ((60 / safeBpm) * 4) / rate;
+  const duration = secondsPerBar(safeBpm, [sigNum, sigDen]) / rate;
   if (!hasAnyEvents) {
     const emptyResult = { mins, maxs, rms, low, mid, high, bins: count, duration };
     if (strudelPeaksCache.size >= PEAKS_CACHE_LIMIT) {
