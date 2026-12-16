@@ -951,12 +951,13 @@ export class AudioDeck {
 
   public pause() {
     this.clearRetryTimer();
+    this.clearStallWatchdog();
     this.cancelActiveFade();
     this.isPlaying = false;
     this.pendingPlay = false;
     this.setBuffering(false);
     const el = this.activeDeck;
-    if (el.paused) {
+    if (el.paused || isDocumentHidden()) {
       try {
         el.pause();
         el.volume = this.masterVolume;
@@ -968,6 +969,7 @@ export class AudioDeck {
     const startVol = el.volume > 0 ? el.volume : this.masterVolume;
     this.ramp(
       120,
+      'out',
       (t) => {
         if (this.isPlaying || this.activeDeck !== el) return false;
         try {
@@ -992,6 +994,7 @@ export class AudioDeck {
     if (isNaN(seconds)) return;
     const target = Math.max(0, seconds);
     this.lastSeekTarget = target;
+    this.lastProgressTime = target;
     if (this.activeDeck.readyState >= 1) {
       this.pendingSeek = null;
       try {
