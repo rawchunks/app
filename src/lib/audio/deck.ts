@@ -164,28 +164,59 @@ export class AudioDeck {
     finish();
   }
 
+  private reconcileVolume(): void {
+    if (!this.isPlaying || this.fadeComplete !== null || this.resetting) return;
+    try {
+      if (Math.abs(this.activeDeck.volume - this.masterVolume) > 0.001) {
+        this.activeDeck.volume = this.masterVolume;
+      }
+    } catch {
+      // Ignore read-only hardware volume environments (e.g. iOS Safari)
+    }
+  }
+
   private ramp(
     durationMs: number,
+    mode: 'in' | 'out',
     onStep: (progress: number) => boolean,
     onComplete: () => void,
   ): void {
     this.cancelFadeFrame();
-    if (typeof requestAnimationFrame === 'undefined' || typeof performance === 'undefined') {
+    if (
+      isDocumentHidden() ||
+      typeof requestAnimationFrame === 'undefined' ||
+      typeof performance === 'undefined'
+    ) {
       onComplete();
       return;
     }
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      this.cancelFadeFrame();
+      onComplete();
+    };
+    this.fadeComplete = finish;
+    this.fadeMode = mode;
+    this.fadeTimerId = setTimeout(finish, Math.max(durationMs + 40, 60));
+
     const startTime = performance.now();
     const tick = (now: number) => {
+      if (finished) return;
+      if (isDocumentHidden()) {
+        finish();
+        return;
+      }
       const t = clampUnit((now - startTime) / durationMs);
       if (onStep(t) === false) {
-        this.fadeRafId = null;
+        this.cancelFadeFrame();
         return;
       }
       if (t < 1) {
         this.fadeRafId = requestAnimationFrame(tick);
       } else {
-        this.fadeRafId = null;
-        onComplete();
+        finish();
       }
     };
     this.fadeRafId = requestAnimationFrame(tick);
@@ -196,6 +227,45 @@ export class AudioDeck {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+  }
+
+  private clearStallWatchdog(): void {
+    if (this.stallTimer !== null) {
+      clearTimeout(this.stallTimer);
+      this.stallTimer = null;
+    }
+  }
+
+  private armStallWatchdog(deck: HTMLAudioElement): void {
+    this.clearStallWatchdog();
+    if (deck !== this.activeDeck || this.resetting || !this.isPlaying) return;
+    const watchSwitchId = this.trackSwitchId;
+    const anchorTime = Number.isFinite(deck.currentTime) ? deck.currentTime : this.lastProgressTime;
+    this.stallTimer = setTimeout(() => {
+      this.stallTimer = null;
+      if (watchSwitchId !== this.trackSwitchId || deck !== this.activeDeck || !this.isPlaying || this.resetting) {
+        return;
+      }
+      if (Number.isFinite(deck.currentTime) && deck.currentTime > anchorTime + 0.05 && !deck.paused) {
+        this.lastProgressTime = deck.currentTime;
+        this.setBuffering(false);
+        return;
+      }
+      const resumePos =
+        this.pendingSeek ??
+        this.lastSeekTarget ??
+        (Number.isFinite(deck.currentTime) && deck.currentTime > 0 ? deck.currentTime : 0);
+      if (this.scheduleRecovery(deck, resumePos, 'stalled')) {
+        return;
+      }
+      console.error('[audio/deck] Playback stalled past recovery budget');
+      this.clearRetryTimer();
+      this.isPlaying = false;
+      this.pendingPlay = false;
+      this.lastSeekTarget = null;
+      this.setBuffering(false);
+      this.onErrorCallback?.(new Event('stalled'));
+    }, STALL_WATCHDOG_MS);
   }
 
   private setBuffering(next: boolean): void {
