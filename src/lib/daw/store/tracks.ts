@@ -2,7 +2,9 @@ import type { StateCreator } from 'zustand';
 import { dirtyRange as computeSculptDirtyRange } from '../../audio/sculpt';
 import { dawEngine } from '../engine';
 import { dspHost, normalizeDeviceParam, volumeToAutomationNorm } from '../host';
+import { createStereoAudioBuffer } from '../logger';
 import { wclapHost } from '../wclap';
+import { opfsStore } from '../worker/pool';
 import {
   buildCompClipsFromLanes,
   buildPastedLayerClips,
@@ -34,9 +36,12 @@ import {
   isTrackSynthModified,
   type AutomationLane,
   type AuxReturns,
+  type DAWClip,
   type DAWState,
   type DAWTrack,
   type Device,
+  type DeviceKind,
+  type Freeze,
   type InstrumentKind,
   type ModRoute,
   type SequencerVoice,
@@ -328,6 +333,8 @@ export type TracksSlice = Pick<
   | 'addTrack'
   | 'ensureGroupBusTrack'
   | 'addInstrumentTrack'
+  | 'freezeTrack'
+  | 'unfreezeTrack'
   | 'removeTrack'
   | 'toggleTrackMounted'
   | 'toggleTrackArm'
@@ -1461,7 +1468,14 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
           ),
         };
       });
-      dawEngine.setAutomationLane(cloned);
+      let resolvedKind: DeviceKind | undefined;
+      if (cloned.deviceId || cloned.param.startsWith('device:')) {
+        const devId = cloned.deviceId || cloned.param.split(':')[1] || '';
+        resolvedKind = get()
+          .tracks.find((t) => t.id === cloned.trackId)
+          ?.devices?.find((d) => d.id === devId)?.kind;
+      }
+      dawEngine.setAutomationLane(cloned, resolvedKind);
     },
 
     setAutomationPoint: (trackId, param, point) => {
@@ -1962,6 +1976,196 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
               : [...state.legoContextTrackIds.filter((id) => id !== 'master'), trackId],
         };
       });
+    },
+
+    freezeTrack: async (trackId) => {
+      const state = get();
+      const live = state.tracks.find((t) => t.id === trackId);
+      if (!live || live.frozen) return false;
+
+      const preFreezeClips = live.clips.map((c) => ({ ...c }));
+      const preFreezeDevices = (live.devices ?? []).map((d) => ({ ...d, params: { ...d.params } }));
+
+      // Isolated pre-fader render: unity fader/center pan/unmuted/no sends/no solo on target,
+      // all other tracks solo=false, neutralized Master & VCAs
+      const stateOverride = {
+        ...state,
+        monoMaster: false,
+        sectionEdits: trackId === 'master' ? state.sectionEdits : [],
+        originals: trackId === 'master' ? state.originals : [],
+        vcaGroups: (state.vcaGroups ?? []).map((v) => ({
+          ...v,
+          gain: 1,
+          muted: false,
+          solo: false,
+        })),
+        tracks: state.tracks.map((t) => {
+          if (t.id === trackId) {
+            return {
+              ...t,
+              volume: 1,
+              pan: 0,
+              muted: false,
+              solo: false,
+              mounted: true,
+              mixer: { volume: 1, pan: 0, muted: false, solo: false },
+              bus: {
+                ...DEFAULT_BUS,
+                outBus: 'master',
+                sendA: 0,
+                sendB: 0,
+                sends: [],
+              },
+            };
+          }
+          if (t.id === 'master') {
+            return {
+              ...t,
+              volume: 1,
+              pan: 0,
+              muted: false,
+              solo: false,
+              mixer: { volume: 1, pan: 0, muted: false, solo: false },
+              devices: [],
+              fx: structuredClone(DEFAULT_FX),
+              bus: { ...DEFAULT_BUS },
+            };
+          }
+          return {
+            ...t,
+            solo: false,
+            mixer: t.mixer
+              ? { ...t.mixer, solo: false }
+              : { volume: t.volume, pan: t.pan, muted: t.muted, solo: false },
+          };
+        }),
+      };
+
+      const clipEndMax = live.clips.reduce(
+        (acc, c) => Math.max(acc, (c.startTime || 0) + (c.duration || 0)),
+        0,
+      );
+      const renderDur = Math.max(1, state.duration || 0, clipEndMax);
+      const pcm = await dawEngine.renderPcm([trackId], renderDur, 0, {
+        dry: false,
+        stateOverride,
+      });
+      const left = pcm.channels[0] ?? new Float32Array(0);
+      const right = pcm.channels[1] ?? left;
+      const buf = createStereoAudioBuffer(left, right, pcm.sampleRate);
+      const freezeClipId = `freeze-${trackId}-${Date.now().toString(36)}`;
+      const applied = await dawEngine.applyAudioBufferToClip(trackId, freezeClipId, buf, 0);
+
+      let opfsKey: string | undefined;
+      if (typeof applied.wavBlob?.arrayBuffer === 'function') {
+        const candidateKey = `freeze:${trackId}:${Date.now().toString(36)}`;
+        try {
+          const ab = await applied.wavBlob.arrayBuffer();
+          await opfsStore.put(candidateKey, ab, 'audio/wav');
+          opfsKey = candidateKey;
+        } catch (err) {
+          console.warn('[tracks] failed to persist frozen PCM to OPFS:', err);
+        }
+      }
+
+      const persistedFreeze: Freeze = {
+        ...(opfsKey ? { opfsKey } : {}),
+        clips: preFreezeClips.map(({ buffer: _buf, ...rest }) => rest),
+        devices: preFreezeDevices,
+      };
+
+      const frozenClip: DAWClip = {
+        id: freezeClipId,
+        name: `${live.name} (Frozen)`,
+        url: applied.url,
+        ...(opfsKey ? { opfsKey } : {}),
+        startTime: 0,
+        offset: 0,
+        duration: applied.duration,
+        buffer: buf,
+      };
+      const bypassedDevices = preFreezeDevices.map((d) => ({ ...d, bypassed: true }));
+
+      get().pushHistory();
+      set((s) => ({
+        tracks: s.tracks.map((t) =>
+          t.id !== trackId
+            ? t
+            : {
+                ...t,
+                clips: [frozenClip],
+                devices: bypassedDevices,
+                frozen: persistedFreeze,
+              },
+        ),
+      }));
+
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) {
+        dawEngine.syncTrackClips(updated);
+        dawEngine.updateTrackDevices(updated.id, bypassedDevices);
+        dawEngine.scheduleTrack(updated);
+      }
+      return true;
+    },
+
+    unfreezeTrack: async (trackId) => {
+      const state = get();
+      const live = state.tracks.find((t) => t.id === trackId);
+      const existingFreeze = live?.frozen;
+      if (!live || !existingFreeze) return false;
+
+      const replacedBlobUrls = live.clips
+        .map((c) => c.url)
+        .filter((u): u is string => typeof u === 'string' && u.startsWith('blob:'));
+
+      get().pushHistory();
+      set((s) => ({
+        tracks: s.tracks.map((t) =>
+          t.id !== trackId
+            ? t
+            : {
+                ...t,
+                clips: existingFreeze.clips.map((c) => ({ ...c })),
+                devices: existingFreeze.devices.map((d) => ({ ...d, params: { ...d.params } })),
+                frozen: undefined,
+              },
+        ),
+      }));
+
+      const restored = get().tracks.find((t) => t.id === trackId);
+      if (restored) {
+        for (const clip of restored.clips) {
+          if (clip.url && !dawEngine.getClipAudioBuffer(restored.id, clip.id)) {
+            const loadUrl =
+              clip.opfsKey && clip.url.startsWith('blob:') ? `opfs://${clip.opfsKey}` : clip.url;
+            void dawEngine
+              .loadClip(restored.id, clip.id, loadUrl, clip.startTime, clip.offset, clip.duration)
+              .catch((err) => {
+                console.warn('[tracks] failed to reload restored clip after unfreeze:', err);
+              });
+          }
+        }
+        dawEngine.syncTrackClips(restored);
+        dawEngine.updateTrackDevices(restored.id, restored.devices ?? []);
+        dawEngine.scheduleTrack(restored);
+      }
+
+      // Revoke replaced blob: URLs while keeping OPFS key intact for Undo-after-Unfreeze reload
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        const activeUrls = new Set(
+          get()
+            .tracks.flatMap((t) => t.clips)
+            .map((c) => c.url)
+            .filter((u): u is string => typeof u === 'string'),
+        );
+        for (const url of replacedBlobUrls) {
+          if (!activeUrls.has(url)) {
+            URL.revokeObjectURL(url);
+          }
+        }
+      }
+      return true;
     },
   };
 };
