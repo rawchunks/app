@@ -39,6 +39,40 @@ function clampUnit(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden === true;
+}
+
+function activatePlaybackAudioSession(): void {
+  if (typeof navigator === 'undefined') return;
+  try {
+    const nav = navigator as Navigator & { audioSession?: { type: string } };
+    if (nav.audioSession && nav.audioSession.type !== 'playback') {
+      nav.audioSession.type = 'playback';
+    }
+  } catch {
+    // Browser does not expose mutable audioSession
+  }
+}
+
+function buildRetryUrl(baseUrl: string, attempt: number): string {
+  if (!baseUrl || attempt < 2) return baseUrl;
+  try {
+    const parsed = new URL(
+      baseUrl,
+      typeof window !== 'undefined' ? window.location.href : 'https://app.rawchunks.space',
+    );
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return baseUrl;
+    if (parsed.searchParams.has('X-Amz-Signature') || parsed.searchParams.has('Signature')) {
+      return baseUrl;
+    }
+    parsed.searchParams.set('_r', String(attempt));
+    return parsed.toString();
+  } catch {
+    return baseUrl;
+  }
+}
+
 function stopDeckSilent(deck: HTMLAudioElement): void {
   try {
     deck.pause();
