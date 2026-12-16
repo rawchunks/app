@@ -121,12 +121,23 @@ export function synthesizeTrackLayerPeaks(
     | 'drumPattern'
   >,
   bins = 256,
+  bpm = 120,
+  timeSignature: [number, number] = [4, 4],
 ): number[] {
   const count = Math.max(16, Math.floor(bins));
+  const safeBpm = Math.max(30, bpm || 120);
+  const sig: [number, number] = [
+    Math.max(1, Math.round(timeSignature[0] || 4)),
+    Math.max(1, Math.round(timeSignature[1] || 4)),
+  ];
+  const stepsPerBar = Math.max(
+    4,
+    Math.round((secondsPerBar(safeBpm, sig) / secondsPerBeat(safeBpm)) * BEAT_STEPS),
+  );
   const notes = lane.midiNotes ?? lane.pianoRollNotes;
   const voices = lane.drumPattern ?? lane.sequencerVoices;
   const code = lane.patternCode ?? lane.strudelCode ?? '';
-  const cacheKey = `${count}:${lane.id}:${lane.type}:${lane.instrumentKind ?? ''}:${lane.activeVersionId ?? ''}:${code}:${
+  const cacheKey = `${count}:${safeBpm}:${sig[0]}/${sig[1]}:${lane.id}:${lane.type}:${lane.instrumentKind ?? ''}:${lane.activeVersionId ?? ''}:${code}:${
     notes ? JSON.stringify(notes) : ''
   }:${voices ? JSON.stringify(voices.map((v) => [v.muted, v.steps])) : ''}`;
   const cached = trackLayerPeaksCache.get(cacheKey);
@@ -136,8 +147,9 @@ export function synthesizeTrackLayerPeaks(
   if (lane.type === 'pianoroll' || lane.instrumentKind === 'keys') {
     const activeNotes = notes ?? [];
     if (activeNotes.length > 0) {
+      const totalSteps = stepsPerBar * 4;
       for (let bin = 0; bin < count; bin++) {
-        const stepPos = ((bin / count) * 64) % 16;
+        const stepPos = ((bin / count) * totalSteps) % stepsPerBar;
         let energy = 0.08;
         for (const n of activeNotes) {
           if (stepPos >= n.startTime && stepPos < n.startTime + Math.max(0.25, n.duration)) {
@@ -154,8 +166,9 @@ export function synthesizeTrackLayerPeaks(
   ) {
     const activeVoices = voices ?? [];
     if (activeVoices.length > 0) {
+      const totalSteps = stepsPerBar * 4;
       for (let bin = 0; bin < count; bin++) {
-        const stepIdx = Math.floor(((bin / count) * 64) % 16);
+        const stepIdx = Math.floor(((bin / count) * totalSteps) % stepsPerBar);
         let energy = 0.08;
         for (const v of activeVoices) {
           if (!v.muted && v.steps?.[stepIdx]) {
@@ -167,7 +180,7 @@ export function synthesizeTrackLayerPeaks(
       }
     }
   } else if (lane.type === 'strudel' || lane.instrumentKind === 'pattern') {
-    const synth = synthesizeStrudelBipolarPeaks(code, count);
+    const synth = synthesizeStrudelBipolarPeaks(code, count, safeBpm, sig);
     for (let bin = 0; bin < count; bin++) {
       values[bin] = Math.max(0.08, synth.maxs[bin]);
     }
