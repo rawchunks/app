@@ -316,3 +316,26 @@ export function clearEditorSelection(): void {
     sessionStorage.removeItem('editor_selection');
   } catch { }
 }
+
+const WORKSPACE_VIEW_PREFIX = 'workspace:view:';
+const DASHBOARD_VIEW_PREFIX = 'dashboard:view:';
+
+export interface WorkspaceView {
+  folder: string;
+  sort: 'recent' | 'added' | 'edits';
+  search: string;
+  inspectedKey: string | null;
+  versions: Record<string, string>;
+}
+
+export interface DashboardView {
+  network: string;
+  sort: string;
+  search: string;
+  selectedSongId: string | null;
+}
+
+function viewStorageKey(prefix: string, accountKey?: string | null): string {
+  const resolved = resolveAccountStorageKey(accountKey);
+  return resolved ? `${prefix}${resolved}` : '';
+}
