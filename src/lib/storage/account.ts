@@ -339,3 +339,47 @@ function viewStorageKey(prefix: string, accountKey?: string | null): string {
   const resolved = resolveAccountStorageKey(accountKey);
   return resolved ? `${prefix}${resolved}` : '';
 }
+
+export function readWorkspaceView(accountKey?: string | null): Partial<WorkspaceView> | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  const key = viewStorageKey(WORKSPACE_VIEW_PREFIX, accountKey);
+  if (!key) return null;
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WorkspaceView> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const versions: Record<string, string> = {};
+    if (parsed.versions && typeof parsed.versions === 'object') {
+      for (const [k, v] of Object.entries(parsed.versions)) {
+        if (typeof k === 'string' && typeof v === 'string') versions[k] = v;
+      }
+    }
+    return {
+      ...(typeof parsed.folder === 'string' && parsed.folder ? { folder: parsed.folder } : {}),
+      ...(parsed.sort === 'recent' || parsed.sort === 'added' || parsed.sort === 'edits'
+        ? { sort: parsed.sort }
+        : {}),
+      ...(typeof parsed.search === 'string' ? { search: parsed.search } : {}),
+      ...(typeof parsed.inspectedKey === 'string' || parsed.inspectedKey === null
+        ? { inspectedKey: parsed.inspectedKey }
+        : {}),
+      ...(Object.keys(versions).length > 0 ? { versions } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeWorkspaceView(
+  accountKey: string | null | undefined,
+  patch: Partial<WorkspaceView>,
+): void {
+  if (typeof sessionStorage === 'undefined') return;
+  const key = viewStorageKey(WORKSPACE_VIEW_PREFIX, accountKey);
+  if (!key) return;
+  try {
+    const existing = readWorkspaceView(accountKey) ?? {};
+    sessionStorage.setItem(key, JSON.stringify({ ...existing, ...patch }));
+  } catch { }
+}
