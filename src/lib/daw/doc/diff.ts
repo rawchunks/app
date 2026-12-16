@@ -942,13 +942,17 @@ export async function defaultBounceBranchRenderer(
       });
     }
   }
+  const soloedVcaIndices = new Set<number>();
   if (Array.isArray(state.vcaGroups)) {
     for (const vca of state.vcaGroups) {
       const idx = Math.max(0, Math.min(15, Math.round(vca.index)));
-      commands.push({ fn: 'vca_set_gain', args: [idx, Math.max(0, Math.min(2, Number.isFinite(vca.gain) ? vca.gain : 1))] });
+      commands.push({ fn: 'vca_set_gain', args: [idx, Math.max(0, Math.min(2.0, Number.isFinite(vca.gain) ? vca.gain : 1))] });
       commands.push({ fn: 'vca_set_mute', args: [idx, vca.muted ? 1 : 0] });
+      commands.push({ fn: 'vca_set_solo', args: [idx, vca.solo ? 1 : 0] });
+      if (vca.solo) soloedVcaIndices.add(idx);
     }
   }
+  const hasVcaSolo = soloedVcaIndices.size > 0;
 
   const tracks = state.tracks ?? [];
   const trackNumIds = new Map<string, number>([['master', 0]]);
@@ -1147,10 +1151,18 @@ export async function defaultBounceBranchRenderer(
     const pan = Math.max(-1, Math.min(1, track.mixer?.pan ?? track.pan ?? 0));
     const explicitMute = Boolean(track.mixer?.muted ?? track.muted) || track.mounted === false;
     const isDirectSolo = directSoloIds.has(track.id);
-    const isEffectiveSolo = effectiveSoloIds.has(track.id);
+    const isVcaSoloed =
+      hasVcaSolo &&
+      typeof track.bus?.vcaIndex === 'number' &&
+      soloedVcaIndices.has(Math.round(track.bus.vcaIndex));
+    const isEffectiveSolo = effectiveSoloIds.has(track.id) || isVcaSoloed;
     const isExplicitlyMuted = explicitMute && !isDirectSolo && !ancestorBusOfSoloIds.has(track.id);
     const isAuxFeed = hasExtraAuxSolo && auxFeedIds.has(track.id) && !isExplicitlyMuted && !isEffectiveSolo;
-    const wasmSolo = hasExtraAuxSolo && !isMaster && isEffectiveSolo && !isExplicitlyMuted;
+    const wasmSolo =
+      (hasExtraAuxSolo || hasVcaSolo) &&
+      !isMaster &&
+      effectiveSoloIds.has(track.id) &&
+      !isExplicitlyMuted;
     const bus = { ...DEFAULT_BUS, ...(track.bus ?? {}) };
     const isSoloSafe = Boolean(bus.soloSafe);
     const outBusNum =
@@ -1166,7 +1178,7 @@ export async function defaultBounceBranchRenderer(
       : isExplicitlyMuted || (hasSolo && !isEffectiveSolo && !isAuxFeed && !isSoloSafe && !dimSolo);
     const dimScale =
       !isMaster && !effectiveMute && hasSolo && !isEffectiveSolo && !isAuxFeed && !isSoloSafe && dimSolo
-        ? hasExtraAuxSolo || hasDimmedAncestorBus(track.id, tracksById, effectiveSoloIds)
+        ? hasExtraAuxSolo || hasVcaSolo || hasDimmedAncestorBus(track.id, tracksById, effectiveSoloIds)
           ? 1.0
           : DIM_SOLO_GAIN
         : 1.0;
@@ -1219,6 +1231,8 @@ export async function defaultBounceBranchRenderer(
     const shouldRenderTrackContent = !effectiveMute && (!isMaster || !hasSolo || isEffectiveSolo || dimSolo);
     const masterClipGain = isMaster && hasSolo && !isEffectiveSolo && dimSolo ? DIM_SOLO_GAIN : 1.0;
     let firstUploadedCid: number | undefined;
+    const uploadedClipIdByTrackClip = new Map<string, number>();
+    const uploadedClipIdByUrl = new Map<string, number>();
 
     if (shouldRenderTrackContent) {
       let placementIdx = 0;
@@ -1233,6 +1247,11 @@ export async function defaultBounceBranchRenderer(
         if (!clipBuf) continue;
         const cid = nextClipId++;
         if (firstUploadedCid === undefined) firstUploadedCid = cid;
+        uploadedClipIdByTrackClip.set(`${track.id}:${clip.id}`, cid);
+        uploadedClipIdByTrackClip.set(clip.id, cid);
+        if (clip.url && !clip.reversed) {
+          uploadedClipIdByUrl.set(clip.url.trim(), cid);
+        }
         const left = clipBuf.getChannelData(0).slice();
         const right = (
           clipBuf.numberOfChannels > 1 ? clipBuf.getChannelData(1) : clipBuf.getChannelData(0)
@@ -1424,17 +1443,25 @@ export async function defaultBounceBranchRenderer(
       const renderHorizon = Math.max(durationSec, state.duration || durationSec);
       const instMounted = mountedInstruments.get(track.id);
 
-      if (track.samplerZones && track.samplerZones.length > 0) {
+      const allSamplerDevs = (track.devices ?? []).filter((d) => d.kind === 'sampler');
+      const activeSamplerDev = allSamplerDevs.find((d) => d.enabled && !d.bypassed);
+      const hasExplicitDisabledSampler = allSamplerDevs.length > 0 && !activeSamplerDev;
+
+      if (!track.frozen && !hasExplicitDisabledSampler && track.samplerZones && track.samplerZones.length > 0) {
         if (!instMounted?.has('sampler')) {
           const smSlot = getSlotId(track.id, '__inst_sampler__');
           commands.push({ fn: 'device_add', args: [tid, smSlot, DEVICE_KIND_MAP.sampler, 0] });
           markInstrument(track.id, 'sampler');
         }
-        const samplerDev = (track.devices ?? []).find((d) => d.kind === 'sampler');
-        const smSlotId = getSlotId(track.id, samplerDev?.id ?? '__inst_sampler__');
-        track.samplerZones.slice(0, 16).forEach((z, zIdx) => {
+        const smSlotId = getSlotId(track.id, activeSamplerDev?.id ?? '__inst_sampler__');
+        commands.push({ fn: 'sampler_clear_zones', args: [tid, smSlotId] });
+        const zonesToSync = track.samplerZones.slice(0, 64);
+        for (let zIdx = 0; zIdx < zonesToSync.length; zIdx++) {
+          const z = zonesToSync[zIdx];
           const loopNum =
             z.loopMode === 'pingpong' ? 2 : z.loopMode === 'forward' || z.loopMode === true ? 1 : 0;
+          const lowVel = Math.max(0, Math.min(1, Number.isFinite(z.lowVel) ? z.lowVel! : 0));
+          const highVel = Math.max(lowVel, Math.min(1, Number.isFinite(z.highVel) ? z.highVel! : 1));
           commands.push({
             fn: 'sampler_set_zone',
             args: [
@@ -1446,12 +1473,51 @@ export async function defaultBounceBranchRenderer(
               z.rootNote >>> 0,
               z.lowKey >>> 0,
               z.highKey >>> 0,
+              lowVel,
+              highVel,
               z.gainDb ?? 0,
               z.pan ?? 0,
               loopNum,
+              z.reversed ? 1 : 0,
             ],
           });
-          const cid = z.clipId ?? firstUploadedCid;
+          // Resolve offline clipId strictly via clipKey/url -> offline clip table (never live dspHost numeric clipId)
+          const zWithKey = z as typeof z & { clipKey?: string };
+          const strKey =
+            typeof zWithKey.clipKey === 'string' && zWithKey.clipKey.trim().length > 0
+              ? zWithKey.clipKey.trim()
+              : typeof z.clipId === 'string' && (z.clipId as string).trim().length > 0
+                ? (z.clipId as string).trim()
+                : undefined;
+          let resolvedCid: number | undefined = strKey
+            ? uploadedClipIdByTrackClip.get(strKey) ??
+              uploadedClipIdByTrackClip.get(`${track.id}:${strKey}`)
+            : undefined;
+          if (resolvedCid === undefined && typeof z.url === 'string' && z.url.trim().length > 0) {
+            const zUrl = z.url.trim();
+            resolvedCid = uploadedClipIdByUrl.get(zUrl);
+            if (resolvedCid === undefined) {
+              try {
+                const zoneBuf =
+                  getCachedDecodedAudioBuffer(zUrl) ??
+                  (await getDecodedAudioBuffer(zUrl, 'high', { songId: state.songId }));
+                if (zoneBuf) {
+                  const zCid = nextClipId++;
+                  const zL = zoneBuf.getChannelData(0).slice();
+                  const zR = (
+                    zoneBuf.numberOfChannels > 1 ? zoneBuf.getChannelData(1) : zoneBuf.getChannelData(0)
+                  ).slice();
+                  clips.push({ clipId: zCid, sampleRate: zoneBuf.sampleRate || sr, left: zL, right: zR });
+                  transfers.push(zL.buffer, zR.buffer);
+                  uploadedClipIdByUrl.set(zUrl, zCid);
+                  resolvedCid = zCid;
+                }
+              } catch (err) {
+                console.warn(`[diff] skipped unreachable sampler zone URL (${zUrl}):`, err);
+              }
+            }
+          }
+          const cid = resolvedCid ?? firstUploadedCid;
           if (cid !== undefined) {
             commands.push({ fn: 'sampler_set_zone_clip', args: [tid, smSlotId, zIdx, cid >>> 0] });
           }
@@ -1462,13 +1528,13 @@ export async function defaultBounceBranchRenderer(
                 tid,
                 smSlotId,
                 zIdx,
-                Math.max(0, Math.min(8, Math.round(z.rrGroup ?? 0))),
-                Math.max(0, Math.min(7, Math.round(z.rrIndex ?? 0))),
+                Math.max(0, Math.min(16, Math.round(z.rrGroup ?? 0))),
+                Math.max(0, Math.min(255, Math.round(z.rrIndex ?? 0))),
               ],
             });
           }
-        });
-      } else if (instMounted?.has('sampler') && firstUploadedCid !== undefined) {
+        }
+      } else if (!track.frozen && !hasExplicitDisabledSampler && instMounted?.has('sampler') && firstUploadedCid !== undefined) {
         commands.push({
           fn: 'sampler_add_zone',
           args: [tid, firstUploadedCid, 0, 127, 60, 0, 1, 0, 0, 0, 0, 0],
@@ -1476,10 +1542,11 @@ export async function defaultBounceBranchRenderer(
       }
 
       if (
-        track.type === 'pianoroll' ||
-        track.instrumentKind === 'keys' ||
-        Boolean(track.midiNotes?.length) ||
-        Boolean(track.pianoRollNotes?.length)
+        !track.frozen &&
+        (track.type === 'pianoroll' ||
+          track.instrumentKind === 'keys' ||
+          Boolean(track.midiNotes?.length) ||
+          Boolean(track.pianoRollNotes?.length))
       ) {
         const notes = buildPianoNotes(track, bpm, renderHorizon);
         if (notes.length > 0) {
@@ -1523,6 +1590,7 @@ export async function defaultBounceBranchRenderer(
                 ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
                 ...(n.pan !== undefined ? { pan: n.pan } : {}),
                 ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                ...(n.reversed ? { reversed: true } : {}),
               });
             }
             const shiftedMidi =
@@ -1540,6 +1608,7 @@ export async function defaultBounceBranchRenderer(
                 n.hpfHz ?? 0,
                 n.pan ?? 0,
                 n.gain ?? 1,
+                n.reversed ? 1 : 0,
               ],
             });
             scheduledInstrumentEvents += 1;
@@ -1548,10 +1617,11 @@ export async function defaultBounceBranchRenderer(
       }
 
       if (
-        track.type === 'sequencer' ||
-        track.instrumentKind === 'drums' ||
-        Boolean(track.drumPattern?.length) ||
-        Boolean(track.sequencerVoices?.length)
+        !track.frozen &&
+        (track.type === 'sequencer' ||
+          track.instrumentKind === 'drums' ||
+          Boolean(track.drumPattern?.length) ||
+          Boolean(track.sequencerVoices?.length))
       ) {
         const hits = buildSequencerHits(track, bpm, renderHorizon);
         if (hits.length > 0) {
@@ -1575,6 +1645,8 @@ export async function defaultBounceBranchRenderer(
                 h.pan ?? 0,
                 h.tuneSemi ?? 0,
                 h.decayScale ?? 1,
+                h.durationSec ?? 0,
+                h.reversed ? 1 : 0,
               ],
             });
             scheduledInstrumentEvents += 1;
@@ -1583,8 +1655,15 @@ export async function defaultBounceBranchRenderer(
       }
 
       const patternCode = track.patternCode ?? track.strudelCode ?? '';
-      if (track.type === 'strudel' || track.instrumentKind === 'pattern' || Boolean(patternCode.trim())) {
-        const { synthNotes, drumHits } = buildStrudelEvents(patternCode, bpm, renderHorizon);
+      if (
+        !track.frozen &&
+        (track.type === 'strudel' || track.instrumentKind === 'pattern' || Boolean(patternCode.trim()))
+      ) {
+        const { synthNotes, drumHits } = buildStrudelEvents(patternCode, bpm, renderHorizon, {
+          timeSignature: state.timeSignature,
+          meterMap: state.meterMap,
+          tempoMap: state.tempoMap,
+        });
         if (synthNotes.length > 0) {
           let workerClaps = wclapSlotsByTrack.get(track.id) ?? [];
           let workerInstClaps = workerClaps.filter((s) => isInstrumentPlugin(s.pluginId, s.category));
@@ -1613,11 +1692,15 @@ export async function defaultBounceBranchRenderer(
                 durationSec: n.durationSec ?? 0.25,
                 midi: n.midi,
                 velocity: n.velocity,
+                ...(typeof n.pitchBend === 'number' && Math.abs(n.pitchBend) > 1e-4
+                  ? { pitchBend: n.pitchBend }
+                  : {}),
                 ...(waveCode >= 0 ? { wave: waveCode } : {}),
                 ...(n.lpfHz !== undefined ? { lpfHz: n.lpfHz } : {}),
                 ...(n.hpfHz !== undefined ? { hpfHz: n.hpfHz } : {}),
                 ...(n.pan !== undefined ? { pan: n.pan } : {}),
                 ...(n.gain !== undefined ? { gain: n.gain } : {}),
+                ...(n.reversed ? { reversed: true } : {}),
               });
             }
             commands.push({
@@ -1633,6 +1716,7 @@ export async function defaultBounceBranchRenderer(
                 n.hpfHz ?? 0,
                 n.pan ?? 0,
                 n.gain ?? 1,
+                n.reversed ? 1 : 0,
               ],
             });
             scheduledInstrumentEvents += 1;
@@ -1656,6 +1740,8 @@ export async function defaultBounceBranchRenderer(
                 h.pan ?? 0,
                 h.tuneSemi ?? 0,
                 h.decayScale ?? 1,
+                h.durationSec ?? 0,
+                h.reversed ? 1 : 0,
               ],
             });
             scheduledInstrumentEvents += 1;
@@ -1758,6 +1844,8 @@ export async function defaultBounceBranchRenderer(
     if (!lane.points?.length) continue;
     const tid = trackNumIds.get(lane.trackId);
     if (tid === undefined) continue;
+    const resolveAutoCurveMode = (mode?: string): number =>
+      mode === 'step' ? 1 : mode === 'smoothstep' ? 2 : 0;
     if (lane.param.startsWith('spatial:')) {
       const pKey = lane.param.slice('spatial:'.length);
       const paramId = SPATIAL_PARAM_TO_ORBIT_ID[pKey];
@@ -1782,6 +1870,7 @@ export async function defaultBounceBranchRenderer(
             pt.time,
             scaleDeviceAutomationPoint('spatial', pKey, pt.value, trim),
             pt.curve ?? 0,
+            resolveAutoCurveMode(pt.curveMode),
           ],
         });
       }
@@ -1819,6 +1908,7 @@ export async function defaultBounceBranchRenderer(
             pt.time,
             scaleDeviceAutomationPoint(targetDev.kind, pKey, pt.value, lane.trimOffset || 0),
             pt.curve ?? 0,
+            resolveAutoCurveMode(pt.curveMode),
           ],
         });
       }
@@ -1838,6 +1928,7 @@ export async function defaultBounceBranchRenderer(
           pt.time,
           scaleAutomationPoint(lane.param, pt.value, lane.trimOffset || 0),
           pt.curve ?? 0,
+          resolveAutoCurveMode(pt.curveMode),
         ],
       });
     }
