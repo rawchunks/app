@@ -408,6 +408,7 @@ export function createPlayerController(
     const nextActive = activeRemoved ? null : st.activeSong;
     const combined = combinedQueue(nextActive, nextUserQueue, nextContextQueue);
     set({
+      tracks: st.tracks.filter((track) => track.song.id !== id),
       queue: combined.queue,
       userQueue: combined.userQueue,
       contextQueue: combined.contextQueue,
@@ -1738,6 +1739,17 @@ export function createPlayerController(
     bus.release('player');
     set({ isPlaying: false });
     bus.broadcastPlayback(accountSuffix(), st.activeSong, st.playhead, st.duration, false);
+  });
+
+  audio.setOnExternalPause?.(() => {
+    const st = get();
+    if (!st.isPlaying) return;
+    stream.samplePlayback();
+    playRequestId++;
+    bus.release('player');
+    set({ isPlaying: false });
+    bus.broadcastPlayback(accountSuffix(), st.activeSong, st.playhead, st.duration, false);
+    void stream.reportStreamCheckpoint(false);
   });
 
   audio.setOnEnd(() => {
