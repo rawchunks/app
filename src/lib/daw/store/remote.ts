@@ -13,12 +13,16 @@ import { dawEngine } from '../engine';
 import { wclapHost } from '../wclap';
 import {
   clips,
+  extractTakeIdFromLaneId,
   interval,
   isBase,
   isFullSongTake,
   isLayerTake,
   isMasterTargetTake,
   masterArrangement,
+  pending,
+  pruneStaleTakeLanes,
+  retained,
   source,
   sourceInterval,
 } from '../takes';
@@ -83,6 +87,14 @@ export function createWatcherRegistry(): WatcherRegistry {
   };
 }
 
+function resolveLatestMasterCommitId(commits: readonly Commit[]): string | null {
+  return (
+    commits.find((c) => Boolean((c.timeline_snapshot as Record<string, unknown> | undefined)?.action))?.id ??
+    commits[0]?.id ??
+    null
+  );
+}
+
 function buildResetMasterTrack(
   track: DAWTrack,
   nextMasterUrl: string,
@@ -106,6 +118,8 @@ function buildResetMasterTrack(
     bus: createDefaultBus(),
     spatial: createDefaultSpatial(),
     sculpt: undefined,
+    takeLanes: [],
+    takeLanesExpanded: false,
     clips: [
       {
         id: 'clip-master',
