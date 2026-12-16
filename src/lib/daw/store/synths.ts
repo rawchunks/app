@@ -103,6 +103,9 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
     }
     const effectiveSynthType = drumStem ? 'sequencer' : track.type;
     const syncedTrack = syncActiveSynthVersion(track);
+    const initVoices = track.drumPattern ?? track.sequencerVoices;
+    const initNotes = track.midiNotes ?? track.pianoRollNotes;
+    const initCode = track.patternCode ?? track.strudelCode;
     const existingVersions =
       syncedTrack.versions && syncedTrack.versions.length > 0
         ? syncedTrack.versions
@@ -114,9 +117,9 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
                 versionNumber: 1,
                 number: 1,
                 createdAt: new Date().toISOString(),
-                sequencerVoices: track.sequencerVoices ? structuredClone(track.sequencerVoices) : undefined,
-                pianoRollNotes: track.pianoRollNotes ? structuredClone(track.pianoRollNotes) : undefined,
-                strudelCode: track.strudelCode,
+                sequencerVoices: initVoices ? structuredClone(initVoices) : undefined,
+                pianoRollNotes: initNotes ? structuredClone(initNotes) : undefined,
+                strudelCode: initCode,
               },
             ];
 
@@ -146,27 +149,38 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
 
     set((state) => ({
       selectedTrackId: trackId,
-      tracks: state.tracks.map((t) =>
-        t.id === trackId
-          ? {
-              ...syncedTrack,
-              mounted: nextMounted,
-              isWip: true,
-              muted: nextMuted,
-              mixer: nextMixer,
-              versions: [...existingVersions, newVersion],
-              activeVersionId: newVersion.id,
-              activeVersionTakeId: drumStem ? newVersion.id : syncedTrack.activeVersionTakeId,
-              sequencerVoices: newVersion.sequencerVoices
-                ? structuredClone(newVersion.sequencerVoices)
-                : t.sequencerVoices,
-              pianoRollNotes: newVersion.pianoRollNotes
-                ? structuredClone(newVersion.pianoRollNotes)
-                : t.pianoRollNotes,
-              strudelCode: newVersion.strudelCode ?? t.strudelCode,
-            }
-          : t,
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const nextVoices = newVersion.sequencerVoices
+          ? structuredClone(newVersion.sequencerVoices)
+          : (t.drumPattern ?? t.sequencerVoices);
+        const nextNotes = newVersion.pianoRollNotes
+          ? structuredClone(newVersion.pianoRollNotes)
+          : (t.midiNotes ?? t.pianoRollNotes);
+        const nextCode = newVersion.strudelCode ?? t.patternCode ?? t.strudelCode;
+        return {
+          ...syncedTrack,
+          mounted: nextMounted,
+          isWip: true,
+          muted: nextMuted,
+          mixer: nextMixer,
+          versions: [...existingVersions, newVersion],
+          activeVersionId: newVersion.id,
+          activeVersionTakeId: drumStem ? newVersion.id : syncedTrack.activeVersionTakeId,
+          sequencerVoices: nextVoices,
+          ...(newVersion.sequencerVoices !== undefined || t.drumPattern !== undefined || t.instrumentKind === 'drums'
+            ? { drumPattern: nextVoices ? structuredClone(nextVoices) : undefined }
+            : {}),
+          pianoRollNotes: nextNotes,
+          ...(newVersion.pianoRollNotes !== undefined || t.midiNotes !== undefined || t.instrumentKind === 'keys'
+            ? { midiNotes: nextNotes ? structuredClone(nextNotes) : undefined }
+            : {}),
+          strudelCode: nextCode,
+          ...(newVersion.strudelCode !== undefined || t.patternCode !== undefined || t.instrumentKind === 'pattern'
+            ? { patternCode: nextCode }
+            : {}),
+        };
+      }),
     }));
 
     const updated = get().tracks.find((t) => t.id === trackId);
@@ -201,25 +215,36 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
 
     set((state) => ({
       selectedTrackId: trackId,
-      tracks: state.tracks.map((t) =>
-        t.id === trackId
-          ? {
-              ...syncedTrack,
-              mounted: nextMounted,
-              muted: nextMuted,
-              mixer: nextMixer,
-              activeVersionId: targetVer.id,
-              activeVersionTakeId: drumStem ? targetVer.id : syncedTrack.activeVersionTakeId,
-              sequencerVoices: targetVer.sequencerVoices
-                ? structuredClone(targetVer.sequencerVoices)
-                : t.sequencerVoices,
-              pianoRollNotes: targetVer.pianoRollNotes
-                ? structuredClone(targetVer.pianoRollNotes)
-                : t.pianoRollNotes,
-              strudelCode: targetVer.strudelCode ?? t.strudelCode,
-            }
-          : t,
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const nextVoices = targetVer.sequencerVoices
+          ? structuredClone(targetVer.sequencerVoices)
+          : (t.drumPattern ?? t.sequencerVoices);
+        const nextNotes = targetVer.pianoRollNotes
+          ? structuredClone(targetVer.pianoRollNotes)
+          : (t.midiNotes ?? t.pianoRollNotes);
+        const nextCode = targetVer.strudelCode ?? t.patternCode ?? t.strudelCode;
+        return {
+          ...syncedTrack,
+          mounted: nextMounted,
+          muted: nextMuted,
+          mixer: nextMixer,
+          activeVersionId: targetVer.id,
+          activeVersionTakeId: drumStem ? targetVer.id : syncedTrack.activeVersionTakeId,
+          sequencerVoices: nextVoices,
+          ...(targetVer.sequencerVoices !== undefined || t.drumPattern !== undefined || t.instrumentKind === 'drums'
+            ? { drumPattern: nextVoices ? structuredClone(nextVoices) : undefined }
+            : {}),
+          pianoRollNotes: nextNotes,
+          ...(targetVer.pianoRollNotes !== undefined || t.midiNotes !== undefined || t.instrumentKind === 'keys'
+            ? { midiNotes: nextNotes ? structuredClone(nextNotes) : undefined }
+            : {}),
+          strudelCode: nextCode,
+          ...(targetVer.strudelCode !== undefined || t.patternCode !== undefined || t.instrumentKind === 'pattern'
+            ? { patternCode: nextCode }
+            : {}),
+        };
+      }),
     }));
 
     const updated = get().tracks.find((t) => t.id === trackId);
@@ -245,6 +270,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
                   versions: [],
                   activeVersionId: undefined,
                   sequencerVoices: undefined,
+                  drumPattern: undefined,
                 }
               : t,
           ),
@@ -257,23 +283,34 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
     }
     const nextActive = remaining.find((v) => v.id === track.activeVersionId) || remaining[remaining.length - 1];
     set((state) => ({
-      tracks: state.tracks.map((t) =>
-        t.id === trackId
-          ? {
-              ...t,
-              versions: remaining,
-              activeVersionId: nextActive.id,
-              activeVersionTakeId: drumStem ? nextActive.id : t.activeVersionTakeId,
-              sequencerVoices: nextActive.sequencerVoices
-                ? structuredClone(nextActive.sequencerVoices)
-                : t.sequencerVoices,
-              pianoRollNotes: nextActive.pianoRollNotes
-                ? structuredClone(nextActive.pianoRollNotes)
-                : t.pianoRollNotes,
-              strudelCode: nextActive.strudelCode ?? t.strudelCode,
-            }
-          : t,
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const nextVoices = nextActive.sequencerVoices
+          ? structuredClone(nextActive.sequencerVoices)
+          : (t.drumPattern ?? t.sequencerVoices);
+        const nextNotes = nextActive.pianoRollNotes
+          ? structuredClone(nextActive.pianoRollNotes)
+          : (t.midiNotes ?? t.pianoRollNotes);
+        const nextCode = nextActive.strudelCode ?? t.patternCode ?? t.strudelCode;
+        return {
+          ...t,
+          versions: remaining,
+          activeVersionId: nextActive.id,
+          activeVersionTakeId: drumStem ? nextActive.id : t.activeVersionTakeId,
+          sequencerVoices: nextVoices,
+          ...(nextActive.sequencerVoices !== undefined || t.drumPattern !== undefined || t.instrumentKind === 'drums'
+            ? { drumPattern: nextVoices ? structuredClone(nextVoices) : undefined }
+            : {}),
+          pianoRollNotes: nextNotes,
+          ...(nextActive.pianoRollNotes !== undefined || t.midiNotes !== undefined || t.instrumentKind === 'keys'
+            ? { midiNotes: nextNotes ? structuredClone(nextNotes) : undefined }
+            : {}),
+          strudelCode: nextCode,
+          ...(nextActive.strudelCode !== undefined || t.patternCode !== undefined || t.instrumentKind === 'pattern'
+            ? { patternCode: nextCode }
+            : {}),
+        };
+      }),
     }));
     const updated = get().tracks.find((t) => t.id === trackId);
     if (updated && updated.mounted !== false) {
@@ -284,17 +321,18 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
   toggleSequencerStep: (trackId, voiceIdx, stepIdx) => {
     set((state) => ({
       tracks: state.tracks.map((t) => {
+        const srcVoices = t.drumPattern ?? t.sequencerVoices;
         if (
           t.id !== trackId ||
-          !t.sequencerVoices ||
+          !srcVoices ||
           voiceIdx < 0 ||
-          voiceIdx >= t.sequencerVoices.length ||
+          voiceIdx >= srcVoices.length ||
           stepIdx < 0 ||
-          stepIdx >= (t.sequencerVoices[voiceIdx]?.steps?.length ?? 0)
+          stepIdx >= (srcVoices[voiceIdx]?.steps?.length ?? 0)
         ) {
           return t;
         }
-        const newVoices = [...t.sequencerVoices];
+        const newVoices = [...srcVoices];
         const v = { ...newVoices[voiceIdx] };
         const newSteps = [...v.steps];
         newSteps[stepIdx] = !newSteps[stepIdx];
@@ -312,7 +350,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
       }),
     }));
     const updated = get().tracks.find((t) => t.id === trackId);
-    if (updated?.sequencerVoices) {
+    if (updated?.drumPattern || updated?.sequencerVoices) {
       dawEngine.scheduleTrack(updated);
       dawEngine.updateTrackMixer(trackId, updated.mixer as any);
     }
@@ -321,17 +359,18 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
   setSequencerVoiceVolume: (trackId, voiceIdx, stepIdx, velocity) => {
     set((state) => ({
       tracks: state.tracks.map((t) => {
+        const srcVoices = t.drumPattern ?? t.sequencerVoices;
         if (
           t.id !== trackId ||
-          !t.sequencerVoices ||
+          !srcVoices ||
           voiceIdx < 0 ||
-          voiceIdx >= t.sequencerVoices.length ||
+          voiceIdx >= srcVoices.length ||
           stepIdx < 0 ||
-          stepIdx >= (t.sequencerVoices[voiceIdx]?.velocity?.length ?? 0)
+          stepIdx >= (srcVoices[voiceIdx]?.velocity?.length ?? 0)
         ) {
           return t;
         }
-        const newVoices = [...t.sequencerVoices];
+        const newVoices = [...srcVoices];
         const v = { ...newVoices[voiceIdx] };
         const newVel = [...v.velocity];
         newVel[stepIdx] = velocity;
@@ -346,7 +385,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
       }),
     }));
     const updated = get().tracks.find((t) => t.id === trackId);
-    if (updated?.sequencerVoices && updated.mounted !== false) {
+    if ((updated?.drumPattern || updated?.sequencerVoices) && updated.mounted !== false) {
       dawEngine.scheduleTrack(updated);
     }
   },
@@ -354,8 +393,9 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
   clearSequencerSteps: (trackId) => {
     set((state) => ({
       tracks: state.tracks.map((t) => {
-        if (t.id !== trackId || !t.sequencerVoices) return t;
-        const newVoices = t.sequencerVoices.map((v) => ({
+        const srcVoices = t.drumPattern ?? t.sequencerVoices;
+        if (t.id !== trackId || !srcVoices) return t;
+        const newVoices = srcVoices.map((v) => ({
           ...v,
           steps: new Array(v.steps.length).fill(false),
         }));
@@ -368,7 +408,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
       }),
     }));
     const updated = get().tracks.find((t) => t.id === trackId);
-    if (updated?.sequencerVoices) {
+    if (updated?.drumPattern || updated?.sequencerVoices) {
       dawEngine.scheduleTrack(updated);
     }
   },
@@ -376,8 +416,9 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
   randomizeSequencerSteps: (trackId, density = 0.3) => {
     set((state) => ({
       tracks: state.tracks.map((t) => {
-        if (t.id !== trackId || !t.sequencerVoices) return t;
-        const newVoices = t.sequencerVoices.map((v) => ({
+        const srcVoices = t.drumPattern ?? t.sequencerVoices;
+        if (t.id !== trackId || !srcVoices) return t;
+        const newVoices = srcVoices.map((v) => ({
           ...v,
           steps: v.steps.map(() => Math.random() < density),
         }));
@@ -393,7 +434,7 @@ export const createSynthsSlice: StateCreator<DAWState, [], [], SynthsSlice> = (s
       }),
     }));
     const updated = get().tracks.find((t) => t.id === trackId);
-    if (updated?.sequencerVoices) {
+    if (updated?.drumPattern || updated?.sequencerVoices) {
       dawEngine.scheduleTrack(updated);
       dawEngine.updateTrackMixer(trackId, updated.mixer as any);
     }
