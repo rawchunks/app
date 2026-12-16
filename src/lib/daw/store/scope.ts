@@ -178,3 +178,84 @@ export function updateScopedDeviceParams(
   }
   return numericEntries.length > 0;
 }
+
+export function applyScopedSpatial(
+  trackId: string,
+  partial: Partial<Spatial>,
+): boolean {
+  const st = useDawStore.getState();
+  const win = getActiveSectionSelection(st.selection, st.duration);
+  const track = st.tracks.find((t) => t.id === trackId);
+  if (!win || !track) {
+    st.updateTrackSpatial(trackId, partial);
+    return false;
+  }
+
+  const coordKeys = SPATIAL_WINDOW_PARAMS.filter(
+    (k) => typeof partial[k] === 'number' && Number.isFinite(partial[k] as number),
+  );
+  if (coordKeys.length === 0) {
+    st.updateTrackSpatial(trackId, partial);
+    return false;
+  }
+
+  // Apply non-coordinate flags (e.g., enabled / mode / binaural / roomPreset) without overwriting base coords
+  const flagsOnly: Partial<Spatial> = {};
+  if (partial.enabled !== undefined) flagsOnly.enabled = partial.enabled;
+  if (partial.mode !== undefined) flagsOnly.mode = partial.mode;
+  if (partial.binaural !== undefined) flagsOnly.binaural = partial.binaural;
+  if (partial.roomPreset !== undefined) flagsOnly.roomPreset = partial.roomPreset;
+  if (partial.orbitHz !== undefined) flagsOnly.orbitHz = partial.orbitHz;
+  if (partial.orbitKeyframes !== undefined) flagsOnly.orbitKeyframes = partial.orbitKeyframes;
+  if (!track.spatial?.enabled && partial.enabled !== false) {
+    flagsOnly.enabled = true;
+    if (!track.spatial?.mode && !partial.mode) {
+      flagsOnly.mode = DEFAULT_SPATIAL.mode;
+      flagsOnly.binaural = true;
+    }
+  }
+  if (Object.keys(flagsOnly).length > 0) {
+    st.updateTrackSpatial(trackId, flagsOnly);
+  }
+
+  const latestTrack = useDawStore.getState().tracks.find((t) => t.id === trackId) ?? track;
+  for (const key of coordKeys) {
+    const rawVal = partial[key] as number;
+    const existingLane = useDawStore
+      .getState()
+      .automationLanes.find((l) => l.trackId === trackId && l.param === `spatial:${key}`);
+    const nextLane = buildSpatialWindowLane(latestTrack, key as SpatialWindowParam, rawVal, existingLane, win);
+    useDawStore.getState().upsertAutomationLane(nextLane);
+  }
+  return true;
+}
+
+export function applyScopedSculpt(
+  trackId: string,
+  updater: Partial<WaveSculptState> | ((prev: WaveSculptState) => WaveSculptState),
+): boolean {
+  const st = useDawStore.getState();
+  const win = getActiveSectionSelection(st.selection, st.duration);
+  if (!win) {
+    st.updateTrackSculpt(trackId, updater);
+    return false;
+  }
+  if (trackId === 'master') {
+    st.updateSectionSculpt(updater);
+    return true;
+  }
+  const dur = st.duration > 0 ? st.duration : 60;
+  const normRegion: [number, number] = [
+    Math.max(0, Math.min(1, win.start / dur)),
+    Math.max(0, Math.min(1, win.end / dur)),
+  ];
+  st.updateTrackSculpt(trackId, (prev) => {
+    const patch = typeof updater === 'function' ? updater(prev) : updater;
+    return {
+      ...prev,
+      ...patch,
+      region: normRegion,
+    };
+  });
+  return true;
+}
