@@ -268,6 +268,54 @@ export class AudioDeck {
     }, STALL_WATCHDOG_MS);
   }
 
+  private scheduleRecovery(deck: HTMLAudioElement, resumePos: number, reason: string): boolean {
+    const baseSrc = this.baseSourceUrl || deck.getAttribute('src') || deck.src;
+    const hadPlayIntent = this.isPlaying || this.pendingPlay;
+    if (
+      deck !== this.activeDeck ||
+      this.resetting ||
+      !hadPlayIntent ||
+      !baseSrc ||
+      this.retryCount >= MAX_RECOVERY_ATTEMPTS
+    ) {
+      return false;
+    }
+    this.retryCount += 1;
+    const attempt = this.retryCount;
+    const delayMs = RECOVERY_BACKOFF_MS[Math.min(attempt - 1, RECOVERY_BACKOFF_MS.length - 1)] ?? 400;
+    const retrySwitchId = this.trackSwitchId;
+    const safeResume = Number.isFinite(resumePos) && resumePos > 0 ? resumePos : 0;
+    this.setBuffering(true);
+    this.clearRetryTimer();
+    this.clearStallWatchdog();
+    console.warn(
+      `[audio/deck] Active deck ${reason}, retrying (${attempt}/${MAX_RECOVERY_ATTEMPTS}) in ${delayMs}ms at ${safeResume.toFixed(2)}s`,
+    );
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (retrySwitchId !== this.trackSwitchId || deck !== this.activeDeck || !this.isPlaying || this.resetting) {
+        return;
+      }
+      this.pendingPlay = true;
+      this.pendingSeek = safeResume;
+      this.lastSeekTarget = safeResume > 0 ? safeResume : null;
+      this.recoveryProgressAnchor = safeResume;
+      try {
+        deck.src = buildRetryUrl(baseSrc, attempt);
+        deck.load();
+        this.armStallWatchdog(deck);
+      } catch (retryErr) {
+        console.error('[audio/deck] Retry load failed:', retryErr);
+        this.isPlaying = false;
+        this.pendingPlay = false;
+        this.lastSeekTarget = null;
+        this.setBuffering(false);
+        this.onErrorCallback?.(new Event('error'));
+      }
+    }, delayMs);
+    return true;
+  }
+
   private setBuffering(next: boolean): void {
     if (this.buffering === next) return;
     this.buffering = next;
