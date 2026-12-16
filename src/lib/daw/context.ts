@@ -278,7 +278,11 @@ export async function extractContext(
   targetTrackId?: string,
 ): Promise<string> {
   const bpm = Math.round(state.bpm || 120);
-  const barSec = (60 / Math.max(40, Math.min(240, bpm))) * 4;
+  const timeSignature: [number, number] =
+    Array.isArray(state.timeSignature) && state.timeSignature.length === 2
+      ? state.timeSignature
+      : [4, 4];
+  const barSec = secondsPerBar(Math.max(40, Math.min(240, bpm)), timeSignature);
   const rawFocusTime = state.selection ? state.selection.start : (state.playhead || 0);
   const windowStartSec = Math.max(0, Math.floor(rawFocusTime / barSec) * barSec);
   const windowEndSec = state.selection && state.selection.end > state.selection.start
@@ -329,13 +333,19 @@ export async function extractContext(
         windowStartSec === 0 && buffer.duration > barSec * 4
           ? Math.min(barSec * 2, buffer.duration - barSec * 4)
           : windowStartSec;
-      const detected = detectWindowedKeyAndChords(buffer, bpm, probeSec, authoritativeKeyScale);
+      const detected = detectWindowedKeyAndChords(
+        buffer,
+        bpm,
+        probeSec,
+        authoritativeKeyScale,
+        timeSignature,
+      );
       keyName = detected.key;
       scaleName = detected.scale;
       chords = detected.chords;
       voicings = detected.voicings;
 
-      const barGroove = extractBarGrooveFromBuffer(buffer, bpm, probeSec);
+      const barGroove = extractBarGrooveFromBuffer(buffer, bpm, probeSec, timeSignature);
       if (barGroove) {
         grooveLow = barGroove.grooveLow;
         grooveMid = barGroove.grooveMid;
