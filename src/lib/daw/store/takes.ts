@@ -15,6 +15,7 @@ import {
   layerTrackName,
   pending,
   preview,
+  pruneStaleTakeLanes,
   retained,
 } from '../takes';
 import {
@@ -584,11 +585,8 @@ export function createTakesSlice(
       const mTrack = nextTracks[masterIdx];
       const baseMasterUrl = mTrack.originalUrl || state.originalMasterUrl || mTrack.clips[0]?.url;
       if (masterRemixTakes.length > 0) {
-        const preferredRemix = preferredTakeId ? masterRemixTakes.find((tk) => tk.id === preferredTakeId) : undefined;
         let nextMasterVer = mTrack.activeVersionTakeId;
-        if (preferredRemix) {
-          nextMasterVer = preferredRemix.id;
-        } else if (nextMasterVer !== 'MST' && (!nextMasterVer || !masterRemixTakes.some((tk) => tk.id === nextMasterVer))) {
+        if (nextMasterVer !== 'MST' && (!nextMasterVer || !masterRemixTakes.some((tk) => tk.id === nextMasterVer))) {
           nextMasterVer = 'MST';
         }
         const selectedRemix =
@@ -764,10 +762,11 @@ export function createTakesSlice(
         seedResolvedPeaks(tk.url, (tk as any).peaks);
       }
     }
-    const tracks = retained(state.tracks, takes);
+    const retainedTracks = retained(state.tracks, takes);
     for (const track of state.tracks) {
-      if (!tracks.includes(track)) dawEngine.disposeTrack(track.id);
+      if (!retainedTracks.includes(track)) dawEngine.disposeTrack(track.id);
     }
+    const tracks = pruneStaleTakeLanes(retainedTracks, takes, state.duration);
     const provenance = extractProvenance(takes);
     const resolvedKeyScale = provenance.keyScale ?? state.keyScale;
     const resolvedStylePrompt = provenance.stylePrompt ?? state.stylePrompt;
@@ -928,7 +927,23 @@ export function createTakesSlice(
     };
     const firstClip = track.clips[0];
     const isReplacement = isMasterTargetTake(take) && ['edit', 'complete', 'remix'].includes(take.task);
-    const nextOriginals = isReplacement
+    const hasAudibleSiblingOverlay =
+      isReplacement &&
+      tracks.some(
+        (existing) =>
+          existing.id !== take.id &&
+          existing.id === existing.activeTakeId &&
+          !existing.muted &&
+          !existing.mixer?.muted &&
+          existing.mounted !== false &&
+          existing.clips.some((part) =>
+            track.clips.some(
+              (c) => part.startTime < c.startTime + c.duration - 0.05 && part.startTime + part.duration > c.startTime + 0.05,
+            ),
+          ),
+      );
+    const shouldSilenceOrg = isReplacement && !hasAudibleSiblingOverlay;
+    const nextOriginals = shouldSilenceOrg
       ? [
           ...originals,
           ...track.clips.map((part) => ({ start: part.startTime, end: part.startTime + part.duration })),
@@ -942,7 +957,7 @@ export function createTakesSlice(
         ? { start: firstClip.startTime, end: firstClip.startTime + firstClip.duration }
         : interval(take, duration),
     });
-    if (isReplacement) dawEngine.syncOriginals();
+    if (shouldSilenceOrg) dawEngine.syncOriginals();
     try {
       for (const part of track.clips) {
         await dawEngine.loadClip(track.id, part.id, part.url, part.startTime, part.offset, part.duration);
