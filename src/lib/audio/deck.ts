@@ -83,6 +83,10 @@ function stopDeckSilent(deck: HTMLAudioElement): void {
   }
 }
 
+const MAX_RECOVERY_ATTEMPTS = 4;
+const RECOVERY_BACKOFF_MS = [400, 1000, 2200, 4000] as const;
+const STALL_WATCHDOG_MS = 6000;
+
 export class AudioDeck {
   private deckA: HTMLAudioElement;
   private deckB: HTMLAudioElement;
@@ -100,8 +104,16 @@ export class AudioDeck {
   private trackSwitchId = 0;
   private retryCount = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private stallTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastProgressTime = 0;
+  private recoveryProgressAnchor = 0;
+  private baseSourceUrl = '';
+  private standbyBaseUrl = '';
   private pendingPreloadUrl: string | null = null;
   private fadeRafId: number | null = null;
+  private fadeTimerId: ReturnType<typeof setTimeout> | null = null;
+  private fadeComplete: (() => void) | null = null;
+  private fadeMode: 'in' | 'out' | null = null;
   private fadeOutDeck: HTMLAudioElement | null = null;
   private isAutoOverlap = false;
 
@@ -110,6 +122,7 @@ export class AudioDeck {
   private onEndCallback: (() => void) | null = null;
   private onBufferingCallback: ((buffering: boolean) => void) | null = null;
   private onErrorCallback: ((err: Event) => void) | null = null;
+  private onExternalPauseCallback: (() => void) | null = null;
 
   constructor() {
     this.deckA = createAudioElement();
@@ -119,6 +132,17 @@ export class AudioDeck {
 
     this.attachDeckListeners(this.deckA);
     this.attachDeckListeners(this.deckB);
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          if (this.fadeComplete) {
+            this.finalizeActiveFade();
+          }
+        }
+        this.reconcileVolume();
+      });
+    }
   }
 
   private cancelFadeFrame(): void {
@@ -126,6 +150,18 @@ export class AudioDeck {
       cancelAnimationFrame(this.fadeRafId);
       this.fadeRafId = null;
     }
+    if (this.fadeTimerId !== null) {
+      clearTimeout(this.fadeTimerId);
+      this.fadeTimerId = null;
+    }
+    this.fadeComplete = null;
+    this.fadeMode = null;
+  }
+
+  private finalizeActiveFade(): void {
+    const finish = this.fadeComplete;
+    if (!finish) return;
+    finish();
   }
 
   private ramp(
