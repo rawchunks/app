@@ -188,21 +188,48 @@ export function dispatchDawShortcut(
   if (e.defaultPrevented || e.isComposing) return false;
   const el = e.target as HTMLElement | null;
   if (el?.closest?.('[data-guide-navigation]')) return false;
-  if (isTextInputTarget(e.target)) return false;
 
   const mod = e.metaKey || e.ctrlKey;
   const key = e.key;
   const lower = key.toLowerCase();
-  const activeTyping = typingTarget !== undefined ? typingTarget : getMusicalTypingTarget();
+  const openModals = getOpenModals();
 
-  // Shortcuts help toggle works unless another modal is open (handled by Escape inside modal)
-  if ((key === '?' && !mod && !e.altKey) || (mod && !e.altKey && (key === '/' || e.code === 'Slash'))) {
-    e.preventDefault();
-    handlers.onToggleHelp();
-    return true;
+  // Cmd/Ctrl+K: Toggle Command Palette (closes Palette even while its search input is focused;
+  // never stacks Palette over another open modal)
+  const isPaletteKey =
+    mod && !e.altKey && !e.shiftKey && (lower === 'k' || e.code === 'KeyK');
+  if (isPaletteKey && handlers.onTogglePalette) {
+    if (openModals.length === 0) {
+      if (isTextInputTarget(e.target)) return false;
+      e.preventDefault();
+      handlers.onTogglePalette();
+      return true;
+    }
+    if (isPaletteModalOnly(openModals)) {
+      e.preventDefault();
+      handlers.onTogglePalette();
+      return true;
+    }
+    return false;
   }
 
-  const openModals = getOpenModals();
+  if (isTextInputTarget(e.target)) return false;
+
+  const activeTyping = typingTarget !== undefined ? typingTarget : getMusicalTypingTarget();
+
+  // ? / Cmd+/ : Toggle Shortcuts modal (blocked over other modals; allowed to close Shortcuts itself)
+  const isHelpKey =
+    (key === '?' && !mod && !e.altKey) ||
+    (mod && !e.altKey && (key === '/' || e.code === 'Slash'));
+  if (isHelpKey) {
+    if (openModals.length === 0 || isShortcutsModalOnly(openModals)) {
+      e.preventDefault();
+      handlers.onToggleHelp();
+      return true;
+    }
+    return false;
+  }
+
   const isUndoKey = mod && !e.altKey && (lower === 'z' || e.code === 'KeyZ');
   const isRedoKey = mod && !e.altKey && (lower === 'y' || e.code === 'KeyY') && !e.shiftKey;
 
