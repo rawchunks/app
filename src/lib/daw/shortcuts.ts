@@ -32,6 +32,7 @@ export interface DawShortcutHandlers {
   onClearSelection: () => void;
   onExitTool?: () => boolean;
   onToggleHelp: () => void;
+  onTogglePalette?: () => void;
   onSplitClip?: () => void;
   onToggleMetronome?: () => void;
   onToggleRecord?: () => void;
@@ -67,15 +68,14 @@ export function getDawShortcutGroups(): ShortcutGroup[] {
     {
       title: 'EDIT & CLIPBOARD',
       items: [
-        { keys: `${m}Z`, label: 'Undo immediately-prior edit' },
+        { keys: `${m}Z`, label: 'Undo previous edit' },
         { keys: `${ms}Z / ${m}Y`, label: 'Redo reverted edit' },
-        { keys: `${m}X`, label: 'Cut selected segment (leaves silence hole)' },
+        { keys: `${m}X`, label: 'Cut selected segment' },
         { keys: `${m}C`, label: 'Copy selected segment' },
-        { keys: `${m}V`, label: 'Paste segment (replace at playhead)' },
-        { keys: `${ms}V`, label: 'Paste segment as an overlay layer' },
-        { keys: `${m}D / Del`, label: 'Delete selected segment (leaves silence hole)' },
+        { keys: `${m}V / ${ms}V`, label: 'Paste at playhead (Shift = overlay layer)' },
+        { keys: `${m}D / Del / Backspace`, label: 'Delete selected segment' },
         { keys: `${m}A`, label: 'Select full arrangement' },
-        { keys: `${m}S`, label: 'Save / commit arrangement snapshot' },
+        { keys: `${m}S`, label: 'Save / commit snapshot' },
       ],
     },
     {
@@ -93,14 +93,26 @@ export function getDawShortcutGroups(): ShortcutGroup[] {
     {
       title: 'SELECTION & LANES',
       items: [
+        { keys: `${m}K`, label: 'Open / close command palette' },
         { keys: '[ / ]', label: 'Shift selection 1 beat (Shift = 1 bar)' },
         { keys: 'S', label: 'Split clip at playhead (Shift+S = Solo)' },
-        { keys: 'A', label: 'Toggle automation lanes' },
-        { keys: 'Shift+A', label: 'Capture automation snapshot at playhead' },
+        { keys: 'A / Shift+A', label: 'Toggle / capture automation lane' },
         { keys: 'M', label: 'Mute / unmute focused track' },
-        { keys: 'Shift+R', label: 'Open AI Edit on selected segment' },
+        { keys: 'Shift+R', label: 'Edit selected segment' },
         { keys: 'Esc', label: 'Clear selection / exit active tool' },
         { keys: `? / ${m}/`, label: 'Show / hide keyboard shortcuts' },
+      ],
+    },
+    {
+      title: 'INSTRUMENTS',
+      items: [
+        { keys: '1–4 Q–R A–F Z–V', label: 'Drums: trigger 16 pads (Bank A & B)' },
+        { keys: "A–'", label: 'Piano: play chromatic notes' },
+        { keys: 'Z / X', label: 'Piano: octave down / up' },
+        { keys: 'C / V', label: 'Piano: velocity down / up' },
+        { keys: '← / →', label: 'Piano & Drums: move step cursor' },
+        { keys: 'Shift+Enter', label: 'Evaluate pattern in Code' },
+        { keys: `${m}Enter`, label: 'Save snapshot / Run prompt' },
       ],
     },
   ];
@@ -115,12 +127,39 @@ function getOpenModals(): Element[] {
   );
 }
 
+const INSTRUMENT_PLAY_MODAL_SELECTOR =
+  '[data-guide="keys.roll"], [data-guide="drums.matrix"], [data-guide="sampler.pad"], [data-instrument-modal="keys"], [data-instrument-modal="drums"], [data-instrument-modal="sampler"]';
+
 function isInstrumentPlayModalOnly(modals: Element[]): boolean {
   if (modals.length === 0) return false;
   return modals.every((m) =>
     Boolean(
-      m.matches('[data-guide="keys.roll"], [data-guide="drums.matrix"]') ||
-        m.querySelector('[data-guide="keys.roll"], [data-guide="drums.matrix"]'),
+      m.matches(INSTRUMENT_PLAY_MODAL_SELECTOR) ||
+        m.querySelector(INSTRUMENT_PLAY_MODAL_SELECTOR),
+    ),
+  );
+}
+
+const PALETTE_MODAL_SELECTOR = '.c1-palette-card, [aria-label="Command Palette"]';
+
+function isPaletteModalOnly(modals: Element[]): boolean {
+  if (modals.length === 0) return false;
+  return modals.every((m) =>
+    Boolean(
+      m.matches(PALETTE_MODAL_SELECTOR) ||
+        m.querySelector(PALETTE_MODAL_SELECTOR),
+    ),
+  );
+}
+
+const SHORTCUTS_MODAL_SELECTOR = '.editor-shortcuts-sheet';
+
+function isShortcutsModalOnly(modals: Element[]): boolean {
+  if (modals.length === 0) return false;
+  return modals.every((m) =>
+    Boolean(
+      m.matches(SHORTCUTS_MODAL_SELECTOR) ||
+        m.querySelector(SHORTCUTS_MODAL_SELECTOR),
     ),
   );
 }
