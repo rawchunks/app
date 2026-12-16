@@ -341,6 +341,14 @@ export class AudioDeck {
       ) {
         return;
       }
+      this.reconcileVolume();
+      if (deck.currentTime > this.lastProgressTime + 0.01 || this.lastProgressTime === 0) {
+        this.lastProgressTime = deck.currentTime;
+        this.clearStallWatchdog();
+      }
+      if (this.retryCount > 0 && Math.abs(deck.currentTime - this.recoveryProgressAnchor) >= 0.5) {
+        this.retryCount = 0;
+      }
       if (this.buffering) {
         this.setBuffering(false);
       }
@@ -374,10 +382,12 @@ export class AudioDeck {
     deck.addEventListener('waiting', () => {
       if (deck !== this.activeDeck || this.resetting || !this.isPlaying) return;
       this.setBuffering(true);
+      this.armStallWatchdog(deck);
     });
     deck.addEventListener('stalled', () => {
       if (deck !== this.activeDeck || this.resetting || !this.isPlaying) return;
       this.setBuffering(true);
+      this.armStallWatchdog(deck);
     });
     deck.addEventListener('seeking', () => {
       if (deck !== this.activeDeck || this.resetting) return;
@@ -385,8 +395,9 @@ export class AudioDeck {
     });
     deck.addEventListener('playing', () => {
       if (deck !== this.activeDeck || this.resetting) return;
-      this.retryCount = 0;
+      this.clearStallWatchdog();
       this.setBuffering(false);
+      this.reconcileVolume();
     });
     deck.addEventListener('seeked', () => {
       if (deck !== this.activeDeck || this.resetting) return;
@@ -397,26 +408,36 @@ export class AudioDeck {
       }
     });
     deck.addEventListener('pause', () => {
-      if (deck !== this.activeDeck || this.resetting || this.isPlaying) return;
+      if (deck !== this.activeDeck || this.resetting) return;
       this.setBuffering(false);
+      if (
+        this.isPlaying &&
+        !this.pendingPlay &&
+        !deck.ended &&
+        this.fadeMode !== 'out' &&
+        this.retryTimer === null
+      ) {
+        this.clearStallWatchdog();
+        this.cancelFadeFrame();
+        this.isPlaying = false;
+        this.onExternalPauseCallback?.();
+      }
     });
     deck.addEventListener('canplay', () => {
       if (deck !== this.activeDeck || this.resetting) return;
-      this.retryCount = 0;
       applyPendingSeekAndDuration();
       if (!deck.seeking) {
         this.setBuffering(false);
       }
       if (this.pendingPlay && this.isPlaying && deck.paused) {
         this.pendingPlay = false;
+        const currentSwitchId = this.trackSwitchId;
+        activatePlaybackAudioSession();
         this.startDeckEnvelope(deck);
         const playPromise = deck.play();
         if (playPromise !== undefined) {
           playPromise.catch((err) => {
-            console.warn('[audio/deck] Playback interrupted:', err);
-            this.isPlaying = false;
-            this.setBuffering(false);
-            if (this.onEndCallback) this.onEndCallback();
+            this.handlePlayRejection(deck, currentSwitchId, err);
           });
         }
       }
@@ -430,7 +451,18 @@ export class AudioDeck {
         return;
       }
       if (deck !== this.activeDeck) return;
+      const knownDur = Number.isFinite(deck.duration) && deck.duration > 0 ? deck.duration : 0;
+      const isPrematureTruncation =
+        this.isPlaying &&
+        knownDur > 5 &&
+        deck.currentTime > 0.5 &&
+        knownDur - deck.currentTime > 2.0 &&
+        !deck.seeking;
+      if (isPrematureTruncation && this.scheduleRecovery(deck, deck.currentTime, 'truncated stream')) {
+        return;
+      }
       this.clearRetryTimer();
+      this.clearStallWatchdog();
       this.isPlaying = false;
       this.pendingPlay = false;
       this.lastSeekTarget = null;
@@ -445,44 +477,18 @@ export class AudioDeck {
 
     deck.addEventListener('error', (e) => {
       if (deck !== this.activeDeck || this.resetting) return;
-      const src = deck.getAttribute('src') || deck.src;
-      const hadPlayIntent = this.isPlaying || this.pendingPlay;
       const resumePos =
         this.pendingSeek ??
         this.lastSeekTarget ??
         (Number.isFinite(deck.currentTime) && deck.currentTime > 0 ? deck.currentTime : 0);
 
-      if (hadPlayIntent && src && this.retryCount < 1) {
-        this.retryCount += 1;
-        const retrySwitchId = this.trackSwitchId;
-        this.setBuffering(true);
-        this.clearRetryTimer();
-        console.warn('[audio/deck] Active deck load error, retrying once in 300ms:', e);
-        this.retryTimer = setTimeout(() => {
-          this.retryTimer = null;
-          if (retrySwitchId !== this.trackSwitchId || deck !== this.activeDeck || !this.isPlaying) {
-            return;
-          }
-          this.pendingPlay = true;
-          this.pendingSeek = resumePos;
-          this.lastSeekTarget = resumePos > 0 ? resumePos : null;
-          try {
-            deck.src = src;
-            deck.load();
-          } catch (retryErr) {
-            console.error('[audio/deck] Retry load failed:', retryErr);
-            this.isPlaying = false;
-            this.pendingPlay = false;
-            this.lastSeekTarget = null;
-            this.setBuffering(false);
-            this.onErrorCallback?.(e);
-          }
-        }, 300);
+      if (this.scheduleRecovery(deck, resumePos, 'load error')) {
         return;
       }
 
       console.error('[audio/deck] Audio playback error:', e);
       this.clearRetryTimer();
+      this.clearStallWatchdog();
       this.isPlaying = false;
       this.pendingPlay = false;
       this.lastSeekTarget = null;
