@@ -2,6 +2,7 @@ import { extractBipolarPeaksFromUrl } from '../audio/peaks';
 import { getDecodedAudioBuffer } from '../audio/fetch';
 import { NOTE_TO_SEMITONE as NOTE_TO_PC, PITCH_CLASSES } from '../audio/theory';
 import { inferTrackRole } from './palette';
+import { secondsPerBar } from './snap';
 import { getScaleAndChordReference } from './strudel/parse';
 import {
   extractProvenance,
@@ -35,14 +36,15 @@ function detectWindowedKeyAndChords(
   buffer: AudioBuffer,
   bpm: number,
   windowStartSec = 0,
-  authoritativeKeyScale?: string
+  authoritativeKeyScale?: string,
+  timeSignature: [number, number] = [4, 4],
 ): { key: string; scale: 'major' | 'minor'; chords: string; voicings: string } {
   const rate = buffer.sampleRate;
   const channel = buffer.getChannelData(0);
   const length = channel.length;
   const chroma = new Float64Array(12);
 
-  const barDurationSec = (60 / Math.max(40, Math.min(240, bpm))) * 4;
+  const barDurationSec = secondsPerBar(Math.max(40, Math.min(240, bpm)), timeSignature);
   const maxStartSec = Math.max(0, buffer.duration - barDurationSec * 4);
   const startSec = Math.max(0, Math.min(windowStartSec, maxStartSec));
   const numBars = 4;
