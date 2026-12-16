@@ -333,6 +333,8 @@ export const createSectionsSlice: StateCreator<DAWState, [], [], SectionsSlice> 
         bus: resetBus,
         spatial: resetSpatial,
         sculpt: createDefaultWaveSculpt(),
+        takeLanes: [],
+        takeLanesExpanded: false,
         clips: cleanClips,
       };
       return nextMasterTrack;
@@ -347,12 +349,15 @@ export const createSectionsSlice: StateCreator<DAWState, [], [], SectionsSlice> 
           t.clips.some((c) => c.startTime < region.end && c.startTime + c.duration > region.start),
       ),
     );
+    const nextAutomationLanes = state.automationLanes.filter((lane) => lane.trackId !== 'master');
     set({
       tracks: nextTracks,
       sectionEdits: [],
       originals: nextOriginals,
+      automationLanes: nextAutomationLanes,
     });
     dawEngine.syncSectionEdits([]);
+    dawEngine.clearAutomation('master');
     if (nextMasterTrack) {
       wclapHost.destroyTrack('master');
       dawEngine.syncTrackClips(nextMasterTrack);
