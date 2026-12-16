@@ -47,6 +47,9 @@ export const DEFAULT_SEQUENCER_VOICES: SequencerVoice[] = [
 export function syncActiveSynthVersion(track: DAWTrack): DAWTrack {
   if (!track.versions || track.versions.length === 0) return track;
   const activeId = track.activeVersionId || track.versions[track.versions.length - 1].id;
+  const activeVoices = track.drumPattern ?? track.sequencerVoices;
+  const activeNotes = track.midiNotes ?? track.pianoRollNotes;
+  const activeCode = track.patternCode ?? track.strudelCode;
   return {
     ...track,
     activeVersionId: activeId,
@@ -54,9 +57,9 @@ export function syncActiveSynthVersion(track: DAWTrack): DAWTrack {
       v.id === activeId
         ? {
             ...v,
-            sequencerVoices: track.sequencerVoices ? structuredClone(track.sequencerVoices) : v.sequencerVoices,
-            pianoRollNotes: track.pianoRollNotes ? structuredClone(track.pianoRollNotes) : v.pianoRollNotes,
-            strudelCode: track.strudelCode ?? v.strudelCode,
+            sequencerVoices: activeVoices ? structuredClone(activeVoices) : v.sequencerVoices,
+            pianoRollNotes: activeNotes ? structuredClone(activeNotes) : v.pianoRollNotes,
+            strudelCode: activeCode ?? v.strudelCode,
           }
         : v,
     ),
