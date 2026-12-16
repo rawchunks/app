@@ -1,6 +1,7 @@
 import type { StateCreator } from 'zustand';
 import { dawEngine } from '../engine';
 import { setMusicalTypingTargetGlobal } from '../keymap';
+import { expandCalBandsForMonitor } from '../monitor';
 import {
   DEFAULT_FX,
   createDefaultBus,
@@ -76,12 +77,14 @@ export type UiSlice = Pick<
   | 'setActiveRightTab'
   | 'setTempoMap'
   | 'setMeterMap'
+  | 'setTimeSignature'
   | 'setMarkers'
   | 'addMarker'
   | 'removeMarker'
   | 'setVcaGroups'
   | 'setVcaGain'
   | 'setVcaMute'
+  | 'setVcaSolo'
   | 'setModMacro'
   | 'setModSource'
   | 'setGlobalModRoutes'
@@ -209,6 +212,26 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
     dawEngine.setMeterMap(next);
   },
 
+  setTimeSignature: (sig) => {
+    const num = Math.max(1, Math.round(sig[0] || 4));
+    const den = Math.max(1, Math.round(sig[1] || 4));
+    const existing = get().meterMap ?? [];
+    const tail = existing
+      .filter((m) => Math.round(m.bar || 0) > 0)
+      .map((m) => ({
+        bar: Math.max(1, Math.round(m.bar || 0)),
+        num: Math.max(1, Math.round(m.num || 4)),
+        den: Math.max(1, Math.round(m.den || 4)),
+      }))
+      .sort((a, b) => a.bar - b.bar);
+    const next: MeterNode[] = [{ bar: 0, num, den }, ...tail];
+    set({
+      timeSignature: [num, den],
+      meterMap: next,
+    });
+    dawEngine.setMeterMap(next);
+  },
+
   setMarkers: (markers) => {
     const sorted = [...markers]
       .map((m) => ({ ...m, timeSec: Math.max(0, Number(m.timeSec) || 0) }))
@@ -240,8 +263,9 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
         ? groups.map((g, idx) => ({
             index: Number.isFinite(g.index) ? Math.max(0, Math.min(15, Math.round(g.index))) : idx,
             name: g.name || `VCA ${idx + 1}`,
-            gain: Math.max(0, Math.min(2, Number.isFinite(g.gain) ? g.gain : 1)),
+            gain: Math.max(0, Math.min(2.0, Number.isFinite(g.gain) ? g.gain : 1)),
             muted: Boolean(g.muted),
+            solo: Boolean(g.solo),
             ...(g.color ? { color: g.color } : {}),
           }))
         : createDefaultVcaGroups();
@@ -251,7 +275,7 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
 
   setVcaGain: (vcaIdx, gain) => {
     const idx = Math.max(0, Math.min(15, Math.round(vcaIdx)));
-    const safeGain = Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 1));
+    const safeGain = Math.max(0, Math.min(2.0, Number.isFinite(gain) ? gain : 1));
     set((state) => {
       const base = state.vcaGroups.length > idx ? state.vcaGroups : createDefaultVcaGroups();
       return {
@@ -271,6 +295,18 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
       };
     });
     dawEngine.setVcaMute(idx, nextMuted);
+  },
+
+  setVcaSolo: (vcaIdx, solo) => {
+    const idx = Math.max(0, Math.min(15, Math.round(vcaIdx)));
+    const nextSolo = Boolean(solo);
+    set((state) => {
+      const base = state.vcaGroups.length > idx ? state.vcaGroups : createDefaultVcaGroups();
+      return {
+        vcaGroups: base.map((v, i) => (v.index === idx || i === idx ? { ...v, solo: nextSolo } : v)),
+      };
+    });
+    dawEngine.setVcaSolo(idx, nextSolo);
   },
 
   setModMacro: (idx, value) => {
@@ -334,9 +370,20 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
 
   setControlRoom: (patch) => {
     const prev = get().controlRoom;
+    const nextDimDb =
+      patch.dimDb !== undefined && Number.isFinite(patch.dimDb)
+        ? Math.max(-30, Math.min(-3, patch.dimDb))
+        : (prev.dimDb ?? -12);
+    const nextMonitorLevelDb =
+      patch.monitorLevelDb !== undefined && Number.isFinite(patch.monitorLevelDb)
+        ? Math.max(-60, Math.min(6, patch.monitorLevelDb))
+        : (prev.monitorLevelDb ?? 0);
     const next: ControlRoomState = {
       ...prev,
       ...patch,
+      dimDb: nextDimDb,
+      monitorLevelDb: nextMonitorLevelDb,
+      refDelta: patch.refDelta !== undefined ? Boolean(patch.refDelta) : Boolean(prev.refDelta),
       ...(patch.calBands ? { calBands: patch.calBands.map((b) => ({ ...b })) } : {}),
     };
     set({ controlRoom: next });
@@ -346,12 +393,15 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
       patch.refGainDb !== undefined ||
       patch.checkMode !== undefined ||
       patch.crossfeed !== undefined ||
-      patch.dim !== undefined
+      patch.dim !== undefined ||
+      patch.dimDb !== undefined ||
+      patch.monitorLevelDb !== undefined ||
+      patch.refDelta !== undefined
     ) {
       dawEngine.setMonitorState(next);
     }
     if (patch.calBands) {
-      for (const band of patch.calBands) {
+      for (const band of expandCalBandsForMonitor(patch.calBands)) {
         dawEngine.setMonitorCalBand(band.band, band.freq, band.gainDb, band.q);
       }
     }
@@ -368,7 +418,7 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
     set({ controlRoom: fresh });
     dawEngine.setMonitorState(fresh);
     if (fresh.calBands) {
-      for (const band of fresh.calBands) {
+      for (const band of expandCalBandsForMonitor(fresh.calBands)) {
         dawEngine.setMonitorCalBand(band.band, band.freq, band.gainDb, band.q);
       }
     }
