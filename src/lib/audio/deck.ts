@@ -1015,7 +1015,7 @@ export class AudioDeck {
 
   public setVolume(val: number) {
     this.masterVolume = clampUnit(val);
-    if (this.fadeRafId === null) {
+    if (this.fadeMode !== 'out' || isDocumentHidden()) {
       try {
         this.activeDeck.volume = this.masterVolume;
       } catch (err) {
@@ -1039,6 +1039,10 @@ export class AudioDeck {
 
   public getDuration(): number {
     return this.duration;
+  }
+
+  public getVolume(): number {
+    return this.activeDeck.volume;
   }
 
   public hasSource(): boolean {
