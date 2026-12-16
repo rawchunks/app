@@ -7,6 +7,7 @@ import { opfsStore } from '../worker/pool';
 import { migrateRetiredTrackDevices, wclapHost } from '../wclap';
 import { stripClipBuffer } from '../clips';
 import { getStemColor } from '../palette';
+import { pruneStaleTakeLanes } from '../takes';
 import {
   DEFAULT_AUX_RETURN_CHANNEL,
   DEFAULT_BUS,
@@ -641,6 +642,7 @@ export function createWipSlice(
     });
 
     nextTracks = consolidateCanonicalTracks(nextTracks, true);
+    nextTracks = pruneStaleTakeLanes(nextTracks, state.takes, state.duration);
     const restoredSectionEdits = normalizeSectionEdits(wip.sectionEdits, true);
 
     const restoredAuxReturnsRaw: AuxReturns | undefined =
