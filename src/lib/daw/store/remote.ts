@@ -179,15 +179,9 @@ export function createRemoteSlice(
         if (opts.beforeStateApply) {
           await opts.beforeStateApply();
         }
-        set((current) => ({
-          takes: opts.takes,
-          commits: opts.commits,
-          duration: opts.nextDuration,
-          originalMasterUrl: opts.nextMasterUrl || current.originalMasterUrl,
-          sectionEdits: opts.sectionEdits,
-          ...(opts.originals !== undefined ? { originals: opts.originals } : {}),
-          ...(opts.historyUpdate ? opts.historyUpdate : {}),
-          tracks: current.tracks.map((track) => {
+        const removedOverlayIds: string[] = [];
+        set((current) => {
+          const mappedTracks = current.tracks.map((track) => {
             if (track.id === 'master' && opts.nextMasterUrl && opts.nextMasterTakeId) {
               return buildResetMasterTrack(
                 track,
@@ -198,17 +192,48 @@ export function createRemoteSlice(
                 resetFx,
               );
             }
-            if (opts.mergedLaneIds?.has(track.id) && track.type === 'stem' && track.activeVersionId) {
-              return { ...track, activeVersionId: undefined, activeVersionTakeId: null };
+            if (opts.mergedLaneIds?.has(track.id) && track.type === 'stem') {
+              return {
+                ...track,
+                ...(track.activeVersionId ? { activeVersionId: undefined, activeVersionTakeId: null } : {}),
+                takeLanes: [],
+                takeLanesExpanded: false,
+              };
             }
             return track;
-          }),
-          selectedTrackId: 'master',
-          isPlaying: false,
-        }));
+          });
+          const surviving = retained(mappedTracks, opts.takes);
+          for (const tr of mappedTracks) {
+            if (!surviving.includes(tr)) removedOverlayIds.push(tr.id);
+          }
+          const prunedTracks = pruneStaleTakeLanes(surviving, opts.takes, opts.nextDuration, {
+            authoritative: true,
+          });
+          const nextAutomationLanes =
+            opts.nextMasterUrl && opts.nextMasterTakeId
+              ? current.automationLanes.filter((lane) => lane.trackId !== 'master')
+              : current.automationLanes;
+          return {
+            takes: opts.takes,
+            commits: opts.commits,
+            duration: opts.nextDuration,
+            originalMasterUrl: opts.nextMasterUrl || current.originalMasterUrl,
+            sectionEdits: opts.sectionEdits,
+            automationLanes: nextAutomationLanes,
+            ...(opts.originals !== undefined ? { originals: opts.originals } : {}),
+            ...(opts.historyUpdate ? opts.historyUpdate : {}),
+            tracks: prunedTracks,
+            selectedTrackId: 'master',
+            isPlaying: false,
+          };
+        });
+        for (const removedId of removedOverlayIds) {
+          dawEngine.disposeTrack(removedId);
+        }
 
         if (opts.nextMasterUrl && opts.nextMasterTakeId) {
           wclapHost.destroyTrack('master');
+          dawEngine.clearAutomation('master');
           dawEngine.syncSectionEdits(opts.sectionEdits);
           dawEngine.updateTrackFx('master', resetFx);
           dawEngine.updateTrackDevices('master', []);
@@ -408,21 +433,32 @@ export function createRemoteSlice(
           const upload = await uploadWav(songId, rendered, 'master.wav');
           const data = await upload.json();
           if (!upload.ok || !data.url) throw new Error(data.error || 'Could not save the master mix');
+          const compedMasterTakeIds = Array.from(
+            new Set(
+              (master?.takeLanes ?? [])
+                .map((lane) => extractTakeIdFromLaneId(lane.id))
+                .filter((id): id is string => {
+                  if (!id || id.startsWith('paste-')) return false;
+                  const tk = state.takes.find((item) => item.id === id);
+                  return Boolean(tk && pending(tk) && isMasterTargetTake(tk));
+                }),
+            ),
+          );
           const response = await api.fetch('/api/editing/activate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               songId,
-              takeId: 'master',
+              takeId: compedMasterTakeIds[0] ?? 'master',
               action: 'merge',
               composition: {
-                takeIds: [],
+                takeIds: compedMasterTakeIds,
                 layerNames: [isSingleSectionOnly ? 'section_mix' : 'master_mix'],
-                placements: [],
+                placements: compedMasterTakeIds.map((takeId) => ({ takeId, shift: 0 })),
                 region,
                 audioOffset: 0,
                 original: true,
-                commitId: state.commits[0]?.id ?? null,
+                commitId: resolveLatestMasterCommitId(state.commits),
                 srcAudioUrl: data.url,
               },
             }),
@@ -481,6 +517,14 @@ export function createRemoteSlice(
           .map((id) => state.tracks.find((track) => track.id === id && track.id !== 'master'))
           .filter((track): track is DAWTrack => Boolean(track));
         if (takeCandidates.length + laneTracksToMerge.length !== takeIds.length) return;
+        if (
+          takeCandidates.length === 1 &&
+          laneTracksToMerge.length === 0 &&
+          !takeCandidates[0].id.startsWith('paste-') &&
+          !isMasterTargetTake(takeCandidates[0])
+        ) {
+          return get().activateTake(takeCandidates[0].id, 'merge');
+        }
 
         const solo = state.tracks.some((track) => track.solo);
         if (
@@ -572,7 +616,7 @@ export function createRemoteSlice(
             region,
             audioOffset: 0,
             original: includeMasterInRegion,
-            commitId: state.commits[0]?.id ?? null,
+            commitId: resolveLatestMasterCommitId(state.commits),
             srcAudioUrl: data.url,
           };
           const response = await api.fetch('/api/editing/activate', {
@@ -772,10 +816,45 @@ export function createRemoteSlice(
           if (get().tracks.some((track) => track.id === takeId && track.activeTakeId === takeId)) {
             get().removeTrack(takeId);
           }
-          set((state) => ({
-            takes: state.takes.filter((take) => take.id !== takeId),
-            selectedTrackId: state.selectedTrackId === takeId ? 'master' : state.selectedTrackId,
-          }));
+          set((state) => {
+            const nextTakes = state.takes.filter((take) => take.id !== takeId);
+            const cleanedTracks = pruneStaleTakeLanes(
+              state.tracks.map((track) => {
+                if (track.activeVersionTakeId !== takeId) return track;
+                const baseUrl =
+                  track.originalUrl ||
+                  (track.id === 'master' ? state.originalMasterUrl : undefined) ||
+                  track.clips[0]?.url;
+                const dur = state.duration > 0 ? state.duration : 60;
+                return {
+                  ...track,
+                  activeVersionTakeId: track.id === 'master' ? null : 'ORG',
+                  ...(baseUrl
+                    ? {
+                        clips: [
+                          {
+                            id: track.id === 'master' ? 'clip-master' : `clip-${track.id}`,
+                            name: track.id === 'master' ? 'Master Output' : track.name,
+                            url: baseUrl,
+                            startTime: 0,
+                            offset: 0,
+                            duration: dur,
+                          },
+                        ],
+                      }
+                    : {}),
+                };
+              }),
+              nextTakes,
+              state.duration,
+              { authoritative: true, forcePruneIds: new Set([takeId]) },
+            );
+            return {
+              takes: nextTakes,
+              tracks: cleanedTracks,
+              selectedTrackId: state.selectedTrackId === takeId ? 'master' : state.selectedTrackId,
+            };
+          });
           get().syncLayerTracks();
         } catch (error) {
           toast.error(error instanceof Error ? error.message : 'Failed to discard segment');
