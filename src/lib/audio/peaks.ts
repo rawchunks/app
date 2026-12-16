@@ -246,8 +246,9 @@ function getAuthenticatedAddress(): string | undefined {
 
 async function fetchRemotePeaks(endpoint: string, signal: AbortSignal): Promise<BipolarPeaks | null> {
   return remotePeaksGate.run(async () => {
-    let authRetryUsed = false;
-    let userAddress: string | undefined;
+    const initialAuth = isAuthenticatedWorkstationRoute() ? getAuthenticatedAddress() : undefined;
+    let authRetryUsed = Boolean(initialAuth);
+    let userAddress: string | undefined = initialAuth;
 
     for (let attempt = 0; attempt <= REMOTE_PEAKS_MAX_429_RETRIES; attempt++) {
       if (signal.aborted) {
