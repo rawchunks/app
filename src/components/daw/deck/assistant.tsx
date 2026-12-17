@@ -920,11 +920,6 @@ export function applyCompanionActions(
     }
 
     if (type === 'prepare_edit') {
-      const startSec = typeof act.startSec === 'number' && Number.isFinite(act.startSec) ? Math.max(0, act.startSec) : 0;
-      const endSec =
-        typeof act.endSec === 'number' && Number.isFinite(act.endSec) && act.endSec > startSec
-          ? act.endSec
-          : startSec + 15;
       const rawTask = String(act.task ?? 'edit').toLowerCase();
       const task: PreparedEdit['task'] =
         rawTask === 'layer' ||
@@ -935,9 +930,23 @@ export function applyCompanionActions(
         rawTask === 'isolate'
           ? rawTask
           : 'edit';
+      const hasStart = typeof act.startSec === 'number' && Number.isFinite(act.startSec);
+      const hasEnd = typeof act.endSec === 'number' && Number.isFinite(act.endSec);
+      const startSec = hasStart ? Math.max(0, act.startSec as number) : undefined;
+      const endSec =
+        startSec !== undefined && hasEnd && (act.endSec as number) > startSec
+          ? (act.endSec as number)
+          : undefined;
       const rawTier = String(act.qualityTier ?? 'balanced').toLowerCase();
       const qualityTier: PreparedEdit['qualityTier'] =
         rawTier === 'master' ? 'master' : rawTier === 'fast' ? 'fast' : 'balanced';
+      const rawSep = String(act.separatorMode ?? '').toLowerCase();
+      const separatorMode: PreparedSeparatorMode | undefined =
+        rawSep === '6stem' || rawSep === 'drum_kit' || rawSep === 'dereverb' || rawSep === 'debleed'
+          ? rawSep
+          : task === 'isolate'
+            ? '6stem'
+            : undefined;
 
       const trackName = typeof act.trackName === 'string' && act.trackName.trim() ? act.trackName.trim() : undefined;
       const explicitTrackId = typeof act.trackId === 'string' && act.trackId.trim() ? act.trackId.trim() : undefined;
@@ -948,35 +957,38 @@ export function applyCompanionActions(
             ? state.tracks.find((t) => t.name.toLowerCase() === trackName.toLowerCase())
             : undefined;
 
-      const defaultCredits = qualityTier === 'master' ? 4 : qualityTier === 'balanced' ? 3 : 2;
+      const estimatedCredits =
+        typeof act.estimatedCredits === 'number' && Number.isFinite(act.estimatedCredits)
+          ? act.estimatedCredits
+          : undefined;
+      const priceUsd =
+        typeof act.priceUsd === 'number' && Number.isFinite(act.priceUsd)
+          ? act.priceUsd
+          : undefined;
+
       const draft: PreparedEdit = {
         task,
-        startSec,
-        endSec,
+        ...(startSec !== undefined && endSec !== undefined ? { startSec, endSec } : {}),
         prompt: typeof act.prompt === 'string' ? act.prompt.trim() : '',
         ...(trackName ? { trackName } : {}),
         ...(matchedTrack ? { trackId: matchedTrack.id } : explicitTrackId ? { trackId: explicitTrackId } : {}),
         qualityTier,
-        estimatedCredits:
-          typeof act.estimatedCredits === 'number' && Number.isFinite(act.estimatedCredits)
-            ? act.estimatedCredits
-            : defaultCredits,
-        priceUsd:
-          typeof act.priceUsd === 'number' && Number.isFinite(act.priceUsd)
-            ? act.priceUsd
-            : defaultCredits * 0.01,
+        ...(separatorMode ? { separatorMode } : {}),
+        ...(estimatedCredits !== undefined ? { estimatedCredits } : {}),
+        ...(priceUsd !== undefined ? { priceUsd } : {}),
         requiresConfirmation: true,
       };
       preparedEdit = draft;
 
-      state.setSelection({ start: draft.startSec, end: draft.endSec });
+      if (draft.startSec !== undefined && draft.endSec !== undefined) {
+        state.setSelection({ start: draft.startSec, end: draft.endSec });
+      } else if (draft.task === 'extract' || draft.task === 'isolate') {
+        state.setSelection(null);
+      }
       if (draft.trackId) {
         state.setSelectedTrackId(draft.trackId);
       }
       opts?.onPrepareEdit?.(draft);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('daw:prepare-edit', { detail: draft }));
-      }
     }
   }
 
