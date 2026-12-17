@@ -11,8 +11,11 @@ import { openGate } from '@/lib/gate';
 import { alignEditorLyrics, fetchEditorLyrics, syncEditorLyrics } from '@/lib/lyrics/api';
 import { shouldSyncPolledLyrics } from '../lyrics/align';
 import { encodeFlacLossless } from '@/lib/daw/encode';
+import { buildCompClipsFromLanes, stripClipBuffer } from '@/lib/daw/clips';
 import { editingClient } from '@/lib/daw/client';
 import { dawEngine } from '@/lib/daw/engine';
+import { isSeparableExtract, resolveEditCredits } from '@/lib/daw/pricing';
+import { secondsPerBar } from '@/lib/daw/snap';
 import { useDawStore, isMasterLocallyModified } from '@/lib/daw/store';
 import {
   clips as buildTakeClips,
@@ -49,14 +52,7 @@ import {
   type ResolvedVoiceParams,
 } from '../deck/params';
 
-export type Phase6SeparatorMode =
-  | 'pro-vocals'
-  | 'hybrid'
-  | 'standard'
-  | '6stem'
-  | 'drum_kit'
-  | 'dereverb'
-  | 'debleed';
+export type Phase6SeparatorMode = '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
 
 export const PHASE6_SEPARATOR_STEMS: Readonly<Record<'6stem' | 'drum_kit' | 'dereverb' | 'debleed', readonly string[]>> = {
   '6stem': ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'],
@@ -458,6 +454,7 @@ export function buildPhase6GenerativeFields(
     songScoreSections?: readonly { id: string; label: string; startSec: number; endSec: number }[];
     tracks?: readonly DAWTrack[];
     bpm?: number;
+    timeSignature?: [number, number];
   },
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -533,7 +530,7 @@ export function buildPhase6GenerativeFields(
   if (explicitSections) {
     out.sections = explicitSections;
   } else if (useScoreSectionsFlag && ctx?.songScoreSections?.length) {
-    const barSec = (60 / Math.max(30, ctx.bpm || 120)) * 4;
+    const barSec = secondsPerBar(ctx.bpm || 120, ctx.timeSignature ?? [4, 4]);
     const derived = normalizeSectionsLayout(
       ctx.songScoreSections.map((sec) => ({
         label: sec.label,
