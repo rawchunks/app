@@ -178,7 +178,7 @@ export function useDrumMusicalTyping({
     setMusicalTypingTargetGlobal('drums');
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || (e.target as HTMLElement)?.closest('[data-guide-navigation]')) return;
+      if (e.defaultPrevented || e.isComposing || (e.target as HTMLElement)?.closest?.('[data-guide-navigation]')) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableElement(e.target)) return;
 
@@ -222,11 +222,17 @@ export function useDrumMusicalTyping({
       }
     };
 
+    const handleBlur = () => {
+      setHeldVoices((prev) => (prev.size === 0 ? prev : new Set()));
+    };
+
     window.addEventListener('keydown', handleKeyDown, { capture: true });
     window.addEventListener('keyup', handleKeyUp, { capture: true });
+    window.addEventListener('blur', handleBlur);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
       window.removeEventListener('keyup', handleKeyUp, { capture: true });
+      window.removeEventListener('blur', handleBlur);
       setMusicalTypingTargetGlobal(null);
     };
   }, [enabled, setStepCursor, maxSteps, recordEnabled]);
