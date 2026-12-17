@@ -20,8 +20,9 @@ import { dawEngine } from '@/lib/daw/engine';
 import type { SessionState } from '@/lib/daw/engine/context';
 import { measureLoudness, runReferenceMatchOffThread } from '@/lib/daw/engine/render';
 import type { BranchStateSnapshot } from '@/lib/daw/doc/diff';
-import { automationValueToNorm, dspHost } from '@/lib/daw/host';
+import { automationValueToNorm, dspHost, normalizeDeviceParam } from '@/lib/daw/host';
 import type { MatchResult } from '@/lib/daw/match';
+import { expandCalBandsForMonitor, mapCalibrationProfileToPreset } from '@/lib/daw/monitor';
 import { getStemColor, inferTrackRole } from '@/lib/daw/palette';
 import { useDawStore } from '@/lib/daw/store';
 import {
@@ -33,6 +34,7 @@ import {
   createDefaultDevice,
   createDefaultSpatial,
   type AutomationLane,
+  type AutomationPoint,
   type AuxReturnId,
   type AuxReturns,
   type Bus,
@@ -40,6 +42,7 @@ import {
   type DAWTrack,
   type Device,
   type DeviceKind,
+  type MeterNode,
   type SendSlot,
   type Spatial,
   type Telemetry,
@@ -59,16 +62,19 @@ export interface AssistantStatus {
   busy: boolean;
 }
 
+export type PreparedSeparatorMode = '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+
 export interface PreparedEdit {
   task: 'edit' | 'layer' | 'extend' | 'accompany' | 'remix' | 'extract' | 'isolate';
-  startSec: number;
-  endSec: number;
+  startSec?: number;
+  endSec?: number;
   prompt: string;
   trackName?: string;
   trackId?: string;
   qualityTier: QualityTier;
-  estimatedCredits: number;
-  priceUsd: number;
+  separatorMode?: PreparedSeparatorMode;
+  estimatedCredits?: number;
+  priceUsd?: number;
   requiresConfirmation: true;
 }
 
@@ -88,10 +94,8 @@ export type AssistantDeviceKind =
   | 'exciter'
   | 'pitch'
   | 'modulator'
-  | 'spatial'
   | 'sculpt'
-  | 'filter'
-  | 'clipper';
+  | 'filter';
 
 export type GroupBusId = 'group1' | 'group2' | 'group3' | 'group4';
 
@@ -107,7 +111,7 @@ export interface StagedBand {
   freqHz: number;
   gainDb: number;
   q?: number;
-  type?: 'bell' | 'lowshelf' | 'highshelf' | 'hpf' | 'lpf' | 'notch';
+  type?: 'bell' | 'peaking' | 'lowshelf' | 'highshelf' | 'hpf' | 'lpf' | 'notch' | 'bandpass' | 'tilt';
   channel?: 'stereo' | 'mid' | 'side';
   dynamicDb?: number;
   sidechainTrackId?: string;
@@ -166,7 +170,7 @@ export interface StagedOp {
   dimEnabled?: boolean;
   dimDb?: number;
   monoCheck?: boolean;
-  refSource?: 'mix' | 'refA' | 'refB' | 'delta';
+  refSource?: 'mix' | 'ref' | 'delta';
   calibrationProfile?: 'flat' | 'studio-monitors' | 'headphones-open' | 'headphones-closed' | 'car' | 'phone';
   parameter?: string;
   mode?: 'absolute' | 'trim';
@@ -185,7 +189,6 @@ export interface StagedOp {
   spread?: number;
   roomSize?: number;
   binaural?: boolean;
-  presetTarget?: 'STR' | 'CLB' | 'BRC' | 'CUSTOM';
   targetLufs?: number;
   ceilingDbtp?: number;
   makeupGainDb?: number;
