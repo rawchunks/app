@@ -446,14 +446,6 @@ export function filterAssistantDevices(devices: readonly Device[] | undefined): 
   return devices.filter((d) => STOCK_DEVICES.has(d.kind));
 }
 
-function isClipperDevice(d: Device): boolean {
-  if ((d.kind as string) === 'clipper') return true;
-  if (d.kind !== 'limiter') return false;
-  const clipKnee = Number(d.params?.clipKnee ?? 0);
-  const liftDb = Number(d.params?.liftDb ?? 0);
-  return clipKnee > 0.01 || liftDb > 0.05 || d.name.toLowerCase().includes('clip');
-}
-
 function serializeDeviceKind(d: Device): AssistantDeviceKind {
   return d.kind as AssistantDeviceKind;
 }
@@ -3125,12 +3117,13 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
       for (const lane of computed.automationLanes) affectedIds.add(lane.trackId);
       for (const vca of computed.vcaUpdates) {
         for (const memberId of vca.memberTrackIds ?? []) affectedIds.add(memberId);
+        for (const removedId of vca.removedTrackIds ?? []) affectedIds.add(removedId);
       }
       for (const aux of computed.auxUpdates) affectedIds.add(aux.trackId);
 
       const touchedAuxByTrack = new Map<string, Set<number>>();
       for (const aux of computed.auxUpdates) {
-        if (aux.sendLevel === undefined) continue;
+        if (aux.sendLevel === undefined && aux.preFader === undefined) continue;
         const set = touchedAuxByTrack.get(aux.trackId) ?? new Set<number>();
         set.add(aux.auxIdx);
         touchedAuxByTrack.set(aux.trackId, set);
@@ -3169,6 +3162,8 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
         existingLanes: structuredClone(state.automationLanes),
         bpm: state.bpm,
         tempoMap: structuredClone(state.tempoMap ?? []),
+        meterMap: structuredClone(state.meterMap ?? []),
+        timeSignature: [...state.timeSignature] as [number, number],
         vcaGroups: structuredClone(state.vcaGroups ?? []),
         touchedVcaIndices: Array.from(new Set(computed.vcaUpdates.map((v) => v.vcaIdx))),
         dimSolo: state.dimSolo,
@@ -3176,6 +3171,7 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
         auxReturns: structuredClone(state.auxReturns),
         auxBuses: { ...(state.auxBuses ?? {}) },
         controlRoom: structuredClone(state.controlRoom),
+        hasWclapUpdates: computed.hasWclapUpdates,
       };
 
       for (const [id, devices] of computed.trackDevices.entries()) {
@@ -3188,7 +3184,7 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
         dawEngine.updateTrackSpatial(id, spatial);
       }
       for (const lane of computed.automationLanes) {
-        dawEngine.setAutomationLane(lane);
+        dawEngine.setAutomationLane(lane, computed.automationDeviceKinds.get(lane.id));
       }
       if (computed.tempoNodes.length > 0) {
         dawEngine.setTempoMap(computed.tempoNodes);
@@ -3196,9 +3192,16 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
           dawEngine.setBpm(computed.primaryBpm);
         }
       }
+      if (computed.meterNodes.length > 0) {
+        dawEngine.setMeterMap(computed.meterNodes);
+      }
       for (const vca of computed.vcaUpdates) {
         if (vca.gain !== undefined) dawEngine.setVcaGain(vca.vcaIdx, vca.gain);
         if (vca.muted !== undefined) dawEngine.setVcaMute(vca.vcaIdx, vca.muted);
+        if (vca.solo !== undefined) dawEngine.setVcaSolo(vca.vcaIdx, vca.solo);
+        for (const removedId of vca.removedTrackIds ?? []) {
+          dawEngine.setTrackVca(removedId, null);
+        }
         for (const memberId of vca.memberTrackIds ?? []) {
           dawEngine.setTrackVca(memberId, vca.vcaIdx);
         }
@@ -3206,12 +3209,18 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
       let auxReturnsChanged = false;
       const previewAuxReturns: AuxReturns = structuredClone(state.auxReturns);
       for (const aux of computed.auxUpdates) {
-        if (aux.sendLevel !== undefined) {
-          dawEngine.setTrackSend(aux.trackId, {
-            auxIdx: aux.auxIdx,
-            gain: aux.sendLevel,
-            tap: aux.preFader ? 'pre-fader' : 'post-fader',
-          });
+        if (aux.sendLevel !== undefined || aux.preFader !== undefined) {
+          const updatedBus = computed.trackBuses.get(aux.trackId);
+          const slot = updatedBus?.sends?.find((s) => s.auxIdx === aux.auxIdx);
+          if (slot) {
+            dawEngine.setTrackSend(aux.trackId, slot);
+          } else if (aux.sendLevel !== undefined) {
+            dawEngine.setTrackSend(aux.trackId, {
+              auxIdx: aux.auxIdx,
+              gain: aux.sendLevel,
+              tap: aux.preFader ? 'pre-fader' : 'post-fader',
+            });
+          }
         }
         if (aux.soloSafe !== undefined) {
           dawEngine.setTrackSoloSafe(aux.trackId, aux.soloSafe);
@@ -3227,11 +3236,29 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
         dawEngine.syncAuxReturns(previewAuxReturns);
       }
       if (computed.controlRoom) {
-        dawEngine.setMonitorState(computed.controlRoom);
+        const mergedControlRoom: ControlRoomState = {
+          ...state.controlRoom,
+          ...computed.controlRoom,
+        };
+        dawEngine.setMonitorState(mergedControlRoom);
+        if (computed.controlRoom.calBands) {
+          for (const band of expandCalBandsForMonitor(computed.controlRoom.calBands)) {
+            dawEngine.setMonitorCalBand(band.band, band.freq, band.gainDb, band.q);
+          }
+        }
+      }
+      if (computed.hasWclapUpdates) {
+        const previewTracks: DAWTrack[] = state.tracks.map((t) => {
+          const nextDevs = computed.trackDevices.get(t.id);
+          return nextDevs ? { ...t, devices: nextDevs } : t;
+        });
+        void wclapHost.hydrateTracks(previewTracks, previewAuxReturns, state.auxBuses);
       }
 
       // Loudness-matched compensationDb on master bus so A/B compares at Δ 0.0 LUFS
-      const compDb = targetPlan.loudnessMatch.compensationDb || 0;
+      // unless match_lufs explicitly disabled autoLevelPreview
+      const compDb =
+        computed.matchAutoLevelPreview === false ? 0 : targetPlan.loudnessMatch.compensationDb || 0;
       const masterBus = computed.trackBuses.get('master') ?? {
         ...DEFAULT_BUS,
         ...(state.tracks.find((t) => t.id === 'master')?.bus ?? {}),
@@ -3714,8 +3741,13 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
         applyPreviewAudio(nextPlan, allIdx, false);
       } else if (dispatched.preparedEdit) {
         const pe = dispatched.preparedEdit;
+        const rangePart =
+          typeof pe.startSec === 'number' && typeof pe.endSec === 'number'
+            ? ` (${formatShortTime(pe.startSec)}–${formatShortTime(pe.endSec)})`
+            : '';
+        const crPart = typeof pe.estimatedCredits === 'number' ? ` · ${pe.estimatedCredits} CR` : '';
         toast.success(
-          `Prepared ${pe.task.toUpperCase()} (${formatShortTime(pe.startSec)}–${formatShortTime(pe.endSec)}) · ${pe.estimatedCredits} CR — review & confirm in Deck`,
+          `Prepared ${pe.task.toUpperCase()}${rangePart}${crPart} — review & confirm in Deck`,
         );
       } else if (liveRes.reply) {
         toast.success(liveRes.reply);
