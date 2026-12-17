@@ -1093,10 +1093,10 @@ export function sanitizeOperationForApi(op: StagedOp): Record<string, unknown> {
       ...base,
       vcaId: op.vcaId || 'vca-1',
       ...(op.name ? { name: op.name.slice(0, 64) } : {}),
-      ...(typeof op.gainDb === 'number' ? { gainDb: clamp(op.gainDb, -60, 12) } : {}),
+      ...(typeof op.gainDb === 'number' ? { gainDb: clamp(op.gainDb, -60, 6) } : {}),
       ...(typeof op.mute === 'boolean' ? { mute: op.mute } : {}),
       ...(typeof op.solo === 'boolean' ? { solo: op.solo } : {}),
-      ...(op.memberTrackIds?.length ? { memberTrackIds: op.memberTrackIds.slice(0, 32) } : {}),
+      ...(Array.isArray(op.memberTrackIds) ? { memberTrackIds: op.memberTrackIds.slice(0, 32) } : {}),
     };
   }
   if (op.op === 'set_aux_bus') {
@@ -1151,6 +1151,9 @@ export function sanitizeOperationForApi(op: StagedOp): Record<string, unknown> {
   }
   return {
     ...base,
+    ...(op.preset === 'STR' || op.preset === 'CLB' || op.preset === 'BRC' || op.preset === 'CUSTOM'
+      ? { preset: op.preset }
+      : {}),
     targetLufs: clamp(op.targetLufs ?? -14, -26, -6),
     ceilingDbtp: clamp(op.ceilingDbtp ?? -1.0, -3, -0.1),
     ...(typeof op.makeupGainDb === 'number' ? { makeupGainDb: clamp(op.makeupGainDb, -18, 18) } : {}),
@@ -1231,7 +1234,7 @@ export function buildAssistantPayload(opts?: {
           muted: Boolean(t.muted || t.mixer?.muted),
           solo: Boolean(t.solo || t.mixer?.solo),
           ...(erbBands ? { bands: erbBands } : {}),
-          ...(erbSpectrum ? { spectrum: erbSpectrum } : {}),
+          ...(erbSpectrum && erbSpectrum.length === 32 ? { erb32: erbSpectrum } : {}),
         },
       ];
     });
