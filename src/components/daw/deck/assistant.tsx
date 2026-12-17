@@ -472,12 +472,40 @@ function linearToDb(vol: number): number {
 }
 
 function dbToLinear(db: number): number {
-  return Math.max(0, Math.min(1.5, Math.pow(10, db / 20)));
+  return Math.max(0, Math.min(2.0, Math.pow(10, db / 20)));
 }
 
 function clamp(v: number, lo: number, hi: number): number {
   if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+/**
+ * Mirrors Rust `Engine::match_lufs` (`engine.rs:2790-2816`) 1:1:
+ * positive delta adds to limiter `driveDb` (`[0, 18]`), negative delta
+ * first reduces existing `driveDb` toward 0 and routes any remainder to
+ * `master.bus.trimDb` (`[-24, 24]`). Caller also clears `targetLufs: 0`.
+ */
+function applyStaticLufsGainDelta(
+  curDriveDb: number,
+  curTrimDb: number,
+  rawDeltaDb: number,
+): { driveDb: number; trimDb: number } {
+  const delta = clamp(rawDeltaDb, -18, 18);
+  const safeDrive = clamp(Number.isFinite(curDriveDb) ? curDriveDb : 0, 0, 18);
+  if (delta >= 0) {
+    return {
+      driveDb: clamp(safeDrive + delta, 0, 18),
+      trimDb: clamp(curTrimDb, -24, 24),
+    };
+  }
+  const reduceDrive = Math.min(-delta, safeDrive);
+  const nextDrive = clamp(safeDrive - reduceDrive, 0, 18);
+  const trimDelta = delta + reduceDrive;
+  return {
+    driveDb: nextDrive,
+    trimDb: Math.abs(trimDelta) > 1e-6 ? clamp(curTrimDb + trimDelta, -24, 24) : clamp(curTrimDb, -24, 24),
+  };
 }
 
 function stripNonAlphanumeric(input: string): string {
