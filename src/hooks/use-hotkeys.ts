@@ -1,11 +1,19 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { store, useStore } from '@/lib/store';
 import { useProfile } from './use-profile';
 
 export function useMediaSession(enabled = true): void {
   const activeSong = useStore((s) => s.activeSong);
   const isPlaying = useStore((s) => s.isPlaying);
+  const duration = useStore((s) => s.duration);
+  const playhead = useStore((s) => s.playhead);
   const { nickname } = useProfile(activeSong?.creator);
+  const lastPositionSyncRef = useRef<{ sec: number; at: number; playing: boolean; dur: number }>({
+    sec: -1,
+    at: 0,
+    playing: false,
+    dur: 0,
+  });
 
   useEffect(() => {
     if (!enabled || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -15,9 +23,7 @@ export function useMediaSession(enabled = true): void {
         title: activeSong.title,
         artist: nickname?.trim() || activeSong.creator || 'Rawchunks',
         album: activeSong.album_title || 'RAWCHUNKS',
-        artwork: activeSong.image
-          ? [{ src: activeSong.image, sizes: '512x512', type: 'image/png' }]
-          : [],
+        artwork: activeSong.image ? [{ src: activeSong.image, sizes: '512x512' }] : [],
       });
     }
     navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
@@ -49,6 +55,36 @@ export function useMediaSession(enabled = true): void {
       }
     });
   }, [enabled, activeSong, isPlaying, nickname]);
+
+  useEffect(() => {
+    if (
+      !enabled ||
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      typeof navigator.mediaSession.setPositionState !== 'function'
+    ) {
+      return;
+    }
+    if (!activeSong || !Number.isFinite(duration) || duration <= 0) return;
+
+    const now = Date.now();
+    const clampedPos = Math.max(0, Math.min(duration, Number.isFinite(playhead) ? playhead : 0));
+    const prev = lastPositionSyncRef.current;
+    const jumped = Math.abs(clampedPos - prev.sec) > 1.5;
+    const stateChanged = prev.playing !== isPlaying || Math.abs(prev.dur - duration) > 0.25;
+    if (!stateChanged && !jumped && now - prev.at < 2000) return;
+
+    lastPositionSyncRef.current = { sec: clampedPos, at: now, playing: isPlaying, dur: duration };
+    try {
+      navigator.mediaSession.setPositionState({
+        duration,
+        playbackRate: 1,
+        position: clampedPos,
+      });
+    } catch {
+      // Some browsers reject setPositionState before media metadata is attached
+    }
+  }, [enabled, activeSong?.id, duration, isPlaying, playhead]);
 }
 
 export function usePlaybackHotkeys(enabled = true): void {
