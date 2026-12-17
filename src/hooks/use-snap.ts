@@ -156,6 +156,10 @@ function canInnerElementScroll(
 ): boolean {
   let node = target instanceof HTMLElement ? target : null;
   while (node && node !== boundary) {
+    if (node.classList.contains('snap-track') && node.dataset.snapAxis === 'vertical') {
+      if (deltaY > 0 && node.dataset.snapAtEnd !== 'true') return true;
+      if (deltaY < 0 && node.dataset.snapAtStart !== 'true') return true;
+    }
     if (node.scrollHeight > node.clientHeight + 1) {
       const style = window.getComputedStyle(node);
       const oy = style.overflowY;
