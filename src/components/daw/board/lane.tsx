@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Check,
@@ -22,6 +22,8 @@ import { dawEngine } from '@/lib/daw/engine';
 import { dspHost, volumeToAutomationNorm } from '@/lib/daw/host';
 import { formatTrackBadgeCode } from '@/lib/daw/palette';
 import { useDawStore } from '@/lib/daw/store';
+import { applyScopedTrackParam } from '@/lib/daw/store/scope';
+import { getActiveSectionSelection, readScopedTrackMixer } from '@/lib/daw/window';
 import { isLayerTake, layerTrackName } from '@/lib/daw/takes';
 import {
   VOLUME_BOUNDS,
@@ -30,16 +32,13 @@ import {
   type DAWClip,
   type DAWTrack,
   type Device,
-  type Freeze,
   type PianoRollNote,
   type SequencerVoice,
   type SpectralMode,
   type TrackMonitorMode,
   type WaveSculptState,
 } from '@/lib/daw/types';
-import { opfsStore } from '@/lib/daw/worker/pool';
 import { StageWave, type SpectralDraft, type StageTool } from '../clip/clip';
-import { createAudioBufferFromChannels } from '../clip/stage';
 import { Notes } from '../notes';
 import { SynthVersionPills } from '../toolbox/shared';
 import { TrackMeter } from './chrome';
@@ -207,11 +206,12 @@ export const LaneStage: React.FC<LaneStageProps> = ({
   const bpm = useDawStore((s) => s.bpm);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const automationLanes = useDawStore((s) => s.automationLanes);
   const pendingTake = useDawStore((s) => s.pendingTake);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
   const selectLaneVersion = useDawStore((s) => s.selectLaneVersion);
-  const selectSynthVersion = useDawStore((s) => s.selectSynthVersion);
   const resetTrackSculpt = useDawStore((s) => s.resetTrackSculpt);
   const activateTake = useDawStore((s) => s.activateTake);
   const mergeTakes = useDawStore((s) => s.mergeTakes);
@@ -288,6 +288,8 @@ export const LaneStage: React.FC<LaneStageProps> = ({
       ? trackItem.versions
       : [{ id: '1', number: 1, createdAt: '' }]
     : [];
+  const showSynthVersionPills =
+    hasSynthVersions && (synthVersions.length > 1 || hasOriginal);
   const activeSynthVerId = isSynthTrack
     ? trackItem.activeVersionId || synthVersions[synthVersions.length - 1]?.id || '1'
     : trackItem.activeVersionId || null;
@@ -308,7 +310,11 @@ export const LaneStage: React.FC<LaneStageProps> = ({
         : 0;
   const hasTakeComping = takeLaneCount > 0;
 
-  const volVal = passMode !== null && passVolume !== null ? passVolume : (trackItem.volume ?? VOLUME_BOUNDS.default);
+  const scopedLaneMixer = useMemo(
+    () => readScopedTrackMixer(trackItem, automationLanes, selection, duration),
+    [trackItem, automationLanes, selection, duration],
+  );
+  const volVal = passMode !== null && passVolume !== null ? passVolume : scopedLaneMixer.volume;
   const volLogPos = linearToLogSlider(volVal);
   const volPct = Math.max(0, Math.min(100, volLogPos * 100));
   const dbLabel = formatGainDb(volVal);
@@ -506,133 +512,26 @@ export const LaneStage: React.FC<LaneStageProps> = ({
     if (isFreezing) return;
     selectLane();
 
-    const liveTrack = useDawStore.getState().tracks.find((t) => t.id === trackItem.id);
+    const st = useDawStore.getState();
+    const liveTrack = st.tracks.find((t) => t.id === trackItem.id);
     const existingFreeze = liveTrack?.frozen ?? trackItem.frozen;
-    if (existingFreeze) {
-      useDawStore.getState().pushHistory();
-      useDawStore.setState((s) => ({
-        tracks: s.tracks.map((t) =>
-          t.id !== trackItem.id
-            ? t
-            : {
-                ...t,
-                clips: existingFreeze.clips.map((c) => ({ ...c })),
-                devices: existingFreeze.devices.map((d) => ({ ...d, params: { ...d.params } })),
-                frozen: undefined,
-              },
-        ),
-      }));
-      const restored = useDawStore.getState().tracks.find((t) => t.id === trackItem.id);
-      if (restored) {
-        for (const clip of restored.clips) {
-          if (clip.url && !dawEngine.getClipAudioBuffer(restored.id, clip.id)) {
-            void dawEngine
-              .loadClip(restored.id, clip.id, clip.url, clip.startTime, clip.offset, clip.duration)
-              .catch((err) => {
-                console.warn('[board/lane] failed to reload restored clip after unfreeze', err);
-              });
-          }
-        }
-        dawEngine.syncTrackClips(restored);
-        dawEngine.updateTrackDevices(restored.id, restored.devices ?? []);
-        dawEngine.scheduleTrack(restored);
-      }
-      if (existingFreeze.opfsKey) {
-        void opfsStore.delete(existingFreeze.opfsKey).catch((err) => {
-          console.warn('[board/lane] failed to clean up frozen OPFS entry', err);
-        });
-      }
-      toast.success(`Unfrozen ${trackItem.name}`);
-      return;
-    }
 
     setIsFreezing(true);
     try {
-      const state = useDawStore.getState();
-      const live = state.tracks.find((t) => t.id === trackItem.id);
-      if (!live) return;
-
-      const preFreezeClips = live.clips.map((c) => ({ ...c }));
-      const preFreezeDevices = (live.devices ?? []).map((d) => ({ ...d, params: { ...d.params } }));
-
-      // Pre-fader freeze: unity volume/pan while baking inserts & synths into stereo PCM
-      const stateOverride = {
-        ...state,
-        tracks: state.tracks.map((t) =>
-          t.id !== trackItem.id
-            ? t
-            : {
-                ...t,
-                volume: 1,
-                pan: 0,
-                muted: false,
-                solo: false,
-                mixer: { volume: 1, pan: 0, muted: false, solo: false },
-              },
-        ),
-      };
-
-      const renderDur = Math.max(1, totalDuration);
-      const pcm = await dawEngine.renderPcm([trackItem.id], renderDur, 0, {
-        dry: false,
-        stateOverride,
-      });
-      const buf = createAudioBufferFromChannels(pcm.channels, pcm.sampleRate);
-      const freezeClipId = `freeze-${trackItem.id}-${Date.now().toString(36)}`;
-      const applied = await dawEngine.applyAudioBufferToClip(trackItem.id, freezeClipId, buf, 0);
-
-      let opfsKey: string | undefined;
-      if (typeof applied.wavBlob?.arrayBuffer === 'function') {
-        const candidateKey = `freeze:${trackItem.id}:${Date.now().toString(36)}`;
-        try {
-          const ab = await applied.wavBlob.arrayBuffer();
-          await opfsStore.put(candidateKey, ab, 'audio/wav');
-          opfsKey = candidateKey;
-        } catch (err) {
-          console.warn('[board/lane] failed to persist frozen PCM to OPFS', err);
-        }
+      if (existingFreeze) {
+        const ok = await st.unfreezeTrack(trackItem.id);
+        if (ok) toast.success(`Unfrozen ${trackItem.name}`);
+      } else {
+        const ok = await st.freezeTrack(trackItem.id);
+        if (ok) toast.success(`Frozen ${trackItem.name} (pre-fader)`);
       }
-
-      const persistedFreeze: Freeze = {
-        ...(opfsKey ? { opfsKey } : {}),
-        clips: preFreezeClips.map(({ buffer: _buf, ...rest }) => rest),
-        devices: preFreezeDevices,
-      };
-
-      const frozenClip: DAWClip = {
-        id: freezeClipId,
-        name: `${live.name} (Frozen)`,
-        url: applied.url,
-        ...(opfsKey ? { opfsKey } : {}),
-        startTime: 0,
-        offset: 0,
-        duration: applied.duration,
-        buffer: buf,
-      };
-      const bypassedDevices = preFreezeDevices.map((d) => ({ ...d, bypassed: true }));
-
-      useDawStore.getState().pushHistory();
-      useDawStore.setState((s) => ({
-        tracks: s.tracks.map((t) =>
-          t.id !== trackItem.id
-            ? t
-            : {
-                ...t,
-                clips: [frozenClip],
-                devices: bypassedDevices,
-                frozen: persistedFreeze,
-              },
-        ),
-      }));
-      const updated = useDawStore.getState().tracks.find((t) => t.id === trackItem.id);
-      if (updated) {
-        dawEngine.syncTrackClips(updated);
-        dawEngine.updateTrackDevices(updated.id, bypassedDevices);
-        dawEngine.scheduleTrack(updated);
-      }
-      toast.success(`Frozen ${trackItem.name} (pre-fader)`);
     } catch (err) {
-      toast.error(sanitizeUiError(err, `Could not freeze ${trackItem.name}`));
+      toast.error(
+        sanitizeUiError(
+          err,
+          existingFreeze ? `Could not unfreeze ${trackItem.name}` : `Could not freeze ${trackItem.name}`,
+        ),
+      );
     } finally {
       setIsFreezing(false);
     }
@@ -656,6 +555,11 @@ export const LaneStage: React.FC<LaneStageProps> = ({
       const deltaDb = 20 * Math.log10(cur / base);
       const nextTrim = Math.max(-24, Math.min(24, Number((baseTrim + deltaDb).toFixed(1))));
       trimAutomationLane(trackItem.id, activeAutoParam || 'volume', nextTrim);
+      return;
+    }
+
+    if (autoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+      applyScopedTrackParam(trackItem.id, 'volume', nextVol);
       return;
     }
 
@@ -948,9 +852,8 @@ export const LaneStage: React.FC<LaneStageProps> = ({
                                   className="c1-hdr-menu-item"
                                   onClick={() => {
                                     resetTrackSculpt(trackItem.id);
-                                    if (activeLayerTakeId) void selectLaneVersion(trackItem.id, null);
-                                    if (trackItem.type === 'stem' && activeSynthVerId) {
-                                      selectSynthVersion(trackItem.id, 'ORG');
+                                    if (activeLayerTakeId || (trackItem.type === 'stem' && activeSynthVerId)) {
+                                      void selectLaneVersion(trackItem.id, 'ORG');
                                     }
                                     toast.success(`${trackItem.name} reset`);
                                     setToolsOpen(false);
@@ -1088,9 +991,8 @@ export const LaneStage: React.FC<LaneStageProps> = ({
                           aria-label={`Reset ${trackItem.name}`}
                           onClick={() => {
                             resetTrackSculpt(trackItem.id);
-                            if (activeLayerTakeId) void selectLaneVersion(trackItem.id, null);
-                            if (trackItem.type === 'stem' && activeSynthVerId) {
-                              selectSynthVersion(trackItem.id, 'ORG');
+                            if (activeLayerTakeId || (trackItem.type === 'stem' && activeSynthVerId)) {
+                              void selectLaneVersion(trackItem.id, 'ORG');
                             }
                             toast.success(`${trackItem.name} reset`);
                           }}
@@ -1202,7 +1104,7 @@ export const LaneStage: React.FC<LaneStageProps> = ({
                 />
               )}
 
-              {isSelected && (laneLayerTakes.length > 0 || (hasSynthVersions && synthVersions.length > 1)) && (
+              {isSelected && (laneLayerTakes.length > 0 || showSynthVersionPills) && (
                 <div
                   data-guide="board.layer-versions"
                   data-guide-entity={trackItem.id}
@@ -1219,8 +1121,7 @@ export const LaneStage: React.FC<LaneStageProps> = ({
                         aria-pressed={!activeLayerTakeId && !activeSynthVerId}
                         className={`c1-btn c1-btn-xs ${!activeLayerTakeId && !activeSynthVerId ? 'c1-btn-green' : ''}`}
                         onClick={() => {
-                          if (hasSynthVersions) selectSynthVersion(trackItem.id, 'ORG');
-                          void selectLaneVersion(trackItem.id, null).then(() => playLane());
+                          void selectLaneVersion(trackItem.id, 'ORG').then(() => playLane());
                         }}
                       >
                         ORG
@@ -1240,7 +1141,6 @@ export const LaneStage: React.FC<LaneStageProps> = ({
                           aria-pressed={active}
                           className={`c1-btn c1-btn-xs ${active ? 'c1-btn-cyan' : ''}`}
                           onClick={() => {
-                            if (hasSynthVersions) selectSynthVersion(trackItem.id, 'ORG');
                             void selectLaneVersion(trackItem.id, tk.id).then(() => playLane());
                           }}
                         >
@@ -1249,7 +1149,7 @@ export const LaneStage: React.FC<LaneStageProps> = ({
                       </Tooltip>
                     );
                   })}
-                  {hasSynthVersions && synthVersions.length > 1 && (
+                  {showSynthVersionPills && (
                     <SynthVersionPills
                       track={trackItem}
                       variant="board"
@@ -1387,7 +1287,7 @@ export const LaneStage: React.FC<LaneStageProps> = ({
             onZoomWheel={onZoomWheel}
           />
 
-          {(isSynthTrack || isSynthVersionActiveOnStem) && (
+          {!isFrozen && (isSynthTrack || isSynthVersionActiveOnStem) && (
             <div className="c1-notes-overlay">
               <Notes
                 track={trackItem}
