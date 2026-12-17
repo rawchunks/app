@@ -27,12 +27,13 @@ import {
   useOptions,
   type Options,
   type QualityTier,
-  type SeparatorModeOption,
 } from '@/hooks/use-options';
 import { useMedia, useMobile } from '@/hooks/use-viewport';
 import { voiceReady } from '@/hooks/use-voices';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { dspHost } from '@/lib/daw/host';
+import { isSeparableExtract, resolveEditCredits, resolveEffectiveTier } from '@/lib/daw/pricing';
+import { secondsPerBar } from '@/lib/daw/snap';
 import { useDawStore } from '@/lib/daw/store';
 import { mounted, taskLabel } from '@/lib/daw/takes';
 import type { RightTab } from '@/lib/daw/types';
@@ -42,7 +43,7 @@ import { isLyricsAlignmentDirty } from '../lyrics/align';
 import { Canvas } from '../lyrics/canvas';
 import type { LyricsPagerMeta } from '../lyrics/highlight';
 import { LyricsSync } from '../lyrics/sync';
-import { Assistant, type AssistantStatus } from './assistant';
+import { Assistant, type AssistantStatus, type PreparedEdit } from './assistant';
 import {
   DRUM_KIT_PIECES,
   SIX_STEM_TARGETS,
@@ -92,6 +93,7 @@ export interface DeckProps {
   voices?: Voice[];
   onOpenVoiceModal?: () => void;
   onOpenStage?: (trackId?: string) => void;
+  onPrepareEdit?: (draft: PreparedEdit) => void;
   onExecute: () => void;
   onCancelJob?: () => void;
   processing: boolean;
@@ -107,7 +109,7 @@ export interface DeckProps {
   className?: string;
 }
 
-type SeparatorMode = 'pro-vocals' | 'hybrid' | 'standard' | '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+type SeparatorMode = '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
 
 const CANONICAL_OPS: ReadonlyArray<{
   id: Task;
@@ -128,46 +130,6 @@ function formatMobileClock(sec: number): string {
   const m = Math.floor(safe / 60);
   const s = Math.floor(safe % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-export function resolveDynamicEditCredits(
-  options: Options['editing'] | undefined,
-  task: Task,
-  qualityTier: QualityTier,
-  selectedQuality: string,
-  takesCount: number,
-  separatorMode?: string,
-): number | null {
-  const taskOpt = options?.tasks?.find((t) => t.id === task);
-  if (task === 'extract') {
-    const mode = (separatorMode ?? '').trim().toLowerCase();
-    const isSixStemOrKit = !mode || mode === '6stem' || mode === 'drum_kit';
-    if (isSixStemOrKit) {
-      return typeof taskOpt?.credits === 'number' && taskOpt.credits > 0 ? taskOpt.credits : null;
-    }
-    const standardIsolateCredits =
-      options?.tiers?.fast?.credits ??
-      options?.tasks?.find((t) => t.id === 'edit')?.credits ??
-      taskOpt?.credits;
-    return typeof standardIsolateCredits === 'number' && standardIsolateCredits > 0
-      ? standardIsolateCredits
-      : null;
-  }
-  const tierCredits = options?.tiers?.[qualityTier]?.credits;
-  const modeOpt =
-    options?.qualities?.find((q) => q.id === selectedQuality) ??
-    options?.modes?.find((m) => m.id === selectedQuality);
-  const unitCredits =
-    typeof tierCredits === 'number' && tierCredits > 0
-      ? tierCredits
-      : typeof taskOpt?.credits === 'number' && taskOpt.credits > 0
-        ? taskOpt.credits
-        : typeof modeOpt?.credits === 'number' && modeOpt.credits > 0
-          ? modeOpt.credits
-          : null;
-  if (unitCredits === null) return null;
-  const mult = Math.max(1, Math.min(2, Math.round(takesCount || 1)));
-  return unitCredits * mult;
 }
 
 export const Deck: React.FC<DeckProps> = ({
@@ -201,6 +163,7 @@ export const Deck: React.FC<DeckProps> = ({
   voices = [],
   onOpenVoiceModal,
   onOpenStage,
+  onPrepareEdit,
   onExecute,
   onCancelJob,
   processing,
@@ -355,9 +318,7 @@ export const Deck: React.FC<DeckProps> = ({
   const contextChipText = shortRangeText ? `${trackName} · ${shortRangeText}` : trackName;
 
   const targetSec = selection ? Math.max(0, selection.end - selection.start) : Math.max(0, songDuration);
-  const beatsPerBar = timeSignature[0] || 4;
-  const safeBpm = bpm > 0 ? bpm : 120;
-  const barDurSec = (60 / safeBpm) * beatsPerBar;
+  const barDurSec = secondsPerBar(bpm, timeSignature);
   const targetBars = barDurSec > 0 ? Math.max(1, Math.round(targetSec / barDurSec)) : 0;
 
   const {
@@ -369,7 +330,6 @@ export const Deck: React.FC<DeckProps> = ({
     instrumentList,
     stemList,
     qualityTiers,
-    separatorModes,
     takeCounts,
     extendDeltas,
   } = useMemo(() => resolveDeckLists(options), [options]);
@@ -552,37 +512,36 @@ export const Deck: React.FC<DeckProps> = ({
   );
 
   // Unlocked GPU Parameters stored cleanly in `parameters`
-  const qualityTier = (
-    parameters.qualityTier === 'fast' ||
-      parameters.qualityTier === 'balanced' ||
-      parameters.qualityTier === 'master'
-      ? parameters.qualityTier
-      : selectedQuality === 'turbo'
-        ? 'fast'
-        : selectedQuality === 'sft'
-          ? 'master'
-          : 'balanced'
-  ) as QualityTier;
+  const qualityTier = resolveEffectiveTier(
+    typeof parameters.qualityTier === 'string' ? parameters.qualityTier : undefined,
+    selectedQuality,
+    options,
+  );
 
-  const separatorMode = (
-    parameters.separatorMode === 'pro-vocals' ||
-      parameters.separatorMode === 'hybrid' ||
-      parameters.separatorMode === 'standard' ||
-      parameters.separatorMode === '6stem' ||
-      parameters.separatorMode === 'drum_kit' ||
-      parameters.separatorMode === 'dereverb' ||
-      parameters.separatorMode === 'debleed'
+  const separatorMode: SeparatorMode =
+    parameters.separatorMode === '6stem' ||
+    parameters.separatorMode === 'drum_kit' ||
+    parameters.separatorMode === 'dereverb' ||
+    parameters.separatorMode === 'debleed'
       ? parameters.separatorMode
-      : 'pro-vocals'
-  ) as SeparatorMode;
+      : '6stem';
 
-  const isIsolate6Stem =
-    task === 'extract' &&
-    (parameters.isolateMode === '6stem' ||
-      separatorMode === '6stem' ||
-      separatorMode === 'drum_kit' ||
-      separatorMode === 'dereverb' ||
-      separatorMode === 'debleed');
+  const isIsolate6Stem = task === 'extract' && parameters.isolateMode === '6stem';
+  const hasSubRegion = Boolean(selection && selection.end > selection.start);
+  const isGenerativeExtract =
+    task === 'extract' && !isIsolate6Stem && !isSeparableExtract({ hasSubRegion, stemType });
+  const visibleQualityTiers = useMemo(
+    () =>
+      isGenerativeExtract
+        ? qualityTiers.filter((q) => q.id === 'balanced' || q.id === 'master')
+        : qualityTiers,
+    [isGenerativeExtract, qualityTiers],
+  );
+  const activeQualityTier: QualityTier = isGenerativeExtract
+    ? qualityTier === 'master'
+      ? 'master'
+      : 'balanced'
+    : qualityTier;
 
   const legoContextTrackIds = useMemo(() => {
     const raw = parameters.legoContextTrackIds;
@@ -661,13 +620,6 @@ export const Deck: React.FC<DeckProps> = ({
       else if (hasBase) onQualityChange('base');
       else onQualityChange(qualityOptions[0].id);
     }
-  };
-
-  const handleSelectSeparator = (sep: SeparatorModeOption) => {
-    onParametersChange({
-      ...parameters,
-      separatorMode: sep.id,
-    });
   };
 
   const handleSelectTakes = (count: number) => {
@@ -820,8 +772,19 @@ export const Deck: React.FC<DeckProps> = ({
 
   // Dynamic real price from options ONLY — ZERO hardcoded credit numbers!
   const dynamicCredits = useMemo(
-    () => resolveDynamicEditCredits(options, task, qualityTier, selectedQuality, takesCount, separatorMode),
-    [options, task, qualityTier, selectedQuality, takesCount, separatorMode],
+    () =>
+      resolveEditCredits({
+        task,
+        options,
+        parameters,
+        selectedQuality,
+        stemType,
+        hasSubRegion,
+        remixMode,
+        qualityTier: activeQualityTier,
+        takesCount,
+      }),
+    [task, options, parameters, selectedQuality, stemType, hasSubRegion, remixMode, activeQualityTier, takesCount],
   );
 
   const promptPlaceholder =
@@ -1089,16 +1052,10 @@ export const Deck: React.FC<DeckProps> = ({
                       className={`deck-op-btn ${isActive ? 'active' : ''}`}
                       onClick={() => {
                         if (op.id === 'extract') {
+                          const { separatorMode: _removedSep, ...rest } = parameters;
                           onParametersChange({
-                            ...parameters,
+                            ...rest,
                             isolateMode: 'single',
-                            separatorMode:
-                              separatorMode === '6stem' ||
-                              separatorMode === 'drum_kit' ||
-                              separatorMode === 'dereverb' ||
-                              separatorMode === 'debleed'
-                                ? 'pro-vocals'
-                                : separatorMode,
                           });
                         }
                         onSelectTask(op.id);
@@ -1217,9 +1174,10 @@ export const Deck: React.FC<DeckProps> = ({
                       <button
                         type="button"
                         className="deck-seg-pill deck-mobile-only-btn"
-                        onClick={() =>
-                          onParametersChange({ ...parameters, isolateMode: 'single', separatorMode: 'pro-vocals' })
-                        }
+                        onClick={() => {
+                          const { separatorMode: _removedSep, ...rest } = parameters;
+                          onParametersChange({ ...rest, isolateMode: 'single' });
+                        }}
                       >
                         1 Stem
                       </button>
@@ -2111,11 +2069,11 @@ export const Deck: React.FC<DeckProps> = ({
                   </div>
                 )}
 
-                {task !== 'extract' && !isVoiceSwap && qualityTiers.length > 0 && (
+                {((task !== 'extract' && !isVoiceSwap) || isGenerativeExtract) && visibleQualityTiers.length > 0 && (
                   <div className="deck-param-row">
                     <span className="deck-param-lbl">QUALITY</span>
                     <div className="deck-seg-group">
-                      {qualityTiers.map((q) => {
+                      {visibleQualityTiers.map((q) => {
                         const tierCredits = options?.tiers?.[q.id]?.credits;
                         return (
                           <Tooltip
@@ -2125,7 +2083,7 @@ export const Deck: React.FC<DeckProps> = ({
                           >
                             <button
                               type="button"
-                              className={`deck-seg-pill ${qualityTier === q.id ? 'on-cyan' : ''}`}
+                              className={`deck-seg-pill ${activeQualityTier === q.id ? 'on-cyan' : ''}`}
                               onClick={() => handleSelectQualityTier(q.id)}
                             >
                               <span>{q.label}</span>
@@ -2140,51 +2098,33 @@ export const Deck: React.FC<DeckProps> = ({
                   </div>
                 )}
 
-                {task === 'extract' && !isIsolate6Stem && separatorModes.length > 0 && (
-                  <>
-                    <div className="deck-param-row is-sep-row">
-                      <span className="deck-param-lbl">SEPARATOR</span>
-                      <div className="deck-seg-group is-wrap">
-                        {separatorModes.map((sep) => (
-                          <Tooltip key={sep.id} title={sep.label} description={sep.desc}>
-                            <button
-                              type="button"
-                              className={`deck-seg-pill ${separatorMode === sep.id ? 'on-cyan' : ''}`}
-                              onClick={() => handleSelectSeparator(sep)}
-                            >
-                              {sep.label}
-                            </button>
-                          </Tooltip>
-                        ))}
-                      </div>
+                {task === 'extract' && !isIsolate6Stem && !isGenerativeExtract && (
+                  <div className="deck-param-row">
+                    <span className="deck-param-lbl">PASSES</span>
+                    <div className="deck-seg-group">
+                      {([
+                        { count: 1, hint: 'Fast' },
+                        { count: 2, hint: 'Clean' },
+                        { count: 3, hint: 'Ultra' },
+                      ] as const).map(({ count, hint }) => (
+                        <button
+                          key={count}
+                          type="button"
+                          className={`deck-seg-pill ${mimoPasses === count ? 'on-cyan' : ''}`}
+                          aria-pressed={mimoPasses === count}
+                          onClick={() => onParametersChange({ ...parameters, mimoPasses: count })}
+                        >
+                          {count} {hint}
+                        </button>
+                      ))}
                     </div>
-                    <div className="deck-param-row">
-                      <span className="deck-param-lbl">PASSES</span>
-                      <div className="deck-seg-group">
-                        {([
-                          { count: 1, hint: 'Fast' },
-                          { count: 2, hint: 'Clean' },
-                          { count: 3, hint: 'Ultra' },
-                        ] as const).map(({ count, hint }) => (
-                          <button
-                            key={count}
-                            type="button"
-                            className={`deck-seg-pill ${mimoPasses === count ? 'on-cyan' : ''}`}
-                            aria-pressed={mimoPasses === count}
-                            onClick={() => onParametersChange({ ...parameters, mimoPasses: count })}
-                          >
-                            {count} {hint}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </>
+                  </div>
                 )}
 
-                {task !== 'extract' && !isVoiceSwap && (
+                {((task !== 'extract' && !isVoiceSwap) || isGenerativeExtract) && (
                   <div className="deck-param-row">
                     <span className="deck-param-lbl">
-                      <span className="deck-lbl-full">TAKES / CTX</span>
+                      <span className="deck-lbl-full">{isGenerativeExtract ? 'TAKES' : 'TAKES / CTX'}</span>
                       <span className="deck-lbl-short">TAKES</span>
                     </span>
                     <div className="deck-seg-group">
@@ -2464,7 +2404,7 @@ export const Deck: React.FC<DeckProps> = ({
             {/* Pinned Bottom Action Bar: Desktop [1× Balanced] [↑ EDIT] | Mobile [↩] [♪ LYRICS] [↑ EDIT · N CR] */}
             <div className="deck-create-footer">
               <div className="deck-footer-meta deck-desktop-only">
-                {task !== 'extract' && !isVoiceSwap ? (
+                {(task !== 'extract' && !isVoiceSwap) || isGenerativeExtract ? (
                   <button
                     type="button"
                     className="deck-seed-pill"
@@ -2472,7 +2412,7 @@ export const Deck: React.FC<DeckProps> = ({
                     onClick={() => setIsParamModalOpen(true)}
                   >
                     <span>
-                      {takesCount}× {qualityTier.charAt(0).toUpperCase() + qualityTier.slice(1)}
+                      {takesCount}× {activeQualityTier.charAt(0).toUpperCase() + activeQualityTier.slice(1)}
                     </span>
                     {seedValue && <span className="deck-seed-tag"> · #{seedValue}</span>}
                   </button>
@@ -2573,7 +2513,11 @@ export const Deck: React.FC<DeckProps> = ({
 
         {activeRightTab === 'assistant' && (
           <div className="deck-assistant-pane" role="tabpanel" aria-label="Mix Assistant">
-            <Assistant branchId={activeBranch} onStatusChange={setAssistantStatus} />
+            <Assistant
+              branchId={activeBranch}
+              onStatusChange={setAssistantStatus}
+              onPrepareEdit={onPrepareEdit}
+            />
           </div>
         )}
       </div>
