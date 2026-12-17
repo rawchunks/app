@@ -140,8 +140,8 @@ export const DisclaimerBody: React.FC<DisclaimerBodyProps> = ({
     <div className="dialog-body">
       <p className="dialog-description">
         {readOnly
-          ? 'Generation pass-through terms signed and recorded on RawChunks.'
-          : 'Review and sign the generation pass-through terms before you create, edit, or publish on RawChunks.'}
+          ? 'Generation pass-through terms signed and recorded on Rawchunks.'
+          : 'Review and sign the generation pass-through terms before you create, edit, or publish on Rawchunks.'}
       </p>
 
       <div className="terms">
@@ -170,7 +170,7 @@ export const DisclaimerBody: React.FC<DisclaimerBodyProps> = ({
               onCheckedChange={(checked: boolean) => setRelayAgreed(Boolean(checked))}
             />
             <span>
-              I understand RawChunks is a <strong>technical relay</strong> to independent generation providers and I agree to the pass-through terms and liability waiver.
+              I understand Rawchunks is a <strong>technical relay</strong> to independent generation providers and I agree to the pass-through terms and liability waiver.
             </span>
           </label>
 
@@ -180,7 +180,7 @@ export const DisclaimerBody: React.FC<DisclaimerBodyProps> = ({
               onCheckedChange={(checked: boolean) => setTermsAgreed(Boolean(checked))}
             />
             <span>
-              I have read and agree to the RawChunks terms of service and privacy policy.
+              I have read and agree to the Rawchunks terms of service and privacy policy.
             </span>
           </label>
         </div>
