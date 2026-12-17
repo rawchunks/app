@@ -1725,22 +1725,6 @@ function resolveOpAccent(op: StagedOp, tracks: readonly DAWTrack[]): string {
 }
 
 function createAssistantDevice(kind: AssistantDeviceKind, preset?: string): Device {
-  if (kind === 'clipper') {
-    const base = createDefaultDevice('limiter', preset);
-    return {
-      ...base,
-      name: 'Punch+Clip',
-      params: {
-        ...base.params,
-        ceilingDb: -0.8,
-        driveDb: 2.0,
-        clipKnee: 0.42,
-        liftDb: 1.5,
-        mix: 1.0,
-        deltaListen: false,
-      },
-    };
-  }
   return createDefaultDevice(kind as DeviceKind, preset);
 }
 
