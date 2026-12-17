@@ -957,11 +957,16 @@ export function normalizeExtractStemTarget(stemType: string | undefined): string
 export function resolveExtractSeparatorMode(
   parameters: Record<string, unknown>,
   editing?: Options['editing'],
-): string {
-  if (typeof parameters.separatorMode === 'string' && parameters.separatorMode.trim()) {
-    return parameters.separatorMode.trim();
+): Phase6SeparatorMode {
+  const raw = typeof parameters.separatorMode === 'string' ? parameters.separatorMode.trim().toLowerCase() : '';
+  if (raw === '6stem' || raw === 'drum_kit' || raw === 'dereverb' || raw === 'debleed') {
+    return raw;
   }
-  return editing?.separatorModes?.[0]?.id ?? 'pro-vocals';
+  const first = editing?.separatorModes?.[0]?.id?.trim().toLowerCase();
+  if (first === '6stem' || first === 'drum_kit' || first === 'dereverb' || first === 'debleed') {
+    return first;
+  }
+  return '6stem';
 }
 
 export function resolveJobModelQuality(
@@ -972,6 +977,7 @@ export function resolveJobModelQuality(
 ): string | undefined {
   const tier = typeof qualityTierRaw === 'string' ? qualityTierRaw.trim().toLowerCase() : '';
   const supportsFastModes = task === 'edit' || task === 'extend' || task === 'remix';
+  const supportsMasterMode = supportsFastModes || task === 'extract';
   const tierMode =
     tier === 'fast'
       ? supportsFastModes
@@ -980,7 +986,7 @@ export function resolveJobModelQuality(
       : tier === 'balanced'
         ? 'base'
         : tier === 'master'
-          ? supportsFastModes
+          ? supportsMasterMode
             ? 'sft'
             : 'base'
           : undefined;
