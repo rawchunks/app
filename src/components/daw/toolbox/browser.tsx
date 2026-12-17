@@ -3,6 +3,7 @@ import { BookmarkPlus, ChevronLeft, ChevronRight, Play, Plus, Search, Square, Up
 import { dawEngine } from '@/lib/daw/engine';
 import { extractAcousticEmbedding } from '@/lib/daw/neural';
 import { useDawStore } from '@/lib/daw/store';
+import { addScopedDevice, updateScopedDeviceParams } from '@/lib/daw/store/scope';
 import type { DAWTrack, DeviceKind } from '@/lib/daw/types';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ensureMasterChainDevices } from './chain';
@@ -140,8 +141,6 @@ export interface BrowserProps {
 
 export const Browser: React.FC<BrowserProps> = ({ mode, track, compact = false, onApplied }) => {
   const tracks = useDawStore((s) => s.tracks);
-  const addTrackDevice = useDawStore((s) => s.addTrackDevice);
-  const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
   const addClip = useDawStore((s) => s.addClip);
   const pushHistory = useDawStore((s) => s.pushHistory);
 
@@ -228,26 +227,25 @@ export const Browser: React.FC<BrowserProps> = ({ mode, track, compact = false, 
             ? d.kind === 'wclap' && d.pluginId === spec.pluginId
             : d.kind === spec.kind,
         );
-        const patch = {
+        const metaPatch = {
           ...(spec.name ? { name: spec.name } : {}),
           ...(spec.pluginId ? { pluginId: spec.pluginId } : {}),
           ...(spec.stateBase64 !== undefined ? { stateBase64: spec.stateBase64 } : {}),
           ...(spec.enabled !== undefined ? { enabled: spec.enabled } : {}),
           ...(spec.bypassed !== undefined ? { bypassed: spec.bypassed } : {}),
-          params: { ...spec.params },
         };
         if (existing) {
-          updateTrackDevice(track.id, existing.id, patch);
+          updateScopedDeviceParams(track.id, existing.id, { ...spec.params }, metaPatch);
         } else {
-          const added = addTrackDevice(track.id, spec.kind, preset.name);
+          const added = addScopedDevice(track.id, spec.kind, preset.name);
           if (added) {
-            updateTrackDevice(track.id, added.id, patch);
+            updateScopedDeviceParams(track.id, added.id, { ...spec.params }, metaPatch);
           }
         }
       }
       onApplied?.();
     },
-    [addTrackDevice, onApplied, pushHistory, track.id, updateTrackDevice],
+    [onApplied, pushHistory, track.id],
   );
 
   const handleSaveCurrentPreset = useCallback(() => {
