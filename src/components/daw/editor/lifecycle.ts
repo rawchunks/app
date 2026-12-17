@@ -1034,22 +1034,6 @@ export function useShortcuts(options: ShortcutsOptions) {
       const opts = optionsRef.current;
       const st = useDawStore.getState();
 
-      // Cmd/Ctrl+K: Toggle centered Command Palette
-      if (
-        !e.defaultPrevented &&
-        !e.isComposing &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        (e.key.toLowerCase() === 'k' || e.code === 'KeyK')
-      ) {
-        if (opts.onTogglePalette) {
-          e.preventDefault();
-          opts.onTogglePalette();
-          return;
-        }
-      }
-
       dispatchDawShortcut(e, {
         onUndo: opts.onUndo,
         onRedo: opts.onRedo,
@@ -1223,6 +1207,7 @@ export function useShortcuts(options: ShortcutsOptions) {
           return exited;
         },
         onToggleHelp: opts.onToggleHelp,
+        onTogglePalette: opts.onTogglePalette,
         hasSelection: () => {
           const sel = useDawStore.getState().selection;
           return Boolean(sel && sel.end > sel.start + 0.01);
