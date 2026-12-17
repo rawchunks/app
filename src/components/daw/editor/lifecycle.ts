@@ -644,8 +644,7 @@ export function useHydrate({
           score.timeSignature[0] >= 2 &&
           score.timeSignature[1] >= 2
         ) {
-          useDawStore.setState({ timeSignature: score.timeSignature });
-          dawEngine.setTimeSignature(score.timeSignature[0], score.timeSignature[1]);
+          useDawStore.getState().setTimeSignature(score.timeSignature);
         }
         if (score.bpm > 0 && st.bpmSource === 'unknown') {
           st.setBpm(score.bpm, 'song');
