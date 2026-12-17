@@ -383,3 +383,38 @@ export function writeWorkspaceView(
     sessionStorage.setItem(key, JSON.stringify({ ...existing, ...patch }));
   } catch { }
 }
+
+export function readDashboardView(accountKey?: string | null): Partial<DashboardView> | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  const key = viewStorageKey(DASHBOARD_VIEW_PREFIX, accountKey);
+  if (!key) return null;
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DashboardView> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      ...(typeof parsed.network === 'string' && parsed.network ? { network: parsed.network } : {}),
+      ...(typeof parsed.sort === 'string' && parsed.sort ? { sort: parsed.sort } : {}),
+      ...(typeof parsed.search === 'string' ? { search: parsed.search } : {}),
+      ...(typeof parsed.selectedSongId === 'string' || parsed.selectedSongId === null
+        ? { selectedSongId: parsed.selectedSongId }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeDashboardView(
+  accountKey: string | null | undefined,
+  patch: Partial<DashboardView>,
+): void {
+  if (typeof sessionStorage === 'undefined') return;
+  const key = viewStorageKey(DASHBOARD_VIEW_PREFIX, accountKey);
+  if (!key) return;
+  try {
+    const existing = readDashboardView(accountKey) ?? {};
+    sessionStorage.setItem(key, JSON.stringify({ ...existing, ...patch }));
+  } catch { }
+}
