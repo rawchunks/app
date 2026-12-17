@@ -136,7 +136,7 @@ export const Commit: React.FC<Props> = ({
             CANCEL
           </Button>
           <Button size="sm" variant="primary" onClick={() => void handleSave()} disabled={saving}>
-            {saving ? 'SAVING…' : `SAVE (${shortcutLabel('S')})`}
+            {saving ? 'SAVING…' : `SAVE (${shortcutLabel('Enter')})`}
           </Button>
         </div>
       </div>
