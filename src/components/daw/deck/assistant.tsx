@@ -2678,6 +2678,38 @@ function buildPhaseNullSnapshots(
       candidateBTracks.push(createMaterializedGroupBusTrack(groupId));
     }
   }
+  const nextAuxBuses: Record<number, string> = { ...(state.auxBuses ?? {}) };
+  for (const aux of computed.auxUpdates) {
+    if (aux.auxIdx >= 2 && !nextAuxBuses[aux.auxIdx]) {
+      const auxTrackId = `aux-${aux.auxIdx + 1}`;
+      nextAuxBuses[aux.auxIdx] = auxTrackId;
+      if (!candidateBTracks.some((t) => t.id === auxTrackId)) {
+        candidateBTracks.push({
+          id: auxTrackId,
+          name: `Aux ${aux.auxIdx + 1}`,
+          type: 'aux',
+          kind: 'bus',
+          color: 'var(--accent)',
+          volume: aux.returnGainDb !== undefined ? dbToLinear(aux.returnGainDb) : 1.0,
+          pan: 0,
+          muted: false,
+          solo: false,
+          mixer: {
+            volume: aux.returnGainDb !== undefined ? dbToLinear(aux.returnGainDb) : 1.0,
+            pan: 0,
+            muted: false,
+            solo: false,
+          },
+          fx: structuredClone(DEFAULT_FX),
+          devices: [],
+          bus: { ...createDefaultBus(), outBus: 'master', soloSafe: aux.soloSafe ?? true },
+          spatial: createDefaultSpatial(),
+          clips: [],
+          mounted: true,
+        });
+      }
+    }
+  }
   const nextTracks: DAWTrack[] = candidateBTracks.map((t) => {
     const nextDev = computed.trackDevices.get(t.id);
     const nextBus = computed.trackBuses.get(t.id);
@@ -2701,6 +2733,34 @@ function buildPhaseNullSnapshots(
     };
   });
 
+  const nextAuxReturns: AuxReturns = structuredClone(state.auxReturns);
+  for (const aux of computed.auxUpdates) {
+    if (aux.returnId === 'a' || aux.returnId === 'b') {
+      const ch = nextAuxReturns[aux.returnId];
+      if (aux.returnGainDb !== undefined) ch.gainDb = aux.returnGainDb;
+      if (aux.soloSafe !== undefined) ch.soloSafe = aux.soloSafe;
+    }
+  }
+
+  const nextVcaGroups: VcaStrip[] = structuredClone(state.vcaGroups ?? []);
+  for (const vca of computed.vcaUpdates) {
+    const existing = nextVcaGroups.find((g) => g.index === vca.vcaIdx);
+    if (existing) {
+      if (vca.name !== undefined) existing.name = vca.name;
+      if (vca.gain !== undefined) existing.gain = vca.gain;
+      if (vca.muted !== undefined) existing.muted = vca.muted;
+      if (vca.solo !== undefined) existing.solo = vca.solo;
+    } else {
+      nextVcaGroups.push({
+        index: vca.vcaIdx,
+        name: vca.name || `VCA ${vca.vcaIdx + 1}`,
+        gain: vca.gain ?? 1,
+        muted: vca.muted ?? false,
+        solo: vca.solo ?? false,
+      });
+    }
+  }
+
   const mergedLanes: AutomationLane[] = [
     ...state.automationLanes.filter(
       (existing) =>
@@ -2710,6 +2770,12 @@ function buildPhaseNullSnapshots(
     ),
     ...computed.automationLanes,
   ];
+
+  const nextMeterMap = computed.meterNodes.length > 0 ? computed.meterNodes : state.meterMap;
+  const nextTimeSignature: [number, number] =
+    computed.meterNodes.length > 0
+      ? [computed.meterNodes[0].num, computed.meterNodes[0].den]
+      : state.timeSignature;
 
   return {
     stateA: {
@@ -2721,16 +2787,28 @@ function buildPhaseNullSnapshots(
       tracks: baseTracks,
       automationLanes: state.automationLanes,
       auxReturns: state.auxReturns,
+      auxBuses: state.auxBuses,
+      vcaGroups: state.vcaGroups,
+      tempoMap: state.tempoMap,
+      meterMap: state.meterMap,
+      dimSolo: state.dimSolo,
+      monoMaster: state.monoMaster,
     },
     stateB: {
       songId: state.songId,
       songTitle: state.songTitle,
-      bpm: state.bpm,
-      timeSignature: state.timeSignature,
+      bpm: computed.primaryBpm ?? state.bpm,
+      timeSignature: nextTimeSignature,
       duration: state.duration,
       tracks: nextTracks,
       automationLanes: mergedLanes,
-      auxReturns: state.auxReturns,
+      auxReturns: nextAuxReturns,
+      auxBuses: nextAuxBuses,
+      vcaGroups: nextVcaGroups,
+      tempoMap: computed.tempoNodes.length > 0 ? computed.tempoNodes : state.tempoMap,
+      meterMap: nextMeterMap,
+      dimSolo: state.dimSolo,
+      monoMaster: state.monoMaster,
     },
   };
 }
