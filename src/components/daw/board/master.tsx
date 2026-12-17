@@ -20,10 +20,11 @@ import { dawEngine } from '@/lib/daw/engine';
 import { automationValueToNorm, dspHost, volumeToAutomationNorm } from '@/lib/daw/host';
 import { formatTimecode, secondsPerBar } from '@/lib/daw/snap';
 import { useDawStore } from '@/lib/daw/store';
+import { applyScopedTrackParam } from '@/lib/daw/store/scope';
+import { getActiveSectionSelection, readScopedTrackMixer } from '@/lib/daw/window';
 import type { MasterSegment } from '@/lib/daw/takes';
 import {
   VOLUME_BOUNDS,
-  findSectionEditForRegion,
   type AutomationLane,
   type DAWClip,
   type DAWTrack,
@@ -171,7 +172,7 @@ export const MasterStage: React.FC<MasterStageProps> = ({
   const bpm = useDawStore((s) => s.bpm);
   const timeSignature = useDawStore((s) => s.timeSignature);
   const selection = useDawStore((s) => s.selection);
-  const sectionEdits = useDawStore((s) => s.sectionEdits);
+  const automationLanes = useDawStore((s) => s.automationLanes);
   const pendingTake = useDawStore((s) => s.pendingTake);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const monoMaster = useDawStore((s) => s.monoMaster);
@@ -179,7 +180,6 @@ export const MasterStage: React.FC<MasterStageProps> = ({
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
-  const updateSectionMixer = useDawStore((s) => s.updateSectionMixer);
   const selectMasterVersion = useDawStore((s) => s.selectMasterVersion);
   const resetMasterEdits = useDawStore((s) => s.resetMasterEdits);
   const revertToOriginalMaster = useDawStore((s) => s.revertToOriginalMaster);
@@ -230,14 +230,15 @@ export const MasterStage: React.FC<MasterStageProps> = ({
   } | null>(null);
   const latchValueRef = useRef<{ param: string; norm: number } | null>(null);
 
-  const isSectionVol = Boolean(selection && isSingleTrack);
-  const activeSectionEdit = isSectionVol ? findSectionEditForRegion(sectionEdits, selection) : null;
-  const storedVolVal = isSectionVol
-    ? (activeSectionEdit?.volume ?? VOLUME_BOUNDS.default)
-    : (masterTrack?.volume ?? VOLUME_BOUNDS.default);
-  const storedPanVal = masterTrack?.pan ?? 0;
-  const volVal = !isSectionVol && isAutoExpanded && passMode !== null && passVol !== null ? passVol : storedVolVal;
-  const panVal = isAutoExpanded && passMode !== null && passPan !== null ? passPan : storedPanVal;
+  const activeSectionWin = getActiveSectionSelection(selection, duration);
+  const scopedMasterMixer = useMemo(
+    () => readScopedTrackMixer(masterTrack, automationLanes, selection, duration),
+    [masterTrack, automationLanes, selection, duration],
+  );
+  const storedVolVal = scopedMasterMixer.volume;
+  const storedPanVal = scopedMasterMixer.pan;
+  const volVal = !activeSectionWin && isAutoExpanded && passMode !== null && passVol !== null ? passVol : storedVolVal;
+  const panVal = !activeSectionWin && isAutoExpanded && passMode !== null && passPan !== null ? passPan : storedPanVal;
   const bus = masterTrack?.bus;
   const isMono = Boolean(bus?.mono || monoMaster);
   const isInverted = Boolean(bus?.polarity);
@@ -428,10 +429,6 @@ export const MasterStage: React.FC<MasterStageProps> = ({
   };
 
   const handleMasterVolumeChange = (next: number) => {
-    if (isSectionVol) {
-      updateSectionMixer({ volume: next });
-      return;
-    }
     if (isAutoExpanded && passMode === 'preview') {
       setPassVol(next);
       dawEngine.updateTrackMixer('master', { volume: next });
@@ -449,6 +446,10 @@ export const MasterStage: React.FC<MasterStageProps> = ({
       const deltaDb = 20 * Math.log10(cur / base);
       const nextTrim = Math.max(-24, Math.min(24, Number((baseTrim + deltaDb).toFixed(1))));
       trimAutomationLane('master', activeAutoParam || 'volume', nextTrim);
+      return;
+    }
+    if ((!isAutoExpanded || autoMode === 'read') && activeSectionWin) {
+      applyScopedTrackParam('master', 'volume', next);
       return;
     }
 
@@ -484,6 +485,11 @@ export const MasterStage: React.FC<MasterStageProps> = ({
       const delta = (nextPan - baseRaw) * 12;
       const nextTrim = Math.max(-24, Math.min(24, Number((baseTrim + delta).toFixed(1))));
       trimAutomationLane('master', activeAutoParam || 'pan', nextTrim);
+      return;
+    }
+
+    if ((!isAutoExpanded || autoMode === 'read') && activeSectionWin) {
+      applyScopedTrackParam('master', 'pan', nextPan);
       return;
     }
 
@@ -845,13 +851,13 @@ export const MasterStage: React.FC<MasterStageProps> = ({
                           <div className="c1-slider-thumb" style={{ left: `${volPct}%` }} />
                         </div>
                         <Tooltip
-                          title={isSectionVol ? 'Section Volume' : 'Master Volume'}
+                          title={activeSectionWin ? 'Section Volume' : 'Master Volume'}
                           description={`${dbLabel} · Double-click to reset to 0 dB`}
                         >
                           <input
                             type="range"
                             name="master-volume"
-                            aria-label={isSectionVol ? 'Master Section Volume' : 'Master Volume'}
+                            aria-label={activeSectionWin ? 'Master Section Volume' : 'Master Volume'}
                             className="c1-range-input"
                             min={0}
                             max={1}
@@ -1384,7 +1390,7 @@ export const MasterStage: React.FC<MasterStageProps> = ({
           />
 
           {/* Zoom-synced Take Dents, Drag Bars & Extracted Selector Box (hidden during Spectral & Automation so +0.0dB badges & 16k/20k axis are never occluded) */}
-          {isMasterFocused && !isAutoExpanded && (
+          {!isAutoExpanded && (
             <>
               <div className="c1-zoom-overlay-layer" style={zoomOverlayStyle}>
                 {spectralMode === 'wave' && (
@@ -1395,34 +1401,38 @@ export const MasterStage: React.FC<MasterStageProps> = ({
                     totalDuration={totalDuration}
                     drag={drag}
                     activeExtractedTakeId={activeExtractedTake?.id ?? null}
-                    isMasterFocused
+                    isMasterFocused={isMasterFocused}
                     onFocusDent={onFocusDent}
                   />
                 )}
-                <ClipDragBars
-                  clips={liveMasterClips}
-                  duration={duration}
-                  totalDuration={totalDuration}
-                  zoomFactor={laneViewport.zoomFactor}
-                  clipDrag={clipDrag}
-                  onClipDragChange={onClipDragChange}
-                />
+                {isMasterFocused && (
+                  <ClipDragBars
+                    clips={liveMasterClips}
+                    duration={duration}
+                    totalDuration={totalDuration}
+                    zoomFactor={laneViewport.zoomFactor}
+                    clipDrag={clipDrag}
+                    onClipDragChange={onClipDragChange}
+                  />
+                )}
               </div>
-              <ExtractedSelector
-                part="box"
-                activeExtractedTake={activeExtractedTake}
-                allExtractedTakes={allExtractedTakes}
-                overlays={overlays}
-                totalDuration={totalDuration}
-                laneWidth={effectiveLaneWidth}
-                laneViewport={laneViewport}
-                drag={drag}
-                onDragChange={onDragChange}
-                isMasterPlaying={isMasterPlaying}
-                selectionMatchesTake={selectionMatchesTake}
-                onSelectMaster={() => onSelectTrack?.('master')}
-                onSelectActiveExtracted={onSelectActiveExtracted}
-              />
+              {isMasterFocused && (
+                <ExtractedSelector
+                  part="box"
+                  activeExtractedTake={activeExtractedTake}
+                  allExtractedTakes={allExtractedTakes}
+                  overlays={overlays}
+                  totalDuration={totalDuration}
+                  laneWidth={effectiveLaneWidth}
+                  laneViewport={laneViewport}
+                  drag={drag}
+                  onDragChange={onDragChange}
+                  isMasterPlaying={isMasterPlaying}
+                  selectionMatchesTake={selectionMatchesTake}
+                  onSelectMaster={() => onSelectTrack?.('master')}
+                  onSelectActiveExtracted={onSelectActiveExtracted}
+                />
+              )}
             </>
           )}
         </div>
