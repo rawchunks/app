@@ -2500,20 +2500,36 @@ export function restorePreviewAudioSnapshot(snap: PreviewSnapshot): void {
     }
   }
   dawEngine.setTempoMap(snap.tempoMap);
+  if (snap.meterMap && snap.meterMap.length > 0) {
+    dawEngine.setMeterMap(snap.meterMap);
+  }
   dawEngine.setBpm(snap.bpm);
   const existingVcaIndices = new Set(snap.vcaGroups.map((g) => g.index));
   for (const idx of snap.touchedVcaIndices) {
     if (!existingVcaIndices.has(idx)) {
       dawEngine.setVcaGain(idx, 1);
       dawEngine.setVcaMute(idx, false);
+      dawEngine.setVcaSolo(idx, false);
     }
   }
   dawEngine.syncVcaGroups(snap.vcaGroups);
   dawEngine.syncAuxReturns(snap.auxReturns);
   dawEngine.syncAuxBuses(snap.auxBuses);
   dawEngine.setMonitorState(snap.controlRoom);
+  if (snap.controlRoom.calBands) {
+    for (const band of expandCalBandsForMonitor(snap.controlRoom.calBands)) {
+      dawEngine.setMonitorCalBand(band.band, band.freq, band.gainDb, band.q);
+    }
+  }
   dawEngine.setMonitorMute(Boolean(snap.controlRoom.muted));
   dawEngine.setMonitorTalkbackDim(Boolean(snap.controlRoom.talkbackDim));
+  if (snap.hasWclapUpdates) {
+    const liveTracks = useDawStore.getState().tracks.map((t) => {
+      const ts = snap.tracks.get(t.id);
+      return ts ? { ...t, devices: ts.devices } : t;
+    });
+    void wclapHost.hydrateTracks(liveTracks, snap.auxReturns, snap.auxBuses);
+  }
 }
 
 export function applyStagedOpsToStore(
@@ -2550,7 +2566,27 @@ export function applyStagedOpsToStore(
   }
   if (computed.matchTargetLufs !== null) {
     store.setMatchTargetLufs(computed.matchTargetLufs);
-    void dawEngine.matchLufs(computed.matchTargetLufs);
+    if (!computed.matchHasExplicitMakeup) {
+      void dawEngine.matchLufs(computed.matchTargetLufs).then((res) => {
+        if (!res || !Number.isFinite(res.gainDb)) return;
+        const latest = useDawStore.getState();
+        const master = latest.tracks.find((t) => t.id === 'master');
+        if (!master) return;
+        const chain = ensureMasterChainDevices(structuredClone(master.devices ?? []));
+        const curDrive = Number(chain.limiter.params?.driveDb ?? 0);
+        const curTrim = Number(master.bus?.trimDb ?? 0);
+        const { driveDb, trimDb } = applyStaticLufsGainDelta(curDrive, curTrim, res.gainDb);
+        chain.limiter.params = {
+          ...chain.limiter.params,
+          targetLufs: 0,
+          driveDb,
+        };
+        latest.setTrackDevices('master', chain.devices);
+        if (Math.abs(trimDb - curTrim) > 1e-6) {
+          latest.updateTrackBus('master', { ...(master.bus ?? DEFAULT_BUS), trimDb });
+        }
+      });
+    }
   }
   if (computed.tempoNodes.length > 0) {
     store.setTempoMap(computed.tempoNodes);
@@ -2558,20 +2594,29 @@ export function applyStagedOpsToStore(
       store.setBpm(computed.primaryBpm, 'user');
     }
   }
+  if (computed.meterNodes.length > 0) {
+    store.setMeterMap(computed.meterNodes);
+  }
   if (computed.vcaUpdates.length > 0) {
     const mergedVcaGroups: VcaStrip[] = structuredClone(useDawStore.getState().vcaGroups ?? []);
     for (const vca of computed.vcaUpdates) {
       const existing = mergedVcaGroups.find((g) => g.index === vca.vcaIdx);
       if (existing) {
+        if (vca.name !== undefined) existing.name = vca.name;
         if (vca.gain !== undefined) existing.gain = vca.gain;
         if (vca.muted !== undefined) existing.muted = vca.muted;
+        if (vca.solo !== undefined) existing.solo = vca.solo;
       } else {
         mergedVcaGroups.push({
           index: vca.vcaIdx,
-          name: `VCA ${vca.vcaIdx + 1}`,
+          name: vca.name || `VCA ${vca.vcaIdx + 1}`,
           gain: vca.gain ?? 1,
           muted: vca.muted ?? false,
+          solo: vca.solo ?? false,
         });
+      }
+      for (const removedId of vca.removedTrackIds ?? []) {
+        dawEngine.setTrackVca(removedId, null);
       }
       for (const memberId of vca.memberTrackIds ?? []) {
         dawEngine.setTrackVca(memberId, vca.vcaIdx);
@@ -2580,12 +2625,18 @@ export function applyStagedOpsToStore(
     store.setVcaGroups(mergedVcaGroups);
   }
   for (const aux of computed.auxUpdates) {
-    if (aux.sendLevel !== undefined) {
-      dawEngine.setTrackSend(aux.trackId, {
-        auxIdx: aux.auxIdx,
-        gain: aux.sendLevel,
-        tap: aux.preFader ? 'pre-fader' : 'post-fader',
-      });
+    if (aux.sendLevel !== undefined || aux.preFader !== undefined) {
+      const updatedBus = computed.trackBuses.get(aux.trackId);
+      const slot = updatedBus?.sends?.find((s) => s.auxIdx === aux.auxIdx);
+      if (slot) {
+        dawEngine.setTrackSend(aux.trackId, slot);
+      } else if (aux.sendLevel !== undefined) {
+        dawEngine.setTrackSend(aux.trackId, {
+          auxIdx: aux.auxIdx,
+          gain: aux.sendLevel,
+          tap: aux.preFader ? 'pre-fader' : 'post-fader',
+        });
+      }
     }
     if (aux.soloSafe !== undefined) {
       dawEngine.setTrackSoloSafe(aux.trackId, aux.soloSafe);
@@ -2607,8 +2658,6 @@ export function applyStagedOpsToStore(
   }
   if (computed.controlRoom) {
     store.setControlRoom(computed.controlRoom);
-    if (computed.dimSolo !== null) store.setDimSolo(computed.dimSolo);
-    if (computed.monoMaster !== null) store.setMonoMaster(computed.monoMaster);
   }
   if (computed.hasWclapUpdates) {
     const updated = useDawStore.getState();
