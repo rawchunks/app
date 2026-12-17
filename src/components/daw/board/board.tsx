@@ -308,6 +308,17 @@ export const Board: React.FC<BoardProps> = ({
     [takesByCategory],
   );
 
+  const prevExtractedIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const prev = prevExtractedIdsRef.current;
+    const newlyAdded = allExtractedTakes.filter((tk) => !prev.has(tk.id));
+    prevExtractedIdsRef.current = new Set(allExtractedTakes.map((tk) => tk.id));
+    if (newlyAdded.length > 0) {
+      const latest = newlyAdded[newlyAdded.length - 1];
+      setActiveExtractedTakeId(latest.id);
+    }
+  }, [allExtractedTakes]);
+
   const selectionMatchesTake = useMemo(() => {
     if (!selection) return null;
     return (
@@ -317,7 +328,7 @@ export const Board: React.FC<BoardProps> = ({
         const range = interval(take, duration || 60);
         const start = clip ? clip.startTime : range.start;
         const end = clip ? clip.startTime + clip.duration : range.end;
-        return Math.abs(selection.start - start) < 0.05 && Math.abs(selection.end - end) < 0.05;
+        return Math.abs(selection.start - start) < 0.15 && Math.abs(selection.end - end) < 0.15;
       }) ?? null
     );
   }, [selection, allExtractedTakes, overlays, duration]);
@@ -938,7 +949,7 @@ export const Board: React.FC<BoardProps> = ({
 
   const isMasterPlaying =
     isPlaying && !playingTakeId && (selectedTrackId === 'master' || !tracks.some((t) => t.solo));
-  const hasMasterLocalEdits = isMasterLocallyModified({ tracks, sectionEdits, duration });
+  const hasMasterLocalEdits = isMasterLocallyModified({ tracks, sectionEdits, duration, automationLanes });
   const originalMasterTake = takes.find((t) => t.task === 'text2music');
   const activeMasterBaseTake = takes.find(
     (t) => isMasterTargetTake(t) && isBase(t, tracks, takes),
