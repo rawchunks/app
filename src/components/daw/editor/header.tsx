@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   ChevronDown,
   Circle,
-  Command,
   Download,
   GitBranch,
   History,
@@ -468,8 +467,7 @@ export const Header: React.FC<Props> = ({
   };
 
   const handleSelectMeter = (next: [number, number]) => {
-    useDawStore.setState({ timeSignature: next });
-    dawEngine.setTimeSignature(next[0], next[1]);
+    useDawStore.getState().setTimeSignature(next);
   };
 
   const handleSelectSnap = (opt: { id: string; enabled: boolean }) => {
@@ -975,8 +973,7 @@ export const Header: React.FC<Props> = ({
                 onClick={onOpenPalette}
                 aria-label="Open command palette"
               >
-                <Command size={11} aria-hidden="true" />
-                <span>K</span>
+                <span>{shortcutLabel('K')}</span>
               </button>
             </Tooltip>
           )}
@@ -1335,8 +1332,8 @@ export const Header: React.FC<Props> = ({
                   onOpenPalette();
                 }}
               >
-                <Command size={14} />
-                <span>Commands (⌘K)</span>
+                <Keyboard size={14} aria-hidden="true" />
+                <span>Commands ({shortcutLabel('K')})</span>
               </button>
             )}
             <button
