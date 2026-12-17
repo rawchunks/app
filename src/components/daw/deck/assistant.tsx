@@ -255,6 +255,8 @@ export interface PreviewSnapshot {
   existingLanes: AutomationLane[];
   bpm: number;
   tempoMap: TempoNode[];
+  meterMap: MeterNode[];
+  timeSignature: [number, number];
   vcaGroups: VcaStrip[];
   touchedVcaIndices: number[];
   dimSolo: boolean;
@@ -262,6 +264,7 @@ export interface PreviewSnapshot {
   auxReturns: AuxReturns;
   auxBuses: Record<number, string>;
   controlRoom: ControlRoomState;
+  hasWclapUpdates?: boolean;
 }
 
 export interface AuditIssuePill {
@@ -425,7 +428,6 @@ export const STOCK_DEVICES = new Set<string>([
   'modulator',
   'sculpt',
   'filter',
-  'clipper',
 ]);
 
 const CANONICAL_BAND_RANGES: readonly (readonly [number, number])[] = [
@@ -453,7 +455,6 @@ function isClipperDevice(d: Device): boolean {
 }
 
 function serializeDeviceKind(d: Device): AssistantDeviceKind {
-  if (isClipperDevice(d)) return 'clipper';
   return d.kind as AssistantDeviceKind;
 }
 
