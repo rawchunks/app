@@ -25,6 +25,28 @@ export interface UseCatalogOptions {
   onAlbumDeleted?: (album: Album) => void;
 }
 
+async function runBatched<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let cursor = 0;
+  const slots = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      try {
+        const value = await worker(items[idx]);
+        results[idx] = { status: 'fulfilled', value };
+      } catch (reason) {
+        results[idx] = { status: 'rejected', reason };
+      }
+    }
+  });
+  await Promise.all(slots);
+  return results;
+}
+
 export function useCatalog({
   activeAddress,
   albums,
@@ -38,6 +60,7 @@ export function useCatalog({
   const [assigningAlbumId, setAssigningAlbumId] = useState<string | null>(null);
   const [creatingAlbum, setCreatingAlbum] = useState(false);
   const [togglingAlbumId, setTogglingAlbumId] = useState<string | null>(null);
+  const [batchDeleting, setBatchDeleting] = useState(false);
   const downloadRef = useRef<{ link: HTMLAnchorElement; url: string } | null>(null);
 
   const albumsMap = useMemo(() => {
@@ -84,50 +107,125 @@ export function useCatalog({
     }
   }, [activeAddress, downloadingId]);
 
-  const removeTrack = useCallback(async (songId: string): Promise<boolean> => {
-    try {
-      await deleteSong(songId, activeAddress ?? undefined);
-      store.deleteSong(songId);
-      onSongDeleted?.(songId);
-      await invalidateAlbumRelatedCaches(queryClient);
-      toast.success('Song deleted');
-      return true;
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Could not delete the song');
-      return false;
-    }
-  }, [activeAddress, onSongDeleted, queryClient]);
+  const removeTracks = useCallback(
+    async (songIds: readonly string[]): Promise<{ deleted: string[]; failed: number }> => {
+      const unique = Array.from(new Set(songIds.filter(Boolean)));
+      if (unique.length === 0) return { deleted: [], failed: 0 };
+      setBatchDeleting(true);
+      try {
+        const results = await runBatched(unique, 4, async (songId) => {
+          await deleteSong(songId, activeAddress ?? undefined);
+          return songId;
+        });
+        const deleted: string[] = [];
+        let firstError: unknown = null;
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            deleted.push(r.value);
+            store.deleteSong(r.value);
+            onSongDeleted?.(r.value);
+          } else if (!firstError) {
+            firstError = r.reason;
+          }
+        }
+        const failed = unique.length - deleted.length;
+        if (deleted.length > 0) {
+          await invalidateAlbumRelatedCaches(queryClient);
+        }
+        if (deleted.length > 0 && failed === 0) {
+          toast.success(deleted.length === 1 ? 'Song deleted' : `Deleted ${deleted.length} songs`);
+        } else if (deleted.length > 0 && failed > 0) {
+          toast.warning(`Deleted ${deleted.length} songs; ${failed} could not be deleted`);
+        } else if (failed > 0) {
+          toast.error(
+            firstError instanceof Error ? firstError.message : 'Could not delete the song',
+          );
+        }
+        return { deleted, failed };
+      } finally {
+        setBatchDeleting(false);
+      }
+    },
+    [activeAddress, onSongDeleted, queryClient],
+  );
 
-  const toggleSongInAlbum = useCallback(
-    async (album: Album, song: Song): Promise<{ album_ids: string[]; album_title: string | null } | null> => {
-      if (!activeAddress || assigningAlbumId) return null;
+  const removeTrack = useCallback(
+    async (songId: string): Promise<boolean> => {
+      const { deleted } = await removeTracks([songId]);
+      return deleted.length > 0;
+    },
+    [removeTracks],
+  );
+
+  const toggleSongsInAlbum = useCallback(
+    async (
+      album: Album,
+      targetSongs: readonly Song[],
+    ): Promise<Map<string, { album_ids: string[]; album_title: string | null }>> => {
+      const updatedMap = new Map<string, { album_ids: string[]; album_title: string | null }>();
+      if (!activeAddress || assigningAlbumId || targetSongs.length === 0) return updatedMap;
       setAssigningAlbumId(album.id);
       try {
-        const currentIds = getSongAlbumIds(song, albums);
-        const alreadyIn = songInAlbum(song, album);
-        let nextIds: string[];
-        let nextTitle: string | null;
-        if (alreadyIn) {
-          await removeSongFromAlbumApi(album.id, song.id, activeAddress);
-          nextIds = currentIds.filter((id) => id !== album.id);
-          const nextPrimary = nextIds.map((id) => albumsMap.get(id)).find(Boolean) ?? null;
-          nextTitle = nextPrimary?.title ?? null;
-          toast.success(`Removed from "${album.title}"`);
-        } else {
-          await addSongToAlbumApi(album.id, song.id, activeAddress);
-          nextIds = currentIds.includes(album.id) ? currentIds : [...currentIds, album.id];
-          const nextPrimary = nextIds.map((id) => albumsMap.get(id)).find(Boolean) ?? album;
-          nextTitle = nextPrimary.title;
-          toast.success(`Added to "${album.title}"`);
+        const allIn = targetSongs.every((song) => songInAlbum(song, album));
+        const toProcess = allIn
+          ? targetSongs
+          : targetSongs.filter((song) => !songInAlbum(song, album));
+        const results = await runBatched(toProcess, 5, async (song) => {
+          if (allIn) {
+            await removeSongFromAlbumApi(album.id, song.id, activeAddress);
+          } else {
+            await addSongToAlbumApi(album.id, song.id, activeAddress);
+          }
+          return song;
+        });
+
+        let succeeded = 0;
+        let firstError: unknown = null;
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            succeeded++;
+            const song = r.value;
+            const currentIds = getSongAlbumIds(song, albums);
+            const nextIds = allIn
+              ? currentIds.filter((id) => id !== album.id)
+              : currentIds.includes(album.id)
+                ? currentIds
+                : [...currentIds, album.id];
+            const nextPrimary =
+              nextIds.map((id) => albumsMap.get(id)).find(Boolean) ?? (allIn ? null : album);
+            const updates = { album_ids: nextIds, album_title: nextPrimary?.title ?? null };
+            store.updateSong(song.id, updates);
+            onSongUpdated?.(song.id, updates);
+            updatedMap.set(song.id, updates);
+          } else if (!firstError) {
+            firstError = r.reason;
+          }
         }
-        const updates = { album_ids: nextIds, album_title: nextTitle };
-        store.updateSong(song.id, updates);
-        onSongUpdated?.(song.id, updates);
-        await invalidateAlbumRelatedCaches(queryClient);
-        return updates;
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : 'Could not update album');
-        return null;
+
+        const failed = toProcess.length - succeeded;
+        if (succeeded > 0) {
+          await invalidateAlbumRelatedCaches(queryClient);
+          if (targetSongs.length === 1) {
+            toast.success(
+              allIn ? `Removed from "${album.title}"` : `Added to "${album.title}"`,
+            );
+          } else if (failed === 0) {
+            toast.success(
+              allIn
+                ? `Removed ${succeeded} tracks from "${album.title}"`
+                : `Added ${succeeded} tracks to "${album.title}"`,
+            );
+          } else {
+            toast.warning(
+              allIn
+                ? `Removed ${succeeded} tracks from "${album.title}"; ${failed} failed`
+                : `Added ${succeeded} tracks to "${album.title}"; ${failed} failed`,
+            );
+          }
+        } else if (failed > 0) {
+          toast.error(firstError instanceof Error ? firstError.message : 'Could not update album');
+        }
+        return updatedMap;
       } finally {
         setAssigningAlbumId(null);
       }
@@ -135,8 +233,19 @@ export function useCatalog({
     [activeAddress, assigningAlbumId, albums, albumsMap, onSongUpdated, queryClient],
   );
 
-  const createAlbumAndAttach = useCallback(
-    async (title: string, songToAttach?: Song | null): Promise<Album | null> => {
+  const toggleSongInAlbum = useCallback(
+    async (
+      album: Album,
+      song: Song,
+    ): Promise<{ album_ids: string[]; album_title: string | null } | null> => {
+      const updated = await toggleSongsInAlbum(album, [song]);
+      return updated.get(song.id) ?? null;
+    },
+    [toggleSongsInAlbum],
+  );
+
+  const createAlbumAndAttachSongs = useCallback(
+    async (title: string, targetSongs: readonly Song[] = []): Promise<Album | null> => {
       const cleanTitle = title.trim();
       if (!activeAddress || !cleanTitle) return null;
       setCreatingAlbum(true);
@@ -145,16 +254,34 @@ export function useCatalog({
           { title: cleanTitle, creator: activeAddress, public: false },
           activeAddress,
         );
-        if (songToAttach) {
-          await addSongToAlbumApi(created.id, songToAttach.id, activeAddress);
-          const currentIds = getSongAlbumIds(songToAttach, albums);
-          const nextIds = currentIds.includes(created.id) ? currentIds : [...currentIds, created.id];
-          const updates = { album_ids: nextIds, album_title: created.title };
-          store.updateSong(songToAttach.id, updates);
-          onSongUpdated?.(songToAttach.id, updates);
+        let attached = 0;
+        if (targetSongs.length > 0) {
+          const results = await runBatched(targetSongs, 5, async (song) => {
+            await addSongToAlbumApi(created.id, song.id, activeAddress);
+            return song;
+          });
+          for (const r of results) {
+            if (r.status === 'fulfilled') {
+              attached++;
+              const song = r.value;
+              const currentIds = getSongAlbumIds(song, albums);
+              const nextIds = currentIds.includes(created.id)
+                ? currentIds
+                : [...currentIds, created.id];
+              const updates = { album_ids: nextIds, album_title: created.title };
+              store.updateSong(song.id, updates);
+              onSongUpdated?.(song.id, updates);
+            }
+          }
         }
         await invalidateAlbumRelatedCaches(queryClient);
-        toast.success(songToAttach ? `Added to "${created.title}"` : 'Created album');
+        toast.success(
+          attached > 1
+            ? `Added ${attached} tracks to "${created.title}"`
+            : attached === 1
+              ? `Added to "${created.title}"`
+              : 'Created album',
+        );
         return created;
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Could not create album');
@@ -164,6 +291,12 @@ export function useCatalog({
       }
     },
     [activeAddress, albums, onSongUpdated, queryClient],
+  );
+
+  const createAlbumAndAttach = useCallback(
+    async (title: string, songToAttach?: Song | null): Promise<Album | null> =>
+      createAlbumAndAttachSongs(title, songToAttach ? [songToAttach] : []),
+    [createAlbumAndAttachSongs],
   );
 
   const removeSongFromAlbum = useCallback(
@@ -246,10 +379,14 @@ export function useCatalog({
     assigningAlbumId,
     creatingAlbum,
     togglingAlbumId,
+    batchDeleting,
     downloadTrack,
     removeTrack,
+    removeTracks,
     toggleSongInAlbum,
+    toggleSongsInAlbum,
     createAlbumAndAttach,
+    createAlbumAndAttachSongs,
     removeSongFromAlbum,
     removeAlbum,
     toggleAlbumPublic,
