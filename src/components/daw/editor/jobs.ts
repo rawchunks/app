@@ -724,13 +724,30 @@ export function mountBatchTakesIntoLanes(
 
   const existingLanes = target.takeLanes ?? [];
   const nextLanes: TakeLane[] = [...existingLanes];
-  const existingClips = [...target.clips];
   const safeDur = Math.max(1, duration || state.duration || 60);
   const primaryRange = interval(returnedTakes[0], safeDur);
 
   // Preserve original clip as Lane 0 when converting a single-take track into take lanes
   if (nextLanes.length === 0 && target.originalUrl) {
+    const origLaneId = `orig-${target.id}`;
     const origClipId = target.clips[0]?.id ?? `clip-orig-${target.id}`;
+    const origSourceClips =
+      target.clips.length > 0
+        ? target.clips
+            .filter((c) => !c.takeLaneId)
+            .map((c) => ({ ...stripClipBuffer(c), takeLaneId: origLaneId, muted: false }))
+        : [
+            {
+              id: origClipId,
+              name: target.name || 'Original',
+              url: target.originalUrl,
+              startTime: 0,
+              offset: 0,
+              duration: safeDur,
+              takeLaneId: origLaneId,
+              muted: false,
+            },
+          ];
     const origCompRanges: Array<{ start: number; end: number }> = [];
     if (primaryRange.start > 0.01) {
       origCompRanges.push({ start: 0, end: primaryRange.start });
@@ -739,11 +756,12 @@ export function mountBatchTakesIntoLanes(
       origCompRanges.push({ start: primaryRange.end, end: safeDur });
     }
     nextLanes.push({
-      id: `orig-${target.id}`,
+      id: origLaneId,
       name: 'Original',
-      clipIds: [origClipId],
+      clipIds: origSourceClips.map((c) => c.id),
       compRanges: origCompRanges,
       sourceUrl: target.originalUrl,
+      sourceClips: origSourceClips,
     });
   }
 
@@ -757,7 +775,7 @@ export function mountBatchTakesIntoLanes(
       id: `clip-${tk.id}-${cIdx}`,
       name: `Take ${takeNum}`,
       takeLaneId: laneId,
-      muted: idx > 0,
+      muted: false,
     }));
     const range = interval(tk, safeDur);
     nextLanes.push({
@@ -768,27 +786,27 @@ export function mountBatchTakesIntoLanes(
       sourceUrl: tk.url,
       sourceClips: takeClips.map(({ buffer: _buf, ...rest }) => rest),
     });
-    for (const c of takeClips) {
-      if (!existingClips.some((ec) => ec.id === c.id)) {
-        existingClips.push(c);
-      }
-    }
   });
+
+  const nonLaneBase = nextLanes.some((l) => l.id === `orig-${target.id}`)
+    ? []
+    : target.clips.filter((c) => !c.takeLaneId);
+  const { clips: compClips, lanes: finalLanes } = buildCompClipsFromLanes(nextLanes, nonLaneBase, 0.015);
 
   useDawStore.setState((s) => ({
     tracks: s.tracks.map((t) =>
       t.id === targetTrackId
         ? {
             ...t,
-            clips: existingClips,
-            takeLanes: nextLanes,
+            clips: compClips,
+            takeLanes: finalLanes,
             takeLanesExpanded: true,
           }
         : t,
     ),
   }));
 
-  return nextLanes;
+  return finalLanes;
 }
 
 /**
