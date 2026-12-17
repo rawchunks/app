@@ -418,3 +418,19 @@ export function writeDashboardView(
     sessionStorage.setItem(key, JSON.stringify({ ...existing, ...patch }));
   } catch { }
 }
+
+export function clearViewState(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && (k.startsWith(WORKSPACE_VIEW_PREFIX) || k.startsWith(DASHBOARD_VIEW_PREFIX))) {
+        keys.push(k);
+      }
+    }
+    for (const k of keys) sessionStorage.removeItem(k);
+  } catch { }
+}
+
+onPurge(clearViewState);
