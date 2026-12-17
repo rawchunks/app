@@ -3,7 +3,6 @@ import { useQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import * as thirdwebReact from 'thirdweb/react';
 import { useActiveAccount, useAdminWallet } from 'thirdweb/react';
 import { readContract, type PreparedTransaction } from 'thirdweb';
-import type { Confirmation, Order } from '@/components/checkout/rail';
 import { toast } from 'sonner';
 import type { NetworkId, SolanaNetworkId } from '@compose-market/sdk/chains';
 import { useSelectedUserAddress } from './use-address';
@@ -26,7 +25,6 @@ import { buyLicense, getFactoryContract, requireEvmDeployment } from '../lib/evm
 import { activateSolanaAccount } from '../lib/svm/activate';
 import { fetchSolanaHasLicense, fetchSolanaSong, relaySolanaBuyLicense, requireSolanaDeployment } from '../lib/svm/programs';
 import { isSolanaBrowserAccount } from '../lib/svm/wallet';
-import { creditsApi } from '../lib/credits';
 import { api } from '../lib/api/client';
 import { fetchFromIpfs } from '../lib/api/ipfs';
 import { licenseSales } from '../lib/earnings';
@@ -356,7 +354,7 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
         // Best-effort copy persistence
       }
     }
-    toast.success('License purchased. You can remix this song from Profile.');
+    toast.success('License purchased. You can remix this song from Workspace.');
   };
 
   const buy = async () => {
@@ -376,85 +374,11 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
       } else {
         await queryClient.invalidateQueries({ queryKey: ['license', song.id] });
         assertCurrent();
-        toast.success('License purchased. You can remix this song from Profile.');
+        toast.success('License purchased. You can remix this song from Workspace.');
       }
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Could not buy the license'); }
     finally { setPending(false); }
   };
-
-  const createFiatOrder = async (idempotencyKey: string) => {
-    if (song.source || song.is_remix) throw new Error('Remixes cannot be licensed');
-    if (!account || !userAddress) throw new Error('Connect your wallet');
-    if (paymentNetwork !== song.network) throw new Error('Select the song network in your wallet');
-    if (!song.chain_song_id || !song.network) throw new Error('The license is unavailable');
-    const state = await query.refetch({ throwOnError: true });
-    assertCurrent();
-    if (!state.data) throw new Error('The license is unavailable');
-    if (state.data.owned) throw new Error('You already own a license for this song');
-    if (!state.data.available || state.data.remaining === 0n) throw new Error('No licenses are available');
-    const result = await creditsApi<
-      ({ operationId: string; orderId: string; status: string } & Partial<Order>)
-    >(
-      'license/create-order',
-      {
-        songId: song.id,
-        chainSongId: song.chain_song_id,
-        network: song.network,
-        amountAtomics: state.data.price.toString(),
-        walletAddress: userAddress,
-      },
-      idempotencyKey,
-    );
-    return { ...result, price: state.data.price };
-  };
-
-  const finalizeCardLicense = async (
-    confirm: () => Promise<{ status: string }>,
-    price?: bigint,
-  ) => {
-    if (pending) return;
-    setPending(true);
-    try {
-      const solana = !isEvmNetwork(paymentNetwork) ? captureSolanaOperation() : null;
-      const capture = await confirm();
-      if (capture.status !== 'completed' && capture.status !== 'credited') throw new Error('Card payment could not be confirmed');
-      const state = await query.refetch({ throwOnError: true });
-      assertCurrent();
-      if (!state.data || !song.chain_song_id || !song.network) throw new Error('The license is unavailable');
-      if (!state.data.owned) {
-        await executeOnChainPurchase(price ?? state.data.price, solana);
-      } else {
-        await queryClient.invalidateQueries({ queryKey: ['license', song.id] });
-        assertCurrent();
-        toast.success('License purchased. You can remix this song from Profile.');
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not complete card license purchase');
-      throw error;
-    } finally {
-      setPending(false);
-    }
-  };
-
-  const completeFiatOrder = ({ operationId, orderId, price }: { operationId: string; orderId: string; price?: bigint }) =>
-    finalizeCardLicense(
-      () => creditsApi<{ status: string; coinflowPaymentId?: string | null }>('license/capture-order', {
-        operationId,
-        orderId,
-      }),
-      price,
-    );
-
-  const completeThirdwebOrder = (confirmation: Confirmation & { price?: bigint }) =>
-    finalizeCardLicense(
-      () => creditsApi<{ status: string }>('thirdweb/confirm-order', {
-        operationId: confirmation.operationId,
-        onrampId: confirmation.onrampId,
-        transactionHash: confirmation.transactionHash,
-        chainId: confirmation.chainId,
-      }),
-      confirmation.price,
-    );
 
   const prefetchLicense = async (): Promise<bigint> => {
     if (song.source || song.is_remix) {
@@ -582,7 +506,7 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
       } else {
         await queryClient.invalidateQueries({ queryKey: ['license', song.id] });
         assertCurrent();
-        toast.success('License purchased. You can remix this song from Profile.');
+        toast.success('License purchased. You can remix this song from Workspace.');
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Could not complete card license purchase');
@@ -595,7 +519,6 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
   const remix = async () => {
     if (pending || !onEditSong) return;
     if (!userAddress) { toast.error('Connect your wallet'); return; }
-    if (paymentNetwork !== song.network) { toast.error('Select the song network in your wallet'); return; }
     setPending(true);
     try {
       const state = await query.refetch({ throwOnError: true });
@@ -618,9 +541,6 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
   return {
     ...query,
     buy,
-    createFiatOrder,
-    completeFiatOrder,
-    completeThirdwebOrder,
     prefetchLicense,
     completeCardLicense,
     testnetMode,
