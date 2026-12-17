@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowUp, ChevronLeft, ChevronRight, ExternalLink, Mic2, Plus, Sparkles } from 'lucide-react';
 import {
   useOptions,
@@ -9,13 +9,14 @@ import {
   type QualityTierOption,
   type SeparatorModeOption,
 } from '@/hooks/use-options';
-import { useMobile, useViewport } from '@/hooks/use-viewport';
+import { useMobile } from '@/hooks/use-viewport';
 import { voiceReady } from '@/hooks/use-voices';
 import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
 import { Slider } from '@/components/ui/slider';
 import { Tooltip } from '@/components/ui/tooltip';
 import { taskLabel } from '@/lib/daw/takes';
+import { isSeparableExtract } from '@/lib/daw/pricing';
 import { useDawStore } from '@/lib/daw/store';
 import type { DAWTrack, Spatial } from '@/lib/daw/types';
 import { duration as formatDuration } from '@/lib/format';
@@ -405,7 +406,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
   onRemixModeChange,
   targetDuration,
   onTargetDurationChange,
-  stemType: _stemType,
+  stemType,
   onStemTypeChange,
   completePreset,
   onCompletePresetChange,
@@ -422,11 +423,13 @@ export const ParamsModal: React.FC<ParamsProps> = ({
 }) => {
   const { data: queryOptions } = useOptions();
   const isMobile = useMobile();
-  const { height: viewportH } = useViewport();
-  const compactPaged = isMobile && viewportH > 0 && viewportH <= 720;
-  const [modalPage, setModalPage] = useState<'core' | 'render'>('core');
+  const isVoiceSwapInit = task === 'remix' && remixMode === 'voice';
+  const [modalTab, setModalTab] = useState<'core' | 'voice' | 'render'>(
+    isVoiceSwapInit ? 'voice' : 'core',
+  );
   const tracks = useDawStore((s) => s.tracks);
   const selectedTrackId = useDawStore((s) => s.selectedTrackId);
+  const selection = useDawStore((s) => s.selection);
   const songScore = useDawStore((s) => s.songScore);
   const options = optionsProp ?? queryOptions?.editing;
   const voicePolicy = queryOptions?.voices;
@@ -629,9 +632,22 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           ? 'master'
           : 'balanced'
   ) as QualityTier;
-  const separatorMode = String(parameters.separatorMode || separatorModes[0]?.id || 'pro-vocals');
+  const separatorMode = String(parameters.separatorMode || separatorModes[0]?.id || '6stem');
   const activeSeparator =
     separatorModes.find((sep) => sep.id === separatorMode) ?? separatorModes[0] ?? null;
+  const isIsolate6Stem = task === 'extract' && parameters.isolateMode === '6stem';
+  const hasSubRegion = Boolean(selection && selection.end > selection.start);
+  const isGenerativeExtract =
+    task === 'extract' && !isIsolate6Stem && !isSeparableExtract({ stemType, hasSubRegion });
+  const effectiveRenderTier: QualityTier = isGenerativeExtract
+    ? qualityTier === 'master'
+      ? 'master'
+      : 'balanced'
+    : qualityTier;
+  const visibleQualityTiers = isGenerativeExtract
+    ? qualityTiers.filter((t) => t.id !== 'fast')
+    : qualityTiers;
+  const showSeparatorRender = isIsolate6Stem && separatorModes.length > 0;
   const batchSize = Math.max(1, Math.min(2, Math.round(Number(parameters.batchSize) || 1)));
   const morphVal = Number.isFinite(Number(parameters.flowEditNMax))
     ? Math.max(0, Math.min(1, Number(parameters.flowEditNMax)))
@@ -673,6 +689,54 @@ export const ParamsModal: React.FC<ParamsProps> = ({
       ),
     [readyVoices, safeVoicePage],
   );
+  const showRenderTab = task !== 'extract' || showSeparatorRender || isGenerativeExtract;
+
+  useEffect(() => {
+    setModalTab(isVoiceSwap ? 'voice' : 'core');
+  }, [task, isVoiceSwap, isOpen]);
+
+  const activeModalTab: 'core' | 'voice' | 'render' =
+    modalTab === 'voice' && !showVoiceControls
+      ? 'core'
+      : modalTab === 'render' && !showRenderTab
+        ? 'core'
+        : modalTab;
+
+  const coreTabLabel =
+    task === 'edit'
+      ? 'INTENSITY'
+      : task === 'remix'
+        ? 'REMIX'
+        : task === 'lego'
+          ? 'LAYER'
+          : task === 'extend'
+            ? 'EXTEND'
+            : task === 'complete'
+              ? 'ARRANGE'
+              : 'SPLIT';
+
+  const coreTabMeta =
+    task === 'edit'
+      ? `${effectiveEditPct}%`
+      : task === 'remix'
+        ? isVoiceSwap
+          ? 'VOICE'
+          : `${Math.round(remixStrength * 100)}%`
+        : task === 'lego'
+          ? activeInstrumentLabel.toUpperCase()
+          : task === 'extend'
+            ? `+${addedExtendSec}S`
+            : task === 'complete'
+              ? (activeCompletePreset?.label ?? 'AUTO').toUpperCase()
+              : isIsolate6Stem
+                ? separatorMode.toUpperCase()
+                : (stemType || 'ALL').toUpperCase();
+
+  const renderTabMeta =
+    showSeparatorRender
+      ? (activeSeparator?.label ?? separatorMode).toUpperCase()
+      : `${effectiveRenderTier.toUpperCase()} · ${batchSize}×`;
+
   const guideAnchor =
     task === 'lego'
       ? 'ai.layer-parameters'
@@ -709,7 +773,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
                     isolateMode: '6stem',
                     separatorMode: '6stem',
                   });
-                  setModalPage('core');
+                  setModalTab('core');
                 }}
               >
                 <Sparkles size={11} aria-hidden="true" />
@@ -717,26 +781,44 @@ export const ParamsModal: React.FC<ParamsProps> = ({
               </button>
             )}
           </div>
-          {compactPaged && (
-            <div className="toolbox-param-chip-list" role="tablist" aria-label="Parameter pages">
+          {(showVoiceControls || showRenderTab) && (
+            <div className="toolbox-param-tabs" role="tablist" aria-label="Parameter sections">
               <button
                 type="button"
                 role="tab"
-                aria-selected={modalPage === 'core'}
-                className={`toolbox-param-chip ${modalPage === 'core' ? 'active' : ''}`}
-                onClick={() => setModalPage('core')}
+                aria-selected={activeModalTab === 'core'}
+                className={`toolbox-param-tab ${activeModalTab === 'core' ? 'active' : ''}`}
+                onClick={() => setModalTab('core')}
               >
-                CONTROLS
+                <span>{coreTabLabel}</span>
+                <span className="toolbox-param-tab-meta">{coreTabMeta}</span>
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={modalPage === 'render'}
-                className={`toolbox-param-chip ${modalPage === 'render' ? 'active' : ''}`}
-                onClick={() => setModalPage('render')}
-              >
-                {task === 'extract' ? 'SEPARATOR' : 'VOICE & RENDER'}
-              </button>
+              {showVoiceControls && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeModalTab === 'voice'}
+                  className={`toolbox-param-tab ${activeModalTab === 'voice' ? 'active' : ''}`}
+                  onClick={() => setModalTab('voice')}
+                >
+                  <span>VOICE</span>
+                  <span className="toolbox-param-tab-meta">
+                    {selectedVoice ? selectedVoice.name.toUpperCase() : 'DEFAULT'}
+                  </span>
+                </button>
+              )}
+              {showRenderTab && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeModalTab === 'render'}
+                  className={`toolbox-param-tab ${activeModalTab === 'render' ? 'active' : ''}`}
+                  onClick={() => setModalTab('render')}
+                >
+                  <span>{task === 'extract' ? 'SEPARATOR' : 'RENDER'}</span>
+                  <span className="toolbox-param-tab-meta">{renderTabMeta}</span>
+                </button>
+              )}
             </div>
           )}
           {filterDescription && task !== 'edit' && task !== 'remix' && (
@@ -744,7 +826,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           )}
         </div>
 
-        {(!compactPaged || modalPage === 'core') && task === 'edit' && (
+        {activeModalTab === 'core' && task === 'edit' && (
           <>
             <div className="toolbox-param-section">
               <div className="toolbox-param-section-head">
@@ -875,7 +957,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </>
         )}
 
-        {(!compactPaged || modalPage === 'core') && task === 'lego' && (
+        {activeModalTab === 'core' && task === 'lego' && (
           <div className="toolbox-param-section">
             <div className="toolbox-param-section-head">
               <span className="daw-field-label">PRESELECT INSTRUMENT LAYER</span>
@@ -904,7 +986,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </div>
         )}
 
-        {(!compactPaged || modalPage === 'core') && task === 'extend' && (
+        {activeModalTab === 'core' && task === 'extend' && (
           <div className="toolbox-param-section">
             <div className="toolbox-param-section-head">
               <span className="daw-field-label">EXTENSION TARGET</span>
@@ -979,7 +1061,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </div>
         )}
 
-        {(!compactPaged || modalPage === 'core') && task === 'complete' && (
+        {activeModalTab === 'core' && task === 'complete' && (
           <>
             {completePresets.length > 0 && (
               <div className="toolbox-param-section">
@@ -1053,7 +1135,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </>
         )}
 
-        {(!compactPaged || modalPage === 'core') && task === 'remix' && (
+        {activeModalTab === 'core' && task === 'remix' && (
           <>
             {remixModes.length > 0 && (
               <div className="toolbox-param-section">
@@ -1161,7 +1243,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </>
         )}
 
-        {(!compactPaged || modalPage === 'render') && showVoiceControls && (
+        {activeModalTab === 'voice' && showVoiceControls && (
           <div className="toolbox-param-section">
             <div className="toolbox-param-section-head">
               <span className="daw-field-label">VOICE &amp; 3D SPACE</span>
@@ -1480,7 +1562,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </div>
         )}
 
-        {(!compactPaged || modalPage === 'core') && task === 'extract' && (
+        {activeModalTab === 'core' && task === 'extract' && (
           <div className="toolbox-param-section">
             <div className="toolbox-param-section-head">
               <span className="daw-field-label">SEPARATION MODES</span>
@@ -1567,21 +1649,21 @@ export const ParamsModal: React.FC<ParamsProps> = ({
           </div>
         )}
 
-        {(!compactPaged || modalPage === 'render') && (task !== 'extract' || separatorModes.length > 0) && (
+        {activeModalTab === 'render' && showRenderTab && (
         <div className="toolbox-param-section">
           <div className="toolbox-param-section-head">
             <span className="daw-field-label">
-              {task === 'extract' ? 'SEPARATOR' : 'QUALITY & TAKES'}
+              {showSeparatorRender ? 'SEPARATOR' : 'QUALITY & TAKES'}
             </span>
             <span className="toolbox-param-readout-tag">
-              {task === 'extract'
+              {showSeparatorRender
                 ? (activeSeparator?.label ?? separatorMode).toUpperCase()
-                : `${qualityTier.toUpperCase()} · ${batchSize} TAKE${batchSize > 1 ? 'S' : ''}`}
+                : `${effectiveRenderTier.toUpperCase()} · ${batchSize} TAKE${batchSize > 1 ? 'S' : ''}`}
             </span>
           </div>
-          {task !== 'extract' && !isVoiceSwap && qualityTiers.length > 0 && (
+          {!showSeparatorRender && !isVoiceSwap && visibleQualityTiers.length > 0 && (
             <div className="toolbox-param-chip-list">
-              {qualityTiers.map((tier) => {
+              {visibleQualityTiers.map((tier) => {
                 const tierCredits = options?.tiers?.[tier.id]?.credits;
                 return (
                   <Tooltip
@@ -1591,7 +1673,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
                   >
                     <button
                       type="button"
-                      className={`toolbox-param-chip ${qualityTier === tier.id ? 'active' : ''}`}
+                      className={`toolbox-param-chip ${effectiveRenderTier === tier.id ? 'active' : ''}`}
                       onClick={() => handleSelectQualityTier(tier.id)}
                     >
                       <span>{tier.label}</span>
@@ -1605,14 +1687,9 @@ export const ParamsModal: React.FC<ParamsProps> = ({
             </div>
           )}
           <div className="toolbox-param-chip-list">
-            {task === 'extract'
+            {showSeparatorRender
               ? separatorModes.map((sep) => {
-                  const sepId: string = sep.id;
-                  const isSixStemFamily =
-                    sepId === '6stem' ||
-                    sepId === 'drum_kit' ||
-                    sepId === 'dereverb' ||
-                    sepId === 'debleed';
+                  const sepId = sep.id;
                   return (
                     <Tooltip key={sepId} title={sep.label} description={sep.desc}>
                       <button
@@ -1624,9 +1701,7 @@ export const ParamsModal: React.FC<ParamsProps> = ({
                           onParametersChange({
                             ...parameters,
                             separatorMode: sepId,
-                            ...(isSixStemFamily
-                              ? { isolateMode: '6stem' }
-                              : { isolateMode: 'single' }),
+                            isolateMode: '6stem',
                           });
                         }}
                       >
