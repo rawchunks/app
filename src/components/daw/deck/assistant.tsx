@@ -1532,14 +1532,17 @@ export function buildAuditStateOverride(
   for (const vca of computed.vcaUpdates) {
     const existing = nextVcaGroups.find((g) => g.index === vca.vcaIdx);
     if (existing) {
+      if (vca.name !== undefined) existing.name = vca.name;
       if (vca.gain !== undefined) existing.gain = vca.gain;
       if (vca.muted !== undefined) existing.muted = vca.muted;
+      if (vca.solo !== undefined) existing.solo = vca.solo;
     } else {
       nextVcaGroups.push({
         index: vca.vcaIdx,
-        name: `VCA ${vca.vcaIdx + 1}`,
+        name: vca.name || `VCA ${vca.vcaIdx + 1}`,
         gain: vca.gain ?? 1,
         muted: vca.muted ?? false,
+        solo: vca.solo ?? false,
       });
     }
   }
@@ -1558,12 +1561,18 @@ export function buildAuditStateOverride(
     ? { ...state.controlRoom, ...computed.controlRoom }
     : state.controlRoom;
 
+  const nextMeterMap = computed.meterNodes.length > 0 ? computed.meterNodes : state.meterMap;
+  const nextTimeSignature: [number, number] =
+    computed.meterNodes.length > 0
+      ? [computed.meterNodes[0].num, computed.meterNodes[0].den]
+      : state.timeSignature;
+
   return {
     tracks: nextTracks,
     takes: state.takes,
     duration: state.duration,
     bpm: computed.primaryBpm ?? state.bpm,
-    timeSignature: state.timeSignature,
+    timeSignature: nextTimeSignature,
     originals: state.originals,
     sectionEdits: state.sectionEdits,
     selectedTrackId: state.selectedTrackId,
@@ -1572,7 +1581,7 @@ export function buildAuditStateOverride(
     auxReturns: nextAuxReturns,
     auxBuses: nextAuxBuses,
     tempoMap: computed.tempoNodes.length > 0 ? computed.tempoNodes : state.tempoMap,
-    meterMap: state.meterMap,
+    meterMap: nextMeterMap,
     markers: state.markers,
     vcaGroups: nextVcaGroups,
     modMacros: state.modMacros,
@@ -1580,8 +1589,8 @@ export function buildAuditStateOverride(
     globalModRoutes: state.globalModRoutes,
     abCompareOriginal: false,
     metronomeEnabled: false,
-    dimSolo: computed.dimSolo ?? state.dimSolo,
-    monoMaster: computed.monoMaster ?? state.monoMaster,
+    dimSolo: state.dimSolo,
+    monoMaster: state.monoMaster,
     controlRoom: nextControlRoom,
   };
 }
