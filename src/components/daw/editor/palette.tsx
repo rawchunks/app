@@ -1142,8 +1142,7 @@ export const Palette: React.FC<Props> = ({
         category: 'timing',
         keywords: `time signature meter ${label}`,
         run: () => {
-          useDawStore.setState({ timeSignature: [num, den] });
-          dawEngine.setTimeSignature(num, den);
+          useDawStore.getState().setTimeSignature([num, den]);
           toast.message(`Meter set to ${label}`);
         },
       });
