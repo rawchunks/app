@@ -369,50 +369,6 @@ export function normalizeSectionsLayout(raw: unknown): SectionLayoutInput[] | un
   return out.length > 0 ? out : undefined;
 }
 
-export function estimateRequiredCredits(
-  editing: Options['editing'] | undefined,
-  task: Task,
-  parameters: Record<string, unknown>,
-  selectedQuality: string,
-): number | null {
-  if (!editing) return null;
-  const taskOpt = editing.tasks?.find((t) => t.id === task);
-  if (task === 'extract') {
-    const mode = typeof parameters.separatorMode === 'string' ? parameters.separatorMode.trim().toLowerCase() : '';
-    const isSixStemOrKit = !mode || mode === '6stem' || mode === 'drum_kit';
-    if (isSixStemOrKit) {
-      return typeof taskOpt?.credits === 'number' && taskOpt.credits > 0 ? taskOpt.credits : null;
-    }
-    const standardIsolateCredits =
-      editing.tiers?.fast?.credits ??
-      editing.tasks?.find((t) => t.id === 'edit')?.credits ??
-      taskOpt?.credits;
-    return typeof standardIsolateCredits === 'number' && standardIsolateCredits > 0
-      ? standardIsolateCredits
-      : null;
-  }
-  const tierRaw = typeof parameters.qualityTier === 'string' ? parameters.qualityTier.trim().toLowerCase() : '';
-  const tierCredits =
-    tierRaw === 'fast' || tierRaw === 'balanced' || tierRaw === 'master'
-      ? editing.tiers?.[tierRaw]?.credits
-      : undefined;
-  const modeOpt =
-    editing.qualities?.find((q) => q.id === selectedQuality) ??
-    editing.modes?.find((m) => m.id === selectedQuality);
-  const unitCredits =
-    typeof tierCredits === 'number' && tierCredits > 0
-      ? tierCredits
-      : typeof taskOpt?.credits === 'number' && taskOpt.credits > 0
-        ? taskOpt.credits
-        : typeof modeOpt?.credits === 'number' && modeOpt.credits > 0
-          ? modeOpt.credits
-          : null;
-  if (unitCredits === null) return null;
-  const rawBatch = Number(parameters.batchSize);
-  const mult = Number.isFinite(rawBatch) ? Math.max(1, Math.min(2, Math.round(rawBatch))) : 1;
-  return unitCredits * mult;
-}
-
 export function hasSufficientCreditsForJob(
   availableAtomics: string | undefined,
   requiredCredits: number | null,
@@ -1479,9 +1435,6 @@ export function useJobs({
         const dur = useDawStore.getState().duration;
         if (isFullSongTake(primaryTake)) {
           useDawStore.getState().setSelectedTrackId('master');
-          if (returnedTakes.length > 1) {
-            mountBatchTakesIntoLanes(returnedTakes, 'master', dur);
-          }
           if (spacePreset) {
             const st = useDawStore.getState();
             const targetId = resolveVoiceTargetTrackId(st.tracks, 'master');
@@ -1498,44 +1451,11 @@ export function useJobs({
           const layerStemType = layerTrackName(primaryTake);
           const laneTrack = useDawStore.getState().tracks.find((t) => t.stemType === layerStemType);
           const targetLaneId = laneTrack?.id ?? 'master';
-          if (returnedTakes.length > 1) {
-            mountBatchTakesIntoLanes(returnedTakes, targetLaneId, dur);
-          }
           useDawStore.getState().setSelectedTrackId(targetLaneId);
           useDawStore.getState().setSelection(interval(primaryTake, dur));
           toast.success(`Layer ready${extraSuffix}`);
         } else {
-          const currentState = useDawStore.getState();
-          const resolvedTargetId = source(primaryTake, currentState.tracks) || 'master';
-          const targetTrack = currentState.tracks.find((t) => t.id === resolvedTargetId);
-          if (targetTrack) {
-            mountBatchTakesIntoLanes(returnedTakes, targetTrack.id, dur, { allowSingle: true });
-            const mountedTrack = useDawStore.getState().tracks.find((t) => t.id === targetTrack.id);
-            if (mountedTrack) {
-              for (const tk of returnedTakes) {
-                const tkClips = mountedTrack.clips.filter((c) => c.takeLaneId === `take-lane-${tk.id}`);
-                for (const clip of tkClips) {
-                  if (clip.url) {
-                    void dawEngine
-                      .loadClip(targetTrack.id, clip.id, clip.url, clip.startTime, clip.offset || 0, clip.duration)
-                      .catch((loadErr) => {
-                        console.warn('[jobs] Failed to preload repainted take clip:', loadErr);
-                      });
-                  }
-                }
-              }
-            }
-            useDawStore.getState().setSelectedTrackId(targetTrack.id);
-          } else {
-            const isAlreadyMounted = currentState.tracks.some(
-              (t) => t.id === primaryTake.id && t.activeTakeId === primaryTake.id,
-            );
-            if (!isAlreadyMounted) {
-              await currentState.toggleTake(primaryTake.id);
-            }
-            mountBatchTakesIntoLanes(returnedTakes, primaryTake.id, dur, { allowSingle: true });
-            useDawStore.getState().setSelectedTrackId(primaryTake.id);
-          }
+          useDawStore.getState().setSelectedTrackId('master');
           useDawStore.getState().setSelection(interval(primaryTake, dur));
           toast.success(returnedTakes.length > 1 ? `${returnedTakes.length} takes ready` : 'Section ready');
         }
@@ -1768,7 +1688,17 @@ export function useJobs({
       if (!activeAddress) return;
 
       // Dynamic credit pre-check before uploading composite audio or dispatching multi-take batches
-      const requiredCredits = estimateRequiredCredits(editing, task, parameters, selectedQuality);
+      const preCheckSelection = useDawStore.getState().selection;
+      const preCheckHasSubRegion = Boolean(preCheckSelection && preCheckSelection.end > preCheckSelection.start);
+      const requiredCredits = resolveEditCredits({
+        task,
+        options: editing,
+        parameters,
+        selectedQuality,
+        stemType: normalizeExtractStemTarget(stemType),
+        hasSubRegion: preCheckHasSubRegion,
+        remixMode,
+      });
       if (
         !retry &&
         creditsEnabled &&
@@ -1870,6 +1800,18 @@ export function useJobs({
           return id !== 'master' ? id : undefined;
         })();
 
+        const selectedTake = takes.find((take) => take.id === selectedTrackId);
+        const sourceRegion = selection && selectedTake ? sourceInterval(selectedTake, tracks, selection) : selection;
+        const start = sourceRegion?.start;
+        const end = sourceRegion?.end;
+        const hasSubRegion = start !== undefined && end !== undefined && end > start;
+        const isIsolate6Stem = task === 'extract' && parameters.isolateMode === '6stem';
+        const normalizedExtractStem = task === 'extract' ? normalizeExtractStemTarget(stemType) : '';
+        const isSeparable =
+          task === 'extract' &&
+          (isIsolate6Stem || isSeparableExtract({ hasSubRegion, stemType: normalizedExtractStem }));
+        const omitTierAndBatch = isVoiceSwap || isSeparable;
+
         let endpoint = '/api/editing/edit';
         const attachVoice = taskSupportsVoice(task, instrument) && Boolean(voiceParams.voiceId);
         const phase6GenFields = buildPhase6GenerativeFields(parameters, {
@@ -1879,40 +1821,49 @@ export function useJobs({
           songScoreSections: st.songScore?.sections,
           tracks,
           bpm: activeBpm ?? bpm,
+          timeSignature: st.timeSignature,
         });
+        if (omitTierAndBatch) {
+          delete phase6GenFields.batchSize;
+        }
         const mimoPasses = normalizeMimoPasses(parameters.mimoPasses);
+        const effectiveExtractTier =
+          task === 'extract' && !isSeparable
+            ? parameters.qualityTier === 'master' || resolvedQuality === 'sft'
+              ? 'master'
+              : 'balanced'
+            : typeof parameters.qualityTier === 'string' && parameters.qualityTier
+              ? parameters.qualityTier
+              : undefined;
         let payload: Record<string, any> = {
           songId: song.id,
           stemId: resolvedStemId,
           userAddress: activeAddress,
-          modelQuality: resolvedQuality,
+          ...(isSeparable ? {} : { modelQuality: resolvedQuality }),
           bpm: activeBpm,
           keyScale: activeKeyScale,
           timeSignature: activeTimeSignature,
           vocalLanguage: vocalLanguage || undefined,
           globalCaption: task === 'remix' || task === 'extract' ? undefined : globalCaption || undefined,
-          ...(typeof parameters.qualityTier === 'string' && parameters.qualityTier
-            ? { qualityTier: parameters.qualityTier }
+          ...(!omitTierAndBatch && effectiveExtractTier ? { qualityTier: effectiveExtractTier } : {}),
+          ...(isIsolate6Stem
+            ? { separatorMode: resolveExtractSeparatorMode(parameters, editing) }
             : {}),
-          ...(typeof parameters.separatorMode === 'string' && parameters.separatorMode
-            ? { separatorMode: parameters.separatorMode }
-            : {}),
-          ...(mimoPasses !== undefined ? { mimoPasses } : {}),
+          ...(isSeparable && mimoPasses !== undefined ? { mimoPasses } : {}),
           ...phase6GenFields,
           ...filterEditingParameters(parameters, editing.parameters, task),
           ...(attachVoice ? buildVoiceSwapPayload(voiceParams, isVoiceSwap) : {}),
         };
+        if (omitTierAndBatch) {
+          delete payload.qualityTier;
+          delete payload.batchSize;
+        }
         if (typeof payload.trackClasses === 'string') {
           payload.trackClasses = payload.trackClasses
             .split(',')
             .map((value: string) => value.trim())
             .filter(Boolean);
         }
-
-        const selectedTake = takes.find((take) => take.id === selectedTrackId);
-        const sourceRegion = selection && selectedTake ? sourceInterval(selectedTake, tracks, selection) : selection;
-        const start = sourceRegion?.start;
-        const end = sourceRegion?.end;
 
         const mountedOverlayIds = tracks
           .filter(
@@ -2046,6 +1997,7 @@ export function useJobs({
             ...payload,
             prompt: prompt.trim(),
             lyrics: lyrics.trim() ? lyrics : undefined,
+            ...(start !== undefined && end !== undefined && end > start ? { start, end } : {}),
             trackClasses:
               Array.isArray(payload.trackClasses) && payload.trackClasses.length > 0
                 ? payload.trackClasses
@@ -2074,25 +2026,29 @@ export function useJobs({
             remixMode,
           };
         } else if (task === 'extract') {
-          const normalizedStem = normalizeExtractStemTarget(stemType);
-          const resolvedSeparatorMode = resolveExtractSeparatorMode(parameters, editing);
-          const isPhase6Mode =
-            resolvedSeparatorMode === '6stem' ||
-            resolvedSeparatorMode === 'drum_kit' ||
-            resolvedSeparatorMode === 'dereverb' ||
-            resolvedSeparatorMode === 'debleed';
-          endpoint = isPhase6Mode ? '/api/editing/isolate' : '/api/editing/extract';
+          const normalizedStem = normalizedExtractStem || normalizeExtractStemTarget(stemType);
+          const resolvedSeparatorMode = isIsolate6Stem
+            ? resolveExtractSeparatorMode(parameters, editing)
+            : undefined;
+          endpoint = isIsolate6Stem ? '/api/editing/isolate' : '/api/editing/extract';
           payload = {
             ...payload,
             stemId: undefined,
             task: 'extract',
             trackName: normalizedStem,
             stemType: normalizedStem,
-            separatorMode: resolvedSeparatorMode,
-            ...(mimoPasses !== undefined ? { mimoPasses } : {}),
-            start,
-            end,
+            ...(resolvedSeparatorMode ? { separatorMode: resolvedSeparatorMode } : {}),
+            ...(isSeparable && mimoPasses !== undefined ? { mimoPasses } : {}),
+            ...(hasSubRegion ? { start, end } : {}),
           };
+          if (!isIsolate6Stem) {
+            delete payload.separatorMode;
+          }
+          if (isSeparable) {
+            delete payload.qualityTier;
+            delete payload.batchSize;
+            delete payload.modelQuality;
+          }
         }
 
         const res = await submitEdit(endpoint, payload, activeAddress);
