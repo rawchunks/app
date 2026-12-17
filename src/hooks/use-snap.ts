@@ -254,6 +254,7 @@ export function useSnapDeck({
 
       // Respect genuine inner scrollable containers
       if (canInnerElementScroll(e.target, normDeltaY, deck)) {
+        controllerRef.current.reset();
         return;
       }
 
