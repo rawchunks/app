@@ -139,103 +139,6 @@ export function syncSamplerZonesToHost(
   });
 }
 
-/**
- * Builds a seamless forward+reverse ping-pong loop AudioBuffer for velocity-layered
- * `'pingpong'` zones so `setSamplerZones` preserves `lowVel..highVel` while playing true ping-pong.
- */
-export function buildPingPongSliceBuffer(
-  buffer: AudioBuffer,
-  startSample: number,
-  endSample: number,
-): AudioBuffer {
-  const total = Math.max(1, buffer.length);
-  const start = Math.max(0, Math.min(total - 1, Math.round(startSample || 0)));
-  const end = endSample > start ? Math.min(total, Math.round(endSample)) : total;
-  const sliceLen = Math.max(1, end - start);
-  const srcL = buffer.getChannelData(0);
-  const srcR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : srcL;
-  const sr = buffer.sampleRate || 48000;
-  if (sliceLen <= 1) {
-    return createStereoAudioBuffer(
-      new Float32Array([srcL[start] ?? 0]),
-      new Float32Array([srcR[start] ?? 0]),
-      sr,
-    );
-  }
-  const outLen = sliceLen * 2 - 2;
-  const outL = new Float32Array(outLen);
-  const outR = new Float32Array(outLen);
-  for (let i = 0; i < sliceLen; i++) {
-    outL[i] = srcL[start + i];
-    outR[i] = srcR[start + i];
-  }
-  for (let i = 1; i < sliceLen - 1; i++) {
-    const revIdx = start + (sliceLen - 1 - i);
-    outL[sliceLen - 1 + i] = srcL[revIdx];
-    outR[sliceLen - 1 + i] = srcR[revIdx];
-  }
-  return createStereoAudioBuffer(outL, outR, sr);
-}
-
-export function buildSamplerZoneConfigs(
-  trackId: string,
-  zones: readonly ExtendedSamplerZone[],
-  fallbackClipId: number,
-  sr: number,
-  buffer: AudioBuffer | null | undefined,
-): { configs: SamplerZoneConfig[]; fullVelPingPongIndices: number[] } {
-  const fullVelPingPongIndices: number[] = [];
-  const configs: SamplerZoneConfig[] = zones.map((zone, idx) => {
-    const loop = normalizeLoopMode(zone.loopMode);
-    const lowVel =
-      typeof zone.lowVel === 'number' && Number.isFinite(zone.lowVel)
-        ? Math.max(0, Math.min(1, zone.lowVel))
-        : 0;
-    const highVel =
-      typeof zone.highVel === 'number' && Number.isFinite(zone.highVel)
-        ? Math.max(lowVel, Math.min(1, zone.highVel))
-        : 1;
-    const isFullVel = lowVel <= 0.001 && highVel >= 0.999;
-    let zoneClipId = zone.clipId ?? fallbackClipId;
-    let startSec = Math.max(0, (zone.startSample || 0) / sr);
-    let endSec = zone.endSample > zone.startSample ? zone.endSample / sr : 0;
-
-    if (loop === 'pingpong') {
-      if (isFullVel) {
-        fullVelPingPongIndices.push(idx);
-      } else if (buffer && typeof dspHost?.uploadClip === 'function') {
-        try {
-          const ppBuf = buildPingPongSliceBuffer(buffer, zone.startSample || 0, zone.endSample || buffer.length);
-          const ppKey = `sampler:${trackId}:pp:${zone.id || idx}:${zone.startSample || 0}:${zone.endSample || buffer.length}`;
-          const meta = dspHost.uploadClip(ppKey, ppKey, ppBuf);
-          if (meta && meta.clipId > 0) {
-            zoneClipId = meta.clipId;
-            startSec = 0;
-            endSec = ppBuf.duration;
-          }
-        } catch (err) {
-          console.warn('[Sampler] velocity-layered ping-pong buffer upload deferred:', err);
-        }
-      }
-    }
-
-    return {
-      clipId: zoneClipId,
-      lowNote: Math.max(0, Math.min(127, Math.round(zone.lowKey ?? 0))),
-      highNote: Math.max(0, Math.min(127, Math.round(zone.highKey ?? 127))),
-      rootNote: Math.max(0, Math.min(127, Math.round(zone.rootNote ?? 60))),
-      lowVel,
-      highVel,
-      startSec,
-      endSec,
-      loopMode: loop !== 'off',
-      gainDb: Math.max(-60, Math.min(24, Number.isFinite(zone.gainDb) ? zone.gainDb : 0)),
-      pan: Math.max(-1, Math.min(1, Number.isFinite(zone.pan) ? zone.pan : 0)),
-    };
-  });
-  return { configs, fullVelPingPongIndices };
-}
-
 export type SamplerPlayMode = 'oneshot' | 'gate' | 'loop' | 'pingpong';
 export type SamplerEngineMode = 'repitch' | 'sliced' | 'elastic' | 'granular';
 
@@ -1171,12 +1074,12 @@ export const Sampler: React.FC<SamplerProps> = ({
   const [sustain, setSustain] = useState<number>(0.8);
   const [release, setRelease] = useState<number>(0.25);
 
-  // Granular synthesis state (params 8..12)
-  const [grainMs, setGrainMs] = useState<number>(60);
-  const [density, setDensity] = useState<number>(8);
-  const [jitter, setJitter] = useState<number>(0.15);
-  const [detune, setDetune] = useState<number>(5);
-  const [spread, setSpread] = useState<number>(0.35);
+  // Granular synthesis state (params 8..12 — Option A Rust defaults)
+  const [grainMs, setGrainMs] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.grainMs));
+  const [density, setDensity] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.density));
+  const [jitter, setJitter] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.jitter));
+  const [detune, setDetune] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.detune));
+  const [spread, setSpread] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.spread));
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sfzInputRef = useRef<HTMLInputElement | null>(null);
@@ -1277,7 +1180,7 @@ export const Sampler: React.FC<SamplerProps> = ({
 
       const zonesWithClip: ExtendedSamplerZone[] = nextZones.map((z) => ({
         ...z,
-        ...(resolvedClipId > 0 ? { clipId: resolvedClipId } : {}),
+        ...(resolvedClipId > 0 ? { clipId: z.clipId && z.clipId > 0 ? z.clipId : resolvedClipId } : {}),
       }));
 
       useDawStore.setState((state) => ({
@@ -1286,49 +1189,7 @@ export const Sampler: React.FC<SamplerProps> = ({
         ),
       }));
 
-      const sr = Math.max(1, buf?.sampleRate || dspHost.sampleRate || 48000);
-      const { configs: zoneConfigs, fullVelPingPongIndices } = buildSamplerZoneConfigs(
-        trackId,
-        zonesWithClip,
-        resolvedClipId,
-        sr,
-        buf,
-      );
-
-      if (typeof dspHost?.setSamplerZones === 'function') {
-        try {
-          dspHost.setSamplerZones(trackId, zoneConfigs);
-        } catch (err) {
-          console.warn('[Sampler] setSamplerZones deferred until engine init:', err);
-        }
-      }
-
-      if (typeof dspHost?.setSamplerZone === 'function') {
-        for (const idx of fullVelPingPongIndices) {
-          const zone = zonesWithClip[idx];
-          if (!zone) continue;
-          try {
-            dspHost.setSamplerZone(trackId, idx, zone, deviceId);
-          } catch (err) {
-            console.warn('[Sampler] setSamplerZone deferred until engine init:', err);
-          }
-        }
-      }
-      if (typeof dawEngine?.setSamplerZoneRoundRobin === 'function') {
-        zonesWithClip.forEach((zone, idx) => {
-          try {
-            dawEngine.setSamplerZoneRoundRobin(
-              trackId,
-              deviceId ?? '__inst_sampler__',
-              idx,
-              Math.max(0, Math.min(8, Math.round(zone.rrGroup ?? 0))),
-              Math.max(0, Math.min(7, Math.round(zone.rrIndex ?? 0))),
-            );
-          } catch (err) {
-            console.warn('[Sampler] setSamplerZoneRoundRobin deferred until engine init:', err);
-          }
-        });
-      }
+      syncSamplerZonesToHost(trackId, zonesWithClip, resolvedClipId, deviceId);
     },
     [],
   );
@@ -2333,28 +2194,12 @@ export const Sampler: React.FC<SamplerProps> = ({
             }
           }
           const zonesToUpload = useFullDraftPreview ? [resolvedZone] : effectiveZones;
-          const { configs, fullVelPingPongIndices } = buildSamplerZoneConfigs(
+          syncSamplerZonesToHost(
             playTrackId,
             zonesToUpload,
             clipId,
-            sr,
-            buf,
+            `${DRAFT_SAMPLER_PREVIEW_ID}:sampler`,
           );
-          if (typeof dspHost.setSamplerZones === 'function') {
-            dspHost.setSamplerZones(playTrackId, configs);
-          }
-          if (typeof dspHost.setSamplerZone === 'function') {
-            for (const idx of fullVelPingPongIndices) {
-              const z = zonesToUpload[idx];
-              if (!z) continue;
-              dspHost.setSamplerZone(
-                playTrackId,
-                idx,
-                { ...z, clipId: z.clipId ?? clipId },
-                `${DRAFT_SAMPLER_PREVIEW_ID}:sampler`,
-              );
-            }
-          }
         } else if (boundSamplerTrack) {
           const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
           if (dev) {
@@ -2442,6 +2287,11 @@ export const Sampler: React.FC<SamplerProps> = ({
       sustain,
       release,
       engineMode,
+      grainMs,
+      density,
+      jitter,
+      detune,
+      spread,
       syncZonesToTrack,
       stopSamplerPreview,
     ],
@@ -2807,6 +2657,11 @@ export const Sampler: React.FC<SamplerProps> = ({
       sustain,
       release,
       engineMode,
+      grainMs,
+      density,
+      jitter,
+      detune,
+      spread,
       sampleOpfsKey,
       syncZonesToTrack,
       onImportComplete,
@@ -3445,15 +3300,28 @@ export const Sampler: React.FC<SamplerProps> = ({
                       <select
                         className="wb-mini-select"
                         aria-label="Zone round-robin group"
-                        value={Math.max(0, Math.min(8, Math.round(selectedZone.rrGroup ?? 0)))}
-                        onChange={(e) =>
-                          updateSelectedZone({
-                            rrGroup: Math.max(0, Math.min(8, Number(e.target.value) || 0)),
-                          })
-                        }
+                        value={Math.max(0, Math.min(16, Math.round(selectedZone.rrGroup ?? 0)))}
+                        onChange={(e) => {
+                          const nextGroup = Math.max(0, Math.min(16, Number(e.target.value) || 0));
+                          const prevGroup = Math.max(0, Math.min(16, Math.round(selectedZone.rrGroup ?? 0)));
+                          if (nextGroup > 0 && prevGroup === 0) {
+                            const used = new Set(
+                              effectiveZones
+                                .filter((z, idx) => idx !== selectedZoneIdx && Math.round(z.rrGroup ?? 0) === nextGroup)
+                                .map((z) => Math.max(0, Math.min(255, Math.round(z.rrIndex ?? 0)))),
+                            );
+                            let nextStep = 0;
+                            while (used.has(nextStep) && nextStep < 255) nextStep += 1;
+                            updateSelectedZone({ rrGroup: nextGroup, rrIndex: nextStep });
+                          } else if (nextGroup === 0) {
+                            updateSelectedZone({ rrGroup: 0, rrIndex: 0 });
+                          } else {
+                            updateSelectedZone({ rrGroup: nextGroup });
+                          }
+                        }}
                       >
                         <option value={0}>OFF</option>
-                        {[1, 2, 3, 4, 5, 6, 7, 8].map((g) => (
+                        {Array.from({ length: 16 }, (_, i) => i + 1).map((g) => (
                           <option key={g} value={g}>
                             G{g}
                           </option>
@@ -3467,14 +3335,17 @@ export const Sampler: React.FC<SamplerProps> = ({
                         className="wb-mini-select"
                         aria-label="Zone round-robin step"
                         disabled={(selectedZone.rrGroup ?? 0) === 0}
-                        value={Math.max(0, Math.min(7, Math.round(selectedZone.rrIndex ?? 0)))}
+                        value={Math.max(0, Math.min(255, Math.round(selectedZone.rrIndex ?? 0)))}
                         onChange={(e) =>
                           updateSelectedZone({
-                            rrIndex: Math.max(0, Math.min(7, Number(e.target.value) || 0)),
+                            rrIndex: Math.max(0, Math.min(255, Number(e.target.value) || 0)),
                           })
                         }
                       >
-                        {[0, 1, 2, 3, 4, 5, 6, 7].map((step) => (
+                        {Array.from(
+                          { length: Math.max(8, Math.min(64, (selectedZone.rrIndex ?? 0) + 2)) },
+                          (_, step) => step,
+                        ).map((step) => (
                           <option key={step} value={step}>
                             #{step + 1}
                           </option>
