@@ -19,9 +19,10 @@ export interface QualityTierOption {
   desc: string;
 }
 export interface SeparatorModeOption {
-  id: 'pro-vocals' | 'hybrid' | 'standard' | '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+  id: '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
   label: string;
   desc: string;
+  credits?: number;
 }
 export interface TagItem {
   id: string;
@@ -117,6 +118,7 @@ export interface VoiceOptions {
   modes?: Choice[];
   instant?: {
     credits: number;
+    isolateCredits?: number;
     minSec: number;
     maxSec: number;
     maxBytesMb: number;
@@ -172,6 +174,13 @@ export interface Options {
     modes: Choice[];
     tasks: (Choice & { modes: string[]; description: string })[];
     tiers?: Partial<Record<QualityTier, { model: string; steps: number; credits: number }>>;
+    composer?: { credits: number };
+    voice?: {
+      swapCredits: number;
+      captureCredits: number;
+      captureIsolateCredits: number;
+      trainCredits: number;
+    };
     editModes: Choice[];
     stems: Choice[];
     tracks?: Choice[];
@@ -211,6 +220,10 @@ export interface Options {
       caution: number;
       match: number;
     };
+  };
+  video?: {
+    defaultStyle: string;
+    styles: TagCategory[];
   };
 }
 
