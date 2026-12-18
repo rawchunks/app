@@ -344,8 +344,8 @@ function normalizeSamplerZone(
   const rawHighVel = typeof zone.highVel === 'number' && Number.isFinite(zone.highVel) ? zone.highVel : 1;
   const lowVel = Math.max(0, Math.min(1, Math.min(rawLowVel, rawHighVel)));
   const highVel = Math.max(0, Math.min(1, Math.max(rawLowVel, rawHighVel)));
-  const rrGroup = Math.max(0, Math.min(8, Math.round(Number(zone.rrGroup) || 0)));
-  const rrIndex = Math.max(0, Math.min(7, Math.round(Number(zone.rrIndex) || 0)));
+  const rrGroup = Math.max(0, Math.min(16, Math.round(Number(zone.rrGroup) || 0)));
+  const rrIndex = Math.max(0, Math.min(255, Math.round(Number(zone.rrIndex) || 0)));
   const playMode = resolveZonePlayMode(zone);
   return {
     ...zone,
@@ -363,6 +363,7 @@ function normalizeSamplerZone(
     pan: Math.max(-1, Math.min(1, Number.isFinite(zone.pan) ? zone.pan : 0)),
     loopMode: playModeToLoopMode(playMode),
     playMode,
+    reversed: Boolean(zone.reversed),
     rrGroup,
     rrIndex,
   };
