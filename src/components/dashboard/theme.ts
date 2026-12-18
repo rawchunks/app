@@ -1,49 +1,11 @@
-import React from 'react';
-import {
-  AllCommunityModule as GridCommunityModule,
-  ModuleRegistry as GridModuleRegistry,
-  type ColDef,
-} from 'ag-grid-community';
 import {
   AllCommunityModule as ChartsCommunityModule,
   ModuleRegistry as ChartsModuleRegistry,
 } from 'ag-charts-community';
-import { Tooltip } from '@/components/ui/tooltip';
 import { cssVar, readTheme } from '@/lib/theme';
 import { escapeHtml } from './types';
 
-GridModuleRegistry.registerModules([GridCommunityModule]);
 ChartsModuleRegistry.registerModules([ChartsCommunityModule]);
-
-export const DEFAULT_AG_COL_DEF: ColDef = {
-  suppressHeaderMenuButton: true,
-  sortable: false,
-  resizable: false,
-};
-
-export interface AgHeaderTooltipParams {
-  displayName?: string;
-  tooltip?: string;
-  align?: 'left' | 'right';
-}
-
-export const AgHeaderTooltip: React.FC<AgHeaderTooltipParams> = ({
-  displayName = '',
-  tooltip = '',
-  align = 'left',
-}) =>
-  React.createElement(Tooltip, {
-    title: displayName,
-    description: tooltip,
-    position: 'top',
-    style: {
-      display: 'inline-flex',
-      alignItems: 'center',
-      justifyContent: align === 'right' ? 'flex-end' : 'flex-start',
-      width: '100%',
-    },
-    children: React.createElement('span', { className: 'earn-ag-header-label' }, displayName),
-  });
 
 export interface ChartThemeTokens {
   fontFamily: string;
