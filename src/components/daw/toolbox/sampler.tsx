@@ -622,13 +622,19 @@ export function parseSfzZones(
   flushRegion();
 
   const maxLen = Math.max(1, totalSamples);
+  const regionRrGroups = new Map<string, number>();
+  let nextRrGroup = 1;
   return regions.slice(0, 64).map((ops, idx) => {
     const keyVal = ops.key !== undefined ? parseSfzNoteToken(ops.key, 60) : null;
-    const lowKey = keyVal ?? parseSfzNoteToken(ops.lokey, 0);
-    const highKey = keyVal ?? parseSfzNoteToken(ops.hikey, 127);
+    const rawLowKey = keyVal ?? parseSfzNoteToken(ops.lokey, 0);
+    const rawHighKey = keyVal ?? parseSfzNoteToken(ops.hikey, 127);
+    const lowKey = Math.min(rawLowKey, rawHighKey);
+    const highKey = Math.max(rawLowKey, rawHighKey);
     const rootNote = parseSfzNoteToken(ops.pitch_keycenter, keyVal ?? Math.round((lowKey + highKey) / 2));
-    const lowVel = velMidiToNorm(Number.isFinite(Number(ops.lovel)) ? Number(ops.lovel) : 0);
-    const highVel = velMidiToNorm(Number.isFinite(Number(ops.hivel)) ? Number(ops.hivel) : 127);
+    const rawLowVel = velMidiToNorm(Number.isFinite(Number(ops.lovel)) ? Number(ops.lovel) : 0);
+    const rawHighVel = velMidiToNorm(Number.isFinite(Number(ops.hivel)) ? Number(ops.hivel) : 127);
+    const lowVel = Math.min(rawLowVel, rawHighVel);
+    const highVel = Math.max(rawLowVel, rawHighVel);
     const gainDb = Number.isFinite(Number(ops.volume))
       ? Math.max(-24, Math.min(12, Number(ops.volume)))
       : 0;
@@ -649,21 +655,32 @@ export function parseSfzZones(
           ? 'oneshot'
           : 'gate';
     const loopMode = playModeToLoopMode(playMode);
-    const rrGroup = Number.isFinite(Number(ops.seq_length))
-      ? Math.max(0, Math.min(8, Math.round(Number(ops.seq_length))))
-      : 0;
-    const rrIndex = Number.isFinite(Number(ops.seq_position))
-      ? Math.max(0, Math.min(7, Math.round(Number(ops.seq_position)) - 1))
-      : 0;
+    const seqLen = Number.isFinite(Number(ops.seq_length)) ? Math.round(Number(ops.seq_length)) : 0;
+    let rrGroup = 0;
+    let rrIndex = 0;
+    if (seqLen > 1) {
+      const regionKey = `${lowKey}:${highKey}:${Math.round(lowVel * 127)}:${Math.round(highVel * 127)}`;
+      const existing = regionRrGroups.get(regionKey);
+      if (existing !== undefined) {
+        rrGroup = existing;
+      } else {
+        rrGroup = ((nextRrGroup - 1) % 16) + 1;
+        nextRrGroup += 1;
+        regionRrGroups.set(regionKey, rrGroup);
+      }
+      rrIndex = Number.isFinite(Number(ops.seq_position))
+        ? Math.max(0, Math.min(255, Math.round(Number(ops.seq_position)) - 1))
+        : 0;
+    }
     return {
       id: `sfz-zone-${idx + 1}`,
       name: ops.sample || `SFZ Zone ${idx + 1}`,
       url: fallbackUrl ?? ops.sample ?? '',
       rootNote,
-      lowKey: Math.min(lowKey, highKey),
-      highKey: Math.max(lowKey, highKey),
-      lowVel: Math.min(lowVel, highVel),
-      highVel: Math.max(lowVel, highVel),
+      lowKey,
+      highKey,
+      lowVel,
+      highVel,
       startSample,
       endSample,
       loopMode,
