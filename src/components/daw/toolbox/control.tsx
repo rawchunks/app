@@ -2,64 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Headphones, Mic, Upload, Volume2, VolumeX } from 'lucide-react';
 import { dawEngine, measureLoudness } from '@/lib/daw/engine';
 import { dspHost } from '@/lib/daw/host';
+import { CAL_PRESETS, type CalPreset } from '@/lib/daw/monitor';
 import { useDawStore } from '@/lib/daw/store';
-import type { ControlRoomCalBand, ControlRoomState, MonitorCheckMode } from '@/lib/daw/types';
+import type { ControlRoomState, MonitorCheckMode } from '@/lib/daw/types';
 import { Tooltip } from '@/components/ui/tooltip';
 import { colorAlpha, readPluginPalette } from '@/components/daw/theme';
-
-interface CalPreset {
-  id: string;
-  label: string;
-  bands: readonly ControlRoomCalBand[];
-}
-
-const CAL_PRESETS: readonly CalPreset[] = [
-  {
-    id: 'flat',
-    label: 'Flat',
-    bands: [
-      { band: 0, freq: 80, gainDb: 0, q: 0.7 },
-      { band: 1, freq: 2500, gainDb: 0, q: 1.0 },
-      { band: 2, freq: 10000, gainDb: 0, q: 0.8 },
-    ],
-  },
-  {
-    id: 'open-back',
-    label: 'Open HP',
-    bands: [
-      { band: 0, freq: 55, gainDb: 2.8, q: 0.75 },
-      { band: 1, freq: 3200, gainDb: -1.5, q: 1.4 },
-      { band: 2, freq: 9500, gainDb: -1.8, q: 1.1 },
-    ],
-  },
-  {
-    id: 'closed-back',
-    label: 'Closed HP',
-    bands: [
-      { band: 0, freq: 120, gainDb: -2.4, q: 1.1 },
-      { band: 1, freq: 4200, gainDb: 1.4, q: 1.2 },
-      { band: 2, freq: 8500, gainDb: -2.2, q: 1.4 },
-    ],
-  },
-  {
-    id: 'nearfield',
-    label: 'Nearfield',
-    bands: [
-      { band: 0, freq: 95, gainDb: -1.6, q: 1.0 },
-      { band: 1, freq: 1800, gainDb: 0.8, q: 1.1 },
-      { band: 2, freq: 12000, gainDb: 0.6, q: 0.7 },
-    ],
-  },
-  {
-    id: 'phone',
-    label: 'Phone',
-    bands: [
-      { band: 0, freq: 280, gainDb: -12, q: 0.7 },
-      { band: 1, freq: 2200, gainDb: 3.5, q: 1.0 },
-      { band: 2, freq: 7000, gainDb: -9, q: 0.8 },
-    ],
-  },
-];
 
 const CHECK_MODES: ReadonlyArray<{ id: MonitorCheckMode; label: string; desc: string }> = [
   { id: 'stereo', label: 'ST', desc: 'Full stereo monitoring' },
@@ -381,6 +328,7 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
           commitMonitor({
             refClipId: meta.clipId,
             refActive: true,
+            refDelta: false,
             refLabel: file.name,
             refLufsNote: matched ? `${matched.refLufs.toFixed(1)} LUFS` : '',
             ...(matched ? { refGainDb: matched.gainDb } : {}),
@@ -403,6 +351,7 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
         commitMonitor({
           refClipId: -1,
           refActive: false,
+          refDelta: false,
           refGainDb: 0,
           refLabel: '',
           refLufsNote: '',
@@ -417,6 +366,7 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
         commitMonitor({
           refClipId: meta.clipId,
           refActive: true,
+          refDelta: false,
           refLabel: found.name,
           refLufsNote: matched ? `${matched.refLufs.toFixed(1)} LUFS` : '',
           ...(matched ? { refGainDb: matched.gainDb } : {}),
@@ -497,7 +447,7 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
             </div>
           </div>
 
-          {/* Row 1: All 6 Monitor Check Modes + Dedicated -12 dB DIM + Talkback + Mute */}
+          {/* Row 1: All 6 Monitor Check Modes + Dedicated DIM + Talkback + Mute */}
           <div className="wb-cr-row">
             <span className="wb-mst-meta">MON</span>
             {CHECK_MODES.map((m) => (
@@ -513,7 +463,10 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
               </Tooltip>
             ))}
 
-            <Tooltip title="Monitor Dim (−12 dB)" description="Attenuate monitor output by -12 dB without affecting mix bounce">
+            <Tooltip
+              title={`Monitor Dim (${(monitor.dimDb ?? -12).toFixed(0)} dB)`}
+              description={`Attenuate monitor output by ${(monitor.dimDb ?? -12).toFixed(0)} dB without affecting mix bounce`}
+            >
               <button
                 type="button"
                 className={`wb-cr-btn is-amber ${monitor.dim ? 'active' : ''}`}
@@ -551,7 +504,7 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
             </Tooltip>
           </div>
 
-          {/* Row 2: Loudness-Matched Reference Track A/B */}
+          {/* Row 2: Loudness-Matched Reference Track A/B + Delta Listen */}
           <div className="wb-cr-row">
             <span className="wb-mst-meta">REF A/B</span>
             <Tooltip title="Load Reference Audio" description="Upload a reference master to auto-LUFS match and A/B against your mix">
@@ -585,18 +538,35 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
             <Tooltip title="Switch Mix / Reference" description="Toggle live monitoring between your mix and loudness-matched reference">
               <button
                 type="button"
-                className={`wb-cr-btn ${monitor.refActive ? 'active' : ''}`}
+                className={`wb-cr-btn ${monitor.refActive && !monitor.refDelta ? 'active' : ''}`}
                 disabled={monitor.refClipId < 0}
-                aria-pressed={monitor.refActive}
-                onClick={() => commitMonitor({ refActive: !monitor.refActive })}
+                aria-pressed={Boolean(monitor.refActive && !monitor.refDelta)}
+                onClick={() => commitMonitor({ refActive: !monitor.refActive, refDelta: false })}
               >
-                {monitor.refActive ? 'REF ON' : 'MIX'}
+                {monitor.refActive && !monitor.refDelta ? 'REF ON' : 'MIX'}
+              </button>
+            </Tooltip>
+
+            <Tooltip title="Delta Listen (Mix − Ref)" description="Monitor the live difference between your mix and reference track">
+              <button
+                type="button"
+                className={`wb-cr-btn is-amber ${monitor.refDelta ? 'active' : ''}`}
+                disabled={monitor.refClipId < 0}
+                aria-pressed={Boolean(monitor.refDelta)}
+                onClick={() =>
+                  commitMonitor({
+                    refDelta: !monitor.refDelta,
+                    ...(!monitor.refDelta ? { refActive: false } : {}),
+                  })
+                }
+              >
+                DELTA
               </button>
             </Tooltip>
 
             {refLufsNote && !mobile && <span className="wb-mst-meta">{refLufsNote}</span>}
 
-            <label className="wb-zone-ctrl">
+            <label className="wb-zone-ctrl wb-cr-trim">
               <span>TRIM {monitor.refGainDb > 0 ? '+' : ''}{monitor.refGainDb.toFixed(1)}dB</span>
               <input
                 type="range"
@@ -610,22 +580,75 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
             </label>
           </div>
 
-          {/* Row 3: Headphone Calibration & Crossfeed */}
+          {/* Row 3: Calibration Profiles */}
           <div className="wb-cr-row">
             <span className="wb-mst-meta">
               <Headphones size={11} aria-hidden="true" /> CAL
             </span>
-            {CAL_PRESETS.slice(0, mobile ? 3 : CAL_PRESETS.length).map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className={`wb-cr-btn ${calId === preset.id ? 'active' : ''}`}
-                aria-pressed={calId === preset.id}
-                onClick={() => handleCalPreset(preset)}
+            {mobile ? (
+              <select
+                className="wb-mini-select"
+                aria-label="Calibration profile"
+                value={calId}
+                onChange={(e) => {
+                  const found = CAL_PRESETS.find((p) => p.id === e.target.value);
+                  if (found) handleCalPreset(found);
+                }}
               >
-                {preset.label}
-              </button>
-            ))}
+                {CAL_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              CAL_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`wb-cr-btn ${calId === preset.id ? 'active' : ''}`}
+                  aria-pressed={calId === preset.id}
+                  onClick={() => handleCalPreset(preset)}
+                >
+                  {preset.label}
+                </button>
+              ))
+            )}
+          </div>
+
+          {/* Row 4: Monitor Level, Dim Depth & Headphone Crossfeed */}
+          <div className="wb-cr-row wb-cr-lvl-row">
+            <span className="wb-mst-meta">LVL</span>
+            <label className="wb-zone-ctrl">
+              <span>
+                OUT {(monitor.monitorLevelDb ?? 0) > 0 ? '+' : ''}
+                {(monitor.monitorLevelDb ?? 0).toFixed(1)}dB
+              </span>
+              <input
+                type="range"
+                aria-label="Monitor level dB"
+                min={-60}
+                max={6}
+                step={0.5}
+                value={monitor.monitorLevelDb ?? 0}
+                onChange={(e) => commitMonitor({ monitorLevelDb: Number(e.target.value) })}
+                onDoubleClick={() => commitMonitor({ monitorLevelDb: 0 })}
+              />
+            </label>
+
+            <label className="wb-zone-ctrl">
+              <span>DIM {(monitor.dimDb ?? -12).toFixed(0)}dB</span>
+              <input
+                type="range"
+                aria-label="Dim depth dB"
+                min={-30}
+                max={-3}
+                step={1}
+                value={monitor.dimDb ?? -12}
+                onChange={(e) => commitMonitor({ dimDb: Number(e.target.value) })}
+                onDoubleClick={() => commitMonitor({ dimDb: -12 })}
+              />
+            </label>
 
             <label className="wb-zone-ctrl">
               <span>XFEED {Math.round(monitor.crossfeed * 100)}%</span>
