@@ -21,9 +21,15 @@ import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { useActiveAccount, useActiveWallet, useAdminWallet } from 'thirdweb/react';
 import { useDawStore } from '@/lib/daw/store';
-import type { DAWClip, DAWTrack, SamplerLoopMode, SamplerZone } from '@/lib/daw/types';
+import {
+  DEFAULT_DEVICE_PARAMS,
+  type DAWClip,
+  type DAWTrack,
+  type SamplerLoopMode,
+  type SamplerZone,
+} from '@/lib/daw/types';
 import { dawEngine } from '@/lib/daw/engine';
-import { dspHost, type SamplerZoneConfig } from '@/lib/daw/host';
+import { dspHost } from '@/lib/daw/host';
 import { createStereoAudioBuffer } from '@/lib/daw/logger';
 import { opfsStore } from '@/lib/daw/worker/pool';
 import {
@@ -68,6 +74,70 @@ const SampleReport = lazy(() =>
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
 export const MIDI_NOTE_OPTIONS = Array.from({ length: 128 }, (_, i) => i); // C-1..G9 (full 0..127 MIDI range)
 const DRAFT_SAMPLER_PREVIEW_ID = '__preview_sampler__';
+
+export function syncSamplerZonesToHost(
+  trackId: string,
+  zones: readonly ExtendedSamplerZone[],
+  fallbackClipId: number,
+  deviceId?: string,
+): void {
+  const resolvedDeviceId =
+    deviceId ??
+    useDawStore
+      .getState()
+      .tracks.find((t) => t.id === trackId)
+      ?.devices?.find((d) => d.kind === 'sampler')?.id;
+
+  if (typeof dspHost?.clearSamplerZones === 'function') {
+    try {
+      dspHost.clearSamplerZones(trackId, resolvedDeviceId);
+    } catch (err) {
+      console.warn('[Sampler] clearSamplerZones deferred until engine init:', err);
+    }
+  }
+
+  const capped = zones.slice(0, 64);
+  capped.forEach((zone, idx) => {
+    const loopMode = normalizeLoopMode(zone.loopMode);
+    const lowVel =
+      typeof zone.lowVel === 'number' && Number.isFinite(zone.lowVel)
+        ? Math.max(0, Math.min(1, zone.lowVel))
+        : 0;
+    const highVel =
+      typeof zone.highVel === 'number' && Number.isFinite(zone.highVel)
+        ? Math.max(lowVel, Math.min(1, zone.highVel))
+        : 1;
+    const rrGroup = Math.max(0, Math.min(16, Math.round(zone.rrGroup ?? 0)));
+    const rrIndex = Math.max(0, Math.min(255, Math.round(zone.rrIndex ?? 0)));
+    const clipId =
+      typeof zone.clipId === 'number' && zone.clipId > 0 ? zone.clipId : fallbackClipId;
+    const normalizedZone: SamplerZone = {
+      ...zone,
+      ...(clipId > 0 ? { clipId } : {}),
+      lowVel,
+      highVel,
+      loopMode,
+      reversed: Boolean(zone.reversed),
+      rrGroup,
+      rrIndex,
+    };
+
+    if (typeof dspHost?.setSamplerZone === 'function') {
+      try {
+        dspHost.setSamplerZone(trackId, idx, normalizedZone, resolvedDeviceId);
+      } catch (err) {
+        console.warn('[Sampler] setSamplerZone deferred until engine init:', err);
+      }
+    }
+    if (resolvedDeviceId && typeof dawEngine?.setSamplerZoneRoundRobin === 'function') {
+      try {
+        dawEngine.setSamplerZoneRoundRobin(trackId, resolvedDeviceId, idx, rrGroup, rrIndex);
+      } catch (err) {
+        console.warn('[Sampler] setSamplerZoneRoundRobin deferred until engine init:', err);
+      }
+    }
+  });
+}
 
 /**
  * Builds a seamless forward+reverse ping-pong loop AudioBuffer for velocity-layered
