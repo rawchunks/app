@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useDawStore } from '@/lib/daw/store';
+import { applyScopedSpatial } from '@/lib/daw/store/scope';
+import { secondsPerBar } from '@/lib/daw/snap';
+import { getActiveSectionSelection, readScopedTrackSpatial } from '@/lib/daw/window';
 import { dspHost } from '@/lib/daw/host';
 import { wclapHost, type OrbitTrajectoryKeyframe } from '@/lib/daw/wclap';
 import {
@@ -674,6 +677,8 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
   const bpm = useDawStore((s) => s.bpm);
   const timeSignature = useDawStore((s) => s.timeSignature);
   const duration = useDawStore((s) => s.duration);
+  const selection = useDawStore((s) => s.selection);
+  const automationLanes = useDawStore((s) => s.automationLanes);
 
   const [compactCtrlBank, setCompactCtrlBank] = useState<'auto' | 'pos' | 'space'>('auto');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -695,9 +700,10 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
 
   const nodes = useMemo<StageNode[]>(() => {
     const occupiedDefaults: Array<{ azimuth: number; distance: number }> = [];
+    const hasSection = Boolean(getActiveSectionSelection(selection, duration));
     return stageTracks.map((t, idx) => {
       const code = formatTrackBadgeCode(t);
-      const sp = t.spatial;
+      const sp = hasSection ? readScopedTrackSpatial(t, automationLanes, selection, duration) : t.spatial;
       const hasOrbitPlugin = getActiveOrbitDevices(t).length > 0;
       const isCustomized = Boolean(
         sp &&
@@ -745,12 +751,15 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
         hasOrbitPlugin,
       };
     });
-  }, [stageTracks]);
+  }, [stageTracks, automationLanes, selection, duration]);
 
   const selectedTrack =
     stageTracks.find((t) => t.id === selectedTrackId) ?? stageTracks[0] ?? tracks[0];
   const activeNode = nodes.find((n) => n.track.id === selectedTrack?.id) ?? nodes[0];
-  const activeSpatial: Spatial = selectedTrack?.spatial ?? DEFAULT_SPATIAL;
+  const activeSpatial: Spatial = useMemo(
+    () => readScopedTrackSpatial(selectedTrack, automationLanes, selection, duration),
+    [selectedTrack, automationLanes, selection, duration],
+  );
   const activeOrbitHz = activeNode?.orbitHz ?? 0;
   const activeModeIsHoa = activeSpatial.mode === 'hoa';
   const activeModeIsStereo = activeSpatial.mode === 'stereo';
@@ -834,8 +843,12 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
         orbitHz: nextOrbitHz,
         orbitKeyframes: nextPartial.orbitKeyframes ?? base.orbitKeyframes,
       };
-      updateTrackSpatial(track.id, nextPartial);
-      syncOrbitPlugin(track, merged, nextOrbitHz, {
+      const isResetting = partial.enabled === false;
+      const scoped = !isResetting && applyScopedSpatial(track.id, nextPartial);
+      if (!scoped) {
+        updateTrackSpatial(track.id, nextPartial);
+      }
+      syncOrbitPlugin(track, scoped ? { ...base, enabled: true, mode: nextMode, binaural: nextMode !== 'stereo' } : merged, nextOrbitHz, {
         persistDevice: opts?.persistDevice,
         keyframes: opts?.syncKeyframes ? merged.orbitKeyframes : undefined,
       });
@@ -1443,8 +1456,7 @@ export const SpatialStage: React.FC<SpatialStageProps> = ({ compact = false, onS
   const applyOrbitPreset = (preset: OrbitPresetSpec) => {
     if (!selectedTrack) return;
     pushHistory();
-    const beatsPerBar = timeSignature?.[0] || 4;
-    const secPerBar = (60 / Math.max(40, bpm || 120)) * beatsPerBar;
+    const secPerBar = secondsPerBar(bpm, timeSignature);
     const cycleSec = clamp(secPerBar * 4, 4, 24);
     const keyframes = buildPresetKeyframes(preset, cycleSec, duration || 60);
     const first = keyframes[0];
