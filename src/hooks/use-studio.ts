@@ -280,7 +280,7 @@ export function useStudio() {
     remember: rememberVoice,
     remove: removeVoice,
   } = useVoices(readAddress);
-  const { toggle: togglePublic, pending: publicPending } = usePublic();
+  const [deletingSongIds, setDeletingSongIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const prevReadAddressRef = useRef(readAddress);
   const scopeRef = useRef(0);
@@ -296,7 +296,6 @@ export function useStudio() {
   const vibeAbortRef = useRef<AbortController | null>(null);
   const lyricsDeltaBufRef = useRef('');
   const lyricsRafRef = useRef<number | null>(null);
-  const feedPanelRef = useRef<HTMLDivElement | null>(null);
   const consumedVoiceRef = useRef<string | null>(null);
 
   const cancelLyricsFrame = useCallback(() => {
@@ -354,23 +353,6 @@ export function useStudio() {
       patch({ model: generationModes[0].id });
     }
   }, [generationModes, state.model, patch]);
-
-  useEffect(() => {
-    const el = feedPanelRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const measure = () => {
-      const h = el.getBoundingClientRect().height;
-      if (h <= 0) return;
-      const nextSize = h - 76 < 430 ? 3 : 4;
-      if (stateRef.current.feedPageSize !== nextSize) {
-        patch({ feedPageSize: nextSize });
-      }
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [state.mobilePocket, patch]);
 
   useEffect(() => {
     scopeRef.current++;
@@ -472,6 +454,44 @@ export function useStudio() {
       });
     }
   }, [readAddress, queryClient, refreshSession, refreshCredits, beginGeneration, endGeneration]);
+
+  const handleDeleteTrack = useCallback(
+    async (songId: string, status: Track['status']) => {
+      if (!songId) return;
+      let alreadyDeleting = false;
+      setDeletingSongIds((prev) => {
+        if (prev.has(songId)) {
+          alreadyDeleting = true;
+          return prev;
+        }
+        const next = new Set(prev);
+        next.add(songId);
+        return next;
+      });
+      if (alreadyDeleting) return;
+      try {
+        const activeAddr = addressRef.current || readAddress || undefined;
+        if (status === 'ready') {
+          await deleteSong(songId, activeAddr);
+        } else {
+          await deleteSong(songId, activeAddr).catch(() => {});
+        }
+        store.deleteSong(songId);
+        await invalidateAlbumRelatedCaches(queryClient);
+        toast.success('Song deleted');
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Could not delete the song');
+      } finally {
+        setDeletingSongIds((prev) => {
+          if (!prev.has(songId)) return prev;
+          const next = new Set(prev);
+          next.delete(songId);
+          return next;
+        });
+      }
+    },
+    [queryClient, readAddress],
+  );
 
   const applyResolvedCover = useCallback(
     (imageUrl: string | null) => {
@@ -933,6 +953,20 @@ export function useStudio() {
 
       const attachedImage = stateRef.current.vibeImage;
       patch({
+        title: '',
+        lyrics: '',
+        instrumental: false,
+        selectedLanguage: null,
+        activeGenres: [],
+        activeProduction: [],
+        activeMoods: [],
+        activeVocals: [],
+        bpm: null,
+        timeSignature: null,
+        keyScale: '',
+        selectedRootNote: '',
+        selectedScaleMode: 'minor',
+        audioDurationSeconds: null,
         isVibing: true,
         vibeStep:
           attachedImage && activeAudio
@@ -998,9 +1032,17 @@ export function useStudio() {
               lyricsDeltaBufRef.current = '';
               vibeSnapshot.vocal = [];
               vibeSnapshot.lyrics = '';
+              patch({
+                instrumental: true,
+                lyrics: '',
+                activeVocals: [],
+                selectedLanguage: null,
+              });
+            } else {
+              patch({ instrumental: false });
             }
-            patch({ instrumental: isInst });
           } else if (field === 'vocalLanguage') {
+            if (vibeSnapshot.instrumental) return;
             patch({ selectedLanguage: value ? String(value) : null });
           } else if (field === 'lyrics' && typeof value === 'string') {
             cancelLyricsFrame();
@@ -1020,6 +1062,7 @@ export function useStudio() {
             vibeSnapshot.mood = next;
             patch({ activeMoods: next });
           } else if (field === 'vocal' && Array.isArray(value)) {
+            if (vibeSnapshot.instrumental) return;
             const next = value.map((t) => String(t)).slice(0, generation?.limits?.vocal ?? 4);
             vibeSnapshot.vocal = next;
             patch({ activeVocals: next });
@@ -1031,11 +1074,12 @@ export function useStudio() {
               timeSignature: ts === '2' || ts === '3' || ts === '4' || ts === '6' ? ts : null,
             });
           } else if (field === 'keyScale' && typeof value === 'string') {
-            const parts = value.trim().split(/\s+/);
+            const trimmed = value.trim();
+            const parts = trimmed ? trimmed.split(/\s+/) : [];
             patch({
-              keyScale: value,
-              ...(parts[0] ? { selectedRootNote: parts[0] } : {}),
-              ...(parts[1] ? { selectedScaleMode: parts[1].toLowerCase() } : {}),
+              keyScale: trimmed,
+              selectedRootNote: parts[0] ?? '',
+              selectedScaleMode: parts[1] ? parts[1].toLowerCase() : 'minor',
             });
           } else if (field === 'audioDuration') {
             patch({
@@ -1072,8 +1116,8 @@ export function useStudio() {
             if (Object.keys(mediaClear).length > 0) {
               patch(mediaClear);
             }
+            toast.success('Song details ready');
           }
-          toast.success('Song details ready');
         }
       };
 
@@ -1124,6 +1168,7 @@ export function useStudio() {
       cancelLyricsFrame,
       enqueueLyricsDelta,
       flushLyricsDelta,
+      generation,
       patch,
       refreshCredits,
       refreshSession,
@@ -1176,7 +1221,7 @@ export function useStudio() {
         if (!generation || !s.model) throw new Error('Music options are unavailable');
         let voiceId: string | undefined;
 
-        if (s.useVoice) {
+        if (!s.instrumental && s.useVoice) {
           if (
             !selectedVoice ||
             (!voiceReady(selectedVoice, resolvedDelivery) &&
@@ -1199,7 +1244,7 @@ export function useStudio() {
             title: genTitle || undefined,
             image: currentCover,
             albumId: genAlbumId || undefined,
-            prompt: s.prompt,
+            prompt: s.prompt.trim() || undefined,
             lyrics: s.instrumental ? undefined : s.lyrics.trim() ? s.lyrics : undefined,
             instrumental: s.instrumental,
             vocalLanguage: s.selectedLanguage && !s.instrumental ? s.selectedLanguage : undefined,
@@ -1216,7 +1261,7 @@ export function useStudio() {
             bpm: s.bpm || undefined,
             timeSignature: s.timeSignature || undefined,
             keyScale: s.keyScale.trim() || undefined,
-            ...(s.useVoice && voiceId
+            ...(!s.instrumental && s.useVoice && voiceId
               ? {
                   voiceId,
                   voiceMode: resolvedDelivery,
@@ -1325,7 +1370,7 @@ export function useStudio() {
         }));
 
         store.addTracks(placeholders);
-        patch({ feedPage: 0, mobilePocket: 'feed' });
+        patch({ mobilePocket: 'feed' });
         releaseSubmit();
 
         if (coverPendingAtStart && resolvedTrackCover) {
@@ -1408,9 +1453,7 @@ export function useStudio() {
       ...s.activeMoods,
       ...(s.instrumental ? [] : s.activeVocals),
     ];
-    const canGen = s.instrumental
-      ? s.prompt.trim().length >= 3 || allTags.length > 0
-      : s.prompt.trim().length >= 3 || s.lyrics.trim().length >= 3 || allTags.length > 0;
+    const canGen = isGeneratable(s, allTags.length);
     if (submittingRef.current || s.isVibing || !canGen) return;
 
     const wasLoggedIn = Boolean(addressRef.current);
@@ -1434,7 +1477,7 @@ export function useStudio() {
           (voiceReady(selectedVoice, s.voiceDelivery) || voiceReady(selectedVoice, 'instant')),
       );
 
-      if (s.useVoice && !canUseVoice) {
+      if (!s.instrumental && s.useVoice && !canUseVoice) {
         toast.error(
           selectedVoice ? 'This voice is still preparing' : 'Choose or verify a voice first',
         );
@@ -1468,11 +1511,7 @@ export function useStudio() {
     ...(state.instrumental ? [] : state.activeVocals),
   ];
 
-  const canSubmitGeneration = state.instrumental
-    ? state.prompt.trim().length >= 3 || allSelectedTags.length > 0
-    : state.prompt.trim().length >= 3 ||
-      state.lyrics.trim().length >= 3 ||
-      allSelectedTags.length > 0;
+  const canSubmitGeneration = isGeneratable(state, allSelectedTags.length);
 
   const canSubmitVibe =
     state.prompt.trim().length >= 2 ||
@@ -1505,7 +1544,6 @@ export function useStudio() {
     patch,
     dispatch,
     feedState,
-    feedPanelRef,
     options,
     generation,
     userAddr,
@@ -1518,8 +1556,8 @@ export function useStudio() {
     refreshVoices,
     rememberVoice,
     removeVoice,
-    togglePublic,
-    publicPending,
+    deletingSongIds,
+    handleDeleteTrack,
     effectiveVoiceDelivery,
     selectedVoice,
     canUseVoice,
