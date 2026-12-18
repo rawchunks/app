@@ -1,24 +1,22 @@
 import React from 'react';
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
-  Globe,
-  ListStart,
   Loader2,
-  Lock,
   Pause,
   Play,
   ShieldAlert,
   ShieldCheck,
   Sliders,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import { Cover } from '@/components/songs/cover';
+import { VoiceAction } from '@/components/songs/voice';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Glitch } from '@/components/ui/glitch';
+import { Pages } from '@/components/ui/pages';
 import { Tooltip } from '@/components/ui/tooltip';
 import { checkStatusLabel, useCheck } from '@/hooks/use-check';
 import type { StudioController } from '@/hooks/use-studio';
@@ -80,53 +78,17 @@ export interface StudioFeedProps {
 
 export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
   const {
-    state,
     patch,
     feedState,
-    feedPanelRef,
-    togglePublic,
-    publicPending,
+    deletingSongIds,
+    handleDeleteTrack,
   } = ctrl;
 
-  const feedTotalPages = Math.max(1, Math.ceil(feedState.tracks.length / state.feedPageSize));
-  const clampedFeedPage = Math.min(state.feedPage, feedTotalPages - 1);
-  const visibleFeedTracks = feedState.tracks.slice(
-    clampedFeedPage * state.feedPageSize,
-    (clampedFeedPage + 1) * state.feedPageSize,
-  );
-
   return (
-    <div ref={feedPanelRef} className="studio-panel-feed panel">
+    <div className="studio-panel-feed panel">
       <div className="studio-feed-header">
         <Glitch text="VARIATIONS" />
         <div className="studio-feed-header-right">
-          {feedTotalPages > 1 && (
-            <div className="studio-feed-pager">
-              <button
-                type="button"
-                className="queue-icon-btn"
-                disabled={clampedFeedPage <= 0}
-                onClick={() => patch({ feedPage: Math.max(0, clampedFeedPage - 1) })}
-                aria-label="Previous variations page"
-              >
-                <ChevronLeft size={13} />
-              </button>
-              <span className="queue-pager-info">
-                {clampedFeedPage + 1}/{feedTotalPages}
-              </span>
-              <button
-                type="button"
-                className="queue-icon-btn"
-                disabled={clampedFeedPage >= feedTotalPages - 1}
-                onClick={() =>
-                  patch({ feedPage: Math.min(feedTotalPages - 1, clampedFeedPage + 1) })
-                }
-                aria-label="Next variations page"
-              >
-                <ChevronRight size={13} />
-              </button>
-            </div>
-          )}
           <span className="studio-feed-count">{feedState.tracks.length}</span>
         </div>
       </div>
@@ -144,8 +106,19 @@ export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
           </span>
         </div>
       ) : (
-        <div className="studio-variations-list">
-          {visibleFeedTracks.map((t) => {
+        <Pages
+          items={feedState.tracks}
+          capacity={{
+            orientation: 'vertical',
+            itemHeight: 112,
+            gap: 10,
+            min: 2,
+            max: 6,
+          }}
+          resetKey={feedState.tracks[0]?.id ?? ''}
+          label="variations"
+          pageClassName="studio-variations-list"
+          renderItem={(t) => {
             const isPlayingThis = feedState.activeSong?.id === t.song.id && feedState.isPlaying;
             return (
               <div
@@ -265,16 +238,6 @@ export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
                   <div className="variation-card-actions">
                     {t.status === 'ready' && (
                       <>
-                        <Tooltip title="Play Next" description="Insert next in queue">
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            aria-label="PLAY NEXT"
-                            onClick={() => store.playNext(t.song)}
-                          >
-                            <ListStart size={12} />
-                          </Button>
-                        </Tooltip>
                         {onEditSong && (
                           <Tooltip title="Edit in DAW" description="Open multitrack workstation">
                             <Button
@@ -287,41 +250,37 @@ export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
                             </Button>
                           </Tooltip>
                         )}
+                        <VoiceAction song={t.song} variant="feed" />
                         <FeedCheckAction
                           song={t.song}
                           onOpen={(song) => patch({ checkReportSong: song })}
                         />
-                        <Tooltip
-                          title={t.song.public ? 'Make Private' : 'Make Public'}
-                          description={
-                            t.song.public
-                              ? 'Hide from public Market'
-                              : 'Publish to public Market'
-                          }
-                        >
-                          <Button
-                            variant={t.song.public ? 'secondary' : 'ghost'}
-                            size="xs"
-                            data-guide="studio.feed-visibility"
-                            aria-label={t.song.public ? 'MAKE PRIVATE' : 'MAKE PUBLIC'}
-                            disabled={Boolean(publicPending)}
-                            onClick={() =>
-                              t.song.public
-                                ? void togglePublic(t.song)
-                                : patch({ publishConfirmSong: t.song })
-                            }
-                          >
-                            {t.song.public ? <Globe size={12} /> : <Lock size={12} />}
-                          </Button>
-                        </Tooltip>
                       </>
+                    )}
+                    {(t.status === 'ready' || t.status === 'error') && (
+                      <Tooltip title="Delete" description="Delete this track permanently">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="variation-delete-btn"
+                          aria-label="DELETE"
+                          disabled={deletingSongIds.has(t.song.id)}
+                          onClick={() => void handleDeleteTrack(t.song.id, t.status)}
+                        >
+                          {deletingSongIds.has(t.song.id) ? (
+                            <Loader2 size={12} className="song-spin" />
+                          ) : (
+                            <Trash2 size={12} />
+                          )}
+                        </Button>
+                      </Tooltip>
                     )}
                   </div>
                 </div>
               </div>
             );
-          })}
-        </div>
+          }}
+        />
       )}
     </div>
   );
