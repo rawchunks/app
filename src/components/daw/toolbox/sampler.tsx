@@ -781,7 +781,7 @@ export function licenseLabel(source: LicenseSource): string {
 
 export function buildClearanceMessage(input: Clearance): string {
   return [
-    '=== RawChunks SAMPLE LICENSE CLEARANCE ===',
+    '=== Rawchunks SAMPLE LICENSE CLEARANCE ===',
     `Scan ID: ${input.scanId}`,
     `Audio Hash: ${input.audioHash}`,
     `License Type: ${licenseLabel(input.source)}`,
