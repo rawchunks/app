@@ -3679,6 +3679,9 @@ export const MaskingEqView: React.FC<MaskingEqViewProps> = ({
   onCarveApplied,
 }) => {
   const tracks = useDawStore((s) => s.tracks);
+  const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const automationLanes = useDawStore((s) => s.automationLanes);
   const storeSelectedId = useDawStore((s) => s.selectedTrackId);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const addTrackDevice = useDawStore((s) => s.addTrackDevice);
@@ -3747,9 +3750,12 @@ export const MaskingEqView: React.FC<MaskingEqViewProps> = ({
 
   const eqDevice = useMemo(() => {
     if (!activeTrack) return null;
-    if (isMasterTarget) return getMasterEqDevice(activeTrack) ?? null;
-    return activeTrack.devices?.find((d) => d.kind === 'eq') ?? null;
-  }, [isMasterTarget, activeTrack]);
+    const base = isMasterTarget
+      ? getMasterEqDevice(activeTrack) ?? null
+      : activeTrack.devices?.find((d) => d.kind === 'eq') ?? null;
+    if (!base) return null;
+    return readScopedDevice(activeTrack.id, base, automationLanes, selection, duration);
+  }, [isMasterTarget, activeTrack, automationLanes, selection, duration]);
 
   const bands: EqBand[] = useMemo(() => {
     if (eqDevice) {
@@ -3823,13 +3829,12 @@ export const MaskingEqView: React.FC<MaskingEqViewProps> = ({
         update[`b${idx}DynThreshold`] = patch.dynThreshold;
       }
       if (patch.dynSidechain !== undefined) update[`b${idx}DynSidechain`] = patch.dynSidechain;
-      updateTrackDevice(activeTrack.id, dev.id, {
+      updateScopedDeviceParams(activeTrack.id, dev.id, update, {
         enabled: true,
         bypassed: false,
-        params: { ...dev.params, ...update },
       });
     },
-    [activeTrack, ensureEqDevice, bandNum, updateTrackDevice],
+    [activeTrack, ensureEqDevice, bandNum],
   );
 
   const topCollision = collisions[0] ?? null;
