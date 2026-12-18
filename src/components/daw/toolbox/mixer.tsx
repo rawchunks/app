@@ -1,10 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Plus, Power, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useDawStore } from '@/lib/daw/store';
+import { applyScopedTrackParam } from '@/lib/daw/store/scope';
+import {
+  getActiveSectionSelection,
+  readScopedTrackBus,
+  readScopedTrackMixer,
+} from '@/lib/daw/window';
 import { dawEngine } from '@/lib/daw/engine';
 import { automationValueToNorm, dspHost, volumeToAutomationNorm } from '@/lib/daw/host';
 import {
-  DEFAULT_BUS,
   VOLUME_BOUNDS,
   type AuxReturnId,
   type DAWTrack,
@@ -491,6 +496,7 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
   const vcaState = useDawStore((s) => s.vcaGroups);
   const setVcaGain = useDawStore((s) => s.setVcaGain);
   const setVcaMute = useDawStore((s) => s.setVcaMute);
+  const setVcaSolo = useDawStore((s) => s.setVcaSolo);
 
   const handleVcaGain = (idx: number, gain: number) => {
     setVcaGain(idx, gain);
@@ -499,6 +505,11 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
   const handleVcaMute = (idx: number) => {
     const cur = vcaState.find((v) => v.index === idx) ?? vcaState[idx];
     setVcaMute(idx, !cur?.muted);
+  };
+
+  const handleVcaSolo = (idx: number) => {
+    const cur = vcaState.find((v) => v.index === idx) ?? vcaState[idx];
+    setVcaSolo(idx, !cur?.solo);
   };
 
   const groups = useMemo(() => {
@@ -632,14 +643,26 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
           </div>
           <div className="wb-vca-grid">
             {VCA_INDICES.map((vIdx) => {
-              const vca = vcaState.find((v) => v.index === vIdx) ?? vcaState[vIdx] ?? { gain: 1, muted: false };
+              const vca =
+                vcaState.find((v) => v.index === vIdx) ??
+                vcaState[vIdx] ?? {
+                  index: vIdx,
+                  name: `VCA ${vIdx + 1}`,
+                  gain: 1,
+                  muted: false,
+                  solo: false,
+                };
+              const vcaName = vca.name?.trim() || `VCA ${vIdx + 1}`;
               const membersCount = tracks.filter((t) => t.bus?.vcaIndex === vIdx).length;
               const pct = Math.max(0, Math.min(100, (vca.gain / 2) * 100));
               return (
                 <div key={vIdx} className="wb-vca-item">
-                  <span className="wb-vca-label">
-                    V{vIdx + 1}
-                    {membersCount > 0 ? `(${membersCount})` : ''}
+                  <span
+                    className="wb-vca-label"
+                    title={`${vcaName}${membersCount > 0 ? ` (${membersCount})` : ''}`}
+                  >
+                    {vcaName}
+                    {membersCount > 0 ? ` (${membersCount})` : ''}
                   </span>
                   <div
                     className="wb-color-slider is-slim wb-vca-slider"
@@ -648,7 +671,7 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
                     <div className="wb-color-slider-fill" style={{ width: `${pct}%` }} />
                     <input
                       type="range"
-                      aria-label={`VCA ${vIdx + 1} gain`}
+                      aria-label={`${vcaName} gain`}
                       min={0}
                       max={2}
                       step={0.02}
@@ -657,15 +680,26 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
                       onDoubleClick={() => handleVcaGain(vIdx, 1)}
                     />
                   </div>
-                  <button
-                    type="button"
-                    className={`wb-msr-btn wb-vca-mute ${vca.muted ? 'm-on' : ''}`}
-                    aria-label={`Mute VCA ${vIdx + 1}`}
-                    aria-pressed={vca.muted}
-                    onClick={() => handleVcaMute(vIdx)}
-                  >
-                    M
-                  </button>
+                  <div className="wb-aux-slot-actions">
+                    <button
+                      type="button"
+                      className={`wb-msr-btn wb-vca-mute ${vca.muted ? 'm-on' : ''}`}
+                      aria-label={`Mute ${vcaName}`}
+                      aria-pressed={Boolean(vca.muted)}
+                      onClick={() => handleVcaMute(vIdx)}
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      className={`wb-msr-btn wb-vca-mute ${vca.solo ? 's-on' : ''}`}
+                      aria-label={`Solo ${vcaName}`}
+                      aria-pressed={Boolean(vca.solo)}
+                      onClick={() => handleVcaSolo(vIdx)}
+                    >
+                      S
+                    </button>
+                  </div>
                 </div>
               );
             })}
