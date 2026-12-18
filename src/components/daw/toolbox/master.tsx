@@ -3,6 +3,16 @@ import { Maximize2, RotateCcw, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
+import {
+  applyScopedSculpt,
+  applyScopedTrackParam,
+  updateScopedDeviceParams,
+} from '@/lib/daw/store/scope';
+import {
+  getActiveSectionSelection,
+  readScopedDevice,
+  readScopedTrackBus,
+} from '@/lib/daw/window';
 import { dawEngine } from '@/lib/daw/engine';
 import { dspHost } from '@/lib/daw/host';
 import {
@@ -11,6 +21,7 @@ import {
   DEFAULT_WAVE_SCULPT,
   createDefaultDevice,
   createDefaultWaveSculpt,
+  findSectionEditForRegion,
   type EqBand,
   type WaveSculptState,
 } from '@/lib/daw/types';
@@ -801,6 +812,9 @@ function ensureStoreMasterChain() {
  */
 function useMasterBusChain() {
   const masterTrack = useDawStore((s) => s.tracks.find((t) => t.id === 'master'));
+  const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const automationLanes = useDawStore((s) => s.automationLanes);
   const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
   const pushHistory = useDawStore((s) => s.pushHistory);
@@ -808,8 +822,20 @@ function useMasterBusChain() {
   const setMatchTargetLufs = useDawStore((s) => s.setMatchTargetLufs);
   const [matching, setMatching] = useState(false);
 
-  const eqDev = useMemo(() => getMasterEqDevice(masterTrack), [masterTrack]);
-  const limDev = useMemo(() => getMasterLimiterDevice(masterTrack), [masterTrack]);
+  const rawEqDev = useMemo(() => getMasterEqDevice(masterTrack), [masterTrack]);
+  const rawLimDev = useMemo(() => getMasterLimiterDevice(masterTrack), [masterTrack]);
+  const eqDev = useMemo(
+    () => (rawEqDev ? readScopedDevice('master', rawEqDev, automationLanes, selection, duration) : null),
+    [rawEqDev, automationLanes, selection, duration],
+  );
+  const limDev = useMemo(
+    () => (rawLimDev ? readScopedDevice('master', rawLimDev, automationLanes, selection, duration) : null),
+    [rawLimDev, automationLanes, selection, duration],
+  );
+  const scopedMasterBus = useMemo(
+    () => readScopedTrackBus(masterTrack, automationLanes, selection, duration),
+    [masterTrack, automationLanes, selection, duration],
+  );
   const compDev = useMemo(
     () => (masterTrack?.devices ?? []).find((d) => d.kind === 'comp') ?? null,
     [masterTrack?.devices],
@@ -847,31 +873,29 @@ function useMasterBusChain() {
     return raw === 'none' || raw === 'shaped' ? raw : 'tpdf';
   }, [limDev?.params?.ditherShape]);
 
-  const widthPct = Math.round(((masterTrack?.bus?.width ?? DEFAULT_BUS.width) * 100));
+  const widthPct = Math.round(((scopedMasterBus.width ?? DEFAULT_BUS.width) * 100));
   const busCompActive = Boolean(compDev && compDev.enabled && !compDev.bypassed);
 
   const updateLimiterParams = useCallback(
     (patch: Record<string, number | string | boolean>) => {
       const { limiter } = ensureStoreMasterChain();
-      updateTrackDevice('master', limiter.id, {
+      updateScopedDeviceParams('master', limiter.id, patch, {
         enabled: true,
         bypassed: false,
-        params: { ...limiter.params, ...patch },
       });
     },
-    [updateTrackDevice],
+    [],
   );
 
   const updateEqGlobal = useCallback(
     (patch: Record<string, number | string | boolean>) => {
       const { eq } = ensureStoreMasterChain();
-      updateTrackDevice('master', eq.id, {
+      updateScopedDeviceParams('master', eq.id, patch, {
         enabled: true,
         bypassed: false,
-        params: { ...eq.params, ...patch },
       });
     },
-    [updateTrackDevice],
+    [],
   );
 
   const updateEqBand = useCallback(
@@ -880,39 +904,38 @@ function useMasterBusChain() {
       if (idx < 0) return;
       const n = idx + 1;
       const { eq } = ensureStoreMasterChain();
-      const nextParams: Record<string, number | string | boolean> = { ...eq.params };
-      if (patch.freq !== undefined) nextParams[`b${n}Freq`] = patch.freq;
-      if (patch.gainDb !== undefined) nextParams[`b${n}Gain`] = patch.gainDb;
-      if (patch.q !== undefined) nextParams[`b${n}Q`] = patch.q;
-      if (patch.type !== undefined) nextParams[`b${n}Type`] = patch.type;
-      if (patch.mode !== undefined) nextParams[`b${n}Mode`] = patch.mode;
-      if (patch.enabled !== undefined) nextParams[`b${n}Enabled`] = patch.enabled;
-      if (patch.dynamic !== undefined) nextParams[`b${n}DynRange`] = patch.dynamic;
-      if (patch.dynThreshold !== undefined) nextParams[`b${n}DynThreshold`] = patch.dynThreshold;
-      updateTrackDevice('master', eq.id, {
+      const paramPatch: Record<string, number | string | boolean> = {};
+      if (patch.freq !== undefined) paramPatch[`b${n}Freq`] = patch.freq;
+      if (patch.gainDb !== undefined) paramPatch[`b${n}Gain`] = patch.gainDb;
+      if (patch.q !== undefined) paramPatch[`b${n}Q`] = patch.q;
+      if (patch.type !== undefined) paramPatch[`b${n}Type`] = patch.type;
+      if (patch.mode !== undefined) paramPatch[`b${n}Mode`] = patch.mode;
+      if (patch.enabled !== undefined) paramPatch[`b${n}Enabled`] = patch.enabled;
+      if (patch.dynamic !== undefined) paramPatch[`b${n}DynRange`] = patch.dynamic;
+      if (patch.dynThreshold !== undefined) paramPatch[`b${n}DynThreshold`] = patch.dynThreshold;
+      updateScopedDeviceParams('master', eq.id, paramPatch, {
         enabled: true,
         bypassed: false,
-        params: nextParams,
       });
     },
-    [updateTrackDevice],
+    [],
   );
 
   const flattenEqBands = useCallback(() => {
     const { eq } = ensureStoreMasterChain();
-    const nextParams: Record<string, number | string | boolean> = { ...eq.params };
+    const flatPatch: Record<string, number> = {};
     for (let i = 1; i <= 8; i++) {
-      nextParams[`b${i}Gain`] = 0;
+      flatPatch[`b${i}Gain`] = 0;
     }
-    updateTrackDevice('master', eq.id, { params: nextParams });
-  }, [updateTrackDevice]);
+    updateScopedDeviceParams('master', eq.id, flatPatch);
+  }, []);
 
   const setWidthPct = useCallback(
     (pct: number) => {
       const clamped = Math.max(0, Math.min(200, pct));
-      updateTrackBus('master', { width: clamped / 100 });
+      applyScopedTrackParam('master', 'width', clamped / 100);
     },
-    [updateTrackBus],
+    [],
   );
 
   const resetMasterChain = useCallback(() => {
