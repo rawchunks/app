@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Play, Square } from 'lucide-react';
 import { useDawStore } from '@/lib/daw/store';
 import { dawEngine } from '@/lib/daw/engine';
 import { dspHost } from '@/lib/daw/host';
+import { secondsPerBar } from '@/lib/daw/snap';
 import type { ScoreSection } from '@/lib/daw/types';
 import { Tooltip } from '@/components/ui/tooltip';
 
@@ -65,10 +66,9 @@ export const ClipLauncher: React.FC<ClipLauncherProps> = ({ quantBars = 1, onCyc
 
   useEffect(() => {
     cancelQueuedLaunch();
-  }, [bpm, quantBars, cancelQueuedLaunch]);
+  }, [bpm, timeSignature, quantBars, cancelQueuedLaunch]);
 
-  const beatsPerBar = timeSignature?.[0] || 4;
-  const secPerBar = (60 / Math.max(40, bpm || 120)) * beatsPerBar;
+  const secPerBar = secondsPerBar(bpm, timeSignature);
   const totalDur = Math.max(1, duration || songScore?.durationSec || 180);
 
   const sections = useMemo<ScoreSection[]>(() => {
