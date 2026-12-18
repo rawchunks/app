@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import {
   ChevronDown,
   Maximize2,
@@ -15,6 +16,7 @@ import { useDawStore } from '@/lib/daw/store';
 import type { DAWTrack } from '@/lib/daw/types';
 import { dawEngine } from '@/lib/daw/engine';
 import { extractContext } from '@/lib/daw/context';
+import { resolveComposerCredits } from '@/lib/daw/pricing';
 import {
   GM_DRUM_KIT,
   getScaleAndChordReference,
@@ -226,6 +228,8 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   const updateStrudelCode = useDawStore((s) => s.updateStrudelCode);
   const bpm = useDawStore((s) => s.bpm);
   const timeSignature = useDawStore((s) => s.timeSignature);
+  const meterMap = useDawStore((s) => s.meterMap);
+  const tempoMap = useDawStore((s) => s.tempoMap);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const songId = useDawStore((s) => s.songId);
   const keyScale = useDawStore((s) => s.songScore?.key || s.keyScale);
@@ -291,11 +295,26 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     (t) => t.type !== 'strudel' && t.type !== 'pianoroll' && t.type !== 'sequencer',
   );
 
-  const composeCredits = useMemo(() => {
-    const cached = readTimed<Options>('music:options')?.data;
-    const task = cached?.editing?.tasks?.find((t) => t.id === 'strudel' || t.id === 'code');
-    return typeof task?.credits === 'number' && task.credits > 0 ? task.credits : null;
-  }, []);
+  const queryClient = useContext(QueryClientContext);
+  const [optionsSnapshot, setOptionsSnapshot] = useState<Options | undefined>(
+    () => queryClient?.getQueryData<Options>(['music-options']) ?? readTimed<Options>('music:options')?.data,
+  );
+  useEffect(() => {
+    const sync = () => {
+      const next =
+        queryClient?.getQueryData<Options>(['music-options']) ?? readTimed<Options>('music:options')?.data;
+      if (next) setOptionsSnapshot(next);
+    };
+    sync();
+    if (!queryClient) return;
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.query.queryKey[0] === 'music-options') sync();
+    });
+  }, [queryClient]);
+  const composeCredits = useMemo(
+    () => resolveComposerCredits(optionsSnapshot?.editing),
+    [optionsSnapshot?.editing],
+  );
 
   const initialTrackCode = patternTrack?.patternCode ?? patternTrack?.strudelCode ?? '';
   const [code, setCode] = useState<string>(initialTrackCode);
@@ -413,15 +432,16 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     }
   }, [patternTrack?.id, patternTrack?.activeVersionId, patternTrack?.strudelCode, patternTrack?.patternCode]);
 
-  // Keep running pattern schedule locked to BPM changes without double-scheduling
+  // Keep running pattern schedule locked to BPM, meter, and tempo map changes
   useEffect(() => {
     if (!isPlaying || !isRunning || !code.trim()) return;
+    if (patternTrack?.frozen) return;
     if (patternTrack) {
       dawEngine.scheduleStrudel(patternTrack.id, code, bpm);
     } else {
       previewCodeLayer({ code, bpm });
     }
-  }, [bpm]);
+  }, [bpm, timeSignature, meterMap, tempoMap]);
 
   const handleEvaluate = async (overrideCode?: string) => {
     const targetCode = overrideCode !== undefined ? overrideCode : code;
@@ -437,6 +457,10 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       }
       clearDraftPreview(DRAFT_CODE_PREVIEW_ID);
       const target = ensureCodeTrack();
+      if (target.frozen) {
+        toast.info('Unfreeze pattern track to audition live changes');
+        return;
+      }
       flushPendingCodeSync(target.id, targetCode);
       dawEngine.scheduleStrudel(target.id, targetCode, bpm);
       if (!isPlaying) {
@@ -458,8 +482,27 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     }
   };
 
+  const isFrozen = Boolean(patternTrack?.frozen);
+
   const handleFreezePattern = async () => {
     if (isFreezing) return;
+    if (patternTrack?.frozen) {
+      setIsFreezing(true);
+      try {
+        const ok = await useDawStore.getState().unfreezeTrack(patternTrack.id);
+        if (ok) {
+          appendLog('info', `Unfroze "${patternTrack.name}" to live pattern`);
+          toast.success(`Unfroze "${patternTrack.name}"`);
+        }
+      } catch (err) {
+        const msg = sanitizeUiError(err, 'Pattern unfreeze failed');
+        appendLog('err', msg);
+        toast.error(msg);
+      } finally {
+        setIsFreezing(false);
+      }
+      return;
+    }
     const trimmed = code.trim();
     if (!trimmed) {
       toast.info('Enter pattern code before freezing to a clip');
@@ -472,22 +515,18 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
     }
     setIsFreezing(true);
     try {
+      clearDraftPreview(DRAFT_CODE_PREVIEW_ID);
       const target = ensureCodeTrack();
       flushPendingCodeSync(target.id, trimmed);
-      const freezeFn = (
-        dawEngine as unknown as {
-          freezePatternTrack?: (
-            trackId: string,
-          ) => Promise<{ duration: number; midiNotes: unknown[] } | null>;
-        }
-      ).freezePatternTrack;
-      if (typeof freezeFn !== 'function') {
-        toast.error('Pattern freeze is unavailable');
-        return;
-      }
-      const res = await freezeFn.call(dawEngine, target.id);
-      if (res) {
-        appendLog('ok', `Frozen pattern clip (${res.duration.toFixed(1)}s · ${res.midiNotes.length} notes)`);
+      const ok = await useDawStore.getState().freezeTrack(target.id);
+      if (ok) {
+        setIsRunning(false);
+        const frozenClip = useDawStore
+          .getState()
+          .tracks.find((t) => t.id === target.id)
+          ?.clips?.[0];
+        const durTxt = frozenClip ? `${frozenClip.duration.toFixed(1)}s` : 'clip';
+        appendLog('ok', `Frozen pattern clip (${durTxt})`);
         toast.success(`Frozen "${target.name}" onto timeline clip`);
       } else {
         toast.info('No pattern events to freeze');
@@ -810,17 +849,30 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
         )}
 
         <Tooltip
-          title="Freeze Pattern to Clip"
-          description="Render this live pattern into a timeline audio & note clip"
+          title={isFrozen ? 'Unfreeze Pattern Track' : 'Freeze Pattern to Clip'}
+          description={
+            isFrozen
+              ? 'Restore live pattern playback and active FX chain'
+              : 'Render this live pattern into a timeline audio clip'
+          }
         >
           <button
             type="button"
-            className="wb-btn-xs is-cyan"
-            disabled={isFreezing || !code.trim() || !livePreview.valid}
+            className={`wb-btn-xs is-cyan ${isFrozen ? 'active' : ''}`}
+            aria-pressed={isFrozen}
+            disabled={isFreezing || (!isFrozen && (!code.trim() || !livePreview.valid))}
             onClick={() => void handleFreezePattern()}
           >
             <Snowflake size={11} />
-            <span>{isFreezing ? 'FREEZING...' : 'FREEZE'}</span>
+            <span>
+              {isFreezing
+                ? isFrozen
+                  ? 'UNFREEZING...'
+                  : 'FREEZING...'
+                : isFrozen
+                  ? 'UNFREEZE'
+                  : 'FREEZE'}
+            </span>
           </button>
         </Tooltip>
 
