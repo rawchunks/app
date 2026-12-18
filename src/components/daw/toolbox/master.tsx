@@ -1080,8 +1080,11 @@ export const Master: React.FC<MasterProps> = ({
   const abCompareOriginal = useDawStore((s) => s.abCompareOriginal);
   const pushHistory = useDawStore((s) => s.pushHistory);
   const masterTrack = useDawStore((s) => s.tracks.find((t) => t.id === 'master'));
-  const updateTrackSculpt = useDawStore((s) => s.updateTrackSculpt);
+  const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const sectionEdits = useDawStore((s) => s.sectionEdits);
   const resetTrackSculpt = useDawStore((s) => s.resetTrackSculpt);
+  const resetSectionEdit = useDawStore((s) => s.resetSectionEdit);
 
   const {
     eqBands,
@@ -1150,7 +1153,13 @@ export const Master: React.FC<MasterProps> = ({
     }
   }, [busCompActive]);
 
-  const sculpt = masterTrack?.sculpt ?? DEFAULT_WAVE_SCULPT;
+  const activeSectionWin = getActiveSectionSelection(selection, duration);
+  const activeSectionSculpt = activeSectionWin
+    ? findSectionEditForRegion(sectionEdits, activeSectionWin)?.sculpt
+    : undefined;
+  const sculpt = activeSectionWin
+    ? (activeSectionSculpt ?? DEFAULT_WAVE_SCULPT)
+    : (masterTrack?.sculpt ?? DEFAULT_WAVE_SCULPT);
   const activeSculptPreset = matchSculptPreset(sculpt);
   const visibleBands = eqBank === 0 ? eqBands.slice(0, 4) : eqBands.slice(4, 8);
 
@@ -1766,9 +1775,13 @@ export const Master: React.FC<MasterProps> = ({
                     className={`wb-preset-pill ${activeSculptPreset === preset.id ? 'active' : ''}`}
                     onClick={() => {
                       if (preset.id === 'flat') {
-                        resetTrackSculpt('master');
+                        if (activeSectionWin) {
+                          resetSectionEdit(activeSectionWin);
+                        } else {
+                          resetTrackSculpt('master');
+                        }
                       } else {
-                        updateTrackSculpt('master', {
+                        applyScopedSculpt('master', {
                           ...createDefaultWaveSculpt(),
                           crest: preset.crest,
                           texture: preset.texture,
@@ -1917,8 +1930,8 @@ export const Master: React.FC<MasterProps> = ({
                         max={1}
                         step={0.02}
                         value={sculpt.crest}
-                        onChange={(e) => updateTrackSculpt('master', { crest: parseFloat(e.target.value) })}
-                        onDoubleClick={() => updateTrackSculpt('master', { crest: 0 })}
+                        onChange={(e) => applyScopedSculpt('master', { crest: parseFloat(e.target.value) })}
+                        onDoubleClick={() => applyScopedSculpt('master', { crest: 0 })}
                       />
                     </div>
                   </div>
@@ -1942,8 +1955,8 @@ export const Master: React.FC<MasterProps> = ({
                         max={1}
                         step={0.02}
                         value={sculpt.texture}
-                        onChange={(e) => updateTrackSculpt('master', { texture: parseFloat(e.target.value) })}
-                        onDoubleClick={() => updateTrackSculpt('master', { texture: 0 })}
+                        onChange={(e) => applyScopedSculpt('master', { texture: parseFloat(e.target.value) })}
+                        onDoubleClick={() => applyScopedSculpt('master', { texture: 0 })}
                       />
                     </div>
                   </div>
@@ -1964,8 +1977,8 @@ export const Master: React.FC<MasterProps> = ({
                         max={1}
                         step={0.02}
                         value={sculpt.drive}
-                        onChange={(e) => updateTrackSculpt('master', { drive: parseFloat(e.target.value) })}
-                        onDoubleClick={() => updateTrackSculpt('master', { drive: 0 })}
+                        onChange={(e) => applyScopedSculpt('master', { drive: parseFloat(e.target.value) })}
+                        onDoubleClick={() => applyScopedSculpt('master', { drive: 0 })}
                       />
                     </div>
                   </div>
@@ -1989,8 +2002,8 @@ export const Master: React.FC<MasterProps> = ({
                         max={0.45}
                         step={0.01}
                         value={sculpt.fadeIn}
-                        onChange={(e) => updateTrackSculpt('master', { fadeIn: parseFloat(e.target.value) })}
-                        onDoubleClick={() => updateTrackSculpt('master', { fadeIn: 0 })}
+                        onChange={(e) => applyScopedSculpt('master', { fadeIn: parseFloat(e.target.value) })}
+                        onDoubleClick={() => applyScopedSculpt('master', { fadeIn: 0 })}
                       />
                     </div>
                   </div>
@@ -2014,8 +2027,8 @@ export const Master: React.FC<MasterProps> = ({
                         max={0.45}
                         step={0.01}
                         value={sculpt.fadeOut}
-                        onChange={(e) => updateTrackSculpt('master', { fadeOut: parseFloat(e.target.value) })}
-                        onDoubleClick={() => updateTrackSculpt('master', { fadeOut: 0 })}
+                        onChange={(e) => applyScopedSculpt('master', { fadeOut: parseFloat(e.target.value) })}
+                        onDoubleClick={() => applyScopedSculpt('master', { fadeOut: 0 })}
                       />
                     </div>
                   </div>
