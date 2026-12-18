@@ -732,9 +732,16 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
   const ensureDynamicAuxTrack = useDawStore((s) => s.ensureDynamicAuxTrack);
   const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
+  const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const automationLanes = useDawStore((s) => s.automationLanes);
+  const vcaGroups = useDawStore((s) => s.vcaGroups);
   const targetTrack =
     selectedTrack && selectedTrack.id !== 'master' ? selectedTrack : channels[0];
-  const targetBus = targetTrack?.bus ?? DEFAULT_BUS;
+  const targetBus = useMemo(
+    () => readScopedTrackBus(targetTrack, automationLanes, selection, duration),
+    [targetTrack, automationLanes, selection, duration],
+  );
   const targetAutoMode = targetTrack?.autoMode ?? 'read';
   const busTouchRef = useRef<{ param: 'sendA' | 'sendB' | 'trimDb' | 'width'; baselineNorm: number; baselineRaw: number } | null>(null);
 
@@ -829,6 +836,10 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
   const handleUpdatePrimarySend = (auxIdx: 0 | 1, gain: number) => {
     if (!targetTrack) return;
     const key = auxIdx === 0 ? 'sendA' : 'sendB';
+    if (targetAutoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+      applyScopedTrackParam(targetTrack.id, key, gain);
+      return;
+    }
     const hasEntry = extraSends.some((s) => s.auxIdx === auxIdx);
     const nextSends = hasEntry
       ? extraSends.map((s) => (s.auxIdx === auxIdx ? { ...s, gain } : s))
@@ -943,11 +954,14 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                   onChange={(e) => handleAssignVca(e.target.value)}
                 >
                   <option value="">VCA: OFF</option>
-                  {VCA_INDICES.map((vIdx) => (
-                    <option key={vIdx} value={String(vIdx)}>
-                      VCA {vIdx + 1}
-                    </option>
-                  ))}
+                  {VCA_INDICES.map((vIdx) => {
+                    const vca = vcaGroups.find((v) => v.index === vIdx) ?? vcaGroups[vIdx];
+                    return (
+                      <option key={vIdx} value={String(vIdx)}>
+                        {vca?.name?.trim() || `VCA ${vIdx + 1}`}
+                      </option>
+                    );
+                  })}
                 </select>
               </Tooltip>
             </div>
@@ -1117,12 +1131,20 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                       onPointerCancel={endBusTouch}
                       onChange={(e) => {
                         const v = parseFloat(e.target.value);
-                        updateTrackBus(targetTrack.id, { trimDb: v });
-                        recordBusAuto('trimDb', v);
+                        if (targetAutoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+                          applyScopedTrackParam(targetTrack.id, 'trimDb', v);
+                        } else {
+                          updateTrackBus(targetTrack.id, { trimDb: v });
+                          recordBusAuto('trimDb', v);
+                        }
                       }}
                       onDoubleClick={() => {
-                        updateTrackBus(targetTrack.id, { trimDb: 0 });
-                        recordBusAuto('trimDb', 0);
+                        if (targetAutoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+                          applyScopedTrackParam(targetTrack.id, 'trimDb', 0);
+                        } else {
+                          updateTrackBus(targetTrack.id, { trimDb: 0 });
+                          recordBusAuto('trimDb', 0);
+                        }
                       }}
                     />
                   </div>
@@ -1155,12 +1177,20 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                       onPointerCancel={endBusTouch}
                       onChange={(e) => {
                         const v = parseFloat(e.target.value);
-                        updateTrackBus(targetTrack.id, { width: v });
-                        recordBusAuto('width', v);
+                        if (targetAutoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+                          applyScopedTrackParam(targetTrack.id, 'width', v);
+                        } else {
+                          updateTrackBus(targetTrack.id, { width: v });
+                          recordBusAuto('width', v);
+                        }
                       }}
                       onDoubleClick={() => {
-                        updateTrackBus(targetTrack.id, { width: 1 });
-                        recordBusAuto('width', 1);
+                        if (targetAutoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+                          applyScopedTrackParam(targetTrack.id, 'width', 1);
+                        } else {
+                          updateTrackBus(targetTrack.id, { width: 1 });
+                          recordBusAuto('width', 1);
+                        }
                       }}
                     />
                   </div>
