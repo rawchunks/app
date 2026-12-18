@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { canonical, same } from '@/lib/address';
 import { api } from '@/lib/api/client';
 import { generateCover, uploadCover } from '@/lib/api/media';
+import { deleteSong } from '@/lib/api/songs';
 import { UnpaidError } from '@/lib/api/stream';
 import { sanitizeError } from '@/lib/api/voices';
 import { startMicRecording, type MicRecorder } from '@/lib/audio/recorder';
@@ -28,7 +29,6 @@ import {
   useCreatorAlbums,
 } from './use-albums';
 import { useOptions } from './use-options';
-import { usePublic } from './use-public';
 import { useSession } from './use-session';
 import { useVoices, voiceReady } from './use-voices';
 
@@ -119,8 +119,6 @@ export interface StudioState {
   licenses: number;
   licensesInput: string;
   mobilePocket: 'create' | 'feed';
-  feedPage: number;
-  feedPageSize: number;
   coverUrl: string | null;
   isGeneratingCover: boolean;
   selectedAlbumId: string;
@@ -141,7 +139,6 @@ export interface StudioState {
   vibeRecordingSeconds: number;
   isPlayingVibeAudio: boolean;
   activeModal: StudioModal;
-  publishConfirmSong: Song | null;
   checkReportSong: Song | null;
   audioDurationSeconds: number | null;
   bpm: number | null;
@@ -184,8 +181,6 @@ const initialState: StudioState = {
   licenses: 20,
   licensesInput: '20',
   mobilePocket: 'create',
-  feedPage: 0,
-  feedPageSize: 4,
   coverUrl: null,
   isGeneratingCover: false,
   selectedAlbumId: '',
@@ -206,7 +201,6 @@ const initialState: StudioState = {
   vibeRecordingSeconds: 0,
   isPlayingVibeAudio: false,
   activeModal: null,
-  publishConfirmSong: null,
   checkReportSong: null,
   audioDurationSeconds: null,
   bpm: null,
@@ -237,6 +231,17 @@ function reducer(state: StudioState, action: StudioAction): StudioState {
     case 'updateField':
       return { ...state, [action.field]: action.updater(state[action.field]) };
   }
+}
+
+export function isGeneratable(
+  s: Pick<StudioState, 'instrumental' | 'prompt' | 'lyrics'>,
+  tagCount: number,
+): boolean {
+  const promptTrimmed = s.prompt.trim();
+  if (promptTrimmed.length > 0 && promptTrimmed.length < 3) return false;
+  return s.instrumental
+    ? promptTrimmed.length >= 3 || tagCount > 0
+    : promptTrimmed.length >= 3 || s.lyrics.trim().length >= 3 || tagCount > 0;
 }
 
 export function useStudio() {
