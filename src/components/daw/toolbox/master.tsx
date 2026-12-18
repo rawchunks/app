@@ -2056,7 +2056,9 @@ const CompactEqBandPill: React.FC<CompactEqBandPillProps> = ({ band, color, onUp
   useEffect(() => {
     return bindWheel(pillRef.current, (e) => {
       e.preventDefault();
-      const eqDev = getMasterEqDevice(useDawStore.getState().tracks);
+      const st = useDawStore.getState();
+      const rawEq = getMasterEqDevice(st.tracks);
+      const eqDev = rawEq ? readScopedDevice('master', rawEq, st.automationLanes, st.selection, st.duration) : null;
       const liveBand = readBandsFromEqParams(eqDev?.params).find((b) => b.id === band.id);
       const curGain = liveBand ? liveBand.gainDb : band.gainDb;
       const delta = e.deltaY < 0 ? 0.5 : -0.5;
