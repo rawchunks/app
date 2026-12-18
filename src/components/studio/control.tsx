@@ -64,13 +64,21 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
   };
 
   const selectSection = (section: 'details' | 'params') => {
-    const compactMobile =
-      typeof window !== 'undefined' && window.innerWidth <= 768 && window.innerHeight <= 620;
-    patch(compactMobile ? { activeSection: section, financialsOpen: false } : { activeSection: section });
+    const compactViewport =
+      typeof window !== 'undefined' &&
+      (window.innerHeight <= 540 || (window.innerWidth <= 768 && window.innerHeight <= 620));
+    patch(
+      compactViewport
+        ? { activeSection: section, financialsOpen: false }
+        : { activeSection: section },
+    );
   };
 
   const canGenerateCover = Boolean(
-    state.prompt.trim() || state.lyrics.trim() || state.title.trim(),
+    state.prompt.trim() ||
+      (!state.instrumental && state.lyrics.trim()) ||
+      state.title.trim() ||
+      allSelectedTags.length > 0,
   );
 
   const tsLabel = state.timeSignature
@@ -144,15 +152,21 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                 <span>PROMPT</span>
                 <span className="studio-field-optional">
                   {state.instrumental
-                    ? 'REQUIRED'
-                    : state.lyrics.trim().length >= 3
+                    ? allSelectedTags.length > 0
+                      ? 'OPTIONAL'
+                      : 'REQUIRED'
+                    : state.lyrics.trim().length >= 3 || allSelectedTags.length > 0
                       ? 'OPTIONAL'
                       : 'OR LYRICS'}
                 </span>
               </label>
               <textarea
                 className="cyber-input-field"
-                placeholder="Describe style, rhythm, soundscapes, instruments..."
+                placeholder={
+                  state.instrumental
+                    ? 'Describe style, rhythm, soundscapes, instruments...'
+                    : 'Describe style, instruments, or paste lyrics...'
+                }
                 value={state.prompt}
                 onChange={(e) => patch({ prompt: e.target.value })}
               />
@@ -166,7 +180,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                   <span className="studio-field-optional">
                     {state.instrumental
                       ? '(MUTED)'
-                      : state.prompt.trim().length >= 3
+                      : state.prompt.trim().length >= 3 || allSelectedTags.length > 0
                         ? '(OPTIONAL)'
                         : '(OR PROMPT)'}
                   </span>
@@ -197,7 +211,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                     <button
                       type="button"
                       disabled={state.instrumental}
-                      className={`studio-param-pill-mini ${state.selectedLanguage ? 'configured' : ''}`}
+                      className={`studio-param-pill-mini ${!state.instrumental && state.selectedLanguage ? 'configured' : ''}`}
                       onClick={() => patch({ activeModal: 'language' })}
                       aria-label="Configure vocal language"
                     >
@@ -235,7 +249,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
                         disabled={state.instrumental}
                         aria-haspopup="listbox"
                         aria-expanded={state.activeModal === 'voice'}
-                        className={`studio-param-pill-mini ${state.useVoice && voiceName ? 'configured' : ''}`}
+                        className={`studio-param-pill-mini ${!state.instrumental && state.useVoice && voiceName ? 'configured' : ''}`}
                         onClick={() =>
                           patch({ activeModal: state.activeModal === 'voice' ? null : 'voice' })
                         }
