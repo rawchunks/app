@@ -64,7 +64,7 @@ export function useStudioGuide(ctrl: StudioController): void {
           };
         }
 
-        const feed = ['S8', 'C6'].includes(id);
+        const feed = id === 'S8';
         const vibe = ['S2', 'V1', 'V2', 'V3', 'V4'].includes(id);
         const wantsLyrics =
           id === 'S4' || id.startsWith('L') || id === 'P2' || id === 'O1' || id === 'O2';
@@ -220,12 +220,6 @@ export function useStudioGuide(ctrl: StudioController): void {
           return {
             ...result,
             entity: trackId,
-            description:
-              id === 'C6'
-                ? track.song.public
-                  ? 'MAKE PRIVATE hides the track’s Market listing.'
-                  : 'MAKE PUBLIC mints the track if needed and lists it on Market.'
-                : undefined,
           };
         }
         return result;
