@@ -1300,6 +1300,9 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const pushHistory = useDawStore((s) => s.pushHistory);
+  const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const automationLanes = useDawStore((s) => s.automationLanes);
 
   const railRef = useRef<HTMLDivElement | null>(null);
   const touchStateRef = useRef<{
@@ -1312,11 +1315,19 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   const isMaster = track.id === 'master';
   const color = isMaster ? 'var(--mint)' : track.color || getStemColor(track.name);
   const code = formatTrackBadgeCode(track);
-  const vol = track.mixer?.volume ?? track.volume ?? VOLUME_BOUNDS.default;
-  const pan = track.mixer?.pan ?? track.pan ?? 0;
+  const scopedMixer = useMemo(
+    () => readScopedTrackMixer(track, automationLanes, selection, duration),
+    [track, automationLanes, selection, duration],
+  );
+  const scopedBus = useMemo(
+    () => readScopedTrackBus(track, automationLanes, selection, duration),
+    [track, automationLanes, selection, duration],
+  );
+  const vol = scopedMixer.volume;
+  const pan = scopedMixer.pan;
   const muted = Boolean(track.mixer?.muted ?? track.muted);
   const solo = Boolean(track.mixer?.solo ?? track.solo);
-  const bus = track.bus ?? DEFAULT_BUS;
+  const bus = scopedBus;
   const masterWidthPct = Math.round((bus.width ?? 1) * 100);
   const autoMode = track.autoMode ?? 'read';
   const fxCount = countActiveFx(track);
@@ -1385,6 +1396,10 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   };
 
   const applyVolumeChange = (nextVol: number) => {
+    if (autoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+      applyScopedTrackParam(track.id, 'volume', nextVol);
+      return;
+    }
     updateTrackMixer(track.id, { volume: nextVol });
     const norm = volumeToAutomationNorm(nextVol);
     if (touchStateRef.current?.param === 'volume') {
@@ -1397,6 +1412,10 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   };
 
   const applyPanChange = (nextPan: number) => {
+    if (autoMode === 'read' && getActiveSectionSelection(selection, duration)) {
+      applyScopedTrackParam(track.id, 'pan', nextPan);
+      return;
+    }
     updateTrackMixer(track.id, { pan: nextPan });
     const norm = automationValueToNorm('pan', nextPan);
     if (touchStateRef.current?.param === 'pan') {
@@ -1439,7 +1458,7 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
   const handleCycleHpf = () => {
     const idx = HPF_STEPS.findIndex((hz) => hz >= (bus.hpfHz || 0));
     const nextHz = HPF_STEPS[(idx + 1) % HPF_STEPS.length];
-    updateTrackBus(track.id, { hpfHz: nextHz });
+    applyScopedTrackParam(track.id, 'hpfHz', nextHz);
   };
 
   const dbLabel = formatVolDb(vol);
@@ -1582,11 +1601,11 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
                 onClick={(e) => {
                   e.stopPropagation();
                   const next = masterWidthPct >= 140 ? 100 : masterWidthPct + 10;
-                  updateTrackBus('master', { width: next / 100 });
+                  applyScopedTrackParam('master', 'width', next / 100);
                 }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
-                  updateTrackBus('master', { width: 1 });
+                  applyScopedTrackParam('master', 'width', 1);
                 }}
               >
                 {masterWidthPct}%
@@ -1642,11 +1661,11 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
               onPointerCancel={endAutoGesture}
               onChange={(e) => {
                 const v = parseFloat(e.target.value);
-                if (isMaster) updateTrackBus('master', { width: v / 100 });
+                if (isMaster) applyScopedTrackParam('master', 'width', v / 100);
                 else applyPanChange(v);
               }}
               onDoubleClick={() => {
-                if (isMaster) updateTrackBus('master', { width: 1 });
+                if (isMaster) applyScopedTrackParam('master', 'width', 1);
                 else applyPanChange(0);
               }}
             />
@@ -1713,7 +1732,7 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
       <Tooltip title="Channel Level" description="Double-click to reset to 0.0 dB">
         <div
           className={`wb-ch-db-val ${vol > 1.01 ? 'is-green' : isMaster ? 'is-mint' : ''}`}
-          onDoubleClick={() => updateTrackMixer(track.id, { volume: VOLUME_BOUNDS.default })}
+          onDoubleClick={() => applyVolumeChange(VOLUME_BOUNDS.default)}
         >
           {dbLabel} dB
         </div>
