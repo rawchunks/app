@@ -21,7 +21,7 @@ import {
 } from '@/lib/daw/types';
 import { dawEngine } from '@/lib/daw/engine';
 import { DRUM_OUT_BUS_MAP, encodeDrumVoice } from '@/lib/daw/host';
-import { midiHost } from '@/lib/daw/midi';
+import { midiHost, midiNoteToDrumVoice } from '@/lib/daw/midi';
 import { DRUM_STEPS } from '@/lib/daw/notes';
 import { GM_DRUM_KIT } from '@/lib/daw/strudel/parse';
 import { getDrumKeycap } from '@/lib/daw/keymap';
@@ -516,15 +516,33 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
       nextVoices: DrumVoiceState[],
       options?: { syncChokeParam?: boolean },
     ) => {
+      const wasOnOriginalStem = target.type === 'stem' && !target.activeVersionId;
+
       useDawStore.setState((state) => ({
         tracks: state.tracks.map((t) => {
           if (t.id !== target.id) return t;
-          const activeVerId = t.activeVersionId || t.versions?.[t.versions.length - 1]?.id;
-          const nextVersions = t.versions?.map((ver) =>
-            ver.id === activeVerId
-              ? { ...ver, sequencerVoices: structuredClone(nextVoices) }
-              : ver,
-          );
+          const isStem = t.type === 'stem';
+          const existingVersions = t.versions ?? [];
+          let activeVerId = t.activeVersionId || existingVersions[existingVersions.length - 1]?.id;
+          let nextVersions = existingVersions.length > 0
+            ? existingVersions.map((ver) =>
+                ver.id === activeVerId
+                  ? { ...ver, sequencerVoices: structuredClone(nextVoices) }
+                  : ver,
+              )
+            : undefined;
+          if (isStem && (!nextVersions || nextVersions.length === 0)) {
+            activeVerId = `ver-sequencer-1-${Date.now().toString(36)}`;
+            nextVersions = [
+              {
+                id: activeVerId,
+                versionNumber: 1,
+                number: 1,
+                createdAt: new Date().toISOString(),
+                sequencerVoices: structuredClone(nextVoices),
+              },
+            ];
+          }
           const nextMixer = t.mixer ? { ...t.mixer, muted: false } : undefined;
           return {
             ...t,
@@ -534,10 +552,16 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
             ...(nextMixer ? { mixer: nextMixer } : {}),
             sequencerVoices: nextVoices,
             drumPattern: nextVoices,
+            ...(activeVerId ? { activeVersionId: activeVerId } : {}),
+            ...(isStem && activeVerId ? { activeVersionTakeId: activeVerId } : {}),
             ...(nextVersions ? { versions: nextVersions } : {}),
           };
         }),
       }));
+
+      if (wasOnOriginalStem) {
+        dawEngine.clearTrackSources(target.id);
+      }
 
       if (options?.syncChokeParam) {
         const chokeStr = nextVoices
@@ -632,11 +656,18 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
       });
       commitVoices(target, nextVoices);
       if (willBeActive) {
-        dawEngine.triggerDrum(
-          target.id,
-          spec.triggerKey,
-          baseVoices[voiceIdx].velocity[stepIdx] ?? spec.defaultVel,
-        );
+        const vState = baseVoices[voiceIdx];
+        const voiceVol =
+          typeof vState?.volume === 'number' && Number.isFinite(vState.volume)
+            ? Math.max(0, Math.min(1.5, vState.volume))
+            : 1;
+        if (!vState?.muted && voiceVol > 0.001) {
+          const effVel = Math.max(
+            0.05,
+            Math.min(1, (vState.velocity[stepIdx] ?? spec.defaultVel) * voiceVol),
+          );
+          dawEngine.triggerDrum(target.id, spec.triggerKey, effVel);
+        }
       }
     },
     [voices, ensureDrumTrack, chokeMapParam, commitVoices],
@@ -849,11 +880,21 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
   };
 
   const handleDrumTypingTrigger = useCallback(
-    (localIdx: number, shouldRecord: boolean) => {
-      const voiceIdx = bankStart + localIdx;
-      if (voiceIdx >= voices.length) return;
+    (voiceIdx: number, shouldRecord: boolean) => {
+      if (voiceIdx < 0 || voiceIdx >= voices.length) return;
+      const spec = DRUM_KIT_16[voiceIdx];
+      if (!spec) return;
+      const vel = spec.defaultVel;
       setPreviewVoiceIdx(voiceIdx);
-      handleVoiceAudition(voiceIdx);
+      if (subMode !== 'pads') {
+        setVoiceBank(voiceIdx < VOICES_PER_BANK ? 0 : 1);
+      }
+      setActivePadState({ voiceId: voiceIdx, vel });
+      if (padTimerRef.current !== null) clearTimeout(padTimerRef.current);
+      padTimerRef.current = setTimeout(() => {
+        setActivePadState((cur) => (cur?.voiceId === voiceIdx ? null : cur));
+      }, 170);
+      handleVoiceAudition(voiceIdx, vel);
       if (shouldRecord) {
         const target = ensureDrumTrack();
         const targetStep = isPlaying ? activeStep : stepCursor;
@@ -864,8 +905,10 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
         const nextVoices = baseVoices.map((v, idx) => {
           if (idx !== voiceIdx) return v;
           const nextSteps = [...v.steps];
-          nextSteps[targetStep] = !nextSteps[targetStep];
-          return { ...v, steps: nextSteps };
+          const nextVel = [...v.velocity];
+          nextSteps[targetStep] = true;
+          nextVel[targetStep] = vel;
+          return { ...v, steps: nextSteps, velocity: nextVel };
         });
         commitVoices(target, nextVoices);
         if (!isPlaying) {
@@ -874,7 +917,7 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
       }
     },
     [
-      bankStart,
+      subMode,
       voices,
       handleVoiceAudition,
       ensureDrumTrack,
@@ -896,51 +939,62 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
     onTriggerVoice: handleDrumTypingTrigger,
   });
 
-  // Hardware MIDI pad triggering (GM drum notes 36..51)
+  // Hardware MIDI pad triggering (GM drum notes matching Rust Drums::midi_to_voice)
   useEffect(() => {
     if (!isModalOpen && !inline) return;
-    return midiHost.onEvent((pkt) => {
-      if (pkt.kind !== 'note_on' || pkt.note === undefined) return;
-      const matched =
-        DRUM_KIT_16.find((p) => p.gmMidi === pkt.note) ??
-        (pkt.note >= 36 && pkt.note < 36 + DRUM_KIT_16.length
-          ? DRUM_KIT_16[pkt.note - 36]
-          : undefined);
-      if (!matched) return;
-      const vel = Math.max(0.1, Math.min(1, typeof pkt.velocity === 'number' ? pkt.velocity : matched.defaultVel));
-      setActivePadState({ voiceId: matched.voiceId, vel });
-      setPreviewVoiceIdx(matched.voiceId);
-      setVoiceBank(matched.voiceId < VOICES_PER_BANK ? 0 : 1);
-      const targetId = sequencerTrack?.id ?? DRAFT_DRUMS_PREVIEW_ID;
-      void dawEngine.triggerDrum(targetId, matched.triggerKey, vel).catch((err) => {
-        console.warn('[Drums] MIDI pad trigger failed:', err);
-      });
-      if (isKeyRecEnabled) {
-        const target = ensureDrumTrack();
-        const targetStep = isPlaying ? activeStep : stepCursor;
-        const baseVoices = normalizeVoices16(
-          target.drumPattern ?? target.sequencerVoices ?? voices,
-          chokeMapParam,
-        );
-        const nextVoices = baseVoices.map((v, idx) => {
-          if (idx !== matched.voiceId) return v;
-          const nextSteps = [...v.steps];
-          const nextVel = [...v.velocity];
-          nextSteps[targetStep] = true;
-          nextVel[targetStep] = vel;
-          return { ...v, steps: nextSteps, velocity: nextVel };
-        });
-        commitVoices(target, nextVoices);
-        if (!isPlaying) setStepCursor((prev) => (prev + 1) % totalSteps);
-      }
-      if (padTimerRef.current !== null) clearTimeout(padTimerRef.current);
-      padTimerRef.current = setTimeout(() => {
-        setActivePadState((cur) => (cur?.voiceId === matched.voiceId ? null : cur));
-      }, 170);
-    });
+    return midiHost.onEvent(
+      (pkt) => {
+        if (pkt.kind !== 'note_on' || pkt.note === undefined) return;
+        const voiceIdx = midiNoteToDrumVoice(pkt.note);
+        const matched = DRUM_KIT_16[voiceIdx];
+        if (!matched) return;
+        const vel = Math.max(0.1, Math.min(1, typeof pkt.velocity === 'number' ? pkt.velocity : matched.defaultVel));
+        setActivePadState({ voiceId: matched.voiceId, vel });
+        setPreviewVoiceIdx(matched.voiceId);
+        if (subMode !== 'pads') {
+          setVoiceBank(matched.voiceId < VOICES_PER_BANK ? 0 : 1);
+        }
+        const vState = voices[matched.voiceId];
+        const voiceVol =
+          typeof vState?.volume === 'number' && Number.isFinite(vState.volume)
+            ? Math.max(0, Math.min(1.5, vState.volume))
+            : 1;
+        const targetId = sequencerTrack?.id ?? DRAFT_DRUMS_PREVIEW_ID;
+        if (!vState?.muted && voiceVol > 0.001) {
+          const scaledVel = Math.max(0.05, Math.min(1, vel * voiceVol));
+          void dawEngine.triggerDrum(targetId, matched.triggerKey, scaledVel).catch((err) => {
+            console.warn('[Drums] MIDI pad trigger failed:', err);
+          });
+        }
+        if (isKeyRecEnabled) {
+          const target = ensureDrumTrack();
+          const targetStep = isPlaying ? activeStep : stepCursor;
+          const baseVoices = normalizeVoices16(
+            target.drumPattern ?? target.sequencerVoices ?? voices,
+            chokeMapParam,
+          );
+          const nextVoices = baseVoices.map((v, idx) => {
+            if (idx !== matched.voiceId) return v;
+            const nextSteps = [...v.steps];
+            const nextVel = [...v.velocity];
+            nextSteps[targetStep] = true;
+            nextVel[targetStep] = vel;
+            return { ...v, steps: nextSteps, velocity: nextVel };
+          });
+          commitVoices(target, nextVoices);
+          if (!isPlaying) setStepCursor((prev) => (prev + 1) % totalSteps);
+        }
+        if (padTimerRef.current !== null) clearTimeout(padTimerRef.current);
+        padTimerRef.current = setTimeout(() => {
+          setActivePadState((cur) => (cur?.voiceId === matched.voiceId ? null : cur));
+        }, 170);
+      },
+      { handlesDrums: true },
+    );
   }, [
     isModalOpen,
     inline,
+    subMode,
     sequencerTrack?.id,
     isKeyRecEnabled,
     ensureDrumTrack,
@@ -1330,8 +1384,8 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
         {bankVoices.map((voice, localIdx) => {
           const voiceIdx = bankStart + localIdx;
           const spec = DRUM_KIT_16[voiceIdx];
-          const keycap = getDrumKeycap(localIdx);
-          const isHeld = heldVoices.has(localIdx);
+          const keycap = getDrumKeycap(voiceIdx);
+          const isHeld = heldVoices.has(voiceIdx);
           const isSelectedLane = voiceIdx === safeVoiceIdx;
           const rateId = normalizeRateId(voice.rate);
           const rateSpec =
@@ -1507,7 +1561,10 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
       <div className="wb-pads-16-grid">
         {DRUM_KIT_16.map((pad, idx) => {
           const isHit = activePadState?.voiceId === pad.voiceId;
+          const isHeld = heldVoices.has(pad.voiceId);
+          const isLit = isHit || isHeld;
           const hitVel = isHit ? activePadState.vel : 0;
+          const keycap = getDrumKeycap(pad.voiceId);
           const chokeGrp = clampChokeGroup(voices[pad.voiceId]?.chokeGroup, pad.defaultChoke);
           const padOutRaw = drumDevice?.params?.[`voiceOut${pad.voiceId}`];
           const padOutBus =
@@ -1517,7 +1574,7 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
           return (
             <Tooltip
               key={pad.name}
-              title={`Pad ${idx + 1}: ${pad.label}${chokeGrp > 0 ? ` · Choke ${chokeGrp}` : ''}${padOutBus ? ` · ${padOutBus}` : ''}`}
+              title={`Pad ${idx + 1}: ${pad.label}${keycap ? ` [${keycap}]` : ''}${chokeGrp > 0 ? ` · Choke ${chokeGrp}` : ''}${padOutBus ? ` · ${padOutBus}` : ''}`}
               description={
                 isKeyRecEnabled
                   ? 'Velocity-sensitive · Tap top (hard) to bottom (soft) to trigger & record into grid'
@@ -1526,7 +1583,7 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
             >
               <button
                 type="button"
-                className={`wb-drum-pad-16 ${isHit ? 'is-hit' : ''}`}
+                className={`wb-drum-pad-16 ${isLit ? 'is-hit' : ''}`}
                 style={{ '--pad-color': pad.color } as React.CSSProperties}
                 onPointerDown={(e) => handleTriggerPad(pad, e)}
               >
@@ -1537,10 +1594,11 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
                     {padOutBus ? ` · ${padOutBus}` : ''}
                   </span>
                   {isHit && <span className="wb-pad-vel">{Math.round(hitVel * 100)}%</span>}
+                  {keycap && <kbd className="daw-keycap-badge">{keycap}</kbd>}
                 </div>
                 <span className="wb-pad-lbl">{pad.label}</span>
                 <div className="wb-pad-vel-track">
-                  <div className="wb-pad-vel-bar" style={{ width: `${isHit ? hitVel * 100 : 0}%` }} />
+                  <div className="wb-pad-vel-bar" style={{ width: `${isHit ? hitVel * 100 : isHeld ? pad.defaultVel * 100 : 0}%` }} />
                 </div>
               </button>
             </Tooltip>
@@ -1909,7 +1967,7 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
         {subMode === 'matrix' ? renderMatrixBody() : subMode === 'pads' ? render16Pads() : renderEuclidRing()}
         <div className="sequencer-footer daw-qwerty-hint">
           <span className="sequencer-hint">
-            <strong>KEYS:</strong> <kbd>1</kbd>–<kbd>5</kbd> / <kbd>Q</kbd>–<kbd>T</kbd> Trigger Active Bank ({voiceBank === 0 ? '1–8' : '9–16'})
+            <strong>KEYS:</strong> <kbd>1</kbd>–<kbd>4</kbd> / <kbd>Q</kbd>–<kbd>R</kbd> (Bank A) · <kbd>A</kbd>–<kbd>F</kbd> / <kbd>Z</kbd>–<kbd>V</kbd> (Bank B)
           </span>
           <span className="sequencer-hint">
             <kbd>←</kbd>/<kbd>→</kbd> Step Cursor ({stepCursor + 1}/{totalSteps}) · Swing {Math.round(swing * 100)}%
