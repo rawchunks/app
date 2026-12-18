@@ -3,6 +3,12 @@ import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, Plus, Power, Radio, S
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
+import {
+  addScopedDevice,
+  scopeInstalledWclapPlugin,
+  updateScopedDeviceParams,
+} from '@/lib/daw/store/scope';
+import { getActiveSectionSelection, readScopedDevice } from '@/lib/daw/window';
 import { dawEngine } from '@/lib/daw/engine';
 import { runReferenceMatchOffThread } from '@/lib/daw/engine/render';
 import { dspHost } from '@/lib/daw/host';
@@ -122,8 +128,12 @@ function updateDeviceParamsCanonical(
   extraPartial?: Partial<Device>,
 ): void {
   const cleanedPatch = stripStaleDeviceAliases(kind, patch);
-  const stale = STALE_DEVICE_PARAM_ALIASES[kind];
   const st = useDawStore.getState();
+  if (getActiveSectionSelection(st.selection, st.duration)) {
+    updateScopedDeviceParams(trackId, deviceId, cleanedPatch, extraPartial);
+    return;
+  }
+  const stale = STALE_DEVICE_PARAM_ALIASES[kind];
   const track = st.tracks.find((t) => t.id === trackId);
   const existing = track?.devices?.find((d) => d.id === deviceId);
   const hasStoredStale = Boolean(
@@ -247,6 +257,9 @@ export const Rack: React.FC<RackProps> = ({
   const midiMappings = useDawStore((s) => s.midiMappings);
   const midiLearnTarget = useDawStore((s) => s.midiLearnTarget);
   const setMidiLearnTarget = useDawStore((s) => s.setMidiLearnTarget);
+  const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const automationLanes = useDawStore((s) => s.automationLanes);
 
   const { track: currentTrack, channels } = useTargetTrack(track);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -337,6 +350,13 @@ export const Rack: React.FC<RackProps> = ({
     () => devices.find((d) => d.id === selectedDeviceId) ?? devices[0] ?? null,
     [devices, selectedDeviceId],
   );
+  const scopedActiveDevice = useMemo(
+    () =>
+      activeDevice && currentTrack
+        ? readScopedDevice(currentTrack.id, activeDevice, automationLanes, selection, duration)
+        : activeDevice,
+    [activeDevice, currentTrack, automationLanes, selection, duration],
+  );
 
   const isLauncherOpen = devices.length === 0 || showLauncher || !activeDevice;
   const stockCatalog = useMemo(
@@ -394,7 +414,7 @@ export const Rack: React.FC<RackProps> = ({
   );
 
   const handleAddDevice = (kind: DeviceKind) => {
-    const created = addTrackDevice(currentTrack.id, kind);
+    const created = addScopedDevice(currentTrack.id, kind);
     setSelectedDeviceId(created.id);
     setShowLauncher(false);
   };
@@ -419,6 +439,7 @@ export const Rack: React.FC<RackProps> = ({
         bypassed: false,
         params: nextParams,
       });
+      scopeInstalledWclapPlugin(currentTrack.id, created.id, nextParams);
       setSelectedDeviceId(created.id);
       setShowLauncher(false);
       toast.success(`Loaded ${inst.manifest.name}`);
@@ -932,7 +953,7 @@ export const Rack: React.FC<RackProps> = ({
         ) : (
           <DeviceEditor
             track={currentTrack}
-            device={activeDevice}
+            device={scopedActiveDevice ?? activeDevice}
             midiLearnMode={midiLearnMode}
             onUpdateParams={(patch) =>
               updateDeviceParamsCanonical(
