@@ -55,7 +55,7 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
   S8: {
     id: 'S8',
     title: 'Listen and keep working',
-    description: 'Use PLAY to listen, EDIT to open the Editor, or update Market visibility.',
+    description: 'Use PLAY to listen, EDIT to open the Editor, save the voice, check similarity, or delete.',
     target: 'studio.feed-actions',
     owner: 'studio',
   },
@@ -234,14 +234,6 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
     target: 'studio.cover-preview',
     owner: 'studio',
   },
-  C6: {
-    id: 'C6',
-    title: "Change a feed track's visibility",
-    description: 'MAKE PUBLIC mints the track if needed and lists it on Market.',
-    target: 'studio.feed-visibility',
-    owner: 'studio',
-    alternate: ["MAKE PRIVATE hides the track's Market listing."],
-  },
 };
 
 export const STUDIO_FLOW_DEFS: Array<Omit<GuideFlow, 'steps'> & { stepIds: string[] }> = [
@@ -285,6 +277,6 @@ export const STUDIO_FLOW_DEFS: Array<Omit<GuideFlow, 'steps'> & { stepIds: strin
     label: 'Artwork and selling terms',
     version: 2,
     pages: ['studio'],
-    stepIds: ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'],
+    stepIds: ['C1', 'C2', 'C3', 'C4', 'C5'],
   },
 ];
