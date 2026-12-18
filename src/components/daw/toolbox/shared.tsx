@@ -63,8 +63,10 @@ export const SynthVersionPills: React.FC<SynthVersionPillsProps> = ({
   label,
   showOriginal = false,
 }) => {
+  const selectLaneVersion = useDawStore((s) => s.selectLaneVersion);
   const selectSynthVersion = useDawStore((s) => s.selectSynthVersion);
   const addSynthVersion = useDawStore((s) => s.addSynthVersion);
+  const hasPersistedVersions = Boolean(track?.versions && track.versions.length > 0);
 
   if (variant === 'board') {
     if (!track) return null;
@@ -99,7 +101,11 @@ export const SynthVersionPills: React.FC<SynthVersionPillsProps> = ({
                 aria-pressed={isVerActive}
                 className={`board-take-badge-pill board-badge-sub ${isVerActive ? 'selected mix-active' : ''}`}
                 onClick={() => {
-                  selectSynthVersion(track.id, ver.id);
+                  if (hasPersistedVersions) {
+                    selectSynthVersion(track.id, ver.id);
+                  } else if (track.type === 'stem') {
+                    addSynthVersion(track.id);
+                  }
                   onAfterSwitch?.();
                 }}
               >
@@ -140,7 +146,9 @@ export const SynthVersionPills: React.FC<SynthVersionPillsProps> = ({
   const resolvedLabel = label || defaultInstrumentLabel(track);
 
   const nextVersionNumber =
-    versions.reduce((maxNum, v) => Math.max(maxNum, Number(v.number) || 0), 0) + 1;
+    track?.type === 'stem' && !hasPersistedVersions
+      ? 1
+      : versions.reduce((maxNum, v) => Math.max(maxNum, Number(v.number) || 0), 0) + 1;
 
   return (
     <div data-guide={guideId} className="synth-version-pills">
@@ -150,8 +158,7 @@ export const SynthVersionPills: React.FC<SynthVersionPillsProps> = ({
             type="button"
             className={`synth-ver-pill ${!activeVerId ? 'active' : ''}`}
             onClick={() => {
-              selectSynthVersion(track.id, 'ORG');
-              onAfterSwitch?.();
+              void selectLaneVersion(track.id, 'ORG').then(() => onAfterSwitch?.());
             }}
           >
             ORG
@@ -166,7 +173,11 @@ export const SynthVersionPills: React.FC<SynthVersionPillsProps> = ({
             disabled={!track}
             onClick={() => {
               if (!track) return;
-              selectSynthVersion(track.id, ver.id);
+              if (hasPersistedVersions) {
+                selectSynthVersion(track.id, ver.id);
+              } else if (track.type === 'stem') {
+                addSynthVersion(track.id);
+              }
               onAfterSwitch?.();
             }}
           >
@@ -659,7 +670,12 @@ export const InstrumentModalTabs: React.FC<{
   onSelect?: (tab: ModalTab) => void;
 }> = ({ active, onSelect }) => {
   return (
-    <div className="wb-inst-modal-tabs" role="tablist" aria-label="Instrument workspace">
+    <div
+      className="wb-inst-modal-tabs"
+      data-instrument-modal={active}
+      role="tablist"
+      aria-label="Instrument workspace"
+    >
       {MODAL_TAB_ITEMS.map((item) => {
         const isActive = item.id === active;
         return (
