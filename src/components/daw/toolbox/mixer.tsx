@@ -1825,7 +1825,9 @@ export const Mixer: React.FC<MixerProps> = ({
   const dimSolo = useDawStore((s) => s.dimSolo);
   const setDimSolo = useDawStore((s) => s.setDimSolo);
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
-  const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
+  const selection = useDawStore((s) => s.selection);
+  const duration = useDawStore((s) => s.duration);
+  const automationLanes = useDawStore((s) => s.automationLanes);
 
   const selectChannel = (trackId: string) => {
     setSelectedTrackId(trackId);
@@ -1856,8 +1858,14 @@ export const Mixer: React.FC<MixerProps> = ({
   }, [nonMaster, master, safePage, pageSlots]);
 
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) ?? visibleChannels[0];
-  const selectedBus = selectedTrack?.bus ?? DEFAULT_BUS;
-  const selectedPan = selectedTrack?.mixer?.pan ?? selectedTrack?.pan ?? 0;
+  const selectedBus = useMemo(
+    () => readScopedTrackBus(selectedTrack, automationLanes, selection, duration),
+    [selectedTrack, automationLanes, selection, duration],
+  );
+  const selectedPan = useMemo(
+    () => readScopedTrackMixer(selectedTrack, automationLanes, selection, duration).pan,
+    [selectedTrack, automationLanes, selection, duration],
+  );
 
   const handleToggleDimSolo = () => {
     const next = !dimSolo;
@@ -1893,7 +1901,7 @@ export const Mixer: React.FC<MixerProps> = ({
     const cycleSelectedHpf = () => {
       if (!selectedTrack) return;
       const idx = HPF_STEPS.findIndex((hz) => hz >= (selectedBus.hpfHz || 0));
-      updateTrackBus(selectedTrack.id, { hpfHz: HPF_STEPS[(idx + 1) % HPF_STEPS.length] });
+      applyScopedTrackParam(selectedTrack.id, 'hpfHz', HPF_STEPS[(idx + 1) % HPF_STEPS.length]);
     };
 
     return (
@@ -1960,7 +1968,7 @@ export const Mixer: React.FC<MixerProps> = ({
                     max={1}
                     step={0.02}
                     value={selectedPan}
-                    onChange={(e) => updateTrackMixer(selectedTrack.id, { pan: parseFloat(e.target.value) })}
+                    onChange={(e) => applyScopedTrackParam(selectedTrack.id, 'pan', parseFloat(e.target.value))}
                   />
                 </label>
                 <button
@@ -2045,7 +2053,7 @@ export const Mixer: React.FC<MixerProps> = ({
                     max={1}
                     step={0.02}
                     value={selectedBus.sendA}
-                    onChange={(e) => updateTrackBus(selectedTrack.id, { sendA: parseFloat(e.target.value) })}
+                    onChange={(e) => applyScopedTrackParam(selectedTrack.id, 'sendA', parseFloat(e.target.value))}
                   />
                 </label>
                 <label className="wb-m-sheet-slider">
@@ -2057,7 +2065,7 @@ export const Mixer: React.FC<MixerProps> = ({
                     max={1}
                     step={0.02}
                     value={selectedBus.sendB}
-                    onChange={(e) => updateTrackBus(selectedTrack.id, { sendB: parseFloat(e.target.value) })}
+                    onChange={(e) => applyScopedTrackParam(selectedTrack.id, 'sendB', parseFloat(e.target.value))}
                   />
                 </label>
               </div>
