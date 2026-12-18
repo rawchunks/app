@@ -1,7 +1,9 @@
 import React from 'react';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
+import { Pages } from '@/components/ui/pages';
 import { Tooltip } from '@/components/ui/tooltip';
+import { useMobile } from '@/hooks/use-viewport';
 import type { StudioController } from '@/hooks/use-studio';
 import { createBlock } from '@/lib/lyrics/blocks';
 import {
@@ -22,6 +24,7 @@ export interface StudioLyricsModalProps {
 }
 
 export const StudioLyricsModal: React.FC<StudioLyricsModalProps> = ({ ctrl }) => {
+  const isMobile = useMobile();
   const {
     state,
     patch,
@@ -171,23 +174,31 @@ export const StudioLyricsModal: React.FC<StudioLyricsModalProps> = ({ ctrl }) =>
               </div>
 
               {state.lyricsPaletteCategory !== null && (
-                <div data-guide="lyrics.category-palette" className="studio-lyrics-palette-chips">
-                  {STRUCTURED_TAGS.filter(
-                    (t) =>
-                      state.lyricsPaletteCategory === 'all' ||
-                      t.category === state.lyricsPaletteCategory,
-                  ).map((tag) => (
-                    <Tooltip key={tag.token} title={tag.description}>
-                      <button
-                        type="button"
-                        className={`studio-lyrics-chip ${tag.category}`}
-                        data-guide-draft-action
-                        onClick={() => insertLyricsSection(state.lyricsBlocks.length, tag.token)}
-                      >
-                        <span>{tag.token}</span>
-                      </button>
-                    </Tooltip>
-                  ))}
+                <div data-guide="lyrics.category-palette" className="studio-lyrics-palette-box">
+                  <Pages
+                    items={STRUCTURED_TAGS.filter(
+                      (t) =>
+                        state.lyricsPaletteCategory === 'all' ||
+                        t.category === state.lyricsPaletteCategory,
+                    )}
+                    perPage={isMobile ? 8 : 16}
+                    intrinsic
+                    resetKey={state.lyricsPaletteCategory}
+                    label="lyric tags"
+                    pageClassName="studio-lyrics-palette-chips"
+                    renderItem={(tag) => (
+                      <Tooltip key={tag.token} title={tag.description}>
+                        <button
+                          type="button"
+                          className={`studio-lyrics-chip ${tag.category}`}
+                          data-guide-draft-action
+                          onClick={() => insertLyricsSection(state.lyricsBlocks.length, tag.token)}
+                        >
+                          <span>{tag.token}</span>
+                        </button>
+                      </Tooltip>
+                    )}
+                  />
                 </div>
               )}
             </div>
@@ -217,152 +228,166 @@ export const StudioLyricsModal: React.FC<StudioLyricsModalProps> = ({ ctrl }) =>
                   'lyrics.section-tray',
                 )}
 
-              {state.lyricsBlocks.map((block, index) => {
-                const primaryTag = block.tags[0];
-                const primaryCategory = primaryTag ? getTagCategory(primaryTag) : 'structure';
-                const isInstrumentalSection = block.tags.some((t) =>
-                  INSTRUMENTAL_TOKENS.has(t.toLowerCase()),
-                );
+              <Pages
+                items={state.lyricsBlocks}
+                perPage={
+                  isMobile ||
+                  state.lyricsPaletteCategory !== null ||
+                  state.insertingSepIndex !== null ||
+                  state.addingTagBlockId !== null
+                    ? 1
+                    : 2
+                }
+                intrinsic
+                label="lyric sections"
+                pageClassName="studio-lyrics-canvas-page"
+                renderItem={(block, index) => {
+                  const primaryTag = block.tags[0];
+                  const primaryCategory = primaryTag ? getTagCategory(primaryTag) : 'structure';
+                  const isInstrumentalSection = block.tags.some((t) =>
+                    INSTRUMENTAL_TOKENS.has(t.toLowerCase()),
+                  );
 
-                return (
-                  <React.Fragment key={block.id}>
-                    <div
-                      data-guide-entity={block.id}
-                      className={`studio-lyrics-block ${primaryCategory}`}
-                    >
-                      <div className="studio-lyrics-block-header">
-                        <div className="studio-lyrics-block-header-left">
-                          <span className="studio-lyrics-block-idx">
-                            {String(index + 1).padStart(2, '0')}
-                          </span>
+                  return (
+                    <React.Fragment key={block.id}>
+                      <div
+                        data-guide-entity={block.id}
+                        className={`studio-lyrics-block ${primaryCategory}`}
+                      >
+                        <div className="studio-lyrics-block-header">
+                          <div className="studio-lyrics-block-header-left">
+                            <span className="studio-lyrics-block-idx">
+                              {String(index + 1).padStart(2, '0')}
+                            </span>
 
-                          <div className="studio-lyrics-badges-wrap">
-                            {block.tags.map((tag, tIdx) => {
-                              const cat = getTagCategory(tag);
-                              return (
-                                <span
-                                  key={`${tag}-${tIdx}`}
-                                  className={`studio-lyrics-badge ${cat}`}
-                                >
-                                  <Tooltip title={getTagDescription(tag)}>
-                                    <span>{tag}</span>
-                                  </Tooltip>
-                                  <button
-                                    type="button"
-                                    className="studio-lyrics-badge-close"
-                                    aria-label={`Remove ${tag}`}
-                                    data-guide-draft-action
-                                    onClick={() => removeTagFromBlock(block.id, tIdx)}
+                            <div className="studio-lyrics-badges-wrap">
+                              {block.tags.map((tag, tIdx) => {
+                                const cat = getTagCategory(tag);
+                                return (
+                                  <span
+                                    key={`${tag}-${tIdx}`}
+                                    className={`studio-lyrics-badge ${cat}`}
                                   >
-                                    ✕
-                                  </button>
-                                </span>
-                              );
-                            })}
+                                    <Tooltip title={getTagDescription(tag)}>
+                                      <span>{tag}</span>
+                                    </Tooltip>
+                                    <button
+                                      type="button"
+                                      className="studio-lyrics-badge-close"
+                                      aria-label={`Remove ${tag}`}
+                                      data-guide-draft-action
+                                      onClick={() => removeTagFromBlock(block.id, tIdx)}
+                                    >
+                                      ✕
+                                    </button>
+                                  </span>
+                                );
+                              })}
 
-                            <Tooltip title="Add structured tag to this section">
+                              <Tooltip title="Add structured tag to this section">
+                                <button
+                                  type="button"
+                                  className="studio-lyrics-add-tag-btn"
+                                  onClick={() =>
+                                    patch({
+                                      addingTagBlockId:
+                                        state.addingTagBlockId === block.id ? null : block.id,
+                                    })
+                                  }
+                                >
+                                  + TAG
+                                </button>
+                              </Tooltip>
+                            </div>
+                          </div>
+
+                          <div data-guide="lyrics.section-controls" className="studio-lyrics-block-actions">
+                            <Tooltip title="Move section up">
                               <button
                                 type="button"
-                                className="studio-lyrics-add-tag-btn"
-                                onClick={() =>
-                                  patch({
-                                    addingTagBlockId:
-                                      state.addingTagBlockId === block.id ? null : block.id,
-                                  })
-                                }
+                                className="studio-lyrics-icon-btn"
+                                disabled={index === 0}
+                                aria-label="Move section up"
+                                data-guide-draft-action
+                                onClick={() => moveLyricsBlock(index, 'up')}
                               >
-                                + TAG
+                                ▲
+                              </button>
+                            </Tooltip>
+                            <Tooltip title="Move section down">
+                              <button
+                                type="button"
+                                className="studio-lyrics-icon-btn"
+                                disabled={index === state.lyricsBlocks.length - 1}
+                                aria-label="Move section down"
+                                data-guide-draft-action
+                                onClick={() => moveLyricsBlock(index, 'down')}
+                              >
+                                ▼
+                              </button>
+                            </Tooltip>
+                            <Tooltip title="Delete section">
+                              <button
+                                type="button"
+                                className="studio-lyrics-icon-btn danger"
+                                aria-label="Delete section"
+                                data-guide-draft-action
+                                onClick={() => deleteLyricsBlock(index)}
+                              >
+                                ✕
                               </button>
                             </Tooltip>
                           </div>
                         </div>
 
-                        <div data-guide="lyrics.section-controls" className="studio-lyrics-block-actions">
-                          <Tooltip title="Move section up">
-                            <button
-                              type="button"
-                              className="studio-lyrics-icon-btn"
-                              disabled={index === 0}
-                              aria-label="Move section up"
-                              data-guide-draft-action
-                              onClick={() => moveLyricsBlock(index, 'up')}
-                            >
-                              ▲
-                            </button>
-                          </Tooltip>
-                          <Tooltip title="Move section down">
-                            <button
-                              type="button"
-                              className="studio-lyrics-icon-btn"
-                              disabled={index === state.lyricsBlocks.length - 1}
-                              aria-label="Move section down"
-                              data-guide-draft-action
-                              onClick={() => moveLyricsBlock(index, 'down')}
-                            >
-                              ▼
-                            </button>
-                          </Tooltip>
-                          <Tooltip title="Delete section">
-                            <button
-                              type="button"
-                              className="studio-lyrics-icon-btn danger"
-                              aria-label="Delete section"
-                              data-guide-draft-action
-                              onClick={() => deleteLyricsBlock(index)}
-                            >
-                              ✕
-                            </button>
-                          </Tooltip>
-                        </div>
+                        {state.addingTagBlockId === block.id &&
+                          renderLyricsTagTray(
+                            `APPEND STRUCTURED TAG TO SECTION ${index + 1}`,
+                            (token) => addTagToBlock(block.id, token),
+                            () => patch({ addingTagBlockId: null }),
+                            'lyrics.tag-tray',
+                          )}
+
+                        <textarea
+                          className="studio-lyrics-block-textarea"
+                          placeholder={
+                            isInstrumentalSection
+                              ? '(Instrumental section — no vocal synthesis required)'
+                              : 'Type lyrics for this section...'
+                          }
+                          value={block.text}
+                          onChange={(e) => updateBlockText(block.id, e.target.value)}
+                        />
                       </div>
 
-                      {state.addingTagBlockId === block.id &&
+                      <div className="studio-lyrics-separator">
+                        <Tooltip title="Split and add a new section">
+                          <button
+                            type="button"
+                            data-guide="lyrics.add-section"
+                            className="studio-lyrics-add-sep-btn"
+                            onClick={() =>
+                              patch({
+                                insertingSepIndex: state.insertingSepIndex === index ? null : index,
+                              })
+                            }
+                          >
+                            <span className="studio-lyrics-add-plus">+</span>
+                            <span>ADD SECTION</span>
+                          </button>
+                        </Tooltip>
+                      </div>
+
+                      {state.insertingSepIndex === index &&
                         renderLyricsTagTray(
-                          `APPEND STRUCTURED TAG TO SECTION ${index + 1}`,
-                          (token) => addTagToBlock(block.id, token),
-                          () => patch({ addingTagBlockId: null }),
-                          'lyrics.tag-tray',
+                          'SELECT STRUCTURED TAG FOR NEW SECTION',
+                          (token) => insertLyricsSection(index + 1, token),
+                          () => patch({ insertingSepIndex: null }),
                         )}
-
-                      <textarea
-                        className="studio-lyrics-block-textarea"
-                        placeholder={
-                          isInstrumentalSection
-                            ? '(Instrumental section — no vocal synthesis required)'
-                            : 'Type lyrics for this section...'
-                        }
-                        value={block.text}
-                        onChange={(e) => updateBlockText(block.id, e.target.value)}
-                      />
-                    </div>
-
-                    <div className="studio-lyrics-separator">
-                      <Tooltip title="Split and add a new section">
-                        <button
-                          type="button"
-                          data-guide="lyrics.add-section"
-                          className="studio-lyrics-add-sep-btn"
-                          onClick={() =>
-                            patch({
-                              insertingSepIndex: state.insertingSepIndex === index ? null : index,
-                            })
-                          }
-                        >
-                          <span className="studio-lyrics-add-plus">+</span>
-                          <span>ADD SECTION</span>
-                        </button>
-                      </Tooltip>
-                    </div>
-
-                    {state.insertingSepIndex === index &&
-                      renderLyricsTagTray(
-                        'SELECT STRUCTURED TAG FOR NEW SECTION',
-                        (token) => insertLyricsSection(index + 1, token),
-                        () => patch({ insertingSepIndex: null }),
-                      )}
-                  </React.Fragment>
-                );
-              })}
+                    </React.Fragment>
+                  );
+                }}
+              />
             </div>
           </>
         ) : (
@@ -376,7 +401,7 @@ export const StudioLyricsModal: React.FC<StudioLyricsModalProps> = ({ ctrl }) =>
               className="studio-lyrics-raw-textarea"
               value={state.lyricsRawText}
               onChange={(e) => patch({ lyricsRawText: e.target.value })}
-              placeholder={'[Intro]\nAtmospheric chords...\n\n[Verse 1]\n[whispered]\nNeon light flickering...\n\n[Chorus]\nEnergy release...'}
+              placeholder={'[Intro]\n[Instrumental]\n\n[Verse 1]\n[intimate vocal]\nFirst verse lines...\n\n[Chorus]\n[building energy]\nChorus lines...'}
               autoFocus
             />
           </div>
