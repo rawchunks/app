@@ -13,6 +13,8 @@ import {
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
+import { updateScopedDeviceParams } from '@/lib/daw/store/scope';
+import { readScopedDevice } from '@/lib/daw/window';
 import { dawEngine } from '@/lib/daw/engine';
 import {
   DELAY_DIV_MAP,
@@ -45,7 +47,7 @@ import {
   type PluginManifest,
   type PluginParamSpec,
 } from '@/lib/daw/wclap';
-import { mountPluginWebview, type PluginWebviewBridge } from '@/lib/daw/plugins';
+import { isAllowedWebviewUrl, mountPluginWebview, type PluginWebviewBridge } from '@/lib/daw/plugins';
 import { analyzeReferenceMetrics, LTAS_31_CENTERS_HZ } from '@/lib/daw/match';
 import { formatTrackBadgeCode } from '@/lib/daw/palette';
 import { useMobile } from '@/hooks/use-viewport';
@@ -1135,6 +1137,11 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   const uiCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const webviewHostRef = useRef<HTMLDivElement | null>(null);
   const webviewBridgeRef = useRef<PluginWebviewBridge | null>(null);
+  const prevWebviewParamsRef = useRef<Record<string, number>>({});
+  const bypassedRef = useRef<boolean>(Boolean(device.bypassed));
+  bypassedRef.current = Boolean(device.bypassed);
+  const onUpdateParamsRef = useRef(onUpdateParams);
+  onUpdateParamsRef.current = onUpdateParams;
   const ampModelInputRef = useRef<HTMLInputElement | null>(null);
   const cabIrInputRef = useRef<HTMLInputElement | null>(null);
   const refCurveInputRef = useRef<HTMLInputElement | null>(null);
@@ -1193,14 +1200,31 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
     setHasSavedPreset(Boolean(device.stateBase64 || readSavedPluginPreset(activeManifest.id)));
   }, [activeManifest, device]);
 
+  const liveInstanceManifest = wclapHost.getInstance(device.id)?.manifest;
+  const resolvedWebviewHtml =
+    (typeof activeManifest?.webviewHtml === 'string' && activeManifest.webviewHtml.trim().length > 0
+      ? activeManifest.webviewHtml
+      : undefined) ??
+    (typeof liveInstanceManifest?.webviewHtml === 'string' &&
+    liveInstanceManifest.webviewHtml.trim().length > 0
+      ? liveInstanceManifest.webviewHtml
+      : undefined);
+  const resolvedWebviewUrl =
+    (typeof activeManifest?.uiUrl === 'string' && isAllowedWebviewUrl(activeManifest.uiUrl)
+      ? activeManifest.uiUrl.trim()
+      : undefined) ??
+    (typeof liveInstanceManifest?.uiUrl === 'string' &&
+    isAllowedWebviewUrl(liveInstanceManifest.uiUrl)
+      ? liveInstanceManifest.uiUrl.trim()
+      : undefined);
+
   const hasCustomWebview = Boolean(
-    activeManifest &&
-    (activeManifest.uiMode === 'webview' || activeManifest.webviewHtml || activeManifest.uiUrl),
+    activeManifest && (resolvedWebviewHtml || resolvedWebviewUrl),
   );
 
   useEffect(() => {
-    setUseWebviewUi(Boolean(activeManifest?.uiMode === 'webview' && (activeManifest.webviewHtml || activeManifest.uiUrl)));
-  }, [activeManifest?.id, activeManifest?.uiMode, activeManifest?.webviewHtml, activeManifest?.uiUrl]);
+    setUseWebviewUi(Boolean(activeManifest?.uiMode === 'webview' && hasCustomWebview));
+  }, [activeManifest?.id, activeManifest?.uiMode, hasCustomWebview]);
 
   useEffect(() => {
     if (!activeManifest) return;
@@ -1211,40 +1235,83 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
         const k = spec.key ?? String(spec.id);
         initParams[k] = numParam(device.params, k, spec.defaultValue ?? spec.default ?? spec.min);
       }
+      prevWebviewParamsRef.current = { ...initParams };
       const bridge = mountPluginWebview({
         container: webviewHostRef.current,
         instanceId: device.id,
         title: activeManifest.name,
-        html: activeManifest.webviewHtml,
-        url: activeManifest.uiUrl,
+        html: resolvedWebviewHtml,
+        url: resolvedWebviewUrl,
         initialParams: initParams,
         width: 380,
         height: 86,
         onParamChange: (paramKey, value) => {
           wclapHost.setParam(device.id, paramKey, value);
-          onUpdateParams({ [paramKey]: value });
+          onUpdateParamsRef.current({ [paramKey]: value });
         },
+        onBinaryMessage: (data) => {
+          if (typeof dspHost.sendWclapWebviewReceive === 'function') {
+            void dspHost.sendWclapWebviewReceive(track.id, device.id, data);
+          }
+        },
+        onResourceRequest: (path) =>
+          typeof dspHost.requestWclapWebviewResource === 'function'
+            ? dspHost.requestWclapWebviewResource(track.id, device.id, path)
+            : Promise.resolve({ ok: false, path, mediaType: '', data: null }),
       });
       webviewBridgeRef.current = bridge;
-      const unsub = wclapHost.subscribeInstanceTelemetry(device.id, (snap) => {
+      const unsubTelemetry = wclapHost.subscribeInstanceTelemetry(device.id, (snap) => {
         bridge.postTelemetry({
           inPeak: snap.inPeak,
           outPeak: snap.outPeak,
           grDb: snap.grDb,
-          bypassed: Boolean(device.bypassed),
+          bypassed: bypassedRef.current,
         });
       });
+      const unsubWebview =
+        typeof dspHost.subscribeWclapWebview === 'function'
+          ? dspHost.subscribeWclapWebview((msg) => {
+              if (msg.trackId === track.id && msg.deviceId === device.id) {
+                bridge.postBinary(msg.data);
+              }
+            })
+          : () => {};
       return () => {
-        unsub();
+        unsubWebview();
+        unsubTelemetry();
         bridge.dispose();
         webviewBridgeRef.current = null;
+        prevWebviewParamsRef.current = {};
       };
     }
     const canvas = uiCanvasRef.current;
     if (!canvas) return;
     const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
     return wclapHost.mountUiCanvas(device.id, canvas, dpr);
-  }, [activeManifest, device.id, useWebviewUi, hasCustomWebview]);
+  }, [
+    activeManifest,
+    track.id,
+    device.id,
+    useWebviewUi,
+    hasCustomWebview,
+    resolvedWebviewHtml,
+    resolvedWebviewUrl,
+  ]);
+
+  useEffect(() => {
+    const bridge = webviewBridgeRef.current;
+    if (!bridge || !activeManifest || !useWebviewUi || !hasCustomWebview) return;
+    const prev = prevWebviewParamsRef.current;
+    for (const spec of activeManifest.params) {
+      if (spec.readonly) continue;
+      const k = spec.key ?? String(spec.id);
+      const val = numParam(device.params, k, spec.defaultValue ?? spec.default ?? spec.min);
+      if (prev[k] !== val) {
+        prev[k] = val;
+        bridge.postParam(k, val);
+      }
+    }
+  }, [device.params, activeManifest, useWebviewUi, hasCustomWebview]);
 
   const formatSteppedLabel = (rawLabel: string, allLabels?: string[]): { short: string; full: string } => {
     const clean = sanitizePluginCopy(rawLabel);
