@@ -3,6 +3,8 @@ import { History, Maximize2, MoreHorizontal, SlidersHorizontal, Zap } from 'luci
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
+import { updateScopedDeviceParams } from '@/lib/daw/store/scope';
+import { readScopedDevice } from '@/lib/daw/window';
 import { dawEngine } from '@/lib/daw/engine';
 import { dspHost } from '@/lib/daw/host';
 import {
@@ -320,13 +322,14 @@ export const Toolbox: React.FC<ToolboxProps> = ({
       await dawEngine.init().catch((err) => console.warn('[Toolbox] Mobile LUFS match init failed:', err));
       const res = await dspHost.matchLufs(matchTargetLufs);
       const { limiter } = ensureMasterChain();
-      const curDrive = Number(limiter.params?.driveDb ?? 0);
+      const st = useDawStore.getState();
+      const scopedLim = readScopedDevice('master', limiter, st.automationLanes, st.selection, st.duration);
+      const curDrive = Number(scopedLim.params?.driveDb ?? 0);
       const nextDrive = Math.max(-6, Math.min(12, Number((curDrive + res.gainDb).toFixed(1))));
       pushHistory();
-      updateTrackDevice('master', limiter.id, {
+      updateScopedDeviceParams('master', limiter.id, { driveDb: nextDrive }, {
         enabled: true,
         bypassed: false,
-        params: { ...limiter.params, driveDb: nextDrive },
       });
       toast.success(`Matched ${res.targetLufs} LUFS`);
     } catch (err) {
