@@ -1,9 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { ChevronDown, Flame, Pause, Play, Sparkles } from 'lucide-react';
 import { Row } from '@/components/songs/row';
-import { Pager } from '@/components/ui/pager';
+import { Pages } from '@/components/ui/pages';
 import { Tabs, type TabItem } from '@/components/ui/tabs';
-import { useCapacity, usePager } from '@/hooks/use-pager';
 import { useMobile } from '@/hooks/use-viewport';
 import { useStore } from '@/lib/store';
 import type { Song } from '@/lib/schema';
@@ -17,6 +16,7 @@ export interface PulseProps {
   onSelectCreator: (address: string) => void;
   onSelectGenre: (genre: string) => void;
   onShare: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
   onNextStage: () => void;
 }
 
@@ -43,6 +43,7 @@ interface PulseColumnProps {
   onSelectCreator: (address: string) => void;
   onSelectGenre: (genre: string) => void;
   onShare: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
 }
 
 const PulseColumn: React.FC<PulseColumnProps> = ({
@@ -61,21 +62,11 @@ const PulseColumn: React.FC<PulseColumnProps> = ({
   onSelectCreator,
   onSelectGenre,
   onShare,
+  onEditSong,
 }) => {
-  const listRef = useRef<HTMLDivElement>(null);
   const activeSongId = useStore((s) => s.activeSong?.id ?? null);
   const isPlaying = useStore((s) => s.isPlaying);
   const activeContextId = useStore((s) => s.activeContextId);
-
-  const rowsPerPage = useCapacity(listRef, {
-    orientation: 'vertical',
-    itemHeight: isMobile ? 54 : 52,
-    gap: 4,
-    min: 3,
-    max: 6,
-  });
-
-  const pager = usePager(songs, rowsPerPage);
   const isPlayingColumn = isPlaying && activeContextId === contextId;
 
   return (
@@ -88,12 +79,6 @@ const PulseColumn: React.FC<PulseColumnProps> = ({
         </div>
 
         <div className="market-pulse-col-actions">
-          <Pager
-            page={pager.page}
-            totalPages={pager.totalPages}
-            onPageChange={pager.setPage}
-            label={pagerLabel}
-          />
           {songs.length > 0 && (
             <button
               type="button"
@@ -110,31 +95,38 @@ const PulseColumn: React.FC<PulseColumnProps> = ({
         </div>
       </div>
 
-      <div ref={listRef} className="market-pulse-rows-list">
-        {pager.items.length === 0 ? (
-          <div className="market-col-empty">{emptyText}</div>
-        ) : (
-          pager.items.map((song, idx) => {
-            const globalIdx = pager.startIndex + idx;
-            const isPlayingThis =
-              isPlaying &&
-              activeSongId === song.id &&
-              (activeContextId ?? 'default') === contextId;
-            return (
-              <Row
-                key={`${contextId}-${song.id}`}
-                song={song}
-                index={globalIdx}
-                isPlayingThis={isPlayingThis}
-                onPlayToggle={() => onPlaySong(song, songs, contextId)}
-                onSelectCreator={onSelectCreator}
-                onSelectGenre={onSelectGenre}
-                onShare={onShare}
-              />
-            );
-          })
-        )}
-      </div>
+      <Pages
+        items={songs}
+        capacity={{
+          orientation: 'vertical',
+          itemHeight: isMobile ? 54 : 52,
+          gap: 4,
+          min: 3,
+          max: 6,
+        }}
+        label={pagerLabel}
+        pageClassName="market-pulse-rows-list"
+        empty={<div className="market-col-empty">{emptyText}</div>}
+        renderItem={(song, globalIdx) => {
+          const isPlayingThis =
+            isPlaying &&
+            activeSongId === song.id &&
+            (activeContextId ?? 'default') === contextId;
+          return (
+            <Row
+              key={`${contextId}-${song.id}`}
+              song={song}
+              index={globalIdx}
+              isPlayingThis={isPlayingThis}
+              onPlayToggle={() => onPlaySong(song, songs, contextId)}
+              onSelectCreator={onSelectCreator}
+              onSelectGenre={onSelectGenre}
+              onShare={onShare}
+              onEditSong={onEditSong}
+            />
+          );
+        }}
+      />
     </div>
   );
 };
@@ -148,6 +140,7 @@ export const Pulse: React.FC<PulseProps> = ({
   onSelectCreator,
   onSelectGenre,
   onShare,
+  onEditSong,
   onNextStage,
 }) => {
   const [mobileTab, setMobileTab] = useState<PulseTab>('new');
@@ -185,6 +178,7 @@ export const Pulse: React.FC<PulseProps> = ({
           onSelectCreator={onSelectCreator}
           onSelectGenre={onSelectGenre}
           onShare={onShare}
+          onEditSong={onEditSong}
         />
 
         <PulseColumn
@@ -202,6 +196,7 @@ export const Pulse: React.FC<PulseProps> = ({
           onSelectCreator={onSelectCreator}
           onSelectGenre={onSelectGenre}
           onShare={onShare}
+          onEditSong={onEditSong}
         />
       </div>
 
