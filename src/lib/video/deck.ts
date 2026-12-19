@@ -35,6 +35,12 @@ export interface DeckVisualState {
  * Supports both single assembled master MP4 playback and live progressive multi-shot
  * playback across ready clips while remaining shots render in the background.
  */
+const HARD_SEEK_COOLDOWN_MS = 650;
+const RATE_LOCK_MIN_DRIFT_SEC = 0.08;
+const HARD_SEEK_MIN_DRIFT_SEC = 0.65;
+const STANDBY_FORCE_DRIFT_SEC = 0.12;
+const MAX_SLOT_ERROR_RETRIES = 1;
+
 export class Deck {
   private audio: HTMLAudioElement;
   private slots: [HTMLVideoElement | null, HTMLVideoElement | null] = [null, null];
@@ -42,6 +48,10 @@ export class Deck {
   private slotUrl: [string | null, string | null] = [null, null];
   private slotCleanups: [(() => void) | null, (() => void) | null] = [null, null];
   private pendingSlotSeek: [number | null, number | null] = [null, null];
+  private slotLastHardSeekAt: [number, number] = [0, 0];
+  private slotBuffering: [boolean, boolean] = [false, false];
+  private slotRetries: [number, number] = [0, 0];
+  private slotFailed: [boolean, boolean] = [false, false];
   private pendingAudioSeek: number | null = null;
   private audioBuffering = false;
   private audioCleanups: (() => void)[] = [];
@@ -84,6 +94,7 @@ export class Deck {
 
     const onAudioWaiting = () => {
       if (this.disposed) return;
+      if (this.audio.readyState >= 3 && !this.audio.paused) return;
       this.audioBuffering = true;
       this.slots[0]?.pause();
       this.slots[1]?.pause();
@@ -94,6 +105,14 @@ export class Deck {
       if (!this.audioBuffering) return;
       this.audioBuffering = false;
       this.syncVideo(false);
+    };
+
+    const onAudioTimeUpdate = () => {
+      if (this.disposed || !this.audioBuffering) return;
+      if (!this.audio.paused && this.audio.readyState >= 3) {
+        this.audioBuffering = false;
+        this.syncVideo(false);
+      }
     };
 
     const onAudioPause = () => {
@@ -119,16 +138,18 @@ export class Deck {
     this.audio.addEventListener('stalled', onAudioWaiting);
     this.audio.addEventListener('playing', onAudioPlaying);
     this.audio.addEventListener('canplay', onAudioPlaying);
+    this.audio.addEventListener('timeupdate', onAudioTimeUpdate);
     this.audio.addEventListener('pause', onAudioPause);
     this.audio.addEventListener('ended', onAudioEnded);
     this.audioCleanups = [
-      () => this.audio.removeEventListener('loadedmetadata', onAudioLoadedMeta),
-      () => this.audio.removeEventListener('waiting', onAudioWaiting),
-      () => this.audio.removeEventListener('stalled', onAudioWaiting),
-      () => this.audio.removeEventListener('playing', onAudioPlaying),
-      () => this.audio.removeEventListener('canplay', onAudioPlaying),
-      () => this.audio.removeEventListener('pause', onAudioPause),
-      () => this.audio.removeEventListener('ended', onAudioEnded),
+      () => this.audio.removeEventListener?.('loadedmetadata', onAudioLoadedMeta),
+      () => this.audio.removeEventListener?.('waiting', onAudioWaiting),
+      () => this.audio.removeEventListener?.('stalled', onAudioWaiting),
+      () => this.audio.removeEventListener?.('playing', onAudioPlaying),
+      () => this.audio.removeEventListener?.('canplay', onAudioPlaying),
+      () => this.audio.removeEventListener?.('timeupdate', onAudioTimeUpdate),
+      () => this.audio.removeEventListener?.('pause', onAudioPause),
+      () => this.audio.removeEventListener?.('ended', onAudioEnded),
     ];
 
     bus.registerVideo(() => {
@@ -153,7 +174,9 @@ export class Deck {
     return list[0];
   }
 
-  private isSlotReady(el: HTMLVideoElement | null): boolean {
+  private isSlotReady(idx: 0 | 1): boolean {
+    if (this.slotFailed[idx]) return false;
+    const el = this.slots[idx];
     return Boolean(el && (el.readyState >= 2 || el.videoWidth > 0));
   }
 
