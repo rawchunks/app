@@ -106,7 +106,7 @@ export async function runStoryboard(
 
 export async function updateBible(
   songId: string,
-  patch: Partial<Omit<Bible, 'assets'>> & { quality?: Quality },
+  patch: Partial<Omit<Bible, 'assets'>> & { quality?: Quality; style?: string; styles?: string[] },
 ): Promise<Wip> {
   const data = await sendJson<{ wip: Wip }>(
     '/api/video/bible',
