@@ -63,7 +63,7 @@ export async function loadProject(songId: string): Promise<Bundle> {
 }
 
 export async function runConcepts(
-  params: { songId: string; instruction?: string; quality?: Quality },
+  params: { songId: string; instruction?: string; quality?: Quality; style?: string; styles?: string[] },
   onEvent: (ev: Event) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -71,7 +71,7 @@ export async function runConcepts(
 }
 
 export async function runConceptsAll(
-  params: { songId: string; instruction?: string; quality?: Quality },
+  params: { songId: string; instruction?: string; quality?: Quality; style?: string; styles?: string[] },
   onEvent: (ev: Event) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -79,7 +79,7 @@ export async function runConceptsAll(
 }
 
 export async function runConceptSingle(
-  params: { songId: string; conceptId: string; instruction: string },
+  params: { songId: string; conceptId: string; instruction: string; style?: string },
   onEvent: (ev: Event) => void,
   signal?: AbortSignal,
 ): Promise<void> {
