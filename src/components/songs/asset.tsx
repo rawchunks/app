@@ -12,8 +12,10 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Tooltip } from '@/components/ui/tooltip';
 import { Popover } from '@/components/ui/popover';
+import type { RowGestures } from '@/hooks/use-select';
 import { Cover } from './cover';
 import { resolveNetworkName, resolveTxUrl } from './creator';
 import { Badges as GenreBadges } from './tags';
@@ -33,6 +35,12 @@ export interface AssetProps {
   networkFilter?: NetworkFilter;
   albumTitle: string | null;
   albumCover: string | null;
+  isSelected?: boolean;
+  onSelectRow?: () => void;
+  selectionMode?: boolean;
+  isChecked?: boolean;
+  onToggleSelect?: (shiftKey?: boolean) => void;
+  rowGestures?: RowGestures;
   isPlayingThis: boolean;
   onPlayToggle: () => void;
   isMenuOpen?: boolean;
@@ -54,6 +62,12 @@ export const Asset: React.FC<AssetProps> = ({
   networkFilter = 'all',
   albumTitle,
   albumCover,
+  isSelected = false,
+  onSelectRow,
+  selectionMode = false,
+  isChecked = false,
+  onToggleSelect,
+  rowGestures,
   isPlayingThis,
   onPlayToggle,
   isMenuOpen = false,
@@ -136,14 +150,44 @@ export const Asset: React.FC<AssetProps> = ({
   return (
     <div
       data-guide-entity={song.id}
-      className={`earn-list-row ${isPlayingThis ? 'playing' : ''}`}
+      className={`earn-list-row ${isSelected ? 'selected' : ''} ${isPlayingThis ? 'playing' : ''} ${isChecked ? 'is-multi-selected' : ''}`.trim()}
       role="row"
+      aria-selected={isSelected || isChecked ? 'true' : undefined}
+      onClick={(e) => {
+        if (e.target instanceof Node && !e.currentTarget.contains(e.target)) return;
+        if (rowGestures?.consumeLongPress()) return;
+        if (selectionMode) {
+          onToggleSelect?.(e.shiftKey);
+          return;
+        }
+        onSelectRow?.();
+      }}
+      onContextMenu={rowGestures?.onContextMenu}
+      onPointerDown={rowGestures?.onPointerDown}
+      onPointerMove={rowGestures?.onPointerMove}
+      onPointerUp={rowGestures?.onPointerUp}
+      onPointerCancel={rowGestures?.onPointerCancel}
     >
       <div className="earn-list-cell earn-cell-track" role="cell">
+        {selectionMode && (
+          <Checkbox
+            checked={isChecked}
+            ariaLabel={`Select ${song.title}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              onToggleSelect?.(e.shiftKey);
+            }}
+          />
+        )}
+
         <button
           type="button"
           className={`finder-list-thumb-btn ${isPlayingThis ? 'active' : ''}`}
-          onClick={onPlayToggle}
+          onClick={(e) => {
+            e.stopPropagation();
+            onPlayToggle();
+          }}
           aria-label={isPlayingThis ? `Pause ${song.title}` : `Play ${song.title}`}
         >
           <Cover
@@ -165,6 +209,11 @@ export const Asset: React.FC<AssetProps> = ({
               title={`Open ${song.title}`}
               onClick={(e) => {
                 e.stopPropagation();
+                if (selectionMode) {
+                  onToggleSelect?.(e.shiftKey);
+                  return;
+                }
+                onSelectRow?.();
                 navigateToSong(creatorHandle?.trim() || song.creator, song.title, song.id);
               }}
             >
@@ -186,6 +235,10 @@ export const Asset: React.FC<AssetProps> = ({
                 className="earn-album-sub earn-album-sub-btn"
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (selectionMode) {
+                    onToggleSelect?.(e.shiftKey);
+                    return;
+                  }
                   onAddToAlbum(song);
                 }}
                 title={albumTitle ? `Albums: ${albumTitle}` : 'Add to Album'}
