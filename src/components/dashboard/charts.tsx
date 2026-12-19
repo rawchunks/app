@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Activity, Music2, Radio } from 'lucide-react';
 import { useMobile } from '@/hooks/use-viewport';
-import './grid';
+import './theme';
 import { ActivityFeed } from './feed';
 import { SongsBlock } from './songs';
 import { TimelineChart } from './timeline';
