@@ -408,7 +408,6 @@ export const Create: React.FC<CreateProps> = ({
   const options = useOptions();
   const voicePolicy = options.data?.voices;
   const voiceNameMax = options.data?.generation?.limits?.voiceNameMax ?? 80;
-  const createCredits = voicePolicy?.instant?.credits ?? 0;
   const minSampleSec = voicePolicy?.instant?.minSec ?? voicePolicy?.minActiveSec ?? 10;
   const maxSampleSec = voicePolicy?.instant?.maxSec ?? 30;
   const maxClips = voicePolicy?.train?.maxClips ?? 10;
@@ -509,6 +508,12 @@ export const Create: React.FC<CreateProps> = ({
   const isCaptureMode = Boolean(capture);
   const effectiveOwnedBypass = Boolean(capture?.isOwnedGenerated && !forceVerifyCapture);
   const isSingleStepBypass = (!isCaptureMode && source === 'songs') || effectiveOwnedBypass;
+  const createCredits = resolveCaptureCredits(
+    capture,
+    effectiveOwnedBypass,
+    voicePolicy,
+    options.data?.editing?.voice,
+  );
 
   const songsPager = usePager(
     eligibleSourceSongs,
@@ -1533,9 +1538,11 @@ export const Create: React.FC<CreateProps> = ({
       }}
       title={isCaptureMode ? 'SAVE VOICE' : 'NEW VOICE'}
       headerMeta={
-        <span className="voice-header-meta-inline">
-          <Badge variant="primary">{createCredits} CR</Badge>
-        </span>
+        createCredits !== null ? (
+          <span className="voice-header-meta-inline">
+            <Badge variant="primary">{createCredits} CR</Badge>
+          </span>
+        ) : undefined
       }
       size="md"
     >
@@ -1580,7 +1587,7 @@ export const Create: React.FC<CreateProps> = ({
           <>
             <div className="voice-provenance-banner is-owned">
               <ShieldCheck size={14} aria-hidden="true" />
-              <span>Owned RawChunks songs verify automatically.</span>
+              <span>Owned Rawchunks songs verify automatically.</span>
             </div>
 
             <div className="voice-file-card">
@@ -1628,7 +1635,7 @@ export const Create: React.FC<CreateProps> = ({
                 className="btn-solid"
                 onClick={() => void handleOwnedCapture()}
               >
-                SAVE VOICE · {createCredits} CR
+                {createCredits !== null ? `SAVE VOICE · ${createCredits} CR` : 'SAVE VOICE'}
               </Button>
             </div>
           </>
@@ -1698,7 +1705,7 @@ export const Create: React.FC<CreateProps> = ({
               <>
                 <div className="voice-provenance-banner is-owned">
                   <ShieldCheck size={14} aria-hidden="true" />
-                  <span>Owned RawChunks songs verify automatically.</span>
+                  <span>Owned Rawchunks songs verify automatically.</span>
                 </div>
 
                 <div className="picker-list">
@@ -1761,7 +1768,7 @@ export const Create: React.FC<CreateProps> = ({
                         <span>SAVING…</span>
                       </>
                     ) : (
-                      <span>SAVE VOICE · {createCredits} CR</span>
+                      <span>{createCredits !== null ? `SAVE VOICE · ${createCredits} CR` : 'SAVE VOICE'}</span>
                     )}
                   </Button>
                 </div>
@@ -1977,7 +1984,7 @@ export const Create: React.FC<CreateProps> = ({
 
             <div className="voice-provenance-banner is-owned">
               <ShieldCheck size={14} aria-hidden="true" />
-              <span>Owned RawChunks songs verify automatically.</span>
+              <span>Owned Rawchunks songs verify automatically.</span>
             </div>
 
             {ownershipMode === 'self' && (
@@ -2020,7 +2027,7 @@ export const Create: React.FC<CreateProps> = ({
                   if (ownershipMode) void startVerification(ownershipMode);
                 }}
               >
-                CONTINUE · {createCredits} CR
+                {createCredits !== null ? `CONTINUE · ${createCredits} CR` : 'CONTINUE'}
               </Button>
             </div>
           </>
@@ -2034,7 +2041,9 @@ export const Create: React.FC<CreateProps> = ({
                 <Loader2 size={20} className="song-spin picker-card-icon" />
                 <span className="picker-status-title">CHECKING VOCAL SAMPLE…</span>
                 <span className="picker-status-desc">
-                  Preparing verification for {displayVoiceName}. Saves ready at {createCredits} CR.
+                  {createCredits !== null
+                    ? `Preparing verification for ${displayVoiceName}. Saves ready at ${createCredits} CR.`
+                    : `Preparing verification for ${displayVoiceName}.`}
                 </span>
               </div>
             )}
