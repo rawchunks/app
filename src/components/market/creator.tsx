@@ -43,6 +43,7 @@ export interface CreatorStudioProps {
   onSelectVersion: (family: string, version: Song, versions: Song[], contextId: string) => void;
   onSelectGenre: (genre: string) => void;
   onShare: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
 }
 
 export const CreatorStudio: React.FC<CreatorStudioProps> = ({
@@ -62,6 +63,7 @@ export const CreatorStudio: React.FC<CreatorStudioProps> = ({
   onSelectVersion,
   onSelectGenre,
   onShare,
+  onEditSong,
 }) => {
   const [creatorShareOpen, setCreatorShareOpen] = useState(false);
   const tracksRef = useRef<HTMLDivElement>(null);
@@ -260,6 +262,7 @@ export const CreatorStudio: React.FC<CreatorStudioProps> = ({
                   onSelectGenre(genre);
                 }}
                 onShare={onShare}
+                onEditSong={onEditSong}
               />
             );
           })
