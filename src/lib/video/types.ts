@@ -313,6 +313,7 @@ interface Concept {
   id: string;
   title: string;
   tagline: string;
+  style?: string;
   bible: Omit<Bible, 'assets'>;
   sectionArcs: Array<{ sectionId: string; arc: string; location?: string }>;
   assets: Asset[];
