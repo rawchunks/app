@@ -5,7 +5,7 @@ import { Maximize2, Minimize2 } from 'lucide-react';
 import { BlockDropdown } from '@/components/ui/dropdown';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ms as formatMs, usd as formatUsd } from '@/lib/format';
-import { readChartTheme, renderTooltipHtml, type ChartThemeTokens } from './grid';
+import { readChartTheme, renderTooltipHtml, type ChartThemeTokens } from './theme';
 import {
   CHART_VIEW_OPTIONS,
   type ChartView,
