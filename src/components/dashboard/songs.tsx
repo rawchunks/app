@@ -1,48 +1,22 @@
-import { useCallback, useMemo, useState } from 'react';
-import { type ColDef, type ICellRendererParams } from 'ag-grid-community';
-import { AgGridReact } from 'ag-grid-react';
+import { useMemo, useState } from 'react';
 import { ArrowUpDown, Maximize2, Minimize2, Search } from 'lucide-react';
 import { Badges as GenreBadges } from '@/components/songs/tags';
 import { BlockDropdown } from '@/components/ui/dropdown';
+import { Pages } from '@/components/ui/pages';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ms as formatMs, usd as formatUsd } from '@/lib/format';
 import type { Song } from '@/lib/schema';
 import { GenreBreakdown } from './genres';
-import { AgHeaderTooltip, DEFAULT_AG_COL_DEF } from './grid';
 import {
   GENRE_METRIC_OPTIONS,
   SONGS_SORT_OPTIONS,
   SONGS_VIEW_OPTIONS,
-  getSongRowId,
   ratioTone,
   type GenreMetric,
   type NormalizedSongRow,
   type SongsSortKey,
   type SongsView,
 } from './types';
-
-function createRatioColumn(width: number): ColDef<NormalizedSongRow> {
-  return {
-    headerName: 'RATIO',
-    headerComponent: AgHeaderTooltip,
-    headerComponentParams: {
-      tooltip: 'Average % of track duration streamed per play',
-      align: 'right',
-    },
-    field: 'ratioPct',
-    width,
-    headerClass: 'earn-ag-right',
-    cellClass: 'earn-ag-right',
-    cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) => {
-      const pct = params.data?.ratioPct ?? 0;
-      return (
-        <span className="earn-usage-success" data-tone={ratioTone(pct)}>
-          {pct.toFixed(1)}%
-        </span>
-      );
-    },
-  };
-}
 
 export interface SongsBlockProps {
   songs: NormalizedSongRow[];
@@ -95,137 +69,9 @@ export function SongsBlock({
     });
   }, [songs, songsQuery, songsSort]);
 
-  const handleSongRowClicked = useCallback(
-    <T extends { song?: Song }>(e: { data?: T }) => {
-      if (e.data?.song && onSelectSong) {
-        onSelectSong(e.data.song);
-      }
-    },
-    [onSelectSong],
-  );
-
-  const songsColumnDefs = useMemo<ColDef<NormalizedSongRow>[]>(() => {
-    const cols: ColDef<NormalizedSongRow>[] = [
-      {
-        headerName: 'SONG',
-        headerComponent: AgHeaderTooltip,
-        headerComponentParams: {
-          tooltip: 'Click any row to play or pause track',
-          align: 'left',
-        },
-        field: 'title',
-        flex: 1.6,
-        minWidth: isMobile ? 105 : 130,
-        cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) => {
-          const row = params.data;
-          if (!row) return null;
-          const coverSrc =
-            row.song?.image && row.song.image.trim() !== ''
-              ? row.song.image
-              : '/branding/mark.svg';
-          const isFallback = coverSrc === '/branding/mark.svg';
-          return (
-            <Tooltip
-              title={row.title}
-              description={`Genres: ${row.genreLabel} · ${row.networkLabel}`}
-              position="top"
-              style={{ display: 'flex', minWidth: 0, maxWidth: '100%', width: '100%' }}
-            >
-              <div className="earn-usage-song">
-                <img
-                  src={coverSrc}
-                  alt={row.title}
-                  className={`earn-usage-song__icon${isFallback ? ' earn-usage-song__icon--fallback' : ''}`}
-                  onError={(e) => {
-                    const target = e.currentTarget;
-                    if (!target.src.endsWith('/branding/mark.svg')) {
-                      target.src = '/branding/mark.svg';
-                      target.classList.add('earn-usage-song__icon--fallback');
-                    }
-                  }}
-                />
-                <div className="earn-usage-song__name">
-                  <span className="earn-usage-song__id">{row.title}</span>
-                </div>
-              </div>
-            </Tooltip>
-          );
-        },
-      },
-      {
-        headerName: 'PROFIT',
-        headerComponent: AgHeaderTooltip,
-        headerComponentParams: {
-          tooltip: 'Net creator royalties (80% share) from streams and licenses',
-          align: 'right',
-        },
-        field: 'profitUsd',
-        width: isMobile ? 76 : 88,
-        headerClass: 'earn-ag-right',
-        cellClass: 'earn-ag-right',
-        cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) =>
-          params.data ? (
-            <span className="earn-usage-cost">{formatUsd(params.data.profitUsd)}</span>
-          ) : null,
-      },
-      {
-        headerName: 'PLAYS',
-        headerComponent: AgHeaderTooltip,
-        headerComponentParams: {
-          tooltip: 'Recorded public stream plays',
-          align: 'right',
-        },
-        field: 'rawPlays',
-        width: isMobile ? 58 : 74,
-        headerClass: 'earn-ag-right',
-        cellClass: 'earn-ag-right',
-        valueFormatter: (p) => Number(p.value || 0).toLocaleString(),
-      },
-    ];
-
-    if (focused && !isMobile) {
-      cols.push(
-        {
-          headerName: 'STREAMED',
-          headerComponent: AgHeaderTooltip,
-          headerComponentParams: {
-            tooltip: 'Total recorded listening duration',
-            align: 'right',
-          },
-          field: 'streamedMs',
-          width: 96,
-          headerClass: 'earn-ag-right',
-          cellClass: 'earn-ag-right',
-          valueFormatter: (p) => formatMs(Number(p.value || 0)),
-        },
-        createRatioColumn(72),
-        {
-          headerName: 'GENRE',
-          headerComponent: AgHeaderTooltip,
-          headerComponentParams: {
-            tooltip: 'Track genres (hover badge to view full list)',
-            align: 'right',
-          },
-          field: 'genreLabel',
-          width: 196,
-          headerClass: 'earn-ag-right',
-          cellClass: 'earn-ag-right',
-          cellRenderer: (params: ICellRendererParams<NormalizedSongRow>) =>
-            params.data ? (
-              <GenreBadges
-                genres={params.data.allGenres}
-                isMobile={isMobile}
-                align="right"
-              />
-            ) : null,
-        },
-      );
-    } else if (isMobile) {
-      cols.push(createRatioColumn(64));
-    }
-
-    return cols;
-  }, [focused, isMobile]);
+  const showExtendedCols = focused && !isMobile;
+  const showMobileRatio = isMobile;
+  const layoutMode = showExtendedCols ? 'extended' : showMobileRatio ? 'mobile' : 'compact';
 
   return (
     <section
@@ -296,20 +142,182 @@ export function SongsBlock({
           sortedSongs.length === 0 ? (
             <div className="earn-block__empty">No songs match filter</div>
           ) : (
-            <div className="earn-ag-grid-wrap earn-ag-clickable-rows">
-              <AgGridReact
-                rowData={sortedSongs}
-                columnDefs={songsColumnDefs}
-                getRowId={getSongRowId}
-                suppressScrollOnNewData
-                defaultColDef={DEFAULT_AG_COL_DEF}
-                headerHeight={isMobile ? 28 : 30}
-                rowHeight={isMobile ? 42 : 40}
-                pagination
-                paginationAutoPageSize
-                suppressCellFocus
-                animateRows
-                onRowClicked={handleSongRowClicked}
+            <div
+              className="earn-songs-table"
+              data-mode={layoutMode}
+              role="table"
+              aria-label="Songs performance"
+            >
+              <div className="earn-songs-head" role="row">
+                <div className="earn-songs-th" role="columnheader">
+                  <Tooltip title="SONG" description="Click any row to play or pause track" position="top">
+                    <span>SONG</span>
+                  </Tooltip>
+                </div>
+                <div className="earn-songs-th is-right" role="columnheader">
+                  <Tooltip
+                    title="PROFIT"
+                    description="Net creator royalties (80% share) from streams and licenses"
+                    position="top"
+                  >
+                    <span>PROFIT</span>
+                  </Tooltip>
+                </div>
+                <div className="earn-songs-th is-right" role="columnheader">
+                  <Tooltip title="PLAYS" description="Recorded public stream plays" position="top">
+                    <span>PLAYS</span>
+                  </Tooltip>
+                </div>
+                {showExtendedCols && (
+                  <>
+                    <div className="earn-songs-th is-right" role="columnheader">
+                      <Tooltip
+                        title="STREAMED"
+                        description="Total recorded listening duration"
+                        position="top"
+                      >
+                        <span>STREAMED</span>
+                      </Tooltip>
+                    </div>
+                    <div className="earn-songs-th is-right" role="columnheader">
+                      <Tooltip
+                        title="RATIO"
+                        description="Average % of track duration streamed per play"
+                        position="top"
+                      >
+                        <span>RATIO</span>
+                      </Tooltip>
+                    </div>
+                    <div className="earn-songs-th is-right" role="columnheader">
+                      <Tooltip
+                        title="GENRE"
+                        description="Track genres (hover badge to view full list)"
+                        position="top"
+                      >
+                        <span>GENRE</span>
+                      </Tooltip>
+                    </div>
+                  </>
+                )}
+                {showMobileRatio && (
+                  <div className="earn-songs-th is-right" role="columnheader">
+                    <Tooltip
+                      title="RATIO"
+                      description="Average % of track duration streamed per play"
+                      position="top"
+                    >
+                      <span>RATIO</span>
+                    </Tooltip>
+                  </div>
+                )}
+              </div>
+
+              <Pages
+                items={sortedSongs}
+                capacity={{
+                  itemHeight: isMobile ? 42 : 40,
+                  gap: 0,
+                  min: 1,
+                  orientation: 'vertical',
+                }}
+                resetKey={`${songsSort}:${songsQuery}`}
+                label="songs"
+                pageClassName="earn-songs-body"
+                renderItem={(row) => {
+                  const coverSrc =
+                    row.song?.image && row.song.image.trim() !== ''
+                      ? row.song.image
+                      : '/branding/mark.svg';
+                  const isFallback = coverSrc === '/branding/mark.svg';
+                  const clickable = Boolean(row.song && onSelectSong);
+
+                  return (
+                    <div
+                      key={row.songId}
+                      role="row"
+                      tabIndex={clickable ? 0 : undefined}
+                      className={`earn-songs-row${clickable ? ' is-clickable' : ''}`}
+                      onClick={() => {
+                        if (row.song && onSelectSong) onSelectSong(row.song);
+                      }}
+                      onKeyDown={(e) => {
+                        if (clickable && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          if (row.song && onSelectSong) onSelectSong(row.song);
+                        }
+                      }}
+                    >
+                      <div className="earn-songs-cell" role="cell">
+                        <Tooltip
+                          title={row.title}
+                          description={`Genres: ${row.genreLabel} · ${row.networkLabel}`}
+                          position="top"
+                          style={{ display: 'flex', minWidth: 0, maxWidth: '100%', width: '100%' }}
+                        >
+                          <div className="earn-usage-song">
+                            <img
+                              src={coverSrc}
+                              alt={row.title}
+                              className={`earn-usage-song__icon${isFallback ? ' earn-usage-song__icon--fallback' : ''}`}
+                              onError={(e) => {
+                                const target = e.currentTarget;
+                                if (!target.src.endsWith('/branding/mark.svg')) {
+                                  target.src = '/branding/mark.svg';
+                                  target.classList.add('earn-usage-song__icon--fallback');
+                                }
+                              }}
+                            />
+                            <div className="earn-usage-song__name">
+                              <span className="earn-usage-song__id">{row.title}</span>
+                            </div>
+                          </div>
+                        </Tooltip>
+                      </div>
+
+                      <div className="earn-songs-cell is-right" role="cell">
+                        <span className="earn-usage-cost">{formatUsd(row.profitUsd)}</span>
+                      </div>
+
+                      <div className="earn-songs-cell is-right earn-songs-num" role="cell">
+                        {Number(row.rawPlays || 0).toLocaleString()}
+                      </div>
+
+                      {showExtendedCols && (
+                        <>
+                          <div className="earn-songs-cell is-right earn-songs-num" role="cell">
+                            {formatMs(Number(row.streamedMs || 0))}
+                          </div>
+                          <div className="earn-songs-cell is-right" role="cell">
+                            <span
+                              className="earn-usage-success"
+                              data-tone={ratioTone(row.ratioPct)}
+                            >
+                              {row.ratioPct.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className="earn-songs-cell is-right" role="cell">
+                            <GenreBadges
+                              genres={row.allGenres}
+                              isMobile={isMobile}
+                              align="right"
+                            />
+                          </div>
+                        </>
+                      )}
+
+                      {showMobileRatio && (
+                        <div className="earn-songs-cell is-right" role="cell">
+                          <span
+                            className="earn-usage-success"
+                            data-tone={ratioTone(row.ratioPct)}
+                          >
+                            {row.ratioPct.toFixed(1)}%
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }}
               />
             </div>
           )
