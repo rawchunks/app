@@ -246,6 +246,27 @@ export class Deck {
     return Math.max(0, fallbackSec);
   }
 
+  private releaseSlot(idx: 0 | 1): void {
+    this.clearSlotListener(idx);
+    const el = this.slots[idx];
+    this.slotUrl[idx] = null;
+    this.pendingSlotSeek[idx] = null;
+    this.slotLastHardSeekAt[idx] = 0;
+    this.slotBuffering[idx] = false;
+    this.slotRetries[idx] = 0;
+    this.slotFailed[idx] = false;
+    if (!el) return;
+    el.pause();
+    el.playbackRate = 1;
+    el.dataset.active = 'false';
+    el.removeAttribute('src');
+    try {
+      el.load();
+    } catch {
+      // Ignore decoder reset errors during teardown
+    }
+  }
+
   private loadIntoSlot(idx: 0 | 1, url: string, desiredStartSec: number, isActiveTarget: boolean): void {
     const el = this.slots[idx];
     if (!el) return;
