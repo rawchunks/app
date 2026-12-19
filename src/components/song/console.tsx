@@ -44,6 +44,7 @@ export interface SongConsoleProps {
   onPlayToggle: () => void;
   onOpenPreview: () => void;
   onShare: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
 }
 
 export const SongConsole: React.FC<SongConsoleProps> = ({
@@ -76,6 +77,7 @@ export const SongConsole: React.FC<SongConsoleProps> = ({
   onPlayToggle,
   onOpenPreview,
   onShare,
+  onEditSong,
 }) => (
   <article
     className={`creator-timeline-card song-console ${isPlayingThis ? 'is-playing' : ''}`}
@@ -181,7 +183,7 @@ export const SongConsole: React.FC<SongConsoleProps> = ({
       <div className="song-console-actions">
         <LikeButton songId={song.id} likesCount={song.likes} showCount />
         <PlaylistAdder song={song} onShare={onShare} />
-        <Licenses key={song.id} song={song} placement="market" compact />
+        <Licenses key={song.id} song={song} onEditSong={onEditSong} placement="market" compact />
         <VolumeControl variant="song" volume={volume} muted={muted} />
       </div>
     </div>
