@@ -97,7 +97,7 @@ export async function approveConcept(songId: string, conceptId: string): Promise
 }
 
 export async function runStoryboard(
-  params: { songId: string; instruction?: string; sectionId?: string; shotId?: string; quality?: Quality },
+  params: { songId: string; instruction?: string; sectionId?: string; shotId?: string; quality?: Quality; style?: string },
   onEvent: (ev: Event) => void,
   signal?: AbortSignal,
 ): Promise<void> {
