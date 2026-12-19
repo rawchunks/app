@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
@@ -19,7 +19,9 @@ import { Button } from '@/components/ui/button';
 import { Dropdown, type DropdownOption } from '@/components/ui/dropdown';
 import { Modal } from '@/components/ui/modal';
 import { Pager } from '@/components/ui/pager';
+import { Pages, type PagesRange } from '@/components/ui/pages';
 import { Tooltip } from '@/components/ui/tooltip';
+import { BatchBar } from '@/components/songs/batch';
 import { Draft } from '@/components/songs/draft';
 import { Inspector } from '@/components/songs/inspector';
 import {
@@ -28,12 +30,18 @@ import {
   resolveSongAlbumSummary,
 } from '@/hooks/use-albums';
 import { useCapacity, usePager } from '@/hooks/use-pager';
+import { useSelect } from '@/hooks/use-select';
 import { api } from '@/lib/api/client';
 import { keys } from '@/lib/api/keys';
 import { normalizeSong } from '@/lib/api/songs';
 import type { Route } from '@/lib/routes';
 import type { Album, Song } from '@/lib/schema';
 import { groupSongs } from '@/lib/songs/meta';
+import {
+  readWorkspaceView,
+  resolveAccountStorageKey,
+  writeWorkspaceView,
+} from '@/lib/storage/account';
 import { writeSongs } from '@/lib/storage/catalog';
 import { store, useStore } from '@/lib/store';
 
@@ -82,12 +90,15 @@ export interface Props {
   onOpenLibrary: () => void;
   onNavigate?: (route: Route) => void;
   onAddToAlbum: (song: Song) => void;
+  onBatchAddToAlbum: (songs: Song[]) => void;
   onEditDetails: (song: Song) => void;
   onEditSong: (song: Song) => void;
   onDirectVideo: (song: Song) => void;
   onShare: (song: Song, albumCover: string | null) => void;
   onDownload: (song: Song) => void;
   onDelete: (id: string) => void;
+  onBatchDelete: (ids: string[]) => void;
+  batchBusy?: boolean;
   onPublishClick: (song: Song) => void;
   onCheckOriginality: (song: Song) => void;
   onActiveCountChange?: (count: number) => void;
@@ -121,12 +132,15 @@ export const Browser: React.FC<Props> = ({
   onOpenLibrary,
   onNavigate,
   onAddToAlbum,
+  onBatchAddToAlbum,
   onEditDetails,
   onEditSong,
   onDirectVideo,
   onShare,
   onDownload,
   onDelete,
+  onBatchDelete,
+  batchBusy = false,
   onPublishClick,
   onCheckOriginality,
   onActiveCountChange,
@@ -135,17 +149,54 @@ export const Browser: React.FC<Props> = ({
   const activeSongId = useStore((s) => s.activeSong?.id ?? null);
   const isPlaying = useStore((s) => s.isPlaying);
 
-  const [selected, setSelected] = useState<Record<string, string>>({});
-  const [inspectedKey, setInspectedKey] = useState<string | null>(null);
-  const [songSort, setSongSort] = useState<Sort>('recent');
-  const [songSearch, setSongSearch] = useState('');
+  const accountKey = resolveAccountStorageKey(activeAddress);
+  const hydratedAccountRef = useRef(accountKey);
+
+  const [selected, setSelected] = useState<Record<string, string>>(
+    () => readWorkspaceView(activeAddress)?.versions ?? {},
+  );
+  const [inspectedKey, setInspectedKey] = useState<string | null>(
+    () => readWorkspaceView(activeAddress)?.inspectedKey ?? null,
+  );
+  const [songSort, setSongSort] = useState<Sort>(
+    () => readWorkspaceView(activeAddress)?.sort ?? 'recent',
+  );
+  const [songSearch, setSongSearch] = useState(
+    () => readWorkspaceView(activeAddress)?.search ?? '',
+  );
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [exhausted, setExhausted] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [visibleRange, setVisibleRange] = useState<PagesRange>({
+    page: 0,
+    totalPages: 1,
+    perPage: 1,
+    startIndex: 0,
+    endIndex: 0,
+  });
+
+  useEffect(() => {
+    if (hydratedAccountRef.current === accountKey) return;
+    hydratedAccountRef.current = accountKey;
+    const saved = readWorkspaceView(activeAddress);
+    setSelected(saved?.versions ?? {});
+    setInspectedKey(saved?.inspectedKey ?? null);
+    setSongSort(saved?.sort ?? 'recent');
+    setSongSearch(saved?.search ?? '');
+  }, [accountKey, activeAddress]);
+
+  useEffect(() => {
+    if (!accountKey || hydratedAccountRef.current !== accountKey) return;
+    writeWorkspaceView(activeAddress, {
+      inspectedKey,
+      versions: selected,
+      sort: songSort,
+      search: songSearch,
+    });
+  }, [accountKey, activeAddress, inspectedKey, selected, songSort, songSearch]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const foldersAlbumsRef = useRef<HTMLDivElement | null>(null);
-  const tracksListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setExhausted(false);
@@ -303,15 +354,68 @@ export const Browser: React.FC<Props> = ({
     return activeFolderEntries[0];
   }, [activeFolderEntries, inspectedKey]);
 
+  const inspectedIndex = useMemo(() => {
+    if (!inspectedKey) return -1;
+    return activeFolderEntries.findIndex((e) => e.key === inspectedKey);
+  }, [activeFolderEntries, inspectedKey]);
+
+  const listResetKey = `${columnFolder}:${songSearch}:${songSort}`;
+
+  const visibleSelectableIds = useMemo(() => {
+    const slice = activeFolderEntries.slice(visibleRange.startIndex, visibleRange.endIndex);
+    return slice.filter((entry) => !entry.isRemixLicensed).map((entry) => entry.song.id);
+  }, [activeFolderEntries, visibleRange.startIndex, visibleRange.endIndex]);
+
+  const allSelectableIds = useMemo(
+    () => activeFolderEntries.filter((entry) => !entry.isRemixLicensed).map((entry) => entry.song.id),
+    [activeFolderEntries],
+  );
+
+  const selection = useSelect({
+    visibleIds: visibleSelectableIds,
+    allIds: allSelectableIds,
+    resetKey: `${accountKey}:${listResetKey}`,
+  });
+
+  const selectedSongs = useMemo(
+    () => activeFolderEntries.filter((e) => selection.selectedIds.has(e.song.id)).map((e) => e.song),
+    [activeFolderEntries, selection.selectedIds],
+  );
+
+  const selectInspectedKey = useCallback(
+    (nextKey: string | null) => {
+      setInspectedKey(nextKey);
+      if (accountKey && hydratedAccountRef.current === accountKey) {
+        writeWorkspaceView(activeAddress, { inspectedKey: nextKey });
+      }
+    },
+    [accountKey, activeAddress],
+  );
+
+  const advanceInspectedBeforeDelete = (deletingIds: ReadonlySet<string>) => {
+    if (!inspectedEntry || !deletingIds.has(inspectedEntry.song.id)) return;
+    const currentIdx = activeFolderEntries.findIndex((e) => e.key === inspectedEntry.key);
+    const remaining = activeFolderEntries.filter((e) => !deletingIds.has(e.song.id));
+    if (remaining.length === 0) {
+      selectInspectedKey(null);
+      return;
+    }
+    const nextIdx = Math.min(Math.max(0, currentIdx), remaining.length - 1);
+    selectInspectedKey(remaining[nextIdx].key);
+  };
+
+  const handleSingleDelete = (id: string) => {
+    advanceInspectedBeforeDelete(new Set([id]));
+    onDelete(id);
+  };
+
+  const handleBatchDelete = (ids: string[]) => {
+    advanceInspectedBeforeDelete(new Set(ids));
+    onBatchDelete(ids);
+  };
+
   const folderAlbumsPerPage = useCapacity(foldersAlbumsRef, { itemHeight: 37, gap: 1, min: 1 });
   const folderAlbumsPager = usePager(albums, folderAlbumsPerPage);
-
-  const tracksPerPage = useCapacity(tracksListRef, { itemHeight: isMobile ? 54 : 46, gap: 2, min: 1 });
-  const tracksPager = usePager(
-    activeFolderEntries,
-    tracksPerPage,
-    `${columnFolder}:${songSearch}:${songSort}`,
-  );
 
   const activeFolderLabel = useMemo(() => {
     if (columnFolder === 'all') return 'ALL DRAFTS';
@@ -360,6 +464,7 @@ export const Browser: React.FC<Props> = ({
           ? albumsMap.get(columnFolder.slice('album:'.length))?.title || 'Album'
           : 'Workspace · Drafts';
 
+    const canSelect = !isRemixLicensed;
     return {
       song,
       versions,
@@ -369,9 +474,14 @@ export const Browser: React.FC<Props> = ({
       isSelected: inspectedEntry?.key === key,
       isPublished,
       isPlayingThis,
+      canSelect,
+      selectionMode: selection.active,
+      isChecked: selection.isSelected(song.id),
+      onToggleSelect: (shiftKey?: boolean) => selection.toggle(song.id, shiftKey),
+      rowGestures: selection.bindRow(song.id, canSelect),
       creatorHandle: nickname?.trim() || activeAddress || song.creator,
       onSelectRow: () => {
-        setInspectedKey(key);
+        selectInspectedKey(key);
         if (isMobile) onMobileInspectorOpenChange(true);
       },
       onPlayToggle: () => {
@@ -388,7 +498,13 @@ export const Browser: React.FC<Props> = ({
       },
       onSelectVersion: (v: Song) => {
         const famKey = versions[0]?.family ?? versions[0]?.id ?? key;
-        setSelected((current) => ({ ...current, [famKey]: v.id }));
+        setSelected((current) => {
+          const next = { ...current, [famKey]: v.id };
+          if (accountKey && hydratedAccountRef.current === accountKey) {
+            writeWorkspaceView(activeAddress, { versions: next });
+          }
+          return next;
+        });
         if (versions.some((item) => item.id === activeSongId)) {
           store.setActiveSong(v, undefined, null, ctxId);
         }
@@ -423,7 +539,7 @@ export const Browser: React.FC<Props> = ({
           }
         : undefined,
       onDownload,
-      onDelete: isRemixLicensed ? undefined : onDelete,
+      onDelete: isRemixLicensed ? undefined : handleSingleDelete,
       onPublishClick:
         isRemixLicensed || isPublished
           ? undefined
@@ -652,14 +768,38 @@ export const Browser: React.FC<Props> = ({
               </div>
 
               <div className="finder-col-pane finder-col-tracks">
-                <div className="finder-col-header">
-                  <span>
-                    {columnFolder.startsWith('album:')
-                      ? `${activeFolderLabel} (${activeFolderEntries.length})`
-                      : `TRACKS (${activeFolderEntries.length})`}
-                  </span>
-                  <div className="finder-col-header-right">
-                    {hasMoreSongs && (
+                <div className={`finder-col-header ${selection.active ? 'is-selecting' : ''}`.trim()}>
+                  {selection.active ? (
+                    <BatchBar
+                      selectedCount={selection.selectedCount}
+                      allVisibleSelected={selection.allVisibleSelected}
+                      someVisibleSelected={selection.someVisibleSelected}
+                      busy={batchBusy}
+                      onToggleVisibleAll={selection.toggleVisibleAll}
+                      onAddToCollection={() => onBatchAddToAlbum(selectedSongs)}
+                      onDelete={() => handleBatchDelete(Array.from(selection.selectedIds))}
+                      onClear={selection.clear}
+                    />
+                  ) : (
+                    <span>
+                      {columnFolder.startsWith('album:')
+                        ? `${activeFolderLabel} (${activeFolderEntries.length})`
+                        : `TRACKS (${activeFolderEntries.length})`}
+                    </span>
+                  )}
+                </div>
+
+                <Pages
+                  items={activeFolderEntries}
+                  capacity={{ itemHeight: isMobile ? 54 : 46, gap: 2, min: 1 }}
+                  resetKey={listResetKey}
+                  restoreIndex={inspectedIndex >= 0 ? inspectedIndex : null}
+                  restoreKey={`${accountKey}:${listResetKey}`}
+                  onVisibleRangeChange={setVisibleRange}
+                  label="tracks"
+                  pageClassName="finder-col-tracks-list"
+                  slotEnd={
+                    hasMoreSongs ? (
                       <button
                         type="button"
                         className="finder-col-load-more-btn"
@@ -668,18 +808,9 @@ export const Browser: React.FC<Props> = ({
                       >
                         {loadingMore ? '…' : '+ MORE'}
                       </button>
-                    )}
-                    <Pager
-                      page={tracksPager.page}
-                      totalPages={tracksPager.totalPages}
-                      onPageChange={tracksPager.setPage}
-                      label="tracks"
-                    />
-                  </div>
-                </div>
-
-                <div ref={tracksListRef} className="finder-col-tracks-list">
-                  {activeFolderEntries.length === 0 ? (
+                    ) : undefined
+                  }
+                  empty={
                     <div className="finder-col-empty">
                       {columnFolder === 'licenses'
                         ? licensesLoading
@@ -689,33 +820,11 @@ export const Browser: React.FC<Props> = ({
                           ? 'No tracks in this album yet'
                           : 'No matching tracks'}
                     </div>
-                  ) : (
-                    tracksPager.items.map((entry) => (
-                      <Draft key={entry.key} {...buildEntryProps(entry)} />
-                    ))
+                  }
+                  renderItem={(entry) => (
+                    <Draft key={entry.key} {...buildEntryProps(entry)} />
                   )}
-                </div>
-
-                {(tracksPager.totalPages > 1 || hasMoreSongs) && (
-                  <div className="finder-col-mobile-pager">
-                    {hasMoreSongs && (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => void handleLoadMoreSongs()}
-                        disabled={loadingMore}
-                      >
-                        {loadingMore ? 'LOADING…' : 'LOAD MORE'}
-                      </Button>
-                    )}
-                    <Pager
-                      page={tracksPager.page}
-                      totalPages={tracksPager.totalPages}
-                      onPageChange={tracksPager.setPage}
-                      label="tracks"
-                    />
-                  </div>
-                )}
+                />
               </div>
 
               <div className="finder-col-pane finder-inspector-pane">
