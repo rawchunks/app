@@ -279,7 +279,7 @@ export function Licenses({
             <div className="session-info-text">
               <span className="session-info-title">{song.title.toUpperCase()}</span>
               <span className="session-info-desc">
-                Non-exclusive license for stem access and publishing one remix on RawChunks. Does not transfer master copyright or grant off-platform commercial rights.
+                Non-exclusive license for stem access and publishing remixes on Rawchunks. Does not transfer master copyright or grant off-platform commercial rights.
               </span>
             </div>
           </div>
@@ -391,7 +391,7 @@ export function Licenses({
                     void buy();
                   }}
                 >
-                  Buy License
+                  BUY LICENSE
                 </Button>
               </div>
             </>
