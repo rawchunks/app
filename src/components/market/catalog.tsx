@@ -205,6 +205,7 @@ export interface CatalogProps {
   onSelectGenre: (genre: string) => void;
   onSelectCreator: (address: string) => void;
   onShare: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
 }
 
 export const Catalog: React.FC<CatalogProps> = ({
@@ -226,6 +227,7 @@ export const Catalog: React.FC<CatalogProps> = ({
   onSelectGenre,
   onSelectCreator,
   onShare,
+  onEditSong,
 }) => {
   const gridRef = useRef<HTMLDivElement>(null);
   const isMobile = useMobile();
@@ -313,6 +315,7 @@ export const Catalog: React.FC<CatalogProps> = ({
                 onSelectGenre={onSelectGenre}
                 onSelectCreator={onSelectCreator}
                 onShare={onShare}
+                onEditSong={onEditSong}
               />
             );
           })}
