@@ -1,16 +1,16 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Check, Globe, Lock, Plus } from 'lucide-react';
 import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
 import { Pager } from '@/components/ui/pager';
+import { songInAlbum } from '@/hooks/use-albums';
 import { usePager } from '@/hooks/use-pager';
 import type { Album, Song } from '@/lib/schema';
 
 export interface MultiAlbumModalProps {
   open: boolean;
-  song: Song | null;
+  songs: Song[];
   albums: Album[];
-  selectedIds: string[];
   onToggle: (albumId: string) => void;
   onCreateAlbum: (title: string) => Promise<void>;
   onClose: () => void;
@@ -21,9 +21,8 @@ const ALBUMS_PER_PAGE = 6;
 
 export const MultiAlbumModal: React.FC<MultiAlbumModalProps> = ({
   open,
-  song,
+  songs,
   albums,
-  selectedIds,
   onToggle,
   onCreateAlbum,
   onClose,
@@ -31,8 +30,8 @@ export const MultiAlbumModal: React.FC<MultiAlbumModalProps> = ({
 }) => {
   const [newTitle, setNewTitle] = useState('');
   const [creating, setCreating] = useState(false);
-  const pager = usePager(albums, ALBUMS_PER_PAGE, song?.id);
-  const selectedSet = new Set(selectedIds);
+  const resetKey = useMemo(() => songs.map((s) => s.id).join(','), [songs]);
+  const pager = usePager(albums, ALBUMS_PER_PAGE, resetKey);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -47,24 +46,32 @@ export const MultiAlbumModal: React.FC<MultiAlbumModalProps> = ({
     }
   };
 
+  const isMulti = songs.length > 1;
+  const targetLabel = isMulti ? `${songs.length} SELECTED TRACKS` : (songs[0]?.title ?? '');
+
   return (
-    <Modal isOpen={open && Boolean(song)} onClose={onClose} title="ALBUMS" size="sm">
-      {song && (
+    <Modal isOpen={open && songs.length > 0} onClose={onClose} title="ALBUMS" size="sm">
+      {songs.length > 0 && (
         <div className="profile-modal-body">
-          <div className="market-playlist-modal-target">{song.title}</div>
+          <div className="market-playlist-modal-target">{targetLabel}</div>
 
           <div className="market-playlist-modal-list">
             {albums.length === 0 ? (
               <div className="market-playlist-modal-empty">Create an album below</div>
             ) : (
               pager.items.map((album) => {
-                const alreadyIn = selectedSet.has(album.id);
+                const inCount = songs.reduce(
+                  (acc, item) => (songInAlbum(item, album) ? acc + 1 : acc),
+                  0,
+                );
+                const allIn = inCount === songs.length;
+                const partial = isMulti && inCount > 0 && inCount < songs.length;
                 const trackCount = album.song_count ?? album.song_ids?.length ?? 0;
                 return (
                   <button
                     key={album.id}
                     type="button"
-                    className={`market-playlist-modal-option ${alreadyIn ? 'in-playlist' : ''}`}
+                    className={`market-playlist-modal-option ${allIn ? 'in-playlist' : ''}`}
                     disabled={busy}
                     onClick={() => onToggle(album.id)}
                   >
@@ -73,7 +80,13 @@ export const MultiAlbumModal: React.FC<MultiAlbumModalProps> = ({
                       <span className="market-playlist-modal-option-title">{album.title}</span>
                     </div>
                     <span className="market-playlist-modal-option-meta">
-                      {alreadyIn ? <Check size={12} /> : `${trackCount}`}
+                      {allIn ? (
+                        <Check size={12} />
+                      ) : partial ? (
+                        `${inCount}/${songs.length}`
+                      ) : (
+                        `${trackCount}`
+                      )}
                     </span>
                   </button>
                 );
@@ -102,7 +115,7 @@ export const MultiAlbumModal: React.FC<MultiAlbumModalProps> = ({
               size="xs"
               variant="primary"
               disabled={creating || busy || !newTitle.trim()}
-              aria-label="Create album and add track"
+              aria-label={isMulti ? 'Create album and add tracks' : 'Create album and add track'}
             >
               <Plus size={12} />
             </Button>
