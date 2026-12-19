@@ -36,6 +36,17 @@ export const Backdrop: React.FC<BackdropProps> = ({
       v.muted = true;
       v.volume = 0;
 
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (!v.paused) {
+          try {
+            v.pause();
+          } catch (err) {
+            console.warn('[song/backdrop] Failed to pause hidden backdrop video:', err);
+          }
+        }
+        return;
+      }
+
       const baseSec =
         !isPlaying && previewStartSec !== null && currentSec <= 0 ? previewStartSec : currentSec;
 
@@ -202,6 +213,17 @@ export const Backdrop: React.FC<BackdropProps> = ({
     lastSeekSeqRef.current = seekSeq;
     syncVideo(videoRef.current, isExplicitSeek);
   }, [normalizedVideoUrl, seekSeq, syncVideo]);
+
+  useEffect(() => {
+    if (!hasVideo || typeof document === 'undefined') return;
+    const handleVisibility = () => {
+      syncVideo(videoRef.current, !document.hidden);
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [hasVideo, syncVideo]);
 
   if (hasVideo) {
     return (
