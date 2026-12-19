@@ -34,6 +34,7 @@ export interface TimelineProps {
   onSelectVersion?: (version: Song) => void;
   onSelectGenre?: (genre: string) => void;
   onShare?: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
 }
 
 export const Timeline: React.FC<TimelineProps> = ({
@@ -45,6 +46,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   onSelectVersion,
   onSelectGenre,
   onShare,
+  onEditSong,
 }) => {
   const { readAddress, evmAddress, svmAddress } = useSelectedUserAddress();
   const { hasStreamBudget } = useSession();
@@ -341,7 +343,7 @@ export const Timeline: React.FC<TimelineProps> = ({
               <span>{totalComments}</span>
             </button>
           </Tooltip>
-          <Licenses key={song.id} song={song} placement="market" compact />
+          <Licenses key={song.id} song={song} onEditSong={onEditSong} placement="market" compact />
         </div>
       </div>
 
