@@ -20,7 +20,17 @@ export type Resolution = Quality | '4k';
 export type Master = 'none' | '1080p' | '4k';
 export type EditKind = 'restyle' | 'retake' | 'day_to_night' | 'clean_plate' | 'refine';
 export type Mode = 'image' | 'refs' | 'text';
-export type Transition = 'cut' | 'flash' | 'whip' | 'punch' | 'dissolve' | 'fade';
+export type Transition =
+  | 'cut'
+  | 'flash'
+  | 'whip'
+  | 'punch'
+  | 'dissolve'
+  | 'fade'
+  | 'blur'
+  | 'iris'
+  | 'radial'
+  | 'zoom';
 export type Accent = 'none' | 'pulse' | 'ramp' | 'strobe';
 export type Status = 'draft' | 'queued' | 'rendering' | 'checking' | 'ready' | 'failed';
 export type JobType = 'concepts' | 'plan' | 'sketch' | 'frame' | 'render' | 'edit' | 'assemble' | 'upscale';
@@ -183,6 +193,11 @@ interface Grade {
   brightness: number;
   contrast: number;
   saturation: number;
+  shadows?: [number, number, number];
+  midtones?: [number, number, number];
+  highlights?: [number, number, number];
+  vignette?: boolean;
+  grain?: number;
 }
 
 export interface Cut {
