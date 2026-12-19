@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React from 'react';
 import {
   Disc3,
   Download,
@@ -9,7 +9,6 @@ import {
   ListStart,
   Loader2,
   Lock,
-  Mic2,
   Pause,
   Pencil,
   Play,
@@ -20,7 +19,6 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { toast } from 'sonner';
 import { useCardGuide } from '@/components/guide/owners';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -29,14 +27,11 @@ import { Cover } from './cover';
 import { Versions } from './versions';
 import { Licenses } from './licenses';
 import { Badges as GenreBadges } from './tags';
+import { VoiceAction } from './voice';
 import type { DraftProps } from './draft';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useCheck } from '@/hooks/use-check';
-import { findVoiceForSong, isVoiceEligible, openVoiceInStudio } from '@/hooks/use-studio';
-import { useVoices, voiceReady } from '@/hooks/use-voices';
-import { UnpaidError } from '@/lib/api/stream';
-import { sanitizeError, saveSongVoice } from '@/lib/api/voices';
-import { openGate } from '@/lib/gate';
+import { isVoiceEligible } from '@/hooks/use-studio';
 import { duration as formatDuration } from '@/lib/format';
 import { normalizeTags } from '@/lib/songs/meta';
 import { navigateToSong } from '@/lib/routes';
@@ -71,57 +66,8 @@ export const Inspector: React.FC<InspectorProps> = ({
     isChecking,
     isEnabled: checksEnabled,
   } = useCheck(song.id, !isRemixLicensed, song.creator);
-  const { userAddress, readAddress, addresses } = useSelectedUserAddress();
-  const activeAddrRef = useRef(userAddress || readAddress);
-  activeAddrRef.current = userAddress || readAddress;
-  const { voices, remember: rememberVoice, refresh: refreshVoices } = useVoices(readAddress);
-  const [savingVoice, setSavingVoice] = useState(false);
-
+  const { addresses } = useSelectedUserAddress();
   const voiceEligible = !isRemixLicensed && isVoiceEligible(song, addresses);
-  const savedVoice = voiceEligible ? findVoiceForSong(voices, song.id) : undefined;
-  const isVoiceReady = Boolean(
-    savedVoice && (voiceReady(savedVoice, 'instant') || voiceReady(savedVoice, 'trained')),
-  );
-  const isVoiceIsolating =
-    savingVoice || Boolean(savedVoice && !isVoiceReady && savedVoice.status !== 'error');
-
-  const handleSongVoice = async (retry = false): Promise<void> => {
-    if (!voiceEligible || isVoiceIsolating) return;
-    if (isVoiceReady && savedVoice) {
-      openVoiceInStudio(savedVoice.id);
-      return;
-    }
-    if (!activeAddrRef.current) {
-      const ok = await openGate({ steps: ['login', 'terms'] });
-      if (!ok) return;
-    }
-    const addr = activeAddrRef.current;
-    if (!addr) return;
-    setSavingVoice(true);
-    try {
-      const res = await saveSongVoice({ songId: song.id, creator: addr, name: song.title });
-      const saved = rememberVoice(res.voice);
-      void refreshVoices();
-      if (voiceReady(saved, 'instant') || voiceReady(saved, 'trained')) {
-        toast.success(`Voice saved to library: ${saved.name}`);
-      } else {
-        toast.info('Saving voice to library…');
-      }
-    } catch (err) {
-      if (err instanceof UnpaidError && !retry) {
-        setSavingVoice(false);
-        const funded = await openGate({
-          steps: ['terms', 'funding'],
-          reason: 'Out of credits. Add credits to continue.',
-        });
-        if (funded) await handleSongVoice(true);
-        return;
-      }
-      toast.error(sanitizeError(err, 'Could not save voice.'));
-    } finally {
-      setSavingVoice(false);
-    }
-  };
 
   useCardGuide(song.id, versions.length, 'profile:inspector');
 
@@ -260,40 +206,7 @@ export const Inspector: React.FC<InspectorProps> = ({
 
         {(voiceEligible || (!isRemixLicensed && checksEnabled && onCheckOriginality)) && (
           <div className="finder-inspector-terms-actions">
-            {voiceEligible && (
-              <Tooltip
-                title={
-                  isVoiceIsolating
-                    ? 'Isolating voice'
-                    : isVoiceReady
-                      ? 'Voice in library'
-                      : 'Save voice to library'
-                }
-                description={
-                  isVoiceIsolating
-                    ? 'Preparing vocal profile'
-                    : isVoiceReady
-                      ? 'Use this voice in Studio'
-                      : 'Extract vocals to My Voices (0 CR)'
-                }
-              >
-                <button
-                  type="button"
-                  className={`finder-inspector-voice-btn ${
-                    isVoiceIsolating ? 'is-isolating' : isVoiceReady ? 'is-ready' : ''
-                  }`.trim()}
-                  disabled={isVoiceIsolating}
-                  onClick={() => void handleSongVoice()}
-                  aria-label={isVoiceReady ? 'Voice in library' : 'Save voice to library'}
-                >
-                  {isVoiceIsolating ? (
-                    <Loader2 size={12} className="song-spin" />
-                  ) : (
-                    <Mic2 size={12} />
-                  )}
-                </button>
-              </Tooltip>
-            )}
+            <VoiceAction song={song} variant="inspector" disabled={isRemixLicensed} />
 
             {!isRemixLicensed && checksEnabled && onCheckOriginality && (
               <Tooltip
