@@ -267,14 +267,19 @@ export class Deck {
     }
   }
 
-  private loadIntoSlot(idx: 0 | 1, url: string, desiredStartSec: number, isActiveTarget: boolean): void {
+  private loadIntoSlot(idx: 0 | 1, url: string, desiredStartSec: number, isActiveTarget: boolean, retryAttempt = 0): void {
     const el = this.slots[idx];
     if (!el) return;
-    if (this.slotUrl[idx] === url) return;
+    if (retryAttempt === 0 && this.slotUrl[idx] === url) return;
 
     this.clearSlotListener(idx);
     this.pendingSlotSeek[idx] = null;
+    this.slotLastHardSeekAt[idx] = 0;
+    this.slotBuffering[idx] = false;
+    this.slotRetries[idx] = retryAttempt;
+    this.slotFailed[idx] = false;
     el.pause();
+    el.playbackRate = 1;
     el.muted = true;
     el.playsInline = true;
     el.preload = 'auto';
@@ -286,31 +291,52 @@ export class Deck {
       const maxT = Math.max(0, el.duration - 0.08);
       const freshTarget = this.resolveFreshSlotTarget(idx, url, desiredStartSec);
       const clamped = Math.max(0, Math.min(maxT, freshTarget));
-      try {
-        el.currentTime = clamped;
-      } catch (err) {
-        console.warn('[video/deck] Failed to seek slot on loadedmetadata:', err);
+      if (Math.abs(el.currentTime - clamped) > 0.04) {
+        this.slotLastHardSeekAt[idx] = performance.now();
+        try {
+          el.currentTime = clamped;
+        } catch (err) {
+          console.warn('[video/deck] Failed to seek slot on loadedmetadata:', err);
+        }
       }
       if (this.activeSlot === idx) {
-        this.syncVideo(true);
+        this.syncVideo(false);
       }
     };
 
     const onCanPlay = () => {
       if (this.disposed || this.slotUrl[idx] !== url) return;
+      this.slotBuffering[idx] = false;
+      this.slotFailed[idx] = false;
       if ((isActiveTarget || this.activeSlot === idx) && this.activeSlot === idx) {
         this.syncVideo(false);
       }
     };
 
+    const onPlaying = () => {
+      if (this.disposed || this.slotUrl[idx] !== url) return;
+      this.slotBuffering[idx] = false;
+      this.slotFailed[idx] = false;
+      this.slotRetries[idx] = 0;
+    };
+
+    const onBuffering = () => {
+      if (this.disposed || this.slotUrl[idx] !== url) return;
+      if (el.readyState < 3) {
+        this.slotBuffering[idx] = true;
+      }
+    };
+
     const onSeeked = () => {
       if (this.disposed || this.slotUrl[idx] !== url) return;
+      this.slotBuffering[idx] = false;
       const pending = this.pendingSlotSeek[idx];
       if (pending !== null && Number.isFinite(el.duration) && el.duration > 0) {
         this.pendingSlotSeek[idx] = null;
         const maxT = Math.max(0, el.duration - 0.08);
         const clamped = Math.max(0, Math.min(maxT, pending));
-        if (Math.abs(el.currentTime - clamped) > 0.04) {
+        if (Math.abs(el.currentTime - clamped) > 0.08) {
+          this.slotLastHardSeekAt[idx] = performance.now();
           try {
             el.currentTime = clamped;
           } catch (err) {
@@ -319,6 +345,7 @@ export class Deck {
           return;
         }
       }
+      el.playbackRate = 1;
       if (this.activeSlot === idx) {
         this.setSlotVisibility(idx, true);
         if (this.isPlaying() && !this.audioBuffering && el.paused && el.readyState >= 2) {
@@ -331,16 +358,43 @@ export class Deck {
       }
     };
 
+    const onError = () => {
+      if (this.disposed || this.slotUrl[idx] !== url) return;
+      this.slotBuffering[idx] = false;
+      if (this.slotRetries[idx] < MAX_SLOT_ERROR_RETRIES) {
+        const nextAttempt = this.slotRetries[idx] + 1;
+        const resumeTarget = this.resolveFreshSlotTarget(idx, url, desiredStartSec);
+        console.warn(`[video/deck] Slot ${idx} media error, retrying (${nextAttempt}/${MAX_SLOT_ERROR_RETRIES})`);
+        this.loadIntoSlot(idx, url, resumeTarget, this.activeSlot === idx, nextAttempt);
+        return;
+      }
+      this.slotFailed[idx] = true;
+      this.setSlotVisibility(idx, false);
+      console.warn('[video/deck] Video slot failed to load media:', url);
+    };
+
     el.addEventListener('loadedmetadata', onLoadedMeta, { once: true });
     el.addEventListener('canplay', onCanPlay);
+    el.addEventListener('playing', onPlaying);
+    el.addEventListener('waiting', onBuffering);
+    el.addEventListener('stalled', onBuffering);
     el.addEventListener('seeked', onSeeked);
+    el.addEventListener('error', onError);
     this.slotCleanups[idx] = () => {
       el.removeEventListener('loadedmetadata', onLoadedMeta);
       el.removeEventListener('canplay', onCanPlay);
+      el.removeEventListener('playing', onPlaying);
+      el.removeEventListener('waiting', onBuffering);
+      el.removeEventListener('stalled', onBuffering);
       el.removeEventListener('seeked', onSeeked);
+      el.removeEventListener('error', onError);
     };
 
-    el.src = url;
+    const loadUrl =
+      retryAttempt > 0
+        ? `${url}${url.includes('?') ? '&' : '?'}retry=${retryAttempt}`
+        : url;
+    el.src = loadUrl;
     el.load();
   }
 
