@@ -315,6 +315,8 @@ export function createClientIdleWip(songId: string, quality: Quality = '720p'): 
     rev: 0,
     stage: 'idle',
     quality,
+    style: 'auto',
+    styles: [],
     updatedAt: 0,
     plan: null,
     messages: [],
