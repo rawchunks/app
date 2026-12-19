@@ -19,6 +19,7 @@ export interface RowProps {
   onSelectCreator?: (creator: string) => void;
   onSelectGenre?: (genre: string) => void;
   onShare?: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
 }
 
 export const Row: React.FC<RowProps> = ({
@@ -29,6 +30,7 @@ export const Row: React.FC<RowProps> = ({
   onSelectCreator,
   onSelectGenre,
   onShare,
+  onEditSong,
 }) => {
   const { nickname, avatar } = useProfile(song.creator);
 
@@ -142,7 +144,7 @@ export const Row: React.FC<RowProps> = ({
         ) : null}
 
         <div className="market-row-license-slot">
-          <Licenses key={song.id} song={song} placement="market" compact />
+          <Licenses key={song.id} song={song} onEditSong={onEditSong} placement="market" compact />
         </div>
 
         <LikeButton songId={song.id} likesCount={song.likes} showCount />
