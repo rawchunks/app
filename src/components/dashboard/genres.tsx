@@ -1,13 +1,11 @@
 import { useMemo } from 'react';
-import { type ColDef, type ICellRendererParams } from 'ag-grid-community';
-import { AgGridReact } from 'ag-grid-react';
+import { Pages } from '@/components/ui/pages';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ms as formatMs, usd as formatUsd } from '@/lib/format';
-import { DEFAULT_AG_COL_DEF, readChartTheme } from './grid';
+import { readChartTheme } from './theme';
 import {
   aggregateGenreBreakdown,
   formatSharePlays,
-  getGenreRowId,
   type GenreMetric,
   type GenreSlice,
   type NormalizedSongRow,
@@ -31,43 +29,6 @@ export function GenreBreakdown({
   const genreSlices = useMemo<GenreSlice[]>(
     () => aggregateGenreBreakdown(songs, genreMetric, palette),
     [songs, genreMetric, palette],
-  );
-
-  const genreDetailCols = useMemo<ColDef<GenreSlice>[]>(
-    () => [
-      {
-        headerName: 'Genre',
-        field: 'genre',
-        flex: 1,
-        cellRenderer: (params: ICellRendererParams<GenreSlice>) => {
-          const s = params.data;
-          if (!s) return null;
-          const playsText = formatSharePlays(s.plays);
-          return (
-            <div className="earn-modality-detail__row">
-              <Tooltip
-                title={s.genre}
-                description={`${s.songCount} ${s.songCount === 1 ? 'song' : 'songs'} · ${formatUsd(s.profitUsd)} · ${playsText} plays · ${formatMs(s.streamedMs)}`}
-                position="top"
-                style={{ display: 'inline-flex', minWidth: 0, maxWidth: '100%' }}
-              >
-                <span className="earn-modality-detail__name">
-                  <span className="earn-modality-legend__dot" style={{ background: s.color }} />
-                  {s.genre}
-                </span>
-              </Tooltip>
-              <span className="earn-modality-detail__stats">
-                <span data-tone="primary">{formatUsd(s.profitUsd)}</span>
-                <span>{playsText} plays</span>
-                <span>{formatMs(s.streamedMs)}</span>
-                <span data-tone="emerald">{s.avgRatioPct.toFixed(1)}%</span>
-              </span>
-            </div>
-          );
-        },
-      },
-    ],
-    [],
   );
 
   if (genreSlices.length === 0) {
@@ -140,21 +101,42 @@ export function GenreBreakdown({
       </div>
 
       {(focused || isMobile) && (
-        <div className="earn-ag-grid-wrap earn-ag-feed">
-          <AgGridReact
-            rowData={genreSlices}
-            columnDefs={genreDetailCols}
-            getRowId={getGenreRowId}
-            suppressScrollOnNewData
-            defaultColDef={DEFAULT_AG_COL_DEF}
-            headerHeight={0}
-            rowHeight={isMobile ? 36 : 38}
-            pagination
-            paginationAutoPageSize
-            suppressCellFocus
-            animateRows
-          />
-        </div>
+        <Pages
+          items={genreSlices}
+          capacity={{
+            itemHeight: isMobile ? 38 : 40,
+            gap: 4,
+            min: 1,
+            orientation: 'vertical',
+          }}
+          resetKey={genreMetric}
+          label="genres"
+          pageClassName="earn-modality-detail-list"
+          renderItem={(s) => {
+            const playsText = formatSharePlays(s.plays);
+            return (
+              <div key={s.genre} className="earn-modality-detail__row">
+                <Tooltip
+                  title={s.genre}
+                  description={`${s.songCount} ${s.songCount === 1 ? 'song' : 'songs'} · ${formatUsd(s.profitUsd)} · ${playsText} plays · ${formatMs(s.streamedMs)}`}
+                  position="top"
+                  style={{ display: 'inline-flex', minWidth: 0, maxWidth: '100%' }}
+                >
+                  <span className="earn-modality-detail__name">
+                    <span className="earn-modality-legend__dot" style={{ background: s.color }} />
+                    {s.genre}
+                  </span>
+                </Tooltip>
+                <span className="earn-modality-detail__stats">
+                  <span data-tone="primary">{formatUsd(s.profitUsd)}</span>
+                  <span>{playsText} plays</span>
+                  <span>{formatMs(s.streamedMs)}</span>
+                  <span data-tone="emerald">{s.avgRatioPct.toFixed(1)}%</span>
+                </span>
+              </div>
+            );
+          }}
+        />
       )}
     </div>
   );
