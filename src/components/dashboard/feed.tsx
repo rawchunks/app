@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Disc3,
@@ -11,9 +11,8 @@ import {
 } from 'lucide-react';
 import { Badges as GenreBadges } from '@/components/songs/tags';
 import { BlockDropdown } from '@/components/ui/dropdown';
-import { Pager } from '@/components/ui/pager';
+import { Pages } from '@/components/ui/pages';
 import { Tooltip } from '@/components/ui/tooltip';
-import { useCapacity, usePager } from '@/hooks/use-pager';
 import { getNetworkLogo } from '@/lib/chain/registry';
 import { ago as timeAgo, ms as formatMs, tx as shortTx, usd as formatUsd } from '@/lib/format';
 import {
@@ -40,7 +39,6 @@ export function ActivityFeed({
   const [feedView, setFeedView] = useState<FeedView>('plays');
   const [playsFilter, setPlaysFilter] = useState<PlaysFilter>('all');
   const [settlementsFilter, setSettlementsFilter] = useState<SettlementsFilter>('all');
-  const listViewportRef = useRef<HTMLDivElement | null>(null);
 
   const filteredPlayEvents = useMemo(() => {
     if (playsFilter === 'all') return events;
@@ -78,13 +76,6 @@ export function ActivityFeed({
   );
 
   const estimatedRowHeight = focused ? (isMobile ? 114 : 112) : isMobile ? 64 : 62;
-  const pageSize = useCapacity(listViewportRef, {
-    itemHeight: estimatedRowHeight,
-    gap: 6,
-    min: 1,
-    orientation: 'vertical',
-  });
-  const pager = usePager(feedRows, pageSize, `${feedView}:${playsFilter}:${settlementsFilter}`);
 
   const feedViewOptions = useMemo(
     () =>
@@ -223,13 +214,23 @@ export function ActivityFeed({
           )}
         </div>
 
-        <div ref={listViewportRef} className="earn-feed-list earn-feed-list--paginated">
-          {feedRows.length === 0 ? (
+        <Pages
+          items={feedRows}
+          capacity={{
+            itemHeight: estimatedRowHeight,
+            gap: 6,
+            min: 1,
+            orientation: 'vertical',
+          }}
+          resetKey={`${feedView}:${playsFilter}:${settlementsFilter}`}
+          label="activity"
+          pageClassName="earn-feed-list"
+          empty={
             <div className="earn-block__empty">
               {feedView === 'plays' ? 'NO ACTIVITY IN WINDOW' : 'NO SETTLEMENTS IN WINDOW'}
             </div>
-          ) : (
-            pager.items.map((ev) => {
+          }
+          renderItem={(ev) => {
               const logo = getNetworkLogo(ev.network || ev.networkFamily);
               const genreListLabel = ev.genreLabel || ev.genre || 'Audio';
 
@@ -352,16 +353,7 @@ export function ActivityFeed({
                   )}
                 </div>
               );
-            })
-          )}
-        </div>
-
-        <Pager
-          page={pager.page}
-          totalPages={pager.totalPages}
-          onPageChange={pager.setPage}
-          label="activity"
-          className="earn-feed-pager"
+            }}
         />
       </div>
     </section>
