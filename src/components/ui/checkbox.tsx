@@ -1,24 +1,52 @@
-import { Check } from "lucide-react";
-import { cn } from "@/lib/utils";
+import React, { forwardRef } from 'react';
+import { Check, Minus } from 'lucide-react';
+import { cn } from '@/lib/utils';
 
-export interface CheckboxProps {
+export interface CheckboxProps
+  extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'onChange'> {
   checked?: boolean;
+  indeterminate?: boolean;
   onCheckedChange?: (checked: boolean) => void;
-  className?: string;
-  disabled?: boolean;
+  ariaLabel?: string;
 }
 
-export function Checkbox({ checked = false, onCheckedChange, className, disabled = false }: CheckboxProps) {
+export const Checkbox = forwardRef<HTMLButtonElement, CheckboxProps>(function Checkbox(
+  {
+    checked = false,
+    indeterminate = false,
+    onCheckedChange,
+    ariaLabel,
+    className,
+    disabled = false,
+    onClick,
+    'aria-label': ariaLabelProp,
+    ...rest
+  },
+  ref,
+) {
+  const isMixed = Boolean(indeterminate && !checked);
   return (
     <button
+      ref={ref}
       type="button"
       role="checkbox"
-      aria-checked={checked}
+      aria-checked={isMixed ? 'mixed' : checked}
+      aria-label={ariaLabel ?? ariaLabelProp}
       disabled={disabled}
-      onClick={() => onCheckedChange?.(!checked)}
-      className={cn("cyber-checkbox", className)}
+      onClick={(e) => {
+        onClick?.(e);
+        if (!e.defaultPrevented) {
+          onCheckedChange?.(!checked);
+        }
+      }}
+      className={cn('cyber-checkbox', className)}
+      {...rest}
     >
-      {checked && <Check size={14} strokeWidth={3} />}
+      {checked ? (
+        <Check size={12} strokeWidth={3} />
+      ) : isMixed ? (
+        <Minus size={12} strokeWidth={3} />
+      ) : null}
     </button>
   );
-}
+});
