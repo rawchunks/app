@@ -25,6 +25,7 @@ export interface CardProps {
   onSelectGenre?: (genre: string) => void;
   onSelectCreator?: (creator: string) => void;
   onShare?: (song: Song) => void;
+  onEditSong?: (song: Song) => void;
 }
 
 export const Card: React.FC<CardProps> = ({
@@ -39,6 +40,7 @@ export const Card: React.FC<CardProps> = ({
   onSelectGenre,
   onSelectCreator,
   onShare,
+  onEditSong,
 }) => {
   const { nickname: creatorNickname } = useProfile(song.creator);
 
@@ -166,7 +168,7 @@ export const Card: React.FC<CardProps> = ({
         </div>
 
         <div className="market-card-actions" data-guide="market-card-license">
-          <Licenses key={song.id} song={song} placement="market" compact={false} />
+          <Licenses key={song.id} song={song} onEditSong={onEditSong} placement="market" compact={false} />
         </div>
       </div>
     </div>
