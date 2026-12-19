@@ -1,5 +1,7 @@
 import React from 'react';
 import { ChevronRight, Pause, Play } from 'lucide-react';
+import { Checkbox } from '@/components/ui/checkbox';
+import type { RowGestures } from '@/hooks/use-select';
 import { Cover } from './cover';
 import { duration as formatDuration } from '@/lib/format';
 import type { Song } from '@/lib/schema';
@@ -12,6 +14,11 @@ export interface DraftProps {
   trackIndex?: number | null;
   isSelected?: boolean;
   isPublished?: boolean;
+  canSelect?: boolean;
+  selectionMode?: boolean;
+  isChecked?: boolean;
+  onToggleSelect?: (shiftKey?: boolean) => void;
+  rowGestures?: RowGestures;
   onSelectRow?: (song: Song) => void;
   isPlayingThis: boolean;
   onPlayToggle: () => void;
@@ -37,6 +44,11 @@ export const Draft: React.FC<DraftProps> = ({
   trackIndex = null,
   isSelected = false,
   isPublished = false,
+  canSelect = true,
+  selectionMode = false,
+  isChecked = false,
+  onToggleSelect,
+  rowGestures,
   onSelectRow,
   isPlayingThis,
   onPlayToggle,
@@ -46,18 +58,47 @@ export const Draft: React.FC<DraftProps> = ({
 
   return (
     <div
-      className={`finder-col-item ${isSelected ? 'selected' : ''} ${isPlayingThis ? 'playing' : ''}`}
-      onClick={() => onSelectRow?.(song)}
+      className={`finder-col-item ${isSelected ? 'selected' : ''} ${isPlayingThis ? 'playing' : ''} ${isChecked ? 'is-multi-selected' : ''} ${canSelect ? 'is-selectable' : ''}`.trim()}
+      onClick={(e) => {
+        if (e.target instanceof Node && !e.currentTarget.contains(e.target)) return;
+        if (rowGestures?.consumeLongPress()) return;
+        if (selectionMode && canSelect) {
+          onToggleSelect?.(e.shiftKey);
+          return;
+        }
+        onSelectRow?.(song);
+      }}
+      onContextMenu={rowGestures?.onContextMenu}
+      onPointerDown={rowGestures?.onPointerDown}
+      onPointerMove={rowGestures?.onPointerMove}
+      onPointerUp={rowGestures?.onPointerUp}
+      onPointerCancel={rowGestures?.onPointerCancel}
       role="button"
       tabIndex={0}
       aria-current={isSelected ? 'true' : undefined}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
+          if (selectionMode && canSelect) {
+            onToggleSelect?.(e.shiftKey);
+            return;
+          }
           onSelectRow?.(song);
         }
       }}
     >
+      {selectionMode && canSelect && (
+        <Checkbox
+          checked={isChecked}
+          ariaLabel={`Select ${song.title}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onToggleSelect?.(e.shiftKey);
+          }}
+        />
+      )}
+
       {trackIndex !== null && (
         <span className="finder-col-track-num">{String(trackIndex).padStart(2, '0')}</span>
       )}
@@ -101,7 +142,7 @@ export const Draft: React.FC<DraftProps> = ({
         </span>
       )}
 
-      <ChevronRight size={12} className="finder-col-chevron" />
+      {!selectionMode && <ChevronRight size={12} className="finder-col-chevron" />}
     </div>
   );
 };
