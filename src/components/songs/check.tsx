@@ -193,11 +193,19 @@ export const Report: React.FC<Props> = ({
   }, []);
 
   const stopYours = useCallback(() => {
+    const hadSectionBound = sectionBoundRef.current !== null;
     sectionBoundRef.current = null;
     if (yoursAudioRef.current) {
       yoursAudioRef.current.pause();
     }
-    if (!isSampleMode && !onSeek && song && store.getState().activeSong?.id === song.id && store.getState().isPlaying) {
+    if (
+      hadSectionBound &&
+      !isSampleMode &&
+      !onSeek &&
+      song &&
+      store.getState().activeSong?.id === song.id &&
+      store.getState().isPlaying
+    ) {
       void store.setPlaying(false);
     }
     setIsPlayingYours(false);
