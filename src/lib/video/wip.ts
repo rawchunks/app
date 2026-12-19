@@ -158,7 +158,16 @@ export function mergeMonotonicWip(
   if (nextRev === 0 && prevRev > 0) return prev;
   if (nextRev < prevRev) return prev;
 
-  if (!prev.plan || !incoming.plan) return incoming;
+  if (!prev.plan || !incoming.plan) {
+    const keepStyle = incoming.style === undefined && prev.style !== undefined;
+    const keepStyles = incoming.styles === undefined && prev.styles !== undefined;
+    if (!keepStyle && !keepStyles) return incoming;
+    return {
+      ...incoming,
+      ...(keepStyle ? { style: prev.style } : {}),
+      ...(keepStyles ? { styles: prev.styles } : {}),
+    };
+  }
 
   const prevShots = new Map<string, Shot>();
   for (const sec of prev.plan.sections ?? []) {
@@ -233,9 +242,20 @@ export function mergeMonotonicWip(
     return { ...sec, shots };
   });
 
-  if (!planChanged) return incoming;
+  if (!planChanged) {
+    const keepStyle = incoming.style === undefined && prev.style !== undefined;
+    const keepStyles = incoming.styles === undefined && prev.styles !== undefined;
+    if (!keepStyle && !keepStyles) return incoming;
+    return {
+      ...incoming,
+      ...(keepStyle ? { style: prev.style } : {}),
+      ...(keepStyles ? { styles: prev.styles } : {}),
+    };
+  }
   return {
     ...incoming,
+    ...(incoming.style === undefined && prev.style !== undefined ? { style: prev.style } : {}),
+    ...(incoming.styles === undefined && prev.styles !== undefined ? { styles: prev.styles } : {}),
     plan: {
       ...incoming.plan,
       sections,
