@@ -22,7 +22,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Modal } from '@/components/ui/modal';
 import { Pager } from '@/components/ui/pager';
 import { useIdentity } from '@/hooks/use-address';
-import { useOptions } from '@/hooks/use-options';
+import { useOptions, type Options, type VoiceOptions } from '@/hooks/use-options';
 import { usePager } from '@/hooks/use-pager';
 import { useViewport } from '@/hooks/use-viewport';
 import { useVoices } from '@/hooks/use-voices';
@@ -60,6 +60,7 @@ export interface Capture {
   songId?: string;
   songTitle: string;
   trackId?: string;
+  trackName?: string;
   sourceTakeId?: string;
   srcAudioUrl?: string;
   startSec: number;
@@ -67,6 +68,26 @@ export interface Capture {
   durationSec: number;
   file?: File;
   isOwnedGenerated: boolean;
+}
+
+export function isVocalStemCapture(
+  capture: Pick<Capture, 'trackId' | 'trackName'> | null | undefined,
+): boolean {
+  if (!capture?.trackId || !capture.trackName) return false;
+  const normalized = capture.trackName.trim().toLowerCase();
+  return normalized === 'vocals' || normalized === 'lead';
+}
+
+export function resolveCaptureCredits(
+  capture: Pick<Capture, 'trackId' | 'trackName' | 'isOwnedGenerated'> | null | undefined,
+  effectiveOwnedBypass: boolean,
+  voicePolicy?: VoiceOptions,
+  editingVoice?: Options['editing']['voice'],
+): number | null {
+  const baseCredits = voicePolicy?.instant?.credits ?? editingVoice?.captureCredits ?? null;
+  if (!capture || !effectiveOwnedBypass) return baseCredits;
+  if (isVocalStemCapture(capture)) return baseCredits;
+  return voicePolicy?.instant?.isolateCredits ?? editingVoice?.captureIsolateCredits ?? null;
 }
 
 interface StagedClip {
