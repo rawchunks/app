@@ -25,6 +25,7 @@ export interface PreviewProps {
   progress?: number;
   previewRange?: RatioRange | null;
   onSeek?: (ratio: number) => void;
+  showPlayhead?: boolean;
   className?: string;
   interactive?: false;
   showSelection?: false;
@@ -43,6 +44,7 @@ export const Preview: React.FC<PreviewProps> = ({
   progress,
   previewRange,
   onSeek,
+  showPlayhead = true,
   className = '',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -198,8 +200,10 @@ export const Preview: React.FC<PreviewProps> = ({
     if (previewRange && previewEndX > previewStartX) {
       drawPreviewWindow(ctx, w, h, previewStartX, previewEndX, colors);
     }
-    drawPlayhead(ctx, playheadX, h, colors);
-  }, [activePeaks, progress, previewRange]);
+    if (showPlayhead) {
+      drawPlayhead(ctx, playheadX, h, colors);
+    }
+  }, [activePeaks, progress, previewRange, showPlayhead]);
 
   useEffect(() => {
     renderWaveform();
