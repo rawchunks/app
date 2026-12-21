@@ -35,13 +35,19 @@ vi.mock("@/lib/svm/programs", () => ({ requireSolanaDeployment: mock.deployment,
 vi.mock("@/lib/api/ipfs", () => ({ uploadSongMetadata: async () => "cid", fetchFromIpfs: vi.fn() }));
 vi.mock("@/lib/store", () => ({ store: { updateSong: vi.fn() } }));
 vi.mock("@/lib/api/client", () => ({ api: { fetch: async (path: string, input: any) => {
+  if (input?.method === "POST" && path.endsWith("/remix")) {
+    const id = path.split("/").at(-2)!;
+    const source = mock.songs.get(id);
+    if (!source) return new Response(JSON.stringify({ error: "Song not found" }), { status: 404 });
+    return new Response(JSON.stringify({ ...source, id: `remix-${id}`, source: id, is_remix: true }));
+  }
   const id = path.split("/").at(-1)!;
   const song = mock.songs.get(id);
   if (input?.method === "PATCH") { const updated = { ...song, ...JSON.parse(input.body) }; mock.songs.set(id, updated); return new Response(JSON.stringify(updated)); }
   if (!song) return new Response(JSON.stringify({ error: "Song not found" }), { status: 404 });
   return new Response(JSON.stringify({ song }));
 } } }));
-vi.mock("@tanstack/react-query", () => ({ useQueryClient: () => ({ invalidateQueries: mock.invalidate }), useQueries: () => [],
+vi.mock("@tanstack/react-query", () => ({ useQueryClient: () => ({ invalidateQueries: mock.invalidate, setQueriesData: vi.fn() }), useQueries: () => [],
   useQuery: (options: any) => options.queryKey[0] === "license" ? { refetch: mock.refetch } : {} }));
 vi.mock("sonner", () => ({ toast: { error: mock.error, success: mock.success } }));
 
@@ -100,7 +106,18 @@ test("license purchase checks deployment, activates and signs with the admin acc
   expect(mock.deployment.mock.invocationCallOrder[0]).toBeLessThan(mock.activate.mock.invocationCallOrder[0]);
   expect(mock.activate.mock.invocationCallOrder[0]).toBeLessThan(mock.buy.mock.invocationCallOrder[0]);
   expect(mock.buy.mock.calls[0][0]).toMatchObject({ selectedSvmAddress: mock.wallet, evmSignerAddress: mock.admin, signMessage: mock.sign, rpcUrl: "https://captured.rpc" });
-  expect(mock.success).toHaveBeenCalledOnce();
+  expect(mock.success).toHaveBeenCalledWith("License purchased. You can remix this song from Workspace.");
+});
+
+test("useLicense remix opens the created remix across linked networks without gating on paymentNetwork", async () => {
+  mock.network = "eip155:42431";
+  mock.refetch.mockReset().mockResolvedValue({ data: { owned: true, available: true, remaining: 9n, price: 1_000_000n } });
+  const song = { ...mock.songs.get("song"), network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", chain_song_id: "1", metadata_cid: "cid" };
+  const onEditSong = vi.fn();
+  const hook = renderHook(() => useLicense(song, onEditSong, false, false));
+  await act(async () => { await hook.result.current.remix(); });
+  expect(mock.error).not.toHaveBeenCalled();
+  expect(onEditSong).toHaveBeenCalledWith(expect.objectContaining({ id: "remix-song", source: "song", is_remix: true }));
 });
 
 test("license readiness and deployment errors stay in the purchase error handling and prevent signing", async () => {
