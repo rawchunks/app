@@ -7,13 +7,14 @@ import {
   Image as ImageIcon,
   Loader2,
   Maximize2,
+  Palette,
   Send,
+  X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
-import { Pager } from '@/components/ui/pager';
+import { Pages } from '@/components/ui/pages';
 import { Tooltip } from '@/components/ui/tooltip';
-import { usePager } from '@/hooks/use-pager';
 import { formatCr, VIDEO_COSTS } from '@/lib/video/pricing';
 import { MAX_ASSETS, type Score } from '@/lib/video/types';
 import { assetRoleLabel, assetRoleShort, type Board, type Concept } from '../meta';
@@ -29,6 +30,13 @@ export interface ConceptsModalProps {
   onFollowUpChange: (val: string) => void;
   editScope: 'single' | 'all';
   onEditScopeChange: (scope: 'single' | 'all') => void;
+  styleCount: number;
+  styleLabel: string;
+  styleFullLabel: string;
+  styleDescription: string;
+  resolveStyleLabel: (styleId?: string) => string;
+  onOpenStyles: () => void;
+  onResetStyle: () => void;
   isConcepting: boolean;
   busyApproving: boolean;
   onIterate: (scope: 'single' | 'all') => void;
@@ -65,6 +73,13 @@ export const ConceptsModal: React.FC<ConceptsModalProps> = ({
   onFollowUpChange,
   editScope,
   onEditScopeChange,
+  styleCount,
+  styleLabel,
+  styleFullLabel,
+  styleDescription,
+  resolveStyleLabel,
+  onOpenStyles,
+  onResetStyle,
   isConcepting,
   busyApproving,
   onIterate,
@@ -140,7 +155,6 @@ export const ConceptsModal: React.FC<ConceptsModalProps> = ({
   const activeMedia = mediaItems[safeMediaIdx] ?? null;
 
   const expandedArcs = useMemo(() => expandedConcept?.sectionArcs ?? [], [expandedConcept]);
-  const arcsPager = usePager(expandedArcs, 3, expandedConcept?.id);
 
   const expandedRefEntries = useMemo<RefEntry[]>(() => {
     if (!expandedConcept) return [];
@@ -167,7 +181,6 @@ export const ConceptsModal: React.FC<ConceptsModalProps> = ({
     });
     return entries;
   }, [expandedConcept]);
-  const refsPager = usePager(expandedRefEntries, 3, expandedConcept?.id);
 
   const openExpanded = (conceptId: string, mediaIdx = 0) => {
     setExpandedConceptId(conceptId);
@@ -409,73 +422,59 @@ export const ConceptsModal: React.FC<ConceptsModalProps> = ({
 
                 {expandedInfoTab === 'arcs' && (
                   <div className="video-concept-info-panel" role="tabpanel">
-                    {expandedArcs.length === 0 ? (
-                      <p className="video-dim">No section arcs defined for this concept.</p>
-                    ) : (
-                      <>
-                        <div className="video-concept-list">
-                          {arcsPager.items.map((arc, idx) => (
-                            <div key={`${arc.sectionId}-${idx}`} className="video-concept-list-card">
-                              <div className="video-concept-list-head">
-                                <strong>{sectionLabelById.get(arc.sectionId) ?? arc.sectionId}</strong>
-                                {arc.location && <span className="video-dim">{arc.location}</span>}
-                              </div>
-                              <p className="video-concept-info-text">{arc.arc}</p>
-                            </div>
-                          ))}
+                    <Pages
+                      items={expandedArcs}
+                      perPage={3}
+                      resetKey={expandedConcept.id}
+                      label="section arcs"
+                      pageClassName="video-concept-list"
+                      empty={<p className="video-dim">No section arcs defined for this concept.</p>}
+                      renderItem={(arc, idx) => (
+                        <div key={`${arc.sectionId}-${idx}`} className="video-concept-list-card">
+                          <div className="video-concept-list-head">
+                            <strong>{sectionLabelById.get(arc.sectionId) ?? arc.sectionId}</strong>
+                            {arc.location && <span className="video-dim">{arc.location}</span>}
+                          </div>
+                          <p className="video-concept-info-text">{arc.arc}</p>
                         </div>
-                        <Pager
-                          page={arcsPager.page}
-                          totalPages={arcsPager.totalPages}
-                          onPageChange={arcsPager.setPage}
-                          label="section arcs"
-                          className="video-pager"
-                        />
-                      </>
-                    )}
+                      )}
+                    />
                   </div>
                 )}
 
                 {expandedInfoTab === 'refs' && (
                   <div className="video-concept-info-panel" role="tabpanel">
-                    {expandedRefEntries.length === 0 ? (
-                      <p className="video-dim">No visual references attached to this concept.</p>
-                    ) : (
-                      <>
-                        <div className="video-concept-list">
-                          {refsPager.items.map((entry) => (
-                            <div key={entry.key} className="video-concept-list-card">
-                              <div className="video-concept-list-head">
-                                <span className={`video-concept-ref-tag ${entry.isUser ? 'is-user' : ''} ${entry.planned ? 'is-planned' : ''}`}>
-                                  {entry.badge}
-                                </span>
-                                <strong>{entry.label}</strong>
-                                {entry.mediaIdx !== undefined && (
-                                  <button
-                                    type="button"
-                                    className="video-mini-btn"
-                                    onClick={() => {
-                                      setExpandedMediaIdx(entry.mediaIdx!);
-                                      setMobileDetailPane('media');
-                                    }}
-                                  >
-                                    View
-                                  </button>
-                                )}
-                              </div>
-                              {entry.prompt && <p className="video-concept-info-text">{entry.prompt}</p>}
-                            </div>
-                          ))}
+                    <Pages
+                      items={expandedRefEntries}
+                      perPage={3}
+                      resetKey={expandedConcept.id}
+                      label="concept references"
+                      pageClassName="video-concept-list"
+                      empty={<p className="video-dim">No visual references attached to this concept.</p>}
+                      renderItem={(entry) => (
+                        <div key={entry.key} className="video-concept-list-card">
+                          <div className="video-concept-list-head">
+                            <span className={`video-concept-ref-tag ${entry.isUser ? 'is-user' : ''} ${entry.planned ? 'is-planned' : ''}`}>
+                              {entry.badge}
+                            </span>
+                            <strong>{entry.label}</strong>
+                            {entry.mediaIdx !== undefined && (
+                              <button
+                                type="button"
+                                className="video-mini-btn"
+                                onClick={() => {
+                                  setExpandedMediaIdx(entry.mediaIdx!);
+                                  setMobileDetailPane('media');
+                                }}
+                              >
+                                View
+                              </button>
+                            )}
+                          </div>
+                          {entry.prompt && <p className="video-concept-info-text">{entry.prompt}</p>}
                         </div>
-                        <Pager
-                          page={refsPager.page}
-                          totalPages={refsPager.totalPages}
-                          onPageChange={refsPager.setPage}
-                          label="concept references"
-                          className="video-pager"
-                        />
-                      </>
-                    )}
+                      )}
+                    />
                   </div>
                 )}
               </div>
@@ -585,6 +584,11 @@ export const ConceptsModal: React.FC<ConceptsModalProps> = ({
                           </div>
                         )}
                         <span className="video-concept-chip">SHOT 01</span>
+                        {c.style && c.style !== 'auto' && (
+                          <span className="video-concept-style-chip">
+                            {resolveStyleLabel(c.style).toUpperCase()}
+                          </span>
+                        )}
                       </button>
                     </Tooltip>
 
@@ -678,6 +682,45 @@ export const ConceptsModal: React.FC<ConceptsModalProps> = ({
               >
                 All 3
               </button>
+            </div>
+
+            <div
+              className={`studio-voice-pill-group video-style-pill-group video-concepts-style-group ${styleCount > 0 ? 'configured' : ''}`}
+            >
+              <Tooltip
+                title={
+                  styleCount === 0
+                    ? editScope === 'all'
+                      ? 'Visual Styles · Auto'
+                      : 'Visual Style · Auto'
+                    : `${styleCount > 1 ? 'Visual Styles' : 'Visual Style'} · ${styleFullLabel}`
+                }
+                description={styleDescription}
+              >
+                <button
+                  type="button"
+                  className={`studio-param-pill-mini video-style-trigger ${styleCount > 0 ? 'configured' : ''}`}
+                  disabled={busyConceptAction}
+                  onClick={onOpenStyles}
+                  aria-label={`Visual styles: ${styleFullLabel}`}
+                >
+                  <Palette size={11} aria-hidden="true" className="video-style-trigger-icon" />
+                  <span className="studio-param-pill-val">{styleLabel.toUpperCase()}</span>
+                </button>
+              </Tooltip>
+              {styleCount > 0 && (
+                <Tooltip title="Reset to Auto">
+                  <button
+                    type="button"
+                    className="studio-voice-clear-btn video-style-clear-btn"
+                    disabled={busyConceptAction}
+                    onClick={onResetStyle}
+                    aria-label="Reset visual styles to Auto"
+                  >
+                    <X size={10} aria-hidden="true" />
+                  </button>
+                </Tooltip>
+              )}
             </div>
 
             <input
