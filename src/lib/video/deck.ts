@@ -505,14 +505,10 @@ export class Deck {
   public bindSlots(slotA: HTMLVideoElement | null, slotB: HTMLVideoElement | null): void {
     if (this.slots[0] === slotA && this.slots[1] === slotB) return;
 
-    this.clearSlotListener(0);
-    this.clearSlotListener(1);
-    this.slots[0]?.pause();
-    this.slots[1]?.pause();
+    this.releaseSlot(0);
+    this.releaseSlot(1);
 
     this.slots = [slotA, slotB];
-    this.slotUrl = [null, null];
-    this.pendingSlotSeek = [null, null];
     this.activeSlot = 0;
 
     for (const idx of [0, 1] as const) {
@@ -520,6 +516,7 @@ export class Deck {
       if (el) {
         el.muted = true;
         el.playsInline = true;
+        el.playbackRate = 1;
         el.dataset.active = 'false';
       }
     }
