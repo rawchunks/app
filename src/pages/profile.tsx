@@ -24,7 +24,6 @@ import { Glitch } from '@/components/ui/glitch';
 import { Tabs, type TabItem } from '@/components/ui/tabs';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import {
-  getSongAlbumIds,
   invalidateAlbumRelatedCaches,
   resolveAlbumSongs,
   resolveSongAlbumSummary,
@@ -56,13 +55,21 @@ import {
   type MintShareData,
 } from '@/lib/share';
 import { groupSongs } from '@/lib/songs/meta';
+import {
+  readWorkspaceView,
+  resolveAccountStorageKey,
+  writeWorkspaceView,
+} from '@/lib/storage/account';
 import { readSongs } from '@/lib/storage/catalog';
 import { store, useStore } from '@/lib/store';
 
 type Stage = 'songs' | 'library';
 type LibraryTab = 'albums' | 'playlists' | 'voices';
 type TracklistTarget = { kind: 'album'; id: string } | { kind: 'playlist'; id: string } | { kind: 'liked' };
-type DeleteTarget = { kind: 'album'; item: Album } | { kind: 'playlist'; item: Playlist };
+type DeleteTarget =
+  | { kind: 'album'; item: Album }
+  | { kind: 'playlist'; item: Playlist }
+  | { kind: 'songs'; ids: string[] };
 
 const PAGE_LIMIT = 100;
 const LIBRARY_TABS: TabItem<LibraryTab>[] = [
@@ -115,14 +122,29 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
     window.addEventListener('popstate', syncFromSearch);
     return () => window.removeEventListener('popstate', syncFromSearch);
   }, []);
-  const [columnFolder, setColumnFolder] = useState('all');
+  const accountKey = resolveAccountStorageKey(activeAddress);
+  const hydratedAccountRef = useRef(accountKey);
+  const [columnFolder, setColumnFolder] = useState(
+    () => readWorkspaceView(activeAddress)?.folder || 'all',
+  );
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [activeSongsCount, setActiveSongsCount] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (hydratedAccountRef.current === accountKey) return;
+    hydratedAccountRef.current = accountKey;
+    setColumnFolder(readWorkspaceView(activeAddress)?.folder || 'all');
+  }, [accountKey, activeAddress]);
+
+  useEffect(() => {
+    if (!accountKey || hydratedAccountRef.current !== accountKey) return;
+    writeWorkspaceView(activeAddress, { folder: columnFolder });
+  }, [accountKey, activeAddress, columnFolder]);
 
   const [editingDetailsSong, setEditingDetailsSong] = useState<Song | null>(null);
   const [publishConfirmSong, setPublishConfirmSong] = useState<Song | null>(null);
   const [checkReportSong, setCheckReportSong] = useState<Song | null>(null);
-  const [albumTargetSong, setAlbumTargetSong] = useState<Song | null>(null);
+  const [albumTargetSongs, setAlbumTargetSongs] = useState<Song[]>([]);
   const [albumStudioOpen, setAlbumStudioOpen] = useState(false);
   const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
@@ -160,7 +182,9 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
     albums,
     songs,
     onSongUpdated: useCallback((songId: string, updates: Partial<Song>) => {
-      setAlbumTargetSong((prev) => (prev?.id === songId ? { ...prev, ...updates } : prev));
+      setAlbumTargetSongs((prev) =>
+        prev.map((item) => (item.id === songId ? { ...item, ...updates } : item)),
+      );
     }, []),
     onSongDeleted: useCallback(() => setMobileInspectorOpen(false), []),
     onAlbumDeleted: useCallback((album: Album) => {
@@ -319,9 +343,9 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
     }
   };
 
-  const activeSongForAlbumModal = useMemo(
-    () => (albumTargetSong ? songs.find((s) => s.id === albumTargetSong.id) ?? albumTargetSong : null),
-    [albumTargetSong, songs],
+  const activeSongsForAlbumModal = useMemo(
+    () => albumTargetSongs.map((target) => songs.find((s) => s.id === target.id) ?? target),
+    [albumTargetSongs, songs],
   );
 
   const modalTracklist = useMemo(() => {
@@ -404,7 +428,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
           libraryCount={libraryCount}
           onOpenLibrary={() => setWorkspaceStage('library')}
           onNavigate={onNavigate}
-          onAddToAlbum={setAlbumTargetSong}
+          onAddToAlbum={(s) => setAlbumTargetSongs([s])}
+          onBatchAddToAlbum={setAlbumTargetSongs}
           onEditDetails={setEditingDetailsSong}
           onEditSong={(s) => onEditSong(s)}
           onDirectVideo={onDirectVideo}
@@ -413,6 +438,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
           }
           onDownload={(s) => void catalog.downloadTrack(s)}
           onDelete={(id) => void catalog.removeTrack(id)}
+          onBatchDelete={(ids) => setDeleteTarget({ kind: 'songs', ids })}
+          batchBusy={catalog.batchDeleting}
           onPublishClick={setPublishConfirmSong}
           onCheckOriginality={setCheckReportSong}
           onActiveCountChange={setActiveSongsCount}
@@ -693,18 +720,21 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
       />
 
       <MultiAlbumModal
-        open={Boolean(activeSongForAlbumModal)}
-        song={activeSongForAlbumModal}
+        open={activeSongsForAlbumModal.length > 0}
+        songs={activeSongsForAlbumModal}
         albums={albums}
-        selectedIds={activeSongForAlbumModal ? getSongAlbumIds(activeSongForAlbumModal, albums) : []}
         onToggle={(albumId) => {
           const alb = catalog.albumsMap.get(albumId);
-          if (alb && activeSongForAlbumModal) void catalog.toggleSongInAlbum(alb, activeSongForAlbumModal);
+          if (alb && activeSongsForAlbumModal.length > 0) {
+            void catalog.toggleSongsInAlbum(alb, activeSongsForAlbumModal);
+          }
         }}
         onCreateAlbum={async (title) => {
-          if (activeSongForAlbumModal) await catalog.createAlbumAndAttach(title, activeSongForAlbumModal);
+          if (activeSongsForAlbumModal.length > 0) {
+            await catalog.createAlbumAndAttachSongs(title, activeSongsForAlbumModal);
+          }
         }}
-        onClose={() => setAlbumTargetSong(null)}
+        onClose={() => setAlbumTargetSongs([])}
         busy={Boolean(catalog.assigningAlbumId || catalog.creatingAlbum)}
       />
 
@@ -714,22 +744,45 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
         onConfirm={async () => {
           if (!deleteTarget) return;
           if (deleteTarget.kind === 'album') await catalog.removeAlbum(deleteTarget.item);
-          else await handleDeletePlaylist(deleteTarget.item);
+          else if (deleteTarget.kind === 'playlist') await handleDeletePlaylist(deleteTarget.item);
+          else await catalog.removeTracks(deleteTarget.ids);
           setDeleteTarget(null);
         }}
-        title={deleteTarget?.kind === 'album' ? 'DELETE ALBUM' : 'DELETE PLAYLIST'}
+        title={
+          deleteTarget?.kind === 'album'
+            ? 'DELETE ALBUM'
+            : deleteTarget?.kind === 'playlist'
+              ? 'DELETE PLAYLIST'
+              : deleteTarget
+                ? `DELETE ${deleteTarget.ids.length} ${deleteTarget.ids.length === 1 ? 'TRACK' : 'TRACKS'}`
+                : 'DELETE'
+        }
         description={
           deleteTarget?.kind === 'album' ? (
             <>
               Delete album <strong>{deleteTarget.item.title}</strong>? Tracks inside will remain in your workspace.
             </>
-          ) : deleteTarget ? (
+          ) : deleteTarget?.kind === 'playlist' ? (
             <>
               Permanently delete playlist <strong>{deleteTarget.item.title}</strong>?
             </>
+          ) : deleteTarget ? (
+            <>
+              Permanently delete{' '}
+              <strong>
+                {deleteTarget.ids.length} {deleteTarget.ids.length === 1 ? 'selected track' : 'selected tracks'}
+              </strong>
+              ? This cannot be undone.
+            </>
           ) : null
         }
-        confirmLabel={deleteTarget?.kind === 'album' ? 'DELETE ALBUM' : 'DELETE PLAYLIST'}
+        confirmLabel={
+          deleteTarget?.kind === 'album'
+            ? 'DELETE ALBUM'
+            : deleteTarget?.kind === 'playlist'
+              ? 'DELETE PLAYLIST'
+              : 'DELETE'
+        }
         busyLabel="DELETING…"
       />
 
