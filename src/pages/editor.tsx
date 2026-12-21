@@ -12,6 +12,7 @@ import {
 } from '@/components/daw/toolbox/toolbox';
 import { canBypassScan } from '@/components/daw/toolbox/sampler';
 import { Deck } from '@/components/daw/deck/deck';
+import type { PreparedEdit } from '@/components/daw/deck/assistant';
 import { resolveVoiceTargetTrackId } from '@/components/daw/deck/params';
 import { Create as VoiceCreate, type Capture } from '@/components/voice/create';
 import { Header } from '@/components/daw/editor/header';
@@ -538,6 +539,9 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
     }
 
     const captureStemId = resolveCaptureStemId(st.selectedTrackId, st.tracks, st.takes);
+    const captureTrackName = captureStemId
+      ? st.tracks.find((t) => t.id === captureStemId)?.name
+      : undefined;
 
     setVoiceCreate({
       capture: {
@@ -547,6 +551,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
             ? `${song.title} · ${activeTrack.name}`
             : song.title,
         trackId: captureStemId,
+        trackName: captureTrackName,
         sourceTakeId: activeTake?.id,
         srcAudioUrl: activeTake?.url ?? activeTrack?.originalUrl ?? song.url,
         startSec: sel.start,
@@ -644,6 +649,87 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
       setMobileFocus('studio');
     },
     [setActiveRightTab],
+  );
+
+  const handlePrepareEdit = useCallback(
+    (draft: PreparedEdit) => {
+      const taskMap: Readonly<Record<PreparedEdit['task'], Task>> = {
+        edit: 'edit',
+        layer: 'lego',
+        extend: 'extend',
+        accompany: 'complete',
+        remix: 'remix',
+        extract: 'extract',
+        isolate: 'extract',
+      };
+      const mappedTask = taskMap[draft.task] ?? 'edit';
+      const tierModel =
+        editing?.tiers?.[draft.qualityTier]?.model ??
+        (draft.qualityTier === 'fast'
+          ? 'turbo'
+          : draft.qualityTier === 'master'
+            ? 'sft'
+            : 'base');
+      const taskAction = editing?.tasks.find((item) => item.id === mappedTask);
+      const resolvedModel =
+        taskAction?.modes?.length && !taskAction.modes.includes(tierModel)
+          ? taskAction.modes[0]
+          : tierModel;
+
+      userSelectedQualityRef.current = true;
+      setSelectedQuality(resolvedModel);
+
+      if (draft.task === 'isolate') {
+        setStemType(draft.separatorMode === 'drum_kit' ? 'drums' : 'all');
+      } else if (draft.task === 'extract' && draft.trackName?.trim()) {
+        setStemType(draft.trackName.trim().toLowerCase());
+      }
+      if (draft.task === 'layer' && draft.trackName?.trim()) {
+        setInstrument(draft.trackName.trim().toLowerCase());
+      }
+      if (
+        draft.task === 'extend' &&
+        typeof draft.startSec === 'number' &&
+        typeof draft.endSec === 'number' &&
+        draft.endSec > draft.startSec
+      ) {
+        const maxDur = editing?.duration.max ?? 300;
+        const span = Math.max(5, Math.round(draft.endSec - draft.startSec));
+        const nextDur =
+          duration > 0
+            ? draft.endSec > duration
+              ? Math.min(maxDur, Math.round(draft.endSec))
+              : Math.min(maxDur, Math.ceil(duration) + span)
+            : Math.min(maxDur, span);
+        setTargetDuration(nextDur);
+      }
+
+      setTask(mappedTask);
+      setPrompts((prev) => ({ ...prev, [mappedTask]: draft.prompt }));
+      setParameters((prev) => {
+        const next: Record<string, string | number | string[]> = {
+          ...prev,
+          qualityTier: draft.qualityTier,
+          isolateMode: draft.task === 'isolate' ? '6stem' : 'single',
+        };
+        if (draft.task === 'isolate') {
+          next.separatorMode = draft.separatorMode ?? '6stem';
+        } else if (draft.task === 'extract') {
+          delete next.separatorMode;
+        }
+        return next;
+      });
+      setActiveRightTab('create');
+      setMobileFocus('studio');
+
+      const focusPrompt = () => promptInputRef.current?.focus();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(focusPrompt);
+      } else {
+        focusPrompt();
+      }
+    },
+    [duration, editing, setActiveRightTab],
   );
 
   return (
@@ -800,6 +886,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
               voices={voices}
               onOpenVoiceModal={() => setVoiceCreate({ capture: null })}
               onOpenStage={handleOpenStage}
+              onPrepareEdit={handlePrepareEdit}
               onExecute={() => void handleApplyEdit()}
               onCancelJob={() => void handleCancelJob()}
               onToggleLoop={commands.handleToggleLoop}
