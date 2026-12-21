@@ -10,6 +10,7 @@ interface MockAudioHandle {
   loop: boolean;
   currentTime: number;
   duration: number;
+  readyState: number;
   paused: boolean;
   ended: boolean;
   play: ReturnType<typeof vi.fn>;
@@ -36,6 +37,7 @@ function createMockAudio(duration = 30): MockAudioHandle {
     loop: false,
     currentTime: 0,
     duration,
+    readyState: 4,
     paused: true,
     ended: false,
     play: vi.fn(async () => {
@@ -372,5 +374,40 @@ describe('Video Deck dual-slot audio/video synchronizer', () => {
     deck.dispose();
     expect(bus.getDomain()).toBe('none');
     expect(mockAudio.src).toBe('');
+  });
+
+  it('uses playbackRate lock for small drift and never enters an onSeeked re-seek loop during HTTP buffering', async () => {
+    const deck = new Deck('https://cdn.test/song.mp3', () => {});
+    const slotA = createMockVideoSlot();
+    const slotB = createMockVideoSlot();
+    slotA.setReady(175, 4, 1280);
+    deck.bindSlots(slotA.el, slotB.el);
+
+    deck.setSource({
+      mode: 'master',
+      masterUrl: 'https://cdn.test/master.mp4',
+      timeline: [makeSlot({ id: 'shot-1', sectionId: 'sec-1', startSec: 0, endSec: 175 })],
+    });
+
+    await deck.play();
+    slotA.el.currentTime = 10.0;
+    mockAudio.currentTime = 10.2; // 200ms drift -> must smoothly nudge playbackRate, NOT hard-seek
+    flushRaf();
+    expect(slotA.el.currentTime).toBeCloseTo(10.0, 2);
+    expect(slotA.el.playbackRate).toBeGreaterThan(1.0);
+    expect(slotA.el.playbackRate).toBeLessThanOrEqual(1.06);
+
+    // Simulate an in-flight HTTP 206 seek while audio keeps advancing by 180ms
+    (slotA.el as unknown as { seeking: boolean }).seeking = true;
+    mockAudio.currentTime = 10.38;
+    flushRaf();
+    (slotA.el as unknown as { seeking: boolean }).seeking = false;
+    slotA.playSpy.mockClear();
+    slotA.emit('seeked');
+    // onSeeked must resume playback instead of re-seeking back to 10.38 in an infinite loop
+    expect(slotA.el.currentTime).toBeCloseTo(10.0, 2);
+    expect(slotA.el.playbackRate).toBe(1);
+
+    deck.dispose();
   });
 });

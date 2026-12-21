@@ -34,6 +34,33 @@ vi.mock('../../src/hooks/use-session', () => ({
   }),
 }));
 
+vi.mock('../../src/hooks/use-options', () => ({
+  useOptions: () => ({
+    data: {
+      video: {
+        defaultStyle: 'auto',
+        styles: [
+          {
+            id: 'cinema',
+            label: 'Cinema',
+            desc: 'Live-action film movements',
+            tags: [
+              { id: 'noir', label: 'Film Noir', desc: 'Monochrome chiaroscuro' },
+              { id: 'neo-noir', label: 'Neo-Noir', desc: 'Neon nocturnal cinema' },
+            ],
+          },
+          {
+            id: 'animation',
+            label: 'Anime & 2D',
+            desc: 'Drawn animation',
+            tags: [{ id: 'anime', label: 'Modern Anime', desc: 'Crisp anime craft' }],
+          },
+        ],
+      },
+    },
+  }),
+}));
+
 vi.mock('../../src/lib/gate', () => ({
   openGate: vi.fn(async () => true),
 }));
@@ -47,7 +74,14 @@ vi.mock('@/components/session/trigger', () => ({
 }));
 
 vi.mock('../../src/components/wave/preview', () => ({
-  Preview: () => <div data-testid="waveform" />,
+  Preview: (props: { progress?: number; showPlayhead?: boolean; timelineDuration?: number }) => (
+    <div
+      data-testid="waveform"
+      data-progress={String(props.progress ?? '')}
+      data-show-playhead={String(props.showPlayhead ?? true)}
+      data-duration={String(props.timelineDuration ?? '')}
+    />
+  ),
 }));
 
 vi.mock('../../src/lib/video/deck', () => {
@@ -962,5 +996,97 @@ describe('Video Page UI Flows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Earlier messages' }));
     expect(await screen.findByText('Direction note #1')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Jump to latest messages' })).toBeTruthy();
+
+    // Master waveform passes progress, duration, and showPlayhead=false so external 60fps DOM playhead is never duplicated
+    const wave = screen.getByTestId('waveform');
+    expect(wave.getAttribute('data-show-playhead')).toBe('false');
+    expect(wave.getAttribute('data-progress')).toBe('0');
+    expect(wave.getAttribute('data-duration')).toBe('40');
+  });
+
+  it('flips shot card immediately from queued to rendering on wip-less shot stream events', async () => {
+    const shot1 = makeShot({ id: 'shot-1', index: 0, status: 'draft' });
+    const initialWip: Wip = {
+      songId: baseSong.id,
+      stage: 'review',
+      quality: '720p',
+      plan: {
+        bible: {
+          concept: 'c',
+          look: 'l',
+          palette: 'p',
+          lens: '35mm',
+          lighting: 'neon',
+          motif: 'rain',
+          assets: [],
+        },
+        sections: [
+          {
+            id: 'sec-1',
+            label: 'Verse 1',
+            tags: ['verse'],
+            startSec: 0,
+            endSec: 20,
+            energy: 0.7,
+            notes: '',
+            shots: [shot1],
+          },
+        ],
+      },
+      messages: [],
+      previewRev: 0,
+      jobs: [],
+      rev: 5,
+      updatedAt: Date.now(),
+    };
+    apiMocks.loadProject.mockResolvedValueOnce({ song: baseSong, score: baseScore, wip: initialWip });
+
+    let emitStartRendering!: () => void;
+    const queuedGate = new Promise<void>((resolve) => {
+      emitStartRendering = resolve;
+    });
+    let releaseRender!: () => void;
+    const renderGate = new Promise<void>((resolve) => {
+      releaseRender = resolve;
+    });
+    apiMocks.runRender.mockImplementationOnce(async (_songId, _opts, onEvent) => {
+      const queuedWip: Wip = structuredClone(initialWip);
+      queuedWip.rev = 6;
+      queuedWip.stage = 'rendering';
+      queuedWip.plan!.sections[0].shots[0].status = 'queued';
+      onEvent({ type: 'wip', wip: queuedWip });
+      await queuedGate;
+      onEvent({ type: 'shot', shotId: 'shot-1', status: 'rendering' });
+      await renderGate;
+      const doneWip: Wip = structuredClone(queuedWip);
+      doneWip.rev = 7;
+      doneWip.stage = 'review';
+      doneWip.plan!.sections[0].shots[0].status = 'ready';
+      doneWip.plan!.sections[0].shots[0].clipUrl = 'https://cdn.example.com/shot-1.mp4';
+      onEvent({ type: 'shot', shotId: 'shot-1', status: 'ready', wip: doneWip });
+      onEvent({ type: 'done', completed: 1, failed: 0, wip: doneWip });
+    });
+
+    render(<Video song={baseSong} onBack={vi.fn()} />);
+
+    const renderBtn = await screen.findByRole('button', { name: 'Render Clips' });
+    fireEvent.click(renderBtn);
+    await waitFor(() => {
+      expect(apiMocks.runRender).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /Storyboard/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Queued/i).length).toBeGreaterThan(0);
+    });
+    emitStartRendering();
+    await waitFor(() => {
+      expect(screen.getAllByText(/Rendering/i).length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText(/Queued/i)).toBeNull();
+    releaseRender();
+    await waitFor(() => {
+      expect(screen.queryByText(/Rendering/i)).toBeNull();
+    });
   });
 });
