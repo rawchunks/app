@@ -623,7 +623,7 @@ export class Deck {
 
       this.loadIntoSlot(this.activeSlot, this.source.masterUrl, songT, true);
       const activeEl = this.slots[this.activeSlot];
-      const masterReady = this.isSlotReady(activeEl);
+      const masterReady = this.isSlotReady(this.activeSlot);
       this.setSlotVisibility(this.activeSlot, masterReady);
       this.syncElement(this.activeSlot, activeEl, songT, force);
       this.emitVisual({
@@ -645,7 +645,7 @@ export class Deck {
         this.slots[standbyIdx]?.pause();
         this.setSlotVisibility(standbyIdx, false);
         const el = this.slots[this.activeSlot];
-        this.setSlotVisibility(this.activeSlot, this.isSlotReady(el));
+        this.setSlotVisibility(this.activeSlot, this.isSlotReady(this.activeSlot));
         this.syncElement(this.activeSlot, el, localT, force);
       } else if (this.slotUrl[standbyIdx] === clipUrl) {
         // Instant zero-flicker swap (or 250ms crossfade on dissolve/fade) to pre-buffered standby slot
@@ -658,15 +658,16 @@ export class Deck {
         this.setSlotVisibility(oldActive, false, smooth);
         this.activeSlot = standbyIdx;
         const el = this.slots[this.activeSlot];
-        this.setSlotVisibility(this.activeSlot, this.isSlotReady(el), smooth);
-        this.syncElement(this.activeSlot, el, localT, true);
+        this.setSlotVisibility(this.activeSlot, this.isSlotReady(this.activeSlot), smooth);
+        const needsSeek = !el || el.readyState < 1 || Math.abs(el.currentTime - localT) > STANDBY_FORCE_DRIFT_SEC;
+        this.syncElement(this.activeSlot, el, localT, needsSeek);
       } else {
         this.slots[standbyIdx]?.pause();
         this.setSlotVisibility(standbyIdx, false);
         this.setSlotVisibility(this.activeSlot, false);
         this.loadIntoSlot(this.activeSlot, clipUrl, localT, true);
         const el = this.slots[this.activeSlot];
-        this.setSlotVisibility(this.activeSlot, this.isSlotReady(el));
+        this.setSlotVisibility(this.activeSlot, this.isSlotReady(this.activeSlot));
         this.syncElement(this.activeSlot, el, localT, true);
       }
 
@@ -676,7 +677,7 @@ export class Deck {
         this.prewarmNext(nextStandby, shotAtTime.endSec, clipUrl);
       }
 
-      const activeReady = this.isSlotReady(this.slots[this.activeSlot]);
+      const activeReady = this.isSlotReady(this.activeSlot);
       this.emitVisual({
         activeShotId: shotAtTime.id,
         activeSectionId: shotAtTime.sectionId,
