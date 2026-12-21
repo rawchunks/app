@@ -130,7 +130,9 @@
   }
 
   .video-sb-sections > .daw-tooltip-wrapper,
-  .video-sb-card-actions > .daw-tooltip-wrapper {
+  .video-sb-card-actions > .daw-tooltip-wrapper,
+  .video-sb-sections > .video-sb-sec-pill,
+  .video-sb-card-actions > .video-mini-btn {
     display: flex;
     flex: 1 1 0;
     min-width: 0;
