@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Confirm } from '@/components/ui/confirm';
 import { Modal } from '@/components/ui/modal';
-import { Pager } from '@/components/ui/pager';
+import { Pages } from '@/components/ui/pages';
 import { formatCr, VIDEO_COSTS } from '@/lib/video/pricing';
 import type { Master, Quality, Resolution, Shot } from '@/lib/video/types';
 import { Choice, type ChoiceOption } from '../controls';
@@ -135,7 +135,6 @@ export const DetailModal: React.FC<DetailModalProps> = ({
   }, [detail?.liveThoughts, pages.length]);
 
   const clampedPage = Math.max(0, Math.min(page, pages.length - 1));
-  const currentSections = pages[clampedPage] ?? [];
 
   const handleCopy = async () => {
     if (!liveCopyText) return;
@@ -168,23 +167,27 @@ export const DetailModal: React.FC<DetailModalProps> = ({
         <div className="video-detail-content">
           {detail.subtitle && <span className="video-detail-sub">{detail.subtitle}</span>}
 
-          <div className="video-detail-body" aria-live={detail.liveThoughts ? 'polite' : undefined}>
-            {currentSections.map((sec, idx) => (
-              <div key={idx} className="video-detail-section">
-                {sec.label && <span className="video-detail-label">{sec.label}</span>}
-                <p className={`video-detail-text ${sec.mono ? 'is-mono' : ''}`}>{sec.text}</p>
-              </div>
-            ))}
-          </div>
+          <Pages
+            items={pages}
+            perPage={1}
+            intrinsic
+            controlledPage={clampedPage}
+            onPageChange={(next) => setPage(next)}
+            label="details"
+            pageClassName="video-detail-body"
+            renderItem={(pageSections, pageIdx) => (
+              <React.Fragment key={pageIdx}>
+                {pageSections.map((sec, idx) => (
+                  <div key={idx} className="video-detail-section">
+                    {sec.label && <span className="video-detail-label">{sec.label}</span>}
+                    <p className={`video-detail-text ${sec.mono ? 'is-mono' : ''}`}>{sec.text}</p>
+                  </div>
+                ))}
+              </React.Fragment>
+            )}
+          />
 
           <div className="video-detail-actions">
-            <Pager
-              page={clampedPage}
-              totalPages={pages.length}
-              onPageChange={setPage}
-              label="details"
-              className="video-pager video-detail-pager"
-            />
             <div className="video-detail-action-btns">
               <button type="button" className="video-mini-btn" onClick={() => void handleCopy()}>
                 {copied ? <Check size={12} /> : <Copy size={12} />}
