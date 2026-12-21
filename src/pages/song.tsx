@@ -43,6 +43,7 @@ export interface Props {
   songSlug: string;
   songId?: string;
   onBack: () => void;
+  onEditSong?: (song: Song) => void;
 }
 
 function matchesCreatorSlug(song: Song, creatorSlug: string): boolean {
@@ -54,7 +55,7 @@ function matchesCreatorSlug(song: Song, creatorSlug: string): boolean {
   return false;
 }
 
-export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBack }) => {
+export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBack, onEditSong }) => {
   const queryClient = useQueryClient();
   const { readAddress, evmAddress, svmAddress } = useSelectedUserAddress();
   const { hasStreamBudget } = useSession();
@@ -877,6 +878,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
           onPlayToggle={handlePlayToggle}
           onOpenPreview={() => openPreviewDialog()}
           onShare={openShareModal}
+          onEditSong={onEditSong}
         />
       </div>
 
