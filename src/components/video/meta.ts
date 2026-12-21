@@ -131,6 +131,10 @@ export const TRANSITIONS: ReadonlyArray<{ value: Transition; label: string }> = 
   { value: 'punch', label: 'Zoom Punch' },
   { value: 'dissolve', label: 'Dissolve' },
   { value: 'fade', label: 'Fade' },
+  { value: 'blur', label: 'Blur' },
+  { value: 'iris', label: 'Iris' },
+  { value: 'radial', label: 'Radial' },
+  { value: 'zoom', label: 'Zoom' },
 ];
 
 export const ACCENTS: ReadonlyArray<{ value: Accent; label: string }> = [
