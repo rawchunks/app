@@ -1,9 +1,10 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Briefcase, List, User } from 'lucide-react';
 import { useGuideOwner } from '@/components/guide/owners';
 import { CatalogTable } from '@/components/dashboard/table';
 import { Toolbar } from '@/components/dashboard/toolbar';
 import {
+  LIST_SORT_OPTIONS,
   computePublishedVersions,
   filterAndSortReleases,
   resolveSongAlbumTitleString,
@@ -17,6 +18,7 @@ import { ShareModal } from '@/components/share/modal';
 import { MultiAlbumModal } from '@/components/songs/albums';
 import { Report } from '@/components/songs/check';
 import { Button } from '@/components/ui/button';
+import { Confirm } from '@/components/ui/confirm';
 import { Glitch } from '@/components/ui/glitch';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { getSongAlbumIds, useCreatorAlbums } from '@/hooks/use-albums';
@@ -32,8 +34,18 @@ import { openGate } from '@/lib/gate';
 import type { Route } from '@/lib/routes';
 import type { Song } from '@/lib/schema';
 import { clearMintSuccessShare, songToShareData, type MintShareData } from '@/lib/share';
+import {
+  readDashboardView,
+  resolveAccountStorageKey,
+  writeDashboardView,
+} from '@/lib/storage/account';
 import { readSongs } from '@/lib/storage/catalog';
 import { store, useStore } from '@/lib/store';
+
+const VALID_LIST_SORTS = new Set<string>(LIST_SORT_OPTIONS.map((o) => o.value));
+function parseListSort(value?: string): ListSortKey {
+  return value && VALID_LIST_SORTS.has(value) ? (value as ListSortKey) : 'profit';
+}
 
 const Earn = lazy(() => import('@/components/dashboard/charts'));
 
@@ -56,17 +68,48 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const activeSongId = useStore((s) => s.activeSong?.id ?? null);
   const isPlaying = useStore((s) => s.isPlaying);
 
-  const [networkFilter, setNetworkFilter] = useState<NetworkFilter>('all');
-  const [sortBy, setSortBy] = useState<ListSortKey>('profit');
+  const accountKey = resolveAccountStorageKey(activeAddress);
+  const hydratedAccountRef = useRef(accountKey);
+
+  const [networkFilter, setNetworkFilter] = useState<NetworkFilter>(
+    () => (readDashboardView(activeAddress)?.network as NetworkFilter | undefined) || 'all',
+  );
+  const [sortBy, setSortBy] = useState<ListSortKey>(() =>
+    parseListSort(readDashboardView(activeAddress)?.sort),
+  );
   const [sourceFilter, setSourceFilter] = useState<RevenueSourceFilter>('all');
   const [dateWindow, setDateWindow] = useState<DateWindow>('30d');
   const [selectedStat, setSelectedStat] = useState<StatId>('profit');
   const [chartView, setChartView] = useState<ChartView>('profit');
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(() => readDashboardView(activeAddress)?.search ?? '');
+  const [selectedSongId, setSelectedSongId] = useState<string | null>(
+    () => readDashboardView(activeAddress)?.selectedSongId ?? null,
+  );
   const [refreshToken, setRefreshToken] = useState(0);
   const [checkReportSong, setCheckReportSong] = useState<Song | null>(null);
-  const [albumTargetSong, setAlbumTargetSong] = useState<Song | null>(null);
+  const [albumTargetSongs, setAlbumTargetSongs] = useState<Song[]>([]);
+  const [batchDeleteIds, setBatchDeleteIds] = useState<string[]>([]);
   const [shareData, setShareData] = useState<MintShareData | null>(null);
+
+  useEffect(() => {
+    if (hydratedAccountRef.current === accountKey) return;
+    hydratedAccountRef.current = accountKey;
+    const saved = readDashboardView(activeAddress);
+    setNetworkFilter((saved?.network as NetworkFilter | undefined) || 'all');
+    setSortBy(parseListSort(saved?.sort));
+    setSearch(saved?.search ?? '');
+    setSelectedSongId(saved?.selectedSongId ?? null);
+  }, [accountKey, activeAddress]);
+
+  useEffect(() => {
+    if (!accountKey || hydratedAccountRef.current !== accountKey) return;
+    writeDashboardView(activeAddress, {
+      network: networkFilter,
+      sort: sortBy,
+      search,
+      selectedSongId,
+    });
+  }, [accountKey, activeAddress, networkFilter, sortBy, search, selectedSongId]);
   const [viewMode, setViewMode] = useState<'list' | 'charts'>(() => {
     try {
       return sessionStorage.getItem('dashboard:view') === 'charts' ? 'charts' : 'list';
@@ -109,7 +152,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
     return activeAddress ? readSongs(activeAddress) ?? [] : [];
   }, [activeAddress, isReconnecting, creatorSongsQuery.data]);
 
-  const catalog = useCatalog({ activeAddress, albums, songs });
+  const catalog = useCatalog({
+    activeAddress,
+    albums,
+    songs,
+    onSongUpdated: useCallback((songId: string, updates: Partial<Song>) => {
+      setAlbumTargetSongs((prev) =>
+        prev.map((item) => (item.id === songId ? { ...item, ...updates } : item)),
+      );
+    }, []),
+  });
   const publishedSongsList = useMemo(
     () => songs.filter((s) => Boolean(s.public || s.chain_song_id)),
     [songs],
@@ -173,13 +225,42 @@ export const Dashboard: React.FC<DashboardProps> = ({
     [isPlaying, activeSongId, filteredSongs],
   );
 
-  const activeSongForAlbumModal = useMemo(
-    () => (albumTargetSong ? songs.find((s) => s.id === albumTargetSong.id) ?? albumTargetSong : null),
-    [albumTargetSong, songs],
+  const handleSelectSong = useCallback(
+    (songId: string | null) => {
+      setSelectedSongId(songId);
+      if (accountKey && hydratedAccountRef.current === accountKey) {
+        writeDashboardView(activeAddress, { selectedSongId: songId });
+      }
+    },
+    [accountKey, activeAddress],
   );
-  const activeSongAlbumIds = useMemo(
-    () => (activeSongForAlbumModal ? getSongAlbumIds(activeSongForAlbumModal, albums) : []),
-    [activeSongForAlbumModal, albums],
+
+  const advanceSelectedBeforeDelete = useCallback(
+    (deletingIds: ReadonlySet<string>) => {
+      if (!selectedSongId || !deletingIds.has(selectedSongId)) return;
+      const currentIdx = filteredSongs.findIndex((s) => s.id === selectedSongId);
+      const remaining = filteredSongs.filter((s) => !deletingIds.has(s.id));
+      if (remaining.length === 0) {
+        handleSelectSong(null);
+        return;
+      }
+      const nextIdx = Math.min(Math.max(0, currentIdx), remaining.length - 1);
+      handleSelectSong(remaining[nextIdx].id);
+    },
+    [filteredSongs, selectedSongId, handleSelectSong],
+  );
+
+  const handleSingleDelete = useCallback(
+    (id: string) => {
+      advanceSelectedBeforeDelete(new Set([id]));
+      void catalog.removeTrack(id);
+    },
+    [advanceSelectedBeforeDelete, catalog],
+  );
+
+  const activeSongsForAlbumModal = useMemo(
+    () => albumTargetSongs.map((target) => songs.find((s) => s.id === target.id) ?? target),
+    [albumTargetSongs, songs],
   );
   const creatorHandle = nickname?.trim() || activeAddress;
 
@@ -321,15 +402,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   albumsMap={catalog.albumsMap}
                   creatorHandle={creatorHandle}
                   networkFilter={networkFilter}
+                  accountKey={accountKey}
                   resetKey={`${networkFilter}:${sortBy}:${search}`}
+                  selectedSongId={selectedSongId}
+                  onSelectSong={handleSelectSong}
                   activeSongId={activeSongId}
                   isPlaying={isPlaying}
+                  batchBusy={catalog.batchDeleting}
                   onPlayToggle={handlePlayToggle}
-                  onAddToAlbum={setAlbumTargetSong}
+                  onAddToAlbum={(s) => setAlbumTargetSongs([s])}
+                  onBatchAddToAlbum={setAlbumTargetSongs}
                   onDirectVideo={onDirectVideo}
                   onCheckOriginality={checksEnabled ? setCheckReportSong : undefined}
                   onDownload={(s) => void catalog.downloadTrack(s)}
-                  onDelete={(id) => void catalog.removeTrack(id)}
+                  onDelete={handleSingleDelete}
+                  onBatchDelete={setBatchDeleteIds}
                   onShare={(s, albumCover) =>
                     setShareData(songToShareData(s, creatorHandle || s.creator, false, albumCover))
                   }
@@ -341,34 +428,44 @@ export const Dashboard: React.FC<DashboardProps> = ({
       )}
 
       <MultiAlbumModal
-        open={Boolean(activeSongForAlbumModal)}
-        song={activeSongForAlbumModal}
+        open={activeSongsForAlbumModal.length > 0}
+        songs={activeSongsForAlbumModal}
         albums={albums}
-        selectedIds={activeSongAlbumIds}
         busy={Boolean(catalog.assigningAlbumId) || catalog.creatingAlbum}
         onToggle={(albumId) => {
           const album = catalog.albumsMap.get(albumId);
-          if (!album || !activeSongForAlbumModal) return;
-          void catalog.toggleSongInAlbum(album, activeSongForAlbumModal).then((updates) => {
-            if (updates) {
-              setAlbumTargetSong((prev) =>
-                prev?.id === activeSongForAlbumModal.id ? { ...prev, ...updates } : prev,
-              );
-            }
-          });
+          if (!album || activeSongsForAlbumModal.length === 0) return;
+          void catalog.toggleSongsInAlbum(album, activeSongsForAlbumModal);
         }}
         onCreateAlbum={async (title) => {
-          if (!activeSongForAlbumModal) return;
-          const created = await catalog.createAlbumAndAttach(title, activeSongForAlbumModal);
-          if (created) {
-            setAlbumTargetSong((prev) =>
-              prev?.id === activeSongForAlbumModal.id
-                ? { ...prev, album_ids: [...activeSongAlbumIds, created.id], album_title: created.title }
-                : prev,
-            );
-          }
+          if (activeSongsForAlbumModal.length === 0) return;
+          await catalog.createAlbumAndAttachSongs(title, activeSongsForAlbumModal);
         }}
-        onClose={() => setAlbumTargetSong(null)}
+        onClose={() => setAlbumTargetSongs([])}
+      />
+
+      <Confirm
+        isOpen={batchDeleteIds.length > 0}
+        onClose={() => setBatchDeleteIds([])}
+        onConfirm={async () => {
+          if (batchDeleteIds.length === 0) return;
+          advanceSelectedBeforeDelete(new Set(batchDeleteIds));
+          await catalog.removeTracks(batchDeleteIds);
+          setBatchDeleteIds([]);
+        }}
+        title={`DELETE ${batchDeleteIds.length} ${batchDeleteIds.length === 1 ? 'RELEASE' : 'RELEASES'}`}
+        description={
+          <>
+            Permanently delete{' '}
+            <strong>
+              {batchDeleteIds.length}{' '}
+              {batchDeleteIds.length === 1 ? 'selected release' : 'selected releases'}
+            </strong>
+            ? This cannot be undone.
+          </>
+        }
+        confirmLabel="DELETE"
+        busyLabel="DELETING…"
       />
 
       <Report
