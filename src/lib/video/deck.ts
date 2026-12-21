@@ -399,8 +399,9 @@ export class Deck {
   }
 
   private syncElement(idx: 0 | 1, el: HTMLVideoElement | null, localT: number, force: boolean): void {
-    if (!el || el.readyState < 1 || !Number.isFinite(el.duration) || el.duration <= 0) {
-      if (el && Number.isFinite(localT) && localT >= 0) {
+    if (!el || this.slotFailed[idx]) return;
+    if (el.readyState < 1 || !Number.isFinite(el.duration) || el.duration <= 0) {
+      if (force && Number.isFinite(localT) && localT >= 0) {
         this.pendingSlotSeek[idx] = localT;
       }
       return;
@@ -410,11 +411,13 @@ export class Deck {
 
     // Strict boundary guard: hold paused at end of clip so browser never resets to 0.00s in a 60fps loop
     if (localT >= maxT) {
+      if (el.playbackRate !== 1) el.playbackRate = 1;
       if (!el.paused) el.pause();
       if (el.seeking) {
-        this.pendingSlotSeek[idx] = maxT;
+        if (force) this.pendingSlotSeek[idx] = maxT;
       } else if (Math.abs(el.currentTime - maxT) > 0.12) {
         this.pendingSlotSeek[idx] = null;
+        this.slotLastHardSeekAt[idx] = performance.now();
         try {
           el.currentTime = maxT;
         } catch (err) {
@@ -424,18 +427,55 @@ export class Deck {
       return;
     }
 
-    if (el.seeking) {
-      this.pendingSlotSeek[idx] = clampedT;
-    } else if (force || Math.abs(el.currentTime - clampedT) > 0.1) {
-      this.pendingSlotSeek[idx] = null;
-      try {
-        el.currentTime = clampedT;
-      } catch (err) {
-        console.warn('[video/deck] Failed to seek video slot:', err);
+    const shouldPlay = this.isPlaying() && !this.audioBuffering;
+
+    if (force) {
+      if (el.playbackRate !== 1) el.playbackRate = 1;
+      if (el.seeking) {
+        this.pendingSlotSeek[idx] = clampedT;
+      } else if (Math.abs(el.currentTime - clampedT) > 0.04) {
+        this.pendingSlotSeek[idx] = null;
+        this.slotLastHardSeekAt[idx] = performance.now();
+        try {
+          el.currentTime = clampedT;
+        } catch (err) {
+          console.warn('[video/deck] Failed to seek video slot:', err);
+        }
+      }
+    } else if (!el.seeking) {
+      // Continuous 60fps playback: use gentle playbackRate lock for small drift (0.08-0.65s)
+      // instead of aborting Chrome's active HTTP 206 Range buffer with keyframe seeks.
+      const drift = clampedT - el.currentTime;
+      const absDrift = Math.abs(drift);
+      if (!shouldPlay) {
+        if (el.playbackRate !== 1) el.playbackRate = 1;
+      } else if (absDrift < RATE_LOCK_MIN_DRIFT_SEC) {
+        if (el.playbackRate !== 1) el.playbackRate = 1;
+      } else if (absDrift <= HARD_SEEK_MIN_DRIFT_SEC) {
+        const nextRate = Math.max(0.94, Math.min(1.06, 1 + drift * 0.25));
+        if (Math.abs(el.playbackRate - nextRate) > 0.005) {
+          el.playbackRate = nextRate;
+        }
+      } else {
+        const now = performance.now();
+        const isActivelyBuffering = this.slotBuffering[idx] && el.readyState < 3;
+        const canHardSeek =
+          !isActivelyBuffering &&
+          el.readyState >= 2 &&
+          (this.slotLastHardSeekAt[idx] === 0 || now - this.slotLastHardSeekAt[idx] >= HARD_SEEK_COOLDOWN_MS);
+        if (canHardSeek) {
+          if (el.playbackRate !== 1) el.playbackRate = 1;
+          this.pendingSlotSeek[idx] = null;
+          this.slotLastHardSeekAt[idx] = now;
+          try {
+            el.currentTime = clampedT;
+          } catch (err) {
+            console.warn('[video/deck] Failed to resync drifted video slot:', err);
+          }
+        }
       }
     }
 
-    const shouldPlay = this.isPlaying() && !this.audioBuffering;
     if (shouldPlay && el.paused && el.readyState >= 2 && !el.seeking) {
       void el.play().catch((err) => {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
