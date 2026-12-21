@@ -47,6 +47,7 @@ import {
   type Section,
   type Shot,
   type SketchMode,
+  type Status,
   type Wip,
 } from '@/lib/video/types';
 import {
@@ -120,6 +121,19 @@ interface PaidRunConfig<T> {
   errorFallback: string;
   execute: () => Promise<T>;
   onSuccess: (result: T) => void;
+}
+
+function normalizeSelectedStyles(styles?: readonly string[] | null, fallback?: string | null): string[] {
+  const raw = Array.isArray(styles) ? styles : fallback && fallback !== 'auto' ? [fallback] : [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || clean === 'auto' || out.includes(clean)) continue;
+    out.push(clean);
+    if (out.length >= 3) break;
+  }
+  return out;
 }
 
 function makeOpId(prefix: string): string {
@@ -665,6 +679,21 @@ export function usePipeline(opts: PipelineOptions) {
               if (ev.url) applyShotSketch(ev.shotId, ev.url);
               setSketchingIds((prev) => prev.filter((id) => id !== ev.shotId));
             }
+            if (!ev.wip && ev.type === 'shot' && ev.shotId && ev.status) {
+              if (
+                ev.status === 'draft' ||
+                ev.status === 'queued' ||
+                ev.status === 'rendering' ||
+                ev.status === 'checking' ||
+                ev.status === 'ready' ||
+                ev.status === 'failed'
+              ) {
+                patchShotLocal(ev.shotId, {
+                  status: ev.status,
+                  ...(ev.status === 'failed' && ev.message ? { error: ev.message } : {}),
+                });
+              }
+            }
             if (ev.type === 'step' && ev.stepId && ev.label) {
               upsertStep({
                 id: ev.stepId,
@@ -719,7 +748,7 @@ export function usePipeline(opts: PipelineOptions) {
       for (const ac of opControllersRef.current.values()) ac.abort();
       opControllersRef.current.clear();
     };
-  }, [initialSong.id, reloadToken, applyWip, applyShotSketch, upsertOp, upsertStep]);
+  }, [initialSong.id, reloadToken, applyWip, applyShotSketch, patchShotLocal, upsertOp, upsertStep]);
 
   const flushPendingShotPatches = useCallback(async (shotId?: string) => {
     if (shotId) {
@@ -827,6 +856,21 @@ export function usePipeline(opts: PipelineOptions) {
           upsertOp(opId, { type: cfg.type, label: cfg.label, serverJobId });
         }
         if (ev.wip) applyWip(ev.wip);
+        if (!ev.wip && ev.type === 'shot' && ev.shotId && ev.status) {
+          if (
+            ev.status === 'draft' ||
+            ev.status === 'queued' ||
+            ev.status === 'rendering' ||
+            ev.status === 'checking' ||
+            ev.status === 'ready' ||
+            ev.status === 'failed'
+          ) {
+            patchShotLocal(ev.shotId, {
+              status: ev.status as Status,
+              ...(ev.status === 'failed' && ev.message ? { error: ev.message } : {}),
+            });
+          }
+        }
         if (ev.type === 'sketch' && ev.shotId) {
           if (ev.url) applyShotSketch(ev.shotId, ev.url);
           setSketchingIds((prev) => prev.filter((id) => id !== ev.shotId));
@@ -906,7 +950,7 @@ export function usePipeline(opts: PipelineOptions) {
         }
       }
     },
-    [ensureFunded, upsertOp, applyWip, applyShotSketch, upsertStep, reconcileDisconnectedStream, syncBalances],
+    [ensureFunded, upsertOp, applyWip, applyShotSketch, patchShotLocal, upsertStep, reconcileDisconnectedStream, syncBalances],
   );
 
   // Unified synchronous paid action runner (replaces 4 duplicated 402-retry handlers)
@@ -968,12 +1012,20 @@ export function usePipeline(opts: PipelineOptions) {
         resetSteps: [{ id: 'init', label: 'Designing 3 visual concepts', status: 'running' }],
         resetThought: true,
         errorFallback: 'Could not generate concepts',
-        execute: (onEvent, signal) =>
-          runConcepts(
-            { songId: songRef.current.id, instruction: text || undefined, quality: wipRef.current?.quality ?? '720p' },
+        execute: (onEvent, signal) => {
+          const selectedStyles = normalizeSelectedStyles(wipRef.current?.styles, wipRef.current?.style);
+          return runConcepts(
+            {
+              songId: songRef.current.id,
+              instruction: text || undefined,
+              quality: wipRef.current?.quality ?? '720p',
+              style: selectedStyles[0] ?? 'auto',
+              styles: selectedStyles,
+            },
             onEvent,
             signal,
-          ),
+          );
+        },
         onEvent: (ev, ctx) => {
           if (ev.type === 'done') {
             ctx.markSettled();
@@ -990,7 +1042,12 @@ export function usePipeline(opts: PipelineOptions) {
   );
 
   const iterateConcepts = useCallback(
-    async (targetScope: 'single' | 'all', instruction: string, selectedConceptId: string | null) => {
+    async (
+      targetScope: 'single' | 'all',
+      instruction: string,
+      selectedConceptId: string | null,
+      singleStyleOverride?: string,
+    ) => {
       if (isConcepting || busyApprovingConcept) return false;
       const text = instruction.trim();
       if (!text) {
@@ -1012,18 +1069,33 @@ export function usePipeline(opts: PipelineOptions) {
         retryReason: `Add credits (${formatCr(paidCost)})`,
         resetSteps: [{ id: 'init', label, status: 'running' }],
         errorFallback: 'Could not update concept',
-        execute: (onEvent, signal) =>
-          targetScope === 'all'
-            ? runConceptsAll(
-                { songId: songRef.current.id, instruction: text, quality: wipRef.current?.quality ?? '720p' },
-                onEvent,
-                signal,
-              )
-            : runConceptSingle(
-                { songId: songRef.current.id, conceptId: targetConceptId!, instruction: text },
-                onEvent,
-                signal,
-              ),
+        execute: (onEvent, signal) => {
+          if (targetScope === 'all') {
+            const selectedStyles = normalizeSelectedStyles(wipRef.current?.styles, wipRef.current?.style);
+            return runConceptsAll(
+              {
+                songId: songRef.current.id,
+                instruction: text,
+                quality: wipRef.current?.quality ?? '720p',
+                style: selectedStyles[0] ?? 'auto',
+                styles: selectedStyles,
+              },
+              onEvent,
+              signal,
+            );
+          }
+          const activeConcept = wipRef.current?.concepts?.options.find((c) => c.id === targetConceptId);
+          return runConceptSingle(
+            {
+              songId: songRef.current.id,
+              conceptId: targetConceptId!,
+              instruction: text,
+              style: singleStyleOverride ?? activeConcept?.style ?? wipRef.current?.style,
+            },
+            onEvent,
+            signal,
+          );
+        },
         onEvent: (ev, ctx) => {
           if (ev.type === 'done') {
             ctx.markSettled();
@@ -1107,6 +1179,7 @@ export function usePipeline(opts: PipelineOptions) {
               sectionId: secId,
               shotId: shId,
               quality: wipRef.current?.quality ?? '720p',
+              style: wipRef.current?.style,
             },
             onEvent,
             signal,
@@ -1233,6 +1306,32 @@ export function usePipeline(opts: PipelineOptions) {
     [isAssembling, updateWipLocal, applyWip],
   );
 
+  const changeStyles = useCallback(
+    async (styles: string[]) => {
+      const normalized = normalizeSelectedStyles(styles);
+      const nextStyle = normalized[0] ?? 'auto';
+      const curStyles = normalizeSelectedStyles(wipRef.current?.styles, wipRef.current?.style);
+      const unchanged =
+        curStyles.length === normalized.length && curStyles.every((s, idx) => s === normalized[idx]);
+      if (!wipRef.current || unchanged) return;
+      updateWipLocal((prev) => (prev ? { ...prev, style: nextStyle, styles: normalized } : prev));
+      try {
+        const next = await updateBible(songRef.current.id, { style: nextStyle, styles: normalized });
+        applyWip(next);
+      } catch (err: unknown) {
+        toast.error(err instanceof Error ? err.message : 'Could not update visual styles');
+      }
+    },
+    [updateWipLocal, applyWip],
+  );
+
+  const changeStyle = useCallback(
+    async (style: string) => {
+      await changeStyles(style && style !== 'auto' ? [style] : []);
+    },
+    [changeStyles],
+  );
+
   const renderShots = useCallback(
     async (params: { shotId?: string; sectionId?: string; onlyUnrendered?: boolean } = {}) => {
       const activeWip = wipRef.current;
@@ -1294,7 +1393,8 @@ export function usePipeline(opts: PipelineOptions) {
         },
         onEvent: (ev, ctx) => {
           if (ev.type === 'shot' && ev.shotId) {
-            const streamShots = ev.wip?.plan?.sections?.flatMap((s) => s?.shots ?? []) ?? [];
+            const currentWip = ev.wip ?? wipRef.current;
+            const streamShots = currentWip?.plan?.sections?.flatMap((s) => s?.shots ?? []) ?? [];
             if (params.shotId) {
               ctx.setDetail(
                 ev.status === 'ready' ? 'Ready' : ev.status === 'failed' ? 'Failed' : 'Rendering',
@@ -1843,6 +1943,8 @@ export function usePipeline(opts: PipelineOptions) {
     submitPlan,
     sketchSection,
     changeQuality,
+    changeStyle,
+    changeStyles,
     renderShots,
     assembleMaster,
     upscaleMaster,
