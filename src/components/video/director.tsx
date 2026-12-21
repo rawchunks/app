@@ -7,6 +7,7 @@ import {
   Film,
   Loader2,
   Maximize2,
+  Palette,
   Send,
   Sparkles,
   Square,
@@ -52,8 +53,14 @@ export interface DirectorProps {
   selectedSection: Section | null;
   selectedShot: Shot | null;
   chatInput: string;
+  styleCount: number;
+  styleLabel: string;
+  styleFullLabel: string;
+  styleDescription: string;
   onChatInputChange: (val: string) => void;
   onScopeChange: (scope: Scope) => void;
+  onOpenStyles: () => void;
+  onResetStyle: () => void;
   onSubmitPlan: (rawText: string) => void;
   onStopPipeline: () => void;
   onCancelOp: (op: ClientOp) => void;
@@ -84,8 +91,14 @@ export const Director: React.FC<DirectorProps> = ({
   selectedSection,
   selectedShot,
   chatInput,
+  styleCount,
+  styleLabel,
+  styleFullLabel,
+  styleDescription,
   onChatInputChange,
   onScopeChange,
+  onOpenStyles,
+  onResetStyle,
   onSubmitPlan,
   onStopPipeline,
   onCancelOp,
@@ -437,48 +450,90 @@ export const Director: React.FC<DirectorProps> = ({
           onSubmitPlan(raw);
         }}
       >
-        {hasPlan && (
-          <div className="video-scope-row" role="group" aria-label="Chat Target">
-            <span className="video-scope-label">Target:</span>
-            <Tooltip title="Whole Song" description="Apply direction across the entire storyboard">
-              <button
-                type="button"
-                className="video-seg-btn"
-                aria-pressed={scope === 'song'}
-                onClick={() => onScopeChange('song')}
-              >
-                Whole Song
-              </button>
-            </Tooltip>
-            {selectedSection && (
-              <Tooltip title={selectedSection.label} description="Revise shots in the selected section only">
+        <div className="video-scope-row" role="group" aria-label={hasPlan ? 'Chat Target and Style' : 'Visual Style'}>
+          {hasPlan && (
+            <>
+              <span className="video-scope-label">Target:</span>
+              <Tooltip title="Whole Song" description="Apply direction across the entire storyboard">
                 <button
                   type="button"
                   className="video-seg-btn"
-                  aria-pressed={scope === 'section'}
-                  onClick={() => onScopeChange('section')}
+                  aria-pressed={scope === 'song'}
+                  onClick={() => onScopeChange('song')}
                 >
-                  {selectedSection.label}
+                  Whole Song
                 </button>
               </Tooltip>
-            )}
-            {selectedShot && (
-              <Tooltip
-                title={`Shot ${shotNumber(selectedShot)}`}
-                description="Revise the selected shot only"
+              {selectedSection && (
+                <Tooltip title={selectedSection.label} description="Revise shots in the selected section only">
+                  <button
+                    type="button"
+                    className="video-seg-btn"
+                    aria-pressed={scope === 'section'}
+                    onClick={() => onScopeChange('section')}
+                  >
+                    {selectedSection.label}
+                  </button>
+                </Tooltip>
+              )}
+              {selectedShot && (
+                <Tooltip
+                  title={`Shot ${shotNumber(selectedShot)}`}
+                  description="Revise the selected shot only"
+                >
+                  <button
+                    type="button"
+                    className="video-seg-btn"
+                    aria-pressed={scope === 'shot'}
+                    onClick={() => onScopeChange('shot')}
+                  >
+                    Shot {shotNumber(selectedShot)}
+                  </button>
+                </Tooltip>
+              )}
+            </>
+          )}
+
+          <div
+            className={`studio-voice-pill-group video-style-pill-group ${hasPlan ? 'is-right' : ''} ${styleCount > 0 ? 'configured' : ''}`}
+          >
+            <Tooltip
+              title={
+                styleCount === 0
+                  ? hasPlan
+                    ? 'Visual Style · Auto'
+                    : 'Visual Styles · Auto'
+                  : `${styleCount > 1 ? 'Visual Styles' : 'Visual Style'} · ${styleFullLabel}`
+              }
+              description={styleDescription}
+            >
+              <button
+                type="button"
+                className={`studio-param-pill-mini video-style-trigger ${styleCount > 0 ? 'configured' : ''}`}
+                disabled={isPlanningFresh}
+                onClick={onOpenStyles}
+                aria-label={`Visual styles: ${styleFullLabel}`}
               >
+                <Palette size={11} aria-hidden="true" className="video-style-trigger-icon" />
+                <span className="studio-param-pill-label">{hasPlan ? 'STYLE' : 'STYLES'}</span>
+                <span className="studio-param-pill-val">{styleLabel.toUpperCase()}</span>
+              </button>
+            </Tooltip>
+            {styleCount > 0 && (
+              <Tooltip title="Reset to Auto" description="Let Director choose the visual style freely">
                 <button
                   type="button"
-                  className="video-seg-btn"
-                  aria-pressed={scope === 'shot'}
-                  onClick={() => onScopeChange('shot')}
+                  className="studio-voice-clear-btn video-style-clear-btn"
+                  disabled={isPlanningFresh}
+                  onClick={onResetStyle}
+                  aria-label="Reset visual styles to Auto"
                 >
-                  Shot {shotNumber(selectedShot)}
+                  <X size={10} aria-hidden="true" />
                 </button>
               </Tooltip>
             )}
           </div>
-        )}
+        </div>
 
         <div className="video-composer-row">
           <textarea
