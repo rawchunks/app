@@ -450,9 +450,10 @@ describe('APP-04 — Stage-2 Mix Copilot Audit Renders Staged "B" stateOverride 
 
     const stateOverride = buildAuditStateOverride(useDawStore.getState(), ops);
     expect(stateOverride.bpm).toBe(128);
-    expect(stateOverride.monoMaster).toBe(true);
-    expect(stateOverride.dimSolo).toBe(true);
+    expect(stateOverride.monoMaster).toBe(false);
+    expect(stateOverride.dimSolo).toBe(false);
     expect(stateOverride.controlRoom?.checkMode).toBe('mono');
+    expect(stateOverride.controlRoom?.dim).toBe(true);
     expect(stateOverride.auxReturns?.a.gainDb).toBe(-3);
     expect(stateOverride.vcaGroups?.find((v) => v.index === 0)?.gain).toBeCloseTo(Math.pow(10, -1.4 / 20), 2);
     const stagedVox = stateOverride.tracks.find((t) => t.id === 'stem-vox');
@@ -983,13 +984,15 @@ describe('APP-10a — Freeze Persistence, Control Room Persistence & Extra Aux S
 
     vi.spyOn(dawEngine, 'renderPcm').mockResolvedValue({ channels: [tone, tone], sampleRate: sr });
     vi.spyOn(dawEngine, 'applyAudioBufferToClip').mockResolvedValue({
+      clipId: 'freeze-lead-1',
       url: 'blob:frozen-lead',
       duration: 1,
       wavBlob: new Blob([new Uint8Array(64)], { type: 'audio/wav' }),
     });
     vi.spyOn(opfsStore, 'put').mockResolvedValue(undefined);
     const opfsDelSpy = vi.spyOn(opfsStore, 'delete').mockResolvedValue(undefined);
-    vi.spyOn(dawEngine, 'loadClip').mockResolvedValue(undefined);
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const loadClipSpy = vi.spyOn(dawEngine, 'loadClip').mockResolvedValue(undefined);
 
     const laneProps = {
       selectedTrackId: 'lead',
@@ -1035,15 +1038,38 @@ describe('APP-10a — Freeze Persistence, Control Room Persistence & Extra Aux S
     expect(reloadedLead.frozen?.clips[0].id).toBe('c-lead');
 
     // Render fresh LaneStage after simulated reload and click Unfreeze -> restores original clips & un-bypassed devices!
+    const persistedOpfsKey = reloadedLead.frozen?.opfsKey;
+    expect(persistedOpfsKey).toBeTruthy();
     render(React.createElement(LaneStage, { ...laneProps, trackItem: reloadedLead }));
     fireEvent.click(screen.getByLabelText('Unfreeze Lead'));
 
+    await waitFor(() => {
+      const unfrozen = useDawStore.getState().tracks.find((t) => t.id === 'lead');
+      expect(unfrozen?.frozen).toBeUndefined();
+    });
     const unfrozen = useDawStore.getState().tracks.find((t) => t.id === 'lead')!;
-    expect(unfrozen.frozen).toBeUndefined();
     expect(unfrozen.clips[0].id).toBe('c-lead');
     expect(unfrozen.clips[0].url).toBe('blob:lead-orig');
     expect(unfrozen.devices?.[0].bypassed).toBeFalsy();
-    expect(opfsDelSpy).toHaveBeenCalled();
+    // OPFS entry is preserved (never eagerly deleted on unfreeze) so Undo-after-Unfreeze reloads cleanly
+    expect(opfsDelSpy).not.toHaveBeenCalled();
+    expect(revokeSpy).toHaveBeenCalledWith('blob:frozen-lead');
+
+    // Undo after Unfreeze -> restores frozen clip, bypassed devices, OPFS key, and reloads from opfs://
+    loadClipSpy.mockClear();
+    expect(useDawStore.getState().undo()).toBe(true);
+    const reFrozen = useDawStore.getState().tracks.find((t) => t.id === 'lead')!;
+    expect(reFrozen.frozen?.opfsKey).toBe(persistedOpfsKey);
+    expect(reFrozen.clips[0]?.opfsKey).toBe(persistedOpfsKey);
+    expect(reFrozen.devices?.[0]?.bypassed).toBe(true);
+    expect(loadClipSpy).toHaveBeenCalledWith(
+      'lead',
+      reFrozen.clips[0].id,
+      `opfs://${persistedOpfsKey}`,
+      0,
+      0,
+      1,
+    );
   });
 
   it('persists controlRoom across WIP, Loro CRDT, and saved-session initProject hydration', () => {
@@ -1207,7 +1233,7 @@ describe('Slice 1.4 — Core Audit Fixes (Items 1–7)', () => {
       duration: 8,
       bpm: 120,
       tempoMap: [{ beat: 0, bpm: 120, curve: 0 }],
-      vcaGroups: [{ index: 0, name: 'VCA 1', gain: 1, muted: false }],
+      vcaGroups: [{ index: 0, name: 'VCA 1', gain: 1, muted: false, solo: false }],
       auxReturns: createDefaultAuxReturns(),
       auxBuses: {},
       controlRoom: createDefaultControlRoomState(),
@@ -1248,7 +1274,7 @@ describe('Slice 1.4 — Core Audit Fixes (Items 1–7)', () => {
       { op: 'set_tempo_map', label: 'Tempo', summary: '132 BPM', points: [{ timeSec: 0, bpm: 132 }] },
       { op: 'set_vca', label: 'VCA 2', summary: 'VCA', vcaId: 'vca2', gainDb: -3, mute: true, memberTrackIds: ['stem-vox'] },
       { op: 'set_aux_bus', trackId: 'stem-vox', auxId: 'aux4', sendLevel: 0.45, preFader: true, soloSafe: true, returnGainDb: -2, label: 'Aux 4', summary: 'Send' },
-      { op: 'set_control_room', label: 'Monitor', summary: 'Ref', dimEnabled: true, monoCheck: true, refSource: 'refA', monitorLevelDb: -6 },
+      { op: 'set_control_room', label: 'Monitor', summary: 'Ref', dimEnabled: true, monoCheck: true, refSource: 'ref', monitorLevelDb: -6 },
     ];
     applyStagedOpsToStore(fullOps, useDawStore.getState());
     const afterApply = useDawStore.getState();
@@ -1262,7 +1288,8 @@ describe('Slice 1.4 — Core Audit Fixes (Items 1–7)', () => {
     expect(afterApply.controlRoom.dim).toBe(true);
     expect(afterApply.controlRoom.checkMode).toBe('mono');
     expect(afterApply.controlRoom.refActive).toBe(true);
-    expect(afterApply.controlRoom.refGainDb).toBe(-6);
+    expect(afterApply.controlRoom.monitorLevelDb).toBe(-6);
+    expect(afterApply.controlRoom.refGainDb).toBe(0);
 
     // 5. restorePreviewAudioSnapshot restores tempoMap, bpm, vcaGroups, auxReturns, auxBuses, sends, and full controlRoom
     const setTempoMapSpy = vi.spyOn(dawEngine, 'setTempoMap');
@@ -1295,7 +1322,7 @@ describe('Slice 1.4 — Core Audit Fixes (Items 1–7)', () => {
       existingLanes: [],
       bpm: 118,
       tempoMap: [{ beat: 0, bpm: 118, curve: 0 }],
-      vcaGroups: [{ index: 0, name: 'VCA 1', gain: 0.9, muted: false }],
+      vcaGroups: [{ index: 0, name: 'VCA 1', gain: 0.9, muted: false, solo: false }],
       touchedVcaIndices: [1],
       dimSolo: false,
       monoMaster: false,

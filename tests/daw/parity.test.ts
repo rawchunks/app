@@ -10,7 +10,7 @@ import {
   hzToYRatio,
   yRatioToHz,
 } from '@/components/daw/clip/stage';
-import { resolveDynamicEditCredits } from '@/components/daw/deck/deck';
+import { isSeparableExtract, resolveComposerCredits, resolveEditCredits } from '@/lib/daw/pricing';
 import { Drums, DRUM_OUT_OPTIONS } from '@/components/daw/toolbox/drums';
 import { api } from '@/lib/api/client';
 import { isolateStems } from '@/lib/api/editing';
@@ -99,11 +99,18 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     expect(typeof pkg.dependencies['@rawchunks/dsp']).toBe('string');
     expect(Object.values(pkg.dependencies).some((v) => v.startsWith('file:'))).toBe(false);
 
+    const lock = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package-lock.json'), 'utf8')) as {
+      packages?: Record<string, { version?: string }>;
+    };
+    const lockedDspVersion = lock.packages?.['node_modules/@rawchunks/dsp']?.version;
+    expect(typeof lockedDspVersion).toBe('string');
+    expect(lockedDspVersion!.split('.')).toHaveLength(3);
+
     const dspDir = path.join(APP_ROOT, 'node_modules/@rawchunks/dsp');
     const dspPkg = JSON.parse(fs.readFileSync(path.join(dspDir, 'package.json'), 'utf8')) as {
       version: string;
     };
-    expect(dspPkg.version).toBe('0.4.1');
+    expect(dspPkg.version).toBe(lockedDspVersion);
     expect(fs.existsSync(path.join(dspDir, 'THIRD_PARTY_NOTICES.md'))).toBe(true);
 
     const shelf = JSON.parse(
@@ -129,7 +136,7 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
         }>;
       }>;
     };
-    expect(typeof shelf.version).toBe('string');
+    expect(shelf.version).toBe(lockedDspVersion);
     expect(shelf.plugins).toHaveLength(13);
     const pluginIds = shelf.plugins.map((p) => p.id);
     expect(pluginIds).toContain(SPLIT_PLUGIN_ID);
@@ -433,37 +440,125 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     expect(isMasterLocallyModified(useDawStore.getState())).toBe(false);
   });
 
-  it('computes dynamic tier x batchSize (1..2) edit credits, 2/3 CR isolate pricing, and propagates userAddress & UnpaidError on 402', async () => {
+  it('computes dynamic tier x batchSize (1..2) edit credits, separable vs generative extract, flat Voice Swap, Composer quote, and propagates userAddress & UnpaidError on 402', async () => {
     const mockEditingOptions = {
       modes: [],
       tasks: [
         { id: 'edit', label: 'Edit', credits: 2, modes: ['turbo', 'base', 'sft'], description: '' },
-        { id: 'extract', label: 'Extract', credits: 3, modes: ['base'], description: '' },
+        { id: 'extract', label: 'Extract', credits: 3, modes: ['base', 'sft'], description: '' },
       ],
       tiers: {
         fast: { model: 'turbo', steps: 8, credits: 2 },
         balanced: { model: 'base', steps: 40, credits: 3 },
         master: { model: 'sft', steps: 50, credits: 4 },
       },
+      separatorModes: [
+        { id: '6stem', label: '6-Stem Split', desc: '', credits: 3 },
+        { id: 'drum_kit', label: '5-Piece Drum Kit', desc: '', credits: 3 },
+        { id: 'dereverb', label: 'De-Reverb', desc: '', credits: 2 },
+        { id: 'debleed', label: 'De-Bleed', desc: '', credits: 2 },
+      ],
+      voice: { swapCredits: 3, captureCredits: 0, captureIsolateCredits: 2, trainCredits: 5 },
+      composer: { credits: 5 },
       editModes: [],
       stems: [],
       duration: { min: 5, max: 300 },
       parameters: {},
     };
 
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'edit', 'fast', 'turbo', 1)).toBe(2);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'edit', 'fast', 'turbo', 2)).toBe(4);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'edit', 'fast', 'turbo', 4)).toBe(4);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'edit', 'balanced', 'base', 1)).toBe(3);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'edit', 'balanced', 'base', 2)).toBe(6);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'edit', 'balanced', 'base', 3)).toBe(6);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'remix', 'master', 'sft', 1)).toBe(4);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'remix', 'master', 'sft', 2)).toBe(8);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'remix', 'master', 'sft', 4)).toBe(8);
-    // Extract/isolate is flat (never multiplied by takesCount): 2 CR standard vs 3 CR 6stem/drum_kit
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'extract', 'master', 'sft', 2, 'pro-vocals')).toBe(2);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'extract', 'master', 'sft', 2, '6stem')).toBe(3);
-    expect(resolveDynamicEditCredits(mockEditingOptions, 'extract', 'master', 'sft', 2, 'drum_kit')).toBe(3);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'edit', qualityTier: 'fast', selectedQuality: 'turbo', takesCount: 1 })).toBe(2);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'edit', qualityTier: 'fast', selectedQuality: 'turbo', takesCount: 2 })).toBe(4);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'edit', qualityTier: 'fast', selectedQuality: 'turbo', takesCount: 4 })).toBe(4);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'edit', qualityTier: 'balanced', selectedQuality: 'base', takesCount: 1 })).toBe(3);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'edit', qualityTier: 'balanced', selectedQuality: 'base', takesCount: 2 })).toBe(6);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'edit', qualityTier: 'balanced', selectedQuality: 'base', takesCount: 3 })).toBe(6);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'remix', qualityTier: 'master', selectedQuality: 'sft', takesCount: 1 })).toBe(4);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'remix', qualityTier: 'master', selectedQuality: 'sft', takesCount: 2 })).toBe(8);
+    expect(resolveEditCredits({ options: mockEditingOptions, task: 'remix', qualityTier: 'master', selectedQuality: 'sft', takesCount: 4 })).toBe(8);
+
+    // Voice Swap is flat 3 CR regardless of stale qualityTier or takesCount
+    expect(
+      resolveEditCredits({
+        options: mockEditingOptions,
+        task: 'remix',
+        remixMode: 'voice',
+        qualityTier: 'master',
+        selectedQuality: 'sft',
+        takesCount: 2,
+      }),
+    ).toBe(3);
+
+    // Isolate 6-stem / drum_kit = 3 CR, dereverb / debleed = 2 CR (flat, zero retired pro-vocals)
+    expect(
+      resolveEditCredits({
+        options: mockEditingOptions,
+        task: 'extract',
+        parameters: { isolateMode: '6stem', separatorMode: '6stem' },
+        qualityTier: 'master',
+        takesCount: 2,
+      }),
+    ).toBe(3);
+    expect(
+      resolveEditCredits({
+        options: mockEditingOptions,
+        task: 'extract',
+        parameters: { isolateMode: '6stem', separatorMode: 'drum_kit' },
+        qualityTier: 'master',
+        takesCount: 2,
+      }),
+    ).toBe(3);
+    expect(
+      resolveEditCredits({
+        options: mockEditingOptions,
+        task: 'extract',
+        parameters: { isolateMode: '6stem', separatorMode: 'dereverb' },
+        qualityTier: 'master',
+        takesCount: 2,
+      }),
+    ).toBe(2);
+
+    // Separable full-song single-stem extract (Demucs stem, no sub-region) = flat 3 CR
+    expect(isSeparableExtract({ hasSubRegion: false, stemType: 'vocals' })).toBe(true);
+    expect(
+      resolveEditCredits({
+        options: mockEditingOptions,
+        task: 'extract',
+        parameters: { isolateMode: 'single' },
+        stemType: 'vocals',
+        hasSubRegion: false,
+        qualityTier: 'master',
+        takesCount: 2,
+      }),
+    ).toBe(3);
+
+    // Generative Path B extract (sub-region OR non-Demucs stem) bills balanced (3 CR) / master (4 CR) x takes
+    expect(isSeparableExtract({ hasSubRegion: true, stemType: 'vocals' })).toBe(false);
+    expect(isSeparableExtract({ hasSubRegion: false, stemType: 'guitar' })).toBe(false);
+    expect(
+      resolveEditCredits({
+        options: mockEditingOptions,
+        task: 'extract',
+        parameters: { isolateMode: 'single' },
+        stemType: 'guitar',
+        hasSubRegion: false,
+        qualityTier: 'fast',
+        takesCount: 1,
+      }),
+    ).toBe(3);
+    expect(
+      resolveEditCredits({
+        options: mockEditingOptions,
+        task: 'extract',
+        parameters: { isolateMode: 'single' },
+        stemType: 'vocals',
+        hasSubRegion: true,
+        qualityTier: 'master',
+        takesCount: 2,
+      }),
+    ).toBe(8);
+
+    // Strudel AI Composer quote reads strictly from /api/options
+    expect(resolveComposerCredits(mockEditingOptions)).toBe(5);
 
     const fetchSpy = vi.spyOn(api, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ error: 'Session budget exhausted' }), {

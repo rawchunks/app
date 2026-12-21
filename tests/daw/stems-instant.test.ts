@@ -510,4 +510,100 @@ describe('Instant /editor Stem Playback (B1, B2, B4)', () => {
       expect.objectContaining({ skipEnsureClips: true }),
     );
   });
+
+  it('B5: pre-init hydrated stems emit track.placement.add after uploadClipAsync and hot-switch via real Engine', async () => {
+    (globalThis as Record<string, unknown>).OfflineAudioContext = class {
+      constructor() {}
+    };
+    const masterUrl = 'https://pub-fe479ba21234567890abcdef12345678.r2.dev/songs/master-b5.wav';
+    const bassUrl = 'https://pub-fe479ba21234567890abcdef12345678.r2.dev/stems/bass-b5.flac';
+    const vocalsUrl = 'https://pub-fe479ba21234567890abcdef12345678.r2.dev/stems/vocals-b5.flac';
+    const masterBuf = makeAudioBuffer(48000, 4800, 2, 0.5);
+    const bassBuf = makeAudioBuffer(48000, 4800, 2, 0.4);
+    const vocalsBuf = makeAudioBuffer(48000, 4800, 2, 0.45);
+    setCachedDecodedAudioBuffer(masterUrl, masterBuf);
+    setCachedDecodedAudioBuffer(bassUrl, bassBuf);
+    setCachedDecodedAudioBuffer(vocalsUrl, vocalsBuf);
+
+    const masterTrack = makeStemTrack('master', 'Master', masterUrl, false);
+    const bassTrack = makeStemTrack('stem-bass', 'Bass', bassUrl, true);
+    const vocalsTrack = makeStemTrack('stem-vocals', 'Vocals', vocalsUrl, true);
+    const tracks = [masterTrack, bassTrack, vocalsTrack];
+
+    const posted: Array<Record<string, unknown>> = [];
+    const fakeWorkletNode = {
+      port: {
+        postMessage: (msg: Record<string, unknown>) => {
+          posted.push(msg);
+        },
+      },
+    };
+
+    const host = new DspHost();
+    // Simulate real browser AudioWorklet pre-init (!ready, workletNode present so hasWorklet === true)
+    (host as unknown as Record<string, unknown>).workletNode = fakeWorkletNode;
+    (host as unknown as Record<string, unknown>).ready = false;
+
+    const engine = new Engine(
+      false,
+      false,
+      {
+        getState: () => ({
+          tracks,
+          takes: [],
+          duration: 4,
+          bpm: 120,
+          originals: [],
+          sectionEdits: [],
+          selectedTrackId: 'master',
+        }),
+        setPlaying: () => {},
+        setAuditionId: () => {},
+        setSequencerStep: () => {},
+      },
+      host,
+    );
+
+    // 1. Pre-init hydration attaches clips before host.ready === true (leaves clipLoads/players loaded=true, 0 WASM placements)
+    engine.clips.attachClipPlayer('master', 'clip-master', masterBuf, 0, 0, 4);
+    engine.clips.attachClipPlayer('stem-bass', 'clip-stem-bass', bassBuf, 0, 0, 4);
+    engine.clips.attachClipPlayer('stem-vocals', 'clip-stem-vocals', vocalsBuf, 0, 0, 4);
+    expect(host.isClipUploaded('stem-bass:clip-stem-bass')).toBe(false);
+    expect(host.hasTrackPlacement('stem-bass', 'clip-stem-bass')).toBe(false);
+    expect(host.hasTrackPlacement('stem-vocals', 'clip-stem-vocals')).toBe(false);
+
+    // 2. Worklet becomes ready on first Play: audible master uploads synchronously, stems upload via uploadClipAsync
+    (host as unknown as Record<string, unknown>).ready = true;
+    engine.context.isInitialized = true;
+    host.setTransport('play', 0);
+    engine.clips.reuploadAllClipsToHost();
+    await engine.clips.startBackgroundStemPreload();
+
+    // Every stem MUST have both uploaded PCM and registered track.placement.add in WASM
+    expect(host.isClipUploaded('stem-bass:clip-stem-bass')).toBe(true);
+    expect(host.isClipUploaded('stem-vocals:clip-stem-vocals')).toBe(true);
+    expect(host.hasTrackPlacement('stem-bass', 'clip-stem-bass')).toBe(true);
+    expect(host.hasTrackPlacement('stem-vocals', 'clip-stem-vocals')).toBe(true);
+
+    const addedTrackIds = new Set<number>();
+    for (const msg of posted) {
+      const ops = msg.type === 'batch' && Array.isArray(msg.ops) ? msg.ops : [msg];
+      for (const op of ops) {
+        if (op && typeof op === 'object' && (op as { type?: string }).type === 'track.placement.add') {
+          addedTrackIds.add(Number((op as { trackId?: number }).trackId));
+        }
+      }
+    }
+    expect(addedTrackIds.has(host.getNumericTrackId('stem-bass'))).toBe(true);
+    expect(addedTrackIds.has(host.getNumericTrackId('stem-vocals'))).toBe(true);
+
+    // 3. Swapping between stems hot-switches cleanly without restarting transport, and real Engine wires flushDecodedClipToHost
+    const flushSpy = vi.spyOn(engine.clips, 'flushDecodedClipToHost');
+    const startTransportSpy = vi.spyOn(engine, 'startTransport');
+    await engine.auditionTrack('stem-bass');
+    await engine.auditionTrack('stem-vocals');
+    expect(flushSpy).toHaveBeenCalledWith('stem-bass', 'clip-stem-bass');
+    expect(flushSpy).toHaveBeenCalledWith('stem-vocals', 'clip-stem-vocals');
+    expect(startTransportSpy).not.toHaveBeenCalled();
+  });
 });

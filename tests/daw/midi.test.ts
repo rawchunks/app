@@ -4,6 +4,7 @@ import { dspHost } from '@/lib/daw/host';
 import {
   MidiHost,
   exportMidiFile,
+  midiNoteToDrumVoice,
   parseMidiFile,
 } from '@/lib/daw/midi';
 import type { MidiMapping } from '@/lib/daw/types';
@@ -130,6 +131,70 @@ describe('Web MIDI 1.0 / MPE / CC64 / Learn & Standard MIDI File (.mid)', () => 
       value: 8000,
     });
 
+    host.dispose();
+  });
+
+  it('maps primary and secondary GM drum notes identically to Rust Drums::midi_to_voice and prevents drum double-triggering', () => {
+    // Primary + secondary GM drum mappings matching packages/dsp/crates/core/src/devices/drums.rs
+    expect(midiNoteToDrumVoice(35)).toBe(15); // Acoustic Bass / Sub
+    expect(midiNoteToDrumVoice(36)).toBe(0);  // Kick
+    expect(midiNoteToDrumVoice(37)).toBe(5);  // Rim
+    expect(midiNoteToDrumVoice(38)).toBe(1);  // Acoustic Snare
+    expect(midiNoteToDrumVoice(40)).toBe(1);  // Electric Snare (secondary!)
+    expect(midiNoteToDrumVoice(39)).toBe(4);  // Clap
+    expect(midiNoteToDrumVoice(41)).toBe(6);  // Low Floor Tom
+    expect(midiNoteToDrumVoice(43)).toBe(6);  // High Floor Tom (secondary!)
+    expect(midiNoteToDrumVoice(42)).toBe(2);  // Closed Hi-Hat
+    expect(midiNoteToDrumVoice(44)).toBe(2);  // Pedal Hi-Hat (secondary!)
+    expect(midiNoteToDrumVoice(45)).toBe(7);  // Low Tom / Mid Tom
+    expect(midiNoteToDrumVoice(47)).toBe(7);  // Low-Mid Tom (secondary!)
+    expect(midiNoteToDrumVoice(46)).toBe(3);  // Open Hi-Hat
+    expect(midiNoteToDrumVoice(48)).toBe(8);  // Hi-Mid Tom
+    expect(midiNoteToDrumVoice(50)).toBe(8);  // High Tom (secondary!)
+    expect(midiNoteToDrumVoice(49)).toBe(10); // Crash
+    expect(midiNoteToDrumVoice(57)).toBe(10); // Crash 2
+    expect(midiNoteToDrumVoice(51)).toBe(9);  // Ride
+    expect(midiNoteToDrumVoice(56)).toBe(11); // Cowbell
+    expect(midiNoteToDrumVoice(62)).toBe(14); // Perc 1
+    expect(midiNoteToDrumVoice(63)).toBe(15); // Perc 2
+    expect(midiNoteToDrumVoice(70)).toBe(13); // Shaker
+    expect(midiNoteToDrumVoice(75)).toBe(12); // Clave
+
+    const host = new MidiHost();
+    const pushSpy = vi.spyOn(dspHost, 'pushNote');
+    let voiceMuted = false;
+    let voiceVolume = 0.5;
+    host.connectStore({
+      getSelectedTrackId: () => 'drums-1',
+      getTrackInstrumentKind: () => 'drums',
+      getDrumVoiceMix: (_tid, vIdx) => (vIdx === 1 ? { muted: voiceMuted, volume: voiceVolume } : { muted: false, volume: 1 }),
+    });
+
+    // 1. Drums UI closed -> routePacketToEngine triggers ONCE with voice volume scaling
+    host.ingestMidi1Bytes(new Uint8Array([0x99, 40, 100])); // Secondary snare -> voice 1, vol 0.5
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+    expect(pushSpy.mock.calls[0][1].kind).toBe('drums');
+    expect(pushSpy.mock.calls[0][1].velocity).toBeCloseTo((100 / 127) * 0.5, 2);
+
+    // 2. Muted drum voice -> skipped cleanly (0 triggers)
+    voiceMuted = true;
+    host.ingestMidi1Bytes(new Uint8Array([0x99, 40, 100]));
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Drums UI open (handlesDrums: true) -> engine route deferred to UI so zero double-trigger!
+    voiceMuted = false;
+    const received: number[] = [];
+    const unsub = host.onEvent(
+      (pkt) => {
+        if (pkt.kind === 'note_on' && pkt.note !== undefined) received.push(pkt.note);
+      },
+      { handlesDrums: true },
+    );
+    host.ingestMidi1Bytes(new Uint8Array([0x99, 36, 110]));
+    expect(pushSpy).toHaveBeenCalledTimes(1); // NOT pushed to dspHost a second time!
+    expect(received).toEqual([36]);
+
+    unsub();
     host.dispose();
   });
 });

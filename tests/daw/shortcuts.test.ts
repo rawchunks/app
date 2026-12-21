@@ -8,7 +8,11 @@ import {
 } from '@/lib/daw/clips';
 import { dawEngine, resolveClipOffset } from '@/lib/daw/engine';
 import { extractBipolarPeaksFromBuffer, readPeaks, seedResolvedPeaks } from '@/lib/audio/peaks';
-import { dispatchDawShortcut, type DawShortcutHandlers } from '@/lib/daw/shortcuts';
+import {
+  dispatchDawShortcut,
+  getDawShortcutGroups,
+  type DawShortcutHandlers,
+} from '@/lib/daw/shortcuts';
 import { useDawStore } from '@/lib/daw/store';
 import type { DAWClip, DAWTrack } from '@/lib/daw/types';
 
@@ -69,6 +73,7 @@ function createShortcutHandlers(overrides: Partial<DawShortcutHandlers> = {}): D
     onEditSection: vi.fn(),
     onClearSelection: vi.fn(),
     onToggleHelp: vi.fn(),
+    onTogglePalette: vi.fn(),
     hasSelection: () => true,
     hasClipboard: () => true,
     ...overrides,
@@ -510,5 +515,123 @@ describe('useDawStore clipboard, silence holes, and engine-synced undo/redo', ()
     } finally {
       unsub();
     }
+  });
+});
+
+describe('DAW ? modal shortcut groups, ⌘K dispatch, and modal stacking guards', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('includes ⌘K/Ctrl+K, Backspace, Shift+Enter, ⌘Enter, and INSTRUMENTS typing with <= 8 items per tab', () => {
+    const groups = getDawShortcutGroups();
+    expect(groups.length).toBe(4);
+    for (const group of groups) {
+      expect(group.items.length).toBeLessThanOrEqual(8);
+    }
+
+    const allItems = groups.flatMap((g) => g.items);
+    expect(allItems.some((item) => item.keys.endsWith('K') && item.label.toLowerCase().includes('command palette'))).toBe(true);
+    expect(allItems.some((item) => item.keys.includes('Backspace'))).toBe(true);
+    expect(allItems.some((item) => item.keys === 'Shift+Enter')).toBe(true);
+    expect(allItems.some((item) => item.keys.endsWith('Enter') && item.label.toLowerCase().includes('snapshot'))).toBe(true);
+
+    const instruments = groups.find((g) => g.title === 'INSTRUMENTS');
+    expect(instruments).toBeDefined();
+    expect(instruments!.items.some((item) => item.keys.includes('1–4') && item.keys.includes('Z–V'))).toBe(true);
+    expect(instruments!.items.some((item) => item.keys.includes("A–'"))).toBe(true);
+  });
+
+  it('dispatches Cmd/Ctrl+K cleanly, allows closing Palette from its search input, and blocks stacking over other modals', () => {
+    const h = createShortcutHandlers();
+
+    // 1. Open Palette with Cmd+K and Ctrl+K (and physical KeyK)
+    expect(dispatchDawShortcut(keyEvent('k', { metaKey: true, code: 'KeyK' }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('k', { ctrlKey: true, code: 'KeyK' }), h)).toBe(true);
+    expect(h.onTogglePalette).toHaveBeenCalledTimes(2);
+
+    // 2. Blocked inside [data-guide-navigation]
+    const guideNav = document.createElement('div');
+    guideNav.setAttribute('data-guide-navigation', 'true');
+    const guideBtn = document.createElement('button');
+    guideNav.appendChild(guideBtn);
+    document.body.appendChild(guideNav);
+    expect(dispatchDawShortcut(keyEvent('k', { metaKey: true, code: 'KeyK', target: guideBtn }), h)).toBe(false);
+    expect(h.onTogglePalette).toHaveBeenCalledTimes(2);
+    guideNav.remove();
+
+    // 3. Allowed to close Palette even when focus is inside Palette's search <input>
+    const paletteCard = document.createElement('div');
+    paletteCard.className = 'c1-palette-card';
+    paletteCard.setAttribute('role', 'dialog');
+    paletteCard.setAttribute('aria-label', 'Command Palette');
+    const paletteInput = document.createElement('input');
+    paletteInput.type = 'text';
+    paletteCard.appendChild(paletteInput);
+    document.body.appendChild(paletteCard);
+    expect(dispatchDawShortcut(keyEvent('k', { metaKey: true, code: 'KeyK', target: paletteInput }), h)).toBe(true);
+    expect(h.onTogglePalette).toHaveBeenCalledTimes(3);
+    paletteCard.remove();
+
+    // 4. Blocked over Commit / Export / Shortcuts modals (no modal stacking!)
+    const otherModal = document.createElement('div');
+    otherModal.className = 'modal-overlay';
+    const otherDialog = document.createElement('div');
+    otherDialog.setAttribute('role', 'dialog');
+    otherModal.appendChild(otherDialog);
+    document.body.appendChild(otherModal);
+    expect(dispatchDawShortcut(keyEvent('k', { metaKey: true, code: 'KeyK', target: otherDialog }), h)).toBe(false);
+    expect(h.onTogglePalette).toHaveBeenCalledTimes(3);
+  });
+
+  it('prevents ? and Cmd+/ from stacking over open modals while allowing them to close the Shortcuts modal itself', () => {
+    const h = createShortcutHandlers();
+
+    // Other modal open -> ? and Cmd+/ MUST NOT stack Shortcuts on top
+    const commitOverlay = document.createElement('div');
+    commitOverlay.className = 'modal-overlay';
+    const commitDialog = document.createElement('div');
+    commitDialog.setAttribute('role', 'dialog');
+    commitOverlay.appendChild(commitDialog);
+    document.body.appendChild(commitOverlay);
+
+    expect(dispatchDawShortcut(keyEvent('?', { target: commitDialog }), h)).toBe(false);
+    expect(dispatchDawShortcut(keyEvent('/', { metaKey: true, code: 'Slash', target: commitDialog }), h)).toBe(false);
+    expect(h.onToggleHelp).not.toHaveBeenCalled();
+    commitOverlay.remove();
+
+    // Shortcuts modal open -> ? and Cmd+/ close it cleanly
+    const shortcutsOverlay = document.createElement('div');
+    shortcutsOverlay.className = 'modal-overlay';
+    const shortcutsDialog = document.createElement('div');
+    shortcutsDialog.setAttribute('role', 'dialog');
+    const sheet = document.createElement('div');
+    sheet.className = 'editor-shortcuts-sheet';
+    shortcutsDialog.appendChild(sheet);
+    shortcutsOverlay.appendChild(shortcutsDialog);
+    document.body.appendChild(shortcutsOverlay);
+
+    expect(dispatchDawShortcut(keyEvent('?', { target: sheet }), h)).toBe(true);
+    expect(dispatchDawShortcut(keyEvent('/', { metaKey: true, code: 'Slash', target: sheet }), h)).toBe(true);
+    expect(h.onToggleHelp).toHaveBeenCalledTimes(2);
+  });
+
+  it('whitelists Sampler modal for Space playback via InstrumentModalTabs marker', () => {
+    const h = createShortcutHandlers();
+    const samplerOverlay = document.createElement('div');
+    samplerOverlay.className = 'modal-overlay';
+    const samplerDialog = document.createElement('div');
+    samplerDialog.setAttribute('role', 'dialog');
+    const tabs = document.createElement('div');
+    tabs.setAttribute('data-instrument-modal', 'sampler');
+    samplerDialog.appendChild(tabs);
+    samplerOverlay.appendChild(samplerDialog);
+    document.body.appendChild(samplerOverlay);
+
+    expect(dispatchDawShortcut(keyEvent(' ', { code: 'Space', target: samplerDialog }), h)).toBe(true);
+    expect(h.onTogglePlay).toHaveBeenCalledTimes(1);
+    // Unrelated modal-blocked shortcut still blocked
+    expect(dispatchDawShortcut(keyEvent('d', { metaKey: true, target: samplerDialog }), h)).toBe(false);
+    expect(h.onDelete).not.toHaveBeenCalled();
   });
 });

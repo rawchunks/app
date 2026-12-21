@@ -1778,19 +1778,28 @@ describe('Regression #16: Layer 2 (@rawchunks/dsp@0.4.1 Host, WCLAP, Match, Stru
     expect(multiParsed.events.length).toBe(6);
     expect(multiParsed.events.every((e) => e.reversed === true && e.speed === -1)).toBe(true);
 
-    // 5. buildStrudelEvents honors ev.reversed + Math.abs(ev.speed) pitch shift
-    const revBuilt = buildStrudelEvents('note("c3 e3 g3").speed(-2)', 120, 2);
-    expect(revBuilt.synthNotes.length).toBeGreaterThanOrEqual(3);
-    // Reversed order in cycle 0: G3 -> E3 -> C3, all shifted +12 st by Math.abs(-2)
-    expect(revBuilt.synthNotes.slice(0, 3).map((n) => n.midi)).toEqual([67, 64, 60]);
-    expect(revBuilt.synthNotes[0].reversed).toBe(true);
+    // 5. buildStrudelEvents keeps onset order for .speed(<0) (reversed audio), reverses order for .rev(), and combines both for .rev().speed(<0)
+    const speedNegBuilt = buildStrudelEvents('note("c3 e3 g3").speed(-2)', 120, 2);
+    expect(speedNegBuilt.synthNotes.length).toBeGreaterThanOrEqual(3);
+    // Original onset order C3 -> E3 -> G3, shifted +12 st by Math.abs(-2), with native reversed flag
+    expect(speedNegBuilt.synthNotes.slice(0, 3).map((n) => n.midi)).toEqual([60, 64, 67]);
+    expect(speedNegBuilt.synthNotes.slice(0, 3).every((n) => n.reversed === true)).toBe(true);
+
+    const revOnlyBuilt = buildStrudelEvents('note("c3 e3 g3").rev()', 120, 2);
+    expect(revOnlyBuilt.synthNotes.slice(0, 3).map((n) => n.midi)).toEqual([55, 52, 48]);
+    expect(revOnlyBuilt.synthNotes.slice(0, 3).every((n) => !n.reversed)).toBe(true);
+
+    const revAndSpeedBuilt = buildStrudelEvents('note("c3 e3 g3").rev().speed(-2)', 120, 2);
+    expect(revAndSpeedBuilt.synthNotes.slice(0, 3).map((n) => n.midi)).toEqual([67, 64, 60]);
+    expect(revAndSpeedBuilt.synthNotes.slice(0, 3).every((n) => n.reversed === true)).toBe(true);
 
     const revDrums = buildStrudelEvents('s("bd sd").speed(-2)', 120, 2);
-    expect(revDrums.drumHits.slice(0, 2).map((h) => h.voice)).toEqual(['sd', 'bd']);
+    expect(revDrums.drumHits.slice(0, 2).map((h) => h.voice)).toEqual(['bd', 'sd']);
     expect(revDrums.drumHits[0].tuneSemi).toBeCloseTo(12, 3);
     expect(revDrums.drumHits[0].reversed).toBe(true);
+    expect(revDrums.drumHits[0].durationSec).toBeGreaterThan(0);
 
-    // 6. triggerSampler({ reversed: true }) reverses PCM and mirrors [startSec, endSec]
+    // 6. triggerSampler({ reversed: true }) uploads forward PCM once (zero JS RAM doubling) and sets native zone.reversed
     const rampL = new Float32Array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
     const rampBuf = {
       sampleRate: 8000,
@@ -1799,9 +1808,9 @@ describe('Regression #16: Layer 2 (@rawchunks/dsp@0.4.1 Host, WCLAP, Match, Stru
       numberOfChannels: 2,
       getChannelData: () => rampL,
     } as unknown as AudioBuffer;
-    let uploadedRevBuf: AudioBuffer | null = null;
-    let uploadedRevKey = '';
-    let capturedZones: Array<{ startSec?: number; endSec?: number }> = [];
+    let uploadedBuf: AudioBuffer | null = null;
+    let uploadedKey = '';
+    let capturedZone: { startSample?: number; endSample?: number; reversed?: boolean } | null = null;
     const engineAny = dawEngine as unknown as {
       context: { resumeAudioContext: () => Promise<void> };
     };
@@ -1810,12 +1819,13 @@ describe('Regression #16: Layer 2 (@rawchunks/dsp@0.4.1 Host, WCLAP, Match, Stru
     const uploadSpy = vi
       .spyOn(dawEngine.host, 'uploadClip')
       .mockImplementation((key: string, _url: string, buf: AudioBuffer) => {
-        uploadedRevKey = key;
-        uploadedRevBuf = buf;
+        uploadedKey = key;
+        uploadedBuf = buf;
         return { clipId: 55, sampleRate: buf.sampleRate, frames: buf.length, durationSec: buf.duration };
       });
-    const zonesSpy = vi.spyOn(dawEngine.host, 'setSamplerZones').mockImplementation((_tid, zones) => {
-      capturedZones = zones;
+    const clearZonesSpy = vi.spyOn(dawEngine.host, 'clearSamplerZones').mockImplementation(() => {});
+    const zoneSpy = vi.spyOn(dawEngine.host, 'setSamplerZone').mockImplementation((_tid, _idx, zone) => {
+      capturedZone = zone;
     });
     const trigSpy = vi.spyOn(dawEngine.host, 'triggerSamplerNote').mockImplementation(() => {});
 
@@ -1825,16 +1835,18 @@ describe('Regression #16: Layer 2 (@rawchunks/dsp@0.4.1 Host, WCLAP, Match, Stru
       startSec: 0.000125,
       endSec: 0.00075,
     });
-    expect(uploadedRevKey).toBe('test-ramp:rev');
-    expect(uploadedRevBuf).not.toBeNull();
-    expect(uploadedRevBuf!.getChannelData(0)[0]).toBeCloseTo(0.8, 5);
-    expect(uploadedRevBuf!.getChannelData(0)[7]).toBeCloseTo(0.1, 5);
-    expect(capturedZones[0].startSec).toBeCloseTo(0.00025, 6);
-    expect(capturedZones[0].endSec).toBeCloseTo(0.000875, 6);
+    expect(uploadedKey).toBe('test-ramp');
+    expect(uploadedBuf).toBe(rampBuf);
+    expect(clearZonesSpy).toHaveBeenCalledTimes(1);
+    expect(capturedZone).not.toBeNull();
+    expect(capturedZone!.startSample).toBe(1);
+    expect(capturedZone!.endSample).toBe(6);
+    expect(capturedZone!.reversed).toBe(true);
     initSpy.mockRestore();
     resumeCtxSpy.mockRestore();
     uploadSpy.mockRestore();
-    zonesSpy.mockRestore();
+    clearZonesSpy.mockRestore();
+    zoneSpy.mockRestore();
     trigSpy.mockRestore();
   });
 

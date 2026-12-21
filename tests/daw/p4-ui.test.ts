@@ -500,7 +500,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
       buffer: mockBuf,
     });
     vi.spyOn(dawEngine, 'getClipAudioBuffer').mockReturnValue(mockBuf);
-    const zonesSpy = vi.spyOn(dspHost, 'setSamplerZones').mockImplementation(() => {});
+    const zonesSpy = vi.spyOn(dspHost, 'setSamplerZone').mockImplementation(() => {});
 
     const refreshed = useDawStore.getState().tracks.find((t) => t.id === sampleTrack.id)!;
     render(React.createElement(Sampler, { track: refreshed, inline: true }));

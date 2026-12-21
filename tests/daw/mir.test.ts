@@ -573,6 +573,206 @@ describe('Wave 2A — Orphaned DSP Capabilities & Real engine.wasm Execution Pro
     expect(wetMid).toBeGreaterThan(wetEarly * 1.5);
   });
 
+  it('proves real MIDI-driven offline bounce velocity layers AND multi-zone round-robin rr_index ordering in engine.wasm', async () => {
+    const sr = 48000;
+    const toneLow = makeHarmonicTone(220, 0.25, 0.5, sr);
+    const toneHigh = makeHarmonicTone(880, 0.25, 0.5, sr);
+    const urlLow = 'blob:mir-sampler-low-220';
+    const urlHigh = 'blob:mir-sampler-high-880';
+    setCachedDecodedAudioBuffer(urlLow, toneLow);
+    setCachedDecodedAudioBuffer(urlHigh, toneHigh);
+
+    const makeOfflineEngine = (tracks: DAWTrack[], duration: number): Engine => {
+      const state: SessionState = {
+        tracks,
+        takes: [],
+        duration,
+        bpm: 120,
+        timeSignature: [4, 4],
+        originals: [],
+        sectionEdits: [],
+        selectedTrackId: 'smp-midi',
+        auxReturns: createDefaultAuxReturns(),
+        auxBuses: {},
+        tempoMap: createDefaultTempoMap(120),
+        meterMap: createDefaultMeterMap([4, 4]),
+        markers: [],
+        vcaGroups: createDefaultVcaGroups(),
+        modMacros: createDefaultModMacros(),
+        modSources: createDefaultModSources(),
+        globalModRoutes: [],
+        automationLanes: [],
+        modRoutes: [],
+        dimSolo: false,
+        monoMaster: false,
+      };
+      return new Engine(true, false, {
+        getState: () => state,
+        setPlaying: () => {},
+        setAuditionId: () => {},
+        setSequencerStep: () => {},
+      });
+    };
+
+    const master: DAWTrack = {
+      id: 'master',
+      name: 'Master',
+      type: 'master',
+      color: 'var(--accent)',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      mixer: { volume: 1, pan: 0, muted: false, solo: false },
+      fx: structuredClone(DEFAULT_FX),
+      bus: { ...DEFAULT_BUS },
+      devices: [],
+      mounted: true,
+      clips: [],
+    };
+
+    const estimateFreqHz = (buf: Float32Array, start: number, end: number): number => {
+      let crossings = 0;
+      const hi = Math.min(end, buf.length);
+      for (let i = Math.max(1, start); i < hi; i++) {
+        if ((buf[i - 1] <= 0 && buf[i] > 0) || (buf[i - 1] >= 0 && buf[i] < 0)) {
+          crossings += 1;
+        }
+      }
+      const durSec = Math.max(1e-6, (hi - Math.max(1, start)) / sr);
+      return crossings / (2 * durSec);
+    };
+
+    // 1. Velocity layers: Note 1 at vel=0.25 (soft) triggers 220 Hz; Note 2 at vel=0.90 (hard) triggers 880 Hz
+    // At 120 BPM, 1 16th-step = 0.125s -> step 0 = 0.0s, step 4 = 0.5s
+    const velTrack: DAWTrack = {
+      id: 'smp-midi',
+      name: 'Vel Sampler',
+      type: 'sample',
+      instrumentKind: 'sampler',
+      color: 'var(--primary)',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      mixer: { volume: 1, pan: 0, muted: false, solo: false },
+      fx: structuredClone(DEFAULT_FX),
+      bus: { ...DEFAULT_BUS },
+      devices: [
+        {
+          id: 'dev-smp-vel',
+          kind: 'sampler',
+          name: 'Sampler',
+          enabled: true,
+          bypassed: false,
+          params: { ...DEFAULT_DEVICE_PARAMS.sampler, attack: 0.001, release: 0.02 },
+        },
+      ],
+      samplerZones: [
+        {
+          id: 'z-soft',
+          url: urlLow,
+          startSample: 0,
+          endSample: toneLow.length,
+          rootNote: 60,
+          lowKey: 60,
+          highKey: 60,
+          lowVel: 0,
+          highVel: 0.45,
+          gainDb: 0,
+          pan: 0,
+          loopMode: 'off',
+        },
+        {
+          id: 'z-hard',
+          url: urlHigh,
+          startSample: 0,
+          endSample: toneHigh.length,
+          rootNote: 60,
+          lowKey: 60,
+          highKey: 60,
+          lowVel: 0.55,
+          highVel: 1.0,
+          gainDb: 0,
+          pan: 0,
+          loopMode: 'off',
+        },
+      ],
+      pianoRollNotes: [
+        { id: 'n-soft', pitch: 'C4', startTime: 0, duration: 1.5, velocity: 0.25 },
+        { id: 'n-hard', pitch: 'C4', startTime: 4, duration: 1.5, velocity: 0.9 },
+      ],
+      mounted: true,
+      clips: [],
+    };
+
+    const velPcm = await makeOfflineEngine([master, velTrack], 1.0).renderPcm(['smp-midi'], 1.0, 0, {
+      sampleRate: sr,
+    });
+    const velWin1Hz = estimateFreqHz(velPcm.channels[0], Math.round(0.02 * sr), Math.round(0.16 * sr));
+    const velWin2Hz = estimateFreqHz(velPcm.channels[0], Math.round(0.52 * sr), Math.round(0.66 * sr));
+    expect(velWin1Hz).toBeGreaterThan(180);
+    expect(velWin1Hz).toBeLessThan(300);
+    expect(velWin2Hz).toBeGreaterThan(750);
+    expect(velWin2Hz).toBeLessThan(1050);
+
+    // 2. Round-Robin rr_index order: Zone 0 = 880 Hz (rrIndex=1), Zone 1 = 220 Hz (rrIndex=0)
+    // Hit 1 MUST play rrIndex=0 (220 Hz), Hit 2 MUST play rrIndex=1 (880 Hz)
+    const rrTrack: DAWTrack = {
+      ...velTrack,
+      id: 'smp-rr',
+      name: 'RR Sampler',
+      samplerZones: [
+        {
+          id: 'z-rr-step2',
+          url: urlHigh,
+          startSample: 0,
+          endSample: toneHigh.length,
+          rootNote: 60,
+          lowKey: 60,
+          highKey: 60,
+          lowVel: 0,
+          highVel: 1,
+          gainDb: 0,
+          pan: 0,
+          loopMode: 'off',
+          rrGroup: 1,
+          rrIndex: 1,
+        },
+        {
+          id: 'z-rr-step1',
+          url: urlLow,
+          startSample: 0,
+          endSample: toneLow.length,
+          rootNote: 60,
+          lowKey: 60,
+          highKey: 60,
+          lowVel: 0,
+          highVel: 1,
+          gainDb: 0,
+          pan: 0,
+          loopMode: 'off',
+          rrGroup: 1,
+          rrIndex: 0,
+        },
+      ],
+      pianoRollNotes: [
+        { id: 'n-rr-1', pitch: 'C4', startTime: 0, duration: 1.5, velocity: 0.85 },
+        { id: 'n-rr-2', pitch: 'C4', startTime: 4, duration: 1.5, velocity: 0.85 },
+      ],
+    };
+
+    const rrPcm = await makeOfflineEngine([master, rrTrack], 1.0).renderPcm(['smp-rr'], 1.0, 0, {
+      sampleRate: sr,
+    });
+    const rrHit1Hz = estimateFreqHz(rrPcm.channels[0], Math.round(0.02 * sr), Math.round(0.16 * sr));
+    const rrHit2Hz = estimateFreqHz(rrPcm.channels[0], Math.round(0.52 * sr), Math.round(0.66 * sr));
+    expect(rrHit1Hz).toBeGreaterThan(180);
+    expect(rrHit1Hz).toBeLessThan(300);
+    expect(rrHit2Hz).toBeGreaterThan(750);
+    expect(rrHit2Hz).toBeLessThan(1050);
+  });
+
   it('exposes real waveform oscilloscope samples via get_scope_offset on engine.wasm and DspHost', async () => {
     const wasmBytes = loadRealEngineWasm();
     const wasm = await instantiateEngine(wasmBytes);
@@ -735,7 +935,7 @@ describe('Atomic Slice 1.5 — MIR Honest EP, Dynamic Notes, Piecewise Tempo Map
     expect(bar4?.timeSec).toBeCloseTo(expectedS8 + 1.5, 6);
   });
 
-  it('reconciles DEFAULT_DEVICE_PARAMS.sampler with @rawchunks/dsp@0.4.0, keeps stereo dry, honors drum voice volume, and parses WCLAP names without regex', () => {
+  it('reconciles DEFAULT_DEVICE_PARAMS.sampler with Option A Rust defaults, keeps stereo dry, honors drum voice volume, and parses WCLAP names without regex', () => {
     expect(DEFAULT_DEVICE_PARAMS.sampler).toEqual({
       attack: 0.002,
       decay: 0.1,
@@ -745,10 +945,10 @@ describe('Atomic Slice 1.5 — MIR Honest EP, Dynamic Notes, Piecewise Tempo Map
       resonance: 0.707,
       gain: 1.0,
       playbackMode: 'repitch',
-      grainMs: 55,
-      density: 4,
-      jitter: 0.35,
-      detune: 0.12,
+      grainMs: 60,
+      density: 8,
+      jitter: 0.15,
+      detune: 5,
       spread: 0.35,
     });
 

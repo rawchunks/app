@@ -15,8 +15,8 @@ import { Keys } from '@/components/daw/toolbox/keys';
 import {
   MIDI_NOTE_OPTIONS,
   Sampler,
-  buildPingPongSliceBuffer,
-  buildSamplerZoneConfigs,
+  parseSfzZones,
+  syncSamplerZonesToHost,
 } from '@/components/daw/toolbox/sampler';
 import { SpatialStage } from '@/components/daw/toolbox/spatial';
 import { Toolbox } from '@/components/daw/toolbox/toolbox';
@@ -600,7 +600,7 @@ describe('Atomic Slice 1.5 — UI/Toolbox/Palette/Spatial/Browser/Sampler/Clip/M
     expect(loadedWclap?.params['0']).toBe(0.42);
   });
 
-  it('sampler.tsx unlocks full 0..127 MIDI key range, mounts strictly one sfzInputRef, and handles velocity-layered pingpong cleanly', async () => {
+  it('sampler.tsx unlocks full 0..127 MIDI key range, mounts strictly one sfzInputRef, pushes native pingpong/velocity/RR via clearSamplerZones + setSamplerZone without buffer duplication, and parses SFZ RR groups cleanly', async () => {
     expect(MIDI_NOTE_OPTIONS).toHaveLength(128);
     expect(MIDI_NOTE_OPTIONS[0]).toBe(0);
     expect(MIDI_NOTE_OPTIONS[127]).toBe(127);
@@ -611,30 +611,18 @@ describe('Atomic Slice 1.5 — UI/Toolbox/Palette/Spatial/Browser/Sampler/Clip/M
     });
     expect(container.querySelectorAll('input[aria-label="Import SFZ zone map"]')).toHaveLength(1);
 
-    const srcBuf = createStereoAudioBuffer(
-      new Float32Array([0.1, 0.4, 0.8, 1.0]),
-      new Float32Array([0.1, 0.4, 0.8, 1.0]),
-      48000,
-    );
-    const ppBuf = buildPingPongSliceBuffer(srcBuf, 0, 4);
-    expect(Array.from(ppBuf.getChannelData(0)).map((v) => Number(v.toFixed(1)))).toEqual([
-      0.1, 0.4, 0.8, 1.0, 0.8, 0.4,
-    ]);
+    const uploadSpy = vi.spyOn(dspHost, 'uploadClip');
+    const clearSpy = vi.spyOn(dspHost, 'clearSamplerZones').mockImplementation(() => {});
+    const setZoneSpy = vi.spyOn(dspHost, 'setSamplerZone').mockImplementation(() => {});
 
-    const uploadSpy = vi.spyOn(dspHost, 'uploadClip').mockReturnValue({
-      clipId: 77,
-      frames: ppBuf.length,
-      sampleRate: 48000,
-      duration: ppBuf.duration,
-    });
-    const plan = buildSamplerZoneConfigs(
+    syncSamplerZonesToHost(
       'smp-1',
       [
         {
           id: 'z-vel',
           name: 'Soft PP',
           startSample: 0,
-          endSample: 4,
+          endSample: 4096,
           rootNote: 60,
           lowKey: 0,
           highKey: 127,
@@ -644,12 +632,15 @@ describe('Atomic Slice 1.5 — UI/Toolbox/Palette/Spatial/Browser/Sampler/Clip/M
           pan: 0,
           loopMode: 'pingpong',
           playMode: 'pingpong',
+          reversed: true,
+          rrGroup: 2,
+          rrIndex: 1,
         },
         {
           id: 'z-full',
           name: 'Full PP',
           startSample: 0,
-          endSample: 4,
+          endSample: 4096,
           rootNote: 60,
           lowKey: 0,
           highKey: 127,
@@ -662,15 +653,44 @@ describe('Atomic Slice 1.5 — UI/Toolbox/Palette/Spatial/Browser/Sampler/Clip/M
         },
       ],
       10,
-      48000,
-      srcBuf,
+      'dev-smp-1',
     );
-    expect(uploadSpy).toHaveBeenCalledTimes(1);
-    expect(plan.configs[0].clipId).toBe(77);
-    expect(plan.configs[0].lowVel).toBe(0);
-    expect(plan.configs[0].highVel).toBe(0.5);
-    expect(plan.configs[0].loopMode).toBe(true);
-    expect(plan.fullVelPingPongIndices).toEqual([1]);
+    expect(uploadSpy).not.toHaveBeenCalled();
+    expect(clearSpy).toHaveBeenCalledWith('smp-1', 'dev-smp-1');
+    expect(setZoneSpy).toHaveBeenCalledTimes(2);
+    expect(setZoneSpy).toHaveBeenNthCalledWith(
+      1,
+      'smp-1',
+      0,
+      expect.objectContaining({
+        clipId: 10,
+        lowVel: 0,
+        highVel: 0.5,
+        loopMode: 'pingpong',
+        reversed: true,
+        rrGroup: 2,
+        rrIndex: 1,
+      }),
+      'dev-smp-1',
+    );
+
+    // SFZ RR parser: seq_length=1 disables RR; distinct key/vel regions get distinct rrGroups
+    const sfz = [
+      '<region> key=60 seq_length=1 seq_position=1 sample=single.wav',
+      '<region> key=62 seq_length=2 seq_position=1 sample=snare1.wav',
+      '<region> key=62 seq_length=2 seq_position=2 sample=snare2.wav',
+      '<region> key=64 seq_length=2 seq_position=1 sample=hat1.wav',
+      '<region> key=64 seq_length=2 seq_position=2 sample=hat2.wav',
+    ].join('\n');
+    const parsed = parseSfzZones(sfz, 48000);
+    expect(parsed).toHaveLength(5);
+    expect(parsed[0].rrGroup).toBeUndefined();
+    expect(parsed[1].rrGroup).toBe(1);
+    expect(parsed[1].rrIndex).toBe(0);
+    expect(parsed[2].rrGroup).toBe(1);
+    expect(parsed[2].rrIndex).toBe(1);
+    expect(parsed[3].rrGroup).toBe(2);
+    expect(parsed[4].rrGroup).toBe(2);
   });
 
   it('drums.tsx exposes per-voice volume and mute controls in pad inspector; keys.tsx exposes all 28 Synth params; matrix.tsx passes createNew: true; clip.tsx exposes all 7 Per-Clip FX params', async () => {

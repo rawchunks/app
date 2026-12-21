@@ -11,6 +11,7 @@ import { clearMemoryAudioCaches, setCachedDecodedAudioBuffer } from '@/lib/audio
 import { encodeFlacLossless, encodeMp3Real } from '@/lib/daw/encode';
 import { Engine, dawEngine, measureLoudness, normalizeBounceAudio } from '@/lib/daw/engine';
 import { cloneTrackForRender } from '@/lib/daw/engine/render';
+import { buildStrudelEvents } from '@/lib/daw/engine/synths';
 import { resolveAudibleTracks } from '@/lib/daw/engine/graph';
 import {
   COMP_MODE_MAP,
@@ -935,23 +936,171 @@ describe('Phase 0 Client DSP Contracts, Real WASM Bounce, BS.1770-4 & Store Life
       const midPeak = Math.max(...Array.from(fadedStats.left.subarray(20000, 24000)).map(Math.abs));
       expect(headPeak).toBeLessThan(midPeak * 0.25);
 
-      // Freeze pattern track -> produces valid audio buffer + extracted MIDI notes
+      // Canonical store-backed freezeTrack / unfreezeTrack -> lossless pre-fader & master-isolated freeze
       let blobSeq = 0;
       const createUrlSpy = vi
         .spyOn(URL, 'createObjectURL')
         .mockImplementation(() => `blob:test-bounce-${++blobSeq}`);
       const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      const renderPcmSpy = vi.spyOn(dawEngine, 'renderPcm').mockImplementation((ids, dur, start, opts) =>
+        engine.renderPcm(ids, dur, start, opts),
+      );
+      const applyClipSpy = vi.spyOn(dawEngine, 'applyAudioBufferToClip').mockImplementation(
+        async (_tid, clipId, buf) => ({
+          clipId,
+          url: `blob:test-bounce-${++blobSeq}`,
+          duration: buf.duration,
+          wavBlob: new Blob([new Uint8Array(64)], { type: 'audio/wav' }),
+        }),
+      );
+      const syncClipsSpy = vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+      const updateDevsSpy = vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
+      const scheduleSpy = vi.spyOn(dawEngine, 'scheduleTrack').mockImplementation(() => {});
       try {
-        const frozen = await engine.freezePatternTrack('trk-pat');
-        expect(frozen).not.toBeNull();
-        expect(frozen!.trackId).toBe('trk-pat');
-        expect(frozen!.buffer.length).toBeGreaterThan(48000);
-        expect(frozen!.midiNotes.length).toBeGreaterThanOrEqual(4);
-        expect(frozen!.duration).toBeGreaterThan(1.5);
+        useDawStore.setState({
+          tracks: [
+            {
+              id: 'master',
+              name: 'Master',
+              type: 'master',
+              color: '#ffffff',
+              volume: 1,
+              pan: 0,
+              muted: true, // Master muted MUST NOT silence frozen clip!
+              solo: false,
+              fx: structuredClone(DEFAULT_FX),
+              bus: { ...DEFAULT_BUS },
+              devices: [],
+              clips: [],
+            },
+            audioTrack,
+            {
+              ...patternTrack,
+              devices: [
+                { id: 'pat-eq', kind: 'eq', name: 'EQ', enabled: true, bypassed: false, params: {} },
+              ],
+            },
+          ],
+          duration: 4.0,
+          bpm: 120,
+          timeSignature: [4, 4],
+          auxReturns,
+        });
+
+        const froze = await useDawStore.getState().freezeTrack('trk-pat');
+        expect(froze).toBe(true);
+        const frozenTrack = useDawStore.getState().tracks.find((t) => t.id === 'trk-pat')!;
+        expect(frozenTrack.frozen).toBeDefined();
+        expect(frozenTrack.clips).toHaveLength(1);
+        expect(frozenTrack.clips[0].duration).toBeGreaterThan(1.5);
+        expect(frozenTrack.clips[0].buffer!.length).toBeGreaterThan(48000);
+        expect(frozenTrack.devices?.every((d) => d.bypassed)).toBe(true);
+
+        const unfroze = await useDawStore.getState().unfreezeTrack('trk-pat');
+        expect(unfroze).toBe(true);
+        const restoredTrack = useDawStore.getState().tracks.find((t) => t.id === 'trk-pat')!;
+        expect(restoredTrack.frozen).toBeUndefined();
+        expect(restoredTrack.clips).toHaveLength(0);
+        expect(restoredTrack.devices?.[0]?.bypassed).toBe(false);
+        expect(revokeUrlSpy).toHaveBeenCalled();
       } finally {
+        renderPcmSpy.mockRestore();
+        applyClipSpy.mockRestore();
+        syncClipsSpy.mockRestore();
+        updateDevsSpy.mockRestore();
+        scheduleSpy.mockRestore();
         createUrlSpy.mockRestore();
         revokeUrlSpy.mockRestore();
       }
+    } finally {
+      restoreFetch();
+      clearMemoryAudioCaches();
+    }
+  });
+
+  it('honors non-4/4 Strudel meter clock (3/4 & 6/8 = 1.5s/bar at 120 BPM) and true .speed(-1) reverse audio playback without mirroring onset timestamps', async () => {
+    // 1. Non-4/4 meter clock: 3/4 and 6/8 at 120 BPM => 1.5s per bar (NOT hardcoded 2.0s)
+    const waltz = buildStrudelEvents("s('bd sd hh')", 120, 3.0, { timeSignature: [3, 4] });
+    expect(waltz.drumHits.slice(0, 6).map((d) => Number((d.startSec ?? 0).toFixed(3)))).toEqual([0, 0.5, 1, 1.5, 2, 2.5]);
+
+    const compound68 = buildStrudelEvents("s('bd sd hh')", 120, 3.0, { timeSignature: [6, 8] });
+    expect(compound68.drumHits.slice(0, 6).map((d) => Number((d.startSec ?? 0).toFixed(3)))).toEqual([0, 0.5, 1, 1.5, 2, 2.5]);
+
+    // 2. .speed(-1) preserves forward onset timestamps AND flags reversed: true (never mirrors like .rev())
+    const revEvents = buildStrudelEvents("s('bd sd hh cp').speed(-1)", 120, 2.0, {
+      timeSignature: [4, 4],
+    });
+    expect(
+      revEvents.drumHits.slice(0, 4).map((d) => ({
+        voice: d.voice,
+        time: Number((d.startSec ?? 0).toFixed(2)),
+        reversed: d.reversed,
+      })),
+    ).toEqual([
+      { voice: 'bd', time: 0, reversed: true },
+      { voice: 'sd', time: 0.5, reversed: true },
+      { voice: 'hh', time: 1, reversed: true },
+      { voice: 'cp', time: 1.5, reversed: true },
+    ]);
+
+    // 3. Real engine.wasm offline bounce: forward snare decays (head > tail), .speed(-1) swells (tail > head)
+    const restoreFetch = installPublicDspFetch();
+    try {
+      const renderStrudel = async (code: string) => {
+        const track: DAWTrack = {
+          id: 'trk-rev-test',
+          name: 'Strudel',
+          type: 'strudel',
+          instrumentKind: 'pattern',
+          color: '#a855f7',
+          volume: 1,
+          pan: 0,
+          muted: false,
+          solo: false,
+          mixer: { volume: 1, pan: 0, muted: false, solo: false },
+          fx: structuredClone(DEFAULT_FX),
+          bus: { ...DEFAULT_BUS },
+          devices: [],
+          patternCode: code,
+          strudelCode: code,
+          clips: [],
+        };
+        const eng = new Engine(true, false, {
+          getState: () => ({
+            tracks: [track],
+            takes: [],
+            duration: 1.0,
+            bpm: 120,
+            timeSignature: [4, 4],
+            originals: [],
+            sectionEdits: [],
+            selectedTrackId: track.id,
+          }),
+          setPlaying: () => {},
+          setAuditionId: () => {},
+          setSequencerStep: () => {},
+        });
+        return eng.renderPcm([track.id], 0.5, 0, { sampleRate: 48000 });
+      };
+
+      const rmsRange = (arr: Float32Array, s0: number, s1: number) => {
+        let sum = 0;
+        const n = Math.max(1, s1 - s0);
+        for (let i = s0; i < s1 && i < arr.length; i++) sum += arr[i] * arr[i];
+        return Math.sqrt(sum / n);
+      };
+
+      const fwd = await renderStrudel("s('sd ~ ~ ~')");
+      const rev = await renderStrudel("s('sd ~ ~ ~').speed(-1)");
+      const fwdHead = rmsRange(fwd.channels[0], 0, 4800); // 0..100ms
+      const fwdTail = rmsRange(fwd.channels[0], 16800, 24000); // 350..500ms
+      const revHead = rmsRange(rev.channels[0], 0, 4800); // 0..100ms
+      const revTail = rmsRange(rev.channels[0], 16800, 24000); // 350..500ms
+
+      expect(fwdHead).toBeGreaterThan(0.05);
+      expect(fwdHead).toBeGreaterThan(fwdTail * 2);
+      expect(revTail).toBeGreaterThan(0.05);
+      expect(revTail).toBeGreaterThan(revHead * 2);
     } finally {
       restoreFetch();
       clearMemoryAudioCaches();

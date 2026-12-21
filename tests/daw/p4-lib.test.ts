@@ -150,8 +150,8 @@ function buildDeflatedZipArchive(
 }
 
 describe('Track 4.3-Lib — 1. Hardened WCLAP 1.2.11 Host & All 13 Live Studio Plugins', () => {
-  it('verifies all 13 shelf v0.4.0 .wclap binaries with BLAKE3, CLAP 1.2.11 capabilities, latencies, sidechain, HRIR & wclap-bridge compat', async () => {
-    expect(shelfData.version).toBe('0.4.0');
+  it('verifies all 13 shelf v0.4.1 .wclap binaries with BLAKE3, CLAP 1.2.11 capabilities, latencies, sidechain, HRIR & wclap-bridge compat', async () => {
+    expect(shelfData.version).toBe('0.4.1');
     expect(shelfData.plugins.length).toBe(13);
 
     const expectedSidechainIds = new Set([

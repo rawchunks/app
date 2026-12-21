@@ -41,7 +41,6 @@ import {
   buildIsolatePayload,
   buildPhase6GenerativeFields,
   encodeMidiGuideTrack,
-  estimateRequiredCredits,
   extractMidiOnsetsFromResult,
   fetchProvenanceDisclosure,
   hasSufficientCreditsForJob,
@@ -51,6 +50,7 @@ import {
   requestIamfExport,
   syncDrumMidiTrackFromOnsets,
 } from '@/components/daw/editor/jobs';
+import { resolveEditCredits } from '@/lib/daw/pricing';
 import { SessionContext, type SessionContextValue } from '@/contexts/session';
 import { dawEngine } from '@/lib/daw/engine';
 import { ERB_BANDS, ERB_TRACK_STRIDE, dspHost } from '@/lib/daw/host';
@@ -506,7 +506,7 @@ describe('Phase 6 Client — Deliverable 3: Hybrid Mix Copilot Stage 0/1/2 UI (D
     vi.restoreAllMocks();
   });
 
-  it('supports all 12 stock devices (+filter, +clipper), set_bus_routing, 32-band ERB telemetry, and priorTurns payload', () => {
+  it('supports stock devices (+filter, limiter), set_bus_routing, 32-band ERB telemetry, and priorTurns payload', () => {
     const filtered = filterAssistantDevices([
       { id: '1', kind: 'eq', name: 'EQ', enabled: true, params: {} },
       { id: '2', kind: 'filter', name: 'Filter', enabled: true, params: {} },
@@ -540,17 +540,17 @@ describe('Phase 6 Client — Deliverable 3: Hybrid Mix Copilot Stage 0/1/2 UI (D
     });
     expect(payload.branchId).toBe('mix-v2');
     expect(payload.priorTurns).toHaveLength(1);
-    expect(payload.activeDevices.map((d) => d.device)).toEqual(['filter', 'clipper']);
+    expect(payload.activeDevices.map((d) => d.device)).toEqual(['filter', 'limiter']);
     const vocTele = payload.meterSnapshot?.tracks?.find((t) => t.id === 'vocals');
-    expect(vocTele?.spectrum).toHaveLength(32);
+    expect(vocTele?.erb32).toHaveLength(32);
     expect(vocTele?.bands).toHaveLength(8);
 
-    // Compute state for +filter, +clipper, and set_bus_routing ops
+    // Compute state for +filter, +limiter, and set_bus_routing ops
     const ops: StagedOp[] = [
       {
         op: 'add_device',
         trackId: 'master',
-        device: 'clipper',
+        device: 'limiter',
         params: { clipKnee: 0.42, liftDb: 2.4, driveDb: 3.4, ceilingDb: -0.8 },
         label: 'Punch+Clip',
         summary: 'Lift +2.4 dB · Drive +3.4',
@@ -1065,9 +1065,9 @@ describe('Phase 6 Client — Deliverable 4: Phase 6 AI Ops, Drum Kit MIDI Mounti
         master: { credits: 4 },
       },
     } as any;
-    expect(estimateRequiredCredits(editingOpts, 'edit', { qualityTier: 'balanced', batchSize: 1 }, 'base')).toBe(3);
-    expect(estimateRequiredCredits(editingOpts, 'edit', { qualityTier: 'balanced', batchSize: 2 }, 'base')).toBe(6);
-    expect(estimateRequiredCredits(editingOpts, 'edit', { qualityTier: 'balanced', batchSize: 4 }, 'base')).toBe(6);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', parameters: { qualityTier: 'balanced', batchSize: 1 }, selectedQuality: 'base' })).toBe(3);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', parameters: { qualityTier: 'balanced', batchSize: 2 }, selectedQuality: 'base' })).toBe(6);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', parameters: { qualityTier: 'balanced', batchSize: 4 }, selectedQuality: 'base' })).toBe(6);
     expect(hasSufficientCreditsForJob('50000', 6)).toBe(false); // 5 CR < 6 CR
     expect(hasSufficientCreditsForJob('60000', 6)).toBe(true); // 6 CR >= 6 CR
 

@@ -235,7 +235,7 @@ describe('Zero-Redundancy 14 Stock + 13 .wclap + BLAKE3 HRIR Roster Proofs', () 
       assets: { hrir: { path: string; blake3: string } };
       plugins: Array<{ id: string; license: string }>;
     };
-    expect(shelfRaw.version).toBe('0.4.0');
+    expect(shelfRaw.version).toBe('0.4.1');
     expect(shelfRaw.plugins).toHaveLength(13);
     const ids = shelfRaw.plugins.map((p) => p.id).sort();
     expect(ids).toEqual([...EXPECTED_PLUGINS].sort());

@@ -22,15 +22,15 @@ import {
   buildIsolatePayload,
   buildPhase6GenerativeFields,
   encodeMidiGuideTrack,
-  estimateRequiredCredits,
 } from '@/components/daw/editor/jobs';
+import { resolveEditCredits } from '@/lib/daw/pricing';
 import * as editingApi from '@/lib/api/editing';
 import type { EditSubmissionPayload } from '@/lib/api/editing';
 import { sanitizeUiError } from '@/lib/api/errors';
 import * as dawClient from '@/lib/daw/client';
 import { assistantClient, runCompanionTurn } from '@/lib/daw/client';
 import { requestAssistantAudit } from '@/components/daw/deck/assistant';
-import { Deck, resolveDynamicEditCredits } from '@/components/daw/deck/deck';
+import { Deck } from '@/components/daw/deck/deck';
 import { resolveDeckLists } from '@/components/daw/deck/params';
 import {
   exportDawProjectBytes,
@@ -346,7 +346,7 @@ describe('Atomic Slice 1.2a — Contracts, Storage, Render, AI & Theme Verificat
     const sub: EditSubmissionPayload = {
       songId: 'song-1',
       mimoPasses: 3,
-      separatorMode: 'pro-vocals',
+      separatorMode: '6stem',
       sourceRepaintLatents: 'https://cdn.example.com/versions/latents.pt',
       midiEvents: [{ pitch: 60, startSec: 0, endSec: 0.5, velocity: 100 }],
       sections: [{ label: 'Chorus', startBar: 8, endBar: 16 }],
@@ -465,13 +465,19 @@ describe('Atomic Slice 1.2a — Contracts, Storage, Render, AI & Theme Verificat
       ],
       tasks: [
         { id: 'edit', label: 'Edit', credits: 2, modes: ['base', 'sft', 'turbo'], description: 'Edit section' },
-        { id: 'extract', label: 'Extract', credits: 3, modes: ['base'], description: 'Extract stems' },
+        { id: 'extract', label: 'Extract', credits: 2, modes: ['base', 'sft'], description: 'Extract stems' },
       ],
       tiers: {
         fast: { model: 'turbo', steps: 8, credits: 2 },
         balanced: { model: 'base', steps: 40, credits: 3 },
         master: { model: 'sft', steps: 50, credits: 4 },
       },
+      separatorModes: [
+        { id: '6stem' as const, label: '6-Stem', desc: 'Full 6-stem split', credits: 3 },
+        { id: 'drum_kit' as const, label: '5-Piece Kit', desc: 'Drum kit separation', credits: 3 },
+        { id: 'dereverb' as const, label: 'De-Reverb', desc: 'Dry room removal', credits: 2 },
+        { id: 'debleed' as const, label: 'De-Bleed', desc: 'Mic spill removal', credits: 2 },
+      ],
       qualityTiers: [
         { id: 'fast' as const, label: 'Fast', desc: 'Rapid iteration pass' },
         { id: 'balanced' as const, label: 'Balanced', desc: 'Balanced expressive fidelity' },
@@ -485,20 +491,20 @@ describe('Atomic Slice 1.2a — Contracts, Storage, Render, AI & Theme Verificat
     };
     const deckLists = resolveDeckLists(editingOpts);
     expect(deckLists.takeCounts).toEqual([1, 2]);
-    expect(resolveDynamicEditCredits(editingOpts, 'edit', 'fast', 'turbo', 1)).toBe(2);
-    expect(resolveDynamicEditCredits(editingOpts, 'edit', 'fast', 'turbo', 2)).toBe(4);
-    expect(resolveDynamicEditCredits(editingOpts, 'edit', 'fast', 'turbo', 4)).toBe(4);
-    expect(resolveDynamicEditCredits(editingOpts, 'edit', 'balanced', 'base', 1)).toBe(3);
-    expect(resolveDynamicEditCredits(editingOpts, 'edit', 'balanced', 'base', 2)).toBe(6);
-    expect(resolveDynamicEditCredits(editingOpts, 'edit', 'master', 'sft', 1)).toBe(4);
-    expect(resolveDynamicEditCredits(editingOpts, 'edit', 'master', 'sft', 2)).toBe(8);
-    expect(resolveDynamicEditCredits(editingOpts, 'extract', 'balanced', 'base', 2, 'pro-vocals')).toBe(2);
-    expect(resolveDynamicEditCredits(editingOpts, 'extract', 'balanced', 'base', 2, '6stem')).toBe(3);
-    expect(resolveDynamicEditCredits(editingOpts, 'extract', 'balanced', 'base', 2, 'drum_kit')).toBe(3);
-    expect(estimateRequiredCredits(editingOpts, 'edit', { qualityTier: 'balanced', batchSize: 2 }, 'base')).toBe(6);
-    expect(estimateRequiredCredits(editingOpts, 'edit', { qualityTier: 'balanced', batchSize: 4 }, 'base')).toBe(6);
-    expect(estimateRequiredCredits(editingOpts, 'extract', { separatorMode: 'standard' }, 'base')).toBe(2);
-    expect(estimateRequiredCredits(editingOpts, 'extract', { separatorMode: '6stem' }, 'base')).toBe(3);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', qualityTier: 'fast', selectedQuality: 'turbo', takesCount: 1 })).toBe(2);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', qualityTier: 'fast', selectedQuality: 'turbo', takesCount: 2 })).toBe(4);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', qualityTier: 'fast', selectedQuality: 'turbo', takesCount: 4 })).toBe(4);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', qualityTier: 'balanced', selectedQuality: 'base', takesCount: 1 })).toBe(3);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', qualityTier: 'balanced', selectedQuality: 'base', takesCount: 2 })).toBe(6);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', qualityTier: 'master', selectedQuality: 'sft', takesCount: 1 })).toBe(4);
+    expect(resolveEditCredits({ options: editingOpts, task: 'edit', qualityTier: 'master', selectedQuality: 'sft', takesCount: 2 })).toBe(8);
+    expect(resolveEditCredits({ options: editingOpts, task: 'extract', stemType: 'vocals', parameters: { isolateMode: 'single' }, takesCount: 2 })).toBe(2);
+    expect(resolveEditCredits({ options: editingOpts, task: 'extract', parameters: { isolateMode: '6stem', separatorMode: '6stem' }, takesCount: 2 })).toBe(3);
+    expect(resolveEditCredits({ options: editingOpts, task: 'extract', parameters: { isolateMode: '6stem', separatorMode: 'drum_kit' }, takesCount: 2 })).toBe(3);
+    expect(resolveEditCredits({ options: editingOpts, task: 'extract', parameters: { isolateMode: '6stem', separatorMode: 'dereverb' }, takesCount: 2 })).toBe(2);
+    expect(resolveEditCredits({ options: editingOpts, task: 'extract', parameters: { isolateMode: '6stem', separatorMode: 'debleed' }, takesCount: 2 })).toBe(2);
+    expect(resolveEditCredits({ options: editingOpts, task: 'extract', stemType: 'brass', parameters: { isolateMode: 'single', qualityTier: 'balanced', batchSize: 2 } })).toBe(6);
+    expect(resolveEditCredits({ options: editingOpts, task: 'extract', stemType: 'brass', parameters: { isolateMode: 'single', qualityTier: 'master', batchSize: 1 } })).toBe(4);
 
     // Render <Deck /> and verify DOM exposes ONLY 1× and 2× (never 3×/4×), Balanced default, and 3 CR submit badge
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
