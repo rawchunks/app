@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Shortcuts } from '@/components/ui/shortcuts';
+import { useOptions } from '@/hooks/use-options';
 import { useMedia } from '@/hooks/use-viewport';
 import type { Song } from '@/lib/schema';
 import type { EditKind, Master } from '@/lib/video/types';
@@ -25,6 +26,12 @@ import { AssetModal } from '@/components/video/modals/asset';
 import { CinemaModal } from '@/components/video/modals/cinema';
 import { ConceptsModal } from '@/components/video/modals/concepts';
 import { DetailModal, DiscardDialog, PromptModal, SketchModal, UpscaleModal } from '@/components/video/modals/dialogs';
+import {
+  findStyleMeta,
+  MAX_CONCEPT_STYLES,
+  StylesModal,
+  summarizeStyleSelection,
+} from '@/components/video/modals/styles';
 import { usePipeline } from '@/components/video/pipeline';
 import { usePlayback } from '@/components/video/playback';
 import { Player } from '@/components/video/player';
@@ -61,6 +68,9 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const [assetDraft, setAssetDraft] = useState<AssetDraft | null>(null);
 
   const [conceptsModalOpen, setConceptsModalOpen] = useState(false);
+  const [stylesModalOpen, setStylesModalOpen] = useState(false);
+  const [stylesModalMode, setStylesModalMode] = useState<'multi' | 'single-concept' | 'storyboard'>('multi');
+  const [singleConceptStyle, setSingleConceptStyle] = useState<string>('auto');
   const [selectedConceptId, setSelectedConceptId] = useState<string | null>(null);
   const [conceptFollowUp, setConceptFollowUp] = useState('');
   const [conceptEditScope, setConceptEditScope] = useState<'single' | 'all'>('single');
@@ -184,6 +194,12 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
     setFrameEditInput('');
   }, [play.selectedShotId]);
 
+  // Sync single-concept style draft with currently selected concept card
+  useEffect(() => {
+    const active = pipe.conceptOptions.find((c) => c.id === selectedConceptId) ?? pipe.conceptOptions[0];
+    setSingleConceptStyle(active?.style && active.style !== 'auto' ? active.style : 'auto');
+  }, [selectedConceptId, pipe.conceptOptions]);
+
   // Keep retake bounds aligned to selected shot duration
   useEffect(() => {
     const shot = play.selectedShot;
@@ -274,7 +290,56 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
   const handleRenderBatch = () =>
     void pipe.renderShots({ onlyUnrendered: pipe.readyCount > 0 && pipe.remainingRenderCount > 0 });
 
+  const { data: optionsData } = useOptions();
+  const styleCategories = optionsData?.video?.styles;
   const quality = pipe.wip?.quality ?? '720p';
+  const boardStyles = Array.isArray(pipe.wip?.styles)
+    ? pipe.wip.styles.filter((s) => Boolean(s) && s !== 'auto').slice(0, MAX_CONCEPT_STYLES)
+    : pipe.wip?.style && pipe.wip.style !== 'auto'
+      ? [pipe.wip.style]
+      : [];
+  const storyboardStyle = pipe.wip?.style && pipe.wip.style !== 'auto' ? [pipe.wip.style] : [];
+  const directorStyles = pipe.hasPlan ? storyboardStyle : boardStyles;
+  const directorStyleSummary = summarizeStyleSelection(
+    styleCategories,
+    directorStyles,
+    pipe.hasPlan ? 1 : MAX_CONCEPT_STYLES,
+  );
+  const conceptsActiveStyles =
+    conceptEditScope === 'single'
+      ? singleConceptStyle !== 'auto'
+        ? [singleConceptStyle]
+        : []
+      : boardStyles;
+  const conceptsStyleSummary = summarizeStyleSelection(
+    styleCategories,
+    conceptsActiveStyles,
+    conceptEditScope === 'single' ? 1 : MAX_CONCEPT_STYLES,
+  );
+  const resolveStyleLabel = useCallback(
+    (styleId?: string) => findStyleMeta(styleCategories, styleId).label,
+    [styleCategories],
+  );
+  const openStylesFor = useCallback((mode: 'multi' | 'single-concept' | 'storyboard') => {
+    setStylesModalMode(mode);
+    setStylesModalOpen(true);
+  }, []);
+  const modalMaxSelect = stylesModalMode === 'multi' ? MAX_CONCEPT_STYLES : 1;
+  const modalStyleValues =
+    stylesModalMode === 'single-concept'
+      ? singleConceptStyle !== 'auto'
+        ? [singleConceptStyle]
+        : []
+      : stylesModalMode === 'storyboard'
+        ? storyboardStyle
+        : boardStyles;
+  const handleStylesModalChange = (nextStyles: string[]) => {
+    if (stylesModalMode === 'single-concept') {
+      setSingleConceptStyle(nextStyles[0] ?? 'auto');
+      return;
+    }
+    void pipe.changeStyles(nextStyles);
+  };
   const hasOverflowActions = pipe.hasPlan || Boolean(pipe.downloadableUrl) || isCompactViewport;
   const selectedEdlCut = play.selectedShot ? pipe.edlCutByShotId.get(play.selectedShot.id) ?? null : null;
 
@@ -521,8 +586,14 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
                   selectedSection={play.selectedSection}
                   selectedShot={play.selectedShot}
                   chatInput={chatInput}
+                  styleCount={directorStyleSummary.count}
+                  styleLabel={directorStyleSummary.label}
+                  styleFullLabel={directorStyleSummary.fullLabel}
+                  styleDescription={directorStyleSummary.description}
                   onChatInputChange={setChatInput}
                   onScopeChange={setScope}
+                  onOpenStyles={() => openStylesFor(pipe.hasPlan ? 'storyboard' : 'multi')}
+                  onResetStyle={() => void pipe.changeStyles([])}
                   onSubmitPlan={(raw) => handlePlanSubmit(raw)}
                   onStopPipeline={() => void pipe.stopPipeline()}
                   onCancelOp={(op) => void pipe.cancelOp(op)}
@@ -691,12 +762,27 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         onFollowUpChange={setConceptFollowUp}
         editScope={conceptEditScope}
         onEditScopeChange={setConceptEditScope}
+        styleCount={conceptsStyleSummary.count}
+        styleLabel={conceptsStyleSummary.label}
+        styleFullLabel={conceptsStyleSummary.fullLabel}
+        styleDescription={conceptsStyleSummary.description}
+        resolveStyleLabel={resolveStyleLabel}
+        onOpenStyles={() => openStylesFor(conceptEditScope === 'single' ? 'single-concept' : 'multi')}
+        onResetStyle={() => {
+          if (conceptEditScope === 'single') setSingleConceptStyle('auto');
+          else void pipe.changeStyles([]);
+        }}
         isConcepting={pipe.isConcepting}
         busyApproving={pipe.busyApprovingConcept}
         onIterate={(targetScope) => {
           const text = conceptFollowUp;
           setConceptFollowUp('');
-          void pipe.iterateConcepts(targetScope, text, selectedConceptId);
+          void pipe.iterateConcepts(
+            targetScope,
+            text,
+            selectedConceptId,
+            targetScope === 'single' ? singleConceptStyle : undefined,
+          );
         }}
         onApprove={(conceptId) => void pipe.approveAndBuildStoryboard(conceptId)}
       />
@@ -768,6 +854,14 @@ export const Video: React.FC<Props> = ({ song: initialSong, onBack, onSongUpdate
         isOpen={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}
         groups={VIDEO_SHORTCUT_GROUPS}
+      />
+
+      <StylesModal
+        isOpen={stylesModalOpen}
+        onClose={() => setStylesModalOpen(false)}
+        values={modalStyleValues}
+        maxSelect={modalMaxSelect}
+        onChange={handleStylesModalChange}
       />
     </div>
   );
