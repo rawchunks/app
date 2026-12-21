@@ -2,7 +2,6 @@ import React from 'react';
 import { Report } from '@/components/songs/check';
 import { GenresModal } from '@/components/songs/genres';
 import { Languages } from '@/components/songs/languages';
-import { PublishModal } from '@/components/songs/publish';
 import { StudioCollectionModals } from '@/components/studio/collection';
 import { StudioControl } from '@/components/studio/control';
 import { StudioFeed } from '@/components/studio/feed';
@@ -14,7 +13,6 @@ import { StudioVibe } from '@/components/studio/vibe';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { useStudio } from '@/hooks/use-studio';
-import { address as formatAddress } from '@/lib/format';
 import type { Song } from '@/lib/schema';
 
 export interface Props {
@@ -32,10 +30,6 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
     dispatch,
     feedState,
     generation,
-    readAddress,
-    albums,
-    togglePublic,
-    publicPending,
     canSubmitGeneration,
     canSubmitVibe,
     generateCostLabel,
@@ -205,28 +199,6 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           />
         )}
       </Modal>
-
-      <PublishModal
-        isOpen={Boolean(state.publishConfirmSong)}
-        onClose={() => patch({ publishConfirmSong: null })}
-        song={state.publishConfirmSong}
-        activeAddress={readAddress}
-        formattedAddress={readAddress ? formatAddress(readAddress) : undefined}
-        albums={albums}
-        onConfirm={async (song: Song) => {
-          const updated = await togglePublic(song);
-          return Boolean(updated && updated.public);
-        }}
-        onEditSection={
-          onEditSong
-            ? (target, range) => {
-                patch({ publishConfirmSong: null });
-                onEditSong(target, range);
-              }
-            : undefined
-        }
-        pending={Boolean(publicPending)}
-      />
 
       <Report
         isOpen={Boolean(state.checkReportSong)}
