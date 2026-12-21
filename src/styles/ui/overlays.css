@@ -610,11 +610,15 @@
   }
 
   .deck-ops-grid > .daw-tooltip-wrapper,
-  .deck-seg-group.is-stretch > .daw-tooltip-wrapper {
+  .deck-seg-group.is-stretch > .daw-tooltip-wrapper,
+  .deck-seg-group.is-stretch > * {
     display: flex;
     flex: 1 1 0;
-    width: 100%;
     min-width: 0;
+  }
+
+  .deck-ops-grid > .daw-tooltip-wrapper {
+    width: 100%;
   }
 
   .deck-ops-grid > .daw-tooltip-wrapper > *,

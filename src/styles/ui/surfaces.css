@@ -114,4 +114,253 @@
   .market-stage-peek-cue:hover {
     color: var(--primary);
   }
+
+  /* ==========================================================================
+     GLOBAL IMPLICIT PAGINATION (.snap-pages, .snap-track, .snap-page, .snap-pad)
+     Desktop (>768px): Vertical snap-scrolling · Mobile (<=768px): Horizontal snap
+     ========================================================================== */
+  .snap-pages {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .snap-pages.is-intrinsic {
+    flex: 0 1 auto;
+  }
+
+  .snap-track {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scroll-snap-type: y mandatory;
+    overscroll-behavior-y: contain;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    position: relative;
+    outline: none;
+  }
+
+  .snap-pages.is-intrinsic .snap-track {
+    flex: 0 1 auto;
+    height: var(--snap-page-h, auto);
+  }
+
+  .snap-track::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .snap-track {
+      scroll-behavior: smooth;
+    }
+  }
+
+  .snap-page {
+    flex: 0 0 100%;
+    width: 100%;
+    min-width: 0;
+    height: 100%;
+    min-height: 100%;
+    max-height: 100%;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+    box-sizing: border-box;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .snap-page-body {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .snap-pages.is-intrinsic .snap-page {
+    height: var(--snap-page-h, auto);
+    min-height: var(--snap-page-h, 0);
+    max-height: var(--snap-page-h, none);
+  }
+
+  .snap-pages.is-intrinsic .snap-page-body {
+    flex: 0 0 auto;
+    height: auto;
+    min-height: 0;
+  }
+
+  .snap-track[data-snap-axis="horizontal"] {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x mandatory;
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
+    touch-action: pan-x pan-y;
+  }
+
+  .snap-track[data-snap-axis="horizontal"] > .snap-page {
+    flex: 0 0 100%;
+    width: 100%;
+    min-width: 100%;
+    max-width: 100%;
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+  }
+
+  .snap-pages.is-intrinsic .snap-track[data-snap-axis="horizontal"] {
+    height: auto;
+  }
+
+  .snap-pages.is-intrinsic .snap-track[data-snap-axis="horizontal"] > .snap-page {
+    height: auto;
+    min-height: 0;
+    max-height: none;
+  }
+
+  /* Short lighter bottom Pagination Pad */
+  .snap-pad {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    height: var(--pad-h);
+    min-height: var(--pad-h);
+    padding: 0 8px;
+    background: var(--pad-bg);
+    border-top: 1px solid var(--border);
+    box-sizing: border-box;
+    flex-shrink: 0;
+    position: relative;
+    user-select: none;
+    transition: background-color 0.15s ease;
+  }
+
+  .snap-pad:hover {
+    background: var(--pad-bg-hover);
+  }
+
+  .snap-pad-step {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    background: transparent;
+    border: none;
+    border-radius: 2px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    touch-action: manipulation;
+    transition: color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .snap-pad-step:hover:not(:disabled) {
+    color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 10%, transparent);
+  }
+
+  .snap-pad-step:disabled {
+    opacity: 0.28;
+    cursor: default;
+  }
+
+  .snap-pad-dots {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .snap-pad-dot {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 22px;
+    padding: 0 3px;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .snap-pad-dot::before {
+    content: "";
+    display: block;
+    width: 12px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--pad-dot);
+    transition: width 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
+  }
+
+  .snap-pad-dot:hover::before {
+    background: var(--pad-dot-hover);
+  }
+
+  .snap-pad-dot[aria-current="true"]::before {
+    width: 24px;
+    background: var(--pad-dot-active);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--primary) 45%, transparent);
+  }
+
+  .snap-pad-count {
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+    margin-left: 4px;
+  }
+
+  .snap-pad-slot {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  @media (max-width: 768px) {
+    .snap-pad {
+      height: 28px;
+      min-height: 28px;
+      gap: 4px;
+      padding: 0 6px;
+    }
+
+    .snap-pad-dot {
+      min-width: 24px;
+      height: 24px;
+    }
+  }
 }

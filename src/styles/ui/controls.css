@@ -469,10 +469,16 @@
   }
 
   .cyber-checkbox[aria-checked="true"],
+  .cyber-checkbox[aria-checked="mixed"],
   .cyber-checkbox:checked {
     border-color: var(--primary);
     background-color: rgba(0, 255, 65, 0.2);
     box-shadow: 0 0 6px rgba(0, 255, 65, 0.25);
+  }
+
+  .cyber-checkbox:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
   }
 
   .cyber-checkbox:checked::after {
