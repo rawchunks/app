@@ -345,4 +345,11 @@ describe('Dashboard lazy bundle isolation', () => {
     expect(genresSource).not.toContain('GenreBadges');
     expect(genresSource).toContain('export function GenreBreakdown');
   });
+
+  it('uses dashboard/theme.ts strictly for AG Charts without AG Grid imports', () => {
+    expect(fs.existsSync(path.join(rootDir, 'components/dashboard/grid.ts'))).toBe(false);
+    const themeSource = fs.readFileSync(path.join(rootDir, 'components/dashboard/theme.ts'), 'utf8');
+    expect(themeSource).not.toContain('ag-grid');
+    expect(themeSource).toContain('ag-charts-community');
+  });
 });
