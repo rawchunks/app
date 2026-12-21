@@ -13,6 +13,7 @@ import {
   editorId,
   editorPath,
   marketCreator,
+  marketPath,
   marketSong,
   navigateToCreator,
   normalizeSlugKey,
@@ -113,7 +114,13 @@ export const App: React.FC = () => {
 
   const lastNonSongRouteRef = useRef<Route>(route === 'song' ? 'market' : route);
   const lastNonWorkstationRouteRef = useRef<Route>(
-    route === 'editor' || route === 'video' || route === 'song' ? 'profile' : route,
+    route === 'editor' || route === 'video' ? 'profile' : route,
+  );
+  const lastWorkstationSongRef = useRef<{ creator: string; slug: string; songId?: string } | null>(
+    route === 'song' ? viewSong : null,
+  );
+  const lastWorkstationPathRef = useRef<string | null>(
+    route === 'market' ? window.location.pathname : null,
   );
   const appHistoryDepthRef = useRef<number>(readHistoryDepth());
 
@@ -182,11 +189,14 @@ export const App: React.FC = () => {
       teardownDawEngine();
     }
     prevRouteRef.current = route;
-    if (route !== 'song') {
+    if (route !== 'song' && route !== 'editor' && route !== 'video') {
       lastNonSongRouteRef.current = route;
     }
-    if (route !== 'editor' && route !== 'video' && route !== 'song') {
+    if (route !== 'editor' && route !== 'video') {
       lastNonWorkstationRouteRef.current = route;
+      if (route === 'market') {
+        lastWorkstationPathRef.current = window.location.pathname;
+      }
     }
     if (route === 'editor' || route === 'video') {
       void store.setPlaying(false);
@@ -228,6 +238,9 @@ export const App: React.FC = () => {
   routeRef.current = route;
   const viewSongRef = useRef(viewSong);
   viewSongRef.current = viewSong;
+  if (route === 'song' && viewSong) {
+    lastWorkstationSongRef.current = viewSong;
+  }
   const lastSyncedSongIdRef = useRef<string | null>(store.getState().activeSong?.id ?? null);
   const viewTransitionActiveRef = useRef(false);
 
@@ -335,21 +348,66 @@ export const App: React.FC = () => {
   };
 
   const handleEditSong = (song: Song, initialSelection?: { start: number; end: number }) => {
+    if (routeRef.current === 'market') {
+      lastWorkstationPathRef.current = window.location.pathname;
+    } else if (routeRef.current === 'song' && viewSongRef.current) {
+      lastWorkstationSongRef.current = viewSongRef.current;
+    }
     editor.open(song, initialSelection);
     navigate('editor', song.id);
   };
 
   const handleDirectVideo = (song: Song) => {
+    if (routeRef.current === 'market') {
+      lastWorkstationPathRef.current = window.location.pathname;
+    } else if (routeRef.current === 'song' && viewSongRef.current) {
+      lastWorkstationSongRef.current = viewSongRef.current;
+    }
     video.open(song);
     navigate('video', song.id);
   };
 
   const resolveWorkstationReturnRoute = (): Route => {
     const prev = lastNonWorkstationRouteRef.current;
-    if (prev === 'dashboard' || prev === 'profile' || prev === 'studio' || prev === 'market') {
+    if (
+      prev === 'dashboard' ||
+      prev === 'profile' ||
+      prev === 'studio' ||
+      prev === 'market' ||
+      (prev === 'song' && Boolean(lastWorkstationSongRef.current))
+    ) {
       return prev;
     }
     return 'profile';
+  };
+
+  const returnFromWorkstation = () => {
+    const targetRoute = resolveWorkstationReturnRoute();
+    if (targetRoute === 'song') {
+      const target = lastWorkstationSongRef.current;
+      if (target) {
+        setViewSong(target);
+        setRoute('song');
+        appHistoryDepthRef.current = 0;
+        window.history.pushState(
+          { fromApp: true, appDepth: 0, ...(target.songId ? { songId: target.songId } : {}) },
+          '',
+          marketPath(target.creator, target.slug),
+        );
+        return;
+      }
+    }
+    if (targetRoute === 'market') {
+      const savedPath = lastWorkstationPathRef.current;
+      if (savedPath && savedPath.startsWith('/') && parseRoute(savedPath) === 'market') {
+        setRoute('market');
+        const nextDepth = appHistoryDepthRef.current + 1;
+        appHistoryDepthRef.current = nextDepth;
+        window.history.pushState({ fromApp: true, appDepth: nextDepth }, '', savedPath);
+        return;
+      }
+    }
+    navigate(targetRoute);
   };
 
   const canNavigateBackInApp = (): boolean => appHistoryDepthRef.current > 0;
@@ -358,13 +416,13 @@ export const App: React.FC = () => {
     teardownDawEngine();
     editor.close();
     setSongId(null);
-    navigate(resolveWorkstationReturnRoute());
+    returnFromWorkstation();
   };
 
   const handleBackFromVideo = () => {
     video.close();
     setVideoSongId(null);
-    navigate(resolveWorkstationReturnRoute());
+    returnFromWorkstation();
   };
 
   return (
@@ -373,12 +431,13 @@ export const App: React.FC = () => {
         {route === 'studio' && <Studio onEditSong={handleEditSong} />}
         {route === 'profile' && <Profile onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
         {route === 'dashboard' && <Dashboard onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
-        {route === 'market' && <Market />}
+        {route === 'market' && <Market onEditSong={handleEditSong} />}
         {route === 'song' && viewSong && (
           <SongPage
             creatorSlug={viewSong.creator}
             songSlug={viewSong.slug}
             songId={viewSong.songId}
+            onEditSong={handleEditSong}
             onBack={() => {
               if (canNavigateBackInApp()) {
                 window.history.back();
