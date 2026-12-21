@@ -389,9 +389,10 @@ describe('DAW single Spatial mount & Flow 4b voice params', () => {
         { id: 'master', label: 'Master', desc: 'Highest detail' },
       ],
       separatorModes: [
-        { id: 'pro-vocals', label: 'Pro Vocals', desc: 'Clean vocal isolation' },
-        { id: 'hybrid', label: 'Hybrid', desc: 'Balanced 6-stem split' },
-        { id: 'standard', label: 'Standard', desc: 'Fast 4-stem split' },
+        { id: '6stem', label: '6-Stem', desc: 'Full 6-stem band split' },
+        { id: 'drum_kit', label: '5-Piece Kit', desc: 'Kick, snare, toms, hi-hat, cymbals' },
+        { id: 'dereverb', label: 'De-Reverb', desc: 'Dry room removal' },
+        { id: 'debleed', label: 'De-Bleed', desc: 'Mic spill removal' },
       ],
     });
     expect(lists.qualityTiers.map((t) => `${t.id}:${t.desc}`)).toEqual([
@@ -400,9 +401,10 @@ describe('DAW single Spatial mount & Flow 4b voice params', () => {
       'master:Highest detail',
     ]);
     expect(lists.separatorModes.map((s) => `${s.id}:${s.desc}`)).toEqual([
-      'pro-vocals:Clean vocal isolation',
-      'hybrid:Balanced 6-stem split',
-      'standard:Fast 4-stem split',
+      '6stem:Full 6-stem band split',
+      'drum_kit:Kick, snare, toms, hi-hat, cymbals',
+      'dereverb:Dry room removal',
+      'debleed:Mic spill removal',
     ]);
   });
 
@@ -580,7 +582,7 @@ describe('DAW single Spatial mount & Flow 4b voice params', () => {
     expect(normalizeExtractStemTarget(undefined)).toBe('all');
     expect(normalizeExtractStemTarget('vocals')).toBe('vocals');
 
-    expect(resolveExtractSeparatorMode({})).toBe('pro-vocals');
+    expect(resolveExtractSeparatorMode({})).toBe('6stem');
     expect(
       resolveExtractSeparatorMode(
         {},
@@ -592,13 +594,15 @@ describe('DAW single Spatial mount & Flow 4b voice params', () => {
           duration: { min: 5, max: 300 },
           parameters: {},
           separatorModes: [
-            { id: 'pro-vocals', label: 'Pro Vocals', desc: 'Clean lead, backing, instrumental' },
-            { id: 'hybrid', label: 'Full Band', desc: 'Full 6-stem' },
+            { id: 'drum_kit', label: '5-Piece Kit', desc: 'Separate drum kit pieces' },
+            { id: '6stem', label: '6-Stem', desc: 'Full 6-stem' },
           ],
         },
       ),
-    ).toBe('pro-vocals');
-    expect(resolveExtractSeparatorMode({ separatorMode: 'hybrid' })).toBe('hybrid');
+    ).toBe('drum_kit');
+    expect(resolveExtractSeparatorMode({ separatorMode: 'dereverb' })).toBe('dereverb');
+    expect(resolveExtractSeparatorMode({ separatorMode: 'debleed' })).toBe('debleed');
+    expect(resolveExtractSeparatorMode({ separatorMode: 'pro-vocals' })).toBe('6stem');
 
     const lists = resolveDeckLists({
       modes: [],

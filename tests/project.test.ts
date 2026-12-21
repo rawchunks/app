@@ -612,4 +612,187 @@ describe('candidate placement', () => {
     });
     expect(streamCalls).toBe(1);
   });
+
+  it('clears master takeLanes on merge/reset/delete, disposes consumed same-interval siblings, sends latest master commitId, and self-heals polluted WIPs', async () => {
+    const { api: sdk } = await import('../src/lib/api/client');
+    vi.spyOn(dawEngine, 'render').mockResolvedValue(new Blob(['wav'], { type: 'audio/wav' }));
+    vi.spyOn(dawEngine, 'loadClip').mockResolvedValue();
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncSectionEdits').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
+    const disposeSpy = vi.spyOn(dawEngine, 'disposeTrack').mockImplementation(() => {});
+
+    const tk1 = {
+      id: 'edit-a',
+      song_id: 'song-clean',
+      stem_id: 'stm-master',
+      take_number: 2,
+      task: 'edit',
+      model: 'acestep-v15-xl-base',
+      url: 'edit-a.wav',
+      is_active: false,
+      editing_start: 10,
+      editing_end: 20,
+      provenance: { target: 'master', region: { start: 10, end: 20 }, audioOffset: 10, outputDuration: 60 },
+    } as any;
+    const tk2 = {
+      id: 'edit-b',
+      song_id: 'song-clean',
+      stem_id: 'stm-master',
+      take_number: 3,
+      task: 'edit',
+      model: 'acestep-v15-xl-base',
+      url: 'edit-b.wav',
+      is_active: false,
+      editing_start: 10,
+      editing_end: 20,
+      provenance: { target: 'master', region: { start: 10, end: 20 }, audioOffset: 10, outputDuration: 60 },
+    } as any;
+    const mergedMaster = {
+      id: 'take-merge-clean',
+      song_id: 'song-clean',
+      stem_id: 'stm-master',
+      take_number: 4,
+      task: 'merge',
+      url: 'master-merged.wav',
+      is_active: true,
+      provenance: { target: 'master', region: { start: 10, end: 20 }, outputDuration: 60 },
+    } as any;
+
+    useDawStore.getState().initProject('song-clean', 'Clean Song', 60, 'master-v1.wav');
+    useDawStore.getState().setTakes([tk1, tk2]);
+    useDawStore.getState().setCommits([
+      { id: 'commit-sep-99', song_id: 'song-clean', created_at: '2026-12-15T00:02:00Z', message: 'Separated', timeline_snapshot: { stemsCount: 6 } } as any,
+      { id: 'commit-master-1', song_id: 'song-clean', created_at: '2026-12-15T00:01:00Z', message: 'Init', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } } as any,
+    ]);
+
+    // Mount both same-interval takes, mute tk2, and simulate legacy polluted master.takeLanes
+    await useDawStore.getState().toggleTake('edit-a');
+    await useDawStore.getState().toggleTake('edit-b');
+    useDawStore.getState().updateTrackMixer('edit-b', { muted: true });
+    useDawStore.setState((s) => ({
+      tracks: s.tracks.map((t) =>
+        t.id === 'master'
+          ? {
+              ...t,
+              takeLanesExpanded: true,
+              takeLanes: [{ id: 'take-lane-edit-a', name: 'Take 1', clipIds: ['c1'], compRanges: [{ start: 10, end: 20 }] }],
+            }
+          : t,
+      ),
+    }));
+
+    let activateBody: any = null;
+    vi.spyOn(sdk, 'fetch').mockImplementation((async (url: string, init?: any) => {
+      if (url.startsWith('/api/editing/source')) {
+        return { ok: true, json: async () => ({ url: 'uploaded.wav' }) } as any;
+      }
+      if (url === '/api/editing/activate') {
+        activateBody = JSON.parse(init.body);
+        return { ok: true, json: async () => ({ success: true, activeTakeId: mergedMaster.id, take: mergedMaster, versionState: 'merged' }) } as any;
+      }
+      if (url.startsWith('/api/editing/history/')) {
+        // Backend consumed BOTH edit-a AND same-interval sibling edit-b
+        return {
+          ok: true,
+          json: async () => ({
+            stems: [{ id: 'stm-master', name: 'Master', url: mergedMaster.url }],
+            takes: [mergedMaster],
+            commits: [{ id: 'commit-merge-clean', timeline_snapshot: { action: 'merge', activeTakeId: mergedMaster.id } }],
+          }),
+        } as any;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as any);
+
+    disposeSpy.mockClear();
+    await useDawStore.getState().mergeTakes(['edit-a'], { start: 10, end: 20 });
+
+    // 1. Sent latest master-mutating commitId instead of non-master separation commit
+    expect(activateBody.composition.commitId).toBe('commit-master-1');
+    // 2. Master takeLanes & expanded state completely cleared
+    const masterAfter = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(masterAfter.takeLanes).toEqual([]);
+    expect(masterAfter.takeLanesExpanded).toBe(false);
+    // 3. Consumed sibling overlay track edit-b was ALSO removed & disposed
+    expect(useDawStore.getState().tracks.some((t) => t.id === 'edit-b')).toBe(false);
+    expect(disposeSpy).toHaveBeenCalledWith('edit-b');
+
+    // 4. Hydrating a legacy polluted WIP self-heals master.takeLanes & clips immediately
+    useDawStore.getState().hydrateWipSnapshot({
+      trackEdits: {
+        master: {
+          takeLanesExpanded: true,
+          takeLanes: [
+            { id: 'orig-master', name: 'Original', clipIds: ['clip-master'], compRanges: [{ start: 0, end: 10 }], sourceUrl: 'master-merged.wav' },
+            { id: 'take-lane-edit-a', name: 'Take 1', clipIds: ['clip-edit-a-0'], compRanges: [{ start: 10, end: 20 }], sourceUrl: 'edit-a.wav' },
+          ],
+          clips: [
+            { id: 'clip-master', name: 'Master', url: 'master-merged.wav', startTime: 0, offset: 0, duration: 10, takeLaneId: 'orig-master' },
+            { id: 'clip-edit-a-0', name: 'Take 1', url: 'edit-a.wav', startTime: 10, offset: 10, duration: 10, takeLaneId: 'take-lane-edit-a' },
+          ],
+        },
+      },
+    });
+    const healedMaster = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(healedMaster.takeLanes).toEqual([]);
+    expect(healedMaster.takeLanesExpanded).toBe(false);
+    expect(healedMaster.clips).toHaveLength(1);
+    expect(healedMaster.clips[0].url).toBe('master-merged.wav');
+  });
+
+  it('routes single stem-targeted section merge cleanly through activateTake instead of master mergeCandidates', async () => {
+    const { api: sdk } = await import('../src/lib/api/client');
+    vi.spyOn(dawEngine, 'loadClip').mockResolvedValue();
+    useDawStore.getState().initProject('song-stem-edit', 'Stem Song', 40, 'master.wav');
+    useDawStore.getState().syncStems([
+      { id: 'stm-master', name: 'Master', url: 'master.wav' },
+      { id: 'stm-voc', name: 'vocals', url: 'vocals.wav' },
+    ]);
+    const stemEdit = {
+      id: 'stem-edit-1',
+      song_id: 'song-stem-edit',
+      stem_id: 'stm-voc',
+      take_number: 2,
+      task: 'edit',
+      model: 'acestep-v15-xl-base',
+      url: 'vocals-edit.wav',
+      is_active: false,
+      editing_start: 4,
+      editing_end: 12,
+      provenance: { target: 'stem', targetStemId: 'stm-voc', region: { start: 4, end: 12 } },
+    } as any;
+    useDawStore.getState().setTakes([stemEdit]);
+
+    let capturedBody: any = null;
+    vi.spyOn(sdk, 'fetch').mockImplementation((async (url: string, init?: any) => {
+      if (url === '/api/editing/activate') {
+        capturedBody = JSON.parse(init.body);
+        return { ok: true, json: async () => ({ success: true, activeTakeId: stemEdit.id, take: { ...stemEdit, is_active: true } }) } as any;
+      }
+      if (url.startsWith('/api/editing/history/')) {
+        return {
+          ok: true,
+          json: async () => ({
+            stems: [
+              { id: 'stm-master', name: 'Master', url: 'master.wav' },
+              { id: 'stm-voc', name: 'vocals', url: 'vocals-edit.wav' },
+            ],
+            takes: [{ ...stemEdit, is_active: true }],
+            commits: [],
+          }),
+        } as any;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as any);
+
+    await useDawStore.getState().mergeTakes(['stem-edit-1']);
+    expect(capturedBody).toEqual({
+      songId: 'song-stem-edit',
+      stemId: 'stm-voc',
+      takeId: 'stem-edit-1',
+      action: 'merge',
+    });
+  });
 });
