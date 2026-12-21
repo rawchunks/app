@@ -27,6 +27,7 @@ import { store, useStore } from '@/lib/store';
 
 export interface Props {
   className?: string;
+  onEditSong?: (song: Song) => void;
 }
 
 type StageId = 'pulse' | 'discovery' | 'collections';
@@ -37,7 +38,7 @@ const STAGE_NAV: ReadonlyArray<{ id: StageId; num: string; label: string; aria: 
   { id: 'collections', num: '03', label: 'COLLECTIONS', aria: '03 Collections', Icon: Disc3 },
 ];
 
-export const Market: React.FC<Props> = ({ className = '' }) => {
+export const Market: React.FC<Props> = ({ className = '', onEditSong }) => {
   const { readAddress } = useSelectedUserAddress();
   const queryClient = useQueryClient();
   const activeSongId = useStore((s) => s.activeSong?.id ?? null);
@@ -105,6 +106,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
           onSelectCreator={m.creator.toggleCreatorAddress}
           onSelectGenre={filters.toggleGenre}
           onShare={m.shareSong}
+          onEditSong={onEditSong}
           onNextStage={() => setActiveStage('discovery')}
         />
       ),
@@ -168,6 +170,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
     readAddress,
     expandedPlaylistId,
     setSelectedCreator,
+    onEditSong,
   ]);
 
   if (isCreatorStudioView && selectedCreator) {
@@ -189,6 +192,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
         onSelectVersion={m.selectVersion}
         onSelectGenre={filters.toggleGenre}
         onShare={m.shareSong}
+        onEditSong={onEditSong}
       />
     );
   }
@@ -268,6 +272,7 @@ export const Market: React.FC<Props> = ({ className = '' }) => {
           onSelectGenre={filters.toggleGenre}
           onSelectCreator={m.creator.toggleCreatorAddress}
           onShare={m.shareSong}
+          onEditSong={onEditSong}
         />
       )}
 
