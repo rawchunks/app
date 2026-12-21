@@ -367,7 +367,8 @@
     min-width: 0;
   }
 
-  .deck-seg-group.is-stretch > .daw-tooltip-wrapper {
+  .deck-seg-group.is-stretch > .daw-tooltip-wrapper,
+  .deck-seg-group.is-stretch > .deck-seg-pill {
     display: flex;
     flex: 1 1 0;
     min-width: 0;
@@ -379,7 +380,8 @@
     min-width: 0;
   }
 
-  .deck-create-footer > .daw-tooltip-wrapper {
+  .deck-create-footer > .daw-tooltip-wrapper,
+  .deck-create-footer > button {
     display: flex;
     flex: 1 1 0;
     height: 100%;
@@ -2044,8 +2046,65 @@
   .toolbox-param-modal-header {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 6px;
     min-width: 0;
+  }
+
+  .toolbox-param-tabs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: 5px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .toolbox-param-tab {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--border-studio);
+    background: var(--surface-alt-studio);
+    color: var(--ink-sec);
+    font-family: var(--font-daw);
+    font-size: var(--daw-badge-font);
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .toolbox-param-tab > span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .toolbox-param-tab-meta {
+    font-size: var(--font-xs);
+    font-weight: 700;
+    color: var(--text-dim);
+  }
+
+  .toolbox-param-tab:hover {
+    border-color: var(--border-hi);
+    color: var(--ink-studio);
+  }
+
+  .toolbox-param-tab.active {
+    border-color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 12%, var(--surface-alt-studio));
+    color: var(--primary);
+  }
+
+  .toolbox-param-tab.active .toolbox-param-tab-meta {
+    color: var(--text);
   }
 
   .toolbox-param-modal-badges {

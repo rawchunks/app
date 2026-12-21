@@ -2195,7 +2195,51 @@
   .editor-shortcuts-sheet {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 10px;
+    min-height: 0;
+  }
+
+  .editor-shortcuts-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .editor-shortcuts-tab {
+    flex: 1 1 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 4px 10px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .editor-shortcuts-tab:hover {
+    border-color: var(--border-bright);
+    color: var(--text);
+  }
+
+  .editor-shortcuts-tab.active {
+    border-color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 14%, var(--surface-alt));
+    color: var(--primary);
+  }
+
+  .editor-shortcuts-tab-count {
+    font-size: var(--font-xs);
+    opacity: 0.7;
   }
 
   .editor-shortcuts-group {
