@@ -733,16 +733,20 @@ export class Deck {
     this.disposed = true;
     this.audioBuffering = false;
     this.pendingAudioSeek = null;
-    this.pendingSlotSeek = [null, null];
     this.stopLoop();
     for (const cleanup of this.audioCleanups) cleanup();
     this.audioCleanups = [];
-    this.clearSlotListener(0);
-    this.clearSlotListener(1);
-    this.slots[0]?.pause();
-    this.slots[1]?.pause();
+    this.releaseSlot(0);
+    this.releaseSlot(1);
+    this.slots = [null, null];
     this.audio.pause();
+    this.audio.removeAttribute?.('src');
     this.audio.src = '';
+    try {
+      this.audio.load?.();
+    } catch {
+      // Ignore audio reset errors during teardown
+    }
     bus.release('video');
   }
 }
