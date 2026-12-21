@@ -370,11 +370,13 @@
     overflow: hidden;
   }
 
-  .studio-card-body:has(.studio-instrumental-strip) .studio-field-group-prompt textarea.cyber-input-field {
+  .studio-panel-config .studio-card-body:has(.studio-instrumental-strip) .studio-field-group-prompt textarea.cyber-input-field {
     flex: 1 1 0;
+    field-sizing: fixed;
     min-height: 0;
     max-height: none;
     height: 100%;
+    overflow-y: auto;
   }
 
   .studio-card-body:has(.studio-instrumental-strip) .studio-field-group-lyrics {
@@ -620,11 +622,21 @@
 
   .studio-panel-config textarea.cyber-input-field {
     min-height: clamp(36px, 5.2dvh, 48px);
-    max-height: clamp(40px, 6.2dvh, 52px);
+    max-height: clamp(48px, 16dvh, 132px);
     padding: 5px 10px;
     font-size: var(--font-xs);
     box-sizing: border-box;
     resize: none;
+  }
+
+  .studio-panel-config .studio-field-group-prompt textarea.cyber-input-field {
+    field-sizing: content;
+    height: auto;
+    overflow-y: auto;
+  }
+
+  .studio-accordion:has(.studio-card-section.financials.active) .studio-card-body:not(:has(.studio-instrumental-strip)) .studio-field-group-prompt textarea.cyber-input-field {
+    max-height: clamp(44px, 10dvh, 80px);
   }
 
   .studio-panel-config textarea.studio-lyrics-box-textarea,
@@ -1439,14 +1451,21 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .studio-tags-core-tabs>.daw-tooltip-wrapper {
+  .studio-tags-core-tabs > .daw-tooltip-wrapper,
+  .studio-tags-core-tabs > .studio-tags-core-pill {
     display: inline-flex;
     flex: 1 1 auto;
     min-width: 0;
   }
 
-  .studio-tags-core-pill {
+  .studio-tags-core-tabs.cols-4 > .studio-tags-core-pill,
+  .studio-tags-core-tabs.cols-3 > .studio-tags-core-pill,
+  .studio-tags-core-tabs > .daw-tooltip-wrapper > .studio-tags-core-pill {
     width: 100%;
+  }
+
+  .studio-tags-core-pill {
+    width: auto;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1526,13 +1545,19 @@
     animation: fadeIn 0.12s ease-out;
   }
 
-  .studio-tags-sub-grid>.daw-tooltip-wrapper {
+  .studio-tags-sub-grid > .daw-tooltip-wrapper,
+  .studio-tags-sub-grid > .studio-tags-sub-chip {
     display: inline-flex;
     flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .studio-tags-sub-grid > .daw-tooltip-wrapper > .studio-tags-sub-chip {
+    width: 100%;
   }
 
   .studio-tags-sub-chip {
-    width: 100%;
+    width: auto;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -3720,13 +3745,26 @@
     background: rgba(255, 183, 0, 0.1);
   }
 
-  /* Canvas Area (single scroll via shared .modal-body-wrap) */
+  /* Canvas Area */
+  .studio-lyrics-palette-box {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
   .studio-lyrics-canvas {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     padding: 4px 2px;
+    min-height: 0;
     box-sizing: border-box;
+  }
+
+  .studio-lyrics-canvas-page {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   /* Block Card */
@@ -4242,8 +4280,42 @@
       display: none;
     }
 
+    .variation-card-row-bottom {
+      flex-wrap: nowrap;
+      gap: 6px;
+    }
+
+    .variation-card-pricing {
+      gap: 4px;
+      min-width: 0;
+    }
+
     .variation-card-actions {
-      gap: 0.25rem;
+      gap: 4px;
+    }
+
+    .variation-card-actions .btn-size-xs {
+      position: relative;
+      width: 28px;
+      min-width: 28px;
+      height: 28px;
+      min-height: 28px;
+      padding: 0;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .variation-card-actions .btn-size-xs {
+      position: relative;
+      height: 28px;
+      min-height: 28px;
+      min-width: 28px;
+    }
+
+    .variation-card-actions .btn-size-xs::after {
+      content: '';
+      position: absolute;
+      inset: -6px -2px;
     }
   }
 
@@ -4393,9 +4465,9 @@
       letter-spacing: 0;
     }
 
-    .studio-panel-config textarea.cyber-input-field:not(.studio-lyrics-box-textarea):not(.studio-vibe-textarea) {
+    .studio-panel-config .studio-card-body:not(:has(.studio-instrumental-strip)) .studio-field-group-prompt textarea.cyber-input-field {
       min-height: 28px;
-      max-height: 34px;
+      max-height: clamp(34px, 12dvh, 64px);
       padding: 3px 8px;
     }
 
@@ -4555,12 +4627,12 @@
       padding: 2px 8px;
     }
 
-    .studio-panel-config textarea.cyber-input-field:not(.studio-lyrics-box-textarea):not(.studio-vibe-textarea) {
+    .studio-panel-config .studio-card-body:not(:has(.studio-instrumental-strip)) .studio-field-group-prompt textarea.cyber-input-field {
       min-height: 26px;
-      max-height: 30px;
+      max-height: clamp(30px, 12dvh, 64px);
       padding: 3px 8px;
       line-height: 1.3;
-      overflow: hidden;
+      overflow-y: auto;
     }
 
     .studio-lyrics-row {
@@ -4576,7 +4648,7 @@
       min-height: 44px;
       padding: 4px 32px 4px 8px;
       line-height: 1.3;
-      overflow: hidden;
+      overflow-y: auto;
     }
 
     .studio-lyrics-box-expand-btn {

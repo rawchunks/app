@@ -63,6 +63,16 @@
     text-transform: uppercase;
   }
 
+  .earn-list-header.is-selecting {
+    display: flex;
+    align-items: center;
+    padding: 5px var(--space-md);
+    min-height: 36px;
+    background: rgba(0, 255, 65, 0.06);
+    border-bottom-color: rgba(0, 255, 65, 0.32);
+    box-sizing: border-box;
+  }
+
   .earn-list-body {
     display: flex;
     flex-direction: column;
@@ -88,9 +98,26 @@
     background: rgba(255, 255, 255, 0.025);
   }
 
+  .earn-list-row.selected {
+    background: rgba(0, 255, 65, 0.06);
+    box-shadow: inset 2px 0 0 rgba(0, 255, 65, 0.55);
+  }
+
+  .earn-list-row.is-multi-selected {
+    background: rgba(0, 255, 65, 0.13);
+    box-shadow: inset 2px 0 0 var(--primary);
+  }
+
   .earn-list-row.playing {
     background: rgba(0, 255, 65, 0.07);
     border-left: 2px solid var(--primary);
+  }
+
+  @media (pointer: coarse) {
+    .earn-list-row {
+      -webkit-touch-callout: none;
+      user-select: none;
+    }
   }
 
   .earn-list-cell {
@@ -536,7 +563,7 @@
   }
 
   /* ==========================================================================
-     EARN CHARTS VIEW: 1:1 COMPOSED DASHBOARD: RAWCHUNKS + AG-GRID
+     EARN CHARTS VIEW: 1:1 COMPOSED DASHBOARD
      ========================================================================== */
 
   .earn-charts {
@@ -1109,6 +1136,125 @@
     flex: 0 0 auto;
   }
 
+  .earn-songs-table {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--space-2xs);
+    background: var(--bg-panel);
+    overflow: hidden;
+  }
+
+  .earn-songs-head,
+  .earn-songs-row {
+    display: grid;
+    grid-template-columns: minmax(110px, 1fr) 88px 74px;
+    align-items: center;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .earn-songs-table[data-mode="extended"] .earn-songs-head,
+  .earn-songs-table[data-mode="extended"] .earn-songs-row {
+    grid-template-columns: minmax(130px, 1.6fr) 88px 74px 96px 72px 196px;
+  }
+
+  .earn-songs-table[data-mode="mobile"] .earn-songs-head,
+  .earn-songs-table[data-mode="mobile"] .earn-songs-row {
+    grid-template-columns: minmax(96px, 1fr) 76px 58px 64px;
+  }
+
+  .earn-songs-head {
+    height: 30px;
+    background: var(--surface-alt);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .earn-songs-th {
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .earn-songs-th.is-right,
+  .earn-songs-cell.is-right {
+    justify-content: flex-end;
+    text-align: right;
+  }
+
+  .earn-songs-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .earn-songs-row {
+    height: 40px;
+    min-height: 40px;
+    border-bottom: 1px solid var(--border-dim);
+    transition: background-color 120ms ease;
+    flex-shrink: 0;
+  }
+
+  .earn-songs-table[data-mode="mobile"] .earn-songs-head {
+    height: 28px;
+  }
+
+  .earn-songs-table[data-mode="mobile"] .earn-songs-row {
+    height: 42px;
+    min-height: 42px;
+  }
+
+  .earn-songs-row.is-clickable {
+    cursor: pointer;
+  }
+
+  .earn-songs-row.is-clickable:hover,
+  .earn-songs-row.is-clickable:focus-visible {
+    background: color-mix(in srgb, var(--primary) 7%, transparent);
+    outline: none;
+  }
+
+  .earn-songs-cell {
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .earn-songs-num {
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+  }
+
+  .earn-modality-detail-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
   .earn-modality-detail__row {
     display: flex;
     align-items: center;
@@ -1594,8 +1740,14 @@
       display: none;
     }
 
-    .earn-list-header {
+    .earn-list-header:not(.is-selecting) {
       display: none;
+    }
+
+    .earn-list-header.is-selecting {
+      display: flex;
+      min-height: 36px;
+      padding: 4px var(--space-sm);
     }
 
     .earn-list-row {

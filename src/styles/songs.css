@@ -1848,6 +1848,23 @@
     color: var(--accent);
   }
 
+  .variation-voice-btn.is-ready {
+    color: var(--primary);
+    border-color: rgba(0, 255, 65, 0.35);
+    background: rgba(0, 255, 65, 0.08);
+  }
+
+  .variation-voice-btn.is-isolating {
+    color: var(--accent);
+    border-color: rgba(0, 204, 255, 0.4);
+  }
+
+  .variation-delete-btn:hover:not(:disabled) {
+    color: var(--error);
+    border-color: rgba(255, 0, 102, 0.45);
+    background: rgba(255, 0, 102, 0.1);
+  }
+
   .finder-inspector-terms-actions {
     margin-inline-start: auto;
     display: inline-flex;

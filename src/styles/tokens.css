@@ -135,6 +135,14 @@
     --modal-font: clamp(12px, 0.8vw + 0.35vh, 14px);
     --modal-icon-size: clamp(16px, 1.2vw, 22px);
 
+    /* Global Implicit Pagination Pad (.snap-pad) */
+    --pad-h: 24px;
+    --pad-bg: color-mix(in srgb, var(--surface-raised) 84%, var(--surface));
+    --pad-bg-hover: color-mix(in srgb, var(--surface-raised) 96%, var(--primary) 4%);
+    --pad-dot: color-mix(in srgb, var(--ink-sec) 48%, var(--border-bright));
+    --pad-dot-hover: var(--text-dim);
+    --pad-dot-active: var(--primary);
+
     /* Safe Area Insets */
     --sat: env(safe-area-inset-top, 0px);
     --sab: env(safe-area-inset-bottom, 0px);

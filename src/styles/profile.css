@@ -877,6 +877,80 @@
     box-sizing: border-box;
   }
 
+  .finder-col-header.is-selecting {
+    padding: 4px var(--space-sm);
+    background: rgba(0, 255, 65, 0.06);
+    border-bottom-color: rgba(0, 255, 65, 0.32);
+  }
+
+  .batch-select-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    container-type: inline-size;
+  }
+
+  .batch-select-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .batch-select-count {
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 800;
+    color: var(--primary);
+    letter-spacing: 0.05em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .batch-select-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .batch-action-btn {
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  @container (max-width: 420px) {
+    .batch-action-label,
+    .batch-select-suffix {
+      display: none;
+    }
+
+    .batch-action-btn.btn-size-xs {
+      width: 28px;
+      min-width: 28px;
+      height: 28px;
+      min-height: 28px;
+      padding: 0;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .batch-action-btn.btn-size-xs {
+      position: relative;
+      height: 28px;
+      min-height: 28px;
+    }
+
+    .batch-action-btn.btn-size-xs::after {
+      content: '';
+      position: absolute;
+      inset: -6px -3px;
+    }
+  }
+
   .finder-col-header-right {
     display: inline-flex;
     align-items: center;
@@ -939,17 +1013,6 @@
     overflow: hidden;
   }
 
-  .finder-col-mobile-pager {
-    display: none;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 6px 8px;
-    border-top: 1px solid var(--border);
-    background: rgba(255, 255, 255, 0.015);
-    flex-shrink: 0;
-  }
-
   .finder-col-item {
     display: flex;
     align-items: center;
@@ -982,8 +1045,21 @@
     font-weight: 700;
   }
 
+  .finder-col-item.is-multi-selected {
+    background: rgba(0, 255, 65, 0.14);
+    box-shadow: inset 2px 0 0 var(--primary);
+    color: var(--text);
+  }
+
   .finder-col-item.playing {
     border-left: 2px solid var(--primary);
+  }
+
+  @media (pointer: coarse) {
+    .finder-col-item.is-selectable {
+      -webkit-touch-callout: none;
+      user-select: none;
+    }
   }
 
   .finder-col-track-num {
@@ -1925,8 +2001,27 @@
 
     .finder-col-folders,
     .finder-inspector-pane,
-    .finder-col-header {
+    .finder-col-header:not(.is-selecting) {
       display: none;
+    }
+
+    .finder-col-header.is-selecting {
+      display: flex;
+      min-height: 36px;
+      padding: 4px var(--space-sm);
+    }
+
+    .batch-action-label,
+    .batch-select-suffix {
+      display: none;
+    }
+
+    .batch-action-btn.btn-size-xs {
+      width: 28px;
+      min-width: 28px;
+      height: 28px;
+      min-height: 28px;
+      padding: 0;
     }
 
     .profile-mobile-col-filter {
@@ -1935,10 +2030,6 @@
 
     .finder-col-tracks .finder-col-item {
       min-height: 48px;
-    }
-
-    .finder-col-mobile-pager {
-      display: flex;
     }
 
     .finder-col-pane {
