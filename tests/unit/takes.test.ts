@@ -8,6 +8,7 @@ import {
   mounted,
   pending,
   preview,
+  pruneStaleTakeLanes,
   retained,
   source,
   sourceInterval,
@@ -245,5 +246,99 @@ describe('editor versions', () => {
       ],
       duration: 45,
     });
+  });
+
+  it('excludes all clean separator models, active takes, and stem extractions from pending() and self-heals polluted Master takeLanes', () => {
+    for (const model of ['msst-mimo-6stem', 'msst-drum-kit', 'msst-dereverb', 'msst-debleed']) {
+      expect(
+        pending(
+          makeTake({
+            id: `sep-active-${model}`,
+            stem_id: 'stem-vocals',
+            task: 'extract',
+            model,
+            url: 'vocals.wav',
+            is_active: true,
+            provenance: { target: 'stem', region: null },
+          }),
+        ),
+      ).toBe(false);
+      expect(
+        pending(
+          makeTake({
+            id: `sep-inactive-${model}`,
+            stem_id: 'stem-vocals',
+            task: 'extract',
+            model,
+            url: 'vocals-old.wav',
+            is_active: false,
+            provenance: { target: 'stem', region: null },
+          }),
+        ),
+      ).toBe(false);
+    }
+    // Any future separator model producing stem extraction rows (active or historical) must never leak
+    expect(
+      pending(
+        makeTake({
+          id: 'sep-future',
+          stem_id: 'stem-drums',
+          task: 'extract',
+          model: 'future-separator-v9',
+          url: 'drums.wav',
+          is_active: false,
+          provenance: { target: 'stem', region: null },
+        }),
+      ),
+    ).toBe(false);
+    // Any active take regardless of region must never be pending
+    expect(
+      pending(makeTake({ id: 'active-no-region', task: 'extract', model: 'acestep', url: 'x.wav', is_active: true })),
+    ).toBe(false);
+    // Full-song Master remix with stem_id: null matches backend isFullSongVersion
+    expect(
+      isFullSongTake(
+        makeTake({
+          id: 'rmx-null-stem',
+          stem_id: null,
+          task: 'remix',
+          url: 'rmx.wav',
+          is_active: false,
+        }),
+      ),
+    ).toBe(true);
+
+    // pruneStaleTakeLanes heals Master polluted with section take-lanes or merged takes while preserving full-song vtake comping
+    const pendingEdit = makeTake({
+      id: 'edit-pending',
+      stem_id: 'stm-master',
+      task: 'edit',
+      url: 'edit.wav',
+      is_active: false,
+      editing_start: 8,
+      editing_end: 16,
+      provenance: { target: 'master', region: { start: 8, end: 16 } },
+    });
+    const pollutedMaster = makeTrack({
+      id: 'master',
+      originalUrl: 'master.wav',
+      takeLanesExpanded: true,
+      takeLanes: [
+        { id: 'orig-master', name: 'Original', clipIds: ['clip-master'], compRanges: [{ start: 0, end: 8 }], sourceUrl: 'master.wav' },
+        { id: 'take-lane-edit-pending', name: 'Take 1', clipIds: ['clip-edit-pending-0'], compRanges: [{ start: 8, end: 16 }], sourceUrl: 'edit.wav' },
+        { id: 'take-lane-merged-gone', name: 'Take 2', clipIds: ['clip-merged-gone-0'], compRanges: [], sourceUrl: 'old.wav' },
+      ],
+      clips: [
+        makeClip({ id: 'clip-master', url: 'master.wav', takeLaneId: 'orig-master', duration: 8 }),
+        makeClip({ id: 'clip-edit-pending-0', url: 'edit.wav', takeLaneId: 'take-lane-edit-pending', startTime: 8, duration: 8 }),
+      ],
+    });
+    const healed = pruneStaleTakeLanes([pollutedMaster], [pendingEdit], 30)[0];
+    expect(healed.takeLanes).toEqual([]);
+    expect(healed.takeLanesExpanded).toBe(false);
+    expect(healed.clips).toHaveLength(1);
+    expect(healed.clips[0].id).toBe('clip-master');
+    expect(healed.clips[0].url).toBe('master.wav');
+    expect(healed.clips[0].duration).toBe(30);
   });
 });

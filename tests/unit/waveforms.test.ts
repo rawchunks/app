@@ -817,11 +817,11 @@ describe('unified non-blocking waveform peaks', () => {
     }
   });
 
-  it('retries 401 once with authenticated userAddress for signed-in private song peaks', async () => {
+  it('retries 401 once on public routes and attaches userAddress upfront on /video workstation routes', async () => {
     vi.stubEnv('VITE_API_URL', 'https://api.rawchunks.space');
     vi.stubEnv('VITE_COMPOSE_API_URL', 'https://api.compose.market');
     vi.stubGlobal('window', {
-      location: { pathname: '/studio', origin: 'http://localhost:3001', href: 'http://localhost:3001/studio' },
+      location: { pathname: '/song/sng-private-1', origin: 'http://localhost:3001', href: 'http://localhost:3001/song/sng-private-1' },
     });
     vi.stubGlobal('indexedDB', {});
 
@@ -852,6 +852,17 @@ describe('unified non-blocking waveform peaks', () => {
       expect(apiFetchSpy).toHaveBeenCalledTimes(2);
       expect(apiFetchSpy.mock.calls[0][1]).not.toHaveProperty('userAddress');
       expect(apiFetchSpy.mock.calls[1][1]).toMatchObject({ userAddress: owner });
+
+      // On /video, /editor, /studio workstation routes, attach userAddress on attempt 0 (zero 401 round-trip!)
+      apiFetchSpy.mockClear();
+      vi.stubGlobal('window', {
+        location: { pathname: '/video/sng-private-2', origin: 'http://localhost:3001', href: 'http://localhost:3001/video/sng-private-2' },
+      });
+      const videoPeaks = await peaksMod.extractPeaksFromUrl('', 64, 'normal', 'sng-private-2');
+      expect(videoPeaks).toHaveLength(64);
+      expect(Math.max(...videoPeaks)).toBeCloseTo(0.55, 2);
+      expect(apiFetchSpy).toHaveBeenCalledTimes(1);
+      expect(apiFetchSpy.mock.calls[0][1]).toMatchObject({ userAddress: owner });
     } finally {
       vi.doUnmock('../../src/lib/storage/media');
     }

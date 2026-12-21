@@ -421,16 +421,24 @@ describe('AudioDeck float duration, seek position stability & transient error re
     expect(bufferingStates).toContain(true);
     expect(bufferingStates.at(-1)).toBe(false);
 
-    // First error triggers ONE automatic 300ms retry without calling onError yet
+    // First error triggers automatic backoff retry (400ms) without calling onError yet
     const loadsBeforeError = deckA.loadSpy.mock.calls.length;
     deckA.emit('error');
     expect(errors).toHaveLength(0);
     expect(deck.getIsPlaying()).toBe(true);
 
-    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(400);
     expect(deckA.loadSpy.mock.calls.length).toBe(loadsBeforeError + 1);
 
-    // Second error after retry exhausts budget -> resets isPlaying and calls onError
+    // Exhaust remaining retry budget (attempts 2, 3, 4 -> 5th error terminates)
+    deckA.emit('error');
+    await vi.advanceTimersByTimeAsync(1000);
+    deckA.emit('error');
+    await vi.advanceTimersByTimeAsync(2200);
+    deckA.emit('error');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(errors).toHaveLength(0);
+
     deckA.emit('error');
     expect(errors).toHaveLength(1);
     expect(deck.getIsPlaying()).toBe(false);
@@ -458,7 +466,7 @@ describe('AudioDeck float duration, seek position stability & transient error re
     deck.load('https://pub-test.r2.dev/a.wav');
     deck.play(5, 120);
     deckA.emit('error');
-    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(400);
 
     // Retry succeeds via canplay: clears error budget and resumes at 5s
     deckA.setDuration(120.25);

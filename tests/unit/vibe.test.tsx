@@ -15,6 +15,13 @@ const mocks = vi.hoisted(() => ({
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   toastInfo: vi.fn(),
+  optionsData: undefined as
+    | {
+        generation?: {
+          limits?: { genres?: number; production?: number; mood?: number; vocal?: number };
+        };
+      }
+    | undefined,
 }));
 
 vi.mock('sonner', () => ({
@@ -51,7 +58,7 @@ vi.mock('../../src/hooks/use-address', () => ({
 }));
 
 vi.mock('../../src/hooks/use-options', () => ({
-  useOptions: () => ({ data: undefined, error: null }),
+  useOptions: () => ({ data: mocks.optionsData, error: null }),
 }));
 
 vi.mock('../../src/hooks/use-albums', () => ({
@@ -145,6 +152,7 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     mocks.toastSuccess.mockReset();
     mocks.toastError.mockReset();
     mocks.toastInfo.mockReset();
+    mocks.optionsData = undefined;
   });
 
   afterEach(() => {
@@ -381,5 +389,167 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     expect(aborted).toBe(true);
     expect(rafQueue.size).toBe(0);
     expect(cancelAnimationFrameSpy).toHaveBeenCalled();
+  });
+
+  it('resets stale prior-song fields at handleVibe start while preserving prompt, voice, album, and financials', async () => {
+    mocks.runVibeStream.mockImplementation(async (_req, onEvent) => {
+      onEvent({ type: 'field', field: 'title', value: 'Fresh Morning' });
+      onEvent({ type: 'field', field: 'prompt', value: 'Acoustic folk guitar with warm strings' });
+      onEvent({ type: 'field', field: 'instrumental', value: false });
+      onEvent({ type: 'field', field: 'genres', value: ['Folk'] });
+      onEvent({ type: 'lyrics_start' });
+      onEvent({ type: 'lyrics_delta', delta: '[Verse 1]\nOpen window' });
+      onEvent({ type: 'songwriter_ready' });
+      onEvent({ type: 'done' });
+    });
+
+    const mounted = mountStudio();
+    act(() => {
+      mounted.getCtrl().patch({
+        title: 'Old Song',
+        prompt: 'bright acoustic folk song',
+        lyrics: '[Verse 1]\nStale lyrics from prior song',
+        instrumental: true,
+        selectedLanguage: 'es',
+        activeGenres: ['Techno'],
+        activeProduction: ['Lo-Fi'],
+        activeMoods: ['Dark'],
+        activeVocals: ['Raspy'],
+        bpm: 148,
+        timeSignature: '3',
+        keyScale: 'F# minor',
+        selectedRootNote: 'F#',
+        selectedScaleMode: 'minor',
+        audioDurationSeconds: 210,
+        useVoice: true,
+        selectedVoiceId: 'voice-keep',
+        selectedAlbumId: 'album-keep',
+        streamPrice: 0.05,
+        licensePrice: 15,
+        licenses: 50,
+      });
+    });
+
+    await act(async () => {
+      await mounted.getCtrl().handleVibe();
+    });
+
+    const s = mounted.getCtrl().state;
+    // New fields applied; omitted fields reset cleanly (no leak from prior song)
+    expect(s.title).toBe('Fresh Morning');
+    expect(s.instrumental).toBe(false);
+    expect(s.selectedLanguage).toBeNull();
+    expect(s.activeGenres).toEqual(['Folk']);
+    expect(s.activeProduction).toEqual([]);
+    expect(s.activeMoods).toEqual([]);
+    expect(s.activeVocals).toEqual([]);
+    expect(s.bpm).toBeNull();
+    expect(s.timeSignature).toBeNull();
+    expect(s.keyScale).toBe('');
+    expect(s.selectedRootNote).toBe('');
+    expect(s.selectedScaleMode).toBe('minor');
+    expect(s.audioDurationSeconds).toBeNull();
+    expect(s.lyrics).toBe('[Verse 1]\nOpen window');
+    // User workspace preferences preserved
+    expect(s.useVoice).toBe(true);
+    expect(s.selectedVoiceId).toBe('voice-keep');
+    expect(s.selectedAlbumId).toBe('album-keep');
+    expect(s.streamPrice).toBe(0.05);
+    expect(s.licensePrice).toBe(15);
+    expect(s.licenses).toBe(50);
+  });
+
+  it('clears React lyrics, activeVocals, and selectedLanguage when instrumental=true arrives and ignores stray vocal events', async () => {
+    mocks.runVibeStream.mockImplementation(async (_req, onEvent) => {
+      onEvent({ type: 'field', field: 'vocalLanguage', value: 'fr' });
+      onEvent({ type: 'field', field: 'vocal', value: ['Warm Alto'] });
+      onEvent({ type: 'lyrics_start' });
+      onEvent({ type: 'lyrics_delta', delta: 'Should vanish' });
+      onEvent({ type: 'field', field: 'instrumental', value: true });
+      onEvent({ type: 'field', field: 'vocal', value: ['Should Be Ignored'] });
+      onEvent({ type: 'field', field: 'vocalLanguage', value: 'es' });
+      onEvent({ type: 'songwriter_ready' });
+      onEvent({ type: 'done' });
+    });
+
+    const mounted = mountStudio();
+    act(() => {
+      mounted.getCtrl().patch({ prompt: 'instrumental jazz trio' });
+    });
+
+    await act(async () => {
+      await mounted.getCtrl().handleVibe();
+    });
+
+    const s = mounted.getCtrl().state;
+    expect(s.instrumental).toBe(true);
+    expect(s.lyrics).toBe('');
+    expect(s.activeVocals).toEqual([]);
+    expect(s.selectedLanguage).toBeNull();
+  });
+
+  it('does not toast success when done arrives after an error event', async () => {
+    mocks.runVibeStream.mockImplementation(async (_req, onEvent) => {
+      onEvent({ type: 'error', message: 'Upstream failed' });
+      onEvent({ type: 'done' });
+    });
+
+    const mounted = mountStudio();
+    act(() => {
+      mounted.getCtrl().patch({ prompt: 'soul ballad' });
+    });
+
+    await act(async () => {
+      await mounted.getCtrl().handleVibe();
+    });
+
+    expect(mocks.toastError).toHaveBeenCalledWith('Upstream failed');
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('uses live generation limits when options load after initial mount', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let latest!: StudioController;
+
+    function Harness({ tick: _tick }: { tick: number }) {
+      latest = useStudio();
+      return null;
+    }
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <Harness tick={0} />
+      </QueryClientProvider>,
+    );
+
+    mocks.optionsData = {
+      generation: { limits: { genres: 2, production: 1, mood: 2, vocal: 1 } },
+    };
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <Harness tick={1} />
+      </QueryClientProvider>,
+    );
+
+    mocks.runVibeStream.mockImplementation(async (_req, onEvent) => {
+      onEvent({ type: 'field', field: 'genres', value: ['Jazz', 'Soul', 'Funk'] });
+      onEvent({ type: 'field', field: 'production', value: ['Warm', 'Crisp'] });
+      onEvent({ type: 'field', field: 'mood', value: ['Calm', 'Bright', 'Playful'] });
+      onEvent({ type: 'field', field: 'vocal', value: ['Alto', 'Tenor'] });
+      onEvent({ type: 'done' });
+    });
+
+    act(() => {
+      latest.patch({ prompt: 'warm jazz groove' });
+    });
+
+    await act(async () => {
+      await latest.handleVibe();
+    });
+
+    expect(latest.state.activeGenres).toEqual(['Jazz', 'Soul']);
+    expect(latest.state.activeProduction).toEqual(['Warm']);
+    expect(latest.state.activeMoods).toEqual(['Calm', 'Bright']);
+    expect(latest.state.activeVocals).toEqual(['Alto']);
   });
 });

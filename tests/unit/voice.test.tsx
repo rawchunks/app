@@ -7,6 +7,7 @@ import type { Song, Voice } from '@/lib/schema';
 
 const mockState = vi.hoisted(() => ({
   trainCredits: 7,
+  isolateCredits: 2,
 }));
 
 vi.mock('thirdweb/react', () => ({
@@ -34,7 +35,7 @@ vi.mock('@/hooks/use-options', () => ({
         maxAttempts: 3,
         challengeTtlSec: 60,
         policyVersion: '2026-12',
-        instant: { credits: 0, minSec: 10, maxSec: 30, maxBytesMb: 25 },
+        instant: { credits: 0, isolateCredits: mockState.isolateCredits, minSec: 10, maxSec: 30, maxBytesMb: 25 },
         train: { credits: mockState.trainCredits, minSec: 60, recommendedSec: 300, maxSec: 900, maxClips: 10, maxBytesMb: 50 },
         parameters: {
           resemblance: { label: 'Resemblance', type: 'number', min: 0, max: 1, step: 0.05, default: 0.7 },
@@ -269,7 +270,7 @@ describe('Voice redesigned UI components (Picker, Create, Refine)', () => {
     expect(screen.queryByRole('button', { name: '+ SONGS' })).toBeNull();
   });
 
-  it('Create uses 3-step KYC stepper for uploads, single-step auto-bypass for owned songs/captures, and always saves at 0 CR', () => {
+  it('Create uses 3-step KYC stepper for uploads, single-step auto-bypass for owned songs/captures, and quotes exact isolation credits for non-vocal DAW captures', () => {
     const { unmount } = wrap(
       <Create
         isOpen
@@ -287,14 +288,15 @@ describe('Voice redesigned UI components (Picker, Create, Refine)', () => {
     expect(screen.getByText('0 CR')).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/INSTANT|TRAINED|TRAINING|5 CR/i);
 
-    // Switching to FROM SONGS activates single-step owned auto-bypass (no stepper!)
+    // Switching to FROM SONGS activates single-step owned auto-bypass (no stepper!) at 0 CR
     fireEvent.click(screen.getByRole('tab', { name: /FROM SONGS/i }));
     expect(screen.queryByRole('navigation', { name: 'Voice setup steps' })).toBeNull();
-    expect(screen.getByText('Owned RawChunks songs verify automatically.')).toBeTruthy();
+    expect(screen.getByText('Owned Rawchunks songs verify automatically.')).toBeTruthy();
+    expect(screen.getByText('SAVE VOICE · 0 CR')).toBeTruthy();
     unmount();
 
-    // Owned DAW Capture also enters single-step auto-bypass with zero stepper
-    const ownedCapture: Capture = {
+    // Owned DAW Capture on Master (non-vocal) quotes exact backend isolation cost from /api/options
+    const masterCapture: Capture = {
       songId: ownedSong.id,
       songTitle: ownedSong.title,
       startSec: 8.5,
@@ -302,19 +304,93 @@ describe('Voice redesigned UI components (Picker, Create, Refine)', () => {
       durationSec: 12.9,
       isOwnedGenerated: true,
     };
-    wrap(
+    const masterView = wrap(
       <Create
         isOpen
         onClose={() => {}}
-        capture={ownedCapture}
+        capture={masterCapture}
         readAddress={owner}
         rememberVoice={(v) => v}
         refreshVoices={() => {}}
       />,
     );
     expect(screen.queryByRole('navigation', { name: 'Voice setup steps' })).toBeNull();
-    expect(screen.getByText('Owned RawChunks songs verify automatically.')).toBeTruthy();
+    expect(screen.getByText('Owned Rawchunks songs verify automatically.')).toBeTruthy();
+    expect(screen.getByText('2 CR')).toBeTruthy();
+    expect(screen.getByText('SAVE VOICE · 2 CR')).toBeTruthy();
+    masterView.unmount();
+
+    // Owned DAW Capture on an already-isolated vocal stem quotes 0 CR
+    const vocalStemCapture: Capture = {
+      ...masterCapture,
+      trackId: 'stem-vocals',
+      trackName: 'vocals',
+    };
+    const vocalView = wrap(
+      <Create
+        isOpen
+        onClose={() => {}}
+        capture={vocalStemCapture}
+        readAddress={owner}
+        rememberVoice={(v) => v}
+        refreshVoices={() => {}}
+      />,
+    );
+    expect(screen.getByText('0 CR')).toBeTruthy();
     expect(screen.getByText('SAVE VOICE · 0 CR')).toBeTruthy();
+    vocalView.unmount();
+
+    // Owned DAW Capture on a non-vocal stem (e.g. drums) quotes dynamic isolation cost from /api/options
+    mockState.isolateCredits = 4;
+    const drumsCapture: Capture = {
+      ...masterCapture,
+      trackId: 'stem-drums',
+      trackName: 'drums',
+    };
+    const drumsView = wrap(
+      <Create
+        isOpen
+        onClose={() => {}}
+        capture={drumsCapture}
+        readAddress={owner}
+        rememberVoice={(v) => v}
+        refreshVoices={() => {}}
+      />,
+    );
+    expect(screen.getByText('4 CR')).toBeTruthy();
+    expect(screen.getByText('SAVE VOICE · 4 CR')).toBeTruthy();
+    drumsView.unmount();
+
+    // Owned DAW Capture on a lead vocal stem quotes 0 CR
+    const leadView = wrap(
+      <Create
+        isOpen
+        onClose={() => {}}
+        capture={{ ...masterCapture, trackId: 'stem-lead', trackName: 'Lead' }}
+        readAddress={owner}
+        rememberVoice={(v) => v}
+        refreshVoices={() => {}}
+      />,
+    );
+    expect(screen.getByText('0 CR')).toBeTruthy();
+    expect(screen.getByText('SAVE VOICE · 0 CR')).toBeTruthy();
+    leadView.unmount();
+
+    // Non-owned DAW Capture enters 3-step KYC at 0 CR (no isolation charge before verification)
+    mockState.isolateCredits = 2;
+    wrap(
+      <Create
+        isOpen
+        onClose={() => {}}
+        capture={{ ...masterCapture, isOwnedGenerated: false }}
+        readAddress={owner}
+        rememberVoice={(v) => v}
+        refreshVoices={() => {}}
+      />,
+    );
+    expect(screen.getByRole('navigation', { name: 'Voice setup steps' })).toBeTruthy();
+    expect(screen.getByText('0 CR')).toBeTruthy();
+    expect(screen.getByText('CONTINUE · 0 CR')).toBeTruthy();
   });
 
   it('ParamsModal binds Fry Repair and vibrato labels from /api/options and allows clearing voice in REMIX > VOICE mode', () => {
