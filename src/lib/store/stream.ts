@@ -32,6 +32,8 @@ export interface Playback {
 
 export const STREAM_STORAGE = 'stream:';
 
+const VALID_STREAM_SOURCES = new Set<string>(['credits', 'session']);
+
 export interface StreamHost {
   getState: () => {
     isPlaying: boolean;
@@ -320,9 +322,8 @@ export function createStreamController(host: StreamHost) {
           !lane?.id ||
           !lane.songId ||
           !lane.billing ||
-          (lane.billing.source !== 'credit' && lane.billing.source !== 'session') ||
+          !VALID_STREAM_SOURCES.has(String(lane.billing.source)) ||
           !lane.intent ||
-          String(lane.intent).startsWith('crd:') ||
           lane.exempt ||
           lane.rejected ||
           !Number.isFinite(lane.observedMs) ||

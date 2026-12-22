@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
-const f = vi.hoisted(() => ({ time: 0, funded: true, update: (_: number) => { }, duration: (_: number) => { }, end: () => { }, fetch: vi.fn(), billing: { source: 'session' as 'session' | 'credit', token: 'key-a' as string | null, account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' } }));
+const f = vi.hoisted(() => ({ time: 0, funded: true, update: (_: number) => { }, duration: (_: number) => { }, end: () => { }, fetch: vi.fn(), billing: { source: 'session' as 'session' | 'credits', token: 'key-a' as string | null, account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' } }));
 vi.mock('@/lib/audio/deck', () => ({ audio: { load: vi.fn(() => { f.time = 0; }), play: vi.fn(), pause: vi.fn(), seek: vi.fn((t: number) => { f.time = t; f.update(t); }), reset: vi.fn(), stopImmediate: vi.fn(), preloadNext: vi.fn(), hasSource: () => true, position: () => f.time, setOnTimeUpdate: (cb: any) => { f.update = cb; }, setOnDuration: (cb: any) => { f.duration = cb; }, setOnEnd: (cb: any) => { f.end = cb; } } }));
 vi.mock('@/lib/api/client', () => ({ api: { fetch: f.fetch }, hasStreamBudget: () => f.funded, hasPromoCreditsOnly: () => false, captureStreamBilling: () => [{ ...f.billing }], streamOptions: (b: any) => ({ key: b.token, network: b.network, userAddress: b.account, headers: { authorization: `Bearer ${b.token}` } }), registerAddressGetter: vi.fn() }));
 vi.mock('@/lib/api/compose', () => ({ compose: { fetch: f.fetch, keys: { currentToken: () => f.billing.token }, wallets: { current: () => ({ address: f.billing.account }) } } }));
@@ -306,11 +306,16 @@ it('plays free public songs in full and blocks private drafts from preview mode'
   expect(audio.load).toHaveBeenLastCalledWith(freeSong.url, false);
   expect(requests()).toHaveLength(0);
 
-  const privateDraft = { ...previewSong, id: 'song-draft', public: false };
+  const privateDraft = { ...previewSong, id: 'song-draft', public: false, stream_price: null, license_price: null, licenses: null };
   store.setActiveSong(privateDraft);
   expect(await store.setPlaying(true)).toBe(false);
   expect(store.getState().isPreview).toBe(false);
   expect(openGate).toHaveBeenCalled();
+
+  const nullPricePublic = { ...previewSong, id: 'song-null-price', public: true, stream_price: null };
+  store.setActiveSong(nullPricePublic);
+  expect(await store.setPlaying(true)).toBe(true);
+  expect(store.getState().isPreview).toBe(true);
 });
 
 it('navigates backwards cleanly across multi-track previews without corrupting history', async () => {
@@ -371,11 +376,11 @@ it('navigates backwards cleanly across multi-track previews without corrupting h
   expect(store.getState().activeSong?.id).toBe(previewSongC.id);
 });
 
-it('does not stop a persistent card credit stream when a crypto session disconnects', async () => {
-  f.billing = { source: 'credit', token: 'credit-key-1', account: 'listener-a', network: 'eip155:84532', walletToken: 'wallet-a' };
+it('does not stop a unified credits stream when a crypto session disconnects', async () => {
+  f.billing = { source: 'credits', token: null, account: 'listener-a', network: '', walletToken: 'wallet-a' };
   await store.setPlaying(true); await settle(); advance(2.003);
   vi.mocked(audio.pause).mockClear();
-  expect(await store.closeSessionPlayback('credit-key-1')).toBe(true);
+  expect(await store.closeSessionPlayback('key-a')).toBe(true);
   expect(store.getState().isPlaying).toBe(true);
   expect(audio.pause).not.toHaveBeenCalled();
 });

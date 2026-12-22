@@ -1,6 +1,6 @@
 import { toast } from 'sonner';
 import type { QueryClient } from '@tanstack/react-query';
-import { api, hasPromoCreditsOnly, hasStreamBudget } from '../api/client';
+import { api, hasStreamBudget } from '../api/client';
 import { compose } from '../api/compose';
 import { clearSongPrefetchCache, prefetchSong } from '../api/songs';
 import { audio } from '../audio/deck';
@@ -625,9 +625,6 @@ export function createPlayerController(
         resumeAfterGate({
           steps: ['login', 'funding'],
           action: 'stream',
-          reason: hasPromoCreditsOnly()
-            ? 'Welcome Credits are for Studio only. Buy Credits or start a Crypto Session to stream.'
-            : undefined,
         });
         return false;
       }
@@ -1390,9 +1387,6 @@ export function createPlayerController(
     const ready = await openGate({
       steps: ['login', 'funding'],
       action: 'stream',
-      reason: hasPromoCreditsOnly()
-        ? 'Welcome Credits are for Studio only. Buy Credits or start a Crypto Session to stream.'
-        : undefined,
     });
     if (!ready || get().activeSong?.id !== song.id) {
       pendingUpgradeOffset = null;
