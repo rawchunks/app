@@ -16,7 +16,13 @@ import {
   writeCachedCredits,
   writeCachedCreditsConfig,
 } from '@/lib/storage/catalog';
-import { creditsApi, purchaseCacheKey, zeroCredits, type CreditBalance } from '@/lib/credits';
+import {
+  creditsApi,
+  parseCreditBalance,
+  purchaseCacheKey,
+  zeroCredits,
+  type CreditBalance,
+} from '@/lib/credits';
 
 const CREDITS_STALE_MS = 30_000;
 const CREDITS_POLL_MS = 60_000;
@@ -30,16 +36,13 @@ export interface CompletedTopUp {
   txHash?: string;
 }
 
-function normalizeBalance(raw: Partial<CreditBalance> | null | undefined, owner: string | null): CreditBalance {
+function normalizeBalance(raw: Partial<CreditBalance> | null | undefined, _owner: string | null): CreditBalance {
   const cachedConfig = readCachedCreditsConfig();
-  const base = owner ? zeroCredits : zeroCredits;
+  const parsed = parseCreditBalance(raw, cachedConfig?.environment || zeroCredits.environment);
   return {
-    ...base,
-    ...raw,
-    availableAtomics: raw?.availableAtomics ?? base.availableAtomics,
-    promo: raw?.promo ?? cachedConfig?.promo,
-    packs: raw?.packs?.length ? raw.packs : (cachedConfig?.packs ?? []),
-    environment: raw?.environment || cachedConfig?.environment || 'sandbox',
+    ...parsed,
+    promo: parsed.promo ?? cachedConfig?.promo,
+    packs: parsed.packs.length ? parsed.packs : (cachedConfig?.packs ?? []),
   };
 }
 
