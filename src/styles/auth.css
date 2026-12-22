@@ -1812,6 +1812,35 @@
     padding: 14px;
   }
 
+  /* Balanced Buy License Footer (1-row Desktop, 2x2 Grid Mobile) */
+  .license-actions-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding-top: 10px;
+    margin-top: 2px;
+    border-top: 1px solid var(--border);
+    box-sizing: border-box;
+  }
+
+  .license-actions-pay-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  .license-network-gate {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
   /* ==========================================================================
      DESKTOP COMPACT DARK CHECKOUT (468px) & CREATORS TIER (560px) (>= 760px)
      ========================================================================== */
@@ -2002,6 +2031,24 @@
   @media (max-width: 520px) {
     .credits-counter-actions {
       grid-template-columns: 1fr;
+    }
+
+    .license-actions-footer {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .license-actions-pay-group {
+      display: contents;
+    }
+
+    .license-actions-footer .btn-base {
+      width: 100%;
+      min-height: 44px;
+      padding: 0 10px;
+      font-size: 12px;
+      letter-spacing: 0.06em;
     }
   }
 

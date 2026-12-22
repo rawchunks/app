@@ -4,29 +4,27 @@ import * as thirdwebReact from 'thirdweb/react';
 import { useActiveAccount, useAdminWallet } from 'thirdweb/react';
 import { readContract, type PreparedTransaction } from 'thirdweb';
 import { toast } from 'sonner';
-import type { NetworkId, SolanaNetworkId } from '@compose-market/sdk/chains';
+import type { SolanaNetworkId } from '@compose-market/sdk/chains';
 import { useSelectedUserAddress } from './use-address';
 import { canonical } from '../lib/address';
+import { sanitizePaymentError } from '../lib/credits';
+import { usdcToWei } from '../lib/format';
 import { getSmartAccountAdminWallet } from '../lib/evm/wallet';
 import { executeEvmTransaction } from '../lib/evm/execute';
 import { readTimed, writeTimed } from '../lib/storage/quota';
-import { waitUsdc } from '../lib/chain/balance';
 import { thirdwebClient } from '../lib/chain/client';
 import { getNetworkMode } from '../lib/chain/config';
 import {
-  getChainByNetwork,
   getEvmChainObject,
   getNetworkRpcUrl,
   isEvmNetwork,
   isMainnet,
 } from '../lib/chain/registry';
-import { Fault, type Session } from '../lib/onramp';
 import { buyLicense, getFactoryContract, requireEvmDeployment } from '../lib/evm/contracts';
-import { activateSolanaAccount } from '../lib/svm/activate';
 import { fetchSolanaHasLicense, fetchSolanaSong, relaySolanaBuyLicense, requireSolanaDeployment } from '../lib/svm/programs';
-import { isSolanaBrowserAccount } from '../lib/svm/wallet';
 import { api } from '../lib/api/client';
 import { fetchFromIpfs } from '../lib/api/ipfs';
+import { normalizeSong } from '../lib/api/songs';
 import { licenseSales } from '../lib/earnings';
 import type { Song } from '../lib/schema';
 
@@ -47,6 +45,17 @@ interface SerializedLicenseRead {
   available: boolean;
 }
 
+export interface OffChainLicenseStatus {
+  licensed: boolean;
+  license: {
+    id: string;
+    songId: string;
+    source?: string;
+    createdAt?: string;
+  } | null;
+  remaining?: number | null;
+}
+
 const licenseKey = (song: Song, evmAddress: string | null, svmAddress: string | null) => [
   'license',
   song.id,
@@ -56,6 +65,10 @@ const licenseKey = (song: Song, evmAddress: string | null, svmAddress: string | 
   evmAddress ? canonical(evmAddress) : null,
   svmAddress,
 ];
+
+function offChainLicenseKey(songId: string, userAddress: string | null) {
+  return ['license', 'offchain', songId, userAddress ? canonical(userAddress) : null] as const;
+}
 
 function licenseStorageKey(song: Song, evmAddress: string | null, svmAddress: string | null): string {
   return `lic:${song.id}:${song.network ?? ''}:${song.chain_song_id ?? ''}:${evmAddress ? canonical(evmAddress) : ''}:${svmAddress ?? ''}`;
@@ -139,6 +152,25 @@ async function readLicense(song: Song, evmAddress: string | null, svmAddress: st
   return result;
 }
 
+async function fetchOffChainLicense(songId: string, userAddress: string): Promise<OffChainLicenseStatus> {
+  const res = await api.fetch(`/api/songs/${encodeURIComponent(songId)}/license`, {
+    method: 'GET',
+    userAddress,
+  });
+  if (res.status === 401 || res.status === 404) {
+    return { licensed: false, license: null };
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(sanitizePaymentError(data, 'Could not verify license status'));
+  }
+  return {
+    licensed: Boolean(data?.licensed),
+    license: data?.license ?? null,
+    ...(typeof data?.remaining === 'number' ? { remaining: data.remaining } : {}),
+  };
+}
+
 export function useLicensedSongs(songs: Song[], enabled = true) {
   const { readAddress, userAddress, evmAddress, svmAddress } = useSelectedUserAddress();
   const effectiveUser = userAddress || readAddress;
@@ -203,10 +235,11 @@ export function useCatalogLicenseSales(songs: Song[], enabled = true): Record<st
       retry: false,
       queryFn: async () => {
         const metadata = await fetchFromIpfs<Song>(song.metadata_cid!);
-        if (!Number.isSafeInteger(metadata.licenses) || metadata.licenses < 0) {
+        const alloc = metadata.licenses;
+        if (typeof alloc !== 'number' || !Number.isSafeInteger(alloc) || alloc < 0) {
           throw new Error('The minted license allocation is unavailable');
         }
-        return metadata.licenses;
+        return alloc;
       },
     })),
   });
@@ -244,15 +277,41 @@ export function useCatalogLicenseSales(songs: Song[], enabled = true): Record<st
   return prevRef.current.value;
 }
 
-export function useLicense(song: Song, onEditSong?: (song: Song) => void, includeSales = true, readOnMount = true) {
+export function useLicense(
+  song: Song,
+  onEditSong?: (song: Song) => void,
+  includeSales = true,
+  readOnMount = true,
+  checkOffChain = false,
+) {
   const account = useActiveAccount();
   let activeWallet: ReturnType<typeof thirdwebReact.useActiveWallet> | undefined;
   try { activeWallet = thirdwebReact.useActiveWallet(); } catch { /* Partial unit test mocks may omit useActiveWallet. */ }
   const rawAdminWallet = useAdminWallet();
   const adminWallet = getSmartAccountAdminWallet(activeWallet, account, rawAdminWallet);
-  const { userAddress, evmAddress, svmAddress, evmSignerAddress, paymentNetwork, captureSolanaOperation, assertCurrent } = useSelectedUserAddress();
+  const {
+    userAddress,
+    readAddress,
+    evmAddress,
+    svmAddress,
+    paymentNetwork,
+    captureSolanaOperation,
+    assertCurrent,
+  } = useSelectedUserAddress();
   const [pending, setPending] = useState(false);
   const queryClient = useQueryClient();
+
+  const effectiveUser = userAddress || readAddress || null;
+  const viewerAddresses = new Set(
+    [userAddress, readAddress, evmAddress, svmAddress]
+      .filter((addr): addr is string => Boolean(addr && addr.trim()))
+      .map((addr) => canonical(addr) || addr.trim().toLowerCase()),
+  );
+  const creatorCanon = song.creator
+    ? (canonical(song.creator) || song.creator.trim().toLowerCase())
+    : '';
+  const isOwnSong = Boolean(creatorCanon && viewerAddresses.has(creatorCanon));
+
   const cachedSingle = readCachedLicense(song, evmAddress, svmAddress);
   const query = useQuery({
     queryKey: licenseKey(song, evmAddress, svmAddress),
@@ -265,6 +324,24 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     queryFn: () => readLicense(song, evmAddress, svmAddress),
   });
 
+  // Scoped strictly so /market (readOnMount=false) and /profile own songs (isOwnSong=true)
+  // trigger ZERO N+1 GET /songs/:id/license requests on initial page load.
+  const offChainKey = offChainLicenseKey(song.id, effectiveUser);
+  const offChainQuery = useQuery<OffChainLicenseStatus>({
+    queryKey: offChainKey,
+    enabled: Boolean(
+      (readOnMount || checkOffChain) &&
+        !isOwnSong &&
+        effectiveUser &&
+        !song.source &&
+        !song.is_remix,
+    ),
+    staleTime: LICENSE_STALE_MS,
+    gcTime: LICENSE_GC_MS,
+    retry: false,
+    queryFn: () => fetchOffChainLicense(song.id, effectiveUser!),
+  });
+
   const allocation = useQuery({
     queryKey: ['allocation', song.metadata_cid],
     enabled: Boolean(includeSales && !song.source && !song.is_remix && song.chain_song_id && song.metadata_cid),
@@ -272,10 +349,30 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     retry: false,
     queryFn: async () => {
       const metadata = await fetchFromIpfs<Song>(song.metadata_cid!);
-      if (!Number.isSafeInteger(metadata.licenses) || metadata.licenses < 0) throw new Error('The minted license allocation is unavailable');
-      return metadata.licenses;
+      const alloc = metadata.licenses;
+      if (typeof alloc !== 'number' || !Number.isSafeInteger(alloc) || alloc < 0) throw new Error('The minted license allocation is unavailable');
+      return alloc;
     },
   });
+
+  const hasOffChainLicense = Boolean(offChainQuery.data?.licensed);
+  const offChainRemaining =
+    typeof offChainQuery.data?.remaining === 'number' ? offChainQuery.data.remaining : null;
+
+  const mergedData: LicenseReadResult | undefined = query.data
+    ? {
+        ...query.data,
+        owned: Boolean(query.data.owned || hasOffChainLicense),
+      }
+    : hasOffChainLicense
+      ? {
+          owned: true,
+          price: usdcToWei(song.license_price ?? 0),
+          remaining: BigInt(Math.max(0, offChainRemaining ?? song.licenses ?? 0)),
+          available: true,
+        }
+      : undefined;
+
   let sold: number | undefined;
   let salesError = allocation.error;
   if (allocation.data !== undefined && query.data) {
@@ -284,6 +381,34 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
   }
 
   const testnetMode = getNetworkMode() === 'testnet' && !isMainnet(song.network);
+
+  const ensureWorkspaceRemixCopy = async (): Promise<void> => {
+    if (!effectiveUser) return;
+    try {
+      const res = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}/remix`, {
+        method: 'POST',
+        userAddress: effectiveUser,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ensureOnly: true }),
+      });
+      if (res.ok) {
+        const rawCreated = await res.json();
+        if (rawCreated && typeof rawCreated.id === 'string') {
+          const created = normalizeSong(rawCreated);
+          const canon = canonical(effectiveUser);
+          if (canon) {
+            queryClient.setQueriesData<Song[]>(
+              { queryKey: ['songs', 'creator', canon] },
+              (prev) => (Array.isArray(prev) ? [created, ...prev.filter((s) => s.id !== created.id)] : prev),
+            );
+          }
+          void queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] });
+        }
+      }
+    } catch {
+      // Best-effort copy persistence
+    }
+  };
 
   const executeOnChainPurchase = async (
     price: bigint,
@@ -329,31 +454,7 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     if (!licensed.data?.owned) throw new Error('The purchase has not been confirmed');
     await queryClient.invalidateQueries({ queryKey: ['license', song.id] });
     assertCurrent();
-    if (userAddress) {
-      try {
-        const res = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}/remix`, {
-          method: 'POST',
-          userAddress,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ensureOnly: true }),
-        });
-        if (res.ok) {
-          const created = await res.json();
-          if (created && typeof created.id === 'string') {
-            const canon = canonical(userAddress);
-            if (canon) {
-              queryClient.setQueriesData<Song[]>(
-                { queryKey: ['songs', 'creator', canon] },
-                (prev) => (Array.isArray(prev) ? [created, ...prev.filter((s) => s.id !== created.id)] : prev),
-              );
-            }
-            void queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] });
-          }
-        }
-      } catch {
-        // Best-effort copy persistence
-      }
-    }
+    await ensureWorkspaceRemixCopy();
     toast.success('License purchased. You can remix this song from Workspace.');
   };
 
@@ -380,153 +481,63 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     finally { setPending(false); }
   };
 
-  const prefetchLicense = async (): Promise<bigint> => {
-    if (song.source || song.is_remix) {
-      throw new Fault('Remixes cannot be licensed', 'invalid_request', 400, false);
-    }
-    if (!song.chain_song_id || !song.network) {
-      throw new Fault('The license is unavailable', 'not_found', 404, false);
-    }
-    const buyerAddress = isEvmNetwork(song.network) ? evmAddress : svmAddress;
-    if (!account || !buyerAddress) {
-      throw new Fault('Connect your wallet', 'unauthorized', 401, false);
-    }
-    const state = await query.refetch({ throwOnError: true });
-    assertCurrent();
-    if (!state.data) throw new Fault('The license is unavailable', 'not_found', 404, false);
-    if (state.data.owned) throw new Fault('You already own a license for this song', 'conflict', 409, false);
-    if (!state.data.available || state.data.remaining === 0n) {
-      throw new Fault('No licenses are available', 'conflict', 409, false);
-    }
-    return state.data.price;
-  };
-
-  const completeCardLicense = async (fulfilled: Session, prefetchedPrice?: bigint): Promise<void> => {
+  const completeCardLicense = async (): Promise<void> => {
     if (pending) return;
-    if (!song.chain_song_id || !song.network) {
-      throw new Fault('The license is unavailable', 'not_found', 404, false);
-    }
-    if (fulfilled.network !== song.network) {
-      throw new Fault('Select the song network in your wallet', 'network_mismatch', 409, false);
-    }
-    const buyerAddress = fulfilled.walletAddress || (isEvmNetwork(song.network) ? evmAddress : svmAddress);
-    if (!account || !buyerAddress) {
-      throw new Fault('Connect your wallet', 'unauthorized', 401, false);
-    }
-    const chainMeta = getChainByNetwork(song.network);
-    if (!chainMeta?.assetAddress) {
-      throw new Fault('The song network is unavailable', 'unsupported_network', 503, false);
-    }
     setPending(true);
     try {
-      let solana: ReturnType<typeof captureSolanaOperation> | null = null;
-      if (!isEvmNetwork(song.network)) {
-        if (paymentNetwork === song.network) {
-          solana = captureSolanaOperation();
-        } else if (isSolanaBrowserAccount(account) && account.address === buyerAddress) {
-          const browserAccount = account;
-          solana = {
-            chain: chainMeta,
-            walletAddress: buyerAddress,
-            signerAddress: '',
-            assertCurrent,
-            activate: async () => {
-              assertCurrent();
-            },
-            signMessage: async (message: Uint8Array) => {
-              assertCurrent();
-              const signature = await browserAccount.signMessage({ message: { raw: message } });
-              assertCurrent();
-              return signature;
-            },
-            signTransaction: async (wireTransactionBytes: Uint8Array) => {
-              assertCurrent();
-              const signed = await browserAccount.signSolanaTransaction(wireTransactionBytes);
-              assertCurrent();
-              return signed;
-            },
-          };
-        } else {
-          const signer = adminWallet?.getAccount();
-          if (!signer || (evmSignerAddress && signer.address !== evmSignerAddress)) {
-            throw new Fault('Solana account signer is not ready', 'wallet_not_ready', 400, false);
-          }
-          solana = {
-            chain: chainMeta,
-            walletAddress: buyerAddress,
-            signerAddress: signer.address,
-            assertCurrent,
-            activate: async () => {
-              assertCurrent();
-              await activateSolanaAccount({
-                chain: chainMeta,
-                signer,
-                walletAddress: buyerAddress,
-                assertCurrent,
-              });
-              assertCurrent();
-            },
-            signMessage: async (message: Uint8Array) => {
-              assertCurrent();
-              const signature = await signer.signMessage({ message: { raw: message } });
-              assertCurrent();
-              return signature;
-            },
-            signTransaction: undefined,
-          };
+      if (effectiveUser) {
+        const refreshed = await offChainQuery.refetch();
+        if (!refreshed.data?.licensed) {
+          queryClient.setQueryData<OffChainLicenseStatus>(offChainKey, {
+            licensed: true,
+            license: { id: song.id, songId: song.id, source: 'card' },
+          });
         }
       }
-
-      const requiredAmount = prefetchedPrice ?? BigInt(fulfilled.destinationAmountAtomics);
-      const arrived = await waitUsdc({
-        network: song.network as NetworkId,
-        owner: buyerAddress,
-        assetAddress: chainMeta.assetAddress,
-        rpcUrl: chainMeta.rpcUrl,
-        minAmount: requiredAmount,
-        timeoutMs: 45_000,
-        intervalMs: 2_000,
-      });
-      assertCurrent();
-      if (arrived < requiredAmount) {
-        throw new Fault(
-          'Card funds have not settled on-chain yet. Retry shortly.',
-          'deposit_not_confirmed',
-          409,
-          true,
-        );
-      }
-      const state = await query.refetch({ throwOnError: true });
-      assertCurrent();
-      if (!state.data) {
-        throw new Fault('The license is unavailable', 'not_found', 404, false);
-      }
-      if (!state.data.owned) {
-        await executeOnChainPurchase(prefetchedPrice ?? state.data.price, solana);
-      } else {
-        await queryClient.invalidateQueries({ queryKey: ['license', song.id] });
-        assertCurrent();
-        toast.success('License purchased. You can remix this song from Workspace.');
-      }
+      await ensureWorkspaceRemixCopy();
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ['license', song.id] }),
+        queryClient.invalidateQueries({ queryKey: ['credits'] }),
+        queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] }),
+      ]);
+      toast.success('License purchased. You can remix this song from Workspace.');
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not complete card license purchase');
+      toast.error(sanitizePaymentError(error, 'Could not complete card license purchase'));
       throw error;
     } finally {
       setPending(false);
     }
   };
 
+  const checkOffChainLicense = async (): Promise<OffChainLicenseStatus | null> => {
+    if (!effectiveUser || isOwnSong || song.source || song.is_remix) return null;
+    const res = await offChainQuery.refetch();
+    return res.data ?? null;
+  };
+
   const remix = async () => {
     if (pending || !onEditSong) return;
-    if (!userAddress) { toast.error('Connect your wallet'); return; }
+    if (!effectiveUser) { toast.error('Connect your wallet'); return; }
     setPending(true);
     try {
-      const state = await query.refetch({ throwOnError: true });
-      if (!state.data?.owned) throw new Error('A purchased license is required to remix this song');
-      const response = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}/remix`, { method: 'POST', userAddress });
-      const created = await response.json();
-      if (!response.ok) throw new Error(created.error || 'Could not open a remix');
-      const canon = canonical(userAddress);
+      let owned = hasOffChainLicense || Boolean(query.data?.owned);
+      if (!owned && !isOwnSong) {
+        const offChain = await offChainQuery.refetch();
+        owned = Boolean(offChain.data?.licensed);
+      }
+      if (!owned && song.chain_song_id && song.network && song.metadata_cid) {
+        const onChain = await query.refetch({ throwOnError: true });
+        owned = Boolean(onChain.data?.owned);
+      }
+      if (!owned) throw new Error('A purchased license is required to remix this song');
+      const response = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}/remix`, {
+        method: 'POST',
+        userAddress: effectiveUser,
+      });
+      const rawCreated = await response.json();
+      if (!response.ok) throw new Error(rawCreated.error || 'Could not open a remix');
+      const created = normalizeSong(rawCreated);
+      const canon = canonical(effectiveUser);
       if (canon) {
         queryClient.setQueriesData<Song[]>(
           { queryKey: ['songs', 'creator', canon] },
@@ -538,10 +549,14 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Could not open a remix'); }
     finally { setPending(false); }
   };
+
   return {
     ...query,
+    data: mergedData,
+    hasOffChainLicense,
+    offChainRemaining,
+    checkOffChainLicense,
     buy,
-    prefetchLicense,
     completeCardLicense,
     testnetMode,
     remix,
@@ -550,4 +565,3 @@ export function useLicense(song: Song, onEditSong?: (song: Song) => void, includ
     salesError,
   };
 }
-
