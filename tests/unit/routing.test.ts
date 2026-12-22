@@ -183,7 +183,7 @@ describe('Credits & Session action-aware routing', () => {
     expect(calls[0].headers.get('x-credit-source')).toBeNull();
   });
 
-  it('routes studio generation to preferred promo pool without adding a Compose debit', async () => {
+  it('routes studio generation to unified credits rail without x-network-id', async () => {
     const calls: any[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       calls.push({ url, headers: new Headers(init.headers) });
@@ -193,22 +193,19 @@ describe('Credits & Session action-aware routing', () => {
     apiMod.setCreditRequestContext({
       userAddress: `0x${'a'.repeat(40)}`,
       authToken: 'wallet-auth',
-      preferredSource: 'promo',
-      promoAvailableAtomics: '1000000',
-      creditAvailableAtomics: '0',
-      creditToken: null,
-      creditAddress: null,
-      creditNetwork: null,
+      preferredRail: 'credits',
+      creditsAvailableAtomics: '1000000',
       sessionActive: true,
       sessionAvailableAtomics: '1000000',
     });
     await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
-    expect(calls[0].headers.get('x-credit-source')).toBe('promo');
+    expect(calls[0].headers.get('x-credit-source')).toBe('credits');
+    expect(calls[0].headers.get('x-network-id')).toBeNull();
     expect(calls[0].headers.get('x-wallet-auth-token')).toBe('wallet-auth');
     expect(calls[0].headers.get('authorization')).toBeNull();
   });
 
-  it('never uses promo credits for streaming (/api/songs/:id/stream), routing directly to credit then session', async () => {
+  it('defaults to x402 session priority #1 and routes streaming to unified credits when selected', async () => {
     const calls: any[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       calls.push({ url, headers: new Headers(init.headers) });
@@ -221,78 +218,65 @@ describe('Credits & Session action-aware routing', () => {
     apiMod.setCreditRequestContext({
       userAddress: `0x${'a'.repeat(40)}`,
       authToken: 'wallet-auth',
-      preferredSource: 'promo',
-      promoAvailableAtomics: '1000000',
-      creditAvailableAtomics: '5000000',
-      creditToken: 'persistent-credit-jwt',
-      creditAddress: `0x${'a'.repeat(40)}`,
-      creditNetwork: 'eip155:84532',
+      preferredRail: 'credits',
+      creditsAvailableAtomics: '6000000',
       sessionActive: true,
       sessionAvailableAtomics: '1000000',
     });
     await apiMod.api.fetch('/api/songs/song-123/stream');
-    expect(calls[0].headers.get('x-credit-source')).toBeNull();
-    expect(calls[0].headers.get('authorization')).toBe('Bearer persistent-credit-jwt');
+    expect(calls[0].headers.get('x-credit-source')).toBe('credits');
+    expect(calls[0].headers.get('x-network-id')).toBeNull();
+    expect(calls[0].headers.get('authorization')).toBeNull();
+
+    // Switching to x402 session rail puts session strictly #1
+    apiMod.setCreditRequestContext({
+      userAddress: `0x${'a'.repeat(40)}`,
+      authToken: 'wallet-auth',
+      preferredRail: 'session',
+      creditsAvailableAtomics: '6000000',
+      sessionActive: true,
+      sessionAvailableAtomics: '1000000',
+    });
+    await apiMod.api.fetch('/api/songs/song-123/stream');
+    expect(calls[1].headers.get('x-credit-source')).toBeNull();
+    expect(calls[1].headers.get('authorization')).toBe('Bearer active-session-key');
   });
 
-  it('falls back from promo -> credit -> session when studio endpoints return 402 and syncs x-key-budget headers', async () => {
+  it('falls back from session -> unified credits on 402 and emits credit charge event', async () => {
     const calls: any[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       const headers = new Headers(init.headers);
       const auth = headers.get('authorization');
       calls.push({ url, source: headers.get('x-credit-source'), auth });
-      if (headers.get('x-credit-source') === 'promo') {
-        return new Response(JSON.stringify({ error: 'Insufficient promo' }), { status: 402 });
+      if (auth === 'Bearer active-session-key') {
+        return new Response(JSON.stringify({ error: 'Insufficient session' }), { status: 402 });
       }
-      if (auth === 'Bearer persistent-credit-jwt') {
-        return Response.json(
-          { ok: true },
-          {
-            headers: {
-              'x-key-budget-limit': '5000000',
-              'x-key-budget-used': '100000',
-              'x-key-budget-reserved': '0',
-              'x-key-budget-remaining': '4900000',
-            },
-          },
-        );
-      }
-      return Response.json({ ok: true });
+      return Response.json({ ok: true }, { headers: { 'x-credit-hold-id': 'crd:hold-1' } });
     });
     const { compose } = await import('../../src/lib/api/compose');
     const apiMod = await import('../../src/lib/api/client');
     const busMod = await import('../../src/lib/bus');
-    const creditEvents: any[] = [];
-    const unsub = busMod.onCreditBudget((detail) => creditEvents.push(detail));
+    let chargeCount = 0;
+    const unsub = busMod.onCreditCharge(() => { chargeCount += 1; });
     compose.wallets.attach({ address: `0x${'a'.repeat(40)}`, network: 'eip155:84532' });
     compose.keys.use('active-session-key');
     apiMod.setCreditRequestContext({
       userAddress: `0x${'a'.repeat(40)}`,
       authToken: 'wallet-auth',
-      preferredSource: 'promo',
-      promoAvailableAtomics: '1000000',
-      creditAvailableAtomics: '5000000',
-      creditToken: 'persistent-credit-jwt',
-      creditAddress: `0x${'a'.repeat(40)}`,
-      creditNetwork: 'eip155:84532',
+      creditsAvailableAtomics: '5000000',
       sessionActive: true,
       sessionAvailableAtomics: '1000000',
     });
     const res = await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
     unsub();
     expect(res.status).toBe(200);
-    expect(calls.map((c) => c.source)).toEqual(['promo', null]);
-    expect(calls[1].auth).toBe('Bearer persistent-credit-jwt');
-    expect(creditEvents).toEqual([
-      expect.objectContaining({
-        userAddress: `0x${'a'.repeat(40)}`,
-        network: 'eip155:84532',
-        remainingWei: '4900000',
-      }),
-    ]);
+    expect(calls.map((c) => c.source)).toEqual([null, 'credits']);
+    expect(calls[0].auth).toBe('Bearer active-session-key');
+    expect(calls[1].auth).toBeNull();
+    expect(chargeCount).toBe(1);
   });
 
-  it('evicts unadmitted, rejected, and legacy card stream:* entries on restore while draining valid session entries', async () => {
+  it('evicts unadmitted and unknown-source stream:* entries on restore while draining valid unified-credit and session entries', async () => {
     const storageMap = new Map<string, string>([
       [
         'stream:dead-unadmitted',
@@ -311,13 +295,29 @@ describe('Credits & Session action-aware routing', () => {
         }),
       ],
       [
-        'stream:legacy-card',
+        'stream:unknown-source',
         JSON.stringify({
-          id: 'legacy-card',
-          songId: 'sng-2',
-          billing: { source: 'card', token: null, account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: 'tok' },
+          id: 'unknown-source',
+          songId: 'sng-bad',
+          billing: { source: 'unknown', token: null, account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: 'tok' },
           alternatives: [],
-          intent: 'crd:0x1111111111111111:legacy',
+          intent: 'bad-intent',
+          observedMs: 12000,
+          acceptedMs: 0,
+          durationMs: 180000,
+          terminal: false,
+          rejected: false,
+          exempt: false,
+        }),
+      ],
+      [
+        'stream:valid-credit',
+        JSON.stringify({
+          id: 'valid-credit',
+          songId: 'sng-credit-1',
+          billing: { source: 'credits', token: null, account: `0x${'1'.repeat(40)}`, network: '', walletToken: 'tok' },
+          alternatives: [],
+          intent: 'crd:0x1111111111111111:stream-1',
           observedMs: 12000,
           acceptedMs: 0,
           durationMs: 180000,
@@ -367,11 +367,15 @@ describe('Credits & Session action-aware routing', () => {
     await import('../../src/lib/store');
     await vi.waitFor(() => {
       expect(storageMap.has('stream:valid-session')).toBe(false);
+      expect(storageMap.has('stream:valid-credit')).toBe(false);
     });
 
     expect(storageMap.has('stream:dead-unadmitted')).toBe(false);
-    expect(storageMap.has('stream:legacy-card')).toBe(false);
+    expect(storageMap.has('stream:unknown-source')).toBe(false);
     expect(calls.some((u) => u.endsWith('/stream'))).toBe(false);
-    expect(calls).toEqual(['https://api.rawchunks.space/api/songs/sng-valid-1/stream/checkpoint']);
+    expect(calls.sort()).toEqual([
+      'https://api.rawchunks.space/api/songs/sng-credit-1/stream/checkpoint',
+      'https://api.rawchunks.space/api/songs/sng-valid-1/stream/checkpoint',
+    ]);
   });
 });

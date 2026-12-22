@@ -9,7 +9,7 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { useChain } from '@/contexts/network';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useMultiChainBalance } from '@/hooks/use-multichain';
-import { useSession, type FundingSource } from '@/hooks/use-session';
+import { useSession } from '@/hooks/use-session';
 import { warmCheckout, warmTopupSession } from '@/lib/checkout';
 import { isPromoEligible } from '@/lib/credits';
 import {
@@ -41,19 +41,17 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
   onStepChange,
   reason,
   funding,
-  action,
 }) => {
   const {
     session,
-    credit,
     creditOwner,
-    activeSource,
-    setActiveSource,
+    activeRail,
+    setActiveRail,
+    unifiedCreditsAtomics,
     isCreating,
     error,
     createSession,
     refreshSession,
-    refreshCredit,
     endSession,
     credits,
     creditsLoading,
@@ -105,23 +103,19 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
     void warmTopupSession(owner);
   }, [owner]);
 
-  const hasActiveCredit = Boolean(credit.active && BigInt(credit.budgetRemaining || '0') > 0n);
+  const unifiedBigInt = BigInt(unifiedCreditsAtomics || '0');
+  const hasUnifiedCredits = unifiedBigInt > 0n;
   const hasActiveSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
 
   const promo = credits.promo;
   const promoAmountAtomics = promo?.amountAtomics ?? '0';
   const promoEligible = isPromoEligible(promo, Boolean(displayAddress && creditsEnabled));
-  const totalPromoAtomics = promo?.availableAtomics ?? '0';
-  const hasAvailablePromo = BigInt(totalPromoAtomics) > 0n;
 
   const combinedAtomics =
-    (hasActiveCredit ? BigInt(credit.budgetRemaining || '0') : 0n) +
-    (hasActiveSession ? BigInt(session.budgetRemaining || '0') : 0n) +
-    BigInt(totalPromoAtomics);
+    unifiedBigInt + (hasActiveSession ? BigInt(session.budgetRemaining || '0') : 0n);
 
-  const isPromoSelected = hasAvailablePromo && activeSource === 'promo';
-  const isCreditSelected = hasActiveCredit && activeSource === 'credit';
-  const isSessionSelected = hasActiveSession && activeSource === 'session';
+  const isCreditsSelected = hasUnifiedCredits && activeRail === 'credits';
+  const isSessionSelected = hasActiveSession && activeRail === 'session';
 
   const activeNetwork = session.active && session.network ? session.network : selectedNetwork;
   const chainInfo = activeNetwork ? getChainByNetworkId(activeNetwork) : undefined;
@@ -137,36 +131,36 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
     prepare: ({ step: guideStep }) =>
       hasActiveSession
         ? {
-          target: guideStep.id === 'F5' ? 'funding.network-status' : 'funding.usdc-status',
-          description:
-            guideStep.id === 'F5'
-              ? 'This session uses the network shown here.'
-              : 'Check the remaining budget here. END SESSION closes this session.',
-        }
+            target: guideStep.id === 'F5' ? 'funding.network-status' : 'funding.usdc-status',
+            description:
+              guideStep.id === 'F5'
+                ? 'This session uses the network shown here.'
+                : 'Check the remaining budget here. END SESSION closes this session.',
+          }
         : {
-          target: guideStep.id === 'F4' ? 'funding.budget' : 'funding.network-menu',
-          focus: guideStep.id === 'F4' ? 'input' : '[aria-selected="true"]',
-        },
+            target: guideStep.id === 'F4' ? 'funding.budget' : 'funding.network-menu',
+            focus: guideStep.id === 'F4' ? 'input' : '[aria-selected="true"]',
+          },
   });
 
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
     try {
-      await Promise.allSettled([refreshCredits(), refreshCredit(), refreshSession()]);
+      await Promise.allSettled([refreshCredits(), refreshSession()]);
     } finally {
       setRefreshingAll(false);
     }
   };
 
-  const handleSelectSource = (source: FundingSource, label: string) => {
-    setActiveSource(source);
+  const handleSelectRail = (rail: 'credits' | 'session', label: string) => {
+    setActiveRail(rail);
     toast.success(`${label} active`);
   };
 
   const handleClaimPromo = async () => {
     const promoGateReason = promo
-      ? `Sign in to claim ${formatCredits(promoAmountAtomics)} free Studio credits.`
-      : 'Sign in to claim free Studio credits.';
+      ? `Sign in to claim ${formatCredits(promoAmountAtomics)} free credits.`
+      : 'Sign in to claim free credits.';
     if (!displayAddress || !creditsEnabled) {
       handleCancel();
       void openGate({
@@ -183,10 +177,6 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
       toast.success(
         promo ? `${formatCredits(promoAmountAtomics)} free credits claimed` : 'Free credits claimed',
       );
-      if (action === 'stream') {
-        toast.info('Free credits are for Studio only. Top up with Card or Crypto to stream.');
-        return;
-      }
       onDone();
     } catch (cause) {
       const msg = cause instanceof Error ? cause.message : 'Failed to claim credits';
@@ -205,55 +195,44 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
     }
   };
 
-  const activeSources: Array<{
-    id: FundingSource;
+  // Strictly 2 unified rows: Credits + {Chain} Session
+  const activeRails: Array<{
+    id: 'credits' | 'session';
     label: string;
     scope: string | null;
     atomics: string;
     selected: boolean;
     icon: ReactNode;
   }> = [
-    ...(hasAvailablePromo
+    ...(hasUnifiedCredits
       ? [
-        {
-          id: 'promo' as FundingSource,
-          label: 'Welcome Credits',
-          scope: 'Studio only',
-          atomics: totalPromoAtomics,
-          selected: isPromoSelected,
-          icon: <Sparkles size={13} className="session-compartment-icon" />,
-        },
-      ]
-      : []),
-    ...(hasActiveCredit
-      ? [
-        {
-          id: 'credit' as FundingSource,
-          label: 'Credits',
-          scope: 'Never expires',
-          atomics: credit.budgetRemaining,
-          selected: isCreditSelected,
-          icon: <CreditCard size={13} className="session-compartment-icon" />,
-        },
-      ]
+          {
+            id: 'credits' as const,
+            label: 'Credits',
+            scope: null,
+            atomics: unifiedBigInt.toString(),
+            selected: isCreditsSelected,
+            icon: <CreditCard size={13} className="session-compartment-icon" />,
+          },
+        ]
       : []),
     ...(hasActiveSession
       ? [
-        {
-          id: 'session' as FundingSource,
-          label: chainInfo?.name ? `${chainInfo.name} Session` : 'Active Session',
-          scope: session.expiresAt ? formatTimeRemaining(session.expiresAt) : null,
-          atomics: session.budgetRemaining,
-          selected: isSessionSelected,
-          icon: (
-            <NetworkGlyph
-              network={session.network}
-              name={chainInfo?.name}
-              className="session-option-net-icon"
-            />
-          ),
-        },
-      ]
+          {
+            id: 'session' as const,
+            label: chainInfo?.name ? `${chainInfo.name} Session` : 'Active Session',
+            scope: session.expiresAt ? formatTimeRemaining(session.expiresAt) : null,
+            atomics: session.budgetRemaining,
+            selected: isSessionSelected,
+            icon: (
+              <NetworkGlyph
+                network={session.network}
+                name={chainInfo?.name}
+                className="session-option-net-icon"
+              />
+            ),
+          },
+        ]
       : []),
   ];
 
@@ -271,7 +250,7 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
           <div className="credits-counter-hub" data-guide="funding.compartments">
             <div
               className="credits-counter-hero"
-              data-guide={!promoEligible && !hasAvailablePromo ? 'funding.campaign' : undefined}
+              data-guide={!promoEligible && !hasUnifiedCredits ? 'funding.campaign' : undefined}
             >
               <div className="credits-counter-hero-main">
                 <span className="session-hud-label">AVAILABLE CREDITS</span>
@@ -314,7 +293,7 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
                       {formatCredits(promoAmountAtomics)} FREE CREDITS
                     </span>
                     <span className="credits-counter-promo-sub">
-                      For Studio generation &amp; editing
+                      For Studio, streaming &amp; remix licenses
                     </span>
                   </div>
                 </div>
@@ -334,31 +313,31 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
               </div>
             )}
 
-            {activeSources.length > 0 && (
+            {activeRails.length > 0 && (
               <div
                 className="credits-counter-sources"
                 role="group"
                 aria-label="Active credit sources"
               >
-                {activeSources.map((src) => (
+                {activeRails.map((rail) => (
                   <button
-                    key={src.id}
+                    key={rail.id}
                     type="button"
-                    data-guide={src.id === 'promo' && !promoEligible ? 'funding.campaign' : undefined}
-                    className={cn('credits-source-row', src.selected && 'is-active')}
-                    aria-pressed={src.selected}
+                    data-guide={rail.id === 'credits' && !promoEligible ? 'funding.campaign' : undefined}
+                    className={cn('credits-source-row', rail.selected && 'is-active')}
+                    aria-pressed={rail.selected}
                     onClick={() => {
-                      if (!src.selected) handleSelectSource(src.id, src.label);
+                      if (!rail.selected) handleSelectRail(rail.id, rail.label);
                     }}
                   >
                     <span className="credits-source-lead">
-                      {src.icon}
-                      <span className="credits-source-name">{src.label}</span>
-                      {src.scope && <span className="credits-source-scope">{src.scope}</span>}
+                      {rail.icon}
+                      <span className="credits-source-name">{rail.label}</span>
+                      {rail.scope && <span className="credits-source-scope">{rail.scope}</span>}
                     </span>
                     <span className="credits-source-meta">
-                      <span className="credits-source-amount">{formatCredits(src.atomics)} CR</span>
-                      {src.selected ? (
+                      <span className="credits-source-amount">{formatCredits(rail.atomics)} CR</span>
+                      {rail.selected ? (
                         <span className="session-compartment-active-pill">
                           <span className="session-active-indicator" />
                           ACTIVE

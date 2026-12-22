@@ -13,7 +13,13 @@ import { cn } from '@/lib/utils';
 import { FundingPanel } from './panel';
 
 export const Session: React.FC = () => {
-  const { session, credit, creditOwner, credits, creditsEnabled } = useSession();
+  const {
+    session,
+    creditOwner,
+    credits,
+    creditsEnabled,
+    unifiedCreditsAtomics,
+  } = useSession();
   const { userAddress, readAddress } = useSelectedUserAddress();
   const gate = useGate();
 
@@ -67,14 +73,13 @@ export const Session: React.FC = () => {
   const promo = credits.promo;
   const promoAmountAtomics = promo?.amountAtomics ?? '0';
   const promoEligible = isPromoEligible(promo, Boolean(displayAddress && creditsEnabled));
-  const promoAvailableAtomics = promo?.availableAtomics ?? '0';
-  const hasActiveCredit = Boolean(credit.active && BigInt(credit.budgetRemaining || '0') > 0n);
-  const hasActiveSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
+  const unifiedAtomics = BigInt(unifiedCreditsAtomics || '0');
+  const sessionAtomics =
+    session.active && BigInt(session.budgetRemaining || '0') > 0n
+      ? BigInt(session.budgetRemaining || '0')
+      : 0n;
 
-  const combinedAtomics =
-    (hasActiveCredit ? BigInt(credit.budgetRemaining || '0') : 0n) +
-    (hasActiveSession ? BigInt(session.budgetRemaining || '0') : 0n) +
-    BigInt(promoAvailableAtomics);
+  const combinedAtomics = unifiedAtomics + sessionAtomics;
   const hasCombinedCredits = combinedAtomics > 0n;
 
   const [guideFunding, setGuideFunding] = useState<'campaign' | 'usdc' | 'card' | null>(null);

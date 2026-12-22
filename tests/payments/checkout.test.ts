@@ -146,6 +146,89 @@ describe('Unified Credits parsing, summation, and burn precedence', () => {
     );
   });
 
+  it('prioritizes 1. Session (x402) -> 2. Unified Credits (promo -> card -> royalties) -> 3. 402 only if all insufficient', async () => {
+    const { compose } = await import('@/lib/api/compose');
+    const apiMod = await import('@/lib/api/client');
+    const user = '0xe396121f1dfca456d816a132bd7639689f920794';
+    compose.wallets.attach({ address: user, network: 'eip155:84532' });
+    compose.keys.use('x402-session-jwt');
+
+    const attempts: Array<{ creditSource: string | null; auth: string | null; network: string | null }> = [];
+    globalThis.fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      attempts.push({
+        creditSource: h.get('x-credit-source'),
+        auth: h.get('authorization'),
+        network: h.get('x-network-id'),
+      });
+      if (h.get('x-credit-source') === 'credits') {
+        return jsonResponse({ ok: true }, 200, { 'x-credit-hold-id': 'crd:hold-unified' });
+      }
+      return jsonResponse({ error: 'Insufficient' }, 402);
+    }) as unknown as typeof fetch;
+
+    // Default priority with active Session + Credits: 1. Session (x402) -> 2. Credits (single atomic call, no x-network-id)
+    apiMod.setCreditRequestContext({
+      userAddress: user,
+      authToken: 'wallet-tok',
+      creditsAvailableAtomics: '4000300',
+      sessionActive: true,
+      sessionAvailableAtomics: '5000000',
+    });
+
+    const res = await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
+    expect(res.status).toBe(200);
+    expect(attempts).toEqual([
+      { creditSource: null, auth: 'Bearer x402-session-jwt', network: 'eip155:84532' },
+      { creditSource: 'credits', auth: null, network: null },
+    ]);
+
+    // Streaming billing order matches strict Session -> Credits priority
+    const streamPlan = apiMod.captureStreamBilling(user);
+    expect(streamPlan.map((s) => s.source)).toEqual(['session', 'credits']);
+    expect(apiMod.streamOptions(streamPlan[1]).key).toBeNull();
+    expect(apiMod.streamOptions(streamPlan[1]).headers['x-credit-source']).toBe('credits');
+    expect(apiMod.streamOptions(streamPlan[1]).headers['x-network-id']).toBeUndefined();
+
+    // When preferredRail === 'credits': sends ONE unified x-credit-source: credits (omitting x-network-id)
+    attempts.length = 0;
+    globalThis.fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      attempts.push({
+        creditSource: h.get('x-credit-source'),
+        auth: h.get('authorization'),
+        network: h.get('x-network-id'),
+      });
+      return jsonResponse({ ok: true });
+    }) as unknown as typeof fetch;
+
+    apiMod.setCreditRequestContext({
+      userAddress: user,
+      authToken: 'wallet-tok',
+      preferredRail: 'credits',
+      creditsAvailableAtomics: '4000300',
+      sessionActive: true,
+      sessionAvailableAtomics: '5000000',
+    });
+    await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
+    expect(attempts).toEqual([{ creditSource: 'credits', auth: null, network: null }]);
+    expect(apiMod.captureStreamBilling(user).map((s) => s.source)).toEqual(['credits', 'session']);
+    expect(apiMod.hasStreamBudget()).toBe(true);
+
+    // When preferredRail === 'session': x402 session stays strictly priority #1 untouched!
+    attempts.length = 0;
+    apiMod.setCreditRequestContext({
+      userAddress: user,
+      authToken: 'wallet-tok',
+      preferredRail: 'session',
+      creditsAvailableAtomics: '7000000',
+      sessionActive: true,
+      sessionAvailableAtomics: '5000000',
+    });
+    await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
+    expect(attempts).toEqual([{ creditSource: null, auth: 'Bearer x402-session-jwt', network: 'eip155:84532' }]);
+    expect(apiMod.captureStreamBilling(user).map((s) => s.source)).toEqual(['session', 'credits']);
+  });
 });
 
 describe('OAuth helpers & v2 Checkout API client', () => {

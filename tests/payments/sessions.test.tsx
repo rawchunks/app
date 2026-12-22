@@ -80,8 +80,7 @@ vi.mock("@/lib/api/compose", () => ({
 
 import { SessionProvider } from "@/contexts/session";
 import { useSession } from "@/hooks/use-session";
-import { emptySession, readCredit, readSession, writeSession, sameScope, requireSessionSupport } from "@/lib/session";
-import { emitCreditBudget } from "@/lib/bus";
+import { emptySession, readSession, writeSession, sameScope, requireSessionSupport } from "@/lib/session";
 import { store } from '@/lib/store';
 import { audio } from '@/lib/audio/deck';
 import { closeGate } from '@/lib/gate';
@@ -109,7 +108,6 @@ beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); mock.listeners.clear(); mock.network = DEVNET; mock.connected = true; mock.eoaOnly = false; mock.solanaEoa = false; mock.currentWallet = null; mock.token = null;
   mock.fetch.mockImplementation(async path => {
     if (path === "/api/keys") return response(keyResponse());
-    if (path === "/api/credit") return response({ hasCredit: false });
     return response({ hasSession: false });
   });
   mock.support.mockImplementation(async () => ({ kinds: [{ x402Version: 2, scheme: "upto", network: mock.network, extra: { feePayer: mock.svm } }] }));
@@ -487,135 +485,28 @@ test("session support requires v2 upto for the exact selected network", () => {
   expect(() => requireSessionSupport({ kinds: [{ x402Version: 2, scheme: "upto", network: MAINNET }], extensions: [] }, DEVNET)).toThrow();
 });
 
-test("zeroCredits separates promo accounting and SessionProvider always fetches Compose Market session", async () => {
+test("zeroCredits separates promo accounting and SessionProvider prioritizes active x402 session first", async () => {
   expect(zeroCredits.availableAtomics).toBe("0");
   expect(zeroCredits.promo).toBeUndefined();
   expect(zeroCredits.packs).toEqual([]);
 
-  mock.fetch.mockImplementation(async path => {
-    if (path === "/api/credit") return response({ hasCredit: false });
-    return response({
-      hasSession: true,
-      network: DEVNET,
-      keyId: "compose-key-1",
-      token: "compose-jwt-1",
-      budgetLimit: "5000000",
-      budgetUsed: "0",
-      budgetRemaining: "5000000",
-      expiresAt: Date.now() + 60_000,
-      status: { isActive: true },
-    });
-  });
+  mock.fetch.mockImplementation(async () => response({
+    hasSession: true,
+    network: DEVNET,
+    keyId: "compose-key-1",
+    token: "compose-jwt-1",
+    budgetLimit: "5000000",
+    budgetUsed: "0",
+    budgetRemaining: "5000000",
+    expiresAt: Date.now() + 60_000,
+    status: { isActive: true },
+  }));
   await mount();
   expect(context.session.active).toBe(true);
   expect(context.session.fundingSource).toBe("wallet");
   expect(context.session.budgetRemaining).toBe("5000000");
   expect(context.hasBudget).toBe(true);
   expect(context.hasStreamBudget).toBe(true);
-  expect(context.activeSource).toBe("session");
-});
-
-test("applyFundedCredit isolates foreign scopes to storage, activates matching scope, and persists across END SESSION", async () => {
-  await mount();
-  expect(context.credit.active).toBe(false);
-  expect(context.session.active).toBe(false);
-
-  const foreignNetworkScope = { address: mock.svm, network: MAINNET as any };
-  const foreignAddressScope = { address: mock.smart, network: DEVNET as any };
-
-  act(() => {
-    context.applyFundedCredit(foreignNetworkScope, {
-      keyId: "credit-mainnet",
-      channelId: "0x1111",
-      network: MAINNET,
-      token: "tok-credit-mainnet",
-      budgetLimit: "5000000",
-      budgetUsed: "0",
-      budgetReserved: "0",
-      budgetRemaining: "5000000",
-    });
-    context.applyFundedCredit(foreignAddressScope, {
-      keyId: "credit-other-addr",
-      channelId: "0x2222",
-      network: DEVNET,
-      token: "tok-credit-other",
-      budgetLimit: "4000000",
-      budgetUsed: "500000",
-      budgetReserved: "0",
-      budgetRemaining: "3500000",
-    });
-  });
-
-  expect(context.credit.active).toBe(false);
-  expect(context.credit.keyId).toBeNull();
-  expect(readCredit(localStorage, foreignNetworkScope)).toMatchObject({
-    active: true,
-    keyId: "credit-mainnet",
-    token: "tok-credit-mainnet",
-    budgetLimit: "5000000",
-    budgetRemaining: "5000000",
-  });
-  expect(readCredit(localStorage, foreignAddressScope)).toMatchObject({
-    active: true,
-    keyId: "credit-other-addr",
-    token: "tok-credit-other",
-    budgetUsed: "500000",
-  });
-
-  const matchingScope = { address: mock.svm, network: DEVNET as any };
-  act(() => {
-    context.applyFundedCredit(matchingScope, {
-      keyId: "credit-devnet",
-      channelId: "0x3333",
-      network: DEVNET,
-      token: "tok-credit-devnet",
-      budgetLimit: "10000000",
-      budgetUsed: "500000",
-      budgetReserved: "0",
-      budgetRemaining: "9500000",
-    });
-  });
-
-  expect(context.credit).toMatchObject({
-    active: true,
-    userAddress: mock.svm,
-    network: DEVNET,
-    keyId: "credit-devnet",
-    token: "tok-credit-devnet",
-    budgetLimit: "10000000",
-    budgetRemaining: "9500000",
-    budgetUsed: "500000",
-  });
-  expect(context.activeSource).toBe("credit");
-  expect(context.hasBudget).toBe(true);
-  expect(context.hasStreamBudget).toBe(true);
-  expect(readCredit(localStorage, matchingScope)?.token).toBe("tok-credit-devnet");
-
-  // Live credit budget sync via bus
-  act(() => {
-    emitCreditBudget({
-      userAddress: mock.svm,
-      network: DEVNET,
-      limitWei: "10000000",
-      usedWei: "1500000",
-      lockedWei: "200000",
-      remainingWei: "8300000",
-    });
-  });
-  expect(context.credit.budgetRemaining).toBe("8300000");
-  expect(context.credit.budgetUsed).toBe("1500000");
-  expect(context.credit.budgetReserved).toBe("200000");
-
-  // Starting and ending an ephemeral session must NEVER clear persistent credits
-  await act(async () => { await context.createSession("1000000", 1); });
-  expect(context.session.active).toBe(true);
-  const previous = mock.fetch.getMockImplementation()!;
-  mock.fetch.mockImplementation(async (path: string, init: any) => {
-    if (init?.method === "DELETE") return response({ success: true });
-    return previous(path, init);
-  });
-  await act(async () => { await context.endSession(); });
-  expect(context.session.active).toBe(false);
-  expect(context.credit.active).toBe(true);
-  expect(context.credit.budgetRemaining).toBe("8300000");
+  expect(context.activeRail).toBe("session");
+  expect(mock.fetch).not.toHaveBeenCalledWith("/api/credit", expect.anything());
 });

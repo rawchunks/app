@@ -1353,7 +1353,7 @@ export function useJobs({
   loadSongData,
   onClearTaskPrompt,
 }: JobsOptions) {
-  const { refreshSession, refreshCredits, activeSource, credits, creditsEnabled, hasStreamBudget } = useSession();
+  const { refreshSession, refreshCredits, activeRail, session, unifiedCreditsAtomics, creditsEnabled } = useSession();
   const operations = useDawStore((s) => s.operations);
   const activeOps = operations.filter(
     (op) => op.status === 'submitting' || op.status === 'pending' || op.status === 'processing',
@@ -1702,10 +1702,10 @@ export function useJobs({
       if (
         !retry &&
         creditsEnabled &&
-        activeSource === 'promo' &&
-        !hasStreamBudget &&
+        activeRail === 'credits' &&
+        !session.active &&
         requiredCredits !== null &&
-        !hasSufficientCreditsForJob(credits?.availableAtomics, requiredCredits)
+        !hasSufficientCreditsForJob(unifiedCreditsAtomics, requiredCredits)
       ) {
         const funded = await openGate({
           steps: ['terms', 'funding'],
@@ -2128,8 +2128,9 @@ export function useJobs({
       targetDuration,
       selectedTrackId,
       song,
-      activeSource,
-      credits,
+      activeRail,
+      session.active,
+      unifiedCreditsAtomics,
       creditsEnabled,
       onClearTaskPrompt,
       showResult,

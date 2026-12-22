@@ -19,24 +19,18 @@ import type {
   ActiveSessionMetadata,
   KeyCreateResponse,
 } from "@compose-market/sdk";
-import type { NetworkId } from "@compose-market/sdk/chains";
 import { useChain } from "@/contexts/network";
 import { useSelectedUserAddress } from "@/hooks/use-address";
 import { useCreditAccount, type CompletedTopUp } from "@/hooks/use-credits";
 import { useScopeGuard } from "@/hooks/use-guard";
 import {
-  emptyCredit,
   emptySession,
-  readCredit,
   readSession,
   requireSessionSupport,
-  resolveCardRail,
   sameScope,
   scopeKey,
   sessionFromKey,
-  writeCredit,
   writeSession,
-  type Credit,
   type Scope,
   type SessionState,
 } from "@/lib/session";
@@ -48,65 +42,43 @@ import {
   getChainObject,
 } from "@/lib/chain/registry";
 import { compose } from "@/lib/api/compose";
-import { api, setCreditRequestContext, type FundingSource } from "@/lib/api/client";
+import {
+  api,
+  setCreditRequestContext,
+  type PaymentRail,
+} from "@/lib/api/client";
 import {
   formatActionablePaymentError,
   getCheckoutSessionStatus,
   invalidateWarmTopupSession,
 } from "@/lib/checkout";
-import type { CreditBalance } from "@/lib/credits";
+import {
+  sumUnifiedCreditsAtomics,
+  type CreditBalance,
+} from "@/lib/credits";
 import { credits as formatCredits } from "@/lib/format";
 import { store } from "@/lib/store";
 import { getSmartAccountAdminWallet } from "@/lib/evm/wallet";
-import { readPreferredFundingSource, writePreferredFundingSource } from "@/lib/storage/catalog";
-import { onCreditBudget, onCreditCharge, onPayment, type PaymentEvent } from "@/lib/bus";
+import {
+  readPreferredPaymentRail,
+  writePreferredPaymentRail,
+} from "@/lib/storage/catalog";
+import { onCreditCharge, onPayment, type PaymentEvent } from "@/lib/bus";
 import { isSolanaBrowserAccount } from "@/lib/svm/wallet";
 import { approveTempoSession } from "@/lib/evm/tempo";
 
-const CARD_NETWORKS = new Set<string>([
-  "eip155:8453",
-  "eip155:84532",
-  "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-  "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
-]);
-
-interface Reply {
-  active: boolean;
-  keyId?: string;
-  channelId?: string;
-  network?: NetworkId;
-  token?: string;
-  budgetLimit?: string;
-  budgetUsed?: string;
-  budgetReserved?: string;
-  budgetRemaining?: string;
-  fundingMode?: "evm-batch" | "svm-batch";
-}
-
-export interface Funded {
-  keyId: string;
-  channelId: string;
-  network: string;
-  token: string;
-  budgetLimit: string;
-  budgetUsed?: string;
-  budgetReserved?: string;
-  budgetRemaining: string;
-  fundingMode?: "evm-batch" | "svm-batch";
-}
+export type { PaymentRail };
 
 export interface SessionContextValue {
-  credit: Credit;
   session: SessionState;
-  activeSource: FundingSource;
-  setActiveSource: (source: FundingSource) => void;
+  unifiedCreditsAtomics: string;
+  activeRail: PaymentRail;
+  setActiveRail: (rail: PaymentRail) => void;
   hasBudget: boolean;
   hasStreamBudget: boolean;
   isCreating: boolean;
   error: string | null;
   createSession: (budgetWei: string, durationHours: number) => Promise<KeyCreateResponse>;
-  applyFundedCredit: (targetScope: Scope, credit: Funded) => void;
-  refreshCredit: () => Promise<void>;
   refreshSession: () => Promise<void>;
   clearSession: () => void;
   endSession: () => Promise<void>;
@@ -139,8 +111,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   const {
     userAddress,
     readAddress,
-    evmAddress,
-    svmAddress,
     isReconnecting,
     evmSignerAddress,
     activate,
@@ -159,36 +129,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   const { generation, mountedRef } = guard;
   const credits = useCreditAccount();
 
-  const creditScope = useMemo<Scope | null>(() => {
-    if (!liveAddress && !isReconnecting) return null;
-    if (selectedNetwork && CARD_NETWORKS.has(selectedNetwork)) {
-      const matched = isSolanaNetwork(selectedNetwork)
-        ? (svmAddress || (liveAddress && !liveAddress.startsWith("0x") ? liveAddress : null))
-        : (evmAddress || (liveAddress && liveAddress.startsWith("0x") ? liveAddress : null));
-      if (matched) return { address: matched, network: selectedNetwork };
-    }
-    return resolveCardRail({
-      chains,
-      evmAddress,
-      svmAddress,
-      userAddress: liveAddress,
-      readAddress: isReconnecting ? readAddress : null,
-      creditOwner: credits.owner,
-    });
-  }, [selectedNetwork, chains, evmAddress, svmAddress, liveAddress, readAddress, isReconnecting, credits.owner]);
-
-  const creditKey = creditScope ? scopeKey(creditScope) : null;
-
-  const [storedCredit, setCredit] = useState<Credit>(() => {
-    if (typeof window === "undefined" || !creditScope) return emptyCredit;
-    try { return readCredit(localStorage, creditScope) ?? emptyCredit; } catch { return emptyCredit; }
-  });
-  const credit = creditScope && sameScope(storedCredit, creditScope)
-    ? storedCredit
-    : (creditScope && typeof window !== "undefined" ? (readCredit(localStorage, creditScope) ?? emptyCredit) : emptyCredit);
-  const creditRef = useRef(credit);
-  creditRef.current = credit;
-
   const [storedSession, setSession] = useState<SessionState>(() => {
     if (typeof window === "undefined" || !displayScope) return emptySession;
     try { return readSession(localStorage, displayScope) ?? emptySession; } catch { return emptySession; }
@@ -199,32 +139,33 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
-  const [preferredSource, setPreferredSourceState] = useState<FundingSource | null>(() => readPreferredFundingSource(credits.owner));
+  const [preferredRail, setPreferredRailState] = useState<PaymentRail | null>(() => readPreferredPaymentRail(credits.owner));
   useEffect(() => {
-    setPreferredSourceState(readPreferredFundingSource(credits.owner));
+    setPreferredRailState(readPreferredPaymentRail(credits.owner));
   }, [credits.owner]);
 
-  const setActiveSource = useCallback((source: FundingSource) => {
-    setPreferredSourceState(source);
-    writePreferredFundingSource(credits.owner, source);
+  const setActiveRail = useCallback((rail: PaymentRail) => {
+    setPreferredRailState(rail);
+    writePreferredPaymentRail(credits.owner, rail);
   }, [credits.owner]);
 
-  const creditActive = Boolean(credit.active && credit.token && BigInt(credit.budgetRemaining || "0") > 0n);
   const sessionActive = Boolean(session.active && session.token && BigInt(session.budgetRemaining || "0") > 0n);
-  const promoAvailableAtomics = credits.balance.promo?.availableAtomics || "0";
-  const promoAvailable = BigInt(promoAvailableAtomics) > 0n;
-  const hasStreamBudget = creditActive || sessionActive;
-  const hasBudget = hasStreamBudget || promoAvailable;
+  const unifiedCreditsAtomics = useMemo(
+    () => sumUnifiedCreditsAtomics(credits.balance),
+    [credits.balance],
+  );
+  const hasUnifiedCredits = BigInt(unifiedCreditsAtomics) > 0n;
+  const hasStreamBudget = hasUnifiedCredits || sessionActive;
+  const hasBudget = hasStreamBudget;
 
-  const activeSource: FundingSource = useMemo(() => {
-    if (preferredSource === "promo" && promoAvailable) return "promo";
-    if (preferredSource === "credit" && creditActive) return "credit";
-    if (preferredSource === "session" && sessionActive) return "session";
-    if (creditActive) return "credit";
+  // Strict default priority: 1. Session (x402) -> 2. Credits (promo, card -> royalties)
+  const activeRail: PaymentRail = useMemo(() => {
+    if (preferredRail === "session" && sessionActive) return "session";
+    if (preferredRail === "credits" && hasUnifiedCredits) return "credits";
     if (sessionActive) return "session";
-    if (promoAvailable) return "promo";
-    return preferredSource ?? "credit";
-  }, [preferredSource, creditActive, sessionActive, promoAvailable]);
+    if (hasUnifiedCredits) return "credits";
+    return preferredRail ?? "credits";
+  }, [preferredRail, hasUnifiedCredits, sessionActive]);
 
   const effectiveCreditAddr = liveAddress ?? (isReconnecting ? readAddress : null);
   useLayoutEffect(() => {
@@ -232,13 +173,10 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       setCreditRequestContext({
         userAddress: effectiveCreditAddr,
         authToken: credits.authToken ?? "",
-        preferredSource: activeSource,
-        creditToken: creditActive ? credit.token : null,
-        creditAddress: creditActive ? credit.userAddress : null,
-        creditNetwork: creditActive ? credit.network : null,
-        creditAvailableAtomics: creditActive ? credit.budgetRemaining : "0",
+        preferredRail: activeRail,
+        sessionActive,
         sessionAvailableAtomics: sessionActive ? session.budgetRemaining : "0",
-        promoAvailableAtomics,
+        creditsAvailableAtomics: unifiedCreditsAtomics,
       });
     } else {
       setCreditRequestContext(null);
@@ -246,15 +184,10 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   }, [
     effectiveCreditAddr,
     credits.authToken,
-    activeSource,
-    creditActive,
-    credit.token,
-    credit.userAddress,
-    credit.network,
-    credit.budgetRemaining,
+    activeRail,
     sessionActive,
     session.budgetRemaining,
-    promoAvailableAtomics,
+    unifiedCreditsAtomics,
   ]);
 
   useEffect(() => {
@@ -264,7 +197,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   const [creation, setCreation] = useState<{ key: string | null; generation: number; pending: boolean; error: string | null }>({ key: null, generation: 0, pending: false, error: null });
   const creating = useRef<number | null>(null);
   const refreshController = useRef<AbortController | null>(null);
-  const creditController = useRef<AbortController | null>(null);
   const attachedRef = useRef<string | null>(null);
   const queryClient = useContext(QueryClientContext);
   const lastBalanceInvalidateRef = useRef(0);
@@ -290,56 +222,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
     }
     if (token) compose.keys.use(token);
   }, []);
-
-  const refreshCredit = useCallback(async () => {
-    if (!creditScope) return;
-    creditController.current?.abort();
-    const controller = new AbortController();
-    creditController.current = controller;
-    const targetScope = creditScope;
-    try {
-      const response = await compose.fetch("/api/credit", {
-        method: "GET",
-        userAddress: targetScope.address,
-        network: targetScope.network,
-        key: null,
-        paymentMode: "key",
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`Credit refresh failed (${response.status})`);
-      const data = await response.json() as Reply;
-      if (controller.signal.aborted) return;
-      if (data.network && data.network !== targetScope.network) {
-        throw new Error("The credit response belongs to another network");
-      }
-      if (!data.active || !data.token) {
-        creditRef.current = emptyCredit;
-        setCredit(emptyCredit);
-        try { writeCredit(localStorage, targetScope, emptyCredit); } catch { /* Optional cache. */ }
-        return;
-      }
-      const next: Credit = {
-        active: true,
-        userAddress: targetScope.address,
-        network: targetScope.network,
-        keyId: data.keyId ?? null,
-        channelId: data.channelId ?? null,
-        token: data.token,
-        budgetLimit: data.budgetLimit ?? "0",
-        budgetUsed: data.budgetUsed ?? "0",
-        budgetReserved: data.budgetReserved ?? "0",
-        budgetRemaining: data.budgetRemaining ?? "0",
-        ...(data.fundingMode ? { fundingMode: data.fundingMode } : {}),
-      };
-      creditRef.current = next;
-      setCredit(next);
-      try { writeCredit(localStorage, targetScope, next); } catch { /* Optional cache. */ }
-      invalidateBalances();
-    } catch (cause) {
-      if (!controller.signal.aborted) console.warn("[credit] refresh failed", cause);
-    }
-  }, [creditKey, invalidateBalances]);
 
   const refreshSession = useCallback(async () => {
     if (!scope || creating.current === generation) return;
@@ -387,27 +269,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   }, [key, generation, identityKey, guard, assertCurrent, attach, invalidateBalances]);
 
   useEffect(() => {
-    creditController.current?.abort();
-    if (!creditScope) {
-      creditRef.current = emptyCredit;
-      setCredit(emptyCredit);
-      return;
-    }
-    let cached: Credit | null = null;
-    try { cached = readCredit(localStorage, creditScope); } catch { /* Optional cache. */ }
-    const initial = cached ?? emptyCredit;
-    creditRef.current = initial;
-    setCredit(initial);
-    void refreshCredit();
-    return () => { creditController.current?.abort(); };
-  }, [creditKey, refreshCredit]);
-
-  useEffect(() => {
-    if (!creditScope || !sameScope(storedCredit, creditScope)) return;
-    try { writeCredit(localStorage, creditScope, storedCredit); } catch { /* Optional cache. */ }
-  }, [storedCredit, creditKey]);
-
-  useEffect(() => {
     refreshController.current?.abort();
     if (!scope) {
       if (isReconnecting && displayScope) return;
@@ -432,7 +293,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   useEffect(() => {
     return () => {
       refreshController.current?.abort();
-      creditController.current?.abort();
     };
   }, []);
 
@@ -542,34 +402,13 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
   }, [checkoutAuthReady, effectiveCreditAddr, credits.refresh, queryClient]);
 
   useEffect(() => {
-    if (!creditScope) return;
-    const targetScope = creditScope;
-    const unsubBudget = onCreditBudget(event => {
-      if (event.userAddress && event.network && !sameScope(event, targetScope)) return;
-      setCredit(previous => {
-        if (!sameScope(previous, targetScope)) return previous;
-        const next: Credit = {
-          ...previous,
-          budgetLimit: event.limitWei ?? previous.budgetLimit,
-          budgetUsed: event.usedWei ?? previous.budgetUsed,
-          budgetReserved: event.lockedWei ?? previous.budgetReserved,
-          budgetRemaining: event.remainingWei ?? previous.budgetRemaining,
-        };
-        creditRef.current = next;
-        try { writeCredit(localStorage, targetScope, next); } catch { /* Optional cache. */ }
-        return next;
-      });
-      invalidateBalances();
-    });
     const unsubCharge = onCreditCharge(() => {
-      void refreshCredit();
       void credits.refresh();
     });
     return () => {
-      unsubBudget();
       unsubCharge();
     };
-  }, [creditKey, refreshCredit, credits.refresh, invalidateBalances]);
+  }, [credits.refresh]);
 
   useEffect(() => {
     if (!scope) return;
@@ -622,7 +461,6 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       }
       invalidateBalances(true);
       void refreshSession();
-      void refreshCredit();
       void credits.refresh();
       if (detail?.txHash) {
         if (settledTimer) clearTimeout(settledTimer);
@@ -637,7 +475,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       unsubPayment();
       disposers.forEach(dispose => dispose());
     };
-  }, [key, generation, identityKey, guard, mountedRef, refreshSession, refreshCredit, invalidateBalances, credits.refresh]);
+  }, [key, generation, identityKey, guard, mountedRef, refreshSession, invalidateBalances, credits.refresh]);
 
   useEffect(() => {
     if (!scope || !session.active) return;
@@ -777,7 +615,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       refreshController.current?.abort();
       attach(scope, created.token);
       setSession(next);
-      setActiveSource("session");
+      setActiveRail("session");
       invalidateBalances(true);
       return created;
     } catch (cause) {
@@ -787,40 +625,7 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       creating.current = null;
       if (guard.isCurrent(generation, identityKey)) setCreation(previous => ({ ...previous, pending: false }));
     }
-  }, [key, generation, identityKey, guard, config, account, adminWallet, evmSignerAddress, activate, assertCurrent, attach, setActiveSource, invalidateBalances]);
-
-  const applyFundedCredit = useCallback((targetScope: Scope, funded: Funded) => {
-    const limitBig = BigInt(funded.budgetLimit);
-    const remainingBig = BigInt(funded.budgetRemaining);
-    const budgetUsed =
-      funded.budgetUsed ?? (limitBig > remainingBig ? (limitBig - remainingBig).toString() : "0");
-    const next: Credit = {
-      active: true,
-      userAddress: targetScope.address,
-      network: targetScope.network,
-      keyId: funded.keyId,
-      channelId: funded.channelId,
-      token: funded.token,
-      budgetLimit: funded.budgetLimit,
-      budgetUsed,
-      budgetReserved: funded.budgetReserved ?? "0",
-      budgetRemaining: funded.budgetRemaining,
-      ...(funded.fundingMode ? { fundingMode: funded.fundingMode } : {}),
-    };
-    try {
-      writeCredit(localStorage, targetScope, next);
-    } catch (err) {
-      console.warn("[credit] Failed to cache funded credit:", err);
-    }
-    if (!creditScope || !sameScope({ userAddress: targetScope.address, network: targetScope.network }, creditScope)) {
-      return;
-    }
-    creditController.current?.abort();
-    creditRef.current = next;
-    setCredit(next);
-    setActiveSource("credit");
-    invalidateBalances(true);
-  }, [creditScope, setActiveSource, invalidateBalances]);
+  }, [key, generation, identityKey, guard, config, account, adminWallet, evmSignerAddress, activate, assertCurrent, attach, setActiveRail, invalidateBalances]);
 
   const clearSession = useCallback(() => {
     if (!scope) return;
@@ -854,8 +659,8 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
 
   const handleClaimPromoCredits = useCallback(async () => {
     await credits.claimPromo();
-    setActiveSource("promo");
-  }, [credits.claimPromo, setActiveSource]);
+    if (!sessionActive) setActiveRail("credits");
+  }, [credits.claimPromo, sessionActive, setActiveRail]);
 
   const handleCompleteCreditPurchase = useCallback(async (operationId: string) => {
     return credits.completePurchase(operationId);
@@ -863,10 +668,10 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
 
   return (
     <SessionContext.Provider value={{
-      credit, session, activeSource, setActiveSource, hasBudget, hasStreamBudget,
+      session, unifiedCreditsAtomics, activeRail, setActiveRail, hasBudget, hasStreamBudget,
       isCreating: creation.key === key && creation.generation === generation && creation.pending,
       error: creation.key === key && creation.generation === generation ? creation.error : null,
-      createSession, applyFundedCredit, refreshCredit, refreshSession, clearSession, endSession,
+      createSession, refreshSession, clearSession, endSession,
       credits: credits.balance, creditsLoading: credits.loading, creditsError: credits.error, creditsEnabled: credits.enabled, creditOwner: credits.owner,
       refreshCredits: credits.refresh, claimPromoCredits: handleClaimPromoCredits, completeCreditPurchase: handleCompleteCreditPurchase,
     }}>

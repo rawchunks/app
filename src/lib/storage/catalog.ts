@@ -3,7 +3,7 @@ import type { Song, Voice } from '../schema';
 import type { CreditBalance } from '../credits';
 import type { Timed } from './quota';
 
-export type FundingSource = 'promo' | 'credit' | 'session';
+export type PaymentRail = 'credits' | 'session';
 
 export interface CreditsSnapshot {
   balance: CreditBalance;
@@ -42,20 +42,22 @@ export function writeCachedCredits(address: string, balance: CreditBalance): voi
   } catch { }
 }
 
-export function readPreferredFundingSource(owner?: string | null): FundingSource | null {
+export function readPreferredPaymentRail(owner?: string | null): PaymentRail | null {
   if (typeof window === 'undefined' || !owner) return null;
   try {
-    const val = localStorage.getItem(`funding-source:${canonical(owner)}`);
-    return val === 'promo' || val === 'credit' || val === 'session' ? val : null;
+    const canon = canonical(owner);
+    const rail = localStorage.getItem(`payment-rail:${canon}`);
+    if (rail === 'credits' || rail === 'session') return rail;
+    return null;
   } catch {
     return null;
   }
 }
 
-export function writePreferredFundingSource(owner: string | null | undefined, source: FundingSource): void {
+export function writePreferredPaymentRail(owner: string | null | undefined, rail: PaymentRail): void {
   if (typeof window === 'undefined' || !owner) return;
   try {
-    localStorage.setItem(`funding-source:${canonical(owner)}`, source);
+    localStorage.setItem(`payment-rail:${canonical(owner)}`, rail);
   } catch { }
 }
 
