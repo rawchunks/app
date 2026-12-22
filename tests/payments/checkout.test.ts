@@ -75,6 +75,32 @@ function jsonResponse(body: unknown, status = 200, headers?: Record<string, stri
   });
 }
 
+describe('HTML preconnects & Vercel CSP/Permissions-Policy', () => {
+  it('configures checkout preconnects, payment Permissions-Policy, and zero Connect JS or crypto-onramp origins', () => {
+    const appRoot = path.resolve(__dirname, '../..');
+    const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+    expect(html).toContain('https://js.stripe.com');
+    expect(html).toContain('https://api.stripe.com');
+    expect(html).toContain('https://m.stripe.network');
+    expect(html).toContain('https://api.rawchunks.space');
+    expect(html).not.toContain('crypto-onramp');
+    expect(html).not.toContain('connect-js.stripe.com');
+
+    const vercelRaw = fs.readFileSync(path.join(appRoot, 'vercel.json'), 'utf8');
+    const vercel = JSON.parse(vercelRaw);
+    const rootHeaders = vercel.headers.find((h: { source: string }) => h.source === '/(.*)')?.headers ?? [];
+    const permPolicy = rootHeaders.find((h: { key: string }) => h.key === 'Permissions-Policy')?.value ?? '';
+    const csp = rootHeaders.find((h: { key: string }) => h.key === 'Content-Security-Policy')?.value ?? '';
+
+    expect(permPolicy).toBe('payment=(self "https://js.stripe.com" "https://checkout.stripe.com")');
+    expect(csp).toContain('https://js.stripe.com');
+    expect(csp).toContain('https://pay.google.com');
+    expect(csp).toContain('https://checkout.stripe.com');
+    expect(csp).toContain('https://api.stripe.com');
+    expect(csp).not.toContain('connect-js.stripe.com');
+  });
+});
+
 describe('Unified Credits parsing, summation, and burn precedence', () => {
   it('parses 3-source Neon credits with canRedeem flags and sums Neon + active Compose credit into one unified balance', async () => {
     const {
