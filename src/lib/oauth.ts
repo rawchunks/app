@@ -59,6 +59,80 @@ export function getStoredOAuthProfile(platform: string): VerifiedOAuthProfile | 
   return current[key] || null;
 }
 
+const PREFERRED_PROVIDERS: readonly RawchunksOAuthProvider[] = [
+  'google',
+  'github',
+  'discord',
+  'x',
+  'telegram',
+];
+
+function normalizeEmail(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 254 || trimmed.includes(' ')) return null;
+  const at = trimmed.indexOf('@');
+  if (at <= 0 || at !== trimmed.lastIndexOf('@')) return null;
+  const domain = trimmed.slice(at + 1);
+  const dot = domain.lastIndexOf('.');
+  if (dot <= 0 || dot >= domain.length - 1) return null;
+  return trimmed;
+}
+
+function normalizeName(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 120 || trimmed.includes('@')) return null;
+  return trimmed;
+}
+
+function getOrderedStoredProfiles(): VerifiedOAuthProfile[] {
+  const stored = loadProfilesFromStorage();
+  const seen = new Set<string>();
+  const orderedKeys: string[] = [];
+
+  for (const provider of PREFERRED_PROVIDERS) {
+    orderedKeys.push(provider);
+    seen.add(provider);
+  }
+  for (const key of memoryProfiles.keys()) {
+    if (!seen.has(key)) {
+      orderedKeys.push(key);
+      seen.add(key);
+    }
+  }
+  for (const key of Object.keys(stored)) {
+    const lower = key.toLowerCase();
+    if (!seen.has(lower)) {
+      orderedKeys.push(key);
+      seen.add(lower);
+    }
+  }
+
+  const profiles: VerifiedOAuthProfile[] = [];
+  for (const key of orderedKeys) {
+    const profile = stored[key] ?? memoryProfiles.get(key.toLowerCase()) ?? null;
+    if (profile) profiles.push(profile);
+  }
+  return profiles;
+}
+
+export function getStoredOAuthEmail(): string | null {
+  for (const profile of getOrderedStoredProfiles()) {
+    const email = normalizeEmail(profile.email) ?? normalizeEmail(profile.authIdentifier);
+    if (email) return email;
+  }
+  return null;
+}
+
+export function getStoredOAuthName(): string | null {
+  for (const profile of getOrderedStoredProfiles()) {
+    const name = normalizeName(profile.name);
+    if (name) return name;
+  }
+  return null;
+}
+
 export function clearStoredOAuthProfile(platform: string): void {
   const key = platform.toLowerCase();
   memoryProfiles.delete(key);

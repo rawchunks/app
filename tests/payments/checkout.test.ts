@@ -121,3 +121,65 @@ describe('Unified Credits parsing, summation, and burn precedence', () => {
   });
 
 });
+
+describe('OAuth helpers & v2 Checkout API client', () => {
+  it('extracts stored OAuth email and legal name cleanly from localStorage["oauth-profiles"]', async () => {
+    const { getStoredOAuthEmail, getStoredOAuthName } = await import('@/lib/oauth');
+    expect(getStoredOAuthEmail()).toBeNull();
+    expect(getStoredOAuthName()).toBeNull();
+
+    localStorage.setItem(
+      'oauth-profiles',
+      JSON.stringify({
+        x: { platform: 'x', providerId: 'x', providerUserId: '1', handle: '@jelly', url: '', email: null, name: 'X Alias' },
+        google: {
+          platform: 'google',
+          providerId: 'google',
+          providerUserId: '2',
+          handle: 'jelly',
+          url: '',
+          email: 'jelly@rawchunks.space',
+          name: 'Marco Rossi',
+        },
+      }),
+    );
+    expect(getStoredOAuthEmail()).toBe('jelly@rawchunks.space');
+    expect(getStoredOAuthName()).toBe('Marco Rossi');
+
+    // Ignores email-like names
+    localStorage.setItem(
+      'oauth-profiles',
+      JSON.stringify({
+        google: {
+          platform: 'google',
+          providerId: 'google',
+          providerUserId: '2',
+          handle: 'jelly',
+          url: '',
+          email: 'jelly@rawchunks.space',
+          name: 'jelly@rawchunks.space',
+        },
+      }),
+    );
+    expect(getStoredOAuthName()).toBeNull();
+  });
+
+  it('maps actionable decline codes without leaking vendor names', async () => {
+    const { formatActionablePaymentError } = await import('@/lib/checkout');
+
+    expect(formatActionablePaymentError({ code: 'incorrect_cvc' })).toContain('security code (CVC)');
+    expect(formatActionablePaymentError({ decline_code: 'expired_card' })).toContain('expired');
+    expect(formatActionablePaymentError({ error: { decline_code: 'insufficient_funds' } })).toContain(
+      'Insufficient funds',
+    );
+    expect(formatActionablePaymentError({ code: 'authentication_required' })).toContain('3D Secure');
+    expect(formatActionablePaymentError({ code: 'card_declined' })).toContain('bank declined');
+
+    for (const vendor of ['Stripe', 'Neon', 'Thirdweb', 'Valkey', 'compose.market']) {
+      const msg = formatActionablePaymentError(new Error(`${vendor} gateway failed`), 'Safe fallback');
+      expect(msg).toBe('Safe fallback');
+      expect(msg.toLowerCase()).not.toContain(vendor.toLowerCase());
+    }
+  });
+
+});
