@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
+import { toast } from "sonner";
 import * as thirdwebReact from "thirdweb/react";
 import { useActiveAccount, useAdminWallet } from "thirdweb/react";
 import { getContract, sendTransaction, waitForReceipt } from "thirdweb";
@@ -47,8 +48,14 @@ import {
   getChainObject,
 } from "@/lib/chain/registry";
 import { compose } from "@/lib/api/compose";
-import { setCreditRequestContext, type FundingSource } from "@/lib/api/client";
+import { api, setCreditRequestContext, type FundingSource } from "@/lib/api/client";
+import {
+  formatActionablePaymentError,
+  getCheckoutSessionStatus,
+  invalidateWarmTopupSession,
+} from "@/lib/checkout";
 import type { CreditBalance } from "@/lib/credits";
+import { credits as formatCredits } from "@/lib/format";
 import { store } from "@/lib/store";
 import { getSmartAccountAdminWallet } from "@/lib/evm/wallet";
 import { readPreferredFundingSource, writePreferredFundingSource } from "@/lib/storage/catalog";
@@ -428,6 +435,111 @@ export function SessionProvider({ children, userAddress: propUserAddress }: Sess
       creditController.current?.abort();
     };
   }, []);
+
+  const handledCheckoutReturnRef = useRef<string | null>(null);
+  const checkoutAuthReady = Boolean(
+    effectiveCreditAddr &&
+    (!isReconnecting || Boolean(credits.authToken) || Boolean(api.getSignedSessionToken(effectiveCreditAddr)))
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const checkoutState = params.get("checkout");
+    if (!checkoutState) return;
+
+    const stripCheckoutParams = () => {
+      const next = new URL(window.location.href);
+      next.searchParams.delete("checkout");
+      next.searchParams.delete("session_id");
+      const clean = `${next.pathname}${next.search}${next.hash}`;
+      window.history.replaceState(window.history.state, "", clean || "/");
+    };
+
+    if (checkoutState === "cancelled") {
+      stripCheckoutParams();
+      return;
+    }
+
+    if (checkoutState !== "return") return;
+    const sessionId = (params.get("session_id") ?? "").trim();
+    if (!sessionId) {
+      stripCheckoutParams();
+      return;
+    }
+    if (!checkoutAuthReady || !effectiveCreditAddr) return;
+    if (handledCheckoutReturnRef.current === sessionId) return;
+    handledCheckoutReturnRef.current = sessionId;
+    stripCheckoutParams();
+
+    let cancelled = false;
+    void (async () => {
+      const deadline = Date.now() + 25_000;
+      let attempt = 0;
+      try {
+        while (!cancelled) {
+          const status = await getCheckoutSessionStatus(sessionId);
+          if (cancelled) return;
+          if (status.fulfilled) {
+            invalidateWarmTopupSession(effectiveCreditAddr);
+            await credits.refresh().catch(() => undefined);
+            if (status.purpose === "license") {
+              if (status.songId) {
+                await api
+                  .fetch(`/api/songs/${encodeURIComponent(status.songId)}/remix`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ ensureOnly: true }),
+                  })
+                  .catch(() => undefined);
+              }
+              if (queryClient) {
+                if (status.songId) {
+                  void queryClient.invalidateQueries({ queryKey: ["license", status.songId] });
+                }
+                void queryClient.invalidateQueries({ queryKey: ["license"] });
+                void queryClient.invalidateQueries({ queryKey: ["credits"] });
+                void queryClient.invalidateQueries({ queryKey: ["songs", "creator"] });
+              }
+              toast.success("License unlocked — stems are ready in Workspace");
+            } else {
+              if (queryClient) {
+                void queryClient.invalidateQueries({ queryKey: ["credits"] });
+              }
+              const creditedAtomics = status.creditedAtomics ?? status.amountAtomics ?? "0";
+              toast.success(`+${formatCredits(creditedAtomics)} CR added`);
+            }
+            return;
+          }
+          if (status.status === "expired" || status.status === "failed") {
+            toast.error("Checkout session expired. Please try again.");
+            return;
+          }
+          if (Date.now() >= deadline) {
+            toast.info("Payment received. Your balance will update shortly.");
+            void credits.refresh();
+            return;
+          }
+          const delay = attempt < 3 ? 500 : 1_200;
+          attempt += 1;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      } catch (err) {
+        if (!cancelled) {
+          toast.error(
+            formatActionablePaymentError(
+              err,
+              "Could not verify payment status. Refresh your balance shortly.",
+            ),
+          );
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [checkoutAuthReady, effectiveCreditAddr, credits.refresh, queryClient]);
 
   useEffect(() => {
     if (!creditScope) return;
