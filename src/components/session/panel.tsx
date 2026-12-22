@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, type ReactNode } from 'react';
+import React, { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { CircleDollarSign, CreditCard, RefreshCw, Sparkles, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { NetworkGlyph } from '@/components/auth/network';
@@ -10,6 +10,7 @@ import { useChain } from '@/contexts/network';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useMultiChainBalance } from '@/hooks/use-multichain';
 import { useSession, type FundingSource } from '@/hooks/use-session';
+import { warmCheckout, warmTopupSession } from '@/lib/checkout';
 import { isPromoEligible } from '@/lib/credits';
 import {
   credits as formatCredits,
@@ -17,15 +18,15 @@ import {
   remaining as formatTimeRemaining,
 } from '@/lib/format';
 import { openGate, type Funding } from '@/lib/gate';
-import { warmOnramp } from '@/lib/onramp';
-import { resolveCardRail } from '@/lib/session';
 import { cn } from '@/lib/utils';
 import { SessionSetup } from './setup';
 import { SessionStatus } from './status';
 
 export interface FundingPanelProps {
+  isOpen?: boolean;
   onDone: () => void;
   onCancel?: () => void;
+  onStepChange?: (step: 'overview' | 'card' | 'crypto') => void;
   reason?: string | null;
   funding?: Funding | null;
   action?: 'studio' | 'stream' | null;
@@ -34,8 +35,10 @@ export interface FundingPanelProps {
 type FundingStep = 'overview' | 'card' | 'crypto';
 
 export const FundingPanel: React.FC<FundingPanelProps> = ({
+  isOpen = true,
   onDone,
   onCancel,
+  onStepChange,
   reason,
   funding,
   action,
@@ -75,51 +78,36 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
   const [refreshingAll, setRefreshingAll] = useState(false);
 
   useEffect(() => {
+    if (!isOpen) {
+      setStep('overview');
+      return;
+    }
     if (funding === 'card') setStep('card');
     else if (funding === 'usdc') setStep('crypto');
     else if (funding === 'campaign') setStep('overview');
-  }, [funding]);
+  }, [isOpen, funding]);
 
-  const cardRail = useMemo(
-    () =>
-      resolveCardRail({
-        chains,
-        evmAddress,
-        svmAddress,
-        userAddress,
-        readAddress,
-        creditOwner,
-      }),
-    [chains, creditOwner, evmAddress, readAddress, svmAddress, userAddress],
-  );
-
-  // #313: Pre-warm onramp API caches, Link intent, and Stripe coordinator immediately on modal mount
   useEffect(() => {
-    if (!cardRail) return;
-    warmOnramp({
-      userAddress: cardRail.address,
-      network: cardRail.network,
-      walletAddress: cardRail.address,
-      prefetchIntent: true,
-      sdk: true,
-    });
-  }, [cardRail]);
+    onStepChange?.(step);
+  }, [step, onStepChange]);
 
-  const warmCardCheckout = () => {
-    if (!cardRail) return;
-    warmOnramp({
-      userAddress: cardRail.address,
-      network: cardRail.network,
-      walletAddress: cardRail.address,
-      prefetchIntent: true,
-      sdk: true,
-    });
-  };
+  const displayAddress = userAddress ?? readAddress;
+  const owner = creditOwner ?? displayAddress ?? null;
+
+  const warmCardCheckout = useCallback(() => {
+    warmCheckout();
+    if (owner) void warmTopupSession(owner);
+  }, [owner]);
+
+  useEffect(() => {
+    if (!owner) return;
+    warmCheckout();
+    void warmTopupSession(owner);
+  }, [owner]);
 
   const hasActiveCredit = Boolean(credit.active && BigInt(credit.budgetRemaining || '0') > 0n);
   const hasActiveSession = Boolean(session.active && BigInt(session.budgetRemaining || '0') > 0n);
 
-  const displayAddress = userAddress ?? readAddress;
   const promo = credits.promo;
   const promoAmountAtomics = promo?.amountAtomics ?? '0';
   const promoEligible = isPromoEligible(promo, Boolean(displayAddress && creditsEnabled));
@@ -428,9 +416,10 @@ export const FundingPanel: React.FC<FundingPanelProps> = ({
         )}
 
         {step === 'card' && (
-          <div className="session-tab-panel">
+          <div className="session-tab-panel session-card-stage">
             <CardCheckout
               compact
+              active={isOpen && step === 'card'}
               intent={{ kind: 'balance' }}
               cancelLabel="← CREDITS"
               onComplete={onDone}

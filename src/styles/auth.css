@@ -1262,8 +1262,90 @@
   }
 
   /* ==========================================================================
-     CARD CHECKOUT UI & VERIFICATION
+     STUDIO-DARK CHECKOUT & IN-PAGE CREATORS TIER MODALS
      ========================================================================== */
+  .modal-overlay[aria-hidden="true"]:has(.session-card-stage) {
+    visibility: visible;
+    opacity: 0;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  .session-card-stage {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .session-card-stage.is-prewarm {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: min(824px, calc(100vw - 48px));
+    opacity: 0;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  .studio-checkout-modal .modal-inner-card,
+  .creator-studio-modal .modal-inner-card {
+    background: #0c0c0e;
+    border: 1px solid #232329;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+    border-radius: 10px;
+    padding: 18px 20px;
+    gap: 14px;
+  }
+
+  .studio-checkout-modal .modal-header-row,
+  .creator-studio-modal .modal-header-row {
+    border-bottom: 1px solid #1e1e24;
+    padding-bottom: 12px;
+  }
+
+  .studio-checkout-modal .modal-title-text,
+  .creator-studio-modal .modal-title-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: #f4f4f6;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+  }
+
+  .studio-checkout-modal .modal-title-text::before,
+  .creator-studio-modal .modal-title-text::before {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #00ff41;
+    box-shadow: 0 0 8px rgba(0, 255, 65, 0.65);
+    flex-shrink: 0;
+  }
+
+  .studio-checkout-modal .modal-header-row .btn-base,
+  .creator-studio-modal .modal-header-row .btn-base {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    border-radius: 6px;
+    background: #121215;
+    border: 1px solid #232329;
+    color: #9a9aa6;
+  }
+
+  .studio-checkout-modal .modal-header-row .btn-base:hover,
+  .creator-studio-modal .modal-header-row .btn-base:hover {
+    border-color: #34343e;
+    color: #f4f4f6;
+    background: #18181d;
+  }
+
   .card-topup-wrap {
     display: flex;
     flex-direction: column;
@@ -1273,23 +1355,10 @@
     box-sizing: border-box;
   }
 
-  .card-pack-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
-    width: 100%;
-    box-sizing: border-box;
-  }
-
-  .card-pack-grid .session-pill-btn {
-    min-width: 0;
-    width: 100%;
-  }
-
   .card-flow {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     width: 100%;
     min-width: 0;
     box-sizing: border-box;
@@ -1298,7 +1367,7 @@
   .card-split-grid {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
+    gap: 12px;
     width: 100%;
     min-width: 0;
     align-items: start;
@@ -1309,184 +1378,337 @@
   .card-split-right {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     min-width: 0;
     width: 100%;
     box-sizing: border-box;
   }
 
-  .card-summary-box {
+  .card-split-right {
+    position: relative;
+  }
+
+  .co-left-top,
+  .co-pack-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .co-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .co-section-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: #8e8e98;
+    text-transform: uppercase;
+  }
+
+  .co-currency-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    background: #121215;
+    border: 1px solid #232329;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+
+  .co-currency-btn {
+    height: 22px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #8e8e98;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+  }
+
+  .co-currency-btn:hover:not(:disabled) {
+    color: #d4d4dc;
+  }
+
+  .co-currency-btn.is-active {
+    background: #202028;
+    color: #f4f4f6;
+  }
+
+  .co-currency-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .co-pack-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .co-pack-card,
+  .co-license-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+    padding: 12px 14px;
+    background: #121215;
+    border: 1px solid #232329;
+    border-radius: 8px;
+    text-align: left;
+    box-sizing: border-box;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .co-pack-card {
+    cursor: pointer;
+  }
+
+  .co-pack-card:hover:not(:disabled) {
+    border-color: #34343e;
+  }
+
+  .co-pack-card.is-active {
+    background: rgba(0, 255, 65, 0.045);
+    border-color: rgba(0, 255, 65, 0.52);
+  }
+
+  .co-pack-card:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+
+  .co-pack-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .co-pack-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .co-pack-credits {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 800;
+    color: #f4f4f6;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+
+  .co-license-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .co-popular-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 17px;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: rgba(0, 255, 65, 0.12);
+    border: 1px solid rgba(0, 255, 65, 0.34);
+    color: #00ff41;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+  }
+
+  .co-pack-price {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 800;
+    color: #f4f4f6;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .co-pack-card.is-active .co-pack-price {
+    color: #00ff41;
+  }
+
+  .co-pack-utility {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11.5px;
+    color: #7c7c88;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .co-total-block {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 10px 12px;
-    background: var(--surface-raised);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
+    padding-top: 14px;
+    border-top: 1px solid #1e1e24;
     width: 100%;
     min-width: 0;
-    box-sizing: border-box;
   }
 
-  .card-summary-row {
+  .co-tax-breakdown {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid #1a1a20;
+  }
+
+  .co-meta-row {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
     gap: 8px;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 12px;
+    color: #8e8e98;
+  }
+
+  .co-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: #d4d4dc;
+  }
+
+  .co-total-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .co-total-label {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: #9a9aa6;
+  }
+
+  .co-total-val {
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 800;
+    color: #f4f4f6;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .co-summary-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: nowrap;
     min-width: 0;
   }
 
-  .card-summary-row.is-total {
-    padding-top: 6px;
-    border-top: 1px solid var(--border);
-  }
-
-  .card-summary-item {
-    font-weight: 700;
-    color: var(--text);
+  .co-fx-note {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11.5px;
+    color: #9a9aa6;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .card-summary-amount,
-  .card-summary-val {
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
+  .co-tax-hint {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11.5px;
+    color: #7c7c88;
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
-  .card-summary-label {
-    color: var(--text-secondary);
+  .co-fx-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #00ff41;
+    flex-shrink: 0;
   }
 
-  .card-summary-total {
-    color: var(--primary);
-    font-weight: 800;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-
-  .card-summary-note {
-    font-size: var(--font-xs);
-    color: var(--text-muted);
+  .co-footnote {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11px;
+    color: #676773;
     line-height: 1.35;
     padding-top: 2px;
   }
 
-  .card-methods-bar {
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    flex-wrap: wrap;
-    gap: 6px;
+  .co-express-wrap {
     width: 100%;
     min-width: 0;
+    min-height: 40px;
   }
 
-  .card-brand-pill {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 26px;
-    padding: 0 8px;
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    box-sizing: border-box;
-  }
-
-  .card-brand-logo {
-    display: block;
-    height: 14px;
-    width: auto;
-    max-width: 48px;
-    object-fit: contain;
-  }
-
-  .card-link-box {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 12px;
-    background: var(--surface-raised);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+  .co-express-wrap.is-empty {
+    position: absolute;
+    top: 0;
+    left: 0;
     width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-  }
-
-  .card-link-head {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    font-weight: 700;
-    color: var(--text);
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-  }
-
-  .card-link-chevron {
-    display: inline-block;
-    flex-shrink: 0;
-    margin-left: 2px;
-  }
-
-  .card-email-chip {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 10px;
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-  }
-
-  .card-email-chip-val {
-    color: var(--text-dim);
+    height: 40px;
+    opacity: 0;
+    pointer-events: none;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
   }
 
-  .card-inline-link {
-    background: transparent;
-    border: none;
-    padding: 0;
-    color: var(--primary);
+  .co-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
     font-family: var(--font-mono);
-    font-size: var(--font-xs);
+    font-size: 10px;
     font-weight: 700;
-    letter-spacing: 0.4px;
+    letter-spacing: 0.1em;
+    color: #676773;
     text-transform: uppercase;
-    cursor: pointer;
-    white-space: nowrap;
-    flex-shrink: 0;
   }
 
-  .card-inline-link:hover:not(:disabled) {
-    text-decoration: underline;
-    text-underline-offset: 2px;
+  .co-divider::before,
+  .co-divider::after {
+    content: '';
+    flex: 1 1 auto;
+    height: 1px;
+    background: #1e1e24;
   }
 
-  .card-inline-link:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .card-form {
+  .co-card-stage {
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -1495,364 +1717,130 @@
     box-sizing: border-box;
   }
 
-  .card-kyc-head {
+  .co-contact-slot,
+  .co-payment-slot {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .co-mobile-tax-note {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11px;
+    color: #8e8e98;
+    text-align: right;
+  }
+
+  .co-error-alert {
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    min-width: 0;
-  }
-
-  .card-step-icon {
-    color: var(--primary);
-    flex-shrink: 0;
-    margin-top: 2px;
-  }
-
-  .card-kyc-title {
-    font-family: var(--font-mono);
-    font-size: var(--font-sm);
-    font-weight: 700;
-    color: var(--text);
-  }
-
-  .card-kyc-sub {
-    font-size: var(--font-xs);
-    color: var(--text-secondary);
-    line-height: 1.35;
-  }
-
-  .card-guidance {
-    padding: 7px 10px;
-    background: color-mix(in srgb, var(--warning) 10%, transparent);
-    border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
-    border-radius: var(--radius-sm);
-    color: var(--warning);
-    font-size: var(--font-xs);
-    line-height: 1.35;
-  }
-
-  .card-legal-note {
-    margin: 0;
-    font-size: var(--font-xs);
-    color: var(--text-muted);
-    line-height: 1.4;
-  }
-
-  .card-legal-note a {
-    color: var(--text-dim);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
-
-  .card-legal-note a:hover {
-    color: var(--primary);
-  }
-
-  .card-kyc-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px 10px;
     width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-  }
-
-  .card-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-  }
-
-  .card-kyc-address-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr) minmax(0, 1fr);
-    gap: 8px;
-    width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-  }
-
-  .card-kyc-address-row.is-two {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-
-  .card-label {
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    font-weight: 700;
-    color: var(--text-dim);
-    letter-spacing: 0.4px;
-    text-transform: uppercase;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .card-input {
-    width: 100%;
-    min-width: 0;
-    height: 36px;
-    padding: 6px 9px;
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    line-height: 1.25;
-    box-sizing: border-box;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  }
-
-  .card-input:hover:not(:disabled) {
-    border-color: var(--border-bright);
-  }
-
-  .card-input:focus-visible {
-    outline: none;
-    border-color: var(--primary);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 45%, transparent);
-  }
-
-  .card-input:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
-  .card-alt-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    width: 100%;
-  }
-
-  .card-alt-group {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-    width: 100%;
-  }
-
-  .card-alt-btn {
-    padding: 6px 8px;
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    color: var(--text-dim);
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    font-weight: 700;
-    cursor: pointer;
-    text-align: center;
-    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
-  }
-
-  .card-alt-btn:hover:not(:disabled) {
-    border-color: var(--border-bright);
-    color: var(--text);
-  }
-
-  .card-alt-btn.is-active {
-    border-color: var(--primary);
-    background: color-mix(in srgb, var(--primary) 10%, transparent);
-    color: var(--text);
-  }
-
-  .card-saved-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    width: 100%;
-  }
-
-  .card-saved-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
     padding: 8px 10px;
-    background: var(--surface-raised);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    width: 100%;
-    min-width: 0;
+    border-radius: 6px;
+    background: rgba(255, 42, 109, 0.08);
+    border: 1px solid rgba(255, 42, 109, 0.36);
+    color: #ff6b98;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 12px;
+    line-height: 1.35;
     box-sizing: border-box;
-    transition: border-color 0.15s ease, background 0.15s ease;
   }
 
-  .card-saved-row.is-selected {
-    border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
-    background: color-mix(in srgb, var(--primary) 6%, var(--surface-raised));
-  }
-
-  .card-saved-pick {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    background: transparent;
-    border: none;
-    padding: 0;
-    color: var(--text);
-    cursor: pointer;
-    min-width: 0;
-    flex: 1 1 auto;
-    text-align: left;
-  }
-
-  .card-saved-logo {
-    display: block;
-    height: 15px;
-    width: auto;
-    max-width: 44px;
-    object-fit: contain;
+  .co-error-alert svg {
     flex-shrink: 0;
+    margin-top: 1px;
   }
 
-  .card-saved-label {
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    font-weight: 700;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .card-saved-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .card-remove-btn {
+  .co-primary-pay-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 4px;
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
-    cursor: pointer;
-    transition: color 0.15s ease, border-color 0.15s ease;
-  }
-
-  .card-remove-btn:hover:not(:disabled) {
-    color: var(--error);
-    border-color: color-mix(in srgb, var(--error) 40%, transparent);
-  }
-
-  .card-status-panel {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 12px;
-    background: var(--surface-raised);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-  }
-
-  .card-status-panel.is-success {
-    border-color: color-mix(in srgb, var(--primary) 50%, var(--border));
-    color: var(--primary);
-  }
-
-  .card-status-panel.is-warning {
-    border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
-    color: var(--warning);
-  }
-
-  .card-status-panel.is-error {
-    border-color: color-mix(in srgb, var(--error) 50%, var(--border));
-    color: var(--error);
-  }
-
-  .card-status-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .card-status-title {
-    font-family: var(--font-mono);
-    font-size: var(--font-xs);
-    font-weight: 700;
-    color: var(--text);
-  }
-
-  .card-status-sub {
-    font-size: var(--font-xs);
-    color: var(--text-secondary);
-    line-height: 1.35;
-  }
-
-  .card-embed-host {
-    width: 100%;
-    min-width: 0;
-    padding: 8px;
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    overflow: hidden;
-    box-sizing: border-box;
-  }
-
-  .card-embed-host:empty {
-    display: none;
-  }
-
-  .card-embed-host iframe {
-    display: block;
-    width: 100%;
-    max-width: 100%;
-    border: 0;
-    border-radius: 12px;
-    overflow: hidden;
-    color-scheme: dark;
-  }
-
-  .card-actions-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
     gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
     width: 100%;
-    min-width: 0;
+    height: 42px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 7px;
+    background: #00ff41;
+    color: #050806;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    cursor: pointer;
     box-sizing: border-box;
+    box-shadow: 0 4px 20px rgba(0, 255, 65, 0.22);
+    transition: filter 0.14s ease, opacity 0.14s ease;
   }
 
-  .license-network-gate {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
+  .co-primary-pay-btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .co-primary-pay-btn:focus-visible {
+    outline: 2px solid #00ff41;
+    outline-offset: 2px;
+  }
+
+  .co-primary-pay-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  .co-trust-bar {
+    text-align: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11px;
+    color: #676773;
+    letter-spacing: 0.01em;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .co-receipt-flow {
+    padding: 4px 0;
+  }
+
+  .co-receipt-panel {
+    background: #121215;
+    border-color: rgba(0, 255, 65, 0.36);
+    border-radius: 8px;
+    padding: 14px;
   }
 
   /* ==========================================================================
-     DESKTOP 2-COLUMN CARD CHECKOUT (>= 760px)
+     DESKTOP COMPACT DARK CHECKOUT (468px) & CREATORS TIER (560px) (>= 760px)
      ========================================================================== */
   @media (min-width: 760px) {
-    .session-modal.modal-container:has(.card-split-grid) {
-      max-width: min(760px, calc(100vw - 32px));
+    .studio-checkout-modal.modal-container {
+      max-width: min(468px, calc(100vw - 32px));
     }
 
-    .card-split-grid {
-      grid-template-columns: minmax(240px, 276px) minmax(0, 1fr);
-      gap: 16px;
+    .creator-studio-modal.modal-container {
+      max-width: min(560px, calc(100vw - 32px));
+    }
+  }
+
+  @media (min-width: 760px) and (max-height: 760px) {
+    .studio-checkout-modal .modal-inner-card,
+    .creator-studio-modal .modal-inner-card {
+      padding: 14px 18px;
+      gap: 10px;
+    }
+
+    .co-step1-flow,
+    .co-pack-section,
+    .cr-modal-body,
+    .cr-form {
+      gap: 8px;
+    }
+
+    .co-pack-card {
+      padding: 9px 12px;
     }
   }
 
@@ -1917,23 +1905,76 @@
   }
 
   @media (max-width: 759px) {
-    .card-input {
+    .card-input,
+    .cr-input {
       font-size: 16px;
     }
+
+    .studio-checkout-modal .modal-inner-card,
+    .creator-studio-modal .modal-inner-card {
+      padding: 11px 12px;
+      gap: 9px;
+      border-radius: 10px;
+    }
+
+    .studio-checkout-modal .modal-header-row,
+    .creator-studio-modal .modal-header-row {
+      padding-bottom: 8px;
+    }
+
+    /* Mobile Pure Dark Step 1 Checkout (390x844, 0px scroll) */
+    .card-flow,
+    .co-step1-flow,
+    .co-pack-section {
+      gap: 10px;
+    }
+
+    .co-pack-list {
+      gap: 8px;
+    }
+
+    .co-pack-card {
+      padding: 11px 13px;
+    }
+
+    .co-license-card {
+      padding: 11px 13px;
+    }
+
+    .co-total-block {
+      padding-top: 12px;
+    }
+
+    .co-total-val {
+      font-size: 18px;
+    }
+
+    .co-fx-note,
+    .co-tax-hint {
+      font-size: 11px;
+    }
+
+    .co-primary-pay-btn {
+      height: 42px;
+      font-size: 12.5px;
+    }
+
+    .co-trust-bar {
+      font-size: 10.5px;
+    }
+
   }
 
   @media (max-width: 759px) and (max-height: 760px) {
-    .session-modal.modal-container:has(.card-flow) .modal-inner-card {
+    .studio-checkout-modal .modal-inner-card,
+    .creator-studio-modal .modal-inner-card {
       padding: 8px 10px;
       gap: 6px;
     }
 
-    .session-modal.modal-container:has(.card-flow) .modal-header-row {
-      padding-bottom: 5px;
-    }
-
-    .session-modal.modal-container:has(.card-flow) .modal-body-wrap {
-      padding: 0;
+    .studio-checkout-modal .modal-header-row,
+    .creator-studio-modal .modal-header-row {
+      padding-bottom: 6px;
     }
 
     .card-topup-wrap,
@@ -1941,64 +1982,20 @@
     .card-split-grid,
     .card-split-left,
     .card-split-right,
-    .card-form {
+    .co-left-top,
+    .co-pack-section,
+    .co-card-stage,
+    .cr-modal-body,
+    .cr-form {
       gap: 6px;
     }
 
-    .card-summary-box {
-      padding: 7px 10px;
-      gap: 4px;
+    .co-pack-card {
+      padding: 6px 5px;
     }
 
-    .card-summary-note {
-      display: none;
-    }
-
-    .card-brand-pill {
-      height: 22px;
-      padding: 0 6px;
-    }
-
-    .card-brand-logo {
-      height: 12px;
-    }
-
-    .card-link-box {
-      padding: 9px 10px;
-      gap: 7px;
-    }
-
-    .card-embed-host {
-      padding: 4px;
-    }
-
-    .card-topup-wrap:has(.card-embed-host:not(:empty)) .session-section:has(.card-pack-grid) {
-      display: none;
-    }
-
-    .card-topup-wrap:has(.card-embed-host:not(:empty)) .card-summary-box {
-      padding: 5px 8px;
-      gap: 2px;
-    }
-
-    .card-topup-wrap:has(.card-embed-host:not(:empty)) .card-email-chip {
-      padding: 4px 8px;
-    }
-
-    .card-topup-wrap:has(.card-embed-host:not(:empty)) .card-embed-host {
-      padding: 0;
-      border: 0;
-      background: transparent;
-    }
-
-    .card-actions-footer {
-      padding-top: 6px;
-    }
-
-    .card-actions-footer .btn-base,
-    .card-actions-footer .btn-size-sm {
-      min-height: 32px;
-      padding: 4px 10px;
+    .co-primary-pay-btn {
+      height: 38px;
     }
   }
 
@@ -2067,14 +2064,6 @@
     .session-pill-btn {
       min-width: 0;
       padding: 5px 4px;
-    }
-
-    .card-kyc-grid {
-      gap: 6px;
-    }
-
-    .card-kyc-address-row {
-      gap: 5px;
     }
 
     .card-input {

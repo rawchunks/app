@@ -1,57 +1,47 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Sparkles, Zap } from 'lucide-react';
 import { prepareViews, useGuideOwner } from '@/components/guide/owners';
 import { Modal } from '@/components/ui/modal';
 import { Tooltip } from '@/components/ui/tooltip';
-import { useChain } from '@/contexts/network';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useSession } from '@/hooks/use-session';
+import { warmCheckout, warmTopupSession } from '@/lib/checkout';
 import { creditLabel, isPromoEligible } from '@/lib/credits';
 import { credits as formatCredits } from '@/lib/format';
 import { useGate } from '@/lib/gate';
-import { warmOnramp } from '@/lib/onramp';
-import { resolveCardRail } from '@/lib/session';
 import { cn } from '@/lib/utils';
 import { FundingPanel } from './panel';
 
 export const Session: React.FC = () => {
   const { session, credit, creditOwner, credits, creditsEnabled } = useSession();
-  const { userAddress, readAddress, evmAddress, svmAddress } = useSelectedUserAddress();
-  const { chains } = useChain();
+  const { userAddress, readAddress } = useSelectedUserAddress();
   const gate = useGate();
 
   const [manualOpen, setManualOpen] = useState(false);
+  const [warmMounted, setWarmMounted] = useState(false);
+  const [fundingStep, setFundingStep] = useState<'overview' | 'card' | 'crypto'>('overview');
 
   const displayAddress = userAddress ?? readAddress;
-  const cardRail = useMemo(
-    () =>
-      resolveCardRail({
-        chains,
-        evmAddress,
-        svmAddress,
-        userAddress,
-        readAddress,
-        creditOwner,
-      }),
-    [chains, creditOwner, evmAddress, readAddress, svmAddress, userAddress],
-  );
+  const owner = creditOwner ?? displayAddress ?? null;
 
-  // #313: Idle background API + Stripe Embedded SDK pre-warm after login (0 SMS/auth prompts)
+  // Idle background checkout config + SDK + warm session pre-mount after login
   useEffect(() => {
-    if (!cardRail) return;
+    if (!displayAddress) {
+      setWarmMounted(false);
+      return;
+    }
     const run = () => {
-      warmOnramp({
-        userAddress: cardRail.address,
-        network: cardRail.network,
-        walletAddress: cardRail.address,
-        prefetchIntent: false,
-        sdk: true,
-      });
+      warmCheckout();
+      if (owner) void warmTopupSession(owner);
+      setWarmMounted(true);
     };
-    const win = typeof window !== 'undefined' ? (window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    }) : null;
+    const win =
+      typeof window !== 'undefined'
+        ? (window as Window & {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+            cancelIdleCallback?: (id: number) => void;
+          })
+        : null;
     if (win?.requestIdleCallback) {
       const id = win.requestIdleCallback(run, { timeout: 1_500 });
       return () => {
@@ -62,18 +52,17 @@ export const Session: React.FC = () => {
     return () => {
       clearTimeout(timer);
     };
-  }, [cardRail]);
+  }, [displayAddress, owner]);
 
-  const warmOnHover = () => {
-    if (!cardRail) return;
-    warmOnramp({
-      userAddress: cardRail.address,
-      network: cardRail.network,
-      walletAddress: cardRail.address,
-      prefetchIntent: true,
-      sdk: true,
-    });
-  };
+  const warmOnHover = useCallback(() => {
+    warmCheckout();
+    if (owner) {
+      void warmTopupSession(owner);
+    }
+    if (displayAddress && !warmMounted) {
+      setWarmMounted(true);
+    }
+  }, [displayAddress, owner, warmMounted]);
 
   const promo = credits.promo;
   const promoAmountAtomics = promo?.amountAtomics ?? '0';
@@ -138,7 +127,7 @@ export const Session: React.FC = () => {
           hasCombinedCredits
             ? `${creditLabel(combinedAtomics.toString())} available`
             : promoEligible
-              ? `Claim ${formatCredits(promoAmountAtomics)} Free Studio Credits`
+              ? `Claim ${formatCredits(promoAmountAtomics)} Free Credits`
               : 'Credits'
         }
         position="bottom"
@@ -185,14 +174,17 @@ export const Session: React.FC = () => {
       <Modal
         isOpen={modalOpen}
         onClose={handleCloseModal}
-        title="CREDITS"
+        title={fundingStep === 'card' ? 'ADD CREDITS' : 'CREDITS'}
         size="md"
-        className="session-modal"
+        className={cn('session-modal', fundingStep === 'card' && 'studio-checkout-modal')}
+        keepMounted={Boolean(displayAddress && warmMounted)}
         guideOwner="funding"
       >
         <FundingPanel
+          isOpen={modalOpen}
           onDone={handleDone}
           onCancel={handleCloseModal}
+          onStepChange={setFundingStep}
           action={isFundingGate ? (gate.request?.action ?? null) : null}
           reason={isFundingGate ? (gate.request?.reason ?? null) : null}
           funding={guideFunding ?? (isFundingGate ? (gate.request?.funding ?? null) : null)}

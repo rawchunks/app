@@ -1,41 +1,49 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CreditCard, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
-import type { NetworkId } from '@compose-market/sdk/chains';
 import { Button } from '@/components/ui/button';
-import { useChain } from '@/contexts/network';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useSession } from '@/hooks/use-session';
-import { getChainByNetwork, isMainnet } from '@/lib/chain/registry';
-import { creditLabel, type CheckoutIntent } from '@/lib/credits';
-import { credits as formatCredits, dollars as formatDollars } from '@/lib/format';
+import {
+  detectBrowserCurrency,
+  getCheckoutConfig,
+  type CheckoutConfig,
+  type CheckoutCurrency,
+  type CheckoutPack,
+  type CheckoutSessionStatus,
+} from '@/lib/checkout';
+import { type CheckoutIntent } from '@/lib/credits';
 import { openGate } from '@/lib/gate';
-import { stripeNetwork } from '@/lib/onramp';
-import { resolveCardRail } from '@/lib/session';
-import { cn } from '@/lib/utils';
-import { Card, type Step } from './card';
+import { Pay } from './pay';
 
-const HIDE_PACKS_STEPS = new Set<Step>([
-  'register',
-  'kyc',
-  'documents',
-  'verifying',
-  'processing',
-  'unsupported',
-]);
+export type CardCheckoutIntent =
+  | CheckoutIntent
+  | {
+      kind: 'license';
+      songId: string;
+      title: string;
+      priceUsd: number;
+    };
 
 export interface CardCheckoutProps {
-  intent?: CheckoutIntent;
-  version?: number;
+  intent?: CardCheckoutIntent;
+  active?: boolean;
   cancelLabel?: string;
   compact?: boolean;
-  onComplete: () => void;
+  onComplete: (status?: CheckoutSessionStatus) => Promise<void> | void;
   onCancel: () => void;
   onSwitchCrypto?: () => void;
   onAuthRedirect?: () => void;
 }
 
+function defaultPackId(packs: readonly CheckoutPack[]): string {
+  const popular = packs.find((p) => p.popular) ?? packs.find((p) => p.id === 'usd-25');
+  return popular?.id ?? packs[0]?.id ?? 'usd-25';
+}
+
 export const CardCheckout: React.FC<CardCheckoutProps> = ({
+  intent = { kind: 'balance' },
+  active = true,
   cancelLabel = 'CANCEL',
   compact = false,
   onComplete,
@@ -43,157 +51,167 @@ export const CardCheckout: React.FC<CardCheckoutProps> = ({
   onSwitchCrypto,
   onAuthRedirect,
 }) => {
-  const {
-    credits,
-    creditOwner,
-    applyFundedCredit,
-    refreshCredits,
-  } = useSession();
-  const { chains, getChainByNetworkId } = useChain();
-  const { userAddress, readAddress, evmAddress, svmAddress } =
-    useSelectedUserAddress();
-  const packs = credits.packs;
-  const [packId, setPackId] = useState(packs[0]?.id ?? '');
-  const pack = packs.find((value) => value.id === packId) ?? packs[0];
-  const [cardStep, setCardStep] = useState<Step>('email');
+  const { credits, creditOwner, refreshCredits } = useSession();
+  const { userAddress, readAddress } = useSelectedUserAddress();
+  const owner = creditOwner ?? userAddress ?? readAddress ?? null;
 
-  const stripeRail = resolveCardRail({
-    chains,
-    evmAddress,
-    svmAddress,
-    userAddress,
-    readAddress,
-    creditOwner,
-  });
+  const [config, setConfig] = useState<CheckoutConfig | null>(null);
+  const [selectedCurrency, setSelectedCurrency] = useState<CheckoutCurrency | undefined>(() =>
+    detectBrowserCurrency(),
+  );
 
-  const resolvedNetwork = stripeRail?.network ?? null;
-  const cardNetworkSupported = Boolean(resolvedNetwork && stripeNetwork(resolvedNetwork));
+  useEffect(() => {
+    let cancelled = false;
+    void getCheckoutConfig()
+      .then((cfg) => {
+        if (!cancelled) {
+          setConfig(cfg);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const activeChain = resolvedNetwork
-    ? (getChainByNetworkId(resolvedNetwork) ?? getChainByNetwork(resolvedNetwork))
-    : undefined;
-  const targetWallet = stripeRail?.address ?? null;
+  const packs = useMemo<readonly CheckoutPack[]>(
+    () => (config?.packs && config.packs.length > 0 ? config.packs : credits.packs),
+    [config?.packs, credits.packs],
+  );
 
-  const showPacks = !HIDE_PACKS_STEPS.has(cardStep);
+  const [packId, setPackId] = useState<string>(() => defaultPackId(packs));
+
+  useEffect(() => {
+    if (packs.length === 0) return;
+    if (!packs.some((p) => p.id === packId)) {
+      setPackId(defaultPackId(packs));
+    }
+  }, [packs, packId]);
+
+  const pack = packs.find((p) => p.id === packId) ?? packs[0];
+  const eurUnitCents = config?.eurUnitCents ?? null;
+  const pricing = config?.pricing;
+
+  if (!owner) {
+    const loginUsd =
+      intent.kind === 'license'
+        ? intent.priceUsd.toFixed(2)
+        : pack
+          ? String(Number(pack.usd))
+          : '';
+    return (
+      <div className={compact ? 'card-topup-wrap' : 'session-modal-content'}>
+        {!compact && (
+          <div className="session-info-strip">
+            <CreditCard className="session-info-icon" size={16} />
+            <div className="session-info-text">
+              <span className="session-info-title">
+                {intent.kind === 'license' ? 'BUY LICENSE' : 'ADD CREDITS'}
+              </span>
+              <span className="session-info-desc">
+                Pay with card, Apple Pay, or Google Pay.
+              </span>
+            </div>
+          </div>
+        )}
+        <div className="session-notice-strip">
+          <ShieldCheck className="session-notice-icon" size={14} />
+          <span>
+            {intent.kind === 'license'
+              ? 'Sign in to buy this license.'
+              : 'Sign in to add credits.'}
+          </span>
+        </div>
+        <div className="session-actions-footer">
+          <div className="session-actions-btns">
+            <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
+              {cancelLabel}
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              className="btn-solid"
+              onClick={() => {
+                (onAuthRedirect ?? onCancel)();
+                void openGate({
+                  steps: ['login', 'terms', 'funding'],
+                  funding: 'card',
+                  force: true,
+                });
+              }}
+            >
+              {intent.kind === 'license'
+                ? 'SIGN IN TO CONTINUE'
+                : loginUsd
+                  ? `SIGN IN · $${loginUsd}`
+                  : 'SIGN IN'}
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (intent.kind === 'license') {
+    return (
+      <div className={compact ? 'card-topup-wrap' : 'session-modal-content'}>
+        <Pay
+          purpose="license"
+          owner={owner}
+          songId={intent.songId}
+          currency={selectedCurrency}
+          eurUnitCents={eurUnitCents}
+          onSelectCurrency={eurUnitCents ? setSelectedCurrency : undefined}
+          itemLabel={intent.title}
+          itemValue={`$${intent.priceUsd.toFixed(2)}`}
+          fallbackUsd={intent.priceUsd}
+          notice="80% to the creator · 20% to Rawchunks."
+          cancelLabel={cancelLabel}
+          active={active}
+          onFulfilled={async (status) => {
+            await onComplete(status);
+          }}
+          onCancel={onCancel}
+          onSwitchCrypto={onSwitchCrypto}
+        />
+      </div>
+    );
+  }
+
+  const fallbackUsd = pack ? Number(pack.usd) || 25 : 25;
 
   return (
     <div className={compact ? 'card-topup-wrap' : 'session-modal-content'}>
-      {!compact && (
-        <div className="session-info-strip">
-          <CreditCard className="session-info-icon" size={16} />
-          <div className="session-info-text">
-            <span className="session-info-title">TOP UP WITH CARD</span>
-            <span className="session-info-desc">
-              Top up your credit balance with card, Apple Pay, or Google Pay.
-            </span>
-          </div>
-        </div>
-      )}
-      {showPacks && (
-        <div className="session-section">
-          <div className="session-section-head">
-            <span className="session-section-label">SELECT PACK</span>
-            {pack && <span className="session-section-val">{creditLabel(pack.amountAtomics)}</span>}
-          </div>
-          <div data-guide="funding.card-amount" className="session-pills-row card-pack-grid">
-            {packs.map((value) => (
-              <button
-                type="button"
-                key={value.id}
-                className={cn(
-                  'session-pill-btn session-pack-pill',
-                  pack?.id === value.id && 'active',
-                )}
-                onClick={() => {
-                  if (pack?.id === value.id) return;
-                  setPackId(value.id);
-                }}
-              >
-                <span className="session-pack-credits">{formatCredits(value.amountAtomics)} CR</span>
-                <span className="session-pack-songs">${formatDollars(value.amountAtomics)}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-      {!targetWallet || !creditOwner ? (
-        <>
-          <div className="session-notice-strip">
-            <ShieldCheck className="session-notice-icon" size={14} />
-            <span>Sign in to top up with Card.</span>
-          </div>
-          <div className="session-actions-footer">
-            <div className="session-actions-btns">
-              <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
-                {cancelLabel}
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                className="btn-solid"
-                onClick={() => {
-                  (onAuthRedirect ?? onCancel)();
-                  void openGate({ steps: ['login', 'terms', 'funding'], funding: 'card', force: true });
-                }}
-              >
-                {pack ? `LOGIN TO TOP UP $${Number(pack.usd)}` : 'LOGIN TO TOP UP'}
-              </Button>
-            </div>
-          </div>
-        </>
-      ) : !cardNetworkSupported || !resolvedNetwork ? (
-        <>
-          <div className="session-notice-strip" role="status">
-            <ShieldCheck className="session-notice-icon" size={14} />
-            <span>
-              {isMainnet()
-                ? 'Switch to a supported mainnet network to top up with Card.'
-                : 'Switch to a supported testnet network to top up with Card.'}
-            </span>
-          </div>
-          <div className="session-actions-footer">
-            <div className="session-actions-btns">
-              <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
-                {cancelLabel}
-              </Button>
-            </div>
-          </div>
-        </>
-      ) : pack ? (
-        <Card
-          purpose="topup"
-          network={resolvedNetwork}
-          walletAddress={targetWallet}
-          destinationAmount={Number(pack.usd).toFixed(2)}
-          destinationAtomics={pack.amountAtomics}
-          asset={activeChain?.asset}
-          decimals={activeChain?.decimals}
-          rpcUrl={activeChain?.rpcUrl}
-          assetAddress={activeChain?.assetAddress}
-          cancelLabel={cancelLabel}
-          notice="1 Credit = $0.01 USD · Credits never expire."
-          onStepChange={setCardStep}
-          onSwitchCrypto={onSwitchCrypto}
-          onFunded={async (fundedSession, fundedCredit) => {
-            applyFundedCredit(
-              {
-                address: fundedSession.walletAddress,
-                network: fundedSession.network as NetworkId,
-              },
-              fundedCredit,
-            );
-            try {
-              await refreshCredits();
-            } catch (err) {
-              console.warn('[topup] Credit refresh failed after card funding:', err);
-            }
-            toast.success('Credits added to your balance');
-            onComplete();
-          }}
-          onCancel={onCancel}
-        />
-      ) : null}
+      <Pay
+        purpose="topup"
+        owner={owner}
+        packs={packs}
+        packId={pack?.id ?? packId}
+        onSelectPack={setPackId}
+        currency={selectedCurrency}
+        eurUnitCents={eurUnitCents}
+        pricing={pricing}
+        onSelectCurrency={eurUnitCents ? setSelectedCurrency : undefined}
+        itemLabel="Credits"
+        fallbackUsd={fallbackUsd}
+        notice="100 CR = $1.00 · Credits never expire."
+        cancelLabel={cancelLabel}
+        active={active}
+        onSettled={async () => {
+          try {
+            await refreshCredits();
+          } catch (err) {
+            console.warn('[topup] Credit refresh failed after payment:', err);
+          }
+          toast.success('Credits added to your balance');
+        }}
+        onFulfilled={async (status) => {
+          await onComplete(status);
+        }}
+        onCancel={onCancel}
+        onSwitchCrypto={onSwitchCrypto}
+      />
     </div>
   );
 };
