@@ -204,9 +204,19 @@ function isCreditsPath(pathname: string): boolean {
   return segs[0] === 'credits';
 }
 
-function isOnrampPath(pathname: string): boolean {
+function isCheckoutPath(pathname: string): boolean {
   const segs = normalizePathSegments(pathname);
-  return segs[0] === 'onramp';
+  return segs[0] === 'checkout';
+}
+
+function isPayoutsPath(pathname: string): boolean {
+  const segs = normalizePathSegments(pathname);
+  return segs[0] === 'payouts';
+}
+
+function isSongLicensePath(pathname: string): boolean {
+  const segs = normalizePathSegments(pathname);
+  return segs.length === 3 && segs[0] === 'songs' && segs[2] === 'license';
 }
 
 function isStreamCheckpointPath(pathname: string): boolean {
@@ -253,7 +263,7 @@ export function isPublicRead(
   const segs = normalizePathSegments(url.pathname);
   if (segs.length === 0) return false;
   const root = segs[0];
-  if (root === 'onramp' && (segs[1] === 'config' || segs[1] === 'quote')) return true;
+  if (root === 'checkout' && segs[1] === 'config') return true;
   if (root === 'options' || root === 'users' || root === 'blog' || root === 'showcase' || root === 'snippets') return true;
   if (root === 'lyrics' && url.searchParams.get('scope') !== 'editor') return true;
   if (root === 'market' && segs[1] === 'folds') return true;
@@ -560,8 +570,14 @@ export async function request(
   const effectiveUserAddress = init?.userAddress || creditContext?.userAddress || addressGetter?.() || currentWallet.address || '';
   const effectiveNetwork = init?.network ?? (currentWallet.network as any) ?? undefined;
 
-  if (isCreditsPath(url.pathname) || isOnrampPath(url.pathname)) {
-    const onrampPath = isOnrampPath(url.pathname);
+  if (
+    isCreditsPath(url.pathname) ||
+    isCheckoutPath(url.pathname) ||
+    isPayoutsPath(url.pathname) ||
+    isSongLicensePath(url.pathname)
+  ) {
+    const retryableAuthPath =
+      isCheckoutPath(url.pathname) || isPayoutsPath(url.pathname) || isSongLicensePath(url.pathname);
     const headers = new Headers(init?.headers);
     headers.delete('x-credit-source');
     for (const name of ['authorization', 'payment-signature', 'x-x402-max-amount-wei']) {
@@ -593,35 +609,26 @@ export async function request(
       paymentSignature: undefined,
     });
     if (
-      onrampPath &&
+      retryableAuthPath &&
       response.status === 401 &&
       effectiveUserAddress &&
       sessionEnsurer &&
       !headers.has('x-session-retry')
     ) {
-      let bodyCode: string | null = null;
-      try {
-        const cloned = (await response.clone().json()) as { code?: unknown } | null;
-        bodyCode = typeof cloned?.code === 'string' ? cloned.code : null;
-      } catch {
-        bodyCode = null;
-      }
-      if (bodyCode === 'unauthorized') {
-        setSignedSessionToken(null);
-        const refreshed = await ensureSignedSessionWithCooldown(effectiveUserAddress);
-        if (refreshed) {
-          headers.set('x-session-token', refreshed);
-          headers.set('x-session-retry', '1');
-          response = await transport.fetch(target, {
-            ...init,
-            headers: Object.fromEntries(headers.entries()),
-            userAddress: effectiveUserAddress || undefined,
-            network: effectiveNetwork,
-            key: null,
-            paymentMode: 'key',
-            paymentSignature: undefined,
-          });
-        }
+      setSignedSessionToken(null);
+      const refreshed = await ensureSignedSessionWithCooldown(effectiveUserAddress);
+      if (refreshed) {
+        headers.set('x-session-token', refreshed);
+        headers.set('x-session-retry', '1');
+        response = await transport.fetch(target, {
+          ...init,
+          headers: Object.fromEntries(headers.entries()),
+          userAddress: effectiveUserAddress || undefined,
+          network: effectiveNetwork,
+          key: null,
+          paymentMode: 'key',
+          paymentSignature: undefined,
+        });
       }
     }
     return response;

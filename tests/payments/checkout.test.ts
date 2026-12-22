@@ -182,4 +182,174 @@ describe('OAuth helpers & v2 Checkout API client', () => {
     }
   });
 
+  it('fetches v2 checkout config with eurUnitCents/pricing, caches Stripe singleton, and caches warm topup sessions per owner+currency', async () => {
+    const checkout = await import('@/lib/checkout');
+    const apiMod = await import('@/lib/api/client');
+    checkout.resetCheckoutCache();
+
+    localStorage.setItem(
+      'oauth-profiles',
+      JSON.stringify({
+        google: { platform: 'google', providerId: 'google', providerUserId: '2', handle: 'jelly', url: '', email: 'jelly@rawchunks.space' },
+      }),
+    );
+
+    apiMod.setCreditRequestContext({
+      userAddress: '0xe396121f1dfca456d816a132bd7639689f920794',
+      authToken: 'secret-wallet-token',
+      preferredRail: 'credits',
+    });
+
+    let configCalls = 0;
+    let sessionCreateCalls = 0;
+    const capturedBodies: unknown[] = [];
+    let configHeaders: Headers | null = null;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/checkout/config')) {
+        configCalls += 1;
+        configHeaders = new Headers(init?.headers);
+        return jsonResponse({
+          enabled: true,
+          mode: 'sandbox',
+          publishableKey: 'pk_test_123',
+          detectedCurrency: 'eur',
+          eurUnitCents: 94,
+          pricing: {
+            generationMasterCents: 10,
+            generationFastCents: 5,
+            editCents: 2,
+          },
+          packs: [
+            { id: 'usd-10', amountAtomics: '10000000', usd: '10.00', amountCents: 1000, eurCents: 940, popular: false },
+            { id: 'usd-25', amountAtomics: '25000000', usd: '25.00', amountCents: 2500, eurCents: 2350, popular: true },
+          ],
+        });
+      }
+      if (url.endsWith('/api/checkout/sessions') && init?.method === 'POST') {
+        sessionCreateCalls += 1;
+        const body = JSON.parse(String(init.body || '{}'));
+        capturedBodies.push(body);
+        return jsonResponse({
+          id: `cs_${sessionCreateCalls}`,
+          checkoutUrl: `https://checkout.stripe.com/c/pay/cs_${sessionCreateCalls}`,
+          status: 'open',
+          purpose: body.purpose,
+          currency: body.currency ?? 'eur',
+          unitAmountCents: (body.currency ?? 'eur') === 'eur' ? 94 : 100,
+          packId: body.packId,
+        });
+      }
+      if (url.includes('/api/checkout/sessions/cs_1')) {
+        return jsonResponse({
+          id: 'cs_1',
+          status: 'fulfilled',
+          fulfilled: true,
+          creditedAtomics: '25000000',
+        });
+      }
+      return jsonResponse({ error: 'Stripe internal error' }, 500);
+    }) as unknown as typeof fetch;
+
+    // 1. Public config with zero auth headers + cached + v2 currency/pricing fields
+    const [cfg1, cfg2] = await Promise.all([checkout.getCheckoutConfig(), checkout.getCheckoutConfig()]);
+    expect(cfg1.publishableKey).toBe('pk_test_123');
+    expect(cfg1.detectedCurrency).toBe('eur');
+    expect(cfg1.eurUnitCents).toBe(94);
+    expect(cfg1.pricing).toEqual({ generationMasterCents: 10, generationFastCents: 5, editCents: 2 });
+    expect(cfg1.packs[1].eurCents).toBe(2350);
+    expect(cfg1.packs[1].popular).toBe(true);
+    expect(cfg2).toEqual(cfg1);
+    expect(configCalls).toBe(1);
+    expect(configHeaders?.get('x-wallet-auth-token')).toBeNull();
+    expect(configHeaders?.get('authorization')).toBeNull();
+
+    // 2. Stripe singleton resets on load error so retry succeeds
+    stripeMock.loadStripe.mockRejectedValueOnce(new Error('Stripe script failed'));
+    await expect(checkout.getStripePromise()).rejects.toThrow('Card checkout failed to initialize. Please try again.');
+
+    const fakeStripe = { elements: vi.fn() };
+    stripeMock.loadStripe.mockResolvedValueOnce(fakeStripe);
+    const s1 = await checkout.getStripePromise();
+    const s2 = await checkout.getStripePromise();
+    expect(s1).toBe(fakeStripe);
+    expect(s2).toBe(fakeStripe);
+    expect(stripeMock.loadStripe).toHaveBeenCalledTimes(2);
+
+    // 3. Single-flight dedup + 14-min TTL cache scoped per owner:currency
+    const upperOwner = '0xE396121F1DFCA456D816A132BD7639689F920794';
+    const lowerOwner = upperOwner.toLowerCase();
+    const [warmed, acquired] = await Promise.all([
+      checkout.warmTopupSession(upperOwner, 'usd-25'),
+      checkout.getOrCreateTopupSession(lowerOwner, 'usd-25'),
+    ]);
+    expect(warmed?.id).toBe('cs_1');
+    expect(warmed?.checkoutUrl).toBe('https://checkout.stripe.com/c/pay/cs_1');
+    expect(acquired.id).toBe('cs_1');
+    expect(acquired.currency).toBe('eur');
+    expect(sessionCreateCalls).toBe(1);
+    const browserCurrency = checkout.detectBrowserCurrency();
+    expect(capturedBodies[0]).toEqual({
+      purpose: 'topup',
+      packId: 'usd-25',
+      ...(browserCurrency ? { currency: browserCurrency } : {}),
+      reuse: true,
+      email: 'jelly@rawchunks.space',
+    });
+
+    // Cached hit for auto AND resolved eur currency on the same pack (usd-25)
+    const cachedAuto = await checkout.getOrCreateTopupSession(lowerOwner, 'usd-25');
+    const cachedEur = await checkout.getOrCreateTopupSession(lowerOwner, 'usd-25', { currency: 'eur' });
+    expect(cachedAuto.id).toBe('cs_1');
+    expect(cachedEur.id).toBe('cs_1');
+    expect(sessionCreateCalls).toBe(1);
+
+    // Switching pack to usd-10 uses isolated cache key `${normOwner}:usd-10:eur`
+    const pack10Session = await checkout.getOrCreateTopupSession(lowerOwner, 'usd-10', { currency: 'eur' });
+    expect(pack10Session.id).toBe('cs_2');
+    expect(pack10Session.packId).toBe('usd-10');
+    expect(sessionCreateCalls).toBe(2);
+
+    // Switching currency to USD uses isolated cache key `${normOwner}:usd-25:usd`
+    const usdSession = await checkout.getOrCreateTopupSession(lowerOwner, 'usd-25', { currency: 'usd' });
+    expect(usdSession.id).toBe('cs_3');
+    expect(usdSession.currency).toBe('usd');
+    expect(sessionCreateCalls).toBe(3);
+    expect(capturedBodies[2]).toEqual({
+      purpose: 'topup',
+      packId: 'usd-25',
+      currency: 'usd',
+      reuse: true,
+      email: 'jelly@rawchunks.space',
+    });
+
+    // Invalidating warm session clears ALL pack & currency caches for that owner
+    checkout.invalidateWarmTopupSession(lowerOwner);
+    const fresh = await checkout.getOrCreateTopupSession(lowerOwner, 'usd-10', { currency: 'eur' });
+    expect(fresh.id).toBe('cs_4');
+    expect(sessionCreateCalls).toBe(4);
+
+    // Different owner has isolated cache
+    const otherOwner = '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e';
+    const other = await checkout.getOrCreateTopupSession(otherOwner, 'usd-25');
+    expect(other.id).toBe('cs_5');
+    expect(sessionCreateCalls).toBe(5);
+
+    // 14-minute TTL expiry triggers refresh
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(14 * 60_000 + 1_000);
+    const expired = await checkout.getOrCreateTopupSession(lowerOwner, 'usd-25');
+    expect(expired.id).toBe('cs_6');
+    vi.useRealTimers();
+
+    // Status fetch & error sanitization
+    const status = await checkout.getCheckoutSessionStatus('cs_1');
+    expect(status.fulfilled).toBe(true);
+    expect(status.creditedAtomics).toBe('25000000');
+
+    await expect(checkout.getCheckoutSessionStatus('cs_fail')).rejects.toThrow(
+      'Could not verify payment status. Please try again.',
+    );
+  });
 });
