@@ -21,6 +21,7 @@ export interface CreatorGroup {
   bio: string | null;
   banner: string | null;
   socials: SocialLinkRecord[];
+  isCreator: boolean;
   addresses: Set<string>;
 }
 
@@ -78,6 +79,7 @@ export function buildCreatorGroups(
       : Array.isArray(cached?.socials)
         ? cached.socials
         : [];
+    const rawIsCreator = Boolean(pair?.isCreator || cached?.isCreator);
     const nicknameKey = rawNickname ? rawNickname.toLowerCase() : null;
 
     const candidateAddresses = new Set<string>([lower]);
@@ -112,6 +114,9 @@ export function buildCreatorGroups(
       if (rawSocials.length > 0 && existing.socials.length === 0) {
         existing.socials = rawSocials;
       }
+      if (rawIsCreator) {
+        existing.isCreator = true;
+      }
     } else {
       const canonicalKey =
         pair?.evmAddress?.toLowerCase() || pair?.svmAddress?.toLowerCase() || lower;
@@ -123,6 +128,7 @@ export function buildCreatorGroups(
         bio: rawBio,
         banner: rawBanner,
         socials: rawSocials,
+        isCreator: rawIsCreator,
         addresses: candidateAddresses,
       });
     }

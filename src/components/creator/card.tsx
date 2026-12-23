@@ -28,6 +28,8 @@ export interface CreatorCardProps {
   onUploadAvatar?: () => void;
   onRemoveAvatar?: () => void;
   statsSlot?: React.ReactNode;
+  badgeSlot?: React.ReactNode;
+  isCreator?: boolean;
   dataGuide?: string;
   className?: string;
 }
@@ -58,6 +60,8 @@ export const CreatorCard: React.FC<CreatorCardProps> = ({
   onUploadAvatar,
   onRemoveAvatar,
   statsSlot,
+  badgeSlot,
+  isCreator = false,
   dataGuide,
   className = '',
 }) => {
@@ -281,6 +285,17 @@ export const CreatorCard: React.FC<CreatorCardProps> = ({
               )}
             </div>
           </div>
+
+          {(badgeSlot || isCreator) && (
+            <div className="creator-tier-row">
+              {badgeSlot ?? (
+                <span className="cyber-badge cyber-badge-primary creator-tier-verified-badge">
+                  <Check size={11} aria-hidden="true" />
+                  <span>CREATOR</span>
+                </span>
+              )}
+            </div>
+          )}
 
           {bio && bio.trim() ? (
             <p className="creator-card-bio">{bio.trim()}</p>

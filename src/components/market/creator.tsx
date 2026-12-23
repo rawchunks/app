@@ -114,6 +114,7 @@ export const CreatorStudio: React.FC<CreatorStudioProps> = ({
   const banner = group?.banner || directProfile?.banner?.trim() || null;
   const socials =
     (group?.socials && group.socials.length > 0 ? group.socials : directProfile?.socials) || [];
+  const isVerifiedCreator = Boolean(group?.isCreator || directProfile?.isCreator);
   const customNickname =
     sanitizeCreatorNickname(
       group?.nicknameKey ? group.label : directProfile?.nickname,
@@ -194,6 +195,7 @@ export const CreatorStudio: React.FC<CreatorStudioProps> = ({
           bio={bio}
           banner={banner}
           socials={socials}
+          isCreator={isVerifiedCreator}
           statsSlot={
             <div className="creator-studio-stats">
               <Tooltip title="Published tracks">
