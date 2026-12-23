@@ -134,4 +134,124 @@ describe('mint reuse', () => {
     expect(state.song.metadata_cid).toBeUndefined();
     expect(state.song.chain_song_id).toBeUndefined();
   });
+
+  it('persists pricing atomically only after confirmation and leaves NULL drafts untouched on failure', async () => {
+    const pricing = { stream_price: 0.03, license_price: 15, licenses: 40 };
+    const savedPayloads: Partial<Song>[] = [];
+    let draft: Song = {
+      id: 'draft-1',
+      title: 'Draft',
+      creator: 'creator',
+      public: false,
+      tags: [],
+      licenses: null,
+      license_price: null,
+      stream_price: null,
+      url: 'audio.wav',
+    };
+    let progress: Mint | null = null;
+    let chain: Mint | null = null;
+    let failSend = true;
+    const reg: Registry = {
+      load: async () => ({ ...draft }),
+      save: async (updates) => {
+        savedPayloads.push(updates);
+        draft = { ...draft, ...updates };
+        return draft;
+      },
+      read: () => progress,
+      write: (m) => { progress = m; },
+      prepare: async () => ({ network: 'eip155:84532', cid: 'cid-1', after: '0', submitted: false, pricing }),
+      verify: async (_s, m) => {
+        if (!chain || chain.id !== m.id || chain.cid !== m.cid) throw new Error('Mismatch');
+      },
+      find: async () => chain,
+      preflight: async () => {},
+      send: async (_s, m) => {
+        if (failSend) {
+          progress = { ...m, submitted: false };
+          throw new Error('User rejected');
+        }
+        chain = { ...m, hash: '0xtx', id: '7' };
+        return { ...m, hash: '0xtx' };
+      },
+      confirm: async (_s, m) => ({ ...m, id: '7' }),
+    };
+
+    await expect(mintSong(reg)).rejects.toThrow('User rejected');
+    expect(savedPayloads).toEqual([]);
+    expect(draft.licenses).toBeNull();
+    expect(draft.stream_price).toBeNull();
+    expect(draft.license_price).toBeNull();
+
+    failSend = false;
+    const minted = await mintSong(reg);
+    expect(savedPayloads).toEqual([
+      {
+        metadata_cid: 'cid-1',
+        network: 'eip155:84532',
+        chain_song_id: '7',
+        tx_hash: '0xtx',
+        stream_price: 0.03,
+        license_price: 15,
+        licenses: 40,
+      },
+    ]);
+    expect(minted.licenses).toBe(40);
+    expect(minted.license_price).toBe(15);
+    expect(minted.stream_price).toBe(0.03);
+  });
+
+  it('omits immutable pricing keys when saving a cross-mode second-network mint', async () => {
+    const savedPayloads: Partial<Song>[] = [];
+    let song: Song = {
+      id: 'cross-1',
+      title: 'Cross Mode',
+      creator: 'creator',
+      public: false,
+      tags: [],
+      metadata_cid: 'existing-cid',
+      licenses: 20,
+      license_price: 5,
+      stream_price: 0.01,
+      url: 'audio.wav',
+    };
+    let progress: Mint | null = null;
+    let chain: Mint | null = null;
+    const reg: Registry = {
+      load: async () => ({ ...song }),
+      save: async (updates) => {
+        savedPayloads.push(updates);
+        song = { ...song, ...updates };
+        return song;
+      },
+      read: () => progress,
+      write: (m) => { progress = m; },
+      prepare: async () => ({
+        network: 'eip155:8453',
+        cid: 'existing-cid',
+        after: '0',
+        submitted: false,
+        pricing: { stream_price: 0.01, license_price: 5, licenses: 20 },
+      }),
+      verify: async () => {},
+      find: async () => chain,
+      preflight: async () => {},
+      send: async (_s, m) => {
+        chain = { ...m, hash: '0xtx2', id: '9' };
+        return { ...m, hash: '0xtx2' };
+      },
+      confirm: async (_s, m) => ({ ...m, id: '9' }),
+    };
+
+    await mintSong(reg);
+    expect(savedPayloads).toEqual([
+      {
+        metadata_cid: 'existing-cid',
+        network: 'eip155:8453',
+        chain_song_id: '9',
+        tx_hash: '0xtx2',
+      },
+    ]);
+  });
 });

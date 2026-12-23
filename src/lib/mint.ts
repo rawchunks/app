@@ -1,5 +1,11 @@
 import type { Song } from './schema';
 
+export interface Pricing {
+  stream_price: number;
+  license_price: number;
+  licenses: number;
+}
+
 export interface Mint {
   network: string;
   cid: string;
@@ -8,6 +14,7 @@ export interface Mint {
   submittedAt?: number;
   hash?: string;
   id?: string;
+  pricing?: Pricing;
 }
 
 export interface Registry {
@@ -61,7 +68,20 @@ export async function mintSong(registry: Registry): Promise<Song> {
       await registry.verify(song, mint);
     }
   }
-  const saved = await registry.save({ metadata_cid: mint.cid, network: mint.network, chain_song_id: mint.id, ...(mint.hash ? { tx_hash: mint.hash } : {}) });
+  const pricing = !song.metadata_cid && mint.pricing
+    ? {
+        stream_price: mint.pricing.stream_price,
+        license_price: mint.pricing.license_price,
+        licenses: mint.pricing.licenses,
+      }
+    : {};
+  const saved = await registry.save({
+    metadata_cid: mint.cid,
+    network: mint.network,
+    chain_song_id: mint.id,
+    ...(mint.hash ? { tx_hash: mint.hash } : {}),
+    ...pricing,
+  });
   registry.write(null);
   return saved;
 }
