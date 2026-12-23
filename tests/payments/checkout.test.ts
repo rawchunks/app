@@ -464,6 +464,23 @@ describe('OAuth helpers & v2 Checkout API client', () => {
 });
 
 describe('In-Page Creators Tier Payouts API client, IBAN Mod-97 & usePayouts hook', () => {
+  it('validates ISO-13616 Mod-97 IBANs, formats spacing, and detects country accurately', async () => {
+    const { validateIbanMod97, formatIbanDisplay, detectInitialCountry } = await import(
+      '@/components/dashboard/creator'
+    );
+
+    expect(validateIbanMod97('IT60 X054 2811 1010 0000 0123 456')).toBe(true);
+    expect(validateIbanMod97('DE89 3704 0044 0532 0130 00')).toBe(true);
+    expect(validateIbanMod97('IT60 X054 2811 1010 0000 0123 457')).toBe(false);
+    expect(validateIbanMod97('IT60')).toBe(false);
+    expect(formatIbanDisplay('it60x0542811101000000123456')).toBe(
+      'IT60 X054 2811 1010 0000 0123 456',
+    );
+
+    expect(detectInitialCountry(['IT', 'US', 'DE'], 'DE', 'IT')).toBe('DE');
+    expect(detectInitialCountry(['IT', 'US', 'DE'], null, 'IT')).toBe('IT');
+  });
+
   it('supports status, bank-session, IBAN lookup, onboard, method update, document upload, withdraw, and vendor sanitization', async () => {
     const payouts = await import('@/lib/payouts');
     const calls: Array<{ url: string; method: string; body?: unknown; idem?: string | null }> = [];
