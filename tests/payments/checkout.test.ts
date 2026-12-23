@@ -709,6 +709,57 @@ describe('In-Page Creators Tier Payouts API client, IBAN Mod-97 & usePayouts hoo
 });
 
 describe('Off-chain licensing & creator profile persistence', () => {
+  it('avoids N+1 /license requests on /market and own /profile tracks, and supports buyWithCredits', async () => {
+    const { useLicense } = await import('@/hooks/use-license');
+    const requestedUrls: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(`${init?.method || 'GET'} ${url}`);
+      if (url.endsWith('/license') && init?.method === 'POST') {
+        return jsonResponse({ ok: true, licensed: true, license: { id: 'lic_1', songId: 'song-other', source: 'credits' }, remaining: 4 });
+      }
+      if (url.endsWith('/remix') && init?.method === 'POST') {
+        return jsonResponse({ id: 'remix-draft-1', title: 'Other Track (Remix)', creator: addrMock.evmAddress, public: false });
+      }
+      return jsonResponse({ licensed: false, license: null });
+    }) as unknown as typeof fetch;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper: React.FC<{ children: React.ReactNode }> = ({ children }) =>
+      React.createElement(QueryClientProvider, { client: queryClient }, children);
+
+    const otherSong = {
+      id: 'song-other',
+      title: 'Other Track',
+      creator: '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e',
+      public: true,
+      licenses: 5,
+      license_price: 2.5,
+    } as any;
+
+    // 1. Market initial load (readOnMount=false) -> ZERO /license GET requests!
+    const marketHook = renderHook(() => useLicense(otherSong, undefined, false, false), { wrapper });
+    await act(async () => {});
+    expect(requestedUrls.filter((u) => u.includes('/license'))).toHaveLength(0);
+
+    // 2. Profile own song (readOnMount=true, isOwnSong=true) -> ZERO /license GET requests!
+    const ownSong = { ...otherSong, id: 'song-own', creator: addrMock.evmAddress! };
+    renderHook(() => useLicense(ownSong, undefined, false, true), { wrapper });
+    await act(async () => {});
+    expect(requestedUrls.filter((u) => u.includes('/license'))).toHaveLength(0);
+
+    // 3. Buying off-chain license with Credits sets hasOffChainLicense=true and ensures remix draft
+    await act(async () => {
+      const ok = await marketHook.result.current.buyWithCredits();
+      expect(ok).toBe(true);
+    });
+    expect(marketHook.result.current.hasOffChainLicense).toBe(true);
+    expect(marketHook.result.current.data?.owned).toBe(true);
+    expect(requestedUrls.some((u) => u.includes('POST') && u.endsWith('/api/songs/song-other/license'))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes('POST') && u.endsWith('/api/songs/song-other/remix'))).toBe(true);
+  });
+
   it('persists and returns isCreator on own and public creator profiles', async () => {
     const { useProfile } = await import('@/hooks/use-profile');
     const { writeCachedProfile, readCachedProfile } = await import('@/lib/storage/catalog');

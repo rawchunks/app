@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import type { SolanaNetworkId } from '@compose-market/sdk/chains';
 import { useSelectedUserAddress } from './use-address';
 import { canonical } from '../lib/address';
+import { emitCreditCharge } from '../lib/bus';
 import { sanitizePaymentError } from '../lib/credits';
 import { usdcToWei } from '../lib/format';
 import { getSmartAccountAdminWallet } from '../lib/evm/wallet';
@@ -299,6 +300,7 @@ export function useLicense(
     assertCurrent,
   } = useSelectedUserAddress();
   const [pending, setPending] = useState(false);
+  const [creditsPending, setCreditsPending] = useState(false);
   const queryClient = useQueryClient();
 
   const effectiveUser = userAddress || readAddress || null;
@@ -481,6 +483,57 @@ export function useLicense(
     finally { setPending(false); }
   };
 
+  const buyWithCredits = async (): Promise<boolean> => {
+    if (pending || creditsPending) return false;
+    if (song.source || song.is_remix) {
+      toast.error('Remixes cannot be licensed');
+      return false;
+    }
+    if (!effectiveUser) {
+      toast.error('Sign in to buy a license');
+      return false;
+    }
+    if (isOwnSong) {
+      toast.error('You already own this track');
+      return false;
+    }
+    setCreditsPending(true);
+    try {
+      const res = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}/license`, {
+        method: 'POST',
+        userAddress: effectiveUser,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-idempotency-key': crypto.randomUUID(),
+        },
+        body: JSON.stringify({}),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(sanitizePaymentError(payload, 'Could not buy the license with credits'));
+      }
+      queryClient.setQueryData<OffChainLicenseStatus>(offChainKey, {
+        licensed: true,
+        license: payload?.license ?? { id: payload?.id ?? song.id, songId: song.id, source: 'credits' },
+        ...(typeof payload?.remaining === 'number' ? { remaining: payload.remaining } : {}),
+      });
+      emitCreditCharge();
+      await ensureWorkspaceRemixCopy();
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ['license', song.id] }),
+        queryClient.invalidateQueries({ queryKey: ['credits'] }),
+        queryClient.invalidateQueries({ queryKey: ['songs', 'creator'] }),
+      ]);
+      toast.success('License purchased. You can remix this song from Workspace.');
+      return true;
+    } catch (error) {
+      toast.error(sanitizePaymentError(error, 'Could not buy the license with credits'));
+      return false;
+    } finally {
+      setCreditsPending(false);
+    }
+  };
+
   const completeCardLicense = async (): Promise<void> => {
     if (pending) return;
     setPending(true);
@@ -557,10 +610,12 @@ export function useLicense(
     offChainRemaining,
     checkOffChainLicense,
     buy,
+    buyWithCredits,
     completeCardLicense,
+    creditsPending,
     testnetMode,
     remix,
-    pending,
+    pending: pending || creditsPending,
     sold,
     salesError,
   };

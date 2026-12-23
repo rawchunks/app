@@ -6,6 +6,7 @@ import {
   GitFork,
   ShieldCheck,
   Tag,
+  Zap,
 } from 'lucide-react';
 import { CardCheckout } from '@/components/checkout/topup';
 import { prepareViews, useGuideOwner } from '@/components/guide/owners';
@@ -13,9 +14,11 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { Tooltip } from '@/components/ui/tooltip';
+import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useLicense } from '@/hooks/use-license';
 import { warmCheckout } from '@/lib/checkout';
 import { weiToUsdc } from '@/lib/format';
+import { openGate } from '@/lib/gate';
 import type { Song } from '@/lib/schema';
 
 export const RemixBadge: React.FC<{ className?: string }> = ({ className = '' }) => (
@@ -46,10 +49,15 @@ export function Licenses({
   const [confirm, setConfirm] = useState(false);
   const [cardMode, setCardMode] = useState(false);
 
+  const { userAddress, readAddress } = useSelectedUserAddress();
+  const displayAddress = userAddress ?? readAddress;
+
   const {
     data,
     buy,
+    buyWithCredits,
     completeCardLicense,
+    creditsPending,
     remix,
     pending,
     error,
@@ -125,6 +133,17 @@ export function Licenses({
       ? weiToUsdc(effectivePrice.toString())
       : (song.license_price ?? 0);
   const priceDisplay = priceUsd.toFixed(2);
+
+  const handleBuyWithCredits = async () => {
+    if (pending) return;
+    if (!displayAddress) {
+      closeModal();
+      void openGate({ steps: ['login', 'terms'], force: true });
+      return;
+    }
+    const ok = await buyWithCredits();
+    if (ok) closeModal();
+  };
 
   const handleOpenCardCheckout = () => {
     if (pending) return;
@@ -269,6 +288,16 @@ export function Licenses({
                   CANCEL
                 </Button>
                 <div className="license-actions-pay-group">
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={pending}
+                    onClick={() => void handleBuyWithCredits()}
+                  >
+                    <Zap size={13} />
+                    <span>{creditsPending ? 'BUYING…' : 'CREDITS'}</span>
+                  </Button>
                   <Button
                     type="button"
                     variant="accent"
