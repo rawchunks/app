@@ -22,6 +22,7 @@ export interface Registry {
   save: (updates: Partial<Song>) => Promise<Song>;
   read: () => Mint | null;
   write: (mint: Mint | null) => void;
+  matches?: (song: Song, mint: Mint) => boolean;
   prepare: (song: Song) => Promise<Mint>;
   verify: (song: Song, mint: Mint) => Promise<void>;
   find: (song: Song, mint: Mint) => Promise<Mint | null>;
@@ -58,6 +59,11 @@ export async function mintSong(registry: Registry): Promise<Song> {
       await registry.verify(song, mint);
     } else {
       if (mint.submitted) throw new Error('The previous mint is awaiting confirmation. Try again after it confirms.');
+      if (registry.matches && !registry.matches(song, mint)) {
+        registry.write(null);
+        mint = await registry.prepare(song);
+        registry.write(mint);
+      }
       await registry.preflight(song, mint);
       mint = { ...mint, submitted: true };
       registry.write(mint);

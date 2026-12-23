@@ -14,7 +14,8 @@ import { usdcToWei } from '../lib/format';
 import { getFactoryContract, getRemixContract, requireEvmDeployment } from '../lib/evm/contracts';
 import { fetchSolanaFactoryConfig, fetchSolanaSong, relaySolanaMintSong, relaySolanaRemixSong, requireSolanaDeployment } from '../lib/svm/programs';
 import { uploadSongMetadata } from '../lib/api/ipfs';
-import { mintSong, type Mint } from '../lib/mint';
+import { normalizeSong } from '../lib/api/songs';
+import { mintSong, type Mint, type Pricing } from '../lib/mint';
 import { api } from '../lib/api/client';
 import { store } from '../lib/store';
 import type { Song } from '../lib/schema';
@@ -36,6 +37,49 @@ const jobs = new Map<string, Promise<Song>>();
 const listeners = new Set<() => void>();
 function notify() { for (const listener of listeners) listener(); }
 const STALE_SUBMISSION_MS = 60_000;
+const MAX_PRICING_VALUE = 1_000_000;
+function isValidPricing(value: unknown, remix: boolean): value is Pricing {
+  if (!value || typeof value !== 'object') return false;
+  const p = value as Partial<Pricing>;
+  if (typeof p.stream_price !== 'number' || !Number.isFinite(p.stream_price) || p.stream_price < 0 || p.stream_price > MAX_PRICING_VALUE) {
+    return false;
+  }
+  if (typeof p.license_price !== 'number' || !Number.isFinite(p.license_price) || p.license_price < 0 || p.license_price > MAX_PRICING_VALUE) {
+    return false;
+  }
+  if (typeof p.licenses !== 'number' || !Number.isSafeInteger(p.licenses) || p.licenses < 0 || p.licenses > MAX_PRICING_VALUE) {
+    return false;
+  }
+  if (remix && (p.licenses !== 0 || p.license_price !== 0)) {
+    return false;
+  }
+  return true;
+}
+function samePricing(left: Pricing, right: Pricing): boolean {
+  return (
+    left.stream_price === right.stream_price &&
+    left.license_price === right.license_price &&
+    left.licenses === right.licenses
+  );
+}
+export function readPendingMint(songId: string): Mint | null {
+  if (typeof window === 'undefined' || !songId) return null;
+  try {
+    const raw = localStorage.getItem(`mint:${songId}`);
+    if (!raw) return null;
+    const mint = JSON.parse(raw) as Mint;
+    if (!mint.network || !mint.cid || !/^\d+$/.test(mint.after) || typeof mint.submitted !== 'boolean') {
+      return null;
+    }
+    if (mint.id || mint.hash) return mint;
+    if (mint.submitted && typeof mint.submittedAt === 'number' && Date.now() - mint.submittedAt <= STALE_SUBMISSION_MS) {
+      return mint;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 function sameAddress(left: string, right: string) { return left.startsWith('0x') ? left.toLowerCase() === right.toLowerCase() : left === right; }
 function isDefiniteUnsentError(error: unknown) {
   const code = (error as { code?: number })?.code;
@@ -53,7 +97,7 @@ async function loadSong(id: string, userAddress: string): Promise<Song> {
   const response = await api.fetch(`/api/songs/${encodeURIComponent(id)}`, { userAddress });
   const result = await response.json();
   if (!response.ok || !result.song) throw new Error(result.error || 'Could not load the song');
-  return result.song;
+  return normalizeSong(result.song);
 }
 
 export function useMint() {
@@ -65,7 +109,7 @@ export function useMint() {
   const { userAddress, evmAddress, svmAddress, paymentNetwork, captureSolanaOperation, assertCurrent, matchesIdentity } = useSelectedUserAddress();
   const pending = useSyncExternalStore(listener => { listeners.add(listener); return () => { listeners.delete(listener); }; }, () => [...jobs.keys()].join(','));
 
-  const ensure = (input: Song): Promise<Song> => {
+  const ensure = (input: Song, pricing?: Pricing): Promise<Song> => {
     if (!userAddress) return Promise.reject(new Error('Connect your wallet'));
     const key = `mint:${input.id}`;
     const existing = jobs.get(key);
@@ -77,6 +121,7 @@ export function useMint() {
         : { ...mint, submittedAt: undefined };
       writeStorage(localStorage, key, JSON.stringify(next));
     };
+    let loadedSong: Song | null = null;
     let solana: ReturnType<typeof captureSolanaOperation> | null = null;
     let originalSongId = 0n;
     let transaction: PreparedTransaction<any> | null = null;
@@ -88,6 +133,42 @@ export function useMint() {
       return getFactoryContract(thirdwebClient, chain);
     };
     const isRemix = (song: Song) => Boolean(song.is_remix || song.source);
+    const resolvePricing = (song: Song, override?: Pricing): Pricing => {
+      const remix = isRemix(song);
+      if (song.metadata_cid) {
+        const existingPricing: Partial<Pricing> = {
+          stream_price: song.stream_price ?? undefined,
+          license_price: remix ? 0 : (song.license_price ?? undefined),
+          licenses: remix ? 0 : (song.licenses ?? undefined),
+        };
+        if (!isValidPricing(existingPricing, remix)) {
+          throw new Error('The saved song pricing is unavailable');
+        }
+        return existingPricing;
+      }
+      const candidate: Partial<Pricing> = override
+        ? {
+            stream_price: override.stream_price,
+            license_price: remix ? 0 : override.license_price,
+            licenses: remix ? 0 : override.licenses,
+          }
+        : {
+            stream_price: song.stream_price ?? undefined,
+            license_price: remix ? 0 : (song.license_price ?? undefined),
+            licenses: remix ? 0 : (song.licenses ?? undefined),
+          };
+      if (!isValidPricing(candidate, remix)) {
+        throw new Error('Set valid pricing before publishing');
+      }
+      return candidate;
+    };
+    const matches = (song: Song, mint: Mint): boolean => {
+      const remix = isRemix(song);
+      const expectedNet = remix ? song.network : paymentNetwork;
+      if (expectedNet && mint.network !== expectedNet) return false;
+      if (!mint.pricing || !isValidPricing(mint.pricing, remix)) return false;
+      return samePricing(mint.pricing, resolvePricing(song, pricing));
+    };
     const parent = async (song: Song, network: string) => {
       if (!isRemix(song)) return 0n;
       if (song.parent_chain_song_id) {
@@ -120,34 +201,45 @@ export function useMint() {
       ? readContract({ contract: factory(network), method: 'totalSongs' })
       : (await fetchSolanaFactoryConfig({ network: network as SolanaNetworkId, rpcUrl: getNetworkRpcUrl(network) })).totalSongs;
     const runMint = () => mintSong({
-      load: () => loadSong(input.id, userAddress),
+      load: async () => {
+        loadedSong = await loadSong(input.id, userAddress);
+        return loadedSong;
+      },
       save: async updates => {
         const response = await api.fetch(`/api/songs/${encodeURIComponent(input.id)}`, { userAddress, method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updates) });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not save the mint');
-        store.updateSong(input.id, result);
-        return result;
+        const normalized = normalizeSong(result);
+        store.updateSong(input.id, normalized);
+        return normalized;
       },
       read: () => {
         const raw = localStorage.getItem(key);
         if (!raw) return null;
         const mint = JSON.parse(raw) as Mint;
         if (!mint.network || !mint.cid || !/^\d+$/.test(mint.after) || typeof mint.submitted !== 'boolean') throw new Error('The saved mint progress is invalid');
-        if (mint.submitted && !mint.hash && !mint.id && (!mint.submittedAt || Date.now() - mint.submittedAt > STALE_SUBMISSION_MS)) {
+        const timedOut = Boolean(
+          mint.submitted && !mint.hash && !mint.id && (!mint.submittedAt || Date.now() - mint.submittedAt > STALE_SUBMISSION_MS),
+        );
+        if (timedOut) {
           mint.submitted = false;
           delete mint.submittedAt;
           write(mint);
+          return mint;
         }
-        if (!mint.submitted && !mint.hash && !mint.id && mint.network !== paymentNetwork) {
+        const currentSong = loadedSong ?? input;
+        if (!mint.submitted && !mint.hash && !mint.id && !matches(currentSong, mint)) {
           localStorage.removeItem(key);
           return null;
         }
         return mint;
       },
       write,
+      matches,
       prepare: async song => {
         assertCurrent();
         if (!account) throw new Error('Connect your wallet');
+        const resolvedPricing = resolvePricing(song, pricing);
         const network = isRemix(song)
           ? (song.network || (song.source ? (await loadSong(song.source, userAddress)).network : undefined))
           : paymentNetwork;
@@ -158,9 +250,12 @@ export function useMint() {
         }
         const after = (await total(network)).toString();
         assertCurrent();
-        const cid = song.metadata_cid || await uploadSongMetadata({ ...song, creator: targetCreator(network, song), network }, song.title);
+        const cid = song.metadata_cid || await uploadSongMetadata(
+          { ...song, ...resolvedPricing, creator: targetCreator(network, song), network },
+          song.title,
+        );
         assertCurrent();
-        return { network, cid, after, submitted: false };
+        return { network, cid, after, submitted: false, pricing: resolvedPricing };
       },
       verify,
       find: async (song, mint) => {
@@ -186,6 +281,10 @@ export function useMint() {
         solana = !isEvmNetwork(mint.network) ? captureSolanaOperation() : null;
         originalSongId = await parent(song, mint.network);
         assertCurrent();
+        const mintPricing = mint.pricing ?? resolvePricing(song, pricing);
+        if (!isValidPricing(mintPricing, Boolean(originalSongId))) {
+          throw new Error('Set valid pricing before publishing');
+        }
         if (isEvmNetwork(mint.network)) {
           const contract = factory(mint.network);
           await requireEvmDeployment(contract.chain, originalSongId ? ['Factory', 'Remix', 'Royalties'] : ['Factory']);
@@ -195,8 +294,8 @@ export function useMint() {
             assertCurrent();
           }
           transaction = originalSongId
-            ? prepareContractCall({ contract: getRemixContract(thirdwebClient, contract.chain), method: 'remixSong', params: [originalSongId, { licenseAmount: 0n, licensePrice: 0n, streamPrice: usdcToWei(song.stream_price) }, `ipfs://${mint.cid}`] })
-            : prepareContractCall({ contract, method: 'mintSong', params: [BigInt(song.licenses), usdcToWei(song.license_price), usdcToWei(song.stream_price), true, `ipfs://${mint.cid}`] });
+            ? prepareContractCall({ contract: getRemixContract(thirdwebClient, contract.chain), method: 'remixSong', params: [originalSongId, { licenseAmount: 0n, licensePrice: 0n, streamPrice: usdcToWei(mintPricing.stream_price) }, `ipfs://${mint.cid}`] })
+            : prepareContractCall({ contract, method: 'mintSong', params: [BigInt(mintPricing.licenses), usdcToWei(mintPricing.license_price), usdcToWei(mintPricing.stream_price), true, `ipfs://${mint.cid}`] });
           const prepared = await prepareEvmTransaction(
             { chain: contract.chain, account, adminWallet, assertCurrent },
             transaction,
@@ -227,15 +326,24 @@ export function useMint() {
           }
         }
         if (!solana) throw new Error('Solana account is not ready');
-        const args = { network: mint.network as SolanaNetworkId, rpcUrl: solana.chain.rpcUrl, selectedSvmAddress: solana.walletAddress, evmSignerAddress: solana.signerAddress, signMessage: solana.signMessage, ...(solana.signTransaction ? { signTransaction: solana.signTransaction } : {}), assertCurrent: solana.assertCurrent, licenseAmount: originalSongId ? 0n : BigInt(song.licenses), licensePrice: originalSongId ? 0n : usdcToWei(song.license_price), streamPrice: usdcToWei(song.stream_price), metadataUri: `ipfs://${mint.cid}` };
-        if (originalSongId) {
-          const result = await relaySolanaRemixSong({ ...args, originalSongId });
-          solana.assertCurrent();
-          return { ...mint, id: result.remixSongId.toString(), hash: result.signature };
+        const mintPricing = mint.pricing ?? resolvePricing(song, pricing);
+        if (!isValidPricing(mintPricing, Boolean(originalSongId))) {
+          throw new Error('Set valid pricing before publishing');
         }
-        const result = await relaySolanaMintSong({ ...args, remixable: true });
-        solana.assertCurrent();
-        return { ...mint, id: result.songId.toString(), hash: result.signature };
+        const args = { network: mint.network as SolanaNetworkId, rpcUrl: solana.chain.rpcUrl, selectedSvmAddress: solana.walletAddress, evmSignerAddress: solana.signerAddress, signMessage: solana.signMessage, ...(solana.signTransaction ? { signTransaction: solana.signTransaction } : {}), assertCurrent: solana.assertCurrent, licenseAmount: originalSongId ? 0n : BigInt(mintPricing.licenses), licensePrice: originalSongId ? 0n : usdcToWei(mintPricing.license_price), streamPrice: usdcToWei(mintPricing.stream_price), metadataUri: `ipfs://${mint.cid}` };
+        try {
+          if (originalSongId) {
+            const result = await relaySolanaRemixSong({ ...args, originalSongId });
+            solana.assertCurrent();
+            return { ...mint, id: result.remixSongId.toString(), hash: result.signature };
+          }
+          const result = await relaySolanaMintSong({ ...args, remixable: true });
+          solana.assertCurrent();
+          return { ...mint, id: result.songId.toString(), hash: result.signature };
+        } catch (error) {
+          if (isDefiniteUnsentError(error)) write({ ...mint, submitted: false });
+          throw error;
+        }
       },
       confirm: async (song, mint) => {
         if (!isEvmNetwork(mint.network)) { await verify(song, mint); return mint; }

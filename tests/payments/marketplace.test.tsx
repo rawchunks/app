@@ -11,7 +11,7 @@ const mock = vi.hoisted(() => ({
   activate: vi.fn(), sign: vi.fn(), capture: vi.fn(), guard: vi.fn(), deployment: vi.fn(),
   mint: vi.fn(), remix: vi.fn(), buy: vi.fn(), refetch: vi.fn(), invalidate: vi.fn(), error: vi.fn(), success: vi.fn(),
   songs: new Map<string, any>(), minted: false, tempo: vi.fn(), send: vi.fn(), simulate: vi.fn(), contractRead: vi.fn(),
-  sendTransaction: vi.fn(), receipt: vi.fn(),
+  sendTransaction: vi.fn(), receipt: vi.fn(), upload: vi.fn(), patches: [] as Array<{ id: string; body: any }>,
 }));
 vi.mock("thirdweb/react", () => ({ useActiveAccount: () => ({ address: mock.smart }), useAdminWallet: () => ({ getAccount: () => ({ address: mock.admin }) }) }));
 vi.mock("thirdweb", async original => ({ ...await original<typeof import("thirdweb")>(),
@@ -32,7 +32,7 @@ vi.mock("@/lib/svm/programs", () => ({ requireSolanaDeployment: mock.deployment,
   fetchSolanaFactoryConfig: async () => ({ totalSongs: mock.minted ? 1n : 0n }),
   fetchSolanaSong: async () => { const song = mock.songs.get("song"); return { creator: mock.wallet, metadataUri: "ipfs://cid",
     isRemix: Boolean(song.source || song.is_remix), parentSongId: (song.source || song.is_remix) ? 7n : 0n }; }, fetchSolanaHasLicense: vi.fn() }));
-vi.mock("@/lib/api/ipfs", () => ({ uploadSongMetadata: async () => "cid", fetchFromIpfs: vi.fn() }));
+vi.mock("@/lib/api/ipfs", () => ({ uploadSongMetadata: (...args: any[]) => mock.upload(...args), fetchFromIpfs: vi.fn() }));
 vi.mock("@/lib/store", () => ({ store: { updateSong: vi.fn() } }));
 vi.mock("@/lib/api/client", () => ({ api: { fetch: async (path: string, input: any) => {
   if (input?.method === "POST" && path.endsWith("/remix")) {
@@ -43,7 +43,7 @@ vi.mock("@/lib/api/client", () => ({ api: { fetch: async (path: string, input: a
   }
   const id = path.split("/").at(-1)!;
   const song = mock.songs.get(id);
-  if (input?.method === "PATCH") { const updated = { ...song, ...JSON.parse(input.body) }; mock.songs.set(id, updated); return new Response(JSON.stringify(updated)); }
+  if (input?.method === "PATCH") { const patch = JSON.parse(input.body); mock.patches.push({ id, body: patch }); const updated = { ...song, ...patch }; mock.songs.set(id, updated); return new Response(JSON.stringify(updated)); }
   if (!song) return new Response(JSON.stringify({ error: "Song not found" }), { status: 404 });
   return new Response(JSON.stringify({ song }));
 } } }));
@@ -51,12 +51,13 @@ vi.mock("@tanstack/react-query", () => ({ useQueryClient: () => ({ invalidateQue
   useQuery: (options: any) => options.queryKey[0] === "license" ? { refetch: mock.refetch } : {} }));
 vi.mock("sonner", () => ({ toast: { error: mock.error, success: mock.success } }));
 
-import { useMint } from "@/hooks/use-mint";
+import { readPendingMint, useMint } from "@/hooks/use-mint";
 import { useLicense } from "@/hooks/use-license";
 import { usePublic } from "@/hooks/use-public";
 
 beforeEach(() => {
-  vi.resetAllMocks(); localStorage.clear(); mock.songs.clear(); mock.minted = false;
+  vi.resetAllMocks(); localStorage.clear(); mock.songs.clear(); mock.minted = false; mock.patches.length = 0;
+  mock.upload.mockResolvedValue("cid");
   mock.network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
   Object.defineProperty(navigator, "locks", { configurable: true, value: { request: (_key: string, run: () => unknown) => run() } });
   mock.songs.set("song", { id: "song", title: "Song", creator: mock.wallet, licenses: 10, license_price: 1, stream_price: 0.1 });
@@ -330,4 +331,203 @@ test("publishing a track already public in the other mode stays public after min
   let published: any;
   await act(async () => { published = await pub.result.current.toggle(song as any); });
   expect(published).toMatchObject({ id: "cross-mode", public: true, chain_song_id: "1" });
+  const mintPatch = mock.patches.find(p => p.id === "cross-mode" && p.body.chain_song_id);
+  expect(mintPatch?.body).toEqual({
+    metadata_cid: "cid",
+    network: "eip155:42431",
+    chain_song_id: "1",
+    tx_hash: hash,
+  });
+});
+
+test("NULL-priced draft overlays pricing in-memory for IPFS/chain, persists atomically on confirm, and leaks zero pricing on wallet cancel", async () => {
+  const { encode } = await import("thirdweb");
+  const hash = `0x${"12".repeat(32)}`;
+  mock.network = "eip155:42431";
+  mock.songs.set("draft", {
+    id: "draft",
+    title: "Null Draft",
+    creator: mock.smart,
+    public: false,
+    licenses: null,
+    license_price: null,
+    stream_price: null,
+    url: "https://cdn.test/draft.wav",
+  });
+  mock.contractRead.mockImplementation(async input => input.method === "totalSongs" ? 0n : {
+    creator: mock.smart, metadataUri: "ipfs://cid-2", isRemix: false, parentSongId: 0n,
+  });
+  mock.tempo.mockImplementation(async (input, transaction) => ({ account: { address: input.admin.address }, transaction }));
+  mock.upload.mockResolvedValueOnce("cid-1").mockResolvedValueOnce("cid-2");
+  mock.sendTransaction
+    .mockRejectedValueOnce(Object.assign(new Error("User rejected the request"), { code: 4001 }))
+    .mockResolvedValueOnce({ transactionHash: hash });
+  mock.receipt.mockResolvedValue({ status: "success", logs: [{
+    address: "0x4Ac838b970D44AB9056b4201e9ED3c1Ce271545e",
+    topics: encodeEventTopics({ abi: parseAbi(["event SongMinted(uint256 indexed songId,address indexed creator,uint256 licenseAmount,uint256 licensePrice,uint256 streamPrice,bool remixable,string metadataUri)"]),
+      eventName: "SongMinted", args: { songId: 1n, creator: mock.smart as `0x${string}` } }),
+    data: encodeAbiParameters([{ type: "uint256" }, { type: "uint256" }, { type: "uint256" }, { type: "bool" }, { type: "string" }],
+      [30n, 12_000_000n, 50_000n, true, "ipfs://cid-2"]),
+  }] });
+
+  const pub = renderHook(usePublic);
+  // 1) User cancels wallet signature -> ZERO DB PATCH, draft stays NULL, cache unlocked
+  let cancelled: any;
+  await act(async () => {
+    cancelled = await pub.result.current.toggle(mock.songs.get("draft"), {
+      stream_price: 0.01,
+      license_price: 5,
+      licenses: 20,
+    });
+  });
+  expect(cancelled).toBeNull();
+  expect(mock.patches).toHaveLength(0);
+  expect(mock.songs.get("draft")).toMatchObject({ licenses: null, license_price: null, stream_price: null });
+  expect(readPendingMint("draft")).toBeNull();
+  expect(mock.upload).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({ stream_price: 0.01, license_price: 5, licenses: 20 }),
+    "Null Draft",
+  );
+
+  // 2) User changes prices and confirms -> stale unsubmitted cid-1 invalidated, fresh cid-2 pinned, atomic PATCH writes pricing
+  let published: any;
+  await act(async () => {
+    published = await pub.result.current.toggle(mock.songs.get("draft"), {
+      stream_price: 0.05,
+      license_price: 12,
+      licenses: 30,
+    });
+  });
+  expect(mock.upload).toHaveBeenCalledTimes(2);
+  expect(mock.upload).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({ stream_price: 0.05, license_price: 12, licenses: 30 }),
+    "Null Draft",
+  );
+  const [, tx] = mock.tempo.mock.calls[1];
+  const decoded = decodeFunctionData({
+    abi: parseAbi(["function mintSong(uint256,uint256,uint256,bool,string) returns(uint256)"]),
+    data: await encode(tx),
+  });
+  expect(decoded.args).toEqual([30n, 12_000_000n, 50_000n, true, "ipfs://cid-2"]);
+  expect(mock.patches).toEqual([
+    {
+      id: "draft",
+      body: {
+        metadata_cid: "cid-2",
+        network: "eip155:42431",
+        chain_song_id: "1",
+        tx_hash: hash,
+        stream_price: 0.05,
+        license_price: 12,
+        licenses: 30,
+      },
+    },
+    { id: "draft", body: { public: true } },
+  ]);
+  expect(published).toMatchObject({
+    id: "draft",
+    public: true,
+    stream_price: 0.05,
+    license_price: 12,
+    licenses: 30,
+  });
+});
+
+test("readPendingMint reports locked in-flight mints and ignores unsubmitted or stale unhashed entries", () => {
+  localStorage.setItem("mint:s1", JSON.stringify({
+    network: "eip155:84532",
+    cid: "cid-1",
+    after: "0",
+    submitted: false,
+    pricing: { stream_price: 0.01, license_price: 5, licenses: 20 },
+  }));
+  expect(readPendingMint("s1")).toBeNull();
+
+  localStorage.setItem("mint:s2", JSON.stringify({
+    network: "eip155:84532",
+    cid: "cid-2",
+    after: "0",
+    submitted: true,
+    submittedAt: Date.now() - 120_000,
+    pricing: { stream_price: 0.01, license_price: 5, licenses: 20 },
+  }));
+  expect(readPendingMint("s2")).toBeNull();
+
+  const inflight = {
+    network: "eip155:84532",
+    cid: "cid-3",
+    after: "0",
+    submitted: true,
+    hash: "0xabc",
+    pricing: { stream_price: 0.04, license_price: 9, licenses: 15 },
+  };
+  localStorage.setItem("mint:s3", JSON.stringify(inflight));
+  expect(readPendingMint("s3")).toEqual(inflight);
+});
+
+test("timed-out >60s unhashed submission checks on-chain first and either recovers original pricing or re-prepares with updated pricing", async () => {
+  mock.network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+  const oldPricing = { stream_price: 0.01, license_price: 5, licenses: 20 };
+  const newPricing = { stream_price: 0.07, license_price: 15, licenses: 40 };
+
+  // Case 1: Original tx actually confirmed on-chain -> recovers original pricing, zero double-mint
+  mock.songs.set("song", {
+    id: "song",
+    title: "Timed Out Confirmed",
+    creator: mock.wallet,
+    public: false,
+    licenses: null,
+    license_price: null,
+    stream_price: null,
+    url: "https://cdn.test/t1.wav",
+  });
+  mock.minted = true;
+  localStorage.setItem("mint:song", JSON.stringify({
+    network: mock.network,
+    cid: "cid",
+    after: "0",
+    submitted: true,
+    submittedAt: Date.now() - 120_000,
+    pricing: oldPricing,
+  }));
+  const hook = renderHook(useMint);
+  let recovered: any;
+  await act(async () => { recovered = await hook.result.current.ensure(mock.songs.get("song"), newPricing); });
+  expect(mock.mint).not.toHaveBeenCalled();
+  expect(mock.upload).not.toHaveBeenCalled();
+  expect(recovered).toMatchObject({ chain_song_id: "1", metadata_cid: "cid", ...oldPricing });
+
+  // Case 2: Original tx was NOT mined on-chain -> re-prepares with new pricing and mints once
+  mock.songs.set("song", {
+    id: "song",
+    title: "Timed Out Unmined",
+    creator: mock.wallet,
+    public: false,
+    licenses: null,
+    license_price: null,
+    stream_price: null,
+    url: "https://cdn.test/t2.wav",
+  });
+  mock.minted = false;
+  mock.upload.mockResolvedValueOnce("cid");
+  localStorage.setItem("mint:song", JSON.stringify({
+    network: mock.network,
+    cid: "stale-cid",
+    after: "0",
+    submitted: true,
+    submittedAt: Date.now() - 120_000,
+    pricing: oldPricing,
+  }));
+  let reminted: any;
+  await act(async () => { reminted = await hook.result.current.ensure(mock.songs.get("song"), newPricing); });
+  expect(mock.upload).toHaveBeenCalledWith(expect.objectContaining(newPricing), "Timed Out Unmined");
+  expect(mock.mint).toHaveBeenCalledOnce();
+  expect(mock.mint.mock.calls[0][0]).toMatchObject({
+    licenseAmount: 40n,
+    licensePrice: 15_000_000n,
+    streamPrice: 70_000n,
+  });
+  expect(reminted).toMatchObject({ chain_song_id: "1", metadata_cid: "cid", ...newPricing });
 });

@@ -254,4 +254,70 @@ describe('mint reuse', () => {
       },
     ]);
   });
+
+  it('re-prepares after find() returns null when cached mint fails matches(), but recovers without re-minting if found on-chain', async () => {
+    const oldPricing = { stream_price: 0.01, license_price: 5, licenses: 20 };
+    const newPricing = { stream_price: 0.05, license_price: 10, licenses: 50 };
+    let prepareCalls = 0;
+    let sendCalls = 0;
+    const saved: Partial<Song>[] = [];
+    let progress: Mint | null = {
+      network: 'eip155:84532',
+      cid: 'old-cid',
+      after: '0',
+      submitted: false,
+      pricing: oldPricing,
+    };
+    let onChain: Mint | null = null;
+    const baseDraft: Song = {
+      id: 'retry-1',
+      title: 'Retry',
+      creator: 'creator',
+      public: false,
+      tags: [],
+      licenses: null,
+      license_price: null,
+      stream_price: null,
+      url: 'audio.wav',
+    };
+    const makeReg = (): Registry => ({
+      load: async () => ({ ...baseDraft }),
+      save: async (updates) => {
+        saved.push(updates);
+        return { ...baseDraft, ...updates };
+      },
+      read: () => progress,
+      write: (m) => { progress = m; },
+      matches: (_s, m) => m.pricing?.stream_price === newPricing.stream_price,
+      prepare: async () => {
+        prepareCalls++;
+        return { network: 'eip155:84532', cid: 'new-cid', after: '0', submitted: false, pricing: newPricing };
+      },
+      verify: async () => {},
+      find: async () => onChain,
+      preflight: async () => {},
+      send: async (_s, m) => {
+        sendCalls++;
+        return { ...m, hash: '0xnew' };
+      },
+      confirm: async (_s, m) => ({ ...m, id: '12' }),
+    });
+
+    // Not found on-chain -> re-prepares with new pricing
+    await mintSong(makeReg());
+    expect(prepareCalls).toBe(1);
+    expect(sendCalls).toBe(1);
+    expect(saved[0]).toMatchObject({ metadata_cid: 'new-cid', ...newPricing });
+
+    // Found on-chain -> recovers original mint & original pricing without re-preparing or re-sending
+    prepareCalls = 0;
+    sendCalls = 0;
+    saved.length = 0;
+    progress = { network: 'eip155:84532', cid: 'old-cid', after: '0', submitted: false, pricing: oldPricing };
+    onChain = { ...progress, id: '11', submitted: true };
+    await mintSong(makeReg());
+    expect(prepareCalls).toBe(0);
+    expect(sendCalls).toBe(0);
+    expect(saved[0]).toMatchObject({ metadata_cid: 'old-cid', chain_song_id: '11', ...oldPricing });
+  });
 });
