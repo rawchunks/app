@@ -471,7 +471,7 @@ export const Queue: React.FC<QueueProps> = ({
                           ? ' · Private'
                           : isCreator
                             ? ' · Yours'
-                            : item.song.stream_price > 0
+                            : typeof item.song.stream_price === 'number' && item.song.stream_price > 0
                               ? ` · $${item.song.stream_price.toFixed(2)}/m`
                               : ''}
                       </span>

@@ -57,7 +57,13 @@ describe('Deterministic Two-Tier Queue & Account Isolation', () => {
     const publicTrack = makeSong('pub-1');
     store.setActiveSong(publicTrack, [publicTrack], null, 'market:pulse');
 
-    const privateDraft = makeSong('draft-1', { public: false, creator: accountA });
+    const privateDraft = makeSong('draft-1', {
+      public: false,
+      creator: accountA,
+      licenses: null,
+      license_price: null,
+      stream_price: null,
+    });
     store.addTracks([
       { id: 't-1', batchId: 'b-1', song: privateDraft, variation: 1, status: 'ready', progress: 100 },
     ]);
@@ -72,8 +78,20 @@ describe('Deterministic Two-Tier Queue & Account Isolation', () => {
     const accountB = '0xbbbb00000000000000000000000000000000bbbb';
 
     store.setUserAddress(accountA, accountA, null);
-    const privateA1 = makeSong('priv-a1', { public: false, creator: accountA });
-    const privateA2 = makeSong('priv-a2', { public: false, creator: accountA });
+    const privateA1 = makeSong('priv-a1', {
+      public: false,
+      creator: accountA,
+      licenses: null,
+      license_price: null,
+      stream_price: null,
+    });
+    const privateA2 = makeSong('priv-a2', {
+      public: false,
+      creator: accountA,
+      licenses: null,
+      license_price: null,
+      stream_price: null,
+    });
     store.setActiveSong(privateA1, [privateA1, privateA2], null, 'profile:workspace');
     expect(store.getState().queue.map((s) => s.id)).toEqual(['priv-a1', 'priv-a2']);
 
