@@ -299,6 +299,52 @@
     min-width: 210px;
   }
 
+  .dash-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .dash-royalties-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--space-2xs);
+    background: color-mix(in srgb, var(--primary) 10%, var(--bg-panel));
+    border: 1px solid var(--primary);
+    color: var(--primary);
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    box-sizing: border-box;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 0 10px color-mix(in srgb, var(--primary) 20%, transparent);
+    cursor: pointer;
+    transition: background-color 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+  }
+
+  .dash-royalties-pill:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--primary) 16%, var(--bg-panel));
+    box-shadow: 0 0 14px color-mix(in srgb, var(--primary) 34%, transparent);
+  }
+
+  .dash-royalties-pill:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+
+  .dash-creator-label-short {
+    display: none;
+  }
+
   .earn-toolbar-right {
     display: flex;
     align-items: center;
@@ -1598,6 +1644,40 @@
     .profile-container:has(.earn-charts) {
       gap: 5px;
       padding: 6px 8px;
+    }
+
+    .dashboard-page .profile-header {
+      flex-wrap: nowrap;
+      gap: 6px;
+    }
+
+    .dashboard-page .profile-header-left {
+      display: none;
+    }
+
+    .dash-header-right {
+      width: 100%;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .dash-royalties-pill {
+      height: 28px;
+      padding: 0 9px;
+      gap: 5px;
+      font-size: 11px;
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dash-creator-label-full {
+      display: none;
+    }
+
+    .dash-creator-label-short {
+      display: inline;
     }
 
     .dashboard-header-view-bar {

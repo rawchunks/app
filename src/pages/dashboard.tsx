@@ -3,6 +3,7 @@ import { BarChart3, Briefcase, List, User } from 'lucide-react';
 import { useGuideOwner } from '@/components/guide/owners';
 import { CatalogTable } from '@/components/dashboard/table';
 import { Toolbar } from '@/components/dashboard/toolbar';
+import { CreatorTrigger, WithdrawModal } from '@/components/dashboard/withdraw';
 import {
   LIST_SORT_OPTIONS,
   computePublishedVersions,
@@ -26,6 +27,7 @@ import { useCatalog } from '@/hooks/use-catalog';
 import { useCreatorEarnings } from '@/hooks/use-earnings';
 import { useCatalogLicenseSales } from '@/hooks/use-license';
 import { useOptions } from '@/hooks/use-options';
+import { usePayouts } from '@/hooks/use-payouts';
 import { useProfile } from '@/hooks/use-profile';
 import { useCreatorSongs } from '@/hooks/use-songs';
 import { canonical } from '@/lib/address';
@@ -90,6 +92,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [albumTargetSongs, setAlbumTargetSongs] = useState<Song[]>([]);
   const [batchDeleteIds, setBatchDeleteIds] = useState<string[]>([]);
   const [shareData, setShareData] = useState<MintShareData | null>(null);
+  const [royaltiesOpen, setRoyaltiesOpen] = useState(false);
 
   useEffect(() => {
     if (hydratedAccountRef.current === accountKey) return;
@@ -127,7 +130,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   }, [viewMode]);
 
   const { data: albums = [] } = useCreatorAlbums(activeAddress);
-  const { nickname } = useProfile(activeAddress);
+  const { nickname, isCreator: profileIsCreator } = useProfile(activeAddress);
+  const payouts = usePayouts(Boolean(activeAddress));
   const creatorSongsQuery = useCreatorSongs(activeAddress, 100);
   const { data: earningsData, isLoading: loadingEarnings, refetch: refetchEarnings } =
     useCreatorEarnings(activeAddress, 'all', Boolean(activeAddress));
@@ -274,33 +278,43 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className="profile-subtitle">PUBLISHED RELEASES &amp; EARNINGS</div>
         </div>
 
-        {activeAddress && publishedSongsList.length > 0 && (
-          <div
-            className="earn-view-bar dashboard-header-view-bar"
-            role="tablist"
-            aria-label="Dashboard view mode"
-            data-guide="dashboard.view-bar"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'list'}
-              className={`earn-view-bar-tab ${viewMode === 'list' ? 'active' : ''}`}
-              onClick={() => setViewMode('list')}
-            >
-              <List size={11} />
-              <span>LISTS ({filteredSongs.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'charts'}
-              className={`earn-view-bar-tab ${viewMode === 'charts' ? 'active' : ''}`}
-              onClick={() => setViewMode('charts')}
-            >
-              <BarChart3 size={11} />
-              <span>CHARTS</span>
-            </button>
+        {activeAddress && (
+          <div className="dash-header-right">
+            <CreatorTrigger
+              variant="dashboard"
+              payouts={payouts}
+              isVerifiedOverride={Boolean(profileIsCreator)}
+              onOpenRoyalties={() => setRoyaltiesOpen(true)}
+            />
+            {publishedSongsList.length > 0 && (
+              <div
+                className="earn-view-bar dashboard-header-view-bar"
+                role="tablist"
+                aria-label="Dashboard view mode"
+                data-guide="dashboard.view-bar"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === 'list'}
+                  className={`earn-view-bar-tab ${viewMode === 'list' ? 'active' : ''}`}
+                  onClick={() => setViewMode('list')}
+                >
+                  <List size={11} />
+                  <span>LISTS ({filteredSongs.length})</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === 'charts'}
+                  className={`earn-view-bar-tab ${viewMode === 'charts' ? 'active' : ''}`}
+                  onClick={() => setViewMode('charts')}
+                >
+                  <BarChart3 size={11} />
+                  <span>CHARTS</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -489,6 +503,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
           setShareData(null);
         }}
         data={shareData}
+      />
+
+      <WithdrawModal
+        isOpen={royaltiesOpen}
+        onClose={() => setRoyaltiesOpen(false)}
+        payouts={payouts}
       />
     </div>
   );

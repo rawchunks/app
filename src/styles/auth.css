@@ -2546,6 +2546,208 @@
     box-sizing: border-box;
   }
 
+  /* Royalties Conversion Modal */
+  .royalty-restricted-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 10px;
+    background: color-mix(in srgb, var(--warning) 10%, var(--surface-alt));
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+    border-radius: var(--radius-sm);
+    box-sizing: border-box;
+  }
+
+  .royalty-restricted-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--warning);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    min-width: 0;
+  }
+
+  .royalty-method-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    padding: 9px 11px;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-sizing: border-box;
+  }
+
+  .royalty-method-lead {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .royalty-method-label {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .royalty-method-dot {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .royalty-method-val {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    white-space: nowrap;
+    letter-spacing: 0.03em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .royalty-method-val svg {
+    color: var(--primary);
+    flex-shrink: 0;
+  }
+
+  .royalty-manage-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--primary) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--primary) 65%, transparent);
+    color: var(--primary);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .royalty-manage-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--primary) 16%, transparent);
+    border-color: var(--primary);
+  }
+
+  .royalty-manage-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+
+  .royalty-min-label {
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    color: var(--text-secondary);
+  }
+
+  .royalty-amount-input {
+    flex: 1 1 auto;
+    font-size: 15px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  }
+
+  .royalty-max-btn {
+    flex: 0 0 auto;
+    min-width: 56px;
+    height: var(--touch-target);
+    padding: 0 12px;
+  }
+
+  .royalty-max-btn {
+    height: 36px;
+  }
+
+  .royalty-history-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    width: 100%;
+  }
+
+  .royalty-history-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    box-sizing: border-box;
+  }
+
+  .royalty-history-left {
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .royalty-history-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .royalty-history-amt {
+    color: var(--text);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .royalty-paid-tag {
+    padding: 1px 6px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--primary) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--primary) 46%, transparent);
+    color: var(--primary);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+  }
+
+  .royalty-paid-tag.is-pending {
+    background: color-mix(in srgb, var(--warning) 10%, transparent);
+    border-color: color-mix(in srgb, var(--warning) 46%, transparent);
+    color: var(--warning);
+  }
+
+  .royalty-paid-tag.is-failed {
+    background: color-mix(in srgb, var(--error) 10%, transparent);
+    border-color: color-mix(in srgb, var(--error) 46%, transparent);
+    color: var(--error);
+  }
+
   /* Balanced Buy License Footer (1-row Desktop, 2x2 Grid Mobile) */
   .license-actions-footer {
     display: flex;
@@ -2900,6 +3102,27 @@
     .card-input {
       height: 34px;
       padding: 4px 8px;
+    }
+
+    .royalty-method-strip {
+      padding: 8px 9px;
+      gap: 6px;
+    }
+
+    .royalty-method-lead {
+      gap: 5px;
+    }
+
+    .royalty-method-label {
+      font-size: 10px;
+    }
+
+    .royalty-method-val {
+      font-size: 11px;
+    }
+
+    .royalty-max-btn {
+      height: 36px;
     }
   }
 

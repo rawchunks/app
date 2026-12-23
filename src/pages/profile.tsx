@@ -5,6 +5,7 @@ import { ChevronDown, Disc3, Layers, ListMusic, Lock, Mic2, User } from 'lucide-
 import { CreatorCard } from '@/components/creator/card';
 import { sanitizeCreatorNickname } from '@/components/creator/catalog';
 import { closeProfileModal, openProfileModal } from '@/components/creator/modal';
+import { CreatorTrigger } from '@/components/dashboard/withdraw';
 import { draftCanLeave, prepareViews, useGuideOwner } from '@/components/guide/owners';
 import { Albums } from '@/components/profile/albums';
 import { Browser } from '@/components/profile/browser';
@@ -36,6 +37,7 @@ import {
   removeSongFromPlaylistApi,
   useCreatorPlaylists,
 } from '@/hooks/use-playlists';
+import { usePayouts } from '@/hooks/use-payouts';
 import { useProfile } from '@/hooks/use-profile';
 import { usePublic } from '@/hooks/use-public';
 import { useLikes } from '@/hooks/use-social';
@@ -173,7 +175,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
   const { data: myPlaylists = [], isLoading: loadingPlaylists } = useCreatorPlaylists(activeAddress);
   const licensed = useLicensedSongs(publicSongs, Boolean(activeAddress));
   const { voices, loading: loadingVoices, error: voicesError, refresh: refreshVoices } = useVoices(activeAddress);
-  const { nickname, avatar, bio, banner, socials } = useProfile(activeAddress);
+  const { nickname, avatar, bio, banner, socials, isCreator: profileIsCreator } = useProfile(activeAddress);
+  const payouts = usePayouts(Boolean(activeAddress));
   const { toggle: togglePublic, pending: publicPending } = usePublic();
   const { likedSongIds, toggleLike } = useLikes(activeAddress);
 
@@ -570,6 +573,13 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
             bio={bio}
             banner={banner}
             socials={socials}
+            badgeSlot={
+              <CreatorTrigger
+                variant="profile"
+                payouts={payouts}
+                isVerifiedOverride={Boolean(profileIsCreator)}
+              />
+            }
             onEdit={() => openProfileModal(activeAddress)}
             onPreview={() => {
               const handle = sanitizedNickname || activeAddress;
