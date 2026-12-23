@@ -1812,6 +1812,268 @@
     padding: 14px;
   }
 
+  .cr-rail-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    background: #121215;
+    border: 1px solid #232329;
+    border-radius: 7px;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .cr-rail-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: #8e8e98;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+  }
+
+  .cr-rail-tab:hover:not(:disabled) {
+    color: #d4d4dc;
+  }
+
+  .cr-rail-tab.is-active {
+    background: #1a1a21;
+    border-color: #2f2f39;
+    color: #f4f4f6;
+  }
+
+  .cr-fc-stack,
+  .cr-manual-bank-stack,
+  .cr-iban-stack,
+  .cr-debit-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .cr-fc-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    background: #121215;
+    border: 1px solid rgba(0, 255, 65, 0.34);
+    border-radius: 8px;
+    box-sizing: border-box;
+  }
+
+  .cr-fc-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .cr-fc-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .cr-fc-title {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    color: #f4f4f6;
+  }
+
+  .cr-fc-sub {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11.5px;
+    color: #8e8e98;
+    line-height: 1.35;
+  }
+
+  .cr-instant-tag {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: #00ff41;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .cr-instant-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    width: 100%;
+    height: 38px;
+    border: none;
+    border-radius: 6px;
+    background: #00ff41;
+    color: #050806;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 900;
+    letter-spacing: 0.07em;
+    cursor: pointer;
+    transition: filter 0.14s ease, opacity 0.14s ease;
+  }
+
+  .cr-instant-btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .cr-instant-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .cr-manual-toggle {
+    align-self: center;
+    border: none;
+    background: transparent;
+    color: #8e8e98;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11.5px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+
+  .cr-manual-toggle:hover:not(:disabled) {
+    color: #d4d4dc;
+  }
+
+  .cr-bank-badge {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 6px;
+    background: rgba(0, 255, 65, 0.06);
+    border: 1px solid rgba(0, 255, 65, 0.34);
+    box-sizing: border-box;
+    min-width: 0;
+  }
+
+  .cr-bank-badge-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: #f4f4f6;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cr-bank-badge-left svg {
+    color: #00ff41;
+    flex-shrink: 0;
+  }
+
+  .cr-bank-badge-right {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: #00ff41;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .cr-inline-link {
+    border: none;
+    background: transparent;
+    color: #9a9aa6;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-decoration: underline;
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+  }
+
+  .cr-inline-link:hover {
+    color: #f4f4f6;
+  }
+
+  .cr-card-element-box {
+    padding: 10px 12px;
+    background: #121215;
+    border: 1px solid #232329;
+    border-radius: 6px;
+    box-sizing: border-box;
+    transition: border-color 0.14s ease;
+  }
+
+  .cr-card-element-box:focus-within {
+    border-color: #00ff41;
+    box-shadow: 0 0 0 1px rgba(0, 255, 65, 0.35);
+  }
+
+  .cr-debit-hint {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 11.5px;
+    color: #7c7c88;
+    line-height: 1.35;
+  }
+
+  .cr-terms-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 11px;
+    background: #121215;
+    border: 1px solid #232329;
+    border-radius: 6px;
+    cursor: pointer;
+    box-sizing: border-box;
+  }
+
+  .cr-terms-checkbox {
+    width: 15px;
+    height: 15px;
+    accent-color: #00ff41;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .cr-terms-copy {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 12px;
+    color: #b4b4c0;
+    line-height: 1.35;
+  }
+
+  .cr-terms-copy a {
+    color: #f4f4f6;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .cr-terms-copy a:hover {
+    color: #00ff41;
+  }
+
   /* Balanced Buy License Footer (1-row Desktop, 2x2 Grid Mobile) */
   .license-actions-footer {
     display: flex;

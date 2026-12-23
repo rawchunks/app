@@ -3,16 +3,21 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  CreditCard,
+  Landmark,
   Loader2,
   Sparkles,
   Zap,
 } from 'lucide-react';
 import {
+  CardElement,
   Elements,
+  useElements,
   useStripe,
 } from '@stripe/react-stripe-js';
 import type {
   Appearance,
+  StripeCardElementOptions,
 } from '@stripe/stripe-js';
 import { toast } from 'sonner';
 import { STUDIO_DARK_APPEARANCE } from '@/components/checkout/pay';
@@ -130,6 +135,26 @@ const CREATOR_ELEMENTS_APPEARANCE: Appearance = {
     '.Label': {
       ...(STUDIO_DARK_APPEARANCE.rules?.['.Label'] ?? {}),
       marginBottom: '3px',
+    },
+  },
+};
+
+const DEBIT_CARD_OPTIONS: StripeCardElementOptions = {
+  hidePostalCode: true,
+  disableLink: true,
+  style: {
+    base: {
+      color: '#f4f4f6',
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif',
+      fontSize: '14px',
+      fontSmoothing: 'antialiased',
+      '::placeholder': {
+        color: '#62626d',
+      },
+    },
+    invalid: {
+      color: '#ff2a6d',
+      iconColor: '#ff2a6d',
     },
   },
 };
@@ -279,6 +304,7 @@ interface PayoutMethodFieldsProps {
   country: string;
   email?: string;
   holderName?: string;
+  debitCardCountries?: readonly string[];
   financialConnectionsCountries?: readonly string[];
   showTerms?: boolean;
   submitLabel: string;
@@ -294,6 +320,7 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
   country,
   email,
   holderName,
+  debitCardCountries,
   financialConnectionsCountries,
   showTerms = false,
   submitLabel,
@@ -305,6 +332,7 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
   onSubmitToken,
 }) => {
   const stripe = useStripe();
+  const elements = useElements();
   const ibanId = useId();
   const routingId = useId();
   const accountId = useId();
@@ -315,6 +343,11 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
 
   const upperCountry = country.trim().toUpperCase();
   const currency = currencyForCountry(upperCountry);
+
+  const debitAllowed = useMemo(() => {
+    if (!debitCardCountries || debitCardCountries.length === 0) return true;
+    return debitCardCountries.includes(upperCountry);
+  }, [debitCardCountries, upperCountry]);
 
   const usesFinancialConnections = useMemo(() => {
     const fcList =
@@ -330,6 +363,7 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
     upperCountry !== 'AU' &&
     upperCountry !== 'SG';
 
+  const [railTab, setRailTab] = useState<'bank' | 'card'>('bank');
   const [instantBank, setInstantBank] = useState<InstantBankState | null>(null);
   const [connectingBank, setConnectingBank] = useState(false);
   const [manualBankMode, setManualBankMode] = useState(false);
@@ -346,9 +380,17 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
   const [bankCodeInput, setBankCodeInput] = useState('');
   const [branchCodeInput, setBranchCodeInput] = useState('');
 
+  // Debit card
+  const [cardComplete, setCardComplete] = useState(false);
   const [tosAccepted, setTosAccepted] = useState(!showTerms);
   const [tokenizing, setTokenizing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!debitAllowed && railTab === 'card') {
+      setRailTab('bank');
+    }
+  }, [debitAllowed, railTab]);
 
   // Reset country-specific bank state when country changes
   const prevCountryRef = useRef(upperCountry);
@@ -472,7 +514,30 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
     try {
       let tokenId = '';
 
-      if (usesFinancialConnections && instantBank?.token && !manualBankMode) {
+      if (railTab === 'card') {
+        if (!elements) {
+          throw new Error('Card input is still loading. Please try again.');
+        }
+        const cardEl = elements.getElement(CardElement);
+        if (!cardEl) {
+          throw new Error('Card input is still loading. Please try again.');
+        }
+        const res = await stripe.createToken(cardEl, {
+          ...(holderName ? { name: holderName } : {}),
+          currency,
+        });
+        if (res.error || !res.token) {
+          throw new Error(
+            formatActionablePaymentError(res.error, 'Check your debit card details and try again.'),
+          );
+        }
+        if (res.token.card?.funding !== 'debit') {
+          throw new Error(
+            'Only debit cards can receive payouts. Enter a Visa or Mastercard debit card, or switch to Bank Account.',
+          );
+        }
+        tokenId = res.token.id;
+      } else if (usesFinancialConnections && instantBank?.token && !manualBankMode) {
         tokenId = instantBank.token;
       } else if (usesFinancialConnections && !manualBankMode) {
         throw new Error('Connect your bank account first, or enter routing & account details manually.');
@@ -627,7 +692,9 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
     !isWorking &&
     !connectingBank &&
     (!showTerms || tosAccepted) &&
-    (usesFinancialConnections && !manualBankMode
+    (railTab === 'card'
+      ? cardComplete
+      : usesFinancialConnections && !manualBankMode
         ? Boolean(instantBank?.token)
         : isIbanCountry
           ? ibanMod97Valid && ibanLookup?.valid !== false
@@ -643,7 +710,40 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
 
   return (
     <form className="cr-form" onSubmit={(e) => void handleSubmit(e)}>
-      {(
+      {debitAllowed && (
+        <div className="cr-rail-tabs" role="tablist" aria-label="Payout destination type">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={railTab === 'bank'}
+            className={cn('cr-rail-tab', railTab === 'bank' && 'is-active')}
+            disabled={isWorking}
+            onClick={() => {
+              setError(null);
+              setRailTab('bank');
+            }}
+          >
+            <Landmark size={13} aria-hidden="true" />
+            <span>BANK ACCOUNT</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={railTab === 'card'}
+            className={cn('cr-rail-tab', railTab === 'card' && 'is-active')}
+            disabled={isWorking}
+            onClick={() => {
+              setError(null);
+              setRailTab('card');
+            }}
+          >
+            <CreditCard size={13} aria-hidden="true" />
+            <span>DEBIT CARD</span>
+          </button>
+        </div>
+      )}
+
+      {railTab === 'bank' ? (
         usesFinancialConnections ? (
           instantBank && !manualBankMode ? (
             <div className="cr-bank-badge" role="status">
@@ -1024,6 +1124,28 @@ const PayoutMethodFields: React.FC<PayoutMethodFieldsProps> = ({
             </div>
           </div>
         )
+      ) : (
+        <div className="cr-debit-stack">
+          <div className="cr-field">
+            <label className="cr-label">Debit card</label>
+            <div className="cr-card-element-box">
+              <CardElement
+                options={DEBIT_CARD_OPTIONS}
+                onChange={(event) => {
+                  setCardComplete(event.complete);
+                  if (event.error) {
+                    setError(formatActionablePaymentError(event.error));
+                  } else {
+                    setError(null);
+                  }
+                }}
+              />
+            </div>
+          </div>
+          <span className="cr-debit-hint">
+            Visa or Mastercard debit card only. Credit and prepaid cards cannot receive payouts.
+          </span>
+        </div>
       )}
 
       {showTerms && (
@@ -1128,6 +1250,7 @@ export const PayoutMethodForm: React.FC<PayoutMethodFormProps> = ({
         country={country}
         email={email}
         holderName={holderName}
+        debitCardCountries={payouts.data?.debitCardCountries}
         financialConnectionsCountries={payouts.data?.financialConnectionsCountries}
         submitLabel="SAVE PAYOUT METHOD"
         submittingLabel="SAVING…"
