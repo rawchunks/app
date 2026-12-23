@@ -463,6 +463,143 @@ describe('OAuth helpers & v2 Checkout API client', () => {
   });
 });
 
+describe('In-Page Creators Tier Payouts API client, IBAN Mod-97 & usePayouts hook', () => {
+  it('supports status, bank-session, IBAN lookup, onboard, method update, document upload, withdraw, and vendor sanitization', async () => {
+    const payouts = await import('@/lib/payouts');
+    const calls: Array<{ url: string; method: string; body?: unknown; idem?: string | null }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      const headers = new Headers(init?.headers);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method, body, idem: headers.get('x-idempotency-key') });
+
+      if (url.includes('/api/payouts/status')) {
+        return jsonResponse({
+          status: 'unstarted',
+          isCreator: false,
+          country: null,
+          detectedCountry: 'IT',
+          detectedEmail: 'jelly@rawchunks.space',
+          currentlyDue: [],
+          payoutMethod: null,
+          royaltiesAvailableAtomics: '15000000',
+          minPayoutAtomics: '10000000',
+          supportedCountries: ['IT', 'US', 'CA'],
+          debitCardCountries: ['IT', 'US', 'CA'],
+          financialConnectionsCountries: ['US', 'CA'],
+          payouts: [],
+        });
+      }
+      if (url.endsWith('/api/payouts/bank-session')) {
+        return jsonResponse({ clientSecret: 'fcsess_client_secret_123', sessionId: 'fcsess_123' });
+      }
+      if (url.includes('/api/payouts/iban/')) {
+        return jsonResponse({
+          valid: true,
+          country: 'IT',
+          currency: 'eur',
+          bankName: 'INTESA SANPAOLO S.P.A.',
+          bic: 'BCITITMM',
+        });
+      }
+      if (url.endsWith('/api/payouts/onboard')) {
+        return jsonResponse({
+          ok: true,
+          status: 'active',
+          isCreator: true,
+          country: body.country,
+          detectedCountry: 'IT',
+          detectedEmail: body.email,
+          currentlyDue: [],
+          payoutMethod: { type: 'bank_account', label: 'BANK', last4: '3456', currency: 'eur' },
+          royaltiesAvailableAtomics: '15000000',
+          minPayoutAtomics: '10000000',
+          supportedCountries: ['IT', 'US', 'CA'],
+          debitCardCountries: ['IT', 'US', 'CA'],
+          financialConnectionsCountries: ['US', 'CA'],
+          payouts: [],
+        });
+      }
+      if (url.endsWith('/api/payouts/method')) {
+        return jsonResponse({
+          ok: true,
+          status: 'active',
+          currentlyDue: [],
+          payoutMethod: { type: 'card', label: 'Visa Debit •••• 4242', last4: '4242', currency: 'eur' },
+        });
+      }
+      if (url.endsWith('/api/payouts/document')) {
+        return jsonResponse({ ok: true, status: 'active', currentlyDue: [] });
+      }
+      if (url.endsWith('/api/payouts/withdraw')) {
+        return jsonResponse({
+          ok: true,
+          payout: { id: 'po_1', amountAtomics: body.amountAtomics, status: 'paid', createdAt: '2026-12-23T00:00:00Z' },
+        });
+      }
+      return jsonResponse({ error: 'Stripe account error' }, 500);
+    }) as unknown as typeof fetch;
+
+    const status = await payouts.getPayoutStatus(true);
+    expect(status.status).toBe('unstarted');
+    expect(status.currentlyDue).toEqual([]);
+    expect(status.debitCardCountries).toEqual(['IT', 'US', 'CA']);
+    expect(status.financialConnectionsCountries).toEqual(['US', 'CA']);
+    expect(calls[0].url).toContain('/api/payouts/status?fresh=1');
+
+    const fc = await payouts.createBankSession({ country: 'US', email: 'jelly@rawchunks.space' });
+    expect(fc).toEqual({ clientSecret: 'fcsess_client_secret_123', sessionId: 'fcsess_123' });
+
+    const iban = await payouts.lookupIban('IT60 X054 2811 1010 0000 0123 456');
+    expect(iban).toEqual({
+      valid: true,
+      country: 'IT',
+      currency: 'eur',
+      bankName: 'INTESA SANPAOLO S.P.A.',
+      bic: 'BCITITMM',
+    });
+
+    const onboarded = await payouts.onboardCreator({
+      email: 'jelly@rawchunks.space',
+      firstName: 'Marco',
+      lastName: 'Rossi',
+      dob: { day: 15, month: 1, year: 1990 },
+      country: 'IT',
+      address: { line1: 'Via Roma 1', city: 'Milano', postalCode: '20121', country: 'IT' },
+      externalAccountToken: 'btok_test_1234',
+      tosAccepted: true,
+    });
+    expect(onboarded.ok).toBe(true);
+    expect(onboarded.isCreator).toBe(true);
+
+    const swapped = await payouts.updatePayoutMethod('tok_debit_4242');
+    expect(swapped.ok).toBe(true);
+    expect(swapped.payoutMethod?.last4).toBe('4242');
+
+    const doc = await payouts.uploadCreatorDocument({
+      frontBase64: 'YWJj',
+      frontMime: 'image/jpeg',
+    });
+    expect(doc).toEqual({ ok: true, status: 'active', currentlyDue: [] });
+
+    const wd = await payouts.withdrawRoyalties('10000000');
+    expect(wd.ok).toBe(true);
+    expect(wd.payout.id).toBe('po_1');
+    const wdCall = calls.find((c) => c.url.endsWith('/api/payouts/withdraw'));
+    expect(wdCall?.body).toEqual({ amountAtomics: '10000000' });
+    expect(Boolean(wdCall?.idem)).toBe(true);
+
+    // Vendor error sanitization
+    globalThis.fetch = vi.fn(async () => jsonResponse({ error: 'Stripe Connect balance insufficient' }, 400)) as unknown as typeof fetch;
+    await expect(payouts.withdrawRoyalties('10000000')).rejects.toThrow(
+      'Could not convert royalties. Please try again.',
+    );
+  });
+
+});
+
 describe('Off-chain licensing & creator profile persistence', () => {
   it('persists and returns isCreator on own and public creator profiles', async () => {
     const { useProfile } = await import('@/hooks/use-profile');
