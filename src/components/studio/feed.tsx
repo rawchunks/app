@@ -7,7 +7,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -213,51 +212,30 @@ export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
                   </Tooltip>
                 </div>
 
-                <div className="variation-card-row-bottom">
-                  <div className="variation-card-pricing">
-                    <Tooltip
-                      title="Stream Rate"
-                      description={`$${t.song.stream_price.toFixed(2)} per minute`}
-                    >
-                      <span className="variation-rate-pill">
-                        <Play size={10} />
-                        <span>${t.song.stream_price.toFixed(2)}/m</span>
-                      </span>
-                    </Tooltip>
-                    <Tooltip
-                      title="License Price"
-                      description={`$${t.song.license_price.toFixed(2)} commercial license`}
-                    >
-                      <span className="variation-rate-pill">
-                        <Sparkles size={10} />
-                        <span>${t.song.license_price.toFixed(2)}</span>
-                      </span>
-                    </Tooltip>
-                  </div>
-
-                  <div className="variation-card-actions">
-                    {t.status === 'ready' && (
-                      <>
-                        {onEditSong && (
-                          <Tooltip title="Edit in DAW" description="Open multitrack workstation">
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              aria-label="EDIT"
-                              onClick={() => onEditSong(t.song)}
-                            >
-                              <Sliders size={12} />
-                            </Button>
-                          </Tooltip>
-                        )}
-                        <VoiceAction song={t.song} variant="feed" />
-                        <FeedCheckAction
-                          song={t.song}
-                          onOpen={(song) => patch({ checkReportSong: song })}
-                        />
-                      </>
-                    )}
-                    {(t.status === 'ready' || t.status === 'error') && (
+                {(t.status === 'ready' || t.status === 'error') && (
+                  <div className="variation-card-row-bottom">
+                    <div className="variation-card-actions">
+                      {t.status === 'ready' && (
+                        <>
+                          {onEditSong && (
+                            <Tooltip title="Edit in DAW" description="Open multitrack workstation">
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                aria-label="EDIT"
+                                onClick={() => onEditSong(t.song)}
+                              >
+                                <Sliders size={12} />
+                              </Button>
+                            </Tooltip>
+                          )}
+                          <VoiceAction song={t.song} variant="feed" />
+                          <FeedCheckAction
+                            song={t.song}
+                            onOpen={(song) => patch({ checkReportSong: song })}
+                          />
+                        </>
+                      )}
                       <Tooltip title="Delete" description="Delete this track permanently">
                         <Button
                           variant="ghost"
@@ -274,9 +252,9 @@ export const StudioFeed: React.FC<StudioFeedProps> = ({ ctrl, onEditSong }) => {
                           )}
                         </Button>
                       </Tooltip>
-                    )}
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             );
           }}

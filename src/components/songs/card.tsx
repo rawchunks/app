@@ -149,8 +149,14 @@ export const Card: React.FC<CardProps> = ({
               </span>
             </Tooltip>
             <span className="market-price-val market-price-val-stream">
-              ${song.stream_price.toFixed(2)}
-              <span className="market-price-unit">/m</span>
+              {song.stream_price != null ? (
+                <>
+                  ${song.stream_price.toFixed(2)}
+                  <span className="market-price-unit">/m</span>
+                </>
+              ) : (
+                '—'
+              )}
             </span>
           </div>
           {!isRemix && (
@@ -161,7 +167,7 @@ export const Card: React.FC<CardProps> = ({
                 </span>
               </Tooltip>
               <span className="market-price-val market-price-val-license">
-                ${song.license_price.toFixed(2)}
+                {song.license_price != null ? `$${song.license_price.toFixed(2)}` : '—'}
               </span>
             </div>
           )}

@@ -113,11 +113,11 @@ export const Asset: React.FC<AssetProps> = ({
       ? liveRemaining
       : earning?.licensesRemaining !== undefined
         ? earning.licensesRemaining
-        : song.licenses;
+        : (song.licenses ?? 0);
   const licensesMinted = Math.max(
     earning?.licensesMinted ?? 0,
     liveMinted ?? 0,
-    song.licenses,
+    song.licenses ?? 0,
     licensesSold + licensesRemaining,
   );
 
