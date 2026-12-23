@@ -598,6 +598,97 @@ describe('In-Page Creators Tier Payouts API client, IBAN Mod-97 & usePayouts hoo
     );
   });
 
+  it('usePayouts syncs isCreator (both false and true) into profile cache and invalidates queries on onboard & withdraw', async () => {
+    const { usePayouts } = await import('@/hooks/use-payouts');
+    const { readCachedProfile, writeCachedProfile } = await import('@/lib/storage/catalog');
+
+    // Seed stale true value to prove unstarted status flips profile cache back to false
+    writeCachedProfile(addrMock.evmAddress!, { isCreator: true });
+
+    let activeState = false;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/payouts/status')) {
+        return jsonResponse({
+          status: activeState ? 'active' : 'unstarted',
+          isCreator: activeState,
+          country: activeState ? 'IT' : null,
+          detectedCountry: 'IT',
+          detectedEmail: 'jelly@rawchunks.space',
+          currentlyDue: [],
+          payoutMethod: activeState ? { type: 'bank_account', label: 'BANK', last4: '6789' } : null,
+          royaltiesAvailableAtomics: '15000000',
+          minPayoutAtomics: '10000000',
+          supportedCountries: ['IT'],
+          payouts: [],
+        });
+      }
+      if (url.endsWith('/api/payouts/onboard')) {
+        activeState = true;
+        return jsonResponse({
+          ok: true,
+          status: 'active',
+          isCreator: true,
+          country: 'IT',
+          detectedCountry: 'IT',
+          detectedEmail: 'jelly@rawchunks.space',
+          currentlyDue: [],
+          payoutMethod: { type: 'bank_account', label: 'BANK', last4: '6789' },
+          royaltiesAvailableAtomics: '15000000',
+          minPayoutAtomics: '10000000',
+          supportedCountries: ['IT'],
+          payouts: [],
+        });
+      }
+      if (url.endsWith('/api/payouts/withdraw')) {
+        return jsonResponse({
+          ok: true,
+          payout: { id: 'po_2', amountAtomics: '10000000', status: 'paid', createdAt: '2026-12-23T00:00:00Z' },
+        });
+      }
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper: React.FC<{ children: React.ReactNode }> = ({ children }) =>
+      React.createElement(QueryClientProvider, { client: queryClient }, children);
+
+    const { result } = renderHook(() => usePayouts(true), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.data?.status).toBe('unstarted');
+    });
+    expect(readCachedProfile(addrMock.evmAddress!)?.isCreator).toBe(false);
+    expect(readCachedProfile(addrMock.svmAddress!)?.isCreator).toBe(false);
+
+    invalidateSpy.mockClear();
+    await act(async () => {
+      await result.current.onboard({
+        email: 'jelly@rawchunks.space',
+        firstName: 'Marco',
+        lastName: 'Rossi',
+        dob: { day: 15, month: 1, year: 1990 },
+        country: 'IT',
+        address: { line1: 'Via Roma 1', city: 'Milano', postalCode: '20121', country: 'IT' },
+        externalAccountToken: 'btok_test_1234',
+        tosAccepted: true,
+      });
+    });
+
+    expect(readCachedProfile(addrMock.evmAddress!)?.isCreator).toBe(true);
+    expect(readCachedProfile(addrMock.svmAddress!)?.isCreator).toBe(true);
+
+    invalidateSpy.mockClear();
+    await act(async () => {
+      await result.current.withdraw('10000000');
+    });
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map((c) => JSON.stringify((c[0] as any)?.queryKey));
+    expect(invalidatedKeys).toContain(JSON.stringify(['payouts']));
+    expect(invalidatedKeys).toContain(JSON.stringify(['credits']));
+    expect(invalidatedKeys).toContain(JSON.stringify(['profile']));
+  });
 });
 
 describe('Off-chain licensing & creator profile persistence', () => {
