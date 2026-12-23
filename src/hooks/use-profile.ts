@@ -19,6 +19,7 @@ export interface UserProfile {
   bio: string | null;
   banner: string | null;
   socials: SocialLinkRecord[];
+  isCreator?: boolean;
 }
 
 export interface WalletPairProfile {
@@ -29,6 +30,7 @@ export interface WalletPairProfile {
   bio?: string | null;
   banner?: string | null;
   socials?: SocialLinkRecord[];
+  isCreator?: boolean;
 }
 
 const PROFILE_STALE_MS = 5 * 60_000;
@@ -38,6 +40,7 @@ const EMPTY_PROFILE: UserProfile = {
   bio: null,
   banner: null,
   socials: [],
+  isCreator: false,
 };
 
 function toUserProfile(
@@ -47,6 +50,7 @@ function toUserProfile(
     bio?: string | null;
     banner?: string | null;
     socials?: SocialLinkRecord[];
+    isCreator?: boolean;
   } | null | undefined,
 ): UserProfile {
   if (!raw) return EMPTY_PROFILE;
@@ -56,6 +60,7 @@ function toUserProfile(
     bio: raw.bio ?? null,
     banner: raw.banner ?? null,
     socials: Array.isArray(raw.socials) ? raw.socials : [],
+    isCreator: Boolean(raw.isCreator),
   };
 }
 
@@ -69,15 +74,17 @@ function persistWalletPair(u: WalletPairProfile, queryClient?: QueryClient): voi
     socials: Array.isArray(u.socials) ? u.socials : [],
     evmAddress: u.evmAddress || null,
     svmAddress: svmClean,
+    ...(u.isCreator !== undefined ? { isCreator: Boolean(u.isCreator) } : {}),
   };
-  const userProfile = toUserProfile(profile);
   if (u.evmAddress) {
     writeCachedProfile(u.evmAddress, profile);
-    queryClient?.setQueryData(keys.profile.user(u.evmAddress), userProfile);
+    const mergedEvm = toUserProfile(readCachedProfile(u.evmAddress) ?? profile);
+    queryClient?.setQueryData(keys.profile.user(u.evmAddress), mergedEvm);
   }
   if (svmClean) {
     writeCachedProfile(svmClean, profile);
-    queryClient?.setQueryData(keys.profile.user(svmClean), userProfile);
+    const mergedSvm = toUserProfile(readCachedProfile(svmClean) ?? profile);
+    queryClient?.setQueryData(keys.profile.user(svmClean), mergedSvm);
   }
 }
 
@@ -216,6 +223,7 @@ export async function fetchUserProfilesBatch(
         bio: stored.bio ?? null,
         banner: stored.banner ?? null,
         socials: Array.isArray(stored.socials) ? stored.socials : [],
+        isCreator: Boolean(stored.isCreator),
       };
       queryClient?.setQueryData(keys.profile.user(addr), toUserProfile(pair));
       const pairKey = `${pair.evmAddress}:${pair.svmAddress}`;
@@ -361,6 +369,7 @@ export function useProfile(address?: string | null) {
         bio: nextBio,
         banner: nextBanner,
         socials: nextSocials,
+        isCreator: Boolean(prev.isCreator),
       };
 
       queryClient.setQueryData(queryKey, optimistic);
@@ -395,6 +404,7 @@ export function useProfile(address?: string | null) {
           bio: data.bio ?? nextBio,
           banner: data.banner !== undefined ? data.banner : nextBanner,
           socials: Array.isArray(data.socials) ? data.socials : nextSocials,
+          isCreator: data.isCreator !== undefined ? Boolean(data.isCreator) : Boolean(prev.isCreator),
         };
         queryClient.setQueryData(queryKey, confirmed);
         writeCachedProfile(address, confirmed);
@@ -424,6 +434,7 @@ export function useProfile(address?: string | null) {
     bio: profile.bio,
     banner: profile.banner,
     socials: profile.socials,
+    isCreator: Boolean(profile.isCreator),
     loading,
     updateProfile,
   };

@@ -143,6 +143,7 @@ export interface CachedProfile {
   socials?: SocialLinkRecord[];
   evmAddress?: string | null;
   svmAddress?: string | null;
+  isCreator?: boolean;
   updatedAt: number;
 }
 
@@ -167,6 +168,7 @@ export function writeCachedProfile(
     socials?: SocialLinkRecord[];
     evmAddress?: string | null;
     svmAddress?: string | null;
+    isCreator?: boolean;
   },
 ): void {
   if (typeof window === 'undefined' || !address) return;
@@ -190,6 +192,11 @@ export function writeCachedProfile(
           ? { svmAddress: profile.svmAddress }
           : existing?.svmAddress
             ? { svmAddress: existing.svmAddress }
+            : {}),
+        ...(profile.isCreator !== undefined
+          ? { isCreator: Boolean(profile.isCreator) }
+          : existing?.isCreator !== undefined
+            ? { isCreator: Boolean(existing.isCreator) }
             : {}),
         updatedAt: Date.now(),
       }),

@@ -462,3 +462,26 @@ describe('OAuth helpers & v2 Checkout API client', () => {
     );
   });
 });
+
+describe('Off-chain licensing & creator profile persistence', () => {
+  it('persists and returns isCreator on own and public creator profiles', async () => {
+    const { useProfile } = await import('@/hooks/use-profile');
+    const { writeCachedProfile, readCachedProfile } = await import('@/lib/storage/catalog');
+    const targetAddr = '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e';
+
+    writeCachedProfile(targetAddr, { nickname: 'Creator One', isCreator: true });
+    expect(readCachedProfile(targetAddr)?.isCreator).toBe(true);
+
+    // Updating another field preserves isCreator: true
+    writeCachedProfile(targetAddr, { bio: 'Electronic producer' });
+    expect(readCachedProfile(targetAddr)?.isCreator).toBe(true);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper: React.FC<{ children: React.ReactNode }> = ({ children }) =>
+      React.createElement(QueryClientProvider, { client: queryClient }, children);
+
+    const { result } = renderHook(() => useProfile(targetAddr), { wrapper });
+    expect(result.current.isCreator).toBe(true);
+    expect(result.current.nickname).toBe('Creator One');
+  });
+});
