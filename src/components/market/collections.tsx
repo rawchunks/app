@@ -16,6 +16,7 @@ import {
 } from '@/hooks/use-playlists';
 import { useMobile } from '@/hooks/use-viewport';
 import { api } from '@/lib/api/client';
+import { normalizeSong } from '@/lib/api/songs';
 import { openGate } from '@/lib/gate';
 import { store, useStore } from '@/lib/store';
 import type { Album, Playlist, Song } from '@/lib/schema';
@@ -53,7 +54,10 @@ export async function playAlbumCollection(album: Album, publicSongs: Song[]): Pr
     try {
       const res = await api.fetch(`/api/albums/${encodeURIComponent(album.id)}`);
       if (res.ok) {
-        const detail = (await res.json()) as Album;
+        const rawDetail = (await res.json()) as Album;
+        const detail: Album = Array.isArray(rawDetail?.songs)
+          ? { ...rawDetail, songs: rawDetail.songs.map(normalizeSong) }
+          : rawDetail;
         const resolved = resolveAlbumSongs(detail, publicSongs).filter((s) => s.public);
         if (resolved.length > 0) {
           albumSongs = resolved;

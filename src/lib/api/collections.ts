@@ -1,5 +1,19 @@
 import { api } from './client';
+import { normalizeSong } from './songs';
 import type { Album, Playlist } from '../schema';
+
+function normalizeCollection<TItem>(item: TItem): TItem {
+  if (item && typeof item === 'object') {
+    const songs = (item as { songs?: unknown[] }).songs;
+    if (Array.isArray(songs)) {
+      return {
+        ...item,
+        songs: songs.map(normalizeSong),
+      };
+    }
+  }
+  return item;
+}
 
 function userHeaders(userAddress?: string, json = false): Record<string, string> {
   return {
@@ -18,7 +32,7 @@ export function createCollectionApi<TItem>(resource: 'albums' | 'playlists', lab
         const response = await api.fetch(`${base}${suffix}`, { signal });
         if (!response.ok) return [];
         const items = await response.json();
-        return Array.isArray(items) ? (items as TItem[]) : [];
+        return Array.isArray(items) ? (items as TItem[]).map(normalizeCollection) : [];
       } catch {
         return [];
       }
@@ -31,7 +45,7 @@ export function createCollectionApi<TItem>(resource: 'albums' | 'playlists', lab
       });
       if (!response.ok) return [];
       const items = await response.json();
-      return Array.isArray(items) ? (items as TItem[]) : [];
+      return Array.isArray(items) ? (items as TItem[]).map(normalizeCollection) : [];
     },
 
     async get(id: string, userAddress?: string, signal?: AbortSignal): Promise<TItem | null> {
@@ -40,7 +54,7 @@ export function createCollectionApi<TItem>(resource: 'albums' | 'playlists', lab
         ...(userAddress ? { userAddress, headers: userHeaders(userAddress) } : {}),
       });
       if (!response.ok) return null;
-      return (await response.json()) as TItem;
+      return normalizeCollection((await response.json()) as TItem);
     },
 
     async create(payload: Record<string, unknown>, userAddress?: string): Promise<TItem> {
@@ -53,7 +67,7 @@ export function createCollectionApi<TItem>(resource: 'albums' | 'playlists', lab
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `Failed to create ${label}`);
       }
-      return (await res.json()) as TItem;
+      return normalizeCollection((await res.json()) as TItem);
     },
 
     async update(id: string, updates: Record<string, unknown>, userAddress?: string): Promise<TItem> {
@@ -66,7 +80,7 @@ export function createCollectionApi<TItem>(resource: 'albums' | 'playlists', lab
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `Failed to update ${label}`);
       }
-      return (await res.json()) as TItem;
+      return normalizeCollection((await res.json()) as TItem);
     },
 
     async remove(id: string, userAddress?: string): Promise<void> {
@@ -143,7 +157,7 @@ export function createCollectionApi<TItem>(resource: 'albums' | 'playlists', lab
           method: 'POST',
         });
         if (!res.ok) return null;
-        return (await res.json()) as TItem;
+        return normalizeCollection((await res.json()) as TItem);
       } catch {
         return null;
       }

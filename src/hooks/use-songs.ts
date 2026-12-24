@@ -43,10 +43,11 @@ export function useSongs(options?: { enabled?: boolean }) {
     queryFn: async ({ signal }): Promise<Song[]> => {
       const response = await api.fetch('/api/songs', { signal });
       if (!response.ok) throw new Error('Could not load public songs');
-      const songs = await response.json();
-      if (!Array.isArray(songs) || songs.some((song) => typeof song.id !== 'string' || song.public !== true)) {
+      const raw = await response.json();
+      if (!Array.isArray(raw) || raw.some((song) => typeof song.id !== 'string' || song.public !== true)) {
         throw new Error('Invalid public catalogue');
       }
+      const songs: Song[] = raw.map(normalizeSong);
       writeMirroredSongs(songs, 'public');
       return songs;
     },
@@ -103,7 +104,35 @@ export function useMarketFolds(
         { signal }
       );
       if (!response.ok) throw new Error('Could not load market folds');
-      const folds = (await response.json()) as Folds;
+      const rawFolds = (await response.json()) as Folds;
+      const normalizeFoldList = (list: Folds['genres']) =>
+        Array.isArray(list)
+          ? list.map((fold) => ({
+              ...fold,
+              songs: Array.isArray(fold.songs) ? fold.songs.map(normalizeSong) : [],
+            }))
+          : [];
+      const folds: Folds = {
+        ...rawFolds,
+        newReleases: rawFolds?.newReleases
+          ? {
+              ...rawFolds.newReleases,
+              songs: Array.isArray(rawFolds.newReleases.songs)
+                ? rawFolds.newReleases.songs.map(normalizeSong)
+                : [],
+            }
+          : rawFolds?.newReleases,
+        popular: rawFolds?.popular
+          ? {
+              ...rawFolds.popular,
+              songs: Array.isArray(rawFolds.popular.songs)
+                ? rawFolds.popular.songs.map(normalizeSong)
+                : [],
+            }
+          : rawFolds?.popular,
+        genres: normalizeFoldList(rawFolds?.genres),
+        creators: normalizeFoldList(rawFolds?.creators),
+      };
       if (typeof window !== 'undefined') {
         try {
           const stale: string[] = [];
@@ -167,7 +196,11 @@ export function usePaginatedSongs(options: PaginatedSongsOptions = {}) {
 
       const response = await api.fetch(`/api/songs?${params.toString()}`, { signal });
       if (!response.ok) throw new Error('Could not query public songs');
-      return await response.json();
+      const page = (await response.json()) as Page;
+      return {
+        ...page,
+        items: Array.isArray(page?.items) ? page.items.map(normalizeSong) : [],
+      };
     },
     staleTime: 15_000,
     retry: false,
