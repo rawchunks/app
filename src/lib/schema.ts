@@ -81,9 +81,9 @@ export interface Song {
   snippet?: Snippet | null;
   album_ids?: string[];  // associated album IDs (many-to-many via album_songs)
   album_title?: string | null;
-  licenses: number;      // amount of licenses
-  stream_price: number;  // $ per minute
-  license_price: number; // $ per license
+  licenses: number | null;      // amount of licenses
+  stream_price: number | null;  // $ per minute
+  license_price: number | null; // $ per license
   url: string;
   metadata_cid?: string; // Pinata IPFS CID for song metadata
   chain_song_id?: string;

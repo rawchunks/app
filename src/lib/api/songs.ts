@@ -62,6 +62,18 @@ function prune<T>(map: Map<string, CacheEntry<T>>) {
   }
 }
 
+function parseNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseNullableInt(value: unknown): number | null {
+  const n = parseNullableNumber(value);
+  return n !== null && Number.isInteger(n) ? n : null;
+}
+
 export function normalizeSong(raw: any): Song {
   return {
     ...raw,
@@ -69,9 +81,9 @@ export function normalizeSong(raw: any): Song {
     album_ids: Array.isArray(raw.album_ids) ? raw.album_ids : [],
     public: raw.public ?? false,
     image: raw.image || '',
-    licenses: raw.licenses ?? 0,
-    stream_price: Number(raw.stream_price),
-    license_price: Number(raw.license_price),
+    licenses: parseNullableInt(raw.licenses),
+    stream_price: parseNullableNumber(raw.stream_price),
+    license_price: parseNullableNumber(raw.license_price),
     url: raw.url ?? '',
   };
 }
@@ -203,7 +215,7 @@ export async function fetchSong(
   if (!response.ok || !data?.song) {
     throw new Error(data?.error || 'Could not load the song');
   }
-  const song = data.song as Song;
+  const song = normalizeSong(data.song);
   const meta = extractSongMeta(data);
   setCachedSongRecord(song);
   setCachedSongMeta(song.id, meta);
@@ -225,8 +237,9 @@ export async function patchSong(
   if (!response.ok) {
     throw new Error(result?.error || 'Could not update song');
   }
-  if (result?.id) setCachedSongRecord(result as Song);
-  return result as Song;
+  const song = result?.id ? normalizeSong(result) : (result as Song);
+  if (song?.id) setCachedSongRecord(song);
+  return song;
 }
 
 export async function forkVersion(id: string, userAddress?: string): Promise<Song> {
@@ -238,8 +251,9 @@ export async function forkVersion(id: string, userAddress?: string): Promise<Son
   if (!response.ok || !result?.id) {
     throw new Error(result?.error || 'Could not create version');
   }
-  setCachedSongRecord(result as Song);
-  return result as Song;
+  const song = normalizeSong(result);
+  setCachedSongRecord(song);
+  return song;
 }
 
 export async function deleteSong(id: string, userAddress?: string): Promise<void> {
@@ -352,7 +366,7 @@ export function fetchSongProjectDedup(
         throw new Error(data?.error || 'Track not found');
       }
 
-      const fetchedSong = rec as Song;
+      const fetchedSong = normalizeSong(rec);
       const meta = extractSongMeta(data);
       setCachedSongRecord(fetchedSong);
       setCachedSongMeta(fetchedSong.id, meta);
