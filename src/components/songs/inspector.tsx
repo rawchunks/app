@@ -76,6 +76,13 @@ export const Inspector: React.FC<InspectorProps> = ({
     ...(Array.isArray(song.tags) ? song.tags : []),
   ]);
   const isRemix = Boolean(isRemixLicensed || song.is_remix || song.source);
+  const hasTermsTools = Boolean(voiceEligible || (!isRemixLicensed && checksEnabled && onCheckOriginality));
+  const hasPublishedPricing = Boolean(
+    !isRemixLicensed &&
+      (isPublished || song.metadata_cid || song.chain_song_id) &&
+      typeof song.stream_price === 'number',
+  );
+  const showTermsRow = isRemixLicensed || hasPublishedPricing || hasTermsTools;
 
   const footerRow = (
     <>
@@ -185,82 +192,90 @@ export const Inspector: React.FC<InspectorProps> = ({
         </div>
       )}
 
-      <div className="finder-inspector-terms">
-        <span className="finder-inspector-terms-list">
-          {isRemixLicensed ? (
-            <span>LICENSED</span>
-          ) : (
-            <>
-              <span>${Number(song.stream_price || 0).toFixed(3).replace(/0$/, '')}/MIN</span>
-              {!isRemix && (
+      {showTermsRow && (
+        <div
+          className={`finder-inspector-terms ${!isRemixLicensed && !hasPublishedPricing ? 'is-tools-only' : ''}`.trim()}
+        >
+          {(isRemixLicensed || hasPublishedPricing) && (
+            <span className="finder-inspector-terms-list">
+              {isRemixLicensed ? (
+                <span>LICENSED</span>
+              ) : (
                 <>
-                  <span aria-hidden="true">·</span>
-                  <span>${Number(song.license_price || 0).toFixed(0)} LIC</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{song.licenses} QTY</span>
+                  <span>${song.stream_price!.toFixed(3).replace(/0$/, '')}/MIN</span>
+                  {!isRemix &&
+                    typeof song.license_price === 'number' &&
+                    typeof song.licenses === 'number' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>${song.license_price.toFixed(0)} LIC</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{song.licenses} QTY</span>
+                      </>
+                    )}
                 </>
               )}
-            </>
+            </span>
           )}
-        </span>
 
-        {(voiceEligible || (!isRemixLicensed && checksEnabled && onCheckOriginality)) && (
-          <div className="finder-inspector-terms-actions">
-            <VoiceAction song={song} variant="inspector" disabled={isRemixLicensed} />
+          {hasTermsTools && (
+            <div className="finder-inspector-terms-actions">
+              <VoiceAction song={song} variant="inspector" disabled={isRemixLicensed} />
 
-            {!isRemixLicensed && checksEnabled && onCheckOriginality && (
-              <Tooltip
-                title={
-                  isChecking
-                    ? 'Checking Similarity'
-                    : check?.status === 'ready'
-                      ? check.risk === 'clear'
-                        ? 'Similarity Clear'
-                        : 'Similarity Match'
-                      : 'Check Similarity'
-                }
-                description={
-                  isChecking
-                    ? 'Scanning commercial catalog…'
-                    : check?.status === 'ready'
-                      ? check.risk === 'clear'
-                        ? 'No matches found · View report'
-                        : `${check.matches.length} ${check.matches.length === 1 ? 'match' : 'matches'} · Compare & inspect`
-                      : 'Compare against commercial releases'
-                }
-              >
-                <button
-                  type="button"
-                  className={`finder-inspector-check-trigger ${
+              {!isRemixLicensed && checksEnabled && onCheckOriginality && (
+                <Tooltip
+                  title={
                     isChecking
-                      ? 'is-checking'
+                      ? 'Checking Similarity'
                       : check?.status === 'ready'
-                        ? `is-${check.risk ?? 'clear'}`
-                        : ''
-                  }`.trim()}
-                  onClick={() => onCheckOriginality(song)}
-                  aria-label="Check Similarity"
+                        ? check.risk === 'clear'
+                          ? 'Similarity Clear'
+                          : 'Similarity Match'
+                        : 'Check Similarity'
+                  }
+                  description={
+                    isChecking
+                      ? 'Scanning commercial catalog…'
+                      : check?.status === 'ready'
+                        ? check.risk === 'clear'
+                          ? 'No matches found · View report'
+                          : `${check.matches.length} ${check.matches.length === 1 ? 'match' : 'matches'} · Compare & inspect`
+                        : 'Compare against commercial releases'
+                  }
                 >
-                  {isChecking ? (
-                    <Loader2 size={12} className="song-spin" />
-                  ) : check?.status === 'ready' && check.risk !== 'clear' ? (
-                    <>
-                      <ShieldAlert size={11} />
-                      <span>
-                        {check.score != null
-                          ? `${Math.round(check.score)}%`
-                          : `${check.matches.length || 1}`}
-                      </span>
-                    </>
-                  ) : (
-                    <ShieldCheck size={12} />
-                  )}
-                </button>
-              </Tooltip>
-            )}
-          </div>
-        )}
-      </div>
+                  <button
+                    type="button"
+                    className={`finder-inspector-check-trigger ${
+                      isChecking
+                        ? 'is-checking'
+                        : check?.status === 'ready'
+                          ? `is-${check.risk ?? 'clear'}`
+                          : ''
+                    }`.trim()}
+                    onClick={() => onCheckOriginality(song)}
+                    aria-label="Check Similarity"
+                  >
+                    {isChecking ? (
+                      <Loader2 size={12} className="song-spin" />
+                    ) : check?.status === 'ready' && check.risk !== 'clear' ? (
+                      <>
+                        <ShieldAlert size={11} />
+                        <span>
+                          {check.score != null
+                            ? `${Math.round(check.score)}%`
+                            : `${check.matches.length || 1}`}
+                        </span>
+                      </>
+                    ) : (
+                      <ShieldCheck size={12} />
+                    )}
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {isRemixLicensed ? (
         <div className="finder-inspector-actions">
