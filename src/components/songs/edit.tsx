@@ -8,6 +8,7 @@ import { GenresModal } from './genres';
 import { Tags } from './tags';
 import { Artwork } from './artwork';
 import { api } from '@/lib/api/client';
+import { normalizeSong } from '@/lib/api/songs';
 import { store } from '@/lib/store';
 import { resolveCanonicalGenres } from '@/lib/songs/meta';
 import { addSongToAlbumApi, removeSongFromAlbumApi } from '@/hooks/use-albums';
@@ -39,9 +40,6 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
   const [genresModalOpen, setGenresModalOpen] = useState(false);
   const [albumId, setAlbumId] = useState('');
   const [image, setImage] = useState<string | null>(null);
-  const [streamPrice, setStreamPrice] = useState('0.01');
-  const [licenses, setLicenses] = useState('20');
-  const [licensePrice, setLicensePrice] = useState('5');
   const [saving, setSaving] = useState(false);
   const genresDirtyRef = useRef(false);
   const songContextRef = useRef<{
@@ -88,9 +86,6 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
       : albums.filter((a) => a.song_ids?.includes(song.id)).map((a) => a.id);
     setAlbumId(initialAlbumIds[0] || '');
     setImage(song.image ? song.image : null);
-    setStreamPrice(String(song.stream_price ?? 0.01));
-    setLicenses(String(song.licenses ?? 20));
-    setLicensePrice(String(song.license_price ?? 5));
     songContextRef.current = {
       songId: song.id,
       prompt: '',
@@ -108,7 +103,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
       .then((res) => (res.ok ? res.json() : null))
       .then((project) => {
         if (cancelled || !project?.song) return;
-        const remoteSong: Song = project.song;
+        const remoteSong: Song = normalizeSong(project.song);
         if (!genresDirtyRef.current) {
           const remoteRaw = [...(remoteSong.genres || []), ...(remoteSong.tags || [])];
           setGenres(resolveCanonicalGenres(remoteRaw, genreCategories).slice(0, 3));
@@ -172,24 +167,6 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
       toast.error('Song title cannot be empty');
       return;
     }
-    const sPrice = parseFloat(streamPrice);
-    if (Number.isNaN(sPrice) || sPrice < 0) {
-      toast.error('Invalid stream price');
-      return;
-    }
-    const isRemix = Boolean(song.source || song.is_remix);
-    const lCount = parseInt(licenses, 10);
-    const lPrice = parseFloat(licensePrice);
-    if (!song.public && !isRemix) {
-      if (Number.isNaN(lCount) || lCount < 0) {
-        toast.error('Invalid license count');
-        return;
-      }
-      if (Number.isNaN(lPrice) || lPrice < 0) {
-        toast.error('Invalid license price');
-        return;
-      }
-    }
 
     setSaving(true);
     try {
@@ -198,12 +175,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
         genres,
         tags: genres,
         image: image || null,
-        stream_price: sPrice,
       };
-      if (!song.public && !isRemix) {
-        patchPayload.licenses = lCount;
-        patchPayload.license_price = lPrice;
-      }
 
       const res = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}`, {
         method: 'PATCH',
@@ -212,10 +184,11 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
         body: JSON.stringify(patchPayload),
       });
 
-      const updated = await res.json();
+      const updatedRaw = await res.json();
       if (!res.ok) {
-        throw new Error(updated.error || 'Failed to update song details');
+        throw new Error(updatedRaw.error || 'Failed to update song details');
       }
+      const updated = updatedRaw?.id ? normalizeSong(updatedRaw) : null;
 
       const prevAlbumIds = Array.isArray(song.album_ids)
         ? song.album_ids
@@ -243,14 +216,13 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
       const nextAlbum = albums.find((a) => a.id === (nextAlbumIds[0] || ''));
 
       store.updateSong(song.id, {
+        ...(updated ?? {}),
         title: title.trim(),
         genres,
         tags: genres,
-        image: patchPayload.image,
-        stream_price: sPrice,
+        image: patchPayload.image ?? '',
         album_ids: nextAlbumIds,
         album_title: nextAlbum ? nextAlbum.title : null,
-        ...(!song.public && !isRemix ? { licenses: lCount, license_price: lPrice } : {}),
       });
 
       toast.success('Song details updated');
@@ -343,48 +315,6 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
               void handleGenerateCover();
             }}
           />
-        </div>
-
-        <div className="cyber-input-wrap">
-          <label className="cyber-input-label">STREAM PRICE ($/MIN)</label>
-          <input
-            type="number"
-            step="0.01"
-            min="0"
-            className="cyber-input-field"
-            value={streamPrice}
-            onChange={(e) => setStreamPrice(e.target.value)}
-          />
-        </div>
-
-        <div className="edit-song-2col-row">
-          <div className="cyber-input-wrap">
-            <label className="cyber-input-label">TOTAL LICENSES</label>
-            <input
-              type="number"
-              step="1"
-              min="1"
-              className="cyber-input-field"
-              value={licenses}
-              onChange={(e) => setLicenses(e.target.value)}
-              disabled={Boolean(song?.public)}
-            />
-            {song?.public && <div className="edit-song-field-hint">Locked on-chain</div>}
-          </div>
-
-          <div className="cyber-input-wrap">
-            <label className="cyber-input-label">LICENSE PRICE ($)</label>
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              className="cyber-input-field"
-              value={licensePrice}
-              onChange={(e) => setLicensePrice(e.target.value)}
-              disabled={Boolean(song?.public)}
-            />
-            {song?.public && <div className="edit-song-field-hint">Locked on-chain</div>}
-          </div>
         </div>
 
         <div className="modal-footer-row publish-actions">

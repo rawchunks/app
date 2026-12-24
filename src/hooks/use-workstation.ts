@@ -8,6 +8,7 @@ import {
   extractSongMeta,
   fetchSong,
   forkVersion,
+  normalizeSong,
   setCachedSongMeta,
   setCachedSongRecord,
 } from '@/lib/api/songs';
@@ -160,7 +161,7 @@ export function useWorkstation({
       if (!response.ok || !data?.song) {
         throw new Error(data?.error || 'Could not open this song');
       }
-      const loaded = data.song as Song;
+      const loaded = normalizeSong(data.song);
       setCachedSongRecord(loaded);
       setCachedSongMeta(loaded.id, extractSongMeta(data));
       hydrateLoaded(loaded, data);
