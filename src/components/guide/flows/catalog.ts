@@ -16,7 +16,7 @@ export const CATALOG_STEPS: Record<string, GuideStep> = {
   W2: {
     id: 'W2',
     title: 'Change song details',
-    description: 'Edit the title, genre, artwork and selling terms here. Save when you are ready.',
+    description: 'Edit the title, genre, album and artwork here. Save when you are ready.',
     target: 'song-details.form',
     owner: 'workspace',
   },
@@ -30,7 +30,7 @@ export const CATALOG_STEPS: Record<string, GuideStep> = {
   W4: {
     id: 'W4',
     title: 'Review publication',
-    description: 'Check the track and selling terms. CONFIRM & PUBLISH lists it on Market.',
+    description: 'Review the track and set your selling terms. CONFIRM & PUBLISH lists it on Market.',
     target: 'publish.review',
     owner: 'workspace',
   },

@@ -1,15 +1,81 @@
-import React, { useEffect, useState } from 'react';
-import { Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { CircleAlert, Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Tooltip } from '@/components/ui/tooltip';
-import { NetworkSelector } from '@/components/auth/network';
+import { NetworkGlyph, NetworkSelector } from '@/components/auth/network';
 import { Report } from './check';
+import { resolveNetworkName } from './creator';
 import { checkBadgeVariant, checkStatusLabel, useCheck } from '@/hooks/use-check';
+import { readPendingMint } from '@/hooks/use-mint';
 import { address as formatAddress } from '@/lib/format';
+import type { Mint, Pricing } from '@/lib/mint';
 import type { Album, Song } from '@/lib/schema';
+
+const DEFAULT_STREAM_PRICE = '0.01';
+const DEFAULT_LICENSE_PRICE = '5';
+const DEFAULT_LICENSES = '20';
+const MAX_PRICING_VALUE = 1_000_000;
+
+interface PricingErrors {
+  stream?: string;
+  license?: string;
+  licenses?: string;
+}
+
+function formatInputNumber(value: number | null | undefined, fallback: string): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : fallback;
+}
+
+function initialPricingInputs(song: Song, pendingMint: Mint | null) {
+  const source = pendingMint?.pricing ?? song;
+  return {
+    stream: formatInputNumber(source.stream_price, DEFAULT_STREAM_PRICE),
+    license: formatInputNumber(source.license_price, DEFAULT_LICENSE_PRICE),
+    licenses: formatInputNumber(source.licenses, DEFAULT_LICENSES),
+  };
+}
+
+function validateStreamInput(raw: string): { value: number | null; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: 'Stream rate must be at least $0.01 / min' };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0.01) {
+    return { value: null, error: 'Stream rate must be at least $0.01 / min' };
+  }
+  if (parsed > MAX_PRICING_VALUE) {
+    return { value: null, error: 'Stream rate must be $1,000,000 or less' };
+  }
+  return { value: parsed };
+}
+
+function validateLicenseInput(raw: string): { value: number | null; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: 'License price must be at least $1' };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return { value: null, error: 'License price must be at least $1' };
+  }
+  if (parsed > MAX_PRICING_VALUE) {
+    return { value: null, error: 'License price must be $1,000,000 or less' };
+  }
+  return { value: parsed };
+}
+
+function validateLicensesInput(raw: string): { value: number | null; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: 'Licenses must be a whole number (0 or more)' };
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return { value: null, error: 'Licenses must be a whole number (0 or more)' };
+  }
+  if (parsed > MAX_PRICING_VALUE) {
+    return { value: null, error: 'Licenses must be 1,000,000 or less' };
+  }
+  return { value: parsed };
+}
 
 export interface PublishModalProps {
   isOpen: boolean;
@@ -18,7 +84,7 @@ export interface PublishModalProps {
   activeAddress?: string | null;
   formattedAddress?: string;
   albums?: Album[];
-  onConfirm: (song: Song) => Promise<boolean>;
+  onConfirm: (song: Song, pricing: Pricing) => Promise<boolean>;
   onEditSection?: (song: Song, range: { start: number; end: number }) => void;
   pending?: boolean;
 }
@@ -34,6 +100,14 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   onEditSection,
   pending = false,
 }) => {
+  const streamId = useId();
+  const licenseId = useId();
+  const licensesId = useId();
+  const errorId = useId();
+  const streamRef = useRef<HTMLInputElement>(null);
+  const licenseRef = useRef<HTMLInputElement>(null);
+  const licensesRef = useRef<HTMLInputElement>(null);
+
   const { check, isChecking, isEnabled, defaultCredits, run } = useCheck(
     song?.id,
     isOpen && Boolean(song),
@@ -42,12 +116,49 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   const [reportOpen, setReportOpen] = useState(false);
   const [matchAcknowledged, setMatchAcknowledged] = useState(false);
   const [confirmUnchecked, setConfirmUnchecked] = useState(false);
+  const [pendingMint, setPendingMint] = useState<Mint | null>(() =>
+    song && isOpen ? readPendingMint(song.id) : null,
+  );
+  const [streamInput, setStreamInput] = useState(() =>
+    song ? initialPricingInputs(song, pendingMint).stream : DEFAULT_STREAM_PRICE,
+  );
+  const [licenseInput, setLicenseInput] = useState(() =>
+    song ? initialPricingInputs(song, pendingMint).license : DEFAULT_LICENSE_PRICE,
+  );
+  const [licensesInput, setLicensesInput] = useState(() =>
+    song ? initialPricingInputs(song, pendingMint).licenses : DEFAULT_LICENSES,
+  );
+  const [fieldErrors, setFieldErrors] = useState<PricingErrors>({});
 
   useEffect(() => {
     setReportOpen(false);
     setMatchAcknowledged(false);
     setConfirmUnchecked(false);
+    setFieldErrors({});
+    if (!song || !isOpen) {
+      setPendingMint(null);
+      return;
+    }
+    const nextPending = readPendingMint(song.id);
+    setPendingMint(nextPending);
+    const initial = initialPricingInputs(song, nextPending);
+    setStreamInput(initial.stream);
+    setLicenseInput(initial.license);
+    setLicensesInput(initial.licenses);
   }, [song?.id, isOpen]);
+
+  useEffect(() => {
+    if (!song || !isOpen) return;
+    const nextPending = readPendingMint(song.id);
+    setPendingMint(nextPending);
+    if (nextPending?.pricing) {
+      const locked = initialPricingInputs(song, nextPending);
+      setStreamInput(locked.stream);
+      setLicenseInput(locked.license);
+      setLicensesInput(locked.licenses);
+      setFieldErrors({});
+    }
+  }, [song?.id, isOpen, pending]);
 
   useEffect(() => {
     setMatchAcknowledged(false);
@@ -67,15 +178,68 @@ export const PublishModal: React.FC<PublishModalProps> = ({
       : song.album_title || 'None (Single)';
 
   const isRemix = Boolean(song.is_remix || song.source);
+  const isCrossMode = Boolean(song.metadata_cid && !song.chain_song_id);
+  const isAlreadyMinted = Boolean(song.chain_song_id);
+  const pricingLocked = pending || Boolean(pendingMint) || isCrossMode || isAlreadyMinted;
   const isUnchecked = Boolean(isEnabled && !isChecking && (!check || check.status === 'error'));
   const requiresMatchAck = Boolean(
     isEnabled && check?.status === 'ready' && check.risk === 'match',
   );
   const confirmDisabled = pending || isChecking || (requiresMatchAck && !matchAcknowledged);
   const displayAddress = formattedAddress || formatAddress(activeAddress, '—');
+  const firstError = fieldErrors.stream || (!isRemix ? fieldErrors.license || fieldErrors.licenses : undefined);
 
-  const executePublish = async () => {
-    const ok = await onConfirm(song);
+  const resolveAndValidatePricing = (): Pricing | null => {
+    if (pricingLocked) {
+      if (pendingMint?.pricing) {
+        return pendingMint.pricing;
+      }
+      if (
+        typeof song.stream_price === 'number' &&
+        Number.isFinite(song.stream_price) &&
+        (isRemix ||
+          (typeof song.license_price === 'number' &&
+            Number.isFinite(song.license_price) &&
+            typeof song.licenses === 'number' &&
+            Number.isSafeInteger(song.licenses)))
+      ) {
+        return {
+          stream_price: song.stream_price,
+          license_price: isRemix ? 0 : song.license_price!,
+          licenses: isRemix ? 0 : song.licenses!,
+        };
+      }
+    }
+
+    const stream = validateStreamInput(streamInput);
+    const license = isRemix ? { value: 0 } : validateLicenseInput(licenseInput);
+    const licenses = isRemix ? { value: 0 } : validateLicensesInput(licensesInput);
+    const nextErrors: PricingErrors = {
+      ...(stream.error ? { stream: stream.error } : {}),
+      ...(!isRemix && license.error ? { license: license.error } : {}),
+      ...(!isRemix && licenses.error ? { licenses: licenses.error } : {}),
+    };
+
+    if (nextErrors.stream || nextErrors.license || nextErrors.licenses) {
+      setFieldErrors(nextErrors);
+      if (nextErrors.stream) streamRef.current?.focus();
+      else if (nextErrors.license) licenseRef.current?.focus();
+      else if (nextErrors.licenses) licensesRef.current?.focus();
+      return null;
+    }
+
+    setFieldErrors({});
+    return {
+      stream_price: stream.value!,
+      license_price: isRemix ? 0 : license.value!,
+      licenses: isRemix ? 0 : licenses.value!,
+    };
+  };
+
+  const executePublish = async (validated?: Pricing) => {
+    const pricing = validated ?? resolveAndValidatePricing();
+    if (!pricing) return;
+    const ok = await onConfirm(song, pricing);
     if (ok) onClose();
   };
 
@@ -87,6 +251,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
         guideEntity={song.id}
         isOpen={isOpen}
         onClose={onClose}
+        dismissible={!pending}
         title="CONFIRM PUBLICATION"
         size="sm"
         className="publish-modal"
@@ -108,7 +273,19 @@ export const PublishModal: React.FC<PublishModalProps> = ({
 
             <div className="publish-spec-row">
               <span className="publish-label">NETWORK</span>
-              <NetworkSelector className="publish-network-selector" guide={false} />
+              {pendingMint ? (
+                <span className="publish-val publish-network-locked">
+                  <NetworkGlyph
+                    network={pendingMint.network}
+                    name={resolveNetworkName(pendingMint.network) || pendingMint.network}
+                  />
+                  <span>{resolveNetworkName(pendingMint.network) || pendingMint.network}</span>
+                </span>
+              ) : (
+                <div className={pending ? 'publish-network-wrap is-locked' : 'publish-network-wrap'}>
+                  <NetworkSelector className="publish-network-selector" guide={false} />
+                </div>
+              )}
             </div>
 
             <div className="publish-spec-row">
@@ -121,36 +298,15 @@ export const PublishModal: React.FC<PublishModalProps> = ({
               <span className="publish-val">{albumLabel}</span>
             </div>
 
-            <div className="publish-spec-row">
-              <span className="publish-label">STREAM RATE</span>
-              <span className="publish-val highlight-green">
-                ${song.stream_price.toFixed(2)} / MIN
-              </span>
-            </div>
-
-            {isRemix ? (
+            {isRemix && (
               <div className="publish-spec-row">
                 <span className="publish-label">EDITION</span>
                 <span className="publish-val highlight-cyan">REMIX</span>
               </div>
-            ) : (
-              <>
-                <div className="publish-spec-row">
-                  <span className="publish-label">TOTAL LICENSES</span>
-                  <span className="publish-val highlight-cyan">{song.licenses}</span>
-                </div>
-
-                <div className="publish-spec-row">
-                  <span className="publish-label">LICENSE PRICE</span>
-                  <span className="publish-val highlight-cyan">
-                    ${song.license_price.toFixed(2)}
-                  </span>
-                </div>
-              </>
             )}
 
             {isEnabled && (
-              <div className="publish-spec-row">
+              <div className="publish-spec-row publish-spec-row-wide">
                 <span className="publish-label">SIMILARITY</span>
                 {isChecking ? (
                   <Badge variant="accent" clickable onClick={() => setReportOpen(true)}>
@@ -198,6 +354,126 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                     </Button>
                   </Tooltip>
                 )}
+              </div>
+            )}
+          </div>
+
+          <div className={`publish-financials ${pricingLocked ? 'is-locked' : ''}`.trim()}>
+            <div className="publish-financials-header">
+              <span className="publish-financials-title">
+                <CircleAlert size={13} aria-hidden="true" />
+                <span>FINANCIALS</span>
+              </span>
+              <Badge variant={pricingLocked ? 'muted' : 'secondary'}>
+                {pricingLocked ? 'LOCKED' : 'RATES'}
+              </Badge>
+            </div>
+
+            <div className={`publish-financials-grid ${isRemix ? 'is-single' : ''}`.trim()}>
+              <div className="publish-financials-field">
+                <label htmlFor={streamId} className="publish-financials-label">
+                  STREAM ($/M)
+                </label>
+                <input
+                  ref={streamRef}
+                  id={streamId}
+                  type="number"
+                  inputMode="decimal"
+                  step="0.01"
+                  min="0.01"
+                  value={streamInput}
+                  disabled={pricingLocked}
+                  aria-invalid={Boolean(fieldErrors.stream) || undefined}
+                  aria-describedby={fieldErrors.stream ? errorId : undefined}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setStreamInput(next);
+                    if (fieldErrors.stream) {
+                      const checkStream = validateStreamInput(next);
+                      setFieldErrors((prev) => ({ ...prev, stream: checkStream.error }));
+                    }
+                  }}
+                  onBlur={() => {
+                    if (pricingLocked) return;
+                    const checkStream = validateStreamInput(streamInput);
+                    setFieldErrors((prev) => ({ ...prev, stream: checkStream.error }));
+                  }}
+                  className="cyber-input-field publish-financials-input"
+                />
+              </div>
+
+              {!isRemix && (
+                <>
+                  <div className="publish-financials-field">
+                    <label htmlFor={licenseId} className="publish-financials-label">
+                      LICENSE ($)
+                    </label>
+                    <input
+                      ref={licenseRef}
+                      id={licenseId}
+                      type="number"
+                      inputMode="decimal"
+                      step="1"
+                      min="1"
+                      value={licenseInput}
+                      disabled={pricingLocked}
+                      aria-invalid={Boolean(fieldErrors.license) || undefined}
+                      aria-describedby={fieldErrors.license ? errorId : undefined}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setLicenseInput(next);
+                        if (fieldErrors.license) {
+                          const checkLicense = validateLicenseInput(next);
+                          setFieldErrors((prev) => ({ ...prev, license: checkLicense.error }));
+                        }
+                      }}
+                      onBlur={() => {
+                        if (pricingLocked) return;
+                        const checkLicense = validateLicenseInput(licenseInput);
+                        setFieldErrors((prev) => ({ ...prev, license: checkLicense.error }));
+                      }}
+                      className="cyber-input-field publish-financials-input"
+                    />
+                  </div>
+
+                  <div className="publish-financials-field">
+                    <label htmlFor={licensesId} className="publish-financials-label">
+                      LICENSES
+                    </label>
+                    <input
+                      ref={licensesRef}
+                      id={licensesId}
+                      type="number"
+                      inputMode="numeric"
+                      step="1"
+                      min="0"
+                      value={licensesInput}
+                      disabled={pricingLocked}
+                      aria-invalid={Boolean(fieldErrors.licenses) || undefined}
+                      aria-describedby={fieldErrors.licenses ? errorId : undefined}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setLicensesInput(next);
+                        if (fieldErrors.licenses) {
+                          const checkLicenses = validateLicensesInput(next);
+                          setFieldErrors((prev) => ({ ...prev, licenses: checkLicenses.error }));
+                        }
+                      }}
+                      onBlur={() => {
+                        if (pricingLocked) return;
+                        const checkLicenses = validateLicensesInput(licensesInput);
+                        setFieldErrors((prev) => ({ ...prev, licenses: checkLicenses.error }));
+                      }}
+                      className="cyber-input-field publish-financials-input"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+
+            {firstError && (
+              <div id={errorId} className="alert-error publish-financials-error" role="alert">
+                <span>{firstError}</span>
               </div>
             )}
           </div>
@@ -261,11 +537,13 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                   size="sm"
                   className="btn-solid"
                   onClick={async () => {
+                    const pricing = resolveAndValidatePricing();
+                    if (!pricing) return;
                     if (isUnchecked) {
                       setConfirmUnchecked(true);
                       return;
                     }
-                    await executePublish();
+                    await executePublish(pricing);
                   }}
                   disabled={confirmDisabled}
                 >

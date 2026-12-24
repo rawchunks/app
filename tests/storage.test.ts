@@ -78,9 +78,9 @@ function makeProject(songId: string): Project {
       url: 'https://example.test/song.wav',
       duration: 120,
       tags: [],
-      licenses: 20,
-      stream_price: 0.01,
-      license_price: 5,
+      licenses: null,
+      stream_price: null,
+      license_price: null,
       public: false,
       created_at: '2026-12-01T00:00:00Z',
     },
@@ -271,18 +271,20 @@ describe('usePublic error surfacing', () => {
       url: 'https://example.test/song.wav',
       duration: 120,
       tags: [],
-      licenses: 20,
-      stream_price: 0.01,
-      license_price: 5,
+      licenses: null,
+      stream_price: null,
+      license_price: null,
       public: false,
       created_at: '2026-12-01T00:00:00Z',
     };
 
+    const pricing = { stream_price: 0.01, license_price: 5, licenses: 20 };
     await act(async () => {
-      const updated = await result.current.toggle(song);
+      const updated = await result.current.toggle(song, pricing);
       expect(updated).toBeNull();
     });
 
+    expect(mintMock.ensure).toHaveBeenCalledWith(song, pricing);
     expect(errorSpy).toHaveBeenCalled();
     expect(toastSpy).toHaveBeenCalledWith('The mint transaction reverted');
   });

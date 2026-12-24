@@ -803,8 +803,8 @@ export const Profile: React.FC<Props> = ({ onEditSong, onDirectVideo, onNavigate
         activeAddress={activeAddress}
         formattedAddress={formattedAddress}
         albums={albums}
-        onConfirm={async (song) => {
-          const updated = await togglePublic(song);
+        onConfirm={async (song, pricing) => {
+          const updated = await togglePublic(song, pricing);
           if (updated && updated.public) {
             const summary = resolveSongAlbumSummary(updated, catalog.albumsMap, albums);
             const payload = songToShareData(

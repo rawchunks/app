@@ -6,6 +6,8 @@ import { useSelectedUserAddress } from './use-address';
 import { useMint } from './use-mint';
 import { api } from '@/lib/api/client';
 import { keys } from '@/lib/api/keys';
+import { normalizeSong } from '@/lib/api/songs';
+import type { Pricing } from '@/lib/mint';
 import { store } from '@/lib/store';
 import type { Song } from '@/lib/schema';
 
@@ -16,13 +18,13 @@ export function usePublic() {
   const { ensure } = useMint();
   const [pending, setPending] = useState<string | null>(null);
 
-  const toggle = async (song: Song): Promise<Song | null> => {
+  const toggle = async (song: Song, pricing?: Pricing): Promise<Song | null> => {
     if (pending) return null;
     if (!account || !userAddress) { toast.error('Connect your wallet'); return null; }
     setPending(song.id);
     try {
       const nextPublic = !song.public;
-      const current = song.public ? song : await ensure(song);
+      const current = song.public ? song : await ensure(song, pricing);
       const updates: Partial<Song> = { public: nextPublic };
       const response = await api.fetch(`/api/songs/${encodeURIComponent(song.id)}`, {
         userAddress,
@@ -30,12 +32,15 @@ export function usePublic() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Could not save song visibility');
-      const updatedSong: Song = {
-        ...current,
-        ...updates,
-        ...(result?.creator ? { creator: result.creator } : {}),
-        ...(result?.published_at ? { published_at: result.published_at } : {}),
-      };
+      const updatedSong: Song =
+        result && typeof result === 'object' && typeof result.id === 'string' && 'url' in result
+          ? normalizeSong({ ...current, ...result, ...updates })
+          : {
+              ...current,
+              ...updates,
+              ...(result?.creator ? { creator: result.creator } : {}),
+              ...(result?.published_at ? { published_at: result.published_at } : {}),
+            };
       store.updateSong(song.id, updatedSong);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: keys.songs.public }),
