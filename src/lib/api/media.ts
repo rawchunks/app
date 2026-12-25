@@ -11,6 +11,7 @@ export interface GenerateCoverPayload {
   production?: string[];
   mood?: string[];
   vocal?: string[];
+  instruments?: string[];
   [key: string]: unknown;
 }
 

@@ -10,6 +10,7 @@ export interface VibeSnapshot {
   production: string[];
   mood: string[];
   vocal: string[];
+  instruments?: string[];
 }
 
 export interface VibeEvent {

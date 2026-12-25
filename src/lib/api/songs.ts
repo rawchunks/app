@@ -78,6 +78,7 @@ export function normalizeSong(raw: any): Song {
   return {
     ...raw,
     tags: raw.tags ?? [],
+    instruments: Array.isArray(raw.instruments) ? raw.instruments : [],
     album_ids: Array.isArray(raw.album_ids) ? raw.album_ids : [],
     public: raw.public ?? false,
     image: raw.image || '',

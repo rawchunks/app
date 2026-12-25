@@ -152,6 +152,7 @@ export interface Options {
       production: number;
       mood: number;
       vocal: number;
+      instruments?: number;
       voiceNameMax: number;
     };
     genres?: TagCategory[];
@@ -159,9 +160,11 @@ export interface Options {
     styles?: TagCategory[];
     moods?: TagCategory[];
     vocals?: TagCategory[];
+    instruments?: TagCategory[];
     tags?: string[];
     moodTags?: string[];
     vocalTags?: string[];
+    instrumentTags?: string[];
     roots?: string[];
     scales?: ScaleOption[];
     timeSignatures?: TimeSignatureOption[];

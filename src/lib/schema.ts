@@ -74,6 +74,7 @@ export interface Song {
   production?: string[];
   mood?: string[];
   vocal?: string[];
+  instruments?: string[];
   creator: string;       // useraddress
   public: boolean;       // isPublic
   image?: string;        // optional URL

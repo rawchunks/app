@@ -51,6 +51,7 @@ function makeDraft(overrides: Partial<Song> = {}): Song {
     creator: '0x1111111111111111111111111111111111111111',
     public: false,
     tags: ['Electronic'],
+    instruments: ['808 bass'],
     licenses: null,
     stream_price: null,
     license_price: null,

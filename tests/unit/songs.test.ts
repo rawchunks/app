@@ -56,6 +56,7 @@ function makeSong(overrides: Partial<Song> = {}): Song {
     public: false,
     tags: ['Synthwave'],
     genres: ['Synthwave'],
+    instruments: ['analog synth'],
     duration: 180,
     licenses: null,
     stream_price: null,
@@ -65,7 +66,7 @@ function makeSong(overrides: Partial<Song> = {}): Song {
   };
 }
 
-describe('normalizeSong null-safety', () => {
+describe('normalizeSong null-safety & instruments', () => {
   it('preserves NULL, undefined, empty strings, booleans, and non-finite pricing as null instead of 0', () => {
     const nullDraft = normalizeSong({
       id: 'd1',
@@ -79,6 +80,7 @@ describe('normalizeSong null-safety', () => {
     expect(nullDraft.licenses).toBeNull();
     expect(nullDraft.stream_price).toBeNull();
     expect(nullDraft.license_price).toBeNull();
+    expect(nullDraft.instruments).toEqual([]);
 
     const malformed = normalizeSong({
       id: 'd2',
@@ -93,7 +95,7 @@ describe('normalizeSong null-safety', () => {
     expect(malformed.license_price).toBeNull();
   });
 
-  it('parses valid numeric strings and zero values accurately', () => {
+  it('parses valid numeric strings, zero values, and instruments arrays accurately', () => {
     const published = normalizeSong({
       id: 'p1',
       title: 'Live Remix',
@@ -102,10 +104,12 @@ describe('normalizeSong null-safety', () => {
       licenses: '0',
       stream_price: '0.025',
       license_price: 0,
+      instruments: ['808 bass', 'analog synth'],
     });
     expect(published.licenses).toBe(0);
     expect(published.stream_price).toBe(0.025);
     expect(published.license_price).toBe(0);
+    expect(published.instruments).toEqual(['808 bass', 'analog synth']);
   });
 });
 
