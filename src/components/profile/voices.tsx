@@ -136,9 +136,9 @@ export const Voices: React.FC<Props> = ({
         tags: ['VOICE'],
         public: false,
         duration: sourceSong?.duration || 0,
-        licenses: 0,
-        stream_price: 0,
-        license_price: 0,
+        licenses: null,
+        stream_price: null,
+        license_price: null,
       };
       store.setActiveSong(voiceSong, [voiceSong], null, `voice:${voice.id}`, true, {
         domain: 'workspace',
