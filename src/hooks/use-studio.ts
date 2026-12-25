@@ -90,7 +90,7 @@ export type StudioModal =
   | 'tags'
   | null;
 
-export type TagDimension = 'genres' | 'production' | 'mood' | 'vocal';
+export type TagDimension = 'genres' | 'production' | 'mood' | 'vocal' | 'instruments';
 export type TimeSignatureValue = '2' | '3' | '4' | '6' | null;
 
 export interface StudioState {
@@ -103,6 +103,7 @@ export interface StudioState {
   activeProduction: string[];
   activeMoods: string[];
   activeVocals: string[];
+  activeInstruments: string[];
   tagDimension: TagDimension;
   model: string;
   useVoice: boolean;
@@ -165,6 +166,7 @@ const initialState: StudioState = {
   activeProduction: [],
   activeMoods: [],
   activeVocals: [],
+  activeInstruments: [],
   tagDimension: 'genres',
   model: 'turbo',
   useVoice: false,
@@ -558,6 +560,7 @@ export function useStudio() {
         ...context.production,
         ...context.mood,
         ...(context.instrumental ? [] : context.vocal),
+        ...(context.instruments ?? []),
       ];
       if (!cleanPrompt && !cleanLyrics && !cleanTitle && contextTags.length === 0) {
         if (!opts.silent) {
@@ -597,6 +600,7 @@ export function useStudio() {
             production: context.production,
             mood: context.mood,
             vocal: context.instrumental ? [] : context.vocal,
+            instruments: context.instruments ?? [],
           },
           { userAddress: activeAddr, signal: controller.signal },
         );
@@ -640,6 +644,7 @@ export function useStudio() {
       production: s.activeProduction,
       mood: s.activeMoods,
       vocal: s.activeVocals,
+      instruments: s.activeInstruments,
     });
   }, [requestCoverArt]);
 
@@ -961,6 +966,7 @@ export function useStudio() {
         activeProduction: [],
         activeMoods: [],
         activeVocals: [],
+        activeInstruments: [],
         bpm: null,
         timeSignature: null,
         keyScale: '',
@@ -991,6 +997,7 @@ export function useStudio() {
         production: [],
         mood: [],
         vocal: [],
+        instruments: [],
       };
 
       const applyEvent = (event: VibeEvent) => {
@@ -1066,6 +1073,12 @@ export function useStudio() {
             const next = value.map((t) => String(t)).slice(0, generation?.limits?.vocal ?? 4);
             vibeSnapshot.vocal = next;
             patch({ activeVocals: next });
+          } else if (field === 'instruments' && Array.isArray(value)) {
+            const next = value
+              .map((t) => String(t))
+              .slice(0, generation?.limits?.instruments ?? (generation?.instruments?.length || 3));
+            vibeSnapshot.instruments = next;
+            patch({ activeInstruments: next });
           } else if (field === 'bpm') {
             patch({ bpm: typeof value === 'number' && Number.isFinite(value) ? value : null });
           } else if (field === 'timeSignature') {
@@ -1207,6 +1220,7 @@ export function useStudio() {
         ...s.activeProduction,
         ...s.activeMoods,
         ...(s.instrumental ? [] : s.activeVocals),
+        ...s.activeInstruments,
       ];
 
       beginGeneration();
@@ -1253,6 +1267,7 @@ export function useStudio() {
             production: s.activeProduction,
             mood: s.activeMoods,
             vocal: s.instrumental ? [] : s.activeVocals,
+            instruments: s.activeInstruments,
             tags: allTags,
             audioDuration: s.audioDurationSeconds || undefined,
             bpm: s.bpm || undefined,
@@ -1354,6 +1369,7 @@ export function useStudio() {
             production: s.activeProduction,
             mood: s.activeMoods,
             vocal: s.instrumental ? [] : s.activeVocals,
+            instruments: s.activeInstruments,
             creator: activeAddr,
             public: false,
             image: resolvedTrackCover,
@@ -1449,6 +1465,7 @@ export function useStudio() {
       ...s.activeProduction,
       ...s.activeMoods,
       ...(s.instrumental ? [] : s.activeVocals),
+      ...s.activeInstruments,
     ];
     const canGen = isGeneratable(s, allTags.length);
     if (submittingRef.current || s.isVibing || !canGen) return;
@@ -1506,6 +1523,7 @@ export function useStudio() {
     ...state.activeProduction,
     ...state.activeMoods,
     ...(state.instrumental ? [] : state.activeVocals),
+    ...state.activeInstruments,
   ];
 
   const canSubmitGeneration = isGeneratable(state, allSelectedTags.length);
@@ -1527,6 +1545,7 @@ export function useStudio() {
     production: generation?.limits?.production ?? 4,
     mood: generation?.limits?.mood ?? 3,
     vocal: generation?.limits?.vocal ?? 4,
+    instruments: generation?.limits?.instruments ?? (generation?.instruments?.length || 3),
   };
 
   const activeModeObj = generationModes.find((m) => m.id === state.model);

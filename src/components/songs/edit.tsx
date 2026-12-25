@@ -49,6 +49,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
     production: string[];
     mood: string[];
     vocal: string[];
+    instruments: string[];
   }>({
     songId: '',
     prompt: '',
@@ -56,6 +57,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
     production: [],
     mood: [],
     vocal: [],
+    instruments: [],
   });
 
   const cover = useCover({
@@ -74,7 +76,15 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
 
     if (!isOpen || !song) {
       setGenresModalOpen(false);
-      songContextRef.current = { songId: '', prompt: '', lyrics: '', production: [], mood: [], vocal: [] };
+      songContextRef.current = {
+        songId: '',
+        prompt: '',
+        lyrics: '',
+        production: [],
+        mood: [],
+        vocal: [],
+        instruments: [],
+      };
       return;
     }
 
@@ -93,6 +103,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
       production: Array.isArray(song.production) ? song.production : [],
       mood: Array.isArray(song.mood) ? song.mood : [],
       vocal: Array.isArray(song.vocal) ? song.vocal : [],
+      instruments: Array.isArray(song.instruments) ? song.instruments : [],
     };
 
     let cancelled = false;
@@ -130,6 +141,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
           production: Array.isArray(remoteSong.production) ? remoteSong.production : [],
           mood: Array.isArray(remoteSong.mood) ? remoteSong.mood : [],
           vocal: Array.isArray(remoteSong.vocal) ? remoteSong.vocal : [],
+          instruments: Array.isArray(remoteSong.instruments) ? remoteSong.instruments : [],
         };
       })
       .catch(() => { });
@@ -158,6 +170,7 @@ export const EditSongModal: React.FC<EditSongModalProps> = ({
       production: ctx?.production,
       mood: ctx?.mood,
       vocal: ctx?.vocal,
+      instruments: ctx?.instruments,
     });
   };
 

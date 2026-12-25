@@ -18,7 +18,13 @@ const mocks = vi.hoisted(() => ({
   optionsData: undefined as
     | {
         generation?: {
-          limits?: { genres?: number; production?: number; mood?: number; vocal?: number };
+          limits?: {
+            genres?: number;
+            production?: number;
+            mood?: number;
+            vocal?: number;
+            instruments?: number;
+          };
         };
       }
     | undefined,
@@ -391,7 +397,7 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     expect(cancelAnimationFrameSpy).toHaveBeenCalled();
   });
 
-  it('resets stale prior-song fields at handleVibe start while preserving prompt, voice, album, and financials', async () => {
+  it('resets stale prior-song fields including activeInstruments at handleVibe start while preserving prompt, voice, album, and advancedOpen', async () => {
     mocks.runVibeStream.mockImplementation(async (_req, onEvent) => {
       onEvent({ type: 'field', field: 'title', value: 'Fresh Morning' });
       onEvent({ type: 'field', field: 'prompt', value: 'Acoustic folk guitar with warm strings' });
@@ -415,6 +421,7 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
         activeProduction: ['Lo-Fi'],
         activeMoods: ['Dark'],
         activeVocals: ['Raspy'],
+        activeInstruments: ['808 Bass'],
         bpm: 148,
         timeSignature: '3',
         keyScale: 'F# minor',
@@ -424,9 +431,7 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
         useVoice: true,
         selectedVoiceId: 'voice-keep',
         selectedAlbumId: 'album-keep',
-        streamPrice: 0.05,
-        licensePrice: 15,
-        licenses: 50,
+        advancedOpen: true,
       });
     });
 
@@ -443,6 +448,7 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     expect(s.activeProduction).toEqual([]);
     expect(s.activeMoods).toEqual([]);
     expect(s.activeVocals).toEqual([]);
+    expect(s.activeInstruments).toEqual([]);
     expect(s.bpm).toBeNull();
     expect(s.timeSignature).toBeNull();
     expect(s.keyScale).toBe('');
@@ -454,20 +460,20 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     expect(s.useVoice).toBe(true);
     expect(s.selectedVoiceId).toBe('voice-keep');
     expect(s.selectedAlbumId).toBe('album-keep');
-    expect(s.streamPrice).toBe(0.05);
-    expect(s.licensePrice).toBe(15);
-    expect(s.licenses).toBe(50);
+    expect(s.advancedOpen).toBe(true);
   });
 
-  it('clears React lyrics, activeVocals, and selectedLanguage when instrumental=true arrives and ignores stray vocal events', async () => {
+  it('clears React lyrics, activeVocals, and selectedLanguage when instrumental=true arrives while preserving instruments', async () => {
     mocks.runVibeStream.mockImplementation(async (_req, onEvent) => {
       onEvent({ type: 'field', field: 'vocalLanguage', value: 'fr' });
       onEvent({ type: 'field', field: 'vocal', value: ['Warm Alto'] });
+      onEvent({ type: 'field', field: 'instruments', value: ['808 Bass'] });
       onEvent({ type: 'lyrics_start' });
       onEvent({ type: 'lyrics_delta', delta: 'Should vanish' });
       onEvent({ type: 'field', field: 'instrumental', value: true });
       onEvent({ type: 'field', field: 'vocal', value: ['Should Be Ignored'] });
       onEvent({ type: 'field', field: 'vocalLanguage', value: 'es' });
+      onEvent({ type: 'field', field: 'instruments', value: ['808 Bass', 'Piano'] });
       onEvent({ type: 'songwriter_ready' });
       onEvent({ type: 'done' });
     });
@@ -486,6 +492,13 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     expect(s.lyrics).toBe('');
     expect(s.activeVocals).toEqual([]);
     expect(s.selectedLanguage).toBeNull();
+    expect(s.activeInstruments).toEqual(['808 Bass', 'Piano']);
+    expect(mocks.generateCover).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instruments: ['808 Bass', 'Piano'],
+      }),
+      expect.any(Object),
+    );
   });
 
   it('does not toast success when done arrives after an error event', async () => {
@@ -523,7 +536,7 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     );
 
     mocks.optionsData = {
-      generation: { limits: { genres: 2, production: 1, mood: 2, vocal: 1 } },
+      generation: { limits: { genres: 2, production: 1, mood: 2, vocal: 1, instruments: 2 } },
     };
     view.rerender(
       <QueryClientProvider client={queryClient}>
@@ -536,6 +549,11 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
       onEvent({ type: 'field', field: 'production', value: ['Warm', 'Crisp'] });
       onEvent({ type: 'field', field: 'mood', value: ['Calm', 'Bright', 'Playful'] });
       onEvent({ type: 'field', field: 'vocal', value: ['Alto', 'Tenor'] });
+      onEvent({
+        type: 'field',
+        field: 'instruments',
+        value: ['808 Bass', 'Piano', 'Acoustic Guitar'],
+      });
       onEvent({ type: 'done' });
     });
 
@@ -551,5 +569,6 @@ describe('useStudio handleVibe streaming & media lifecycle', () => {
     expect(latest.state.activeProduction).toEqual(['Warm']);
     expect(latest.state.activeMoods).toEqual(['Calm', 'Bright']);
     expect(latest.state.activeVocals).toEqual(['Alto']);
+    expect(latest.state.activeInstruments).toEqual(['808 Bass', 'Piano']);
   });
 });
