@@ -13,6 +13,7 @@ export interface GenresModalProps {
   title?: string;
   maxTotal?: number;
   isSegmented?: boolean;
+  initialCategory?: string | null;
   guideOwner?: string;
   guideAnchor?: string;
 }
@@ -26,18 +27,23 @@ export const GenresModal: React.FC<GenresModalProps> = ({
   title,
   maxTotal = 3,
   isSegmented = false,
+  initialCategory = null,
   guideOwner = 'studio',
   guideAnchor = 'studio.tags-editor',
 }) => {
   const { data: optionsData } = useOptions();
   const categories = categoriesProp ?? optionsData?.generation?.genres ?? [];
-  const [expandedTagCategory, setExpandedTagCategory] = useState<string | null>(null);
+  const [expandedTagCategory, setExpandedTagCategory] = useState<string | null>(
+    isOpen ? (initialCategory ?? null) : null,
+  );
 
   useEffect(() => {
-    if (!isOpen) {
+    if (isOpen) {
+      setExpandedTagCategory(initialCategory ?? null);
+    } else {
       setExpandedTagCategory(null);
     }
-  }, [isOpen]);
+  }, [isOpen, initialCategory]);
 
   const expandedCategory = categories.find((c) => c.id === expandedTagCategory) ?? null;
 
@@ -95,7 +101,7 @@ export const GenresModal: React.FC<GenresModalProps> = ({
           className={`studio-tags-core-tabs ${
             categories.length === 4
               ? 'cols-4'
-              : categories.length === 6
+              : categories.length === 3 || categories.length === 6
                 ? 'cols-3'
                 : 'cols-wrap'
           }`}

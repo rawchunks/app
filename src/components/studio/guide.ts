@@ -27,7 +27,7 @@ export function useStudioGuide(ctrl: StudioController): void {
     mobilePocket: state.mobilePocket,
     studioFlow: state.studioFlow,
     activeSection: state.activeSection,
-    financialsOpen: state.financialsOpen,
+    advancedOpen: state.advancedOpen,
     activeModal: state.activeModal,
     modelMenuOpen: state.modelMenuOpen,
     showNewAlbumModal: state.showNewAlbumModal,
@@ -80,7 +80,7 @@ export function useStudioGuide(ctrl: StudioController): void {
           modelMenuOpen: id === 'S6',
           studioFlow: id === 'S1' ? state.studioFlow : vibe ? 'vibe' : 'control',
           activeSection: ['S5', 'P3', 'P4', 'P5', 'P6', 'C2'].includes(id) ? 'params' : 'details',
-          financialsOpen: id === 'C4',
+          advancedOpen: id === 'P7',
           activeModal: modal,
           showNewAlbumModal: id === 'C3',
         };
@@ -109,7 +109,7 @@ export function useStudioGuide(ctrl: StudioController): void {
             mobilePocket: (v) => patch({ mobilePocket: v }),
             studioFlow: (v) => patch({ studioFlow: v }),
             activeSection: (v) => patch({ activeSection: v }),
-            financialsOpen: (v) => patch({ financialsOpen: v }),
+            advancedOpen: (v) => patch({ advancedOpen: v }),
             activeModal: (v) => patch({ activeModal: v }),
             modelMenuOpen: (v) => patch({ modelMenuOpen: v }),
             showNewAlbumModal: (v) => patch({ showNewAlbumModal: v }),
@@ -148,7 +148,7 @@ export function useStudioGuide(ctrl: StudioController): void {
                         ? 'self'
                         : id === 'O1'
                           ? '.voice-picker-rows button'
-                          : ['P3', 'P4', 'C4', 'C3'].includes(id)
+                          : ['P3', 'P4', 'C3'].includes(id)
                             ? 'input'
                             : id === 'S6'
                               ? '[aria-selected="true"]'
@@ -229,7 +229,7 @@ export function useStudioGuide(ctrl: StudioController): void {
       state.mobilePocket,
       state.studioFlow,
       state.activeSection,
-      state.financialsOpen,
+      state.advancedOpen,
       state.activeModal,
       state.modelMenuOpen,
       state.showNewAlbumModal,

@@ -105,6 +105,7 @@ export interface StudioState {
   activeVocals: string[];
   activeInstruments: string[];
   tagDimension: TagDimension;
+  tagCategory: string | null;
   model: string;
   useVoice: boolean;
   selectedVoiceId: string;
@@ -113,12 +114,6 @@ export interface StudioState {
   voicePitch: 'auto' | number;
   voiceHarmony: boolean;
   isSubmitting: boolean;
-  streamPrice: number;
-  streamPriceInput: string;
-  licensePrice: number;
-  licensePriceInput: string;
-  licenses: number;
-  licensesInput: string;
   mobilePocket: 'create' | 'feed';
   coverUrl: string | null;
   isGeneratingCover: boolean;
@@ -128,7 +123,7 @@ export interface StudioState {
   creatingAlbum: boolean;
   modelMenuOpen: boolean;
   activeSection: 'details' | 'params';
-  financialsOpen: boolean;
+  advancedOpen: boolean;
   studioFlow: 'vibe' | 'control';
   isVibing: boolean;
   vibeStep: string | null;
@@ -168,6 +163,7 @@ const initialState: StudioState = {
   activeVocals: [],
   activeInstruments: [],
   tagDimension: 'genres',
+  tagCategory: null,
   model: 'turbo',
   useVoice: false,
   selectedVoiceId: '',
@@ -176,12 +172,6 @@ const initialState: StudioState = {
   voicePitch: 'auto',
   voiceHarmony: true,
   isSubmitting: false,
-  streamPrice: 0.01,
-  streamPriceInput: '0.01',
-  licensePrice: 5.0,
-  licensePriceInput: '5',
-  licenses: 20,
-  licensesInput: '20',
   mobilePocket: 'create',
   coverUrl: null,
   isGeneratingCover: false,
@@ -191,7 +181,7 @@ const initialState: StudioState = {
   creatingAlbum: false,
   modelMenuOpen: false,
   activeSection: 'details',
-  financialsOpen: false,
+  advancedOpen: false,
   studioFlow: 'vibe',
   isVibing: false,
   vibeStep: null,
@@ -1518,6 +1508,12 @@ export function useStudio() {
   );
   const voiceName = selectedVoice?.name;
 
+  const moreOptionsTagCount =
+    state.activeGenres.length +
+    state.activeProduction.length +
+    state.activeMoods.length +
+    (state.instrumental ? 0 : state.activeVocals.length);
+
   const allSelectedTags = [
     ...state.activeGenres,
     ...state.activeProduction,
@@ -1578,6 +1574,7 @@ export function useStudio() {
     selectedVoice,
     canUseVoice,
     voiceName,
+    moreOptionsTagCount,
     allSelectedTags,
     canSubmitGeneration,
     canSubmitVibe,

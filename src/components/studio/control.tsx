@@ -1,8 +1,8 @@
 import React, { useRef, useState } from 'react';
 import {
-  CircleAlert,
   Cpu,
   Globe,
+  Layers,
   Maximize2,
   Mic2,
   SlidersHorizontal,
@@ -33,6 +33,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
     selectedVoice,
     generation,
     voiceName,
+    moreOptionsTagCount,
     allSelectedTags,
     durationMin,
     durationMax,
@@ -59,20 +60,24 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
     }
   };
 
-  const openTagModal = (dim: TagDimension) => {
-    patch({ tagDimension: dim, activeModal: 'tags' });
+  const openTagModal = (dim: TagDimension, category?: string | null) => {
+    patch({ tagDimension: dim, tagCategory: category ?? null, activeModal: 'tags' });
   };
 
   const selectSection = (section: 'details' | 'params') => {
     const compactViewport =
       typeof window !== 'undefined' &&
-      (window.innerHeight <= 540 || (window.innerWidth <= 768 && window.innerHeight <= 620));
+      (window.innerHeight <= 540 ||
+        (window.innerWidth <= 768 && window.innerHeight <= 620) ||
+        (window.innerWidth <= 480 && window.innerHeight <= 680));
     patch(
       compactViewport
-        ? { activeSection: section, financialsOpen: false }
+        ? { activeSection: section, advancedOpen: false }
         : { activeSection: section },
     );
   };
+
+  const instrumentCategories = generation?.instruments ?? [];
 
   const canGenerateCover = Boolean(
     state.prompt.trim() ||
@@ -366,7 +371,7 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
               <SlidersHorizontal size={15} strokeWidth={2} color="#00ff41" />
             </span>
             <span className="studio-card-title">MORE OPTIONS</span>
-            <span className="studio-card-badge">{allSelectedTags.length} TAGS</span>
+            <span className="studio-card-badge">{moreOptionsTagCount} TAGS</span>
           </div>
           <span className="studio-card-chevron">▲</span>
         </button>
@@ -519,96 +524,56 @@ export const StudioControl: React.FC<StudioControlProps> = ({ ctrl }) => {
         )}
       </div>
 
-      {/* 3. FINANCIALS Section */}
-      <div className={`studio-card-section financials ${state.financialsOpen ? 'active' : ''}`}>
+      {/* 3. ADVANCED Section */}
+      <div className={`studio-card-section advanced ${state.advancedOpen ? 'active' : ''}`}>
         <button
           type="button"
           className="studio-card-header"
-          aria-expanded={state.financialsOpen}
-          onClick={() => patch({ financialsOpen: !state.financialsOpen })}
+          aria-expanded={state.advancedOpen}
+          onClick={() => patch({ advancedOpen: !state.advancedOpen })}
         >
           <div className="studio-card-header-left">
             <span className="studio-card-icon">
-              <CircleAlert size={15} strokeWidth={2} color="#ff00a0" />
+              <Layers size={15} strokeWidth={2} color="#ff00a0" />
             </span>
-            <span className="studio-card-title">FINANCIALS</span>
-            <span className="studio-card-badge">RATES</span>
+            <span className="studio-card-title">ADVANCED</span>
+            <span className="studio-card-badge">
+              {state.activeInstruments.length}/{tagLimits.instruments}
+            </span>
           </div>
           <span className="studio-card-chevron">▲</span>
         </button>
 
-        {state.financialsOpen && (
+        {state.advancedOpen && (
           <div className="studio-card-body">
-            <div data-guide="studio.financials" className="studio-pricing-grid">
-              <div className="studio-pricing-input-wrap">
-                <label className="studio-field-label">STREAM ($/M)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={state.streamPriceInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    const parsed = parseFloat(raw);
-                    patch({
-                      streamPriceInput: raw,
-                      ...(Number.isFinite(parsed) && parsed > 0 ? { streamPrice: parsed } : {}),
-                    });
-                  }}
-                  onBlur={() => {
-                    const parsed = parseFloat(state.streamPriceInput);
-                    const next = Number.isFinite(parsed) && parsed > 0 ? parsed : 0.01;
-                    patch({ streamPrice: next, streamPriceInput: String(next) });
-                  }}
-                  className="cyber-input-field"
-                />
-              </div>
-              <div className="studio-pricing-input-wrap">
-                <label className="studio-field-label">LICENSE ($)</label>
-                <input
-                  type="number"
-                  step="1"
-                  min="1"
-                  value={state.licensePriceInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    const parsed = parseFloat(raw);
-                    patch({
-                      licensePriceInput: raw,
-                      ...(Number.isFinite(parsed) && parsed > 0 ? { licensePrice: parsed } : {}),
-                    });
-                  }}
-                  onBlur={() => {
-                    const parsed = parseFloat(state.licensePriceInput);
-                    const next = Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
-                    patch({ licensePrice: next, licensePriceInput: String(next) });
-                  }}
-                  className="cyber-input-field"
-                />
-              </div>
-              <div className="studio-pricing-input-wrap">
-                <label className="studio-field-label">LICENSES</label>
-                <input
-                  type="number"
-                  step="1"
-                  min="0"
-                  value={state.licensesInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    const parsed = parseInt(raw, 10);
-                    patch({
-                      licensesInput: raw,
-                      ...(Number.isFinite(parsed) && parsed >= 0 ? { licenses: parsed } : {}),
-                    });
-                  }}
-                  onBlur={() => {
-                    const parsed = parseInt(state.licensesInput, 10);
-                    const next = Number.isFinite(parsed) && parsed >= 0 ? parsed : 20;
-                    patch({ licenses: next, licensesInput: String(next) });
-                  }}
-                  className="cyber-input-field"
-                />
-              </div>
+            <div data-guide="studio.advanced" className="studio-advanced-grid">
+              {instrumentCategories.map((cat) => {
+                const catTagIds = new Set(cat.tags.map((t) => t.id.toLowerCase()));
+                const selectedInCat = state.activeInstruments.filter((id) =>
+                  catTagIds.has(id.toLowerCase()),
+                );
+                const selectedLabels = selectedInCat.map(
+                  (id) => cat.tags.find((t) => t.id.toLowerCase() === id.toLowerCase())?.label ?? id,
+                );
+                const isConfigured = selectedInCat.length > 0;
+                return (
+                  <Tooltip key={cat.id} title={cat.label} description={cat.desc}>
+                    <button
+                      type="button"
+                      className={`studio-param-pill ${isConfigured ? 'configured' : ''}`}
+                      onClick={() => openTagModal('instruments', cat.id)}
+                    >
+                      <div className="studio-param-pill-header">
+                        <span className="studio-param-pill-label">{cat.label.toUpperCase()}</span>
+                        <span className="studio-param-pill-icon">⚙</span>
+                      </div>
+                      <div className="studio-param-pill-val">
+                        {formatTagSummary(selectedLabels)}
+                      </div>
+                    </button>
+                  </Tooltip>
+                );
+              })}
             </div>
           </div>
         )}

@@ -39,7 +39,14 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
   } = ctrl;
 
   const updateTags =
-    (field: 'activeGenres' | 'activeProduction' | 'activeMoods' | 'activeVocals') =>
+    (
+      field:
+        | 'activeGenres'
+        | 'activeProduction'
+        | 'activeMoods'
+        | 'activeVocals'
+        | 'activeInstruments',
+    ) =>
     (next: React.SetStateAction<string[]>) => {
       dispatch({
         type: 'updateField',
@@ -57,6 +64,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
           onChange: updateTags('activeGenres'),
           maxTotal: tagLimits.genres,
           isSegmented: false,
+          initialCategory: null as string | null,
         }
       : state.tagDimension === 'production'
         ? {
@@ -66,6 +74,7 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
             onChange: updateTags('activeProduction'),
             maxTotal: tagLimits.production,
             isSegmented: true,
+            initialCategory: null as string | null,
           }
         : state.tagDimension === 'mood'
           ? {
@@ -75,15 +84,27 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
               onChange: updateTags('activeMoods'),
               maxTotal: tagLimits.mood,
               isSegmented: false,
+              initialCategory: null as string | null,
             }
-          : {
-              title: `VOCAL (${state.activeVocals.length}/${tagLimits.vocal})`,
-              categories: generation?.vocals ?? [],
-              selected: state.activeVocals,
-              onChange: updateTags('activeVocals'),
-              maxTotal: tagLimits.vocal,
-              isSegmented: true,
-            };
+          : state.tagDimension === 'instruments'
+            ? {
+                title: `INSTRUMENTS (${state.activeInstruments.length}/${tagLimits.instruments})`,
+                categories: generation?.instruments ?? [],
+                selected: state.activeInstruments,
+                onChange: updateTags('activeInstruments'),
+                maxTotal: tagLimits.instruments,
+                isSegmented: true,
+                initialCategory: state.tagCategory,
+              }
+            : {
+                title: `VOCAL (${state.activeVocals.length}/${tagLimits.vocal})`,
+                categories: generation?.vocals ?? [],
+                selected: state.activeVocals,
+                onChange: updateTags('activeVocals'),
+                maxTotal: tagLimits.vocal,
+                isSegmented: true,
+                initialCategory: null as string | null,
+              };
 
   return (
     <div className={`studio-container ${className}`} data-pocket={state.mobilePocket}>
@@ -174,13 +195,14 @@ export const Studio: React.FC<Props> = ({ onEditSong, className = '' }) => {
         guideOwner="studio"
         guideAnchor="studio.tags-editor"
         isOpen={state.activeModal === 'tags'}
-        onClose={() => patch({ activeModal: null })}
+        onClose={() => patch({ activeModal: null, tagCategory: null })}
         title={tagConfig.title}
         categories={tagConfig.categories}
         selected={tagConfig.selected}
         onChange={tagConfig.onChange}
         maxTotal={tagConfig.maxTotal}
         isSegmented={tagConfig.isSegmented}
+        initialCategory={tagConfig.initialCategory}
       />
 
       <Modal

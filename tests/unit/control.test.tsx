@@ -64,7 +64,36 @@ vi.mock('@/hooks/use-options', () => ({
     data: {
       generation: {
         modes: [{ id: 'turbo', label: 'FAST', credits: 2 }],
-        limits: { genres: 3, production: 4, mood: 3, vocal: 4 },
+        limits: { genres: 3, production: 4, mood: 3, vocal: 4, instruments: 3 },
+        instruments: [
+          {
+            id: 'rhythm',
+            label: 'Drums & Bass',
+            desc: 'Kick, kit, and low-end anchor (select 1)',
+            tags: [
+              { id: '808 Bass', label: '808 Bass', desc: 'Sub-heavy booming 808 kick-bass' },
+              { id: 'Breakbeat Drums', label: 'Breakbeat Drums', desc: 'Chopped syncopated drum breaks' },
+            ],
+          },
+          {
+            id: 'keys',
+            label: 'Keys & Synths',
+            desc: 'Harmonic bed, keyboards, and synth leads (select 1)',
+            tags: [
+              { id: 'Piano', label: 'Piano', desc: 'Acoustic grand or upright piano' },
+              { id: 'Rhodes Piano', label: 'Rhodes Piano', desc: 'Warm electric tine piano' },
+            ],
+          },
+          {
+            id: 'strings',
+            label: 'Guitar & Orchestra',
+            desc: 'Guitars, bowed strings, and horns (select 1)',
+            tags: [
+              { id: 'Acoustic Guitar', label: 'Acoustic Guitar', desc: 'Warm strummed steel-string guitar' },
+              { id: 'Orchestral Strings', label: 'Orchestral Strings', desc: 'Lush bowed violin and cello ensemble' },
+            ],
+          },
+        ],
         duration: { min: 5, max: 300, default: 120 },
         parameters: { bpm: { min: 30, max: 300, step: 1 } },
         timeSignatures: [{ id: '4', label: '4/4', desc: 'Common' }],
@@ -226,6 +255,10 @@ describe('Studio CONTROL gating, payload, badges, and layout controls', () => {
     const body = JSON.parse(mocks.apiFetch.mock.calls[0][1].body as string);
     expect(body.prompt).toBeUndefined();
     expect(body.lyrics).toBe('Full verse lyrics here');
+    expect(body.instruments).toEqual([]);
+    expect(body.stream_price).toBeUndefined();
+    expect(body.license_price).toBeUndefined();
+    expect(body.licenses).toBeUndefined();
   });
 
   it('omits voiceId and skips voice readiness errors when instrumental=true, and sends voice when vocal', async () => {
@@ -330,20 +363,85 @@ describe('Studio CONTROL gating, payload, badges, and layout controls', () => {
     expect(screen.getByText('REQUIRED')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Configure vocal language' }).className).not.toContain('configured');
     expect(screen.getByRole('button', { name: 'Choose voice' }).className).not.toContain('configured');
+
+    // Instrumental + activeInstruments-only enables generation & cover while keeping MORE OPTIONS badge at 0 TAGS
+    act(() => {
+      getCtrl().patch({ activeInstruments: ['808 Bass'] });
+    });
+    expect(getCtrl().canSubmitGeneration).toBe(true);
+    expect(coverBtn().disabled).toBe(false);
+    expect(screen.getByText('0 TAGS')).toBeTruthy();
+    expect(screen.getByText('1/3')).toBeTruthy();
   });
 
-  it('closes financials when switching sections on 1280x540 desktop viewports', () => {
+  it('closes advanced when switching sections on 1280x540 desktop viewports', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 540 });
 
     const { getCtrl } = mountControl();
     act(() => {
-      getCtrl().patch({ financialsOpen: true, activeSection: 'details' });
+      getCtrl().patch({ advancedOpen: true, activeSection: 'details' });
     });
 
     fireEvent.click(screen.getByRole('button', { name: /more options/i }));
     expect(getCtrl().state.activeSection).toBe('params');
-    expect(getCtrl().state.financialsOpen).toBe(false);
+    expect(getCtrl().state.advancedOpen).toBe(false);
+  });
+
+  it('renders ADVANCED pills dynamically from /api/options, opens GenresModal on the clicked category, and sends instruments without pricing fields', async () => {
+    const { getCtrl } = mountControl();
+
+    expect(screen.queryByText('FINANCIALS')).toBeNull();
+    const advancedToggle = screen.getByRole('button', { name: /advanced/i });
+    expect(advancedToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('0/3')).toBeTruthy();
+
+    fireEvent.click(advancedToggle);
+    expect(advancedToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(document.querySelector('[data-guide="studio.advanced"]')).not.toBeNull();
+
+    const rhythmBtn = screen.getByRole('button', { name: /drums & bass/i });
+    const keysBtn = screen.getByRole('button', { name: /keys & synths/i });
+    const stringsBtn = screen.getByRole('button', { name: /guitar & orchestra/i });
+    expect(rhythmBtn.textContent).toContain('NONE');
+    expect(keysBtn.textContent).toContain('NONE');
+    expect(stringsBtn.textContent).toContain('NONE');
+
+    fireEvent.click(keysBtn);
+    expect(getCtrl().state.activeModal).toBe('tags');
+    expect(getCtrl().state.tagDimension).toBe('instruments');
+    expect(getCtrl().state.tagCategory).toBe('keys');
+
+    act(() => {
+      getCtrl().patch({ activeModal: null, activeInstruments: ['808 Bass', 'Piano'] });
+    });
+    expect(screen.getByText('2/3')).toBeTruthy();
+    expect(screen.getByText('0 TAGS')).toBeTruthy();
+    expect(rhythmBtn.className).toContain('configured');
+    expect(rhythmBtn.textContent).toContain('808 BASS');
+    expect(keysBtn.className).toContain('configured');
+    expect(keysBtn.textContent).toContain('PIANO');
+    expect(stringsBtn.className).not.toContain('configured');
+
+    await act(async () => {
+      await getCtrl().handleGenerate();
+      await Promise.resolve();
+    });
+
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(mocks.apiFetch.mock.calls[0][1].body as string);
+    expect(body.instruments).toEqual(['808 Bass', 'Piano']);
+    expect(body.tags).toEqual(['808 Bass', 'Piano']);
+    expect(body.stream_price).toBeUndefined();
+    expect(body.license_price).toBeUndefined();
+    expect(body.licenses).toBeUndefined();
+
+    expect(mocks.followGenerationBatch).toHaveBeenCalledTimes(1);
+    const placeholderSong = mocks.followGenerationBatch.mock.calls[0][0].batch.placeholders[0].song;
+    expect(placeholderSong.instruments).toEqual(['808 Bass', 'Piano']);
+    expect(placeholderSong.licenses).toBeNull();
+    expect(placeholderSong.stream_price).toBeNull();
+    expect(placeholderSong.license_price).toBeNull();
   });
 
   it('uses neutral structural syntax placeholder without neon cliché in Raw Lyrics modal', () => {
