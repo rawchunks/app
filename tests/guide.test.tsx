@@ -115,6 +115,54 @@ describe('guide controls and state', () => {
     expect(GUIDE_STEPS.W1.title).toBe(GUIDE_STEPS.K1.title);
     expect(GUIDE_STEPS.W1.description).toBe(GUIDE_STEPS.K1.description);
   });
+  it('renders cols-3 and pre-expands initialCategory in GenresModal and maps P7/W2/W4 without C4 financials', () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <GenresModal
+          isOpen
+          onClose={() => {}}
+          selected={[]}
+          onChange={() => {}}
+          isSegmented
+          initialCategory="keys"
+          categories={[
+            {
+              id: 'rhythm',
+              label: 'Drums & Bass',
+              desc: 'Kick, kit, and low-end anchor (select 1)',
+              tags: [{ id: '808 Bass', label: '808 Bass', desc: 'Sub-heavy 808' }],
+            },
+            {
+              id: 'keys',
+              label: 'Keys & Synths',
+              desc: 'Harmonic bed and synth leads (select 1)',
+              tags: [{ id: 'Piano', label: 'Piano', desc: 'Acoustic grand or upright piano' }],
+            },
+            {
+              id: 'strings',
+              label: 'Guitar & Orchestra',
+              desc: 'Guitars, bowed strings, and horns (select 1)',
+              tags: [{ id: 'Acoustic Guitar', label: 'Acoustic Guitar', desc: 'Strummed acoustic' }],
+            },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    expect(document.querySelector('.studio-tags-core-tabs.cols-3')).not.toBeNull();
+    expect(screen.getByRole('button', { name: /keys & synths/i }).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('button', { name: /drums & bass/i }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByRole('button', { name: 'PIANO' })).toBeTruthy();
+
+    expect(GUIDE_STEPS.C4).toBeUndefined();
+    expect(Object.values(GUIDE_STEPS).some((step) => step.target === 'studio.financials')).toBe(false);
+    expect(GUIDE_STEPS.P7.target).toBe('studio.advanced');
+    expect(GUIDE_FLOWS['studio-settings'].steps.map((step) => step.id)).toContain('P7');
+    expect(GUIDE_FLOWS['studio-release-details'].label).toBe('Artwork and collections');
+    expect(GUIDE_FLOWS['studio-release-details'].steps.map((step) => step.id)).not.toContain('C4');
+    expect(GUIDE_STEPS.W2.description.toLowerCase()).not.toContain('selling terms');
+    expect(GUIDE_STEPS.W4.description.toLowerCase()).toContain('selling terms');
+  });
   it('does not trigger GuideRegistry.notify on re-renders when the owner is inactive', () => {
     const notifySpy = vi.spyOn(GuideRegistry.prototype, 'notify');
     function IdleOwner() {

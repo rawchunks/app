@@ -132,8 +132,15 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
   P6: {
     id: 'P6',
     title: 'Style tags',
-    description: 'Search and choose tags for the genre, mood or instruments.',
+    description: 'Choose tags for the genre, production, mood or vocals.',
     target: 'studio.tags-editor',
+    owner: 'studio',
+  },
+  P7: {
+    id: 'P7',
+    title: 'Instrumental layers',
+    description: 'Open ADVANCED to pick specific drums, keys, synths, guitars or orchestral instruments.',
+    target: 'studio.advanced',
     owner: 'studio',
   },
   L1: {
@@ -220,13 +227,6 @@ export const STUDIO_STEPS: Record<string, GuideStep> = {
     target: 'studio.new-album',
     owner: 'studio',
   },
-  C4: {
-    id: 'C4',
-    title: 'Set selling terms',
-    description: 'STREAM sets the price per minute. LICENSE sets the remix price, and LICENSES sets the available quantity.',
-    target: 'studio.financials',
-    owner: 'studio',
-  },
   C5: {
     id: 'C5',
     title: 'View the cover',
@@ -256,7 +256,7 @@ export const STUDIO_FLOW_DEFS: Array<Omit<GuideFlow, 'steps'> & { stepIds: strin
     label: 'Music settings',
     version: 2,
     pages: ['studio'],
-    stepIds: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6'],
+    stepIds: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7'],
   },
   {
     id: 'studio-lyrics',
@@ -274,9 +274,9 @@ export const STUDIO_FLOW_DEFS: Array<Omit<GuideFlow, 'steps'> & { stepIds: strin
   },
   {
     id: 'studio-release-details',
-    label: 'Artwork and selling terms',
+    label: 'Artwork and collections',
     version: 2,
     pages: ['studio'],
-    stepIds: ['C1', 'C2', 'C3', 'C4', 'C5'],
+    stepIds: ['C1', 'C2', 'C3', 'C5'],
   },
 ];
