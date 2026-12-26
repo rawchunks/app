@@ -8,7 +8,7 @@ import { Transaction } from "viem/tempo";
 
 const mock = vi.hoisted(() => ({ selected: "eip155:8453", button: vi.fn(), autoConnect: vi.fn(), chains: [] as any[],
   inAppWallet: vi.fn((options?: any) => ({ id: "inApp", options })), createWallet: vi.fn((id: string) => ({ id })),
-  account: null as any, consent: { hasConsented: true, isLoading: false }, disconnect: vi.fn(), disclaimerProps: null as any,
+  account: null as any, wallet: null as any, consent: { hasConsented: true, isLoading: false }, disconnect: vi.fn(), disclaimerProps: null as any,
   rpc: { getChainId: vi.fn(), getCode: vi.fn(), readContract: vi.fn(), waitForTransactionReceipt: vi.fn(), sendRawTransaction: vi.fn() },
   transport: vi.fn(), read: vi.fn(), allowance: vi.fn(), send: vi.fn() }));
 vi.mock("viem", async original => {
@@ -19,7 +19,7 @@ vi.mock("viem", async original => {
 vi.mock("thirdweb", async original => ({ ...await original<typeof import("thirdweb")>(), readContract: mock.read, sendAndConfirmTransaction: mock.send }));
 vi.mock("thirdweb/extensions/erc20", async original => ({ ...await original<typeof import("thirdweb/extensions/erc20")>(), allowance: mock.allowance }));
 vi.mock("thirdweb/react", () => ({ ConnectButton: (props: any) => { mock.button(props); return null; }, useActiveAccount: () => mock.account,
-  useActiveWallet: () => null, useActiveWalletConnectionStatus: () => "disconnected", useConnectModal: () => ({ connect: mock.button, isConnecting: false }), useAutoConnect: mock.autoConnect }));
+  useActiveWallet: () => mock.wallet, useActiveWalletConnectionStatus: () => "disconnected", useConnectModal: () => ({ connect: mock.button, isConnecting: false }), useAutoConnect: mock.autoConnect }));
 vi.mock("thirdweb/wallets", () => ({ inAppWallet: (options?: any) => mock.inAppWallet(options), createWallet: (id: string) => mock.createWallet(id) }));
 vi.mock("@/contexts/network", () => ({
   useChain: () => ({
@@ -38,6 +38,7 @@ vi.mock("@/hooks/use-address", () => ({ useSelectedUserAddress: () => ({ userAdd
 vi.mock("@/hooks/use-profile", () => ({ useProfile: () => ({}) }));
 vi.mock("@/hooks/use-disclaimer", () => ({ useDisclaimerConsent: () => mock.consent }));
 vi.mock("@/components/auth/terms", () => ({ DisclaimerBody: (props: any) => { mock.disclaimerProps = props; return <button type="button" onClick={props.onCancel}>Cancel terms</button>; } }));
+vi.mock("@/components/auth/send", () => ({ SendPanel: (props: any) => <div data-testid="send-panel"><button type="button" onClick={props.onBack}>Back to account</button></div> }));
 vi.mock("@/components/creator/modal", () => ({ ProfileModal: () => null, subscribeProfileModal: () => () => {} }));
 vi.mock("@/components/creator/card", () => ({ CreatorCard: () => null }));
 vi.mock("@/components/guide/tour", () => ({ useGuide: () => ({ activePage: "studio", startFlow: vi.fn() }) }));
@@ -66,6 +67,7 @@ function approvalInput() {
 beforeEach(() => {
   vi.clearAllMocks();
   mock.account = null;
+  mock.wallet = null;
   mock.consent = { hasConsented: true, isLoading: false };
   mock.disclaimerProps = null;
   mock.button.mockResolvedValue(undefined);
@@ -444,4 +446,49 @@ test.each(["new", "existing", "operation failure", "missing event", "wrong event
   expect(broadcast.calls[0].to.toLowerCase()).toBe("0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789");
   expect(input.admin.signTransaction).not.toHaveBeenCalled();
   expect(input.admin.signMessage).toHaveBeenCalledOnce();
+});
+
+test("AccountChip exposes inline Send beside Copy only for embedded wallets on Base and Solana and transitions inside the same modal", () => {
+  mock.chains = [
+    { network: "eip155:8453", namespace: "eip155", name: "Base", isTestnet: false, rpcUrl: "https://rpc.test/8453", explorer: "https://basescan.org", assetAddress: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", asset: "USDC", decimals: 6, schemes: ["upto"] },
+    { network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", namespace: "solana", name: "Solana", isTestnet: false, rpcUrl: "https://rpc.test/sol", explorer: "https://solscan.io", assetAddress: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", asset: "USDC", decimals: 6, schemes: ["upto"] },
+    { network: "eip155:42431", namespace: "eip155", name: "Tempo Moderato", isTestnet: true, rpcUrl: "https://rpc.test/42431", explorer: "https://explore.tempo.xyz", assetAddress: ousd, asset: "oUSD", decimals: 6, schemes: ["upto"] },
+  ];
+  setChainRegistry(mock.chains);
+  mock.account = { address: smartAddress };
+  mock.wallet = { id: "inApp", disconnect: vi.fn() };
+  mock.selected = "eip155:8453";
+
+  const view = render(<AccountChip />);
+  fireEvent.click(screen.getByRole("button", { name: /Account /i }));
+  expect(screen.getByText("ACCOUNT")).toBeDefined();
+  const sendButton = screen.getByRole("button", { name: "Send" });
+  expect(sendButton).toBeDefined();
+
+  // Transitions in-place inside the same modal
+  fireEvent.click(sendButton);
+  expect(screen.getByText("SEND")).toBeDefined();
+  expect(screen.getByTestId("send-panel")).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "Back to account" }));
+  expect(screen.getByText("ACCOUNT")).toBeDefined();
+
+  // Also available on Solana Mainnet / Devnet for embedded wallets
+  mock.selected = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+  view.rerender(<AccountChip />);
+  expect(screen.getByRole("button", { name: "Send" })).toBeDefined();
+
+  // Omitted on Tempo Moderato
+  mock.selected = "eip155:42431";
+  view.rerender(<AccountChip />);
+  expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+
+  // Omitted for external wallets even on Base
+  mock.selected = "eip155:8453";
+  mock.wallet = { id: "io.metamask", disconnect: vi.fn() };
+  view.rerender(<AccountChip />);
+  expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+
+  mock.wallet = { id: "app.phantom", disconnect: vi.fn() };
+  view.rerender(<AccountChip />);
+  expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
 });

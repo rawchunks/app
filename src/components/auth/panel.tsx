@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  ArrowRight,
   BookOpen,
   Check,
   Copy,
@@ -29,6 +30,7 @@ export interface AccountPanelProps {
   copied: boolean;
   hasConsented: boolean;
   onCopy: () => void;
+  onSend?: () => void;
   onEditProfile: () => void;
   onOpenTerms: () => void;
   onClose: () => void;
@@ -47,6 +49,7 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
   copied,
   hasConsented,
   onCopy,
+  onSend,
   onEditProfile,
   onOpenTerms,
   onClose,
@@ -81,6 +84,23 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
         <div className="account-wallet-controls">
           <span className="menu-address">{shortAddress}</span>
           <div className="menu-actions">
+            {onSend ? (
+              <Tooltip
+                title="SEND"
+                description="Send tokens from your wallet"
+                position="top"
+              >
+                <button
+                  type="button"
+                  onClick={onSend}
+                  aria-label="Send"
+                  className="account-send-btn"
+                >
+                  <span className="account-send-label">SEND</span>
+                  <ArrowRight className="icon account-send-arrow" aria-hidden="true" />
+                </button>
+              </Tooltip>
+            ) : null}
             <Tooltip
               title={copied ? 'COPIED' : 'COPY ADDRESS'}
               description="Copy wallet address to clipboard"

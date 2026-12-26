@@ -20,6 +20,7 @@ import { useDisclaimerConsent } from '@/hooks/use-disclaimer';
 import { useProfile } from '@/hooks/use-profile';
 import { thirdwebClient } from '@/lib/chain/client';
 import {
+  classifyNetwork,
   evmChainId,
   getChainObject,
   getExplorerUrl,
@@ -33,6 +34,7 @@ import { announceInstalledSolanaWallets, createSolanaBrowserWallet } from '@/lib
 import { thirdwebTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import { AccountPanel } from './panel';
+import { SendPanel } from './send';
 import { DisclaimerBody } from './terms';
 
 const IN_APP_AUTH_OPTIONS = [
@@ -105,7 +107,7 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
 
   const [copied, setCopied] = useState(false);
   const [userOpen, setUserOpen] = useState(false);
-  const [view, setView] = useState<'status' | 'terms'>('status');
+  const [view, setView] = useState<'status' | 'terms' | 'send'>('status');
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [profileModalAddress, setProfileModalAddress] = useState<string | null | undefined>(undefined);
 
@@ -349,7 +351,26 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
   };
 
   const chipDescription = shortAddress;
-  const sheetTitle = showTerms ? 'GENERATION TERMS' : 'ACCOUNT';
+  const isEmbeddedWallet = Boolean(
+    wallet && (wallet.id === 'inApp' || wallet.id === 'embedded'),
+  );
+  const canSend = Boolean(
+    isEmbeddedWallet &&
+      account &&
+      displayAddress &&
+      paymentNetwork &&
+      classifyNetwork(paymentNetwork).family !== 'tempo',
+  );
+  useEffect(() => {
+    if (view === 'send' && !canSend) {
+      setView('status');
+    }
+  }, [view, canSend]);
+  const sheetTitle = showTerms
+    ? 'GENERATION TERMS'
+    : view === 'send' && canSend
+      ? 'SEND'
+      : 'ACCOUNT';
 
   return (
     <>
@@ -413,6 +434,8 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
               }
             />
           </div>
+        ) : view === 'send' && canSend ? (
+          <SendPanel onBack={() => setView('status')} onDone={close} />
         ) : (
           <AccountPanel
             displayAddress={displayAddress}
@@ -426,6 +449,7 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
             copied={copied}
             hasConsented={hasConsented}
             onCopy={() => void handleCopy()}
+            onSend={canSend ? () => setView('send') : undefined}
             onEditProfile={() => {
               close();
               setProfileModalAddress(displayAddress);
