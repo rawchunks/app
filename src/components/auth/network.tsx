@@ -11,7 +11,7 @@ import {
 import { useChain } from '@/contexts/network';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { useMultiChainBalance } from '@/hooks/use-multichain';
-import { networkLogo } from '@/lib/chain/registry';
+import { networkLogo, type AppChain } from '@/lib/chain/registry';
 import { cn } from '@/lib/utils';
 
 export interface NetworkGlyphProps {
@@ -43,14 +43,17 @@ export const NetworkGlyph: React.FC<NetworkGlyphProps> = ({
 export interface NetworkSelectorProps {
   className?: string;
   guide?: boolean;
+  networks?: AppChain[];
 }
 
 export const NetworkSelector: React.FC<NetworkSelectorProps> = ({
   className,
   guide = true,
+  networks,
 }) => {
   const { evmAddress, svmAddress } = useSelectedUserAddress();
   const { selectedNetwork, setSelectedNetwork, chains, getChainByNetworkId, error, retry } = useChain();
+  const available = networks ?? chains;
   const { data: balances } = useMultiChainBalance({ evmAddress, svmAddress });
 
   const [open, setOpen] = useState(false);
@@ -70,7 +73,7 @@ export const NetworkSelector: React.FC<NetworkSelectorProps> = ({
 
   const current = selectedNetwork ? getChainByNetworkId(selectedNetwork) : undefined;
 
-  if (!selectedNetwork || chains.length === 0) {
+  if (!selectedNetwork || available.length === 0) {
     if (error) {
       return (
         <button
@@ -113,7 +116,7 @@ export const NetworkSelector: React.FC<NetworkSelectorProps> = ({
         align="end"
         sheetTitle="PAYMENT NETWORK"
       >
-        {chains.map((network) => {
+        {available.map((network) => {
           const balance = balances?.find((b) => b.network === network.network);
           return (
             <SelectItem key={network.network} value={network.network}>

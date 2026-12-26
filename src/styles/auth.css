@@ -93,6 +93,8 @@
 
   .menu-icon-btn {
     padding: 4px;
+    min-width: 26px;
+    min-height: 26px;
     border-radius: 3px;
     color: var(--text-dim);
     background: color-mix(in srgb, var(--text) 5%, transparent);
@@ -101,12 +103,51 @@
     justify-content: center;
     cursor: pointer;
     border: none;
+    box-sizing: border-box;
     transition: all 0.15s ease;
   }
 
   .menu-icon-btn:hover {
     color: var(--primary);
     background: color-mix(in srgb, var(--primary) 15%, transparent);
+  }
+
+  .account-send-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    min-height: 26px;
+    padding: 0 8px;
+    border-radius: 3px;
+    border: 1px solid color-mix(in srgb, var(--primary) 42%, var(--border-bright));
+    background: color-mix(in srgb, var(--primary) 8%, var(--surface-alt));
+    color: var(--primary);
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+    box-sizing: border-box;
+    transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  }
+
+  .account-send-btn:hover {
+    color: var(--text);
+    border-color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 18%, transparent);
+  }
+
+  .account-send-btn:focus-visible,
+  .menu-icon-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  .account-send-arrow {
+    display: none;
   }
 
   .menu-note {
@@ -2673,7 +2714,8 @@
     border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
   }
 
-  .royalty-max-btn {
+  .royalty-max-btn,
+  .send-max-btn {
     flex: 0 0 auto;
     min-width: 56px;
     height: var(--touch-target);
@@ -2682,6 +2724,104 @@
 
   .royalty-max-btn {
     height: 36px;
+  }
+
+  .send-panel .cyber-input-field {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 38px;
+    height: 38px;
+    padding: 6px 10px;
+  }
+
+  .send-panel .cyber-input-field[aria-invalid="true"] {
+    border-color: var(--error);
+  }
+
+  .send-max-btn {
+    height: 38px;
+  }
+
+  .send-max-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .send-static-chain {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text);
+    font-weight: 700;
+    min-width: 0;
+  }
+
+  .send-balance-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .send-asset-pills {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .send-asset-pills .session-pill-btn {
+    flex: none;
+    min-width: 0;
+  }
+
+  .send-receipt {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 18px 14px;
+    background: var(--surface-raised);
+    border: 1px solid color-mix(in srgb, var(--primary) 35%, transparent);
+    border-radius: 3px;
+    text-align: center;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .send-receipt-icon {
+    color: var(--primary);
+    flex-shrink: 0;
+  }
+
+  .send-receipt-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .send-receipt-amount {
+    font-family: var(--font-mono);
+    font-size: var(--font-lg);
+    font-weight: 800;
+    color: var(--primary);
+    overflow-wrap: anywhere;
+  }
+
+  .send-receipt-meta {
+    font-family: var(--font-mono);
+    font-size: var(--font-xs);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+  }
+
+  .send-receipt-link {
+    gap: 5px;
+    text-decoration: none;
+    color: var(--primary);
+    border-color: color-mix(in srgb, var(--primary) 40%, var(--border-bright));
   }
 
   .royalty-history-list {
@@ -3088,15 +3228,45 @@
       min-width: 32px;
     }
 
-    .session-pills-row:not(.card-pack-grid) {
+    .session-pills-row:not(.card-pack-grid):not(.send-asset-pills) {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 4px;
     }
 
+    .send-asset-pills {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+    }
+
+    .account-send-btn {
+      padding: 4px;
+      min-width: 26px;
+      min-height: 26px;
+    }
+
+    .account-send-label {
+      display: none;
+    }
+
+    .account-send-arrow {
+      display: inline-block;
+    }
+
     .session-pill-btn {
       min-width: 0;
       padding: 5px 4px;
+    }
+
+    .send-panel .cyber-input-field,
+    .send-max-btn {
+      min-height: 34px;
+      height: 34px;
+    }
+
+    .send-max-btn {
+      min-width: 52px;
+      padding: 0 10px;
     }
 
     .card-input {
@@ -3139,6 +3309,42 @@
     .session-trigger-btn {
       padding: 0 6px;
       font-size: var(--font-xs);
+    }
+  }
+
+  @media (max-height: 540px) {
+    .send-panel {
+      gap: 6px;
+    }
+
+    .send-panel .session-section {
+      gap: 3px;
+    }
+
+    .send-panel .session-pill-btn {
+      padding: 4px 6px;
+    }
+
+    .send-panel .cyber-input-field,
+    .send-max-btn {
+      min-height: 30px;
+      height: 30px;
+      padding-top: 3px;
+      padding-bottom: 3px;
+    }
+
+    .send-panel .session-balance-strip {
+      padding: 5px 10px;
+    }
+
+    .send-panel .alert {
+      padding: 5px 8px;
+      font-size: var(--font-xs);
+    }
+
+    .send-receipt {
+      padding: 12px 10px;
+      gap: 6px;
     }
   }
 }
