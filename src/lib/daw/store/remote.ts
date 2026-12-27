@@ -606,7 +606,24 @@ export function createRemoteSlice(
           const backendTakeCandidates = takeCandidates.filter((t) => !t.id.startsWith('paste-'));
           const localPasteTakes = takeCandidates.filter((t) => t.id.startsWith('paste-'));
           const layerNames = [
-            ...laneTracksToMerge.map((track) => track.layerName || track.name.toLowerCase().replace(/\s+/g, '_')),
+            ...laneTracksToMerge.map((track) => {
+              const raw = (track.stemType || track.layerName || track.name || 'other').trim().toLowerCase();
+              let out = '';
+              let prevSpace = false;
+              for (let i = 0; i < raw.length; i += 1) {
+                const c = raw.charCodeAt(i);
+                if (c === 32 || c === 9 || c === 10 || c === 13) {
+                  if (!prevSpace && out.length > 0) {
+                    out += '_';
+                    prevSpace = true;
+                  }
+                } else {
+                  out += raw[i];
+                  prevSpace = false;
+                }
+              }
+              return out || 'other';
+            }),
             ...localPasteTakes.map(() => 'sample'),
           ];
           const compositionPayload = {

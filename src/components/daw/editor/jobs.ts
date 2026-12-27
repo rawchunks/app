@@ -16,7 +16,8 @@ import { editingClient } from '@/lib/daw/client';
 import { dawEngine } from '@/lib/daw/engine';
 import { isSeparableExtract, resolveEditCredits } from '@/lib/daw/pricing';
 import { secondsPerBar } from '@/lib/daw/snap';
-import { useDawStore, isMasterLocallyModified } from '@/lib/daw/store';
+import { useStore } from '@/lib/store';
+import { useDawStore, syncStoreToLoro, isMasterLocallyModified } from '@/lib/daw/store';
 import {
   clips as buildTakeClips,
   interval,
@@ -248,7 +249,7 @@ export function buildVoiceSwapPayload(
       : {
           ...(voiceParams.vibratoRate > 0 ? { vibratoRate: voiceParams.vibratoRate } : {}),
           ...(voiceParams.vibratoDepth > 0 ? { vibratoDepth: voiceParams.vibratoDepth } : {}),
-          ...(voiceParams.fryCorrection > 0 ? { fryCorrection: voiceParams.fryCorrection } : {}),
+          fryCorrection: voiceParams.fryCorrection,
         }),
   };
 }
@@ -671,13 +672,14 @@ export function mountBatchTakesIntoLanes(
   returnedTakes: readonly Take[],
   targetTrackId: string,
   duration: number,
-  options?: { allowSingle?: boolean },
+  options?: { allowSingle?: boolean; preserveOriginalActive?: boolean },
 ): TakeLane[] {
   if (returnedTakes.length === 0 || (!options?.allowSingle && returnedTakes.length <= 1)) return [];
   const state = useDawStore.getState();
   const target = state.tracks.find((t) => t.id === targetTrackId);
   if (!target) return [];
 
+  const preserveOriginalActive = Boolean(options?.preserveOriginalActive);
   const existingLanes = target.takeLanes ?? [];
   const nextLanes: TakeLane[] = [...existingLanes];
   const safeDur = Math.max(1, duration || state.duration || 60);
@@ -705,11 +707,15 @@ export function mountBatchTakesIntoLanes(
             },
           ];
     const origCompRanges: Array<{ start: number; end: number }> = [];
-    if (primaryRange.start > 0.01) {
-      origCompRanges.push({ start: 0, end: primaryRange.start });
-    }
-    if (primaryRange.end < safeDur - 0.01) {
-      origCompRanges.push({ start: primaryRange.end, end: safeDur });
+    if (preserveOriginalActive) {
+      origCompRanges.push({ start: 0, end: safeDur });
+    } else {
+      if (primaryRange.start > 0.01) {
+        origCompRanges.push({ start: 0, end: primaryRange.start });
+      }
+      if (primaryRange.end < safeDur - 0.01) {
+        origCompRanges.push({ start: primaryRange.end, end: safeDur });
+      }
     }
     nextLanes.push({
       id: origLaneId,
@@ -738,17 +744,34 @@ export function mountBatchTakesIntoLanes(
       id: laneId,
       name: `Take ${takeNum}`,
       clipIds: takeClips.map((c) => c.id),
-      compRanges: idx === 0 ? [{ start: range.start, end: range.end }] : [],
+      compRanges: !preserveOriginalActive && idx === 0 ? [{ start: range.start, end: range.end }] : [],
       sourceUrl: tk.url,
       sourceClips: takeClips.map(({ buffer: _buf, ...rest }) => rest),
     });
   });
+
+  if (preserveOriginalActive) {
+    useDawStore.getState().pushHistory();
+    useDawStore.setState((s) => ({
+      tracks: s.tracks.map((t) =>
+        t.id === targetTrackId
+          ? {
+              ...t,
+              takeLanes: nextLanes,
+            }
+          : t,
+      ),
+    }));
+    syncStoreToLoro('local:take-lanes', true);
+    return nextLanes;
+  }
 
   const nonLaneBase = nextLanes.some((l) => l.id === `orig-${target.id}`)
     ? []
     : target.clips.filter((c) => !c.takeLaneId);
   const { clips: compClips, lanes: finalLanes } = buildCompClipsFromLanes(nextLanes, nonLaneBase, 0.015);
 
+  useDawStore.getState().pushHistory();
   useDawStore.setState((s) => ({
     tracks: s.tracks.map((t) =>
       t.id === targetTrackId
@@ -761,6 +784,7 @@ export function mountBatchTakesIntoLanes(
         : t,
     ),
   }));
+  syncStoreToLoro('local:take-lanes', true);
 
   return finalLanes;
 }
@@ -1162,7 +1186,14 @@ export function useLyrics({ song, readAddress, effectiveAddress, addressRef, sco
       ) {
         return;
       }
-      const addr = addressRef?.current || effectiveAddress || readAddress;
+      const liveStoreState = useStore.getState();
+      const addr =
+        addressRef?.current ||
+        effectiveAddress ||
+        readAddress ||
+        liveStoreState.userAddress ||
+        liveStoreState.evmAddress ||
+        liveStoreState.svmAddress;
       if (!addr) return;
       stopLyricsPoll();
       const seq = ++lyricsReqSeqRef.current;
@@ -1239,7 +1270,14 @@ export function useLyrics({ song, readAddress, effectiveAddress, addressRef, sco
         ) {
           return;
         }
-        const addr = addressRef?.current || effectiveAddress || readAddress;
+        const liveStoreState = useStore.getState();
+        const addr =
+          addressRef?.current ||
+          effectiveAddress ||
+          readAddress ||
+          liveStoreState.userAddress ||
+          liveStoreState.evmAddress ||
+          liveStoreState.svmAddress;
         if (!addr) return;
         stopLyricsPoll();
         const seq = ++lyricsReqSeqRef.current;
@@ -1435,6 +1473,9 @@ export function useJobs({
         const dur = useDawStore.getState().duration;
         if (isFullSongTake(primaryTake)) {
           useDawStore.getState().setSelectedTrackId('master');
+          if (returnedTakes.length > 1) {
+            mountBatchTakesIntoLanes(returnedTakes, 'master', dur, { preserveOriginalActive: true });
+          }
           if (spacePreset) {
             const st = useDawStore.getState();
             const targetId = resolveVoiceTargetTrackId(st.tracks, 'master');
@@ -1451,11 +1492,49 @@ export function useJobs({
           const layerStemType = layerTrackName(primaryTake);
           const laneTrack = useDawStore.getState().tracks.find((t) => t.stemType === layerStemType);
           const targetLaneId = laneTrack?.id ?? 'master';
+          if (returnedTakes.length > 1) {
+            mountBatchTakesIntoLanes(returnedTakes, targetLaneId, dur, { preserveOriginalActive: true });
+          }
           useDawStore.getState().setSelectedTrackId(targetLaneId);
           useDawStore.getState().setSelection(interval(primaryTake, dur));
           toast.success(`Layer ready${extraSuffix}`);
         } else {
-          useDawStore.getState().setSelectedTrackId('master');
+          const currentState = useDawStore.getState();
+          const resolvedTargetId = source(primaryTake, currentState.tracks) || 'master';
+          const targetTrack = currentState.tracks.find((t) => t.id === resolvedTargetId);
+          if (targetTrack) {
+            const mountedLanes = mountBatchTakesIntoLanes(returnedTakes, targetTrack.id, dur, {
+              allowSingle: true,
+              preserveOriginalActive: true,
+            });
+            const laneMap = new Map(mountedLanes.map((l) => [l.id, l]));
+            for (const tk of returnedTakes) {
+              const lane = laneMap.get(`take-lane-${tk.id}`);
+              const preloadClips = lane?.sourceClips ?? [];
+              for (const clip of preloadClips) {
+                if (clip.url) {
+                  void dawEngine
+                    .loadClip(targetTrack.id, clip.id, clip.url, clip.startTime, clip.offset || 0, clip.duration)
+                    .catch((loadErr) => {
+                      console.warn('[jobs] Failed to preload repainted take clip:', loadErr);
+                    });
+                }
+              }
+            }
+            useDawStore.getState().setSelectedTrackId(targetTrack.id);
+          } else {
+            const isAlreadyMounted = currentState.tracks.some(
+              (t) => t.id === primaryTake.id && t.activeTakeId === primaryTake.id,
+            );
+            if (!isAlreadyMounted) {
+              await currentState.toggleTake(primaryTake.id);
+            }
+            mountBatchTakesIntoLanes(returnedTakes, primaryTake.id, dur, {
+              allowSingle: true,
+              preserveOriginalActive: true,
+            });
+            useDawStore.getState().setSelectedTrackId(primaryTake.id);
+          }
           useDawStore.getState().setSelection(interval(primaryTake, dur));
           toast.success(returnedTakes.length > 1 ? `${returnedTakes.length} takes ready` : 'Section ready');
         }

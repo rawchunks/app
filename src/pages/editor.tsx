@@ -762,9 +762,9 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
         onToggleLoop={commands.handleToggleLoop}
         onUndo={commands.handleUndo}
         onRedo={commands.handleRedo}
-        onRevertAll={() => void handleRevertAll()}
-        onOpenBranches={() => setBranchModalTab('versions')}
-        onOpenLive={() => setBranchModalTab('live')}
+        onRevertAll={userAddress ? () => void handleRevertAll() : undefined}
+        onOpenBranches={userAddress ? () => setBranchModalTab('versions') : undefined}
+        onOpenLive={userAddress ? () => setBranchModalTab('live') : undefined}
         onOpenExport={() => setIsExportModalOpen(true)}
         onOpenShortcuts={() => setIsShortcutsOpen(true)}
         onOpenPalette={() => setIsPaletteOpen(true)}
@@ -779,10 +779,10 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
             onSelectTrack={commands.handleSelectTrack}
             onAddTrack={commands.handleAddTrack}
             onOpenTool={handleOpenTool}
-            onIsolateStems={() => void handleIsolateStems()}
+            onIsolateStems={userAddress ? () => void handleIsolateStems() : undefined}
             isSeparating={isSeparating}
             onEditSection={commands.handleEditSection}
-            onCaptureVoice={() => void handleCaptureSelectionVoice()}
+            onCaptureVoice={userAddress ? () => void handleCaptureSelectionVoice() : undefined}
             languages={options.data?.generation?.languages}
             onExtractLyrics={handleExtractLyrics}
             onAlignLyrics={handleAlignLyrics}
@@ -795,7 +795,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
             onOpenCheckModal={check.checkState.isEnabled ? () => check.setIsCheckModalOpen(true) : undefined}
             checkRisk={check.checkState.check?.status === 'ready' ? check.checkState.check.risk : null}
             isCheckingOriginality={check.checkState.isChecking || check.isRenderingCheckAudio}
-            onOpenCommitModal={() => setIsCommitModalOpen(true)}
+            onOpenCommitModal={userAddress ? () => setIsCommitModalOpen(true) : undefined}
           />
         </section>
 
@@ -836,7 +836,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
               }}
               selectedTrackId={selectedTrackId}
               onSelectTrack={commands.handleSelectTrack}
-              onCaptureVoice={handleCaptureSamplerVoice}
+              onCaptureVoice={userAddress ? handleCaptureSamplerVoice : undefined}
               onMobileFocus={() => setMobileFocus('toolbox')}
             />
           </div>
@@ -884,7 +884,7 @@ export const Editor: React.FC<Props> = ({ song, onBack, className = '' }) => {
               stemType={stemType}
               onStemTypeChange={setStemType}
               voices={voices}
-              onOpenVoiceModal={() => setVoiceCreate({ capture: null })}
+              onOpenVoiceModal={userAddress ? () => setVoiceCreate({ capture: null }) : undefined}
               onOpenStage={handleOpenStage}
               onPrepareEdit={handlePrepareEdit}
               onExecute={() => void handleApplyEdit()}

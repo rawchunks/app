@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { dawEngine } from '../../src/lib/daw/engine';
+import { useDawStore } from '../../src/lib/daw/store';
 import {
   clips,
   isBase,
@@ -340,5 +344,200 @@ describe('editor versions', () => {
     expect(healed.clips[0].id).toBe('clip-master');
     expect(healed.clips[0].url).toBe('master.wav');
     expect(healed.clips[0].duration).toBe(30);
+  });
+});
+
+describe('master remix preferredTakeId selection & unconditional lyrics handlers', () => {
+  afterEach(() => {
+    useDawStore.getState().resetDaw();
+    vi.restoreAllMocks();
+  });
+
+  it('honors preferredTakeId inside masterRemixTakes even when masterRemixTakes.length > 1', () => {
+    vi.spyOn(dawEngine, 'loadClip').mockResolvedValue();
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'disposeTrack').mockImplementation(() => {});
+
+    const rmx1 = makeTake({
+      id: 'rmx-take-1',
+      take_number: 1,
+      stem_id: null,
+      task: 'remix',
+      url: 'https://example.test/rmx1.wav',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+    const rmx2 = makeTake({
+      id: 'rmx-take-2',
+      take_number: 2,
+      stem_id: null,
+      task: 'remix',
+      url: 'https://example.test/rmx2.wav',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+
+    useDawStore.setState({
+      songId: 'song-rmx',
+      songTitle: 'Night Drive',
+      duration: 30,
+      originalMasterUrl: 'https://example.test/master.wav',
+      takes: [rmx1, rmx2],
+      tracks: [
+        makeTrack({
+          id: 'master',
+          originalUrl: 'https://example.test/master.wav',
+          activeVersionTakeId: 'MST',
+          clips: [makeClip({ id: 'clip-master', url: 'https://example.test/master.wav' })],
+        }),
+      ],
+    });
+
+    useDawStore.getState().syncLayerTracks(rmx2.id);
+    const masterAfter2 = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(masterAfter2.activeVersionTakeId).toBe(rmx2.id);
+    expect(masterAfter2.clips[0].url).toBe(rmx2.url);
+
+    useDawStore.getState().syncLayerTracks(rmx1.id);
+    const masterAfter1 = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(masterAfter1.activeVersionTakeId).toBe(rmx1.id);
+    expect(masterAfter1.clips[0].url).toBe(rmx1.url);
+  });
+
+  it('auto-selects newest full-song remix when preferredTakeId is omitted and activeVersionTakeId is unset or deleted, while honoring explicit MST pin and complete-only sets', () => {
+    vi.spyOn(dawEngine, 'loadClip').mockResolvedValue();
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'disposeTrack').mockImplementation(() => {});
+
+    const rmx1 = makeTake({
+      id: 'rmx-take-1',
+      take_number: 1,
+      stem_id: null,
+      task: 'remix',
+      url: 'https://example.test/rmx1.wav',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+    const rmx2 = makeTake({
+      id: 'rmx-take-2',
+      take_number: 2,
+      stem_id: null,
+      task: 'remix',
+      url: 'https://example.test/rmx2.wav',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+    const complete3 = makeTake({
+      id: 'complete-take-3',
+      take_number: 3,
+      stem_id: null,
+      task: 'complete',
+      url: 'https://example.test/complete3.wav',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+
+    // (a) 2+ remixes with omitted preferredTakeId and unset activeVersionTakeId selects the newest remix (highest take_number)
+    useDawStore.setState({
+      songId: 'song-rmx-auto',
+      songTitle: 'Night Drive',
+      duration: 30,
+      originalMasterUrl: 'https://example.test/master.wav',
+      takes: [rmx2, rmx1, complete3],
+      tracks: [
+        makeTrack({
+          id: 'master',
+          originalUrl: 'https://example.test/master.wav',
+          activeVersionTakeId: undefined,
+          clips: [makeClip({ id: 'clip-master', url: 'https://example.test/master.wav' })],
+        }),
+      ],
+    });
+    useDawStore.getState().syncLayerTracks();
+    const masterAuto = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(masterAuto.activeVersionTakeId).toBe(rmx2.id);
+    expect(masterAuto.clips[0].url).toBe(rmx2.url);
+
+    // (b) Explicit 'MST' pin stays 'MST' when preferredTakeId is omitted
+    useDawStore.setState((s) => ({
+      tracks: s.tracks.map((t) =>
+        t.id === 'master'
+          ? {
+              ...t,
+              activeVersionTakeId: 'MST',
+              clips: [makeClip({ id: 'clip-master', url: 'https://example.test/master.wav' })],
+            }
+          : t,
+      ),
+    }));
+    useDawStore.getState().syncLayerTracks();
+    const masterPinned = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(masterPinned.activeVersionTakeId).toBe('MST');
+    expect(masterPinned.clips[0].url).toBe('https://example.test/master.wav');
+
+    // (c) Deleting the currently active remix falls back to the remaining newest remix
+    const rmx3 = makeTake({
+      id: 'rmx-take-3',
+      take_number: 4,
+      stem_id: null,
+      task: 'remix',
+      url: 'https://example.test/rmx3.wav',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+    useDawStore.setState({
+      takes: [rmx1, rmx2, rmx3],
+      tracks: [
+        makeTrack({
+          id: 'master',
+          originalUrl: 'https://example.test/master.wav',
+          activeVersionTakeId: rmx3.id,
+          clips: [makeClip({ id: 'clip-master', url: rmx3.url })],
+        }),
+      ],
+    });
+    useDawStore.getState().setTakes([rmx1, rmx2]);
+    const masterAfterDelete = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(masterAfterDelete.activeVersionTakeId).toBe(rmx2.id);
+    expect(masterAfterDelete.clips[0].url).toBe(rmx2.url);
+
+    // (d) Full-song complete-only takes without any remix stay 'MST'
+    const complete1 = makeTake({
+      id: 'complete-take-1',
+      take_number: 1,
+      stem_id: null,
+      task: 'complete',
+      url: 'https://example.test/complete1.wav',
+      is_active: false,
+      provenance: { target: 'master' },
+    });
+    useDawStore.setState({
+      takes: [complete1, complete3],
+      tracks: [
+        makeTrack({
+          id: 'master',
+          originalUrl: 'https://example.test/master.wav',
+          activeVersionTakeId: undefined,
+          clips: [makeClip({ id: 'clip-master', url: 'https://example.test/master.wav' })],
+        }),
+      ],
+    });
+    useDawStore.getState().syncLayerTracks();
+    const masterCompleteOnly = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(masterCompleteOnly.activeVersionTakeId).toBe('MST');
+    expect(masterCompleteOnly.clips[0].url).toBe('https://example.test/master.wav');
+  });
+
+  it('passes handleExtractLyrics and handleAlignLyrics unconditionally in editor.tsx', () => {
+    const editorSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/pages/editor.tsx'),
+      'utf8',
+    );
+    expect(editorSrc).not.toContain('userAddress ? handleExtractLyrics : undefined');
+    expect(editorSrc).not.toContain('userAddress ? handleAlignLyrics : undefined');
+    expect(editorSrc.match(/onExtractLyrics=\{handleExtractLyrics\}/g)?.length).toBe(2);
+    expect(editorSrc.match(/onAlignLyrics=\{handleAlignLyrics\}/g)?.length).toBe(2);
   });
 });

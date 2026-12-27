@@ -95,6 +95,35 @@ function aliasAudioResourceCaches(fromUrl: string, toUrl: string): void {
   }
 }
 
+function normalizeStemKey(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  let out = '';
+  let prevSpace = false;
+  for (let i = 0; i < lower.length; i += 1) {
+    const c = lower.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      if (!prevSpace && out.length > 0) {
+        out += '_';
+        prevSpace = true;
+      }
+    } else {
+      out += lower[i];
+      prevSpace = false;
+    }
+  }
+  return out;
+}
+
+function resolveTrackStemKey(track: Pick<DAWTrack, 'stemType' | 'layerName' | 'name'>): string {
+  if (typeof track.stemType === 'string' && track.stemType.trim()) {
+    return normalizeStemKey(track.stemType);
+  }
+  if (typeof track.layerName === 'string' && track.layerName.trim()) {
+    return normalizeStemKey(track.layerName);
+  }
+  return normalizeStemKey(track.name || 'stem');
+}
+
 export type TakesSlice = Pick<
   DAWState,
   | 'takes'
@@ -213,7 +242,7 @@ export function createTakesSlice(
     }
 
     const newStemTracks: DAWTrack[] = nonMasterStems.map((stem) => {
-      const normName = String(stem.name || 'stem').toLowerCase().trim().replace(/\s+/g, '_');
+      const normName = normalizeStemKey(String(stem.name || 'stem'));
       const isDrumLane = normName.includes('drum');
       const existing = currentTracks.find(
         (t) =>
@@ -221,7 +250,7 @@ export function createTakesSlice(
           t.id === `layer-${normName}` ||
           (t.id !== 'master' &&
             t.type === 'stem' &&
-            (t.layerName || t.name.toLowerCase().trim().replace(/\s+/g, '_')) === normName),
+            resolveTrackStemKey(t) === normName),
       );
       const inheritedVersions = existing?.versions || (isDrumLane ? standaloneDrumSynth?.versions : undefined);
       const inheritedActiveVerId =
@@ -393,7 +422,7 @@ export function createTakesSlice(
       const norm = t.id.startsWith('layer-')
         ? t.id.slice('layer-'.length)
         : t.type === 'stem' && !t.activeTakeId
-          ? t.layerName || t.name.toLowerCase().trim().replace(/\s+/g, '_')
+          ? resolveTrackStemKey(t)
           : '';
       const byLayer = norm ? updatedByLayer.get(norm) : undefined;
       if (byLayer) {
@@ -453,7 +482,7 @@ export function createTakesSlice(
 
     nextTracks = nextTracks.map((t) => {
       if (t.id === 'master' || t.id === t.activeTakeId || t.type !== 'stem') return t;
-      const lName = t.layerName || t.name.toLowerCase().trim().replace(/\s+/g, '_');
+      const lName = resolveTrackStemKey(t);
       if (!layerGroups.has(lName) && t.activeVersionTakeId && !t.activeVersionId) {
         const baseUrl = t.originalUrl || t.clips[0]?.url;
         const baseClip: DAWClip = {
@@ -482,7 +511,7 @@ export function createTakesSlice(
           t.id !== 'master' &&
           t.id !== t.activeTakeId &&
           t.type === 'stem' &&
-          ((t.layerName || t.name.toLowerCase().trim().replace(/\s+/g, '_')) === lName || t.id === `layer-${lName}`),
+          (resolveTrackStemKey(t) === lName || t.id === `layer-${lName}`),
       );
 
       const preferred = preferredTakeId ? groupTakes.find((tk) => tk.id === preferredTakeId) : undefined;
@@ -585,9 +614,18 @@ export function createTakesSlice(
       const mTrack = nextTracks[masterIdx];
       const baseMasterUrl = mTrack.originalUrl || state.originalMasterUrl || mTrack.clips[0]?.url;
       if (masterRemixTakes.length > 0) {
+        const preferredMaster = preferredTakeId
+          ? masterRemixTakes.find((tk) => tk.id === preferredTakeId && tk.task === 'remix')
+          : undefined;
         let nextMasterVer = mTrack.activeVersionTakeId;
-        if (nextMasterVer !== 'MST' && (!nextMasterVer || !masterRemixTakes.some((tk) => tk.id === nextMasterVer))) {
-          nextMasterVer = 'MST';
+        if (preferredMaster) {
+          nextMasterVer = preferredMaster.id;
+        } else if (
+          nextMasterVer !== 'MST' &&
+          (!nextMasterVer || !masterRemixTakes.some((tk) => tk.id === nextMasterVer))
+        ) {
+          nextMasterVer =
+            [...masterRemixTakes].reverse().find((tk) => tk.task === 'remix')?.id ?? 'MST';
         }
         const selectedRemix =
           nextMasterVer && nextMasterVer !== 'MST'
@@ -875,7 +913,7 @@ export function createTakesSlice(
       const lane = initial.tracks.find(
         (track) =>
           track.id !== 'master' &&
-          (track.layerName === tName || track.name.toLowerCase().replace(/\s+/g, '_') === tName),
+          resolveTrackStemKey(track) === tName,
       );
       if (lane) await get().selectLaneVersion(lane.id, take.id);
       return;
