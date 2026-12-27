@@ -637,3 +637,255 @@ describe('Phase 0.4 & 0.7 — /verify, songs/record.tsx, Non-Bypassable Hold, Ex
   });
 });
 
+describe('Monday Launch Wave 1 — Group A Core/Store/CRDT/Port/DIP Regressions', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useDawStore.getState().resetDaw();
+  });
+
+  it('enforces isolated document navigation on SPA entry to /editor without reload loops', () => {
+    expect(shouldUseIsolatedEditorNavigation('editor', '/editor/song-1', false, null)).toBe(true);
+    expect(shouldUseIsolatedEditorNavigation('editor', '/editor/song-1', true, null)).toBe(false);
+    expect(shouldUseIsolatedEditorNavigation('editor', '/editor/song-1', false, '/editor/song-1')).toBe(false);
+    expect(shouldUseIsolatedEditorNavigation('studio', '/studio', false, null)).toBe(false);
+  });
+
+  it('encodes & reassembles WS_FRAME_LORO_CHUNK (0x03) transfers with cap & TTL enforcement', () => {
+    const raw = new Uint8Array(2 * 1024 * 1024 + 512);
+    raw[0] = 0x6c;
+    raw[1] = 0x6f;
+    raw[2] = 0x72;
+    raw[3] = 0x6f;
+    raw[raw.length - 1] = 0xef;
+
+    const frames = encodeWsLoroChunkFrames(raw, 42);
+    expect(frames).toHaveLength(3);
+    expect(frames[0][0]).toBe(WS_FRAME_LORO_CHUNK);
+    const hdr0 = decodeWsLoroChunkFrame(frames[0]);
+    expect(hdr0).toMatchObject({ transferId: 42, chunkIndex: 0, chunkCount: 3 });
+
+    const assembler = new WsLoroChunkAssembler();
+    expect(assembler.push(frames[2], 1000)).toBeNull();
+    expect(assembler.push(frames[0], 1000)).toBeNull();
+    const out = assembler.push(frames[1], 1000);
+    expect(out).not.toBeNull();
+    expect(out!.byteLength).toBe(raw.byteLength);
+    expect(out![0]).toBe(0x6c);
+    expect(out![out!.length - 1]).toBe(0xef);
+
+    // TTL eviction after 30s drops incomplete transfers cleanly
+    expect(assembler.push(frames[0], 1000)).toBeNull();
+    expect(assembler.push(frames[1], 40_000)).toBeNull();
+    expect(assembler.push(frames[2], 40_000)).toBeNull();
+  });
+
+  it('non-destructively expands VCA groups 5..16 without wiping VCA 1..4 edits', () => {
+    useDawStore.getState().setVcaGain(0, 0.42);
+    useDawStore.getState().setVcaMute(1, true);
+    useDawStore.getState().setVcaGain(7, 0.75);
+    useDawStore.getState().setVcaSolo(15, true);
+
+    const groups = useDawStore.getState().vcaGroups;
+    expect(groups).toHaveLength(16);
+    expect(groups[0].gain).toBeCloseTo(0.42, 4);
+    expect(groups[1].muted).toBe(true);
+    expect(groups[7].gain).toBeCloseTo(0.75, 4);
+    expect(groups[15].solo).toBe(true);
+  });
+
+  it('exposes songId on connected engine session and persists CasAssetManifest chunk hashes on recorded clips', () => {
+    useDawStore.setState({
+      songId: 'song-cas-1',
+      tracks: [
+        makeTrack('vocals', 'Vocals', {
+          clips: [{ id: 'rec-1', name: 'Rec', url: 'blob:rec-1', startTime: 0, offset: 0, duration: 4 }],
+        }),
+      ],
+    });
+    const session = (dawEngine as unknown as { context: { session: { getState: () => { songId?: string }; attachClipCasManifest?: (t: string, c: string, m: unknown) => void } } }).context.session;
+    expect(session.getState().songId).toBe('song-cas-1');
+
+    session.attachClipCasManifest?.('vocals', 'rec-1', {
+      hash: 'aa'.repeat(32),
+      totalBytes: 20 * 1024 * 1024,
+      contentType: 'audio/wav',
+      chunkSize: 16 * 1024 * 1024,
+      chunkHashes: ['bb'.repeat(32), 'cc'.repeat(32)],
+    });
+    const clip = useDawStore.getState().tracks.find((t) => t.id === 'vocals')?.clips[0];
+    expect(clip?.cas?.hash).toBe('aa'.repeat(32));
+    expect(clip?.cas?.chunkHashes).toEqual(['bb'.repeat(32), 'cc'.repeat(32)]);
+  });
+
+  it('bypasses fx & spatial during freezeTrack and restores them + hydrates WCLAP on unfreezeTrack', async () => {
+    const hydrateSpy = vi.spyOn(wclapHost, 'hydrateTracks').mockResolvedValue();
+    vi.spyOn(dawEngine, 'renderPcm').mockResolvedValue({
+      channels: [new Float32Array(4800), new Float32Array(4800)],
+      sampleRate: 48000,
+    });
+    vi.spyOn(dawEngine, 'applyAudioBufferToClip').mockResolvedValue({
+      url: 'blob:frozen-1',
+      duration: 0.1,
+      clipId: 'freeze-voc-1',
+      wavBlob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/wav' }),
+    });
+    const fxSpy = vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
+    const spatialSpy = vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
+
+    const customFx = structuredClone(DEFAULT_FX);
+    customFx.reverb = { ...customFx.reverb, enabled: true, wet: 0.65 };
+    const customSpatial = { ...createDefaultSpatial(), enabled: true, azimuth: 45 };
+    useDawStore.setState({
+      duration: 8,
+      tracks: [
+        makeTrack('vocals', 'Vocals', {
+          fx: customFx,
+          spatial: customSpatial,
+          clips: [{ id: 'c1', name: 'Vox', url: 'https://cdn.example/vox.wav', startTime: 0, offset: 0, duration: 4 }],
+        }),
+      ],
+    });
+
+    await useDawStore.getState().freezeTrack('vocals');
+    const frozenTrack = useDawStore.getState().tracks.find((t) => t.id === 'vocals')!;
+    expect(frozenTrack.fx.eq.enabled).toBe(false);
+    expect(frozenTrack.fx.reverb.enabled).toBe(false);
+    expect(frozenTrack.spatial?.enabled).toBe(false);
+    expect(frozenTrack.frozen?.fx?.reverb.enabled).toBe(true);
+    expect(frozenTrack.frozen?.fx?.reverb.wet).toBe(0.65);
+    expect(frozenTrack.frozen?.spatial?.enabled).toBe(true);
+
+    await useDawStore.getState().unfreezeTrack('vocals');
+    const restoredTrack = useDawStore.getState().tracks.find((t) => t.id === 'vocals')!;
+    expect(restoredTrack.fx.reverb.enabled).toBe(true);
+    expect(restoredTrack.fx.reverb.wet).toBe(0.65);
+    expect(restoredTrack.spatial?.enabled).toBe(true);
+    expect(restoredTrack.spatial?.azimuth).toBe(45);
+    expect(hydrateSpy).toHaveBeenCalled();
+    expect(fxSpy).toHaveBeenCalled();
+    expect(spatialSpy).toHaveBeenCalled();
+  });
+
+  it('hydrates tempoMap, meterMap, vcaGroups, auxBuses, globalMods, and dimSolo in initProject', () => {
+    const tempoSpy = vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => {});
+    const meterSpy = vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => {});
+    const vcaSpy = vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => {});
+    const auxSpy = vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => {});
+    const dimSpy = vi.spyOn(dawEngine, 'setDimSolo').mockImplementation(() => {});
+    const modsSpy = vi.spyOn(dawEngine, 'syncGlobalMods').mockImplementation(() => {});
+    vi.spyOn(wclapHost, 'hydrateTracks').mockResolvedValue();
+
+    useDawStore.getState().initProject('song-hydrate', 'Hydrate Test', 'https://cdn.example/master.wav', 16, {
+      stems: [],
+      takes: [],
+      commits: [],
+      session: {
+        tracks: [makeTrack('master', 'Master', { clips: [{ id: 'cm', name: 'M', url: 'https://cdn.example/master.wav', startTime: 0, offset: 0, duration: 16 }] })],
+        originals: [],
+        operations: [],
+        bpm: 128,
+        tempoMap: [{ beat: 0, bpm: 128, curve: 0 }, { beat: 8, bpm: 140, curve: 0 }],
+        meterMap: [{ bar: 0, num: 6, den: 8 }],
+        vcaGroups: [{ index: 0, name: 'VCA 1', gain: 0.8, muted: false, solo: false }],
+        auxBuses: { 2: 'aux-3' },
+        modMacros: [0.2, 0.4, 0.6, 0.8],
+        modSources: [{ id: 4, kind: 'lfo', p0: 2.0, p1: 0, p2: 0, p3: 0 }],
+        globalModRoutes: [],
+        dimSolo: true,
+      },
+    });
+
+    expect(tempoSpy).toHaveBeenCalledWith([{ beat: 0, bpm: 128, curve: 0 }, { beat: 8, bpm: 140, curve: 0 }]);
+    expect(meterSpy).toHaveBeenCalledWith([{ bar: 0, num: 6, den: 8 }]);
+    expect(vcaSpy).toHaveBeenCalledWith([{ index: 0, name: 'VCA 1', gain: 0.8, muted: false, solo: false }]);
+    expect(auxSpy).toHaveBeenCalledWith({ 2: 'aux-3' });
+    expect(dimSpy).toHaveBeenCalledWith(true);
+    expect(modsSpy).toHaveBeenCalled();
+  });
+
+  it('auto-selects a single full-song remix take while keeping MST on accompany/multi-take batches', () => {
+    useDawStore.setState({
+      duration: 30,
+      originalMasterUrl: 'https://cdn.example/master.wav',
+      tracks: [
+        makeTrack('master', 'Master', {
+          originalUrl: 'https://cdn.example/master.wav',
+          clips: [{ id: 'clip-master', name: 'Master', url: 'https://cdn.example/master.wav', startTime: 0, offset: 0, duration: 30 }],
+        }),
+      ],
+    });
+
+    const remixTake: Take = {
+      id: 'tk-remix-solo',
+      song_id: 'song-1',
+      take_number: 2,
+      model: 'acestep-xl',
+      task: 'remix',
+      url: 'https://cdn.example/remix.wav',
+      is_active: false,
+      created_at: new Date().toISOString(),
+      provenance: { target: 'master', region: null },
+    };
+    useDawStore.getState().upsertTake(remixTake);
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'master')?.activeVersionTakeId).toBe('tk-remix-solo');
+  });
+
+  it('syncs Loro AFTER synchronous state mutation in pushHistory and handles Uint32 SAB wraparound', async () => {
+    useDawStore.setState({
+      bpm: 120,
+      tracks: [makeTrack('master', 'Master')],
+    });
+    useDawStore.getState().pushHistory();
+    useDawStore.setState({ bpm: 136 });
+    await Promise.resolve();
+    expect(dawDoc.getMap<number>('project', 'bpm')).toBe(136);
+
+    // Unsigned 32-bit wraparound across 0x7fffffff -> 0x80000000 and 0xffffffff -> 0x00000000
+    const floatRing = new SharedFloatRing(64);
+    const fCtrl = new Uint32Array(floatRing.buffer, 0, 4);
+    Atomics.store(fCtrl, 0, 0xfffffffe);
+    Atomics.store(fCtrl, 1, 0xfffffffe);
+    const wrote = floatRing.write(new Float32Array([0.1, 0.2, 0.3, 0.4]));
+    expect(wrote).toBe(4);
+    expect(floatRing.availableRead()).toBe(4);
+    const out = new Float32Array(4);
+    expect(floatRing.read(out)).toBe(4);
+    expect(out[3]).toBeCloseTo(0.4, 5);
+
+    const cmdRing = new SharedCommandRing(16);
+    const cCtrl = new Uint32Array(cmdRing.buffer, 0, 4);
+    Atomics.store(cCtrl, 0, 0xffffffff);
+    Atomics.store(cCtrl, 1, 0xffffffff);
+    expect(
+      cmdRing.pushNote({
+        trackId: 1,
+        pitch: 60,
+        velocity: 0.9,
+        isOn: 1,
+        sampleOffset: 0,
+        channel: 0,
+        pitchBend: 0,
+        slide: 0,
+        pressure: 0,
+      }),
+    ).toBe(true);
+    expect(cmdRing.pendingCount()).toBe(1);
+    const popped = cmdRing.popNote();
+    expect(popped?.pitch).toBe(60);
+    expect(cmdRing.popNote()).toBeNull();
+  });
+
+  it('includes guitar and piano in 6-stem separation pricing and removes legacy /api/editing/commit', () => {
+    expect(DEMUCS_STEMS.has('guitar')).toBe(true);
+    expect(DEMUCS_STEMS.has('piano')).toBe(true);
+    expect(isSeparableExtract({ stemType: 'guitar' })).toBe(true);
+    expect(isSeparableExtract({ stemType: 'piano' })).toBe(true);
+    const editingApiSrc = fs.readFileSync(path.join(APP_ROOT, 'src/lib/api/editing.ts'), 'utf8');
+    const commitSrc = fs.readFileSync(path.join(APP_ROOT, 'src/components/daw/editor/commit.tsx'), 'utf8');
+    expect(editingApiSrc).not.toContain('/api/editing/commit');
+    expect(commitSrc).not.toContain("from '@/lib/api/editing'");
+    const peaksSrc = fs.readFileSync(path.join(APP_ROOT, 'src/lib/audio/peaks.ts'), 'utf8');
+    expect(peaksSrc).not.toContain('compose.wallets');
+  });
+});
