@@ -179,7 +179,7 @@ export async function callSpectralWorker<R extends SpectralWorkerResponse>(
   if (worker) {
     return (await sendViaChannel(worker, spectralCh, req, transfer)) as R;
   }
-  const { response } = handleSpectralRequest(req);
+  const { response } = await handleSpectralRequest(req);
   if (!response.ok) throw new Error(response.error);
   return response as R;
 }

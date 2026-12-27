@@ -5,6 +5,8 @@
  *   and 20 Hz..20 kHz log-frequency STFT spectrograms off the main thread
  */
 
+import type { WebGpuNavigatorApi } from '../render/gpu';
+
 export type SpectralOpKind = 'box' | 'brush' | 'lasso' | 'comb' | 'heal';
 
 export interface SpectralBox {
@@ -44,33 +46,37 @@ export interface SpectralEditRequest {
   lassoPoints?: SpectralLassoPoint[];
   comb?: SpectralCombSpec;
   fftSize?: 2048 | 4096;
+  useWebGpu?: boolean;
 }
 
 export interface SpectralEditResult {
   edited: Float32Array[];
   residual: Float32Array[];
   durationMs: number;
+  backend?: 'webgpu' | 'cpu';
 }
 
-/**
- * Self-contained pure-JS COLA STFT Spectral Surgery kernel.
- * Exact null-sum identity: `residual[ch][i] = orig[ch][i] - edited[ch][i]`.
- * All 5 tools: `box`, `brush`, `lasso`, `comb` (1..12 harmonics), `heal`.
- */
-export function runSpectralSurgerySync(req: SpectralEditRequest): SpectralEditResult {
-  const t0 =
-    typeof performance !== 'undefined' && typeof performance.now === 'function'
-      ? performance.now()
-      : Date.now();
+interface SpectralSurgeryContext {
+  sampleRate: number;
+  N: 2048 | 4096;
+  H: number;
+  halfBins: number;
+  binHzStep: number;
+  hopSec: number;
+  tool: SpectralOpKind;
+  targetGain: number;
+  win: Float64Array;
+  fftInPlace: (re: Float64Array, im: Float64Array, inverse: boolean) => void;
+  evalMaskAlpha: (t: number, f: number) => number;
+  toolMinSec: number;
+  toolMaxSec: number;
+  hasActiveWindow: boolean;
+  noOpGain: boolean;
+}
 
-  const channels = req.channels;
-  const numChannels = channels.length;
-  if (numChannels === 0) {
-    return { edited: [], residual: [], durationMs: 0 };
-  }
-
+function createSpectralSurgeryContext(req: SpectralEditRequest): SpectralSurgeryContext {
   const sampleRate = Math.max(8000, Number(req.sampleRate) || 48000);
-  const N = req.fftSize === 4096 ? 4096 : 2048;
+  const N: 2048 | 4096 = req.fftSize === 4096 ? 4096 : 2048;
   const H = N >> 2;
   const halfBins = (N >> 1) + 1;
   const binHzStep = sampleRate / N;
@@ -90,20 +96,20 @@ export function runSpectralSurgerySync(req: SpectralEditRequest): SpectralEditRe
     }
     bitRev[i] = r;
   }
-  const cosTab = new Float32Array(N >> 1);
-  const sinTab = new Float32Array(N >> 1);
+  const cosTab = new Float64Array(N >> 1);
+  const sinTab = new Float64Array(N >> 1);
   for (let i = 0; i < (N >> 1); i++) {
     const ang = (-2 * Math.PI * i) / N;
     cosTab[i] = Math.cos(ang);
     sinTab[i] = Math.sin(ang);
   }
 
-  const win = new Float32Array(N);
+  const win = new Float64Array(N);
   for (let n = 0; n < N; n++) {
     win[n] = Math.sin((Math.PI * n) / N);
   }
 
-  const fftInPlace = (re: Float32Array, im: Float32Array, inverse: boolean) => {
+  const fftInPlace = (re: Float64Array, im: Float64Array, inverse: boolean) => {
     for (let i = 0; i < N; i++) {
       const j = bitRev[i];
       if (j > i) {
@@ -317,7 +323,6 @@ export function runSpectralSurgerySync(req: SpectralEditRequest): SpectralEditRe
     return a;
   };
 
-  // Compute tight active time bounds [minSec, maxSec] so STFT short-circuits untouched frames (~50x faster on full songs)
   let toolMinSec = Infinity;
   let toolMaxSec = -Infinity;
   const expandTimeSpan = (t0: number, t1: number) => {
@@ -332,10 +337,63 @@ export function runSpectralSurgerySync(req: SpectralEditRequest): SpectralEditRe
   const hasActiveWindow = Number.isFinite(toolMinSec) && Number.isFinite(toolMaxSec) && toolMaxSec >= toolMinSec;
   const noOpGain = tool !== 'heal' && Math.abs(targetGain - 1) <= 1e-6;
 
+  return {
+    sampleRate,
+    N,
+    H,
+    halfBins,
+    binHzStep,
+    hopSec,
+    tool,
+    targetGain,
+    win,
+    fftInPlace,
+    evalMaskAlpha,
+    toolMinSec,
+    toolMaxSec,
+    hasActiveWindow,
+    noOpGain,
+  };
+}
+
+/**
+ * Self-contained pure-JS COLA STFT Spectral Surgery kernel.
+ * Exact null-sum identity: `residual[ch][i] = orig[ch][i] - edited[ch][i]`.
+ * All 5 tools: `box`, `brush`, `lasso`, `comb` (1..12 harmonics), `heal`.
+ */
+export function runSpectralSurgerySync(req: SpectralEditRequest): SpectralEditResult {
+  const t0 =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+
+  const channels = req.channels;
+  const numChannels = channels.length;
+  if (numChannels === 0) {
+    return { edited: [], residual: [], durationMs: 0, backend: 'cpu' };
+  }
+
+  const {
+    sampleRate,
+    N,
+    H,
+    halfBins,
+    binHzStep,
+    tool,
+    targetGain,
+    win,
+    fftInPlace,
+    evalMaskAlpha,
+    toolMinSec,
+    toolMaxSec,
+    hasActiveWindow,
+    noOpGain,
+  } = createSpectralSurgeryContext(req);
+
   const edited: Float32Array[] = [];
   const residual: Float32Array[] = [];
-  const re = new Float32Array(N);
-  const im = new Float32Array(N);
+  const re = new Float64Array(N);
+  const im = new Float64Array(N);
   const normGain = 0.5;
 
   for (let ch = 0; ch < numChannels; ch++) {
@@ -700,6 +758,450 @@ export function runSpectralSurgerySync(req: SpectralEditRequest): SpectralEditRe
     edited,
     residual,
     durationMs: Math.max(0, Number((t1 - t0).toFixed(3))),
+    backend: 'cpu',
+  };
+}
+
+const MAX_GPU_SPEC_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB safe storage buffer chunk (<< 128 MiB WebGPU min)
+const MAX_GPU_WORKGROUPS_Y = 65535;
+const HEAL_CHUNK_HALO_FRAMES = 4;
+
+/**
+ * Real WebGPU-accelerated async STFT Spectral Surgery entrypoint.
+ * Computes the real forward STFT (`inSpec`) and per-(frame, bin) `maskAlpha` for every tool
+ * (`box`, `brush`, `lasso`, `comb`, `heal`), dispatches chunked buffers to `runSpectralMaskComputePass`,
+ * and runs COLA ISTFT synthesis on BOTH returned `outSpec` and `residualSpec`.
+ * Returns `backend: 'webgpu'` strictly when WebGPU executed over the real frames; `'cpu'` otherwise.
+ */
+export async function runSpectralSurgery(
+  req: SpectralEditRequest,
+  gpuOverride?: WebGpuNavigatorApi | null,
+): Promise<SpectralEditResult> {
+  const t0 =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+
+  const channels = req.channels;
+  const numChannels = channels.length;
+  if (numChannels === 0) {
+    return { edited: [], residual: [], durationMs: 0, backend: 'cpu' };
+  }
+
+  const {
+    sampleRate,
+    N,
+    H,
+    halfBins,
+    binHzStep,
+    tool,
+    targetGain,
+    win,
+    fftInPlace,
+    evalMaskAlpha,
+    toolMinSec,
+    toolMaxSec,
+    hasActiveWindow,
+    noOpGain,
+  } = createSpectralSurgeryContext(req);
+
+  if (!hasActiveWindow || noOpGain) {
+    const edited = channels.map((orig) => orig.slice());
+    const residual = channels.map((orig) => new Float32Array(orig.length));
+    const t1 =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    return {
+      edited,
+      residual,
+      durationMs: Math.max(0, Number((t1 - t0).toFixed(3))),
+      backend: 'cpu',
+    };
+  }
+
+  const { runSpectralMaskComputePass } = await import('../render/gpu');
+  const effectiveGpuOverride = req.useWebGpu === false ? null : gpuOverride;
+  const maxChunkFrames = Math.min(
+    MAX_GPU_WORKGROUPS_Y,
+    Math.max(1, Math.floor(MAX_GPU_SPEC_CHUNK_BYTES / (halfBins * 8))),
+  );
+  const isHeal = tool === 'heal';
+  const normGain = 0.5;
+  const re = new Float64Array(N);
+  const im = new Float64Array(N);
+
+  const edited: Float32Array[] = [];
+  const residual: Float32Array[] = [];
+  let dispatchedChunks = 0;
+  let allChunksWebGpu = true;
+
+  for (let ch = 0; ch < numChannels; ch++) {
+    const orig = channels[ch];
+    const len = orig.length;
+    if (len === 0) {
+      edited.push(new Float32Array(0));
+      residual.push(new Float32Array(0));
+      continue;
+    }
+
+    const pad = N;
+    const paddedLen = len + pad * 2;
+    const numFrames = Math.floor((paddedLen - N) / H) + 1;
+
+    const rawFMin = Math.floor((toolMinSec * sampleRate + pad - N * 0.5) / H) - 1;
+    const rawFMax = Math.ceil((toolMaxSec * sampleRate + pad - N * 0.5) / H) + 1;
+    const scanStart = Math.max(0, Math.min(numFrames - 1, rawFMin));
+    const scanEnd = Math.max(0, Math.min(numFrames - 1, rawFMax));
+    if (scanEnd < scanStart) {
+      edited.push(orig.slice());
+      residual.push(new Float32Array(len));
+      continue;
+    }
+
+    const frameRows = new Map<number, Float32Array>();
+    let firstAffected = numFrames;
+    let lastAffected = -1;
+
+    for (let fIdx = scanStart; fIdx <= scanEnd; fIdx++) {
+      const centerSec = (fIdx * H + N * 0.5 - pad) / sampleRate;
+      let row: Float32Array | null = null;
+      for (let b = 0; b < halfBins; b++) {
+        const a = evalMaskAlpha(centerSec, b * binHzStep);
+        if (a > 1e-4) {
+          if (!row) row = new Float32Array(halfBins);
+          row[b] = a;
+        }
+      }
+      if (row) {
+        frameRows.set(fIdx, row);
+        if (fIdx < firstAffected) firstAffected = fIdx;
+        if (fIdx > lastAffected) lastAffected = fIdx;
+      }
+    }
+
+    if (lastAffected < firstAffected) {
+      edited.push(orig.slice());
+      residual.push(new Float32Array(len));
+      continue;
+    }
+
+    let effStart = firstAffected;
+    let effEnd = lastAffected;
+    let healSpanStart = effStart;
+    let healSpanEnd = effEnd;
+    if (isHeal) {
+      const validFirstFrame = Math.min(numFrames - 1, Math.ceil(pad / H));
+      const validLastFrame = Math.max(
+        validFirstFrame,
+        Math.min(numFrames - 1, Math.floor((pad + len - N) / H)),
+      );
+      const spanStart = Math.max(validFirstFrame, firstAffected - HEAL_CHUNK_HALO_FRAMES);
+      const spanEnd = Math.min(validLastFrame, lastAffected + HEAL_CHUNK_HALO_FRAMES);
+      healSpanStart = spanStart;
+      healSpanEnd = spanEnd;
+      effStart = Math.min(firstAffected, spanStart);
+      effEnd = Math.max(lastAffected, spanEnd);
+    }
+
+    const activeFrames = effEnd - effStart + 1;
+    const paddedIn = new Float32Array(paddedLen);
+    paddedIn.set(orig, pad);
+
+    // 1. Real STFT forward pass & per-(frame, bin) maskAlpha packing
+    const inSpec = new Float32Array(activeFrames * halfBins * 2);
+    const maskAlpha = new Float32Array(activeFrames * halfBins);
+
+    for (let localF = 0; localF < activeFrames; localF++) {
+      const fIdx = effStart + localF;
+      const frameStart = fIdx * H;
+      for (let n = 0; n < N; n++) {
+        re[n] = paddedIn[frameStart + n] * win[n];
+        im[n] = 0;
+      }
+      fftInPlace(re, im, false);
+      const specBase = localF * halfBins * 2;
+      for (let b = 0; b < halfBins; b++) {
+        inSpec[specBase + b * 2] = re[b];
+        inSpec[specBase + b * 2 + 1] = im[b];
+      }
+      const row = frameRows.get(fIdx);
+      if (row) {
+        maskAlpha.set(row, localF * halfBins);
+      }
+    }
+
+    // 2. Chunked real WebGPU/CPU spectral mask compute pass
+    const outSpec = new Float32Array(activeFrames * halfBins * 2);
+    const residualSpec = new Float32Array(activeFrames * halfBins * 2);
+
+    for (let cStart = 0; cStart < activeFrames; cStart += maxChunkFrames) {
+      const cEnd = Math.min(activeFrames, cStart + maxChunkFrames);
+      const halo = isHeal && activeFrames > maxChunkFrames ? HEAL_CHUNK_HALO_FRAMES : 0;
+      const hStart = Math.max(0, cStart - halo);
+      const hEnd = Math.min(activeFrames, cEnd + halo);
+      const hFrames = hEnd - hStart;
+      const isWholeBuffer = hStart === 0 && hEnd === activeFrames;
+
+      const chunkInSpec = isWholeBuffer
+        ? inSpec
+        : inSpec.slice(hStart * halfBins * 2, hEnd * halfBins * 2);
+      const chunkMask = isWholeBuffer
+        ? maskAlpha
+        : maskAlpha.slice(hStart * halfBins, hEnd * halfBins);
+
+      const passRes = await runSpectralMaskComputePass(
+        {
+          frames: hFrames,
+          halfBins,
+          fftSize: N,
+          targetGain,
+          isHeal,
+          inSpec: chunkInSpec,
+          maskAlpha: chunkMask,
+        },
+        effectiveGpuOverride,
+      );
+
+      dispatchedChunks += 1;
+      if (passRes.backend !== 'webgpu') {
+        allChunksWebGpu = false;
+      }
+
+      const keepOffset = (cStart - hStart) * halfBins * 2;
+      const keepLen = (cEnd - cStart) * halfBins * 2;
+      const dstOffset = cStart * halfBins * 2;
+      outSpec.set(passRes.outSpec.subarray(keepOffset, keepOffset + keepLen), dstOffset);
+      residualSpec.set(passRes.residualSpec.subarray(keepOffset, keepOffset + keepLen), dstOffset);
+    }
+
+    // 3. For heal mode, run 4-iteration local Griffin-Lim phase reconstruction over [effStart..effEnd],
+    //    preserving target magnitudes on masked bins (maskAlpha > 1e-4) from outSpec and exact residual = orig - edited.
+    if (isHeal) {
+      const targetMagArr = new Array<Float32Array>(activeFrames);
+      const glRe = new Array<Float32Array>(activeFrames);
+      const glIm = new Array<Float32Array>(activeFrames);
+
+      for (let localF = 0; localF < activeFrames; localF++) {
+        const fIdx = effStart + localF;
+        const specBase = localF * halfBins * 2;
+        const alphaRow = frameRows.get(fIdx);
+        const tMag = new Float32Array(halfBins);
+        const curRe = new Float32Array(halfBins);
+        const curIm = new Float32Array(halfBins);
+
+        for (let b = 0; b < halfBins; b++) {
+          const vr = outSpec[specBase + b * 2];
+          const vi = outSpec[specBase + b * 2 + 1];
+          const mag = Math.hypot(vr, vi);
+          tMag[b] = mag;
+          curRe[b] = vr;
+          curIm[b] = vi;
+
+          const alpha = alphaRow ? alphaRow[b] : 0;
+          if (alpha >= 0.5) {
+            let leftIdx = -1;
+            for (let k = Math.min(fIdx - 1, healSpanEnd); k >= healSpanStart; k--) {
+              if (maskAlpha[(k - effStart) * halfBins + b] < 0.05) {
+                leftIdx = k;
+                break;
+              }
+            }
+            let rightIdx = -1;
+            for (let k = Math.max(fIdx + 1, healSpanStart); k <= healSpanEnd; k++) {
+              if (maskAlpha[(k - effStart) * halfBins + b] < 0.05) {
+                rightIdx = k;
+                break;
+              }
+            }
+            const refIdx =
+              leftIdx >= 0 && rightIdx >= 0
+                ? fIdx - leftIdx <= rightIdx - fIdx
+                  ? leftIdx
+                  : rightIdx
+                : leftIdx >= 0
+                  ? leftIdx
+                  : rightIdx;
+            if (refIdx >= 0) {
+              const refOff = ((refIdx - effStart) * halfBins + b) * 2;
+              const refRe = inSpec[refOff];
+              const refIm = inSpec[refOff + 1];
+              const refMag = Math.hypot(refRe, refIm);
+              if (refMag > 1e-9) {
+                const s = mag / refMag;
+                curRe[b] = refRe * s;
+                curIm[b] = refIm * s;
+              }
+            }
+          }
+        }
+        targetMagArr[localF] = tMag;
+        glRe[localF] = curRe;
+        glIm[localF] = curIm;
+      }
+
+      const glMinFrame = Math.max(0, effStart - 3);
+      const glMaxFrame = Math.min(numFrames - 1, effEnd + 3);
+      const glSampleBase = glMinFrame * H;
+      const glSampleLen = glMaxFrame * H + N - glSampleBase;
+      const glTime = new Float32Array(glSampleLen);
+      const halfN = N >> 1;
+
+      const GL_ITERS = 4;
+      for (let iter = 0; iter < GL_ITERS; iter++) {
+        glTime.fill(0);
+        for (let fIdx = glMinFrame; fIdx <= glMaxFrame; fIdx++) {
+          const localOff = fIdx * H - glSampleBase;
+          if (fIdx < effStart || fIdx > effEnd) {
+            const frameStart = fIdx * H;
+            for (let n = 0; n < N; n++) {
+              const w = win[n];
+              glTime[localOff + n] += paddedIn[frameStart + n] * w * w * normGain;
+            }
+            continue;
+          }
+          const sIdx = fIdx - effStart;
+          const rCur = glRe[sIdx];
+          const iCur = glIm[sIdx];
+          for (let b = 0; b < halfBins; b++) {
+            re[b] = rCur[b];
+            im[b] = iCur[b];
+            if (b > 0 && b < halfN) {
+              re[N - b] = rCur[b];
+              im[N - b] = -iCur[b];
+            }
+          }
+          fftInPlace(re, im, true);
+          for (let n = 0; n < N; n++) {
+            glTime[localOff + n] += re[n] * win[n] * normGain;
+          }
+        }
+
+        // Project back to target magnitudes on masked bins with updated consistent phases
+        if (iter < GL_ITERS - 1) {
+          for (let fIdx = effStart; fIdx <= effEnd; fIdx++) {
+            const alphaRow = frameRows.get(fIdx);
+            if (!alphaRow) continue;
+            const sIdx = fIdx - effStart;
+            const localOff = fIdx * H - glSampleBase;
+            for (let n = 0; n < N; n++) {
+              re[n] = glTime[localOff + n] * win[n];
+              im[n] = 0;
+            }
+            fftInPlace(re, im, false);
+            const tMag = targetMagArr[sIdx];
+            const rCur = glRe[sIdx];
+            const iCur = glIm[sIdx];
+            for (let b = 0; b < halfBins; b++) {
+              if (alphaRow[b] <= 1e-4) continue;
+              const estMag = Math.hypot(re[b], im[b]);
+              if (estMag > 1e-9) {
+                const s = tMag[b] / estMag;
+                rCur[b] = re[b] * s;
+                iCur[b] = im[b] * s;
+              }
+            }
+          }
+        }
+      }
+
+      const ed = orig.slice();
+      const res = new Float32Array(len);
+      const copyStartPadded = Math.max(pad, effStart * H);
+      const copyEndPadded = Math.min(pad + len, effEnd * H + N);
+      for (let p = copyStartPadded; p < copyEndPadded; p++) {
+        const i = p - pad;
+        const v = glTime[p - glSampleBase];
+        const safeV = Number.isFinite(v) ? v : orig[i];
+        ed[i] = safeV;
+        res[i] = orig[i] - safeV;
+      }
+      edited.push(ed);
+      residual.push(res);
+      continue;
+    }
+
+    // 3. Real ISTFT COLA synthesis over BOTH outSpec and residualSpec
+    const paddedOut = new Float64Array(paddedLen);
+    const paddedRes = new Float64Array(paddedLen);
+    const loopStart = Math.max(0, effStart - 3);
+    const loopEnd = Math.min(numFrames - 1, effEnd + 3);
+    const halfN = N >> 1;
+
+    for (let fIdx = loopStart; fIdx <= loopEnd; fIdx++) {
+      const frameStart = fIdx * H;
+      if (fIdx < effStart || fIdx > effEnd) {
+        for (let n = 0; n < N; n++) {
+          const w = win[n];
+          paddedOut[frameStart + n] += paddedIn[frameStart + n] * w * w * normGain;
+        }
+        continue;
+      }
+
+      const specBase = (fIdx - effStart) * halfBins * 2;
+
+      // Synthesize edited frame from outSpec
+      re[0] = outSpec[specBase];
+      im[0] = 0;
+      re[halfN] = outSpec[specBase + halfN * 2];
+      im[halfN] = 0;
+      for (let b = 1; b < halfN; b++) {
+        const vr = outSpec[specBase + b * 2];
+        const vi = outSpec[specBase + b * 2 + 1];
+        re[b] = vr;
+        im[b] = vi;
+        re[N - b] = vr;
+        im[N - b] = -vi;
+      }
+      fftInPlace(re, im, true);
+      for (let n = 0; n < N; n++) {
+        paddedOut[frameStart + n] += re[n] * win[n] * normGain;
+      }
+
+      // Synthesize residual frame from residualSpec
+      re[0] = residualSpec[specBase];
+      im[0] = 0;
+      re[halfN] = residualSpec[specBase + halfN * 2];
+      im[halfN] = 0;
+      for (let b = 1; b < halfN; b++) {
+        const vr = residualSpec[specBase + b * 2];
+        const vi = residualSpec[specBase + b * 2 + 1];
+        re[b] = vr;
+        im[b] = vi;
+        re[N - b] = vr;
+        im[N - b] = -vi;
+      }
+      fftInPlace(re, im, true);
+      for (let n = 0; n < N; n++) {
+        paddedRes[frameStart + n] += re[n] * win[n] * normGain;
+      }
+    }
+
+    const ed = orig.slice();
+    const res = new Float32Array(len);
+    const copyStartPadded = Math.max(pad, effStart * H);
+    const copyEndPadded = Math.min(pad + len, effEnd * H + N);
+    for (let p = copyStartPadded; p < copyEndPadded; p++) {
+      const i = p - pad;
+      const vOut = paddedOut[p];
+      const vRes = paddedRes[p];
+      ed[i] = Number.isFinite(vOut) ? vOut : orig[i];
+      res[i] = Number.isFinite(vRes) ? vRes : 0;
+    }
+    edited.push(ed);
+    residual.push(res);
+  }
+
+  const t1 =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+
+  return {
+    edited,
+    residual,
+    durationMs: Math.max(0, Number((t1 - t0).toFixed(3))),
+    backend: dispatchedChunks > 0 && allChunksWebGpu ? 'webgpu' : 'cpu',
   };
 }
 
@@ -869,12 +1371,12 @@ export function computeSpectrogramKernel(req: SpectrogramRequest): SpectrogramRe
   return { id: req.id, frames, bins, sampleRate: sr, fftSize, duration, minHz, maxHz, magnitudes };
 }
 
-export function handleSpectralRequest(
+export async function handleSpectralRequest(
   msg: SpectralWorkerRequest,
-): { response: SpectralWorkerResponse; transfer: Transferable[] } {
+): Promise<{ response: SpectralWorkerResponse; transfer: Transferable[] }> {
   try {
     if (msg.kind === 'surgery') {
-      const result = runSpectralSurgerySync(msg.req);
+      const result = await runSpectralSurgery(msg.req);
       const transfer: Transferable[] = [];
       for (const ch of result.edited) transfer.push(ch.buffer);
       for (const ch of result.residual) transfer.push(ch.buffer);
@@ -916,7 +1418,8 @@ if (workerSelf && typeof workerSelf.postMessage === 'function') {
   workerSelf.onmessage = (ev: MessageEvent<SpectralWorkerRequest>) => {
     const msg = ev.data;
     if (!msg || typeof msg.id !== 'number') return;
-    const { response, transfer } = handleSpectralRequest(msg);
-    workerSelf.postMessage(response, transfer);
+    void handleSpectralRequest(msg).then(({ response, transfer }) => {
+      workerSelf.postMessage(response, transfer);
+    });
   };
 }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   carveClips,
@@ -343,6 +344,23 @@ describe('Phase 1: Dedicated Static Vite Workers (bounce, spectral, mir, opfs)',
       );
       expect(w.length).toBe(12000);
     }
+
+    // 4b. Verify native engine.wasm PolyStretch +5 st pitch shift & zero signalsmith base64 scraper in bounce.ts
+    const pitched = await stretchAudioBuffer(srcBuf, {
+      timeRatio: 1.0,
+      semitones: 5,
+      formantCompensation: true,
+      mode: 'elastic',
+    });
+    expect(pitched.length).toBe(12000);
+    const pData = pitched.getChannelData(0);
+    expect(rmsOf(pData.subarray(2000, 10000))).toBeGreaterThan(0.15);
+    const bounceSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/lib/daw/worker/bounce.ts'),
+      'utf8',
+    );
+    expect(bounceSrc).not.toContain('signalsmith-stretch?raw');
+    expect(bounceSrc).toContain('stretch_audio_segments');
   });
 
   it('runs COLA STFT surgery and log-frequency spectrogram in worker/spectral.ts with zero synthetic fallback in gl.ts', async () => {
@@ -388,7 +406,7 @@ describe('Phase 1: Dedicated Static Vite Workers (bounce, spectral, mir, opfs)',
     expect(maxNullErr).toBeLessThan(1e-5);
 
     // Direct worker RPC handler smoke check
-    const rawResp = handleSpectralRequest({
+    const rawResp = await handleSpectralRequest({
       id: 9,
       kind: 'spectrogram',
       req: { id: 'raw-spec', samples: tone, sampleRate: sr, frames: 32, bins: 64 },

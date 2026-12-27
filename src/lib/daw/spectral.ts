@@ -6,6 +6,7 @@
  */
 
 import {
+  runSpectralSurgery,
   runSpectralSurgerySync,
   type SpectralBox,
   type SpectralBrushStroke,
@@ -19,6 +20,7 @@ import {
 import { callSpectralWorker } from './worker/pool';
 
 export {
+  runSpectralSurgery,
   runSpectralSurgerySync,
   type SpectralBox,
   type SpectralBrushStroke,
