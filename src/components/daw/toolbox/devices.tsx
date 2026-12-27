@@ -2336,13 +2336,24 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   const openSynthModal = useDawStore((s) => s.openSynthModal);
   const pushHistory = useDawStore((s) => s.pushHistory);
   const [selectedEqBandId, setSelectedEqBandId] = useState<string>('b3');
-  const [eqMobilePage, setEqMobilePage] = useState<0 | 1 | 2>(0);
+  const [eqBandBank, setEqBandBank] = useState<0 | 1 | 2>(0);
+  const [eqParamBank, setEqParamBank] = useState<0 | 1>(0);
+  const [eqInstancesOpen, setEqInstancesOpen] = useState<boolean>(false);
+  const [eqInstPage, setEqInstPage] = useState<number>(0);
+  const [eqMobilePage, setEqMobilePage] = useState<0 | 1 | 2 | 3>(0);
+  const [stockBankPage, setStockBankPage] = useState<number>(0);
+  const [irEditOpen, setIrEditOpen] = useState<boolean>(false);
   const [loadingIr, setLoadingIr] = useState<boolean>(false);
   const isMobileViewport = useMobile();
   const stretchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stretchSeqRef = useRef<number>(0);
   const lastLufsRef = useRef<number>(-14);
   const irInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setStockBankPage(0);
+    setIrEditOpen(false);
+  }, [device.id, device.kind]);
 
   useEffect(() => {
     return () => {
@@ -2356,6 +2367,48 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
 
   const p = device.params;
   const midiProps = { trackId: track.id, deviceId: device.id, midiLearnMode };
+
+  const renderStockBankPager = (page: number, total: number) =>
+    total > 1 ? (
+      <div className="wb-pager-inline wb-device-bank-pager wb-param-bank-pager" role="group" aria-label="Device parameter banks">
+        <Tooltip title="Previous Parameter Bank">
+          <button
+            type="button"
+            className="wb-chain-page-btn"
+            disabled={page <= 0}
+            aria-label="Previous parameter bank"
+            onClick={() => setStockBankPage((cur) => Math.max(0, cur - 1))}
+          >
+            <ChevronLeft size={10} />
+          </button>
+        </Tooltip>
+        <span className="wb-pager-txt">
+          {page + 1}/{total}
+        </span>
+        <Tooltip title="Next Parameter Bank">
+          <button
+            type="button"
+            className="wb-chain-page-btn"
+            disabled={page >= total - 1}
+            aria-label="Next parameter bank"
+            onClick={() => setStockBankPage((cur) => Math.min(total - 1, cur + 1))}
+          >
+            <ChevronRight size={10} />
+          </button>
+        </Tooltip>
+      </div>
+    ) : null;
+
+  const sliceBank = <T,>(items: readonly T[], desktopPerPage = 8, mobilePerPage = 4) => {
+    const perPage = isMobileViewport ? mobilePerPage : desktopPerPage;
+    const total = Math.max(1, Math.ceil(items.length / perPage));
+    const safePage = Math.max(0, Math.min(stockBankPage, total - 1));
+    return {
+      visible: items.slice(safePage * perPage, (safePage + 1) * perPage),
+      safePage,
+      total,
+    };
+  };
 
   if (device.kind === 'sculpt') {
     const maxClipEnd = track.clips.reduce(
@@ -2460,19 +2513,96 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   }
 
   if (device.kind === 'eq') {
-    const bands = extractEq8Bands(p);
-    const activeBand = bands.find((b) => b.id === selectedEqBandId) ?? bands[2];
+    const allBands = extractEq24Bands(p);
+    const activeBand = allBands.find((b) => b.id === selectedEqBandId) ?? allBands[2];
     const bandNum = Number(activeBand.label) || 3;
+    const bandDefaultFreq = EQ24_DEFAULTS[bandNum - 1]?.freq ?? 1000;
+    const bankBands = allBands.slice(eqBandBank * 8, eqBandBank * 8 + 8);
+    const canvasBands = allBands.filter(
+      (b, idx) => idx < 8 || b.enabled || b.id === activeBand.id || Math.abs(b.gainDb) > 0.05,
+    );
     const hpfHz = numParam(p, 'hpfHz', 0);
-    const linearPhase = boolParam(p, 'linearPhase', false);
+    const phaseMode = resolveEqPhaseMode(p);
     const bandMode = strParam(p, `b${bandNum}Mode`, 'stereo').toLowerCase();
+    const bandSlope = strParam(p, `b${bandNum}Slope`, '12db').toLowerCase();
     const dynThreshold = numParam(p, `b${bandNum}DynThreshold`, -18);
     const dynRange = numParam(p, `b${bandNum}DynRange`, 0);
+    const dynAttackMs = numParam(p, `b${bandNum}DynAttackMs`, 12);
+    const dynReleaseMs = numParam(p, `b${bandNum}DynReleaseMs`, 120);
+    const dynKneeDb = numParam(p, `b${bandNum}DynKneeDb`, 6);
+    const spectralDyn = numParam(p, `b${bandNum}SpectralDyn`, 0);
     const dynSidechain = boolParam(p, `b${bandNum}DynSidechain`, false);
+
+    const eqInstances = eqInstancesOpen ? collectEqInstanceList(tracks) : [];
+    const instPerPage = isMobileViewport ? 2 : 4;
+    const instPageCount = Math.max(1, Math.ceil(eqInstances.length / instPerPage));
+    const safeEqInstPage = Math.max(0, Math.min(eqInstPage, instPageCount - 1));
+    const visibleEqInstances = eqInstances.slice(
+      safeEqInstPage * instPerPage,
+      (safeEqInstPage + 1) * instPerPage,
+    );
 
     const updateEqParams = (patch: Record<string, number | string | boolean>) => {
       onUpdateParams({ ...buildEqTypePatch(p), ...patch });
     };
+
+    const setPhaseMode = (nextMode: 'minimum' | 'linear' | 'natural') => {
+      updateEqParams({ phaseMode: nextMode, linearPhase: nextMode === 'linear' });
+    };
+
+    const cyclePhaseMode = () => {
+      const idx = EQ_PHASE_MODES.findIndex((m) => m.id === phaseMode);
+      setPhaseMode(EQ_PHASE_MODES[(idx + 1) % EQ_PHASE_MODES.length].id);
+    };
+
+    const renderInstanceStrip = () =>
+      eqInstancesOpen ? (
+        <div className="wb-dev-subbar" role="region" aria-label="Cross-instance EQ and dynamics strip">
+          <div className="wb-pill-strip">
+            {visibleEqInstances.length === 0 ? (
+              <span className="wb-muted-tag">NO INSTANCES</span>
+            ) : (
+              visibleEqInstances.map((inst) => (
+                <button
+                  key={`${inst.trackId}:${inst.deviceId}`}
+                  type="button"
+                  className={`wb-preset-pill ${inst.trackId === track.id && inst.deviceId === device.id ? 'active' : ''}`}
+                  onClick={() => setSelectedTrackId(inst.trackId)}
+                >
+                  {inst.trackName.slice(0, 6).toUpperCase()} · {inst.deviceName.slice(0, 6).toUpperCase()}
+                  {inst.bandsActive > 0 ? ` ${inst.bandsActive}B` : ''}
+                  {Math.abs(inst.grDb) > 0.1 ? ` -${Math.abs(inst.grDb).toFixed(1)}dB` : ''}
+                </button>
+              ))
+            )}
+          </div>
+          {instPageCount > 1 && (
+            <div className="wb-pager-inline">
+              <button
+                type="button"
+                className="wb-chain-page-btn"
+                disabled={safeEqInstPage <= 0}
+                aria-label="Previous EQ instances"
+                onClick={() => setEqInstPage((pg) => Math.max(0, pg - 1))}
+              >
+                <ChevronLeft size={10} />
+              </button>
+              <span className="wb-pager-txt">
+                {safeEqInstPage + 1}/{instPageCount}
+              </span>
+              <button
+                type="button"
+                className="wb-chain-page-btn"
+                disabled={safeEqInstPage >= instPageCount - 1}
+                aria-label="Next EQ instances"
+                onClick={() => setEqInstPage((pg) => Math.min(instPageCount - 1, pg + 1))}
+              >
+                <ChevronRight size={10} />
+              </button>
+            </div>
+          )}
+        </div>
+      ) : null;
 
     if (isMobileViewport) {
       return (
@@ -2484,7 +2614,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               value={activeBand.id}
               onChange={(e) => setSelectedEqBandId(e.target.value)}
             >
-              {bands.map((b) => (
+              {allBands.map((b) => (
                 <option key={b.id} value={b.id}>
                   B{b.label} · {formatFreqHz(b.freq)}
                 </option>
@@ -2525,17 +2655,26 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             </button>
             <button
               type="button"
+              className={`wb-btn-xs ${eqInstancesOpen ? 'is-cyan' : ''}`}
+              aria-pressed={eqInstancesOpen}
+              onClick={() => setEqInstancesOpen((v) => !v)}
+            >
+              INST
+            </button>
+            <button
+              type="button"
               className="wb-btn-xs"
               aria-label="Switch EQ parameter page"
-              onClick={() => setEqMobilePage((pg) => (pg === 0 ? 1 : pg === 1 ? 2 : 0))}
+              onClick={() => setEqMobilePage((pg) => ((pg + 1) % 4) as 0 | 1 | 2 | 3)}
             >
-              {eqMobilePage + 1}/3
+              {eqMobilePage + 1}/4
             </button>
           </div>
+          {renderInstanceStrip()}
           <div className="wb-eq8-main">
             <div className="wb-spec-box">
               <SpectrumEqCanvas
-                bands={bands}
+                bands={canvasBands}
                 bypassed={!device.enabled || Boolean(device.bypassed)}
                 compact
                 activeBandId={activeBand.id}
@@ -2556,7 +2695,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               />
             </div>
             <div className="wb-eq8-side">
-              {eqMobilePage === 2 && (
+              {(eqMobilePage === 2 || eqMobilePage === 3) && (
                 <div className="wb-eq8-m-p3-row" role="group" aria-label={`Band ${bandNum} mode and phase`}>
                   <select
                     className="wb-mini-select"
@@ -2567,6 +2706,18 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                     {EQ_BAND_TYPES.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="wb-mini-select"
+                    aria-label={`Band ${bandNum} slope`}
+                    value={bandSlope}
+                    onChange={(e) => updateEqParams({ [`b${bandNum}Slope`]: e.target.value })}
+                  >
+                    {EQ_SLOPE_OPTIONS.map((sl) => (
+                      <option key={sl.id} value={sl.id}>
+                        {sl.label}
                       </option>
                     ))}
                   </select>
@@ -2584,11 +2735,10 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                   </select>
                   <button
                     type="button"
-                    className={`wb-btn-xs ${linearPhase ? 'is-green' : ''}`}
-                    aria-pressed={linearPhase}
-                    onClick={() => updateEqParams({ linearPhase: !linearPhase })}
+                    className={`wb-btn-xs ${phaseMode !== 'minimum' ? 'is-green' : ''}`}
+                    onClick={cyclePhaseMode}
                   >
-                    LIN Ø
+                    {EQ_PHASE_MODES.find((m) => m.id === phaseMode)?.label ?? 'MIN'} Ø
                   </button>
                   <button
                     type="button"
@@ -2603,18 +2753,23 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               <div className="wb-eq8-ctrl-grid">
                 {eqMobilePage === 0 ? (
                   <>
-                    <ParamSlider {...midiProps} paramKey={`b${bandNum}Freq`} label={`B${bandNum} FREQ`} value={activeBand.freq} min={20} max={18000} logScale defaultValue={EQ8_DEFAULTS[bandNum - 1]?.freq ?? 1000} color="var(--primary)" format={formatFreqHz} onChange={(v) => updateEqParams({ [`b${bandNum}Freq`]: v })} />
-                    <ParamSlider {...midiProps} paramKey={`b${bandNum}Gain`} label={`B${bandNum} GAIN`} value={activeBand.gainDb} min={-12} max={12} step={0.1} defaultValue={0} color="var(--mint)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}Gain`]: v })} />
+                    <ParamSlider {...midiProps} paramKey={`b${bandNum}Freq`} label={`B${bandNum} FREQ`} value={activeBand.freq} min={20} max={18000} logScale defaultValue={bandDefaultFreq} color="var(--primary)" format={formatFreqHz} onChange={(v) => updateEqParams({ [`b${bandNum}Freq`]: v, [`b${bandNum}Enabled`]: true })} />
+                    <ParamSlider {...midiProps} paramKey={`b${bandNum}Gain`} label={`B${bandNum} GAIN`} value={activeBand.gainDb} min={-12} max={12} step={0.1} defaultValue={0} color="var(--mint)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}Gain`]: v, [`b${bandNum}Enabled`]: true })} />
                   </>
                 ) : eqMobilePage === 1 ? (
                   <>
                     <ParamSlider {...midiProps} paramKey={`b${bandNum}Q`} label={`B${bandNum} Q`} value={activeBand.q} min={0.3} max={12} step={0.1} defaultValue={1.0} color="var(--amber)" format={(v) => v.toFixed(1)} onChange={(v) => updateEqParams({ [`b${bandNum}Q`]: v })} />
                     <ParamSlider {...midiProps} paramKey="hpfHz" label="HPF" value={hpfHz} min={0} max={400} step={1} defaultValue={0} color="var(--accent)" format={(v) => (v < 18 ? 'OFF' : `${Math.round(v)}Hz`)} onChange={(v) => updateEqParams({ hpfHz: v < 18 ? 0 : v })} />
                   </>
-                ) : (
+                ) : eqMobilePage === 2 ? (
                   <>
                     <ParamSlider {...midiProps} paramKey={`b${bandNum}DynThreshold`} label="DYN THR" value={dynThreshold} min={-60} max={0} step={0.5} defaultValue={-18} color="var(--primary)" format={(v) => `${v.toFixed(0)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynThreshold`]: v })} />
                     <ParamSlider {...midiProps} paramKey={`b${bandNum}DynRange`} label="DYN RNG" value={dynRange} min={-18} max={18} step={0.5} defaultValue={0} color="var(--amber)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynRange`]: v })} />
+                  </>
+                ) : (
+                  <>
+                    <ParamSlider {...midiProps} paramKey={`b${bandNum}SpectralDyn`} label="SPECTRAL" value={spectralDyn} min={0} max={1} step={0.02} defaultValue={0} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => updateEqParams({ [`b${bandNum}SpectralDyn`]: v })} />
+                    <ParamSlider {...midiProps} paramKey={`b${bandNum}DynKneeDb`} label="DYN KNEE" value={dynKneeDb} min={0} max={24} step={0.5} defaultValue={6} color="var(--accent)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynKneeDb`]: v })} />
                   </>
                 )}
               </div>
@@ -2632,7 +2787,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               <Tooltip
                 key={key}
                 title={`EQ Preset: ${pr.label}`}
-                description={key === 'flat' ? 'Reset all 8 EQ bands to 0.0 dB' : `Apply ${pr.label.toLowerCase()} EQ curve and ${pr.hpfHz} Hz HPF`}
+                description={key === 'flat' ? 'Reset primary EQ bands to 0.0 dB' : `Apply ${pr.label.toLowerCase()} EQ curve and ${pr.hpfHz} Hz HPF`}
               >
                 <button
                   type="button"
@@ -2653,33 +2808,67 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                 </button>
               </Tooltip>
             ))}
+            {([0, 1, 2] as const).map((bk) => (
+              <button
+                key={bk}
+                type="button"
+                className={`wb-preset-pill ${eqBandBank === bk ? 'active' : ''}`}
+                aria-pressed={eqBandBank === bk}
+                onClick={() => {
+                  setEqBandBank(bk);
+                  setSelectedEqBandId(`b${bk * 8 + 1}`);
+                }}
+              >
+                {bk === 0 ? 'B1–8' : bk === 1 ? 'B9–16' : 'B17–24'}
+              </button>
+            ))}
           </div>
-          <Tooltip
-            title={linearPhase ? 'Linear-Phase EQ On' : 'Linear-Phase EQ Off'}
-            description="Eliminate EQ phase shift across bands with automatic latency sync"
-          >
+          <div className="wb-pill-strip">
+            {EQ_PHASE_MODES.map((pm) => (
+              <Tooltip key={pm.id} title={`${pm.label} Phase`} description={pm.desc}>
+                <button
+                  type="button"
+                  className={`wb-btn-xs ${phaseMode === pm.id ? 'is-green' : ''}`}
+                  aria-pressed={phaseMode === pm.id}
+                  onClick={() => setPhaseMode(pm.id)}
+                >
+                  {pm.label}
+                </button>
+              </Tooltip>
+            ))}
+            <Tooltip title="Cross-Instance Strip" description="Inspect and jump across EQ and dynamics instances on all tracks">
+              <button
+                type="button"
+                className={`wb-btn-xs ${eqInstancesOpen ? 'is-cyan' : ''}`}
+                aria-pressed={eqInstancesOpen}
+                onClick={() => setEqInstancesOpen((v) => !v)}
+              >
+                INSTANCES
+              </button>
+            </Tooltip>
             <button
               type="button"
-              className={`wb-btn-xs ${linearPhase ? 'is-green' : ''}`}
-              aria-pressed={linearPhase}
-              onClick={() => updateEqParams({ linearPhase: !linearPhase })}
+              className="wb-btn-xs"
+              aria-label="Toggle EQ parameter bank"
+              onClick={() => setEqParamBank((cur) => (cur === 0 ? 1 : 0))}
             >
-              LINEAR PHASE
+              {eqParamBank === 0 ? 'MAIN 1/2' : 'DYN 2/2'}
             </button>
-          </Tooltip>
+          </div>
         </div>
+
+        {renderInstanceStrip()}
 
         <div className="wb-eq8-main">
           <div className="wb-spec-box">
             <SpectrumEqCanvas
-              bands={bands}
+              bands={canvasBands}
               bypassed={!device.enabled || Boolean(device.bypassed)}
               activeBandId={activeBand.id}
               onSelectBand={(id) => id && setSelectedEqBandId(id)}
               onDragStart={pushHistory}
               onChangeBand={(id, patch) => {
-                const idx = Number(id.replace('b', ''));
-                if (!idx) return;
+                const idx = parseBandIndex(id, bandNum);
                 const update: Record<string, number | string | boolean> = {
                   ...buildEqTypePatch(p),
                 };
@@ -2695,7 +2884,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
 
           <div className="wb-eq8-side">
             <div className="wb-eq8-band-tabs">
-              {bands.map((b) => (
+              {bankBands.map((b) => (
                 <Tooltip
                   key={b.id}
                   title={`Band ${b.label}${b.enabled ? '' : ' (Off)'}`}
@@ -2735,6 +2924,18 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                   </option>
                 ))}
               </select>
+              <select
+                className="wb-mini-select"
+                aria-label={`Band ${bandNum} slope`}
+                value={bandSlope}
+                onChange={(e) => updateEqParams({ [`b${bandNum}Slope`]: e.target.value })}
+              >
+                {EQ_SLOPE_OPTIONS.map((sl) => (
+                  <option key={sl.id} value={sl.id}>
+                    {sl.label}
+                  </option>
+                ))}
+              </select>
               {EQ_BAND_MODES.map((m) => (
                 <Tooltip key={m.id} title={`B${bandNum} ${m.label}`} description={m.desc}>
                   <button
@@ -2763,12 +2964,23 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             </div>
 
             <div className="wb-eq8-ctrl-grid">
-              <ParamSlider {...midiProps} paramKey={`b${bandNum}Freq`} label={`B${bandNum} FREQ`} value={activeBand.freq} min={20} max={18000} logScale defaultValue={EQ8_DEFAULTS[bandNum - 1]?.freq ?? 1000} color="var(--primary)" format={formatFreqHz} onChange={(v) => updateEqParams({ [`b${bandNum}Freq`]: v })} />
-              <ParamSlider {...midiProps} paramKey={`b${bandNum}Gain`} label={`B${bandNum} GAIN`} value={activeBand.gainDb} min={-12} max={12} step={0.1} defaultValue={0} color="var(--mint)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}Gain`]: v })} />
-              <ParamSlider {...midiProps} paramKey={`b${bandNum}Q`} label={`B${bandNum} Q`} value={activeBand.q} min={0.3} max={12} step={0.1} defaultValue={1.0} color="var(--amber)" format={(v) => v.toFixed(1)} onChange={(v) => updateEqParams({ [`b${bandNum}Q`]: v })} />
-              <ParamSlider {...midiProps} paramKey="hpfHz" label="HPF" value={hpfHz} min={0} max={400} step={1} defaultValue={0} color="var(--accent)" format={(v) => (v < 18 ? 'OFF' : `${Math.round(v)}Hz`)} onChange={(v) => updateEqParams({ hpfHz: v < 18 ? 0 : v })} />
-              <ParamSlider {...midiProps} paramKey={`b${bandNum}DynThreshold`} label="DYN THR" value={dynThreshold} min={-60} max={0} step={0.5} defaultValue={-18} color="var(--primary)" format={(v) => `${v.toFixed(0)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynThreshold`]: v })} />
-              <ParamSlider {...midiProps} paramKey={`b${bandNum}DynRange`} label="DYN RNG" value={dynRange} min={-18} max={18} step={0.5} defaultValue={0} color="var(--amber)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynRange`]: v })} />
+              {eqParamBank === 0 ? (
+                <>
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}Freq`} label={`B${bandNum} FREQ`} value={activeBand.freq} min={20} max={18000} logScale defaultValue={bandDefaultFreq} color="var(--primary)" format={formatFreqHz} onChange={(v) => updateEqParams({ [`b${bandNum}Freq`]: v, [`b${bandNum}Enabled`]: true })} />
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}Gain`} label={`B${bandNum} GAIN`} value={activeBand.gainDb} min={-12} max={12} step={0.1} defaultValue={0} color="var(--mint)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}Gain`]: v, [`b${bandNum}Enabled`]: true })} />
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}Q`} label={`B${bandNum} Q`} value={activeBand.q} min={0.3} max={12} step={0.1} defaultValue={1.0} color="var(--amber)" format={(v) => v.toFixed(1)} onChange={(v) => updateEqParams({ [`b${bandNum}Q`]: v })} />
+                  <ParamSlider {...midiProps} paramKey="hpfHz" label="HPF" value={hpfHz} min={0} max={400} step={1} defaultValue={0} color="var(--accent)" format={(v) => (v < 18 ? 'OFF' : `${Math.round(v)}Hz`)} onChange={(v) => updateEqParams({ hpfHz: v < 18 ? 0 : v })} />
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}DynThreshold`} label="DYN THR" value={dynThreshold} min={-60} max={0} step={0.5} defaultValue={-18} color="var(--primary)" format={(v) => `${v.toFixed(0)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynThreshold`]: v })} />
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}DynRange`} label="DYN RNG" value={dynRange} min={-18} max={18} step={0.5} defaultValue={0} color="var(--amber)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynRange`]: v })} />
+                </>
+              ) : (
+                <>
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}SpectralDyn`} label="SPECTRAL" value={spectralDyn} min={0} max={1} step={0.02} defaultValue={0} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => updateEqParams({ [`b${bandNum}SpectralDyn`]: v })} />
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}DynAttackMs`} label="DYN ATK" value={dynAttackMs} min={1} max={100} step={1} defaultValue={12} color="var(--amber)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => updateEqParams({ [`b${bandNum}DynAttackMs`]: v })} />
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}DynReleaseMs`} label="DYN REL" value={dynReleaseMs} min={10} max={1000} step={10} defaultValue={120} color="var(--amber)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => updateEqParams({ [`b${bandNum}DynReleaseMs`]: v })} />
+                  <ParamSlider {...midiProps} paramKey={`b${bandNum}DynKneeDb`} label="DYN KNEE" value={dynKneeDb} min={0} max={24} step={0.5} defaultValue={6} color="var(--accent)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => updateEqParams({ [`b${bandNum}DynKneeDb`]: v })} />
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -3516,16 +3728,17 @@ export const DEVICE_CATALOG: ReadonlyArray<{
   accent?: boolean;
 }> = [
     { kind: 'sculpt', short: 'WAV', name: 'Wave Sculpt', desc: 'Crest, drive & fades' },
-    { kind: 'eq', short: 'EQ8', name: '8-Band EQ', desc: 'M/S & dynamic 8-band' },
-    { kind: 'comp', short: 'CMP', name: 'Compressor', desc: 'VCA, FET, Serial & 3-Band' },
-    { kind: 'limiter', short: 'LIM', name: 'Limiter', desc: 'Clipper, Lift & true-peak' },
-    { kind: 'reverb', short: 'REV', name: 'Reverb', desc: 'Hall & Impulse space' },
-    { kind: 'delay', short: 'DLY', name: 'Delay', desc: 'Synced stereo echo' },
-    { kind: 'saturator', short: 'SAT', name: 'Saturator', desc: 'Tape, tube & diode' },
+    { kind: 'eq', short: 'EQ24', name: '24-Band EQ', desc: 'M/S, dynamic & linear' },
+    { kind: 'comp', short: 'CMP', name: 'Compressor', desc: 'VCA, FET, Hyper & M-Band' },
+    { kind: 'limiter', short: 'LIM', name: 'Limiter', desc: 'True-peak, Lift & styles' },
+    { kind: 'clipper', short: 'CLP', name: 'Clipper', desc: 'Peak clipper & fold' },
+    { kind: 'reverb', short: 'REV', name: 'Reverb', desc: 'Hall, Impulse & Vintage' },
+    { kind: 'delay', short: 'DLY', name: 'Delay', desc: 'Synced stereo & CMOS' },
+    { kind: 'saturator', short: 'SAT', name: 'Saturator', desc: 'Tape, tube, comb & fold' },
     { kind: 'exciter', short: 'EXC', name: 'Exciter', desc: 'Harmonic air & guard' },
-    { kind: 'filter', short: 'FLT', name: 'Filter', desc: 'LPF, HPF & notch' },
+    { kind: 'filter', short: 'FLT', name: 'Filter', desc: 'Acid, Multi-15 & vowel' },
     { kind: 'pitch', short: 'PIT', name: 'Pitch', desc: 'Vocal Tune & time' },
-    { kind: 'modulator', short: 'MOD', name: 'Modulator', desc: 'Chorus, phaser & LFO' },
+    { kind: 'modulator', short: 'MOD', name: 'Modulator', desc: 'Chorus, ensemble & vibe' },
   ];
 
 // ============================================================================
