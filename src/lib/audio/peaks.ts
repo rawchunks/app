@@ -7,7 +7,6 @@ import {
   type AudioLoadPriority,
 } from './fetch';
 import { api, API_URL } from '../api/client';
-import { compose } from '../api/compose';
 import {
   readAllPeakRecords,
   readPeaksRecord,
@@ -234,12 +233,6 @@ function getAuthenticatedAddress(): string | undefined {
     if (typeof sub === 'string' && sub.trim()) return sub.trim();
   } catch (err) {
     console.warn('[peaks] Failed to read signed session payload:', err);
-  }
-  try {
-    const addr = compose.wallets?.current?.()?.address;
-    if (typeof addr === 'string' && addr.trim()) return addr.trim();
-  } catch (err) {
-    console.warn('[peaks] Failed to read active wallet address:', err);
   }
   return undefined;
 }

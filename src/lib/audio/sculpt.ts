@@ -713,9 +713,17 @@ export function sculptBipolarPeaks(source: BipolarPeaks, sculpt?: WaveSculptStat
   };
 }
 
+const sculptLodCache = new WeakMap<WaveLod, Map<string, WaveLod>>();
+const MAX_SCULPT_LOD_CACHE_PER_LOD = 8;
+
+function sculptLodCacheKey(sculpt: WaveSculptState, wStart: number, wEnd: number): string {
+  return `${wStart.toFixed(5)}:${wEnd.toFixed(5)}:${JSON.stringify(sculpt)}`;
+}
+
 /**
  * Pure WaveLod deformer for 2D/WebGPU stage rendering.
- * Short-circuits by reference on identity sculpts (0 allocations).
+ * Short-circuits by reference on identity sculpts (0 allocations) and caches
+ * deformed outputs per WaveLod + sculpt signature + window range.
  * When `windowRange = [startFrac, endFrac]` is supplied for trimmed/offset clips,
  * deforms strictly bins inside the clip window using local `t ∈ [0, 1]` and leaves
  * out-of-window bins verbatim untouched.
@@ -731,6 +739,11 @@ export function sculptWaveLod(
   const wStart = windowRange ? Math.max(0, Math.min(1, Math.min(windowRange[0], windowRange[1]))) : 0;
   const wEnd = windowRange ? Math.max(wStart, Math.min(1, Math.max(windowRange[0], windowRange[1]))) : 1;
   if (wEnd - wStart <= 1e-6) return lod;
+
+  const cacheKey = sculptLodCacheKey(sculpt, wStart, wEnd);
+  let perLod = sculptLodCache.get(lod);
+  const cached = perLod?.get(cacheKey);
+  if (cached) return cached;
 
   const binStart = Math.max(0, Math.floor(wStart * count));
   const binEnd = Math.max(binStart + 1, Math.min(count, Math.ceil(wEnd * count)));
@@ -907,13 +920,23 @@ export function sculptWaveLod(
     }
   }
 
-  return {
+  const result: WaveLod = {
     bins: count,
     minsL,
     maxsL,
     rmsL,
     ...(hasR ? { minsR, maxsR, rmsR } : {}),
   };
+  if (!perLod) {
+    perLod = new Map<string, WaveLod>();
+    sculptLodCache.set(lod, perLod);
+  }
+  if (perLod.size >= MAX_SCULPT_LOD_CACHE_PER_LOD) {
+    const oldest = perLod.keys().next().value;
+    if (oldest !== undefined) perLod.delete(oldest);
+  }
+  perLod.set(cacheKey, result);
+  return result;
 }
 
 export function sculptMagnitudes(

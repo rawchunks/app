@@ -170,25 +170,40 @@ export function onAudioDecoded(listener: (url: string, decoded: AudioBuffer) => 
   };
 }
 
+function normalizeAudioCacheKey(url: string): string {
+  if (!url || !url.includes('.r2.cloudflarestorage.com/')) return url;
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.endsWith('.r2.cloudflarestorage.com')) {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+  } catch {
+    // Fall through to raw url
+  }
+  return url;
+}
+
 export function getCachedDecodedAudioBuffer(url: string): AudioBuffer | null {
   if (!url) return null;
-  const cached = resolvedDecodedBuffers.get(url);
+  const key = normalizeAudioCacheKey(url);
+  const cached = resolvedDecodedBuffers.get(key);
   if (!cached) return null;
   // Refresh LRU order
-  resolvedDecodedBuffers.delete(url);
-  resolvedDecodedBuffers.set(url, cached);
+  resolvedDecodedBuffers.delete(key);
+  resolvedDecodedBuffers.set(key, cached);
   return cached;
 }
 
 export function setCachedDecodedAudioBuffer(url: string, buffer: AudioBuffer): void {
   if (!url || !buffer) return;
-  resolvedDecodedBuffers.delete(url);
+  const key = normalizeAudioCacheKey(url);
+  resolvedDecodedBuffers.delete(key);
   while (resolvedDecodedBuffers.size >= MAX_DECODED_BUFFER_CACHE_ENTRIES) {
     const oldest = resolvedDecodedBuffers.keys().next().value;
     if (oldest !== undefined) resolvedDecodedBuffers.delete(oldest);
     else break;
   }
-  resolvedDecodedBuffers.set(url, buffer);
+  resolvedDecodedBuffers.set(key, buffer);
 }
 
 export function clearMemoryAudioCaches(): void {
@@ -309,10 +324,46 @@ export function fetchAudioArrayBuffer(
         return merged.buffer.slice(0, offset);
       }
       const res = await opfsStore.get(opfsKey);
-      if (!res.bytes || res.bytes.byteLength === 0) {
-        throw new Error('Saved local audio could not be loaded');
+      if (res.bytes && res.bytes.byteLength > 0) {
+        return res.bytes;
       }
-      return res.bytes;
+      // Cross-peer / cache-evicted OPFS fallback: hydrate from multi-chunk CAS manifest when present on the clip or take lane
+      try {
+        const { useDawStore } = await import('../daw/store');
+        const storeState = useDawStore.getState();
+        const activeSongId = opts?.songId?.trim() || storeState.songId?.trim() || '';
+        if (activeSongId) {
+          let matchedCas: import('../daw/types').ClipCasManifest | null = null;
+          for (const tr of storeState.tracks) {
+            const direct = tr.clips.find((c) => c.opfsKey === opfsKey && c.cas?.chunkHashes?.length);
+            if (direct?.cas) {
+              matchedCas = direct.cas;
+              break;
+            }
+            if (Array.isArray(tr.takeLanes)) {
+              for (const lane of tr.takeLanes) {
+                const laneClip = lane.sourceClips?.find(
+                  (c) => c.opfsKey === opfsKey && c.cas?.chunkHashes?.length,
+                );
+                if (laneClip?.cas) {
+                  matchedCas = laneClip.cas;
+                  break;
+                }
+              }
+            }
+            if (matchedCas) break;
+          }
+          if (matchedCas) {
+            const { hydrateOpfsAssetFromCas } = await import('../daw/cas');
+            return await hydrateOpfsAssetFromCas(opfsKey, matchedCas, activeSongId, {
+              signal: controller.signal,
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('[audio/fetch] CAS hydration fallback for opfs:// failed:', err);
+      }
+      throw new Error('Saved local audio could not be loaded');
     }
     if (url.startsWith('cas://')) {
       const hash = url.slice('cas://'.length).trim();
@@ -320,21 +371,61 @@ export function fetchAudioArrayBuffer(
         throw new Error('Content-addressed audio hash is empty');
       }
       let resolvedSongId = opts?.songId?.trim() || undefined;
-      if (!resolvedSongId) {
-        try {
-          const { useDawStore } = await import('../daw/store');
-          const activeSongId = useDawStore.getState().songId;
-          if (typeof activeSongId === 'string' && activeSongId.trim()) {
-            resolvedSongId = activeSongId.trim();
-          }
-        } catch (err) {
-          console.warn('[audio/fetch] Failed to read active songId for cas:// fetch:', err);
+      let matchingManifest: { opfsKey: string; cas: import('../daw/types').ClipCasManifest } | null = null;
+      try {
+        const { useDawStore } = await import('../daw/store');
+        const storeState = useDawStore.getState();
+        if (!resolvedSongId && typeof storeState.songId === 'string' && storeState.songId.trim()) {
+          resolvedSongId = storeState.songId.trim();
         }
+        const normalizedHash = hash.toLowerCase();
+        const isMultiChunkHit = (c: { cas?: import('../daw/types').ClipCasManifest }) =>
+          Boolean(
+            c.cas &&
+              c.cas.hash.toLowerCase() === normalizedHash &&
+              Array.isArray(c.cas.chunkHashes) &&
+              c.cas.chunkHashes.length > 1,
+          );
+        for (const tr of storeState.tracks) {
+          const hit = tr.clips.find(isMultiChunkHit);
+          if (hit?.cas) {
+            matchingManifest = {
+              opfsKey: hit.opfsKey || `cas-manifest:${normalizedHash}`,
+              cas: hit.cas,
+            };
+            break;
+          }
+          if (Array.isArray(tr.takeLanes)) {
+            for (const lane of tr.takeLanes) {
+              const laneHit = lane.sourceClips?.find(isMultiChunkHit);
+              if (laneHit?.cas) {
+                matchingManifest = {
+                  opfsKey: laneHit.opfsKey || `cas-manifest:${normalizedHash}`,
+                  cas: laneHit.cas,
+                };
+                break;
+              }
+            }
+          }
+          if (matchingManifest) break;
+        }
+      } catch (err) {
+        console.warn('[audio/fetch] Failed to read active store state for cas:// fetch:', err);
+      }
+      if (matchingManifest && resolvedSongId) {
+        const { hydrateOpfsAssetFromCas } = await import('../daw/cas');
+        return hydrateOpfsAssetFromCas(
+          matchingManifest.opfsKey,
+          matchingManifest.cas,
+          resolvedSongId,
+          { signal: controller.signal },
+        );
       }
       const { fetchCasChunk } = await import('../daw/cas');
       return fetchCasChunk(hash, resolvedSongId, { signal: controller.signal });
     }
-    const cachedBuf = await readCachedAudio(url);
+    const cacheKey = normalizeAudioCacheKey(url);
+    const cachedBuf = await readCachedAudio(cacheKey);
     if (controller.signal.aborted) {
       throw createAbortError(controller.signal.reason);
     }
@@ -349,7 +440,7 @@ export function fetchAudioArrayBuffer(
     if (controller.signal.aborted) {
       throw createAbortError(controller.signal.reason);
     }
-    void writeCachedAudio(url, buf, response.headers?.get?.('content-type') || 'audio/wav');
+    void writeCachedAudio(cacheKey, buf, response.headers?.get?.('content-type') || 'audio/wav');
     return buf;
   };
 

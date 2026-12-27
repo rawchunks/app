@@ -351,7 +351,7 @@ describe('unified non-blocking waveform peaks', () => {
       writeCachedAudio: async () => {},
     }));
 
-    const songUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/songs/track-a.wav';
+    const songUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/songs/track-a.wav';
     const fetchSpy = vi.fn(async () => Response.json(samplePeakPayload(0.8, 210)));
     vi.stubGlobal('fetch', fetchSpy);
 
@@ -372,7 +372,7 @@ describe('unified non-blocking waveform peaks', () => {
       expect(Math.max(...bySongIdOnly!.maxs)).toBeCloseTo(0.8, 2);
 
       // Reverse direction: only song:sng-cross-1 in IDB, then reading with (newUrl, songId) cross-indexes newUrl
-      const newUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/songs/track-a-alt.wav';
+      const newUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/songs/track-a-alt.wav';
       peaksMod.clearPeakMemoryCaches();
       const fromIdb = await peaksMod.extractBipolarPeaksFromUrl(newUrl, 128, 0, undefined, 'normal', 'sng-cross-1');
       await new Promise((r) => setTimeout(r, 10));
@@ -465,7 +465,7 @@ describe('unified non-blocking waveform peaks', () => {
       vi.stubGlobal('fetch', retryFetch);
 
       const pendingRetry = peaksMod.extractPeaksFromUrl(
-        'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/songs/retry-429.wav',
+        'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/songs/retry-429.wav',
         64,
         'normal',
         'sng-429',
@@ -542,7 +542,7 @@ describe('unified non-blocking waveform peaks', () => {
       // Fill all 4 remote queue slots first
       const c0 = new AbortController();
       const p0 = peaksMod.extractPeaksFromUrl(
-        'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/songs/s0.wav',
+        'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/songs/s0.wav',
         64,
         'normal',
         'sng-a0',
@@ -590,7 +590,7 @@ describe('unified non-blocking waveform peaks', () => {
       expect(r2).toHaveLength(64);
       expect(r3).toHaveLength(64);
       expect(seenIds).not.toContain('sng-queued-abort');
-      expect(seenIds).not.toContain('https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/songs/s0.wav');
+      expect(seenIds).not.toContain('https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/songs/s0.wav');
     } finally {
       vi.doUnmock('../../src/lib/storage/media');
     }
@@ -780,7 +780,7 @@ describe('unified non-blocking waveform peaks', () => {
     try {
       vi.resetModules();
       const peaksMod = await import('../../src/lib/audio/peaks');
-      const url = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/songs/public-page.wav';
+      const url = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/songs/public-page.wav';
 
       expect(peaksMod.readPeaks(url, 64, 0, undefined, 'sng-public')).toBeNull();
       const loaded = await peaksMod.extractPeaksFromUrl(url, 64, 'normal', 'sng-public');
