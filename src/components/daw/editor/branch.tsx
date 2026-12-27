@@ -29,7 +29,6 @@ import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { Popover } from '@/components/ui/popover';
 import { Tooltip } from '@/components/ui/tooltip';
-import { commit as commitSnapshot } from '@/lib/api/editing';
 import { editingClient, roomsClient, type UserSuggestion } from '@/lib/daw/client';
 import {
   applySelectedHunks,
@@ -110,6 +109,8 @@ const HUNK_KIND_LABELS: Record<BranchHunkKind, string> = {
   spatial: '3D Space',
   master: 'Master Bus',
   tempo: 'Tempo & Grid',
+  sculpt: 'Wave Sculpt',
+  section: 'Section Edit',
 };
 
 function shortAddr(addr: string): string {
@@ -463,6 +464,12 @@ export const Branch: React.FC<Props> = ({
   const opusBusRef = useRef<LiveOpusBus | null>(null);
   const opusCaptureUnsubRef = useRef<(() => void) | null>(null);
   const opusMonitorCtxRef = useRef<AudioContext | null>(null);
+  const talkbackStreamRef = useRef<MediaStream | null>(null);
+  const talkbackCtxRef = useRef<AudioContext | null>(null);
+  const talkbackSrcRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const talkbackAnalyserRef = useRef<AnalyserNode | null>(null);
+  const talkbackGainRef = useRef<GainNode | null>(null);
+  const talkbackRafRef = useRef<number>(0);
   const opusSupported = LiveOpusBus.isSupported();
 
   useEffect(() => {
@@ -553,11 +560,50 @@ export const Branch: React.FC<Props> = ({
     if (!isOpen) stopAudition();
   }, [isOpen, stopAudition]);
 
+  const talkbackOnRef = useRef(talkbackOn);
+  talkbackOnRef.current = talkbackOn;
+
+  const stopTalkbackHardware = useCallback(() => {
+    if (talkbackRafRef.current && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(talkbackRafRef.current);
+      talkbackRafRef.current = 0;
+    }
+    try {
+      talkbackSrcRef.current?.disconnect();
+    } catch {
+      // ignore disconnect error
+    }
+    try {
+      talkbackAnalyserRef.current?.disconnect();
+    } catch {
+      // ignore disconnect error
+    }
+    try {
+      talkbackGainRef.current?.disconnect();
+    } catch {
+      // ignore disconnect error
+    }
+    talkbackSrcRef.current = null;
+    talkbackAnalyserRef.current = null;
+    talkbackGainRef.current = null;
+    if (talkbackStreamRef.current) {
+      for (const tr of talkbackStreamRef.current.getTracks()) {
+        tr.stop();
+      }
+      talkbackStreamRef.current = null;
+    }
+    if (talkbackCtxRef.current && talkbackCtxRef.current !== dspHost.getAudioContext()) {
+      void talkbackCtxRef.current.close().catch(() => {});
+    }
+    talkbackCtxRef.current = null;
+  }, []);
+
   useEffect(() => {
     return () => {
       stopAudition();
       stopLiveAudioBus();
-      if (talkbackOn) {
+      stopTalkbackHardware();
+      if (talkbackOnRef.current) {
         dawEngine.setMonitorTalkbackDim(false);
       }
       if (auditionCtxRef.current) {
@@ -567,7 +613,7 @@ export const Branch: React.FC<Props> = ({
         auditionCtxRef.current = null;
       }
     };
-  }, [stopAudition, stopLiveAudioBus, talkbackOn]);
+  }, [stopAudition, stopLiveAudioBus, stopTalkbackHardware]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1143,20 +1189,14 @@ export const Branch: React.FC<Props> = ({
       const loroSnapshotB64 = dawDoc.exportLoroSnapshotBase64();
       const loroFrontier = dawDoc.getLoroFrontiers();
 
-      const res = await commitSnapshot({ songId, userAddress, message: msg, snapshot }, userAddress);
-      if (!res.ok) throw new Error('Failed to save snapshot');
-      await editingClient
-        .dagSnapshot(songId, {
-          branchName: activeBranch,
-          message: msg,
-          state: snapshot,
-          loroSnapshotB64,
-          loroFrontier,
-          provenance: 'human',
-        })
-        .catch((err) => {
-          console.warn('[Branch] Snapshot sync warning:', err);
-        });
+      await editingClient.dagSnapshot(songId, {
+        branchName: activeBranch,
+        message: msg,
+        state: snapshot,
+        loroSnapshotB64,
+        loroFrontier,
+        provenance: 'human',
+      });
       setSnapshotNote('');
       toast.success('Snapshot saved');
       await onSaved();
@@ -1319,7 +1359,7 @@ export const Branch: React.FC<Props> = ({
       ? selectedInvite.evmAddress || selectedInvite.svmAddress
       : inviteAddress.trim();
     if (!target) {
-      toast.error('Enter a collaborator wallet or username');
+      toast.error('Enter a collaborator handle or address');
       return;
     }
     setBusy(true);
@@ -1455,10 +1495,83 @@ export const Branch: React.FC<Props> = ({
     }
   };
 
-  const handleToggleTalkback = () => {
+  const handleToggleTalkback = async () => {
     const next = !talkbackOn;
-    setTalkbackOn(next);
-    dawEngine.setMonitorTalkbackDim(next);
+    if (!next) {
+      stopTalkbackHardware();
+      setTalkbackOn(false);
+      dawEngine.setMonitorTalkbackDim(false);
+      return;
+    }
+
+    setTalkbackOn(true);
+    dawEngine.setMonitorTalkbackDim(true);
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false,
+        },
+      });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = dspHost.getAudioContext() ?? new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      const gateGain = ctx.createGain();
+      gateGain.gain.value = 0.0;
+      const cueTrim = ctx.createGain();
+      cueTrim.gain.value = 0.35;
+
+      src.connect(analyser);
+      analyser.connect(gateGain);
+      gateGain.connect(cueTrim);
+      cueTrim.connect(ctx.destination);
+
+      talkbackStreamRef.current = stream;
+      talkbackCtxRef.current = ctx;
+      talkbackSrcRef.current = src;
+      talkbackAnalyserRef.current = analyser;
+      talkbackGainRef.current = gateGain;
+
+      const timeBuf = new Float32Array(analyser.fftSize);
+      const tickGate = () => {
+        const an = talkbackAnalyserRef.current;
+        const g = talkbackGainRef.current;
+        const ac = talkbackCtxRef.current;
+        if (!an || !g || !ac) return;
+        an.getFloatTimeDomainData(timeBuf);
+        let sumSq = 0;
+        for (let i = 0; i < timeBuf.length; i++) sumSq += timeBuf[i] * timeBuf[i];
+        const rms = Math.sqrt(sumSq / timeBuf.length);
+        const target = rms >= 0.008 ? 1.0 : 0.02;
+        g.gain.setTargetAtTime(target, ac.currentTime, target > 0.5 ? 0.008 : 0.09);
+        talkbackRafRef.current = requestAnimationFrame(tickGate);
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        talkbackRafRef.current = requestAnimationFrame(tickGate);
+      }
+    } catch (err) {
+      stopTalkbackHardware();
+      setTalkbackOn(false);
+      dawEngine.setMonitorTalkbackDim(false);
+      toast.error(sanitizeUiError(err, 'Microphone access unavailable for Talkback'));
+    }
   };
 
   const commitReviewComments = useCallback((next: ReviewComment[]) => {
@@ -1506,12 +1619,7 @@ export const Branch: React.FC<Props> = ({
   );
 
   const selectedHunkCount = selectedHunkIds.size;
-  const transportBadge =
-    transportMode === 'webtransport'
-      ? 'REAL-TIME'
-      : transportMode === 'websocket'
-        ? 'LIVE STREAM'
-        : 'OFFLINE';
+  const transportBadge = transportMode === 'websocket' ? 'LIVE STREAM' : 'OFFLINE';
 
   return (
     <Modal
@@ -2055,7 +2163,7 @@ export const Branch: React.FC<Props> = ({
                   type="button"
                   className={`c1-btn c1-btn-xs ${talkbackOn ? 'c1-btn-amber' : ''}`}
                   aria-pressed={talkbackOn}
-                  onClick={handleToggleTalkback}
+                  onClick={() => void handleToggleTalkback()}
                 >
                   <Mic size={10} />
                   <span>{talkbackOn ? 'TALKBACK ON' : 'TALKBACK'}</span>
@@ -2104,7 +2212,7 @@ export const Branch: React.FC<Props> = ({
                       setSuggestionsOpen(true);
                     }
                   }}
-                  placeholder="Collaborator wallet or handle…"
+                  placeholder="Collaborator handle or address…"
                   onKeyDown={(e) => {
                     if (e.key === 'ArrowDown') {
                       if (suggestions.length > 0) {

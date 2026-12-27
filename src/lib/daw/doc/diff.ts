@@ -34,7 +34,6 @@ import {
   fetchPluginShelf,
   fetchPluginWasmBytes,
   fetchShelfAssetBytes,
-  migrateRetiredDevice,
   resolvePluginWeightAssetKey,
   wclapHost,
 } from '../wclap';
@@ -52,6 +51,7 @@ import {
   VOCODER_PLUGIN_ID,
   createSynthDevice,
   encodeSynthWave,
+  encodeWarpMode,
   isInstrumentPlugin,
   isOrbitPluginDevice,
   isSynthPluginDevice,
@@ -84,7 +84,9 @@ export type BranchHunkKind =
   | 'automation'
   | 'master'
   | 'spatial'
-  | 'tempo';
+  | 'tempo'
+  | 'sculpt'
+  | 'section';
 
 export interface BranchHunk {
   id: string;
@@ -485,9 +487,60 @@ export function computeStateHunks(
         selected: true,
       });
     }
+
+    // Track waveform sculpt curves & anchors (Domain 9: sculpt)
+    if ((tA.sculpt || tB.sculpt) && !stableEqual(tA.sculpt ?? null, tB.sculpt ?? null)) {
+      hunks.push({
+        id: `sculpt:${trackId}`,
+        kind: 'sculpt',
+        trackId,
+        trackName: tB.name,
+        summary: `${tB.name}: waveform sculpt updated`,
+        before: deepClone(tA.sculpt ?? null),
+        after: deepClone(tB.sculpt ?? null),
+        selected: true,
+      });
+    }
+
+    // Track Main/Alt revisions
+    if ((tA.revisions || tB.revisions) && !stableEqual(tA.revisions ?? null, tB.revisions ?? null)) {
+      hunks.push({
+        id: `track:${trackId}:revisions`,
+        kind: 'track',
+        trackId,
+        trackName: tB.name,
+        summary: `${tB.name}: Main/Alt revisions updated`,
+        before: deepClone(tA.revisions ?? null),
+        after: deepClone(tB.revisions ?? null),
+        selected: true,
+      });
+    }
   }
 
-  // 4. Automation lanes
+  // 4. Section edits (Domain 10: sectionEdits)
+  const sectionsA = new Map((stateA.sectionEdits ?? []).map((e) => [e.id, e]));
+  const sectionsB = new Map((stateB.sectionEdits ?? []).map((e) => [e.id, e]));
+  const sectionIds = [...new Set([...sectionsA.keys(), ...sectionsB.keys()])];
+  for (const secId of sectionIds) {
+    const sA = sectionsA.get(secId) ?? null;
+    const sB = sectionsB.get(secId) ?? null;
+    if (!stableEqual(sA, sB)) {
+      const refSec = (sB ?? sA)!;
+      const verb = !sA ? 'added' : !sB ? 'removed' : 'updated';
+      hunks.push({
+        id: `section:${secId}`,
+        kind: 'section',
+        trackId: 'master',
+        trackName: 'Master',
+        summary: `Section edit (${refSec.region.start.toFixed(1)}s–${refSec.region.end.toFixed(1)}s) ${verb}`,
+        before: deepClone(sA),
+        after: deepClone(sB),
+        selected: true,
+      });
+    }
+  }
+
+  // 5. Automation lanes
   const lanesA = new Map((stateA.automationLanes ?? []).map((l) => [l.id, l]));
   const lanesB = new Map((stateB.automationLanes ?? []).map((l) => [l.id, l]));
   const laneIds = [...new Set([...lanesA.keys(), ...lanesB.keys()])];
@@ -531,6 +584,7 @@ export function applySelectedHunks(
 
   let nextTracks: DAWTrack[] = (baseState.tracks ?? []).map((t) => deepClone(t));
   let nextAutomation: AutomationLane[] = (baseState.automationLanes ?? []).map((l) => deepClone(l));
+  let nextSectionEdits = (baseState.sectionEdits ?? []).map((e) => deepClone(e));
   let nextAux: AuxReturns | undefined = baseState.auxReturns ? deepClone(baseState.auxReturns) : undefined;
   let nextBpm = baseState.bpm;
   let nextTimeSignature = baseState.timeSignature ? ([...baseState.timeSignature] as [number, number]) : undefined;
@@ -541,6 +595,7 @@ export function applySelectedHunks(
 
   const incomingTracksMap = new Map((incomingState.tracks ?? []).map((t) => [t.id, t]));
   const incomingLanesMap = new Map((incomingState.automationLanes ?? []).map((l) => [l.id, l]));
+  const incomingSectionsMap = new Map((incomingState.sectionEdits ?? []).map((e) => [e.id, e]));
 
   for (const hunk of chosen) {
     if (hunk.id === 'tempo:bpm' && incomingState.bpm !== undefined) {
@@ -666,6 +721,31 @@ export function applySelectedHunks(
           ? { ...t, spatial: incSpatial ? deepClone(incSpatial) : undefined }
           : t,
       );
+    } else if (hunk.id.endsWith(':revisions') && hunk.trackId) {
+      const incRevisions = incomingTracksMap.get(hunk.trackId)?.revisions;
+      nextTracks = nextTracks.map((t) =>
+        t.id === hunk.trackId
+          ? { ...t, revisions: incRevisions ? deepClone(incRevisions) : undefined }
+          : t,
+      );
+    } else if (hunk.id.startsWith('sculpt:') && hunk.trackId) {
+      const incSculpt = incomingTracksMap.get(hunk.trackId)?.sculpt;
+      nextTracks = nextTracks.map((t) =>
+        t.id === hunk.trackId
+          ? { ...t, sculpt: incSculpt ? deepClone(incSculpt) : undefined }
+          : t,
+      );
+    } else if (hunk.id.startsWith('section:')) {
+      const secId = hunk.id.slice('section:'.length);
+      const incSec = incomingSectionsMap.get(secId);
+      if (!incSec) {
+        nextSectionEdits = nextSectionEdits.filter((e) => e.id !== secId);
+      } else {
+        const exists = nextSectionEdits.some((e) => e.id === secId);
+        nextSectionEdits = exists
+          ? nextSectionEdits.map((e) => (e.id === secId ? deepClone(incSec) : e))
+          : [...nextSectionEdits, deepClone(incSec)];
+      }
     } else if (hunk.id.startsWith('automation:')) {
       const laneId = hunk.id.slice('automation:'.length);
       const incLane = incomingLanesMap.get(laneId);
@@ -684,6 +764,9 @@ export function applySelectedHunks(
     tracks: nextTracks,
     ...(baseState.automationLanes !== undefined || nextAutomation.length > 0
       ? { automationLanes: nextAutomation }
+      : {}),
+    ...(baseState.sectionEdits !== undefined || nextSectionEdits.length > 0
+      ? { sectionEdits: nextSectionEdits }
       : {}),
     ...(nextAux ? { auxReturns: nextAux } : {}),
     ...(nextBpm !== undefined ? { bpm: nextBpm } : {}),
@@ -1045,10 +1128,9 @@ export async function defaultBounceBranchRenderer(
   const mountDevice = async (
     trackId: string,
     tid: number,
-    rawDev: Device,
+    dev: Device,
     insertIndexOverride?: number,
   ): Promise<void> => {
-    const dev = migrateRetiredDevice(rawDev);
     if (!dev.enabled || dev.bypassed) return;
     const slotId = getSlotId(trackId, dev.id);
     if (dev.kind === 'wclap') {
@@ -1182,7 +1264,7 @@ export async function defaultBounceBranchRenderer(
           ? 1.0
           : DIM_SOLO_GAIN
         : 1.0;
-    const effectiveMono = bus.mono || (isMaster && Boolean(state.monoMaster));
+    const effectiveMono = !isMaster && Boolean(bus.mono);
     const width = effectiveMono ? 0.0 : bus.width;
 
     commands.push({
@@ -1198,7 +1280,7 @@ export async function defaultBounceBranchRenderer(
         effectiveMono ? 1 : 0,
         effectiveMute ? 1 : 0,
         wasmSolo ? 1 : 0,
-        bus.dim ? 1 : 0,
+        isMaster ? 0 : bus.dim ? 1 : 0,
         bus.sendA,
         bus.sendB,
         outBusNum,
@@ -1323,6 +1405,12 @@ export async function defaultBounceBranchRenderer(
           for (const m of clip.warpMarkers) {
             commands.push({ fn: 'clip_add_warp_marker', args: [tid, placementIdx, m.timelineSec, m.sourceSec] });
           }
+        }
+        if (clip.warpMode !== undefined || (clip.warpMarkers && clip.warpMarkers.length > 0)) {
+          commands.push({
+            fn: 'clip_set_warp_mode',
+            args: [tid, placementIdx, clip.warpMode !== undefined ? encodeWarpMode(clip.warpMode) : 2],
+          });
         }
         const effectiveAnchors =
           clip.anchors && clip.anchors.length > 0 ? clip.anchors : undefined;
@@ -1906,7 +1994,13 @@ export async function defaultBounceBranchRenderer(
             slotId,
             paramId,
             pt.time,
-            scaleDeviceAutomationPoint(targetDev.kind, pKey, pt.value, lane.trimOffset || 0),
+            scaleDeviceAutomationPoint(
+              targetDev.kind,
+              pKey,
+              pt.value,
+              lane.trimOffset || 0,
+              targetDev.pluginId,
+            ),
             pt.curve ?? 0,
             resolveAutoCurveMode(pt.curveMode),
           ],

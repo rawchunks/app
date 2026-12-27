@@ -3,7 +3,6 @@ import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
-import { commit } from '@/lib/api/editing';
 import { editingClient } from '@/lib/daw/client';
 import { dawDoc, syncStoreToLoro, useDawStore } from '@/lib/daw/store';
 import { shortcutLabel } from '@/lib/daw/shortcuts';
@@ -72,29 +71,14 @@ export const Commit: React.FC<Props> = ({
       const loroSnapshotB64 = dawDoc.exportLoroSnapshotBase64();
       const loroFrontier = dawDoc.getLoroFrontiers();
 
-      const res = await commit(
-        {
-          songId,
-          userAddress,
-          message: cleanMsg,
-          snapshot,
-        },
-        userAddress,
-      );
-      if (!res.ok) throw new Error('Failed to create snapshot');
-
-      await editingClient
-        .dagSnapshot(songId, {
-          branchName: activeBranch,
-          message: cleanMsg,
-          state: snapshot,
-          loroSnapshotB64,
-          loroFrontier,
-          provenance: 'human',
-        })
-        .catch((err) => {
-          console.warn('[commit] DAG snapshot sync failed:', err);
-        });
+      await editingClient.dagSnapshot(songId, {
+        branchName: activeBranch,
+        message: cleanMsg,
+        state: snapshot,
+        loroSnapshotB64,
+        loroFrontier,
+        provenance: 'human',
+      });
 
       toast.success('Snapshot saved');
       onClose();
