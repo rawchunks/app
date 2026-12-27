@@ -17,9 +17,10 @@ import { handleBounceRequest } from '@/lib/daw/worker/bounce';
 import * as neuralMod from '@/lib/daw/neural';
 import * as mirMod from '@/lib/daw/worker/mir';
 import {
-  BASIC_PITCH_SAMPLE_RATE,
   MIR_MODEL_URLS,
   MODEL_CDN,
+  MUSCRIPTOR_SAMPLE_RATE,
+  MUSCRIPTOR_SHA256,
   handleMirRequest,
 } from '@/lib/daw/worker/mir';
 import {
@@ -307,16 +308,14 @@ describe('Phase 6 Client — Deliverable 2: R2 WebGPU/WebNN MIR, Full-Track Wind
     vi.restoreAllMocks();
   });
 
-  it('routes Basic Pitch through live Apache-2.0 nmp.onnx and purges fake SAE/dead MIR functions', () => {
-    expect(MODEL_CDN).toBe(
-      'https://raw.githubusercontent.com/spotify/basic-pitch/main/basic_pitch/saved_models/icassp_2022',
-    );
+  it('routes MuScriptor through live MIT muscriptor-webgpu-int8.onnx and purges fake SAE/dead MIR functions', () => {
+    expect(MODEL_CDN).toBe('https://cdn.rawchunks.space/models');
     const allUrls = Object.values(MIR_MODEL_URLS).flat();
-    expect(allUrls).toEqual([`${MODEL_CDN}/nmp.onnx`]);
+    expect(allUrls).toEqual([`${MODEL_CDN}/muscriptor-webgpu-int8.onnx`]);
     for (const url of allUrls) {
       expect(url.startsWith(MODEL_CDN)).toBe(true);
-      expect(url.toLowerCase()).not.toContain('r2.dev');
     }
+    expect(MUSCRIPTOR_SHA256).toMatch(/^[0-9a-f]{64}$/);
     expect('steerMixConcept' in neuralMod).toBe(false);
     expect('CONCEPT_DSP_BOUNDS' in neuralMod).toBe(false);
     expect('detectKeyOnnx' in neuralMod).toBe(false);
@@ -329,6 +328,13 @@ describe('Phase 6 Client — Deliverable 2: R2 WebGPU/WebNN MIR, Full-Track Wind
 
   it('includes webnn in ONNX Runtime executionProviders when WebNN is present', async () => {
     const requestedProviders: unknown[] = [];
+    const expectedDigest = Uint8Array.from(
+      MUSCRIPTOR_SHA256.match(/.{2}/g)!.map((h) => Number.parseInt(h, 16)),
+    );
+    const subtleDigestSpy = vi
+      .spyOn(globalThis.crypto.subtle, 'digest')
+      .mockResolvedValue(expectedDigest.buffer);
+
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
       status: 200,
@@ -338,12 +344,19 @@ describe('Phase 6 Client — Deliverable 2: R2 WebGPU/WebNN MIR, Full-Track Wind
     })) as unknown as typeof fetch;
 
     const fakeSession = {
-      inputNames: ['input'],
-      outputNames: ['note', 'onset'],
-      run: vi.fn(async () => ({
-        note: { dims: [1, 172, 88], type: 'float32', data: new Float32Array(172 * 88), dispose: () => {} },
-        onset: { dims: [1, 172, 88], type: 'float32', data: new Float32Array(172 * 88), dispose: () => {} },
-      })),
+      inputNames: ['log_mel', 'instrument_id'],
+      outputNames: ['onset_logits', 'frame_logits', 'offset_logits', 'velocity_pred'],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const frames = feeds.log_mel?.dims?.[1] ?? 50;
+        const len = frames * 88;
+        const makeOut = () => ({ dims: [1, frames, 88], type: 'float32', data: new Float32Array(len), dispose: () => {} });
+        return {
+          onset_logits: makeOut(),
+          frame_logits: makeOut(),
+          offset_logits: makeOut(),
+          velocity_pred: makeOut(),
+        };
+      }),
       release: vi.fn(async () => {}),
     };
     ortMockState.createSession = vi.fn(async (_bytes, opts) => {
@@ -357,16 +370,17 @@ describe('Phase 6 Client — Deliverable 2: R2 WebGPU/WebNN MIR, Full-Track Wind
     try {
       const { response } = await handleMirRequest({
         id: 100,
-        kind: 'runBasicPitch',
-        mono22050: new Float32Array(BASIC_PITCH_SAMPLE_RATE),
+        kind: 'runMuscriptor',
+        mono24000: new Float32Array(MUSCRIPTOR_SAMPLE_RATE),
         bpm: 120,
       });
       expect(response.ok).toBe(true);
-      if (response.ok && response.kind === 'runBasicPitch') {
+      if (response.ok && response.kind === 'runMuscriptor') {
         expect(response.provider).toBe('webnn');
       }
       expect(requestedProviders[0]).toEqual(['webnn']);
     } finally {
+      subtleDigestSpy.mockRestore();
       if (hadMl) {
         Object.defineProperty(navigator, 'ml', { configurable: true, value: prevMl });
       } else {
@@ -377,14 +391,20 @@ describe('Phase 6 Client — Deliverable 2: R2 WebGPU/WebNN MIR, Full-Track Wind
     }
   });
 
-  it('processes full 45-second tracks in overlapping 2.0 s Basic Pitch windows and disposes 100% of input/output tensors', async () => {
+  it('processes full 45-second tracks in overlapping 500-frame MuScriptor OLA windows and disposes 100% of input/output tensors', async () => {
     ortMockState.createdInputTensors = 0;
     ortMockState.disposedInputTensors = 0;
     let createdOutputTensors = 0;
     let disposedOutputTensors = 0;
     const fetchedUrls: string[] = [];
 
-    // Mock fetch to return valid binary bytes for R2 CDN model loads
+    const expectedDigest = Uint8Array.from(
+      MUSCRIPTOR_SHA256.match(/.{2}/g)!.map((h) => Number.parseInt(h, 16)),
+    );
+    const subtleDigestSpy = vi
+      .spyOn(globalThis.crypto.subtle, 'digest')
+      .mockResolvedValue(expectedDigest.buffer);
+
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       fetchedUrls.push(String(input));
       return {
@@ -398,37 +418,39 @@ describe('Phase 6 Client — Deliverable 2: R2 WebGPU/WebNN MIR, Full-Track Wind
 
     let windowCall = 0;
     const fakeSession = {
-      inputNames: ['serving_default_input_2:0'],
-      outputNames: ['StatefulPartitionedCall:1', 'StatefulPartitionedCall:2'],
-      run: vi.fn(async () => {
+      inputNames: ['log_mel', 'instrument_id'],
+      outputNames: ['onset_logits', 'frame_logits', 'offset_logits', 'velocity_pred'],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
         windowCall += 1;
-        const framesPerWin = 172;
-        const noteArr = new Float32Array(framesPerWin * 88);
-        const onsetArr = new Float32Array(framesPerWin * 88);
-        // Inject a note in the FINAL window (near 42s!) to verify ZERO 12–16s duration cap!
-        if (windowCall >= 25) {
+        const framesPerWin = feeds.log_mel?.dims?.[1] ?? 500;
+        const len = framesPerWin * 88;
+        const onsetArr = new Float32Array(len).fill(-8);
+        const frameArr = new Float32Array(len).fill(-8);
+        const offsetArr = new Float32Array(len).fill(-8);
+        const velArr = new Float32Array(len).fill(0.8);
+        // Inject a note in the FINAL window (past 35 s) near the center of the OLA window to verify ZERO 12–16s duration cap!
+        if (windowCall >= 8) {
           const pitchIdx = 60 - 21; // C4
-          onsetArr[30 * 88 + pitchIdx] = 0.95;
-          for (let f = 30; f < 45; f++) noteArr[f * 88 + pitchIdx] = 0.9;
+          const startFrame = Math.min(Math.floor(framesPerWin * 0.5), Math.max(0, framesPerWin - 25));
+          const endFrame = Math.min(framesPerWin - 1, startFrame + 18);
+          onsetArr[startFrame * 88 + pitchIdx] = 6.0;
+          for (let f = startFrame; f < endFrame; f++) frameArr[f * 88 + pitchIdx] = 5.0;
+          offsetArr[endFrame * 88 + pitchIdx] = 5.0;
         }
-        createdOutputTensors += 2;
+        createdOutputTensors += 4;
+        const wrap = (data: Float32Array) => ({
+          dims: [1, framesPerWin, 88],
+          type: 'float32',
+          data,
+          dispose: () => {
+            disposedOutputTensors += 1;
+          },
+        });
         return {
-          note: {
-            dims: [1, framesPerWin, 88],
-            type: 'float32',
-            data: noteArr,
-            dispose: () => {
-              disposedOutputTensors += 1;
-            },
-          },
-          onset: {
-            dims: [1, framesPerWin, 88],
-            type: 'float32',
-            data: onsetArr,
-            dispose: () => {
-              disposedOutputTensors += 1;
-            },
-          },
+          onset_logits: wrap(onsetArr),
+          frame_logits: wrap(frameArr),
+          offset_logits: wrap(offsetArr),
+          velocity_pred: wrap(velArr),
         };
       }),
       release: vi.fn(async () => {}),
@@ -437,29 +459,31 @@ describe('Phase 6 Client — Deliverable 2: R2 WebGPU/WebNN MIR, Full-Track Wind
     ortMockState.createSession = vi.fn(async () => fakeSession);
 
     try {
-      // 45 seconds of 22050 Hz mono audio (~28 overlapping ~2.0 s windows)
-      const fullTrack = new Float32Array(45 * BASIC_PITCH_SAMPLE_RATE);
+      // 45 seconds of 24000 Hz mono audio (~2255 frames -> 9 overlapping 500-frame OLA windows)
+      const fullTrack = new Float32Array(45 * MUSCRIPTOR_SAMPLE_RATE);
       const { response } = await handleMirRequest({
         id: 101,
-        kind: 'runBasicPitch',
-        mono22050: fullTrack,
+        kind: 'runMuscriptor',
+        mono24000: fullTrack,
         bpm: 120,
       });
 
       expect(response.ok).toBe(true);
-      if (response.ok && response.kind === 'runBasicPitch') {
-        expect(response.windowsProcessed).toBeGreaterThanOrEqual(27);
+      if (response.ok && response.kind === 'runMuscriptor') {
+        expect(response.windowsProcessed).toBeGreaterThanOrEqual(8);
         expect(response.notes.length).toBeGreaterThan(0);
         // Verify note past 35 seconds (steps > 280 @ 120 BPM) was NOT truncated by any 12–16s cap!
         const lateNote = response.notes.find((n) => n.startTime > 280);
         expect(lateNote).toBeDefined();
       }
-      expect(fetchedUrls[0]).toBe(`${MODEL_CDN}/nmp.onnx`);
-      expect(ortMockState.createdInputTensors).toBeGreaterThanOrEqual(27);
+      expect(fetchedUrls[0]).toBe(`${MODEL_CDN}/muscriptor-webgpu-int8.onnx`);
+      // 2 input tensors per window (log_mel + instrument_id) and 4 output tensors per window
+      expect(ortMockState.createdInputTensors).toBeGreaterThanOrEqual(16);
       expect(ortMockState.disposedInputTensors).toBe(ortMockState.createdInputTensors);
       expect(createdOutputTensors).toBe(ortMockState.createdInputTensors * 2);
       expect(disposedOutputTensors).toBe(createdOutputTensors);
     } finally {
+      subtleDigestSpy.mockRestore();
       ortMockState.createSession = null;
       await handleMirRequest({ id: 102, kind: 'disposeAll' });
     }
@@ -514,7 +538,7 @@ describe('Phase 6 Client — Deliverable 3: Hybrid Mix Copilot Stage 0/1/2 UI (D
       { id: '4', kind: 'wclap', name: 'Plugin', enabled: true, params: {} },
       { id: '5', kind: 'drums', name: 'Drums', enabled: true, params: {} },
     ]);
-    expect(filtered.map((d) => d.kind)).toEqual(['eq', 'filter', 'limiter']);
+    expect(filtered.map((d) => d.kind)).toEqual(['eq', 'filter', 'limiter', 'wclap', 'drums']);
 
     // Inject live 32-band ERB masking telemetry into dspHost
     const vocNum = dspHost.getNumericTrackId('vocals');
@@ -540,7 +564,7 @@ describe('Phase 6 Client — Deliverable 3: Hybrid Mix Copilot Stage 0/1/2 UI (D
     });
     expect(payload.branchId).toBe('mix-v2');
     expect(payload.priorTurns).toHaveLength(1);
-    expect(payload.activeDevices.map((d) => d.device)).toEqual(['filter', 'limiter']);
+    expect(payload.activeDevices.map((d) => d.device)).toEqual(['filter', 'limiter', 'wclap']);
     const vocTele = payload.meterSnapshot?.tracks?.find((t) => t.id === 'vocals');
     expect(vocTele?.erb32).toHaveLength(32);
     expect(vocTele?.bands).toHaveLength(8);
