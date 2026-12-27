@@ -54,6 +54,16 @@ export const MOQ_FRAME_CONTROL = 0x03;
 /** Typed binary WebSocket envelope prefixes for session sync & live audio frames. */
 export const WS_FRAME_LORO = 0x01;
 export const WS_FRAME_OPUS = 0x02;
+export const WS_FRAME_LORO_CHUNK = 0x03;
+
+/** Locked RoomHub `WS_FRAME_LORO_CHUNK = 0x03` wire contract (`[0x03 | u32 transferId | u16 idx | u16 count | raw Loro bytes]`). */
+export const WS_LORO_CHUNK_HEADER_BYTES = 9;
+export const WS_LORO_SINGLE_FRAME_LIMIT_BYTES = 1_500_000;
+export const WS_LORO_CHUNK_SLICE_BYTES = 1024 * 1024;
+export const WS_LORO_MAX_CHUNKS = 256;
+export const WS_LORO_MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
+const WS_LORO_MAX_CONCURRENT_TRANSFERS = 4;
+const WS_LORO_TRANSFER_TTL_MS = 30_000;
 
 export const MOQ_FLAG_NONE = 0x0000;
 export const MOQ_FLAG_RELIABLE = 0x0001;
@@ -258,6 +268,151 @@ export function decodeMoqFrame(raw: Uint8Array): MoqFrame | null {
   const timestampMs = view.getUint32(8, false);
   const payload = raw.slice(MOQ_FRAME_HEADER_BYTES);
   return { version, kind, flags, seq, timestampMs, payload };
+}
+
+export interface DecodedWsLoroChunk {
+  transferId: number;
+  chunkIndex: number;
+  chunkCount: number;
+  data: Uint8Array;
+}
+
+/**
+ * Splits a raw Loro payload into `WS_FRAME_LORO_CHUNK = 0x03` binary frames matching RoomHub:
+ * Byte 0 = `0x03`, Bytes 1..4 = `u32 BE transferId`, Bytes 5..6 = `u16 BE chunkIndex`,
+ * Bytes 7..8 = `u16 BE chunkCount` (`1..256`), Bytes 9.. = raw Loro slice (no nested `0x01`).
+ */
+export function encodeWsLoroChunkFrames(
+  payload: Uint8Array,
+  transferId: number,
+  maxSliceBytes = WS_LORO_CHUNK_SLICE_BYTES,
+): Uint8Array<ArrayBuffer>[] {
+  if (payload.byteLength === 0 || payload.byteLength > WS_LORO_MAX_REASSEMBLED_BYTES) {
+    return [];
+  }
+  const sliceCap = Math.max(1, Math.min(WS_LORO_CHUNK_SLICE_BYTES, Math.floor(maxSliceBytes)));
+  const chunkCount = Math.ceil(payload.byteLength / sliceCap);
+  if (chunkCount < 1 || chunkCount > WS_LORO_MAX_CHUNKS) {
+    return [];
+  }
+  const id = transferId >>> 0;
+  const frames: Uint8Array<ArrayBuffer>[] = [];
+  for (let idx = 0; idx < chunkCount; idx += 1) {
+    const start = idx * sliceCap;
+    const end = Math.min(payload.byteLength, start + sliceCap);
+    const slice = payload.subarray(start, end);
+    const buf = new Uint8Array(new ArrayBuffer(WS_LORO_CHUNK_HEADER_BYTES + slice.byteLength));
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    view.setUint8(0, WS_FRAME_LORO_CHUNK);
+    view.setUint32(1, id, false);
+    view.setUint16(5, idx, false);
+    view.setUint16(7, chunkCount, false);
+    buf.set(slice, WS_LORO_CHUNK_HEADER_BYTES);
+    frames.push(buf);
+  }
+  return frames;
+}
+
+export function decodeWsLoroChunkFrame(raw: Uint8Array): DecodedWsLoroChunk | null {
+  if (!(raw instanceof Uint8Array) || raw.byteLength <= WS_LORO_CHUNK_HEADER_BYTES) {
+    return null;
+  }
+  if (raw[0] !== WS_FRAME_LORO_CHUNK) return null;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const transferId = view.getUint32(1, false);
+  const chunkIndex = view.getUint16(5, false);
+  const chunkCount = view.getUint16(7, false);
+  if (chunkCount < 1 || chunkCount > WS_LORO_MAX_CHUNKS || chunkIndex >= chunkCount) {
+    return null;
+  }
+  return {
+    transferId,
+    chunkIndex,
+    chunkCount,
+    data: raw.subarray(WS_LORO_CHUNK_HEADER_BYTES),
+  };
+}
+
+interface PendingWsTransfer {
+  chunkCount: number;
+  receivedCount: number;
+  receivedBytes: number;
+  parts: Array<Uint8Array | undefined>;
+  updatedAt: number;
+}
+
+/**
+ * Reassembles RoomHub `WS_FRAME_LORO_CHUNK = 0x03` transfers up to `<= 16 MiB`
+ * (max `4` concurrent transfers, `30 s` eviction TTL, cleared on socket teardown).
+ */
+export class WsLoroChunkAssembler {
+  private transfers = new Map<number, PendingWsTransfer>();
+
+  public push(raw: Uint8Array, nowMs = Date.now()): Uint8Array | null {
+    const chunk = decodeWsLoroChunkFrame(raw);
+    if (!chunk) return null;
+    this.prune(nowMs);
+
+    let entry = this.transfers.get(chunk.transferId);
+    if (!entry) {
+      if (this.transfers.size >= WS_LORO_MAX_CONCURRENT_TRANSFERS) {
+        const oldestKey = this.transfers.keys().next().value;
+        if (oldestKey !== undefined) this.transfers.delete(oldestKey);
+      }
+      entry = {
+        chunkCount: chunk.chunkCount,
+        receivedCount: 0,
+        receivedBytes: 0,
+        parts: new Array<Uint8Array | undefined>(chunk.chunkCount),
+        updatedAt: nowMs,
+      };
+      this.transfers.set(chunk.transferId, entry);
+    }
+
+    if (entry.chunkCount !== chunk.chunkCount) {
+      this.transfers.delete(chunk.transferId);
+      return null;
+    }
+
+    if (!entry.parts[chunk.chunkIndex]) {
+      const nextBytes = entry.receivedBytes + chunk.data.byteLength;
+      if (nextBytes > WS_LORO_MAX_REASSEMBLED_BYTES) {
+        this.transfers.delete(chunk.transferId);
+        return null;
+      }
+      entry.parts[chunk.chunkIndex] = chunk.data.slice();
+      entry.receivedCount += 1;
+      entry.receivedBytes = nextBytes;
+    }
+    entry.updatedAt = nowMs;
+
+    if (entry.receivedCount < entry.chunkCount) {
+      return null;
+    }
+
+    this.transfers.delete(chunk.transferId);
+    const assembled = new Uint8Array(entry.receivedBytes);
+    let offset = 0;
+    for (let i = 0; i < entry.chunkCount; i += 1) {
+      const part = entry.parts[i];
+      if (!part) return null;
+      assembled.set(part, offset);
+      offset += part.byteLength;
+    }
+    return assembled;
+  }
+
+  public prune(nowMs = Date.now()): void {
+    for (const [id, entry] of this.transfers.entries()) {
+      if (nowMs - entry.updatedAt > WS_LORO_TRANSFER_TTL_MS) {
+        this.transfers.delete(id);
+      }
+    }
+  }
+
+  public clear(): void {
+    this.transfers.clear();
+  }
 }
 
 export interface DecodedLoroChunk {
@@ -1020,452 +1175,12 @@ export class RoomSync {
     const gen = ++this.connectGen;
     this.setStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
 
-    if (cfg.preferWebTransport && cfg.moqUrl) {
-      const ok = await this.tryConnectWebTransport(cfg, gen);
-      if (ok) {
-        this.reconnectAttempt = 0;
-        return;
-      }
-      if (this.closedManually || this.revoked || gen !== this.connectGen) return;
-    }
-
     if (cfg.wsUrl) {
       await this.connectWebSocket(cfg, gen);
     } else {
       this.transportMode = 'disconnected';
       this.setStatus('error', 'No live transport endpoint available');
     }
-  }
-
-  private async tryConnectWebTransport(
-    cfg: NonNullable<RoomSync['lastConnectConfig']>,
-    gen: number,
-  ): Promise<boolean> {
-    if (!cfg.moqUrl || !Connection.isWebTransportSupported()) return false;
-
-    const sessionUrl = buildMoqSessionUrl(
-      cfg.moqUrl,
-      cfg.moqNamespace || (cfg.songId ? `session/${cfg.songId}` : 'session'),
-    );
-    const timeoutMs = Math.max(250, cfg.webTransportTimeoutMs);
-    const abortController = new AbortController();
-    this.moqConnectAbort = abortController;
-
-    const canPublish = cfg.role !== 'viewer';
-    const selfBroadcastPath = Path.from(MOQ_PEER_PREFIX, sanitizeMoqSegment(this.doc.peer));
-    const consumeOrigin = new Origin.Producer();
-    let publishOrigin: Origin.Producer | null = null;
-    let selfRoute: Origin.Route | null = null;
-    let loroTrack: Track.Producer | null = null;
-    let ctrlTrack: Track.Producer | null = null;
-    let opusTrack: Datagram.Producer | null = null;
-    let session: Connection.Session | null = null;
-
-    try {
-      if (canPublish) {
-        publishOrigin = new Origin.Producer();
-        selfRoute = publishOrigin.route(selfBroadcastPath, { hidden: true });
-        loroTrack =
-          selfRoute.broadcast.createTrack(MOQ_TRACK_LORO, {
-            maxAge: Clock.Duration.secs(MOQ_LORO_MAX_AGE_SECS),
-            priority: 10,
-          }) ?? null;
-        ctrlTrack =
-          selfRoute.broadcast.createTrack(MOQ_TRACK_CTRL, {
-            maxAge: Clock.Duration.secs(MOQ_CTRL_MAX_AGE_SECS),
-            priority: 5,
-          }) ?? null;
-        opusTrack =
-          selfRoute.broadcast.createDatagrams(MOQ_TRACK_OPUS, {
-            timescale: null,
-            priority: 20,
-          }) ?? null;
-        selfRoute.announce();
-      }
-
-      const wtOptions: Connection.WebTransportProps = {
-        enabled: true,
-        congestionControl: 'low-latency',
-      };
-      if (cfg.moqCertHash) {
-        const hashBytes = hexToBytes(cfg.moqCertHash);
-        if (hashBytes) {
-          wtOptions.serverCertificateHashes = [{ algorithm: 'sha-256', value: hashBytes }];
-        }
-      }
-
-      const dialStartedAt = Date.now();
-      session = await Connection.connect({
-        url: sessionUrl,
-        tokens: cfg.ticket ? [cfg.ticket] : [],
-        versions: MOQ_VERSIONS,
-        ...(publishOrigin ? { publish: publishOrigin.consume() } : {}),
-        consume: consumeOrigin,
-        webtransport: wtOptions,
-        websocket: { enabled: false },
-        timeout: Clock.Duration.millis(timeoutMs),
-        signal: abortController.signal,
-      });
-
-      if (session.transport !== 'webtransport') {
-        throw new Error(`Expected WebTransport session, negotiated ${session.transport}`);
-      }
-
-      // Wait for relay SETUP confirmation (or immediate session close/revocation) before marking connected
-      const remainingMs = Math.max(250, timeoutMs - (Date.now() - dialStartedAt));
-      let setupTimer: ReturnType<typeof setTimeout> | null = null;
-      const setupOutcome = await Promise.race([
-        session.peerImplementation.then(() => 'ready' as const),
-        session.closed.then((closeErr) => ({ closed: closeErr })),
-        new Promise<'timeout'>((resolve) => {
-          setupTimer = setTimeout(() => resolve('timeout'), remainingMs);
-          if (typeof (setupTimer as unknown as { unref?: () => void }).unref === 'function') {
-            (setupTimer as unknown as { unref: () => void }).unref();
-          }
-        }),
-      ]);
-      if (setupTimer !== null) {
-        clearTimeout(setupTimer);
-      }
-
-      if (setupOutcome !== 'ready') {
-        if (typeof setupOutcome === 'object' && 'closed' in setupOutcome) {
-          if (isMoqAuthRevokedError(setupOutcome.closed)) {
-            this.cleanupMoqResources(session, null, publishOrigin, selfRoute, consumeOrigin);
-            this.handleRevoked(setupOutcome.closed?.message || 'Session access revoked');
-            return false;
-          }
-          throw setupOutcome.closed ?? new Error('MoQ session closed during SETUP');
-        }
-        throw new Error('MoQ SETUP handshake timed out');
-      }
-
-      if (this.closedManually || this.revoked || gen !== this.connectGen) {
-        this.cleanupMoqResources(session, null, publishOrigin, selfRoute, consumeOrigin);
-        return false;
-      }
-
-      this.moqConnectAbort = null;
-      this.moqSession = session;
-      this.moqPublishOrigin = publishOrigin;
-      this.moqConsumeOrigin = consumeOrigin;
-      this.moqSelfRoute = selfRoute;
-      this.moqLoroTrack = loroTrack;
-      this.moqCtrlTrack = ctrlTrack;
-      this.moqOpusTrack = opusTrack;
-      this.moqLoroGroup = null;
-      this.moqLoroGroupKey = 0n;
-      this.moqLoroGroupFrames = 0;
-      this.moqCtrlGroup = null;
-      this.moqCtrlGroupKey = 0n;
-      this.moqCtrlGroupFrames = 0;
-      this.moqOpusSeq = 0n;
-      this.wtConnectedAtMs = Date.now();
-      this.wtConsecutiveFailures = 0;
-
-      this.transportMode = 'webtransport';
-      this.setStatus('connected');
-
-      // Watch peer announcements under `peer/*` in this room namespace
-      const announced = consumeOrigin.announced(Path.from(MOQ_PEER_PREFIX));
-      this.moqAnnounced = announced;
-      this.pumpMoqAnnouncements(consumeOrigin, announced, selfBroadcastPath, gen);
-
-      void session.draining.then(() => {
-        if (gen === this.connectGen && !this.closedManually && !this.revoked) {
-          this.teardownTransports();
-          this.transportMode = 'disconnected';
-          this.scheduleReconnect();
-        }
-      });
-
-      void session.closed.then((closeErr) => {
-        if (gen !== this.connectGen || this.closedManually || this.revoked) return;
-        if (isMoqAuthRevokedError(closeErr)) {
-          this.handleRevoked(closeErr?.message || 'Session access revoked');
-          return;
-        }
-        const elapsedMs = Date.now() - this.wtConnectedAtMs;
-        if (elapsedMs < 2000) {
-          this.wtConsecutiveFailures += 1;
-          if (cfg.wsUrl && this.wtConsecutiveFailures >= 2) {
-            cfg.preferWebTransport = false;
-          }
-        } else {
-          this.wtConsecutiveFailures = 0;
-        }
-        if (closeErr) {
-          console.warn('[room-sync] MoQ WebTransport session closed:', closeErr);
-        }
-        this.teardownTransports();
-        this.transportMode = 'disconnected';
-        this.scheduleReconnect();
-      });
-
-      // Publish control hello + request snapshot for publishers, or bootstrap snapshot via HTTP for read-only viewers
-      if (canPublish) {
-        await this.sendControl({
-          type: 'hello',
-          peer: this.doc.peer,
-          role: this.role,
-          since: this.lastSeq,
-        });
-        this.joinSnapshotInFlight = true;
-        this.joinSnapshotSentAtMs = Date.now();
-        await this.sendControl({
-          type: 'get_snapshot',
-          peer: this.doc.peer,
-        });
-        await this.flushPendingUpdates();
-      } else {
-        this.joinSnapshotInFlight = true;
-        this.joinSnapshotSentAtMs = Date.now();
-        await this.bootstrapViewerSnapshot(gen, 'viewer-join');
-      }
-
-      return true;
-    } catch (err) {
-      if (this.moqConnectAbort === abortController) {
-        this.moqConnectAbort = null;
-      }
-      this.cleanupMoqResources(session, null, publishOrigin, selfRoute, consumeOrigin);
-      if (isMoqAuthRevokedError(err)) {
-        this.handleRevoked(err instanceof Error ? err.message : 'Session access revoked');
-        return false;
-      }
-      console.warn('[room-sync] MoQ WebTransport connect failed; falling back:', err);
-      this.wtConsecutiveFailures += 1;
-      if (cfg.wsUrl && this.wtConsecutiveFailures >= 2) {
-        cfg.preferWebTransport = false;
-      }
-      return false;
-    }
-  }
-
-  private cleanupMoqResources(
-    session: Connection.Session | null,
-    announced: Announce.Consumer | null,
-    publishOrigin: Origin.Producer | null,
-    selfRoute: Origin.Route | null,
-    consumeOrigin: Origin.Producer | null,
-  ): void {
-    try {
-      announced?.close();
-    } catch (err) {
-      console.warn('[room-sync] error closing MoQ announce stream:', err);
-    }
-    try {
-      selfRoute?.close();
-    } catch (err) {
-      console.warn('[room-sync] error closing MoQ self route:', err);
-    }
-    try {
-      publishOrigin?.close();
-    } catch (err) {
-      console.warn('[room-sync] error closing MoQ publish origin:', err);
-    }
-    try {
-      consumeOrigin?.close();
-    } catch (err) {
-      console.warn('[room-sync] error closing MoQ consume origin:', err);
-    }
-    try {
-      session?.abort();
-    } catch (err) {
-      console.warn('[room-sync] error aborting MoQ session:', err);
-    }
-  }
-
-  private pumpMoqAnnouncements(
-    consumeOrigin: Origin.Producer,
-    announced: Announce.Consumer,
-    selfBroadcastPath: Path.Valid,
-    gen: number,
-  ): void {
-    let initialSyncHandled = false;
-    const onInitialSynced = () => {
-      if (initialSyncHandled || gen !== this.connectGen || this.closedManually || this.revoked) return;
-      initialSyncHandled = true;
-      this.joinSnapshotInFlight = false;
-      if (this.moqPeerSubs.size === 0 && this.role !== 'viewer') {
-        if (this.doc.hasOps()) {
-          void this.publishFullSnapshotThrottled('moq-empty-room-seed');
-        } else {
-          this.roomEmptyAwaitingSeed = true;
-        }
-      }
-    };
-
-    const unsubSynced = announced.synced.subscribe((isSynced) => {
-      if (isSynced) onInitialSynced();
-    });
-    if (announced.synced.peek()) {
-      onInitialSynced();
-    }
-
-    void (async () => {
-      try {
-        for (;;) {
-          const event = await announced.next();
-          if (!event || gen !== this.connectGen || this.closedManually || this.revoked) break;
-          if (event.prefix === selfBroadcastPath) continue;
-          if (event.kind === 'present') {
-            this.attachMoqPeer(consumeOrigin, event.prefix, gen);
-          } else if (event.kind === 'absent') {
-            this.detachMoqPeer(event.prefix);
-          }
-        }
-      } catch (err) {
-        if (gen === this.connectGen && !this.closedManually && !this.revoked) {
-          if (isMoqAuthRevokedError(err)) {
-            this.handleRevoked(err instanceof Error ? err.message : 'Session access revoked');
-          } else if (!isExpectedMoqStreamEnd(err)) {
-            console.warn('[room-sync] MoQ announcement stream ended unexpectedly:', err);
-          }
-        }
-      } finally {
-        unsubSynced();
-      }
-    })();
-  }
-
-  private attachMoqPeer(consumeOrigin: Origin.Producer, broadcastPath: Path.Valid, gen: number): void {
-    if (this.moqPeerSubs.has(broadcastPath)) return;
-    const stripped = Path.stripPrefix(Path.from(MOQ_PEER_PREFIX), broadcastPath);
-    const peerKey = stripped ? String(stripped) : String(broadcastPath);
-    const follow = consumeOrigin.follow(broadcastPath);
-    let currentStop: (() => void) | null = null;
-    const stopTracks = () => {
-      currentStop?.();
-      currentStop = null;
-    };
-
-    const unwatch = follow.active.watch((bc: Broadcast.Consumer | undefined) => {
-      stopTracks();
-      if (
-        !bc ||
-        gen !== this.connectGen ||
-        this.closedManually ||
-        this.revoked ||
-        !this.moqPeerSubs.has(broadcastPath)
-      ) {
-        return;
-      }
-
-      let stopped = false;
-      const isStopped = () => stopped || gen !== this.connectGen || this.closedManually || this.revoked;
-
-      const loroSub = bc
-        .track(MOQ_TRACK_LORO)
-        .subscribe({
-          ranges: [{ start: 0n, order: 'ascending', priority: 10 }],
-        })
-        .ordered();
-      const ctrlSub = bc
-        .track(MOQ_TRACK_CTRL)
-        .subscribe({
-          ranges: [{ start: 0n, order: 'ascending', priority: 5 }],
-        })
-        .ordered();
-      const opusSub = bc.datagrams(MOQ_TRACK_OPUS);
-
-      currentStop = () => {
-        stopped = true;
-        try {
-          loroSub.close();
-        } catch (err) {
-          console.warn('[room-sync] failed to close peer Loro subscriber:', err);
-        }
-        try {
-          ctrlSub.close();
-        } catch (err) {
-          console.warn('[room-sync] failed to close peer control subscriber:', err);
-        }
-        try {
-          opusSub.close();
-        } catch (err) {
-          console.warn('[room-sync] failed to close peer Opus subscriber:', err);
-        }
-      };
-
-      this.pumpMoqTrack(loroSub, gen, isStopped);
-      this.pumpMoqTrack(ctrlSub, gen, isStopped);
-      this.pumpMoqDatagrams(opusSub, gen, isStopped);
-    });
-
-    this.moqPeerSubs.set(broadcastPath, {
-      path: broadcastPath,
-      peerKey,
-      follow,
-      unwatch,
-      stopTracks,
-    });
-  }
-
-  private detachMoqPeer(broadcastPath: Path.Valid): void {
-    const entry = this.moqPeerSubs.get(broadcastPath);
-    if (!entry) return;
-    this.moqPeerSubs.delete(broadcastPath);
-    try {
-      entry.unwatch();
-    } catch (err) {
-      console.warn('[room-sync] failed to unwatch peer follower:', err);
-    }
-    entry.stopTracks();
-    try {
-      entry.follow.close();
-    } catch (err) {
-      console.warn('[room-sync] failed to close peer follower:', err);
-    }
-    if (this.presence.delete(entry.peerKey)) {
-      this.emitPresence();
-    }
-  }
-
-  private pumpMoqTrack(sub: Track.Ordered, gen: number, isStopped: () => boolean): void {
-    void (async () => {
-      try {
-        while (!isStopped()) {
-          const item = await sub.readFrame();
-          if (!item || isStopped()) break;
-          const frame = decodeMoqFrame(item.payload);
-          if (frame) {
-            this.handleMoqFrame(frame);
-          }
-        }
-      } catch (err) {
-        if (!isStopped() && gen === this.connectGen) {
-          if (isMoqAuthRevokedError(err)) {
-            this.handleRevoked(err instanceof Error ? err.message : 'Session access revoked');
-          } else if (!isExpectedMoqStreamEnd(err)) {
-            console.warn(`[room-sync] MoQ track ${sub.name} read ended:`, err);
-          }
-        }
-      }
-    })();
-  }
-
-  private pumpMoqDatagrams(sub: Datagram.Consumer, gen: number, isStopped: () => boolean): void {
-    void (async () => {
-      try {
-        while (!isStopped()) {
-          const dg = await sub.recv();
-          if (!dg || isStopped()) break;
-          const frame = decodeMoqFrame(dg.payload);
-          if (frame) {
-            this.handleMoqFrame(frame);
-          }
-        }
-      } catch (err) {
-        if (!isStopped() && gen === this.connectGen) {
-          if (isMoqAuthRevokedError(err)) {
-            this.handleRevoked(err instanceof Error ? err.message : 'Session access revoked');
-          } else if (!isExpectedMoqStreamEnd(err)) {
-            console.warn('[room-sync] MoQ Opus datagram read ended:', err);
-          }
-        }
-      }
-    })();
   }
 
   private encodeLoroPayloadToMoqBuffers(
