@@ -251,7 +251,7 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
       titleIcon: '/branding/icon.svg',
       showThirdwebBranding: false,
       theme: thirdwebTheme,
-    }).catch(() => {});
+    }).catch(() => { });
   }, [openConnectModal, connectChain, wallets]);
 
   const close = useCallback(() => {
@@ -262,6 +262,21 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
     }
   }, [gate, gateStep]);
 
+  const isEmbeddedWallet = Boolean(
+    wallet && (wallet.id === 'inApp' || wallet.id === 'embedded'),
+  );
+  const canSend = Boolean(
+    isEmbeddedWallet &&
+    account &&
+    displayAddress &&
+    paymentNetwork &&
+    classifyNetwork(paymentNetwork).family !== 'tempo',
+  );
+  useEffect(() => {
+    if (view === 'send' && !canSend) {
+      setView('status');
+    }
+  }, [view, canSend]);
   const autoConnectBridge = connectChain ? (
     <AutoConnectBridge wallets={wallets} chain={connectChain} onLoadingChange={setAutoConnecting} />
   ) : null;
@@ -351,21 +366,6 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
   };
 
   const chipDescription = shortAddress;
-  const isEmbeddedWallet = Boolean(
-    wallet && (wallet.id === 'inApp' || wallet.id === 'embedded'),
-  );
-  const canSend = Boolean(
-    isEmbeddedWallet &&
-      account &&
-      displayAddress &&
-      paymentNetwork &&
-      classifyNetwork(paymentNetwork).family !== 'tempo',
-  );
-  useEffect(() => {
-    if (view === 'send' && !canSend) {
-      setView('status');
-    }
-  }, [view, canSend]);
   const sheetTitle = showTerms
     ? 'GENERATION TERMS'
     : view === 'send' && canSend
@@ -419,7 +419,7 @@ export const AccountChip: React.FC<AccountChipProps> = ({ className }) => {
               compulsory={forceTerms}
               onSigned={
                 gateStep === 'terms'
-                  ? () => {}
+                  ? () => { }
                   : () => {
                     setUserOpen(false);
                     setView('status');
