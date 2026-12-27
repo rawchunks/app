@@ -641,6 +641,234 @@ export class ClapInstance {
     return true;
   }
 
+  public queueParam(paramId: number, value: number): void {
+    this.queueParamAt(paramId, value, 0);
+  }
+
+  public queueParamAt(paramId: number, value: number, sampleOffset = 0, kind = 0): void {
+    if (!Number.isFinite(value)) return;
+    const pid = paramId >>> 0;
+    const off = Math.max(0, Math.min(MAX_CLAP_BLOCK - 1, sampleOffset | 0)) >>> 0;
+    const meta = this.paramMetaById.get(pid);
+
+    if (kind === PARAM_KIND_MOD) {
+      const supportsMod = meta ? (meta.flags & CLAP_PARAM_IS_MODULATABLE) !== 0 : false;
+      if (supportsMod) {
+        for (let i = 0; i < this.pendingCount; i++) {
+          if (
+            this.pendingIds[i] === pid &&
+            this.pendingOffsets[i] === off &&
+            this.pendingKinds[i] === PARAM_KIND_MOD
+          ) {
+            this.pendingVals[i] = value;
+            return;
+          }
+        }
+        if (this.pendingCount < MAX_CLAP_EVENTS) {
+          this.pendingIds[this.pendingCount] = pid;
+          this.pendingVals[this.pendingCount] = value;
+          this.pendingOffsets[this.pendingCount] = off;
+          this.pendingKinds[this.pendingCount] = PARAM_KIND_MOD;
+          this.pendingCount++;
+        }
+        return;
+      }
+      // Non-modulatable plugin parameter: offset cleanly around tracked base value without mutating base
+      const base = this.paramBaseValues.has(pid)
+        ? this.paramBaseValues.get(pid)!
+        : meta
+          ? meta.default
+          : 0;
+      const eff = meta ? Math.max(meta.min, Math.min(meta.max, base + value)) : base + value;
+      for (let i = 0; i < this.pendingCount; i++) {
+        if (this.pendingIds[i] === pid && this.pendingOffsets[i] === off && this.pendingKinds[i] === 0) {
+          this.pendingVals[i] = eff;
+          return;
+        }
+      }
+      if (this.pendingCount < MAX_CLAP_EVENTS) {
+        this.pendingIds[this.pendingCount] = pid;
+        this.pendingVals[this.pendingCount] = eff;
+        this.pendingOffsets[this.pendingCount] = off;
+        this.pendingKinds[this.pendingCount] = 0;
+        this.pendingCount++;
+      }
+      return;
+    }
+
+    const clamped = meta ? Math.max(meta.min, Math.min(meta.max, value)) : value;
+    this.paramBaseValues.set(pid, clamped);
+    for (let i = 0; i < this.pendingCount; i++) {
+      if (this.pendingIds[i] === pid && this.pendingOffsets[i] === off && this.pendingKinds[i] === 0) {
+        this.pendingVals[i] = clamped;
+        return;
+      }
+    }
+    if (this.pendingCount < MAX_CLAP_EVENTS) {
+      this.pendingIds[this.pendingCount] = pid;
+      this.pendingVals[this.pendingCount] = clamped;
+      this.pendingOffsets[this.pendingCount] = off;
+      this.pendingKinds[this.pendingCount] = 0;
+      this.pendingCount++;
+    }
+  }
+
+  public queueRawNote(
+    kind: number,
+    key: number,
+    value: number,
+    channel: number,
+    sampleOffset: number,
+    exprId = 0,
+    port = 0,
+  ): void {
+    if (this.rawNotes.length < MAX_CLAP_EVENTS) {
+      this.rawNotes.push({
+        kind,
+        key,
+        value,
+        channel,
+        offset: Math.max(0, Math.min(MAX_CLAP_BLOCK - 1, sampleOffset | 0)),
+        exprId,
+        port,
+      });
+    }
+  }
+
+  public scheduleNote(
+    startSec: number,
+    durationSec: number,
+    midi: number,
+    velocity: number,
+    channel = 0,
+    mpe?: {
+      pitchBend?: number;
+      slide?: number;
+      pressure?: number;
+      wave?: number;
+      lpfHz?: number;
+      hpfHz?: number;
+      pan?: number;
+      gain?: number;
+      reversed?: boolean;
+    },
+  ): void {
+    const startSample = Math.max(0, Math.round(startSec * this.sampleRate));
+    const endSample = Math.max(
+      startSample + 1,
+      Math.round((startSec + Math.max(0.01, durationSec)) * this.sampleRate),
+    );
+    const vel = Math.max(0, Math.min(1, Number.isFinite(velocity) ? velocity : 0.8));
+    const key = Math.max(0, Math.min(127, Math.round(midi)));
+    const ch = Math.max(0, Math.min(15, Math.round(channel)));
+    this.scheduledNotes.push({ sample: startSample, kind: 'on', midi: key, velocity: vel, channel: ch });
+    if (this.pluginId === SYNTH_PLUGIN_ID) {
+      this.scheduledNotes.push({
+        sample: startSample,
+        kind: 'param',
+        midi: key,
+        velocity: 0,
+        channel: ch,
+        paramId: 31, // STRUDEL_PARAM_REVERSE
+        value: mpe?.reversed ? 1.0 : 0.0,
+      });
+    }
+    if (mpe) {
+      if (typeof mpe.gain === 'number' && Number.isFinite(mpe.gain) && Math.abs(mpe.gain - 1.0) > 1e-4) {
+        this.scheduledNotes.push({
+          sample: startSample,
+          kind: 'expr',
+          midi: key,
+          velocity: 0,
+          channel: ch,
+          expressionId: 0, // CLAP_NOTE_EXPRESSION_VOLUME
+          value: Math.max(0, Math.min(4, mpe.gain)),
+        });
+      }
+      if (typeof mpe.pan === 'number' && Number.isFinite(mpe.pan) && Math.abs(mpe.pan) > 1e-4) {
+        this.scheduledNotes.push({
+          sample: startSample,
+          kind: 'expr',
+          midi: key,
+          velocity: 0,
+          channel: ch,
+          expressionId: 1, // CLAP_NOTE_EXPRESSION_PAN (0=L, 0.5=C, 1=R)
+          value: Math.max(0, Math.min(1, (mpe.pan + 1) * 0.5)),
+        });
+      }
+      if (typeof mpe.pitchBend === 'number' && Number.isFinite(mpe.pitchBend) && Math.abs(mpe.pitchBend) > 1e-4) {
+        this.scheduledNotes.push({
+          sample: startSample,
+          kind: 'expr',
+          midi: key,
+          velocity: 0,
+          channel: ch,
+          expressionId: 2, // CLAP_NOTE_EXPRESSION_TUNING
+          value: mpe.pitchBend,
+        });
+      }
+      if (this.pluginId === SYNTH_PLUGIN_ID) {
+        if (typeof mpe.wave === 'number' && Number.isFinite(mpe.wave) && mpe.wave >= 0) {
+          this.scheduledNotes.push({
+            sample: startSample,
+            kind: 'param',
+            midi: key,
+            velocity: 0,
+            channel: ch,
+            paramId: 28, // Note Wave (CLAP_EVENT_PARAM_VALUE)
+            value: Math.max(-1, Math.min(5, Math.round(mpe.wave))),
+          });
+        }
+        if (typeof mpe.lpfHz === 'number' && Number.isFinite(mpe.lpfHz) && mpe.lpfHz > 20 && mpe.lpfHz < 19999) {
+          this.scheduledNotes.push({
+            sample: startSample,
+            kind: 'param',
+            midi: key,
+            velocity: 0,
+            channel: ch,
+            paramId: 29, // Note LPF (CLAP_EVENT_PARAM_VALUE)
+            value: Math.max(20, Math.min(20000, mpe.lpfHz)),
+          });
+        }
+        if (typeof mpe.hpfHz === 'number' && Number.isFinite(mpe.hpfHz) && mpe.hpfHz > 20) {
+          this.scheduledNotes.push({
+            sample: startSample,
+            kind: 'param',
+            midi: key,
+            velocity: 0,
+            channel: ch,
+            paramId: 30, // Note HPF (CLAP_EVENT_PARAM_VALUE)
+            value: Math.max(20, Math.min(16000, mpe.hpfHz)),
+          });
+        }
+      }
+      if (typeof mpe.slide === 'number' && Number.isFinite(mpe.slide) && Math.abs(mpe.slide - 0.5) > 0.005) {
+        this.scheduledNotes.push({
+          sample: startSample,
+          kind: 'expr',
+          midi: key,
+          velocity: 0,
+          channel: ch,
+          expressionId: 5, // CLAP_NOTE_EXPRESSION_BRIGHTNESS
+          value: mpe.slide,
+        });
+      }
+      if (typeof mpe.pressure === 'number' && Number.isFinite(mpe.pressure) && mpe.pressure > 1e-4) {
+        this.scheduledNotes.push({
+          sample: startSample,
+          kind: 'expr',
+          midi: key,
+          velocity: 0,
+          channel: ch,
+          expressionId: 6, // CLAP_NOTE_EXPRESSION_PRESSURE
+          value: mpe.pressure,
+        });
+      }
+    }
+    this.scheduledNotes.push({ sample: endSample, kind: 'off', midi: key, velocity: 0, channel: ch });
+    this.notesSorted = false;
+  }
+
   private refreshViews(): void {
     if (this.cachedBuf === this.memory.buffer) return;
     this.cachedBuf = this.memory.buffer;
@@ -651,6 +879,256 @@ export class ClapInstance {
     this.outL = new Float32Array(this.cachedBuf, this.outLPtr, MAX_CLAP_BLOCK);
     this.outR = new Float32Array(this.cachedBuf, this.outRPtr, MAX_CLAP_BLOCK);
     this.dv = new DataView(this.cachedBuf);
+  }
+
+  private processSubBlock(
+    srcL: Float32Array,
+    srcR: Float32Array,
+    dstL: Float32Array,
+    dstR: Float32Array,
+    offset: number,
+    frames: number,
+    scSrcL?: Float32Array | null,
+    scSrcR?: Float32Array | null,
+    transportResolver?: ClapTransportResolver,
+  ): boolean {
+    this.refreshViews();
+    this.inL.set(srcL.subarray(offset, offset + frames), 0);
+    this.inR.set(srcR.subarray(offset, offset + frames), 0);
+    const useSc = this.hasSidechain && Boolean(scSrcL) && Boolean(scSrcR);
+    if (useSc && scSrcL && scSrcR) {
+      this.scL.set(scSrcL.subarray(offset, offset + frames), 0);
+      this.scR.set(scSrcR.subarray(offset, offset + frames), 0);
+      this.dv.setUint32(this.processPtr + 24, 2, true);
+    } else {
+      this.dv.setUint32(this.processPtr + 24, 1, true);
+    }
+
+    const blockStart = this.startOffsetFrames + this.processedFrames;
+    const blockEnd = blockStart + frames;
+
+    if (!this.notesSorted && this.scheduledNotes.length > 0) {
+      const kindOrder = (k: ClapNoteEvent['kind']) =>
+        k === 'off' ? 0 : k === 'param' ? 1 : k === 'on' ? 2 : 3;
+      this.scheduledNotes.sort((a, b) => a.sample - b.sample || kindOrder(a.kind) - kindOrder(b.kind));
+      this.notesSorted = true;
+      this.noteCursor = 0;
+      while (
+        this.noteCursor < this.scheduledNotes.length &&
+        this.scheduledNotes[this.noteCursor].sample < blockStart
+      ) {
+        this.noteCursor++;
+      }
+    }
+
+    let evIdx = 0;
+    const paramCount = Math.min(this.pendingCount, MAX_CLAP_EVENTS);
+    this.pendingCount = 0;
+    for (let i = 0; i < paramCount; i++) {
+      const base = this.eventsPoolPtr + evIdx * 48;
+      const sampleOffset = Math.min(Math.max(0, frames - 1), this.pendingOffsets[i]) >>> 0;
+      this.dv.setUint32(base + 0, 48, true);
+      this.dv.setUint32(base + 4, sampleOffset, true);
+      this.dv.setUint16(base + 8, 0, true);
+      this.dv.setUint16(base + 10, this.pendingKinds[i] === 1 ? 6 : 5, true);
+      this.dv.setUint32(base + 12, 0, true);
+      this.dv.setUint32(base + 16, this.pendingIds[i], true);
+      this.dv.setUint32(base + 20, 0, true);
+      this.dv.setInt32(base + 24, -1, true);
+      this.dv.setInt16(base + 28, -1, true);
+      this.dv.setInt16(base + 30, -1, true);
+      this.dv.setInt16(base + 32, -1, true);
+      this.dv.setFloat64(base + 40, this.pendingVals[i], true);
+      this.evOrder[evIdx] = evIdx;
+      this.evTimes[evIdx] = sampleOffset;
+      this.evRanks[evIdx] = 1;
+      evIdx++;
+    }
+
+    if (this.rawNotes.length > 0) {
+      for (const rn of this.rawNotes) {
+        if (evIdx >= MAX_CLAP_EVENTS) break;
+        const base = this.eventsPoolPtr + evIdx * 48;
+        const sampleOffset = Math.max(0, Math.min(frames - 1, rn.offset)) >>> 0;
+        if (rn.kind === 4) {
+          this.dv.setUint32(base + 0, 40, true);
+          this.dv.setUint32(base + 4, sampleOffset, true);
+          this.dv.setUint16(base + 8, 0, true);
+          this.dv.setUint16(base + 10, 4, true);
+          this.dv.setUint32(base + 12, 0, true);
+          this.dv.setInt32(base + 16, rn.exprId | 0, true);
+          this.dv.setInt32(base + 20, -1, true);
+          this.dv.setInt16(base + 24, rn.port, true);
+          this.dv.setInt16(base + 26, rn.channel, true);
+          this.dv.setInt16(base + 28, rn.key, true);
+          this.dv.setUint16(base + 30, 0, true);
+          this.dv.setFloat64(base + 32, rn.value, true);
+          this.evRanks[evIdx] = 3;
+        } else {
+          this.dv.setUint32(base + 0, 40, true);
+          this.dv.setUint32(base + 4, sampleOffset, true);
+          this.dv.setUint16(base + 8, 0, true);
+          this.dv.setUint16(base + 10, rn.kind & 0xffff, true);
+          this.dv.setUint32(base + 12, 0, true);
+          this.dv.setInt32(base + 16, -1, true);
+          this.dv.setInt16(base + 20, rn.port, true);
+          this.dv.setInt16(base + 22, rn.channel, true);
+          this.dv.setInt16(base + 24, rn.key, true);
+          this.dv.setUint16(base + 26, 0, true);
+          this.dv.setFloat64(base + 32, rn.value, true);
+          this.evRanks[evIdx] = rn.kind === 0 ? 2 : 0;
+        }
+        this.evOrder[evIdx] = evIdx;
+        this.evTimes[evIdx] = sampleOffset;
+        evIdx++;
+      }
+      this.rawNotes.length = 0;
+    }
+
+    while (
+      evIdx < MAX_CLAP_EVENTS &&
+      this.noteCursor < this.scheduledNotes.length &&
+      this.scheduledNotes[this.noteCursor].sample < blockEnd
+    ) {
+      const note = this.scheduledNotes[this.noteCursor++];
+      const sampleOffset = Math.max(0, Math.min(frames - 1, note.sample - blockStart)) >>> 0;
+      const base = this.eventsPoolPtr + evIdx * 48;
+      if (note.kind === 'param') {
+        this.dv.setUint32(base + 0, 48, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
+        this.dv.setUint16(base + 8, 0, true);
+        this.dv.setUint16(base + 10, 5, true); // CLAP_EVENT_PARAM_VALUE
+        this.dv.setUint32(base + 12, 0, true);
+        this.dv.setUint32(base + 16, (note.paramId ?? 0) >>> 0, true);
+        this.dv.setUint32(base + 20, 0, true);
+        this.dv.setInt32(base + 24, -1, true);
+        this.dv.setInt16(base + 28, -1, true);
+        this.dv.setInt16(base + 30, -1, true);
+        this.dv.setInt16(base + 32, -1, true);
+        this.dv.setFloat64(base + 40, note.value ?? 0, true);
+        this.evRanks[evIdx] = 1;
+      } else if (note.kind === 'expr') {
+        this.dv.setUint32(base + 0, 40, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
+        this.dv.setUint16(base + 8, 0, true);
+        this.dv.setUint16(base + 10, 4, true); // CLAP_EVENT_NOTE_EXPRESSION
+        this.dv.setUint32(base + 12, 0, true);
+        this.dv.setInt32(base + 16, (note.expressionId ?? 2) | 0, true);
+        this.dv.setInt32(base + 20, -1, true);
+        this.dv.setInt16(base + 24, 0, true);
+        this.dv.setInt16(base + 26, note.channel, true);
+        this.dv.setInt16(base + 28, note.midi, true);
+        this.dv.setUint16(base + 30, 0, true);
+        this.dv.setFloat64(base + 32, note.value ?? 0, true);
+        this.evRanks[evIdx] = 3;
+      } else {
+        this.dv.setUint32(base + 0, 40, true);
+        this.dv.setUint32(base + 4, sampleOffset, true);
+        this.dv.setUint16(base + 8, 0, true);
+        this.dv.setUint16(base + 10, note.kind === 'on' ? 0 : 1, true);
+        this.dv.setUint32(base + 12, 0, true);
+        this.dv.setInt32(base + 16, -1, true);
+        this.dv.setInt16(base + 20, 0, true);
+        this.dv.setInt16(base + 22, note.channel, true);
+        this.dv.setInt16(base + 24, note.midi, true);
+        this.dv.setUint16(base + 26, 0, true);
+        this.dv.setFloat64(base + 32, note.velocity, true);
+        this.evRanks[evIdx] = note.kind === 'on' ? 2 : 0;
+      }
+      this.evOrder[evIdx] = evIdx;
+      this.evTimes[evIdx] = sampleOffset;
+      evIdx++;
+    }
+
+    // Stable insertion-sort merged block events by ascending sampleOffset, then off -> param -> on -> expr
+    for (let k = 1; k < evIdx; k++) {
+      const idxKey = this.evOrder[k];
+      const tKey = this.evTimes[idxKey];
+      const rKey = this.evRanks[idxKey];
+      let j = k;
+      while (j > 0) {
+        const prevIdx = this.evOrder[j - 1];
+        const prevT = this.evTimes[prevIdx];
+        if (prevT < tKey || (prevT === tKey && this.evRanks[prevIdx] <= rKey)) break;
+        this.evOrder[j] = prevIdx;
+        j--;
+      }
+      this.evOrder[j] = idxKey;
+    }
+    this.activeEventCount = evIdx;
+
+    // Populate live CLAP 1.2 ClapEventTransport for tempo-synced plugins
+    const posSec = blockStart / Math.max(8000, this.sampleRate);
+    const liveBpmRaw = transportResolver?.bpmAtSec?.(posSec);
+    const liveBpm =
+      typeof liveBpmRaw === 'number' && Number.isFinite(liveBpmRaw) && liveBpmRaw > 0
+        ? liveBpmRaw
+        : this.bpm;
+    const rawBeats = transportResolver?.secToBeat?.(posSec);
+    const posBeats =
+      typeof rawBeats === 'number' && Number.isFinite(rawBeats)
+        ? Math.max(0, rawBeats)
+        : posSec * (liveBpm / 60);
+    const beatsPerBar = this.tsigNum * (4 / Math.max(1, this.tsigDen));
+    const hasBarFns = Boolean(transportResolver?.barAtBeat && transportResolver?.barStartBeat);
+    const barNumber = hasBarFns
+      ? (transportResolver!.barAtBeat!(posBeats) | 0)
+      : Math.floor(posBeats / Math.max(0.25, beatsPerBar));
+    const rawBarStart = hasBarFns
+      ? transportResolver!.barStartBeat!(posBeats)
+      : barNumber * beatsPerBar;
+    const barStartBeats = Number.isFinite(rawBarStart) ? Math.max(0, rawBarStart) : barNumber * beatsPerBar;
+    const fixedFactor = 2147483648;
+    const writeI64 = (off: number, v: number) => {
+      const r = Math.round(v);
+      this.dv.setUint32(off, r >>> 0, true);
+      this.dv.setInt32(off + 4, Math.floor(r / 4294967296) | 0, true);
+    };
+    this.dv.setUint32(this.transportPtr + 16, 1 | 2 | 4 | 8 | 16, true);
+    writeI64(this.transportPtr + 24, posBeats * fixedFactor);
+    writeI64(this.transportPtr + 32, posSec * fixedFactor);
+    this.dv.setFloat64(this.transportPtr + 40, liveBpm, true);
+    this.dv.setFloat64(this.transportPtr + 48, 0, true);
+    writeI64(this.transportPtr + 88, barStartBeats * fixedFactor);
+    this.dv.setInt32(this.transportPtr + 96, barNumber | 0, true);
+    this.dv.setUint16(this.transportPtr + 100, this.tsigNum & 0xffff, true);
+    this.dv.setUint16(this.transportPtr + 102, this.tsigDen & 0xffff, true);
+    writeI64(this.processPtr + 0, this.processedFrames);
+    this.dv.setUint32(this.processPtr + 8, frames >>> 0, true);
+    this.processedFrames += frames;
+
+    try {
+      this.fnProcess(this.pluginPtr, this.processPtr);
+    } catch (err) {
+      console.warn('[clap] WCLAP process failed:', err);
+      return false;
+    }
+
+    this.refreshViews();
+    dstL.set(this.outL.subarray(0, frames), offset);
+    dstR.set(this.outR.subarray(0, frames), offset);
+    return true;
+  }
+
+  public processBlock(
+    srcL: Float32Array,
+    srcR: Float32Array,
+    dstL: Float32Array,
+    dstR: Float32Array,
+    frames: number,
+    scSrcL?: Float32Array | null,
+    scSrcR?: Float32Array | null,
+    transportResolver?: ClapTransportResolver,
+  ): boolean {
+    let offset = 0;
+    while (offset < frames) {
+      const count = Math.min(MAX_CLAP_BLOCK, frames - offset);
+      if (!this.processSubBlock(srcL, srcR, dstL, dstR, offset, count, scSrcL, scSrcR, transportResolver)) {
+        return false;
+      }
+      offset += count;
+    }
+    return true;
   }
 
   public destroy(): void {
