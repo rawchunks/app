@@ -1,5 +1,5 @@
 import { api } from './client';
-import { watch } from './stream';
+import { UnpaidError, watch } from './stream';
 import { sanitizeError } from './voices';
 import type { LicenseSource, Scan } from '../schema';
 
@@ -246,8 +246,8 @@ export interface VoiceControlParams {
   vibratoRate?: number;
   /** Vibrato pitch excursion in cents (`0..150`). */
   vibratoDepth?: number;
-  /** Vocal fry correction amount (`0..1` or boolean). */
-  fryCorrection?: boolean | number;
+  /** Vocal fry correction amount (`0..1`). */
+  fryCorrection?: number;
 }
 
 export interface EditSubmissionPayload extends VoiceControlParams {
@@ -310,18 +310,6 @@ export async function isolateStems(
   });
 }
 
-export async function commit(
-  payload: Record<string, unknown>,
-  userAddress?: string,
-): Promise<Response> {
-  return api.fetch('/api/editing/commit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    ...(userAddress ? { userAddress } : {}),
-    body: JSON.stringify(payload),
-  });
-}
-
 export async function fetchWip(
   songId: string,
   userAddress?: string,
@@ -358,4 +346,97 @@ export async function composePattern(
     ...(signal ? { signal } : {}),
     body: JSON.stringify(payload),
   });
+}
+
+export interface SynthRenderNote {
+  pitch: number;
+  startSec: number;
+  durationSec: number;
+  velocity: number;
+  bendSemitones?: number;
+  pressure?: number;
+  slide?: number;
+}
+
+export interface SynthRenderPayload {
+  songId?: string;
+  refAudioB64?: string;
+  refAudioUrl?: string;
+  notes: SynthRenderNote[];
+  durationSec?: number;
+  sampleRate?: number;
+  eulerSteps?: number;
+  seed?: number;
+  storeInCas?: boolean;
+}
+
+export interface SynthRenderCas {
+  hash: string;
+  key: string;
+  url: string;
+  size: number;
+  contentType: string;
+  deduplicated: boolean;
+}
+
+export interface SynthRenderResult {
+  audioB64: string;
+  sampleRate: number;
+  durationSec: number;
+  elapsedMs: number;
+  contentType: string;
+  cas?: SynthRenderCas;
+}
+
+export async function renderSynth(
+  payload: SynthRenderPayload,
+  options?: { userAddress?: string; signal?: AbortSignal },
+): Promise<SynthRenderResult> {
+  const res = await api.fetch('/api/editing/synth/render', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    ...(options?.userAddress ? { userAddress: options.userAddress } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    body: JSON.stringify(payload),
+  });
+
+  if (res.status === 402) {
+    const errData = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    throw new UnpaidError(
+      typeof errData?.error === 'string' && errData.error ? errData.error : 'Payment required',
+    );
+  }
+
+  const data = (await res.json().catch((err) => {
+    console.warn('[editing] Failed to parse synth render response JSON:', err);
+    return null;
+  })) as Record<string, unknown> | null;
+
+  if (!res.ok || typeof data?.audioB64 !== 'string' || !data.audioB64) {
+    throw new Error(sanitizeError(data?.error, 'Could not clone instrument audio.'));
+  }
+
+  const rawCas = data.cas;
+  const cas =
+    rawCas &&
+    typeof rawCas === 'object' &&
+    typeof (rawCas as Record<string, unknown>).url === 'string'
+      ? (rawCas as SynthRenderCas)
+      : undefined;
+
+  return {
+    audioB64: data.audioB64,
+    sampleRate:
+      typeof data.sampleRate === 'number' && Number.isFinite(data.sampleRate)
+        ? data.sampleRate
+        : 48000,
+    durationSec:
+      typeof data.durationSec === 'number' && Number.isFinite(data.durationSec)
+        ? data.durationSec
+        : 0,
+    elapsedMs:
+      typeof data.elapsedMs === 'number' && Number.isFinite(data.elapsedMs) ? data.elapsedMs : 0,
+    contentType: typeof data.contentType === 'string' ? data.contentType : 'audio/wav',
+    ...(cas ? { cas } : {}),
+  };
 }

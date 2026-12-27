@@ -6,7 +6,7 @@ import { ensureMasterChainDevices, getMasterEqDevice, getMasterLimiterDevice } f
 import { useMobile } from '@/hooks/use-viewport';
 import { getDecodedAudioBuffer } from '@/lib/audio/fetch';
 import { dawEngine } from '@/lib/daw/engine';
-import { dspHost } from '@/lib/daw/host';
+import { analyzeDrumResynthBuffer, dspHost } from '@/lib/daw/host';
 import { detectKeyAndChords, detectTempoAndBeats, extractMelodyF0 } from '@/lib/daw/neural';
 import { shortcutLabel } from '@/lib/daw/shortcuts';
 import { secondsPerBar } from '@/lib/daw/snap';
@@ -106,32 +106,43 @@ const METER_CHOICES: ReadonlyArray<[number, number]> = [
 
 const STOCK_DEVICES: ReadonlyArray<{ kind: DeviceKind; name: string; desc: string }> = [
   { kind: 'sculpt', name: 'Wave Sculpt', desc: 'Shape punch, warmth, and drive' },
-  { kind: 'eq', name: '8-Band EQ', desc: 'Dynamic M/S and surgical equalizer' },
-  { kind: 'comp', name: 'Compressor', desc: 'VCA, Opto, FET, and multiband dynamics' },
+  { kind: 'eq', name: '8-Band EQ', desc: '24-band dynamic M/S, linear phase, and surgical equalizer' },
+  { kind: 'comp', name: 'Compressor', desc: 'VCA, Opto, FET, multiband, and upward/downward dynamics' },
   { kind: 'exciter', name: 'Harmonic Exciter', desc: 'Air sheen with sibilance guard' },
-  { kind: 'saturator', name: 'Saturator', desc: 'Analog tape and tube harmonic warmth' },
-  { kind: 'reverb', name: 'Reverb', desc: 'Room, hall, and plate space' },
-  { kind: 'delay', name: 'Stereo Delay', desc: 'Tempo-synced echo and ping-pong' },
-  { kind: 'filter', name: 'Resonant Filter', desc: 'Lowpass, highpass, and bandpass filter' },
-  { kind: 'pitch', name: 'Pitch & Tune', desc: 'Scale-locked vocal and instrument tuning' },
-  { kind: 'modulator', name: 'Modulator', desc: 'Chorus, flanger, and phaser motion' },
-  { kind: 'limiter', name: 'True-Peak Limiter', desc: 'Mastering ceiling, clipper, and dither' },
+  { kind: 'saturator', name: 'Saturator', desc: 'Analog tape, tube, ringfold, vintage clock, and harmonic warmth' },
+  { kind: 'clipper', name: 'Clipper', desc: 'Zero-latency 8x oversampled soft, hard, and wavefold clipper' },
+  { kind: 'reverb', name: 'Reverb', desc: 'True stereo hall, room, vintage, bloom, and gated space' },
+  { kind: 'delay', name: 'Stereo Delay', desc: 'Tempo-synced echo, ping-pong, lo-fi clock, and spectral unmask' },
+  { kind: 'filter', name: 'Resonant Filter', desc: 'Diode acid, 15-mode, 42 dB steep, slew, dispersion, and vowel filter' },
+  { kind: 'pitch', name: 'Pitch & Tune', desc: 'Scale-locked vocal and polyphonic instrument tuning' },
+  { kind: 'modulator', name: 'Modulator', desc: 'Chorus, ensemble, flanger, phaser, and vibe motion' },
+  { kind: 'limiter', name: 'True-Peak Limiter', desc: 'Mastering ceiling, clipper, loudness target, and dither' },
 ];
 
 const BUILTIN_PLUGINS: ReadonlyArray<{ id: string; name: string; desc: string }> = [
-  { id: 'space.rawchunks.amp', name: 'Amp', desc: 'Tube guitar and bass amp with cabinet contour' },
+  { id: 'space.rawchunks.amp', name: 'Amp', desc: 'Tube guitar and bass amp with dual cabinet contour' },
   { id: 'space.rawchunks.denoise', name: 'Voice Clean', desc: 'Adaptive vocal noise reduction, voice focus, and room de-reverb' },
-  { id: 'space.rawchunks.sculptor', name: 'Balance', desc: 'Spectral balance shaper with tilt and sidechain' },
+  { id: 'space.rawchunks.sculptor', name: 'Balance', desc: 'Spectral balance shaper with tilt, imprint, and sidechain' },
   { id: 'space.rawchunks.deess', name: 'De-Ess', desc: 'Dynamic vocal sibilance attenuation' },
-  { id: 'space.rawchunks.align', name: 'Align', desc: 'Sub-millisecond multi-mic time alignment' },
+  { id: 'space.rawchunks.align', name: 'Align', desc: 'Sub-millisecond multi-mic and phrase time alignment' },
   { id: 'space.rawchunks.phase', name: 'Phase', desc: 'Sub-sample phase alignment, all-pass rotation, and auto-lock' },
   { id: 'space.rawchunks.tuner', name: 'Tuner', desc: 'Chromatic strobe tuner with mute toggle and cents readout' },
   { id: 'space.rawchunks.space', name: 'Orbit', desc: '3D spatial dome and object orbit processor' },
-  { id: 'space.rawchunks.synth', name: 'Synth', desc: '64-voice polyphonic MPE VA, TZFM, wavetable, SuperSaw & Warm Rhodes FM synth' },
+  { id: 'space.rawchunks.synth', name: 'Synth', desc: '64-voice polyphonic MPE VA, TZFM, wavetable, SuperSaw, Tine FM, Acid, Delta & FoldFM synth' },
   { id: 'space.rawchunks.mtrans', name: 'Multiband Transient', desc: '3-band low, mid, and high attack & sustain transient shaper' },
-  { id: 'space.rawchunks.vocoder', name: 'Vocoder', desc: '24-band live vocoder with formant shift, carrier ADSR & chord carrier' },
-  { id: 'space.rawchunks.split', name: 'Split', desc: '3-band crossover, Mid-Side, and parallel splitter with per-band width & drive' },
-  { id: 'space.rawchunks.formant', name: 'Formant', desc: 'Vocal-tract formant sculptor for throat shift, gender, breath, and presence' },
+  { id: 'space.rawchunks.vocoder', name: 'Vocoder', desc: '24-band live vocoder with band map, formant shift, and chord carrier' },
+  { id: 'space.rawchunks.split', name: 'Split', desc: '3-band crossover, Mid-Side, parallel, and percussive/tonal splitter with Haas width' },
+  { id: 'space.rawchunks.formant', name: 'Formant', desc: 'Vocal-tract formant sculptor and scale-locked stereo harmonizer' },
+  { id: 'space.rawchunks.repair', name: 'Repair', desc: 'Real-time de-click, de-clip, harmonic de-hum, and de-plosive restoration' },
+  { id: 'space.rawchunks.plate', name: 'Plate', desc: 'Physical steel plate, spring, and nonlinear shimmer reverb' },
+  { id: 'space.rawchunks.conv', name: 'Convolve', desc: 'Zero-latency true stereo impulse convolver with 10 procedural creative spaces' },
+  { id: 'space.rawchunks.gate', name: 'Gate', desc: 'Dynamics gate/ducker, 16-step rhythmic pulse shaper, and M/S spectral gate' },
+  { id: 'space.rawchunks.granule', name: 'Granule', desc: '64-grain stereo granular cloud with 4 playheads, key snap, and morph macro' },
+  { id: 'space.rawchunks.midifx', name: 'MidiFX', desc: 'Zero-latency MIDI arp, parallel chords, acid bass, amalgam, trio, and mutate' },
+  { id: 'space.rawchunks.shift', name: 'Shift', desc: '3-band stereo frequency shifter with quadrature fuzz and MIDI tracking' },
+  { id: 'space.rawchunks.glitch', name: 'Glitch', desc: 'Dual 16-step beat-synced stutter, 4-corner XY morph, and stateful repeater' },
+  { id: 'space.rawchunks.modal', name: 'Modal', desc: 'Polyphonic cross-feedback delay matrix, 48-band coil bank, and atomic resonator' },
+  { id: 'space.rawchunks.swarm', name: 'Swarm', desc: '16-voice MPE flocking wavetable, stochastic walk, fold, and wave-terrain synth' },
 ];
 
 function scoreItem(item: Item, tokens: readonly string[]): number {
@@ -186,6 +197,7 @@ export const Palette: React.FC<Props> = ({
   const [category, setCategory] = useState<Category>('all');
   const [page, setPage] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
+  const abMatchByTrackRef = useRef<Map<string, boolean>>(new Map());
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const perPage = isMobile ? 4 : 7;
@@ -372,6 +384,128 @@ export const Palette: React.FC<Props> = ({
           useDawStore.getState().toggleAbCompare();
           const active = useDawStore.getState().abCompareOriginal;
           toast.message(active ? 'A/B: Original' : 'A/B: Processed Mix');
+        },
+      },
+      {
+        id: 'track-match-ab',
+        title: 'Match A/B',
+        subtitle: 'Toggle loudness-matched delay-aligned dry/wet rack comparison on active track',
+        category: 'devices',
+        keywords: 'match ab loudness dry wet compare rack level',
+        run: () => {
+          const prev = abMatchByTrackRef.current.get(targetId) ?? false;
+          const next = !prev;
+          abMatchByTrackRef.current.set(targetId, next);
+          if (typeof dawEngine.setTrackAbMatch === 'function') {
+            dawEngine.setTrackAbMatch(targetId, next);
+          }
+          toast.message(next ? 'Match A/B: Loudness-Matched Dry' : 'Match A/B: Processed Chain');
+        },
+      },
+      {
+        id: 'instr-resynth-drum',
+        title: 'Resynth Drum',
+        subtitle: 'Extract pitch, modal partials, and noise from audio into drum synthesis',
+        category: 'tracks',
+        keywords: 'resynth drum modal fm hit analyze audio percussion',
+        run: async () => {
+          const st = useDawStore.getState();
+          const srcTrack =
+            st.tracks.find((t) => t.id === targetId && t.clips.length > 0) ??
+            st.tracks.find((t) => t.id !== 'master' && t.clips.length > 0);
+          const clip = srcTrack?.clips[0];
+          const buf =
+            clip?.buffer ??
+            (srcTrack && clip ? dawEngine.getClipAudioBuffer(srcTrack.id, clip.id) : undefined) ??
+            (clip?.url ? await getDecodedAudioBuffer(clip.url, 'high').catch(() => undefined) : undefined);
+
+          if (buf && buf.length >= 64) {
+            const ch0 = buf.getChannelData(0);
+            const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+            const len = Math.min(buf.length, Math.round((buf.sampleRate || 48000) * 2));
+            const mono = new Float32Array(len);
+            for (let i = 0; i < len; i++) {
+              mono[i] = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+            }
+            const model = await analyzeDrumResynthBuffer(mono, buf.sampleRate || 48000);
+            const drumTrack =
+              st.tracks.find((t) => t.type === 'sequencer' || t.instrumentKind === 'drums') ??
+              st.addInstrumentTrack('drums', 'Drums');
+            const existingDev = (drumTrack.devices ?? []).find((d) => d.kind === 'drums');
+            const dev = existingDev ?? st.addTrackDevice(drumTrack.id, 'drums');
+            const f0 =
+              model.partials[0]?.freqHz ||
+              Array.from(model.pitchHz).find((hz) => hz > 25 && hz < 4000) ||
+              65;
+            const ratio = model.partials.length >= 2 && f0 > 0 ? model.partials[1].freqHz / f0 : 1.5;
+            const isInharmonic = Math.abs(ratio - Math.round(ratio)) > 0.14;
+            const pitchSemi = Math.max(-12, Math.min(12, Math.round(12 * Math.log2(f0 / 55))));
+            const avgDecay =
+              model.partials.length > 0
+                ? model.partials.slice(0, 4).reduce((acc, p) => acc + p.decaySec, 0) /
+                  Math.min(4, model.partials.length)
+                : 0.35;
+            const decayScale = Math.max(0.1, Math.min(2.0, Number((avgDecay / 0.25).toFixed(2))));
+            const centroidHz =
+              model.partials.length > 0
+                ? model.partials.reduce((acc, p) => acc + p.freqHz * p.amp, 0) /
+                  Math.max(1e-6, model.partials.reduce((acc, p) => acc + p.amp, 0))
+                : 1200;
+            const toneVal = Math.max(0, Math.min(1, Number((Math.log2(Math.max(80, centroidHz) / 80) / 8).toFixed(2))));
+            st.updateTrackDevice(drumTrack.id, dev.id, {
+              params: {
+                kit: isInharmonic ? 'modal' : 'fm',
+                tone: toneVal,
+                voicePitch0: pitchSemi,
+                voiceDecay0: decayScale,
+              },
+            });
+            st.setSelectedTrackId(drumTrack.id);
+            st.setActiveWorkbenchTab('instruments');
+            onOpenTool('drums');
+            toast.success(
+              `Resynthesized ${Math.round(f0)} Hz (${model.partials.length} partials) → ${isInharmonic ? 'MODAL' : 'FM'}`,
+            );
+            return;
+          }
+
+          st.setActiveWorkbenchTab('instruments');
+          onOpenTool('drums');
+          st.openSynthModal('sequencer');
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('daw:drum-resynth'));
+          }
+        },
+      },
+      {
+        id: 'instr-neural-clone',
+        title: 'Neural Clone',
+        subtitle: 'Clone a 3-second sample into a playable instrument phrase in Sampler',
+        category: 'ai',
+        keywords: 'neural clone instrument sampler 3s render voice synth',
+        run: () => {
+          const st = useDawStore.getState();
+          st.setActiveWorkbenchTab('instruments');
+          onOpenTool('sample');
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('daw:sampler-clone'));
+          }
+        },
+      },
+      {
+        id: 'instr-burn-midifx',
+        title: 'Burn MidiFX',
+        subtitle: 'Commit MidiFX pattern output into concrete editable MIDI notes on Keys',
+        category: 'tracks',
+        keywords: 'burn midifx commit arp acid chord amalgam trio mutate midi notes keys',
+        run: () => {
+          const st = useDawStore.getState();
+          st.setActiveWorkbenchTab('instruments');
+          onOpenTool('keys');
+          st.openSynthModal('pianoroll');
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('daw:keys-burn-midifx'));
+          }
         },
       },
       {
@@ -1377,8 +1511,10 @@ export const Palette: React.FC<Props> = ({
               sourceSec: Number(((clip.offset || 0) + tSec).toFixed(4)),
               timelineSec: Number(((clip.startTime || 0) + tSec).toFixed(4)),
             }));
+            const nextMode = clip.warpMode ?? 'sliced';
             st.setClipWarpMarkers(tr.id, clip.id, markers);
-            dspHost.setClipWarpMarkers(tr.id, clip.id, markers);
+            st.setClipWarpMode(tr.id, clip.id, nextMode);
+            dspHost.setClipWarpMarkers(tr.id, clip.id, markers, nextMode);
             toast.success(`Marked ${markers.length} transient warp pins`);
           } catch (err) {
             console.warn('[palette] slice transients failed:', err);
@@ -1405,7 +1541,7 @@ export const Palette: React.FC<Props> = ({
       });
     }
 
-    // BUILT-IN STUDIO PLUGINS (15)
+    // BUILT-IN STUDIO PLUGINS (23)
     for (const plugin of BUILTIN_PLUGINS) {
       list.push({
         id: `plugin-${plugin.id}`,
