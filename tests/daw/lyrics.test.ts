@@ -263,6 +263,115 @@ describe('Phase 2: WebGPU 120 Hz Compute STFT, Stereo-Split + RMS & Zero Per-Fra
     // 1 spectrogram quad (4 verts) + 4 stereo-split waveform strips (Peak L, RMS L, Peak R, RMS R) = 5 draw calls
     expect(drawCalls).toHaveLength(5);
     renderer.dispose();
+    expect(mockDevice.destroy).toHaveBeenCalledTimes(1);
+    renderer.dispose();
+    expect(mockDevice.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('destroys WebGPU device on fallback/release without leaking and never double-destroys on dispose()', async () => {
+    const makeMockSetup = (opts?: { popErr?: { message: string } | null }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 96;
+      const listeners = new Map<string, Set<(ev: any) => void>>();
+      let resolveLost!: (info: { reason?: string; message?: string }) => void;
+      const lost = new Promise<{ reason?: string; message?: string }>((resolve) => {
+        resolveLost = resolve;
+      });
+      const destroy = vi.fn(() => {
+        // Real WebGPU resolves device.lost when destroy() is called
+        resolveLost({ reason: 'destroyed', message: 'Device destroyed' });
+      });
+      const popErrorScope = vi.fn().mockResolvedValue(opts?.popErr ?? null);
+      const mockDevice: WebGpuDevice = {
+        features: new Set(),
+        queue: {
+          writeBuffer: vi.fn(),
+          writeTexture: vi.fn(),
+          submit: vi.fn(),
+        },
+        lost,
+        addEventListener: vi.fn((type: string, fn: (ev: any) => void) => {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(fn);
+        }),
+        removeEventListener: vi.fn((type: string, fn: (ev: any) => void) => {
+          listeners.get(type)?.delete(fn);
+        }),
+        pushErrorScope: vi.fn(),
+        popErrorScope,
+        createShaderModule: vi.fn(() => ({})),
+        createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: () => ({}) })),
+        createComputePipeline: vi.fn(() => ({ getBindGroupLayout: () => ({}) })),
+        createBuffer: vi.fn(() => ({ destroy: vi.fn() })),
+        createTexture: vi.fn(() => ({ createView: () => ({}), destroy: vi.fn() })),
+        createSampler: vi.fn(() => ({})),
+        createBindGroup: vi.fn(() => ({})),
+        createCommandEncoder: vi.fn(() => ({
+          beginRenderPass: () => ({
+            setPipeline: vi.fn(),
+            setBindGroup: vi.fn(),
+            setVertexBuffer: vi.fn(),
+            draw: vi.fn(),
+            end: vi.fn(),
+          }),
+          finish: () => ({}),
+        })),
+        destroy,
+      };
+      vi.spyOn(canvas, 'getContext').mockImplementation((id: string) => {
+        if (id === 'webgpu') {
+          return {
+            configure: vi.fn(),
+            getCurrentTexture: () => ({ createView: () => ({}), destroy: vi.fn() }),
+          } as unknown as RenderingContext;
+        }
+        return null;
+      });
+      const gpuApi: WebGpuNavigatorApi = {
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+        requestAdapter: async () => ({
+          features: new Set(),
+          requestDevice: async () => mockDevice,
+        }),
+      };
+      return { canvas, mockDevice, gpuApi, listeners, resolveLost };
+    };
+
+    // 1. Runtime uncapturederror degrades to fallback, destroys device once, and dispose() does NOT double-destroy
+    const runtimeSetup = makeMockSetup();
+    const backendChanges: string[] = [];
+    const runtimeRenderer = new GpuWaveRenderer(runtimeSetup.canvas, {
+      gpuApi: runtimeSetup.gpuApi,
+      allowWebGl2Fallback: false,
+      onBackendChange: (b) => backendChanges.push(b),
+    });
+    expect(await runtimeRenderer.init()).toBe('webgpu');
+    expect(runtimeSetup.mockDevice.destroy).toHaveBeenCalledTimes(0);
+
+    for (const fn of runtimeSetup.listeners.get('uncapturederror') ?? []) {
+      fn({ error: { message: 'Validation failure' } });
+    }
+    await Promise.resolve();
+    expect(runtimeRenderer.backend).toBe('canvas2d');
+    expect(runtimeSetup.mockDevice.removeEventListener).toHaveBeenCalledWith('uncapturederror', expect.any(Function));
+    expect(runtimeSetup.mockDevice.destroy).toHaveBeenCalledTimes(1);
+    expect(backendChanges).toEqual(['webgpu', 'canvas2d']);
+
+    runtimeRenderer.dispose();
+    expect(runtimeSetup.mockDevice.destroy).toHaveBeenCalledTimes(1);
+
+    // 2. Init validation error releases & destroys device immediately on fallback, and dispose() does NOT double-destroy
+    const initErrSetup = makeMockSetup({ popErr: { message: 'Shader compile error' } });
+    const initErrRenderer = new GpuWaveRenderer(initErrSetup.canvas, {
+      gpuApi: initErrSetup.gpuApi,
+      allowWebGl2Fallback: false,
+    });
+    expect(await initErrRenderer.init()).toBe('canvas2d');
+    expect(initErrSetup.mockDevice.destroy).toHaveBeenCalledTimes(1);
+
+    initErrRenderer.dispose();
+    expect(initErrSetup.mockDevice.destroy).toHaveBeenCalledTimes(1);
   });
 });
 

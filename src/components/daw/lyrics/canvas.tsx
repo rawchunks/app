@@ -1,8 +1,10 @@
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Maximize2, Pencil, Sparkles } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Maximize2, Pencil, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
+import { UnpaidError } from '@/lib/api/stream';
 import { Languages } from '@/components/songs/languages';
+import { Popover } from '@/components/ui/popover';
 import { Tooltip } from '@/components/ui/tooltip';
 import { IdentityContext } from '@/contexts/identity';
 import { useMobile, useSize } from '@/hooks/use-viewport';
@@ -10,12 +12,22 @@ import {
   mapPlayheadTimeToSourceTime,
   mapSourceTimeToPlayheadTime,
 } from '@/lib/audio/sculpt';
+import { dawEngine } from '@/lib/daw/engine';
+import { extractWordSpans, resolveVocalTrack, selectWordForRepaint, type WordSpan } from '@/lib/daw/lyrics';
 import { useDawStore } from '@/lib/daw/store';
+import type { Device, DeviceKind } from '@/lib/daw/types';
+import {
+  applyWordTargetedAutomation,
+  listAutomatableDeviceParams,
+  resolveWordTargetParam,
+} from '@/lib/daw/window';
 import { bindWheel } from '@/lib/dom/wheel';
 import { clock } from '@/lib/format';
+import { openGate } from '@/lib/gate';
 import { alignEditorLyrics } from '@/lib/lyrics/api';
 import { isBracketOnlyLine } from '@/lib/lyrics/blocks';
 import { getTagDescription } from '@/lib/lyrics/tags';
+import { useStore } from '@/lib/store';
 import {
   buildDisplayAlignment,
   computeTagRanges,
@@ -25,6 +37,14 @@ import {
 import { Highlight, type LyricsPagerMeta } from './highlight';
 
 const PRIMARY_STRUCTURE_TAGS = ['[Verse]', '[Chorus]', '[Bridge]', '[Outro]'] as const;
+const WORD_FX_QUICK_STOCK: ReadonlyArray<{ kind: DeviceKind; label: string }> = [
+  { kind: 'reverb', label: 'Reverb' },
+  { kind: 'delay', label: 'Delay' },
+  { kind: 'filter', label: 'Filter' },
+  { kind: 'saturator', label: 'Drive' },
+];
+const WORD_FX_RAMP_MS = [15, 30, 60] as const;
+const WORD_FX_DEVICES_PER_PAGE = 6;
 const EDIT_WHEEL_STEP_PX = 48;
 const EDIT_WHEEL_COOLDOWN_MS = 160;
 const EDIT_WHEEL_IDLE_RESET_MS = 260;
@@ -177,36 +197,90 @@ export const Canvas: React.FC<CanvasProps> = ({
   const setSelection = useDawStore((s) => s.setSelection);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const duration = useDawStore((s) => s.duration);
+  const tracks = useDawStore((s) => s.tracks);
+  const selectedTrackId = useDawStore((s) => s.selectedTrackId);
 
   const triggerAlignLyrics = useCallback(
     async (customText?: string) => {
       const targetText = (customText ?? lyrics).trim();
-      if (!targetText || targetText === '[Instrumental]') return;
+      if (!targetText || targetText === '[Instrumental]') {
+        toast.info('Add or extract lyrics first before syncing to timeline');
+        return;
+      }
       if (onAlignLyrics) {
         onAlignLyrics(targetText);
         return;
       }
-      const activeAddr = identity?.userAddress || identity?.readAddress || '';
-      if (!songId || !activeAddr || isAligningLyrics) return;
-      setLyricsStatus({ isAligningLyrics: true });
-      try {
-        const res = await alignEditorLyrics(songId, {
-          userAddress: activeAddr,
-          lyrics: targetText,
-          vocalLanguage: vocalLanguage || undefined,
-        });
-        if (res.alignment && Array.isArray(res.alignment.lines) && res.alignment.lines.length > 0) {
-          setLyricsAlignment(res.alignment);
-          setLyrics(targetText);
-          toast.success('Lyrics synced with timeline');
-        } else {
-          toast.info('Could not align lyrics to audio');
+      if (!songId || isAligningLyrics) return;
+
+      const resolveActiveAddr = () => {
+        const appState = useStore.getState();
+        return (
+          identity?.userAddress ||
+          identity?.readAddress ||
+          appState.userAddress ||
+          appState.evmAddress ||
+          appState.svmAddress ||
+          ''
+        ).trim();
+      };
+
+      const run = async (retry: boolean): Promise<void> => {
+        let activeAddr = resolveActiveAddr();
+        if (!activeAddr) {
+          if (retry) {
+            toast.error('Sign in to align lyrics with the timeline');
+            return;
+          }
+          const unlocked = await openGate({
+            steps: ['login', 'terms'],
+            action: 'studio',
+          });
+          if (!unlocked) return;
+          activeAddr = resolveActiveAddr();
+          if (!activeAddr) {
+            toast.error('Sign in to align lyrics with the timeline');
+            return;
+          }
         }
-      } catch (err) {
-        toast.error(sanitizeUiError(err, 'Could not sync lyrics to timeline'));
-      } finally {
-        setLyricsStatus({ isAligningLyrics: false });
-      }
+
+        setLyricsStatus({ isAligningLyrics: true });
+        try {
+          const res = await alignEditorLyrics(songId, {
+            userAddress: activeAddr,
+            lyrics: targetText,
+            vocalLanguage: vocalLanguage || undefined,
+          });
+          if (res.alignment && Array.isArray(res.alignment.lines) && res.alignment.lines.length > 0) {
+            setLyricsAlignment(res.alignment);
+            setLyrics(targetText);
+            toast.success('Lyrics synced with timeline');
+          } else {
+            toast.info('Could not align lyrics to audio');
+          }
+        } catch (err) {
+          if (err instanceof UnpaidError) {
+            setLyricsStatus({ isAligningLyrics: false });
+            if (
+              !retry &&
+              (await openGate({
+                steps: ['terms', 'funding'],
+                action: 'studio',
+                reason: 'Out of credits. Add credits to continue.',
+                force: true,
+              }))
+            ) {
+              return run(true);
+            }
+            return;
+          }
+          toast.error(sanitizeUiError(err, 'Could not sync lyrics to timeline'));
+        } finally {
+          setLyricsStatus({ isAligningLyrics: false });
+        }
+      };
+
+      await run(false);
     },
     [
       lyrics,
@@ -229,7 +303,16 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [hasLocalLyricsEdit, setHasLocalLyricsEdit] = useState<boolean>(false);
   const [localLanguageModalOpen, setLocalLanguageModalOpen] = useState<boolean>(false);
   const [editPageIdx, setEditPageIdx] = useState<number>(0);
+  const [wordFxOpen, setWordFxOpen] = useState<boolean>(false);
+  const [activeWordIdx, setActiveWordIdx] = useState<number>(-1);
+  const [wordFxDeviceId, setWordFxDeviceId] = useState<string>('');
+  const [wordFxParamKey, setWordFxParamKey] = useState<string>('');
+  const [wordFxPeakRaw, setWordFxPeakRaw] = useState<number | null>(null);
+  const [wordFxRampMs, setWordFxRampMs] = useState<number>(30);
+  const [wordFxDevicePage, setWordFxDevicePage] = useState<number>(0);
   const lyricsCanvasRef = useRef<HTMLTextAreaElement | null>(null);
+  const wordAnchorRef = useRef<HTMLElement | null>(null);
+  const wordFxBtnRef = useRef<HTMLButtonElement | null>(null);
   const { width: editorW, height: editorH } = useSize(lyricsCanvasRef);
   const [editMetrics, setEditMetrics] = useState<{ maxRows: number; charsPerRow: number }>({
     maxRows: mode === 'overlay' ? 14 : 6,
@@ -255,6 +338,228 @@ export const Canvas: React.FC<CanvasProps> = ({
     () => buildDisplayAlignment(lyrics, lyricsAlignment),
     [lyrics, lyricsAlignment],
   );
+
+  const alignedWordSpans = useMemo<WordSpan[]>(() => {
+    if (!displayAlignment) return [];
+    const { sculpt: activeSculpt, clipStart, clipDuration: rawClipDuration } =
+      resolveEffectiveLyricsSculpt(tracks);
+    const clipDuration = duration || rawClipDuration || 60;
+    return extractWordSpans(displayAlignment, clipDuration).map((sp) => {
+      const startSec = mapSourceTimeToPlayheadTime(
+        Math.max(0, sp.startSec),
+        clipStart,
+        clipDuration,
+        activeSculpt,
+      );
+      const endSec = mapSourceTimeToPlayheadTime(
+        Math.max(sp.startSec + 0.04, sp.endSec),
+        clipStart,
+        clipDuration,
+        activeSculpt,
+      );
+      return {
+        ...sp,
+        startSec: Number(startSec.toFixed(4)),
+        endSec: Number(Math.max(startSec + 0.04, endSec).toFixed(4)),
+      };
+    });
+  }, [displayAlignment, tracks, duration]);
+
+  const activeFxTrack = useMemo(
+    () =>
+      tracks.find((t) => t.id === selectedTrackId) ??
+      resolveVocalTrack(tracks, selectedTrackId) ??
+      tracks[0] ??
+      null,
+    [tracks, selectedTrackId],
+  );
+
+  const automatableDevices = useMemo<Device[]>(() => {
+    if (!activeFxTrack) return [];
+    return (activeFxTrack.devices ?? []).filter((d) => listAutomatableDeviceParams(d).length > 0);
+  }, [activeFxTrack]);
+
+  const activeWordSpan =
+    activeWordIdx >= 0 && activeWordIdx < alignedWordSpans.length
+      ? alignedWordSpans[activeWordIdx]
+      : null;
+
+  const selectedFxDevice = useMemo(
+    () =>
+      automatableDevices.find((d) => d.id === wordFxDeviceId) ?? automatableDevices[0] ?? null,
+    [automatableDevices, wordFxDeviceId],
+  );
+
+  const selectedDeviceParams = useMemo(
+    () => (selectedFxDevice ? listAutomatableDeviceParams(selectedFxDevice) : []),
+    [selectedFxDevice],
+  );
+
+  const selectedParamSpec = useMemo(() => {
+    if (!selectedFxDevice) return null;
+    return (
+      selectedDeviceParams.find((p) => p.paramKey === wordFxParamKey) ??
+      resolveWordTargetParam(selectedFxDevice) ??
+      selectedDeviceParams[0] ??
+      null
+    );
+  }, [selectedFxDevice, selectedDeviceParams, wordFxParamKey]);
+
+  const commitWordDeviceThrow = useCallback(
+    (
+      device: Device,
+      span: WordSpan,
+      opts?: { paramKey?: string; peakRaw?: number },
+    ) => {
+      if (!activeFxTrack) return;
+      const st = useDawStore.getState();
+      const target = resolveWordTargetParam(device, opts?.paramKey);
+      if (!target) {
+        toast.info(`No automatable parameter on ${device.name}`);
+        return;
+      }
+      const laneParam = `device:${device.id}:${target.paramKey}`;
+      const existingLane = st.automationLanes.find(
+        (l) => l.trackId === activeFxTrack.id && l.param === laneParam,
+      );
+      const result = applyWordTargetedAutomation({
+        trackId: activeFxTrack.id,
+        device,
+        paramKey: target.paramKey,
+        startSec: span.startSec,
+        endSec: span.endSec,
+        peakRaw: opts?.peakRaw,
+        rampSec: wordFxRampMs / 1000,
+        existingLane,
+        totalDuration: Math.max(st.duration || duration || 0, span.endSec + 0.5),
+        autoMode: activeFxTrack.autoMode,
+      });
+
+      st.pushHistory();
+      if (result.isWetParam && !existingLane) {
+        st.updateTrackDevice(activeFxTrack.id, device.id, {
+          enabled: true,
+          bypassed: false,
+          params: { [result.paramKey]: result.baseRaw },
+        });
+      } else if (!device.enabled || device.bypassed) {
+        st.updateTrackDevice(activeFxTrack.id, device.id, {
+          enabled: true,
+          bypassed: false,
+        });
+      }
+      st.upsertAutomationLane(result.lane);
+      st.setAutomationVisible(true);
+      dawEngine.setAutomationLane(result.lane, device.kind, device.pluginId);
+      toast.success(`Scoped ${device.name} · ${result.paramName} on "${span.word}"`);
+    },
+    [activeFxTrack, wordFxRampMs, duration],
+  );
+
+  const handleQuickMountWordFx = useCallback(
+    (kind: DeviceKind, span: WordSpan) => {
+      if (!activeFxTrack) return;
+      const st = useDawStore.getState();
+      let dev = (st.tracks.find((t) => t.id === activeFxTrack.id)?.devices ?? []).find(
+        (d) => d.kind === kind,
+      );
+      if (!dev) {
+        dev = st.addTrackDevice(activeFxTrack.id, kind);
+      }
+      setWordFxDeviceId(dev.id);
+      const target = resolveWordTargetParam(dev);
+      if (target) {
+        setWordFxParamKey(target.paramKey);
+        setWordFxPeakRaw(target.peakRaw);
+      }
+      commitWordDeviceThrow(dev, span);
+    },
+    [activeFxTrack, commitWordDeviceThrow],
+  );
+
+  const openWordFxForSpanIdx = useCallback(
+    (idx: number, anchorEl: HTMLElement | null) => {
+      if (idx < 0 || idx >= alignedWordSpans.length) return;
+      wordAnchorRef.current = anchorEl ?? wordFxBtnRef.current;
+      setActiveWordIdx(idx);
+      const firstDev = automatableDevices[0] ?? null;
+      if (firstDev) {
+        setWordFxDeviceId(firstDev.id);
+        const param = resolveWordTargetParam(firstDev);
+        setWordFxParamKey(param?.paramKey ?? '');
+        setWordFxPeakRaw(param?.peakRaw ?? null);
+      } else {
+        setWordFxDeviceId('');
+        setWordFxParamKey('');
+        setWordFxPeakRaw(null);
+      }
+      setWordFxDevicePage(0);
+      setWordFxOpen(true);
+    },
+    [alignedWordSpans.length, automatableDevices],
+  );
+
+  const handleWordSurfaceClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (alignedWordSpans.length === 0) return;
+      const wordEl = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+        '.toolbox-lyrics-sync-word',
+      );
+      if (!wordEl) return;
+      const clickedText = (wordEl.textContent ?? '').trim();
+      if (!clickedText) return;
+      const curSec = useDawStore.getState().playhead;
+
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < alignedWordSpans.length; i++) {
+        const sp = alignedWordSpans[i];
+        if (sp.word.trim() !== clickedText) continue;
+        const dist = Math.abs(sp.startSec - curSec);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) {
+        for (let i = 0; i < alignedWordSpans.length; i++) {
+          const dist = Math.abs(alignedWordSpans[i].startSec - curSec);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+      }
+      if (bestIdx >= 0) {
+        openWordFxForSpanIdx(bestIdx, wordEl);
+      }
+    },
+    [alignedWordSpans, openWordFxForSpanIdx],
+  );
+
+  const handleOpenNearestWordFx = useCallback(() => {
+    if (alignedWordSpans.length === 0) return;
+    if (wordFxOpen) {
+      setWordFxOpen(false);
+      return;
+    }
+    const curSec = useDawStore.getState().playhead;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < alignedWordSpans.length; i++) {
+      const sp = alignedWordSpans[i];
+      if (curSec >= sp.startSec && curSec <= sp.endSec) {
+        bestIdx = i;
+        break;
+      }
+      const dist = Math.abs(sp.startSec - curSec);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    openWordFxForSpanIdx(bestIdx, wordFxBtnRef.current);
+  }, [alignedWordSpans, wordFxOpen, openWordFxForSpanIdx]);
 
   const hasLyricsText = lyrics.trim().length > 0;
   const isShowingLyricsEditor = isEditingLyricsCanvas || !displayAlignment;
@@ -785,33 +1090,56 @@ export const Canvas: React.FC<CanvasProps> = ({
             </Tooltip>
           ))}
         </div>
-        <Tooltip
-          title={followPlayhead ? 'Follow Playhead (ON)' : 'Follow Playhead (OFF)'}
-          description="Automatically turn lyrics pages to track playback"
-        >
-          <button
-            type="button"
-            className={`lyrics-follow-btn ${followPlayhead ? 'is-on' : ''}`}
-            onClick={() => setFollowPlayhead((prev) => !prev)}
-            aria-pressed={followPlayhead}
+        <div className="lyrics-toolbar-right">
+          {!isShowingLyricsEditor && alignedWordSpans.length > 0 && (
+            <Tooltip
+              title="Word FX"
+              description="Click any word pill or open here to scope a 4-point FX throw to that word"
+            >
+              <button
+                ref={wordFxBtnRef}
+                type="button"
+                className={`lyrics-wordfx-btn ${wordFxOpen ? 'is-on' : ''}`}
+                aria-haspopup="dialog"
+                aria-expanded={wordFxOpen}
+                aria-label="Word-targeted FX"
+                onClick={handleOpenNearestWordFx}
+              >
+                <SlidersHorizontal size={11} />
+                <span>FX</span>
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip
+            title={followPlayhead ? 'Follow Playhead (ON)' : 'Follow Playhead (OFF)'}
+            description="Automatically turn lyrics pages to track playback"
           >
-            <span className="lyrics-follow-full">FOLLOW PLAYHEAD</span>
-            <span className="lyrics-follow-short">FOLLOW</span>
-          </button>
-        </Tooltip>
+            <button
+              type="button"
+              className={`lyrics-follow-btn ${followPlayhead ? 'is-on' : ''}`}
+              onClick={() => setFollowPlayhead((prev) => !prev)}
+              aria-pressed={followPlayhead}
+            >
+              <span className="lyrics-follow-full">FOLLOW PLAYHEAD</span>
+              <span className="lyrics-follow-short">FOLLOW</span>
+            </button>
+          </Tooltip>
+        </div>
       </div>
 
       {!isShowingLyricsEditor && displayAlignment ? (
-        <Highlight
-          alignment={displayAlignment}
-          selection={selection}
-          followPlayhead={followPlayhead}
-          onFollowChange={setFollowPlayhead}
-          onStartEdit={(lineIdx) => startEditingLyrics(lineIdx)}
-          onToggleLoop={onToggleLoop}
-          onOpenCreate={onOpenCreate}
-          onPagerMeta={onPagerMeta}
-        />
+        <div className="lyrics-sync-host" onClick={handleWordSurfaceClick}>
+          <Highlight
+            alignment={displayAlignment}
+            selection={selection}
+            followPlayhead={followPlayhead}
+            onFollowChange={setFollowPlayhead}
+            onStartEdit={(lineIdx) => startEditingLyrics(lineIdx)}
+            onToggleLoop={onToggleLoop}
+            onOpenCreate={onOpenCreate}
+            onPagerMeta={onPagerMeta}
+          />
+        </div>
       ) : (
         <div className="toolbox-lyrics-editor-wrap">
           <textarea
@@ -1038,6 +1366,229 @@ export const Canvas: React.FC<CanvasProps> = ({
           </div>
         </div>
       )}
+
+      <Popover
+        open={wordFxOpen && Boolean(activeWordSpan)}
+        onClose={() => setWordFxOpen(false)}
+        anchorRef={wordAnchorRef}
+        placement="top"
+        align="center"
+        mobileSheet
+        sheetTitle={
+          activeWordSpan ? `WORD FX · "${activeWordSpan.word}"` : 'WORD FX'
+        }
+        className="lyrics-wfx-popover"
+        role="dialog"
+        ariaLabel="Word-targeted FX throw"
+      >
+        {activeWordSpan && (
+          <div className="lyrics-wfx-body" onClick={(e) => e.stopPropagation()}>
+            <div className="lyrics-wfx-head">
+              <div className="lyrics-wfx-word-nav">
+                <button
+                  type="button"
+                  className="lyrics-pager-btn"
+                  disabled={activeWordIdx <= 0}
+                  aria-label="Previous word"
+                  onClick={() => setActiveWordIdx((i) => Math.max(0, i - 1))}
+                >
+                  <ChevronLeft size={11} />
+                </button>
+                <span className="lyrics-wfx-word-chip">&ldquo;{activeWordSpan.word}&rdquo;</span>
+                <button
+                  type="button"
+                  className="lyrics-pager-btn"
+                  disabled={activeWordIdx >= alignedWordSpans.length - 1}
+                  aria-label="Next word"
+                  onClick={() =>
+                    setActiveWordIdx((i) => Math.min(alignedWordSpans.length - 1, i + 1))
+                  }
+                >
+                  <ChevronRight size={11} />
+                </button>
+              </div>
+              <span className="lyrics-wfx-meta">
+                {clock(activeWordSpan.startSec)}–{clock(activeWordSpan.endSec)}
+                {activeFxTrack ? ` · ${activeFxTrack.name}` : ''}
+              </span>
+            </div>
+
+            {automatableDevices.length > 0 && (() => {
+              const totalDevPages = Math.max(
+                1,
+                Math.ceil(automatableDevices.length / WORD_FX_DEVICES_PER_PAGE),
+              );
+              const safeDevPage = Math.min(wordFxDevicePage, totalDevPages - 1);
+              const pageDevs = automatableDevices.slice(
+                safeDevPage * WORD_FX_DEVICES_PER_PAGE,
+                (safeDevPage + 1) * WORD_FX_DEVICES_PER_PAGE,
+              );
+              return (
+                <div className="lyrics-wfx-section">
+                  <div className="lyrics-wfx-section-head">
+                    <span className="lyrics-wfx-label">TRACK FX (1-CLICK THROW)</span>
+                    {totalDevPages > 1 && (
+                      <div className="lyrics-pager">
+                        <button
+                          type="button"
+                          className="lyrics-pager-btn"
+                          disabled={safeDevPage <= 0}
+                          aria-label="Previous devices"
+                          onClick={() => setWordFxDevicePage((p) => Math.max(0, p - 1))}
+                        >
+                          ‹
+                        </button>
+                        <span className="lyrics-pager-count">
+                          {safeDevPage + 1}/{totalDevPages}
+                        </span>
+                        <button
+                          type="button"
+                          className="lyrics-pager-btn"
+                          disabled={safeDevPage >= totalDevPages - 1}
+                          aria-label="Next devices"
+                          onClick={() =>
+                            setWordFxDevicePage((p) => Math.min(totalDevPages - 1, p + 1))
+                          }
+                        >
+                          ›
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="lyrics-wfx-dev-grid">
+                    {pageDevs.map((dev) => {
+                      const active = selectedFxDevice?.id === dev.id;
+                      return (
+                        <button
+                          key={dev.id}
+                          type="button"
+                          className={`lyrics-wfx-pill ${active ? 'is-selected' : ''}`}
+                          onClick={() => {
+                            setWordFxDeviceId(dev.id);
+                            const param = resolveWordTargetParam(dev);
+                            setWordFxParamKey(param?.paramKey ?? '');
+                            setWordFxPeakRaw(param?.peakRaw ?? null);
+                            commitWordDeviceThrow(dev, activeWordSpan);
+                          }}
+                        >
+                          {dev.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {selectedFxDevice && selectedParamSpec && (
+              <div className="lyrics-wfx-custom">
+                <div className="lyrics-wfx-custom-row">
+                  <select
+                    className="lyrics-wfx-select"
+                    aria-label="Word FX parameter"
+                    value={selectedParamSpec.paramKey}
+                    onChange={(e) => {
+                      const nextKey = e.target.value;
+                      setWordFxParamKey(nextKey);
+                      const matched = selectedDeviceParams.find((p) => p.paramKey === nextKey);
+                      if (matched) setWordFxPeakRaw(matched.peakRaw);
+                    }}
+                  >
+                    {selectedDeviceParams.map((p) => (
+                      <option key={p.paramKey} value={p.paramKey}>
+                        {selectedFxDevice.name} · {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="toolbox-lyrics-mode-btn is-edit-pill"
+                    onClick={() => {
+                      commitWordDeviceThrow(selectedFxDevice, activeWordSpan, {
+                        paramKey: selectedParamSpec.paramKey,
+                        peakRaw: wordFxPeakRaw ?? selectedParamSpec.peakRaw,
+                      });
+                    }}
+                  >
+                    APPLY
+                  </button>
+                </div>
+                <div className="lyrics-wfx-slider-row">
+                  <span className="lyrics-wfx-label">PEAK</span>
+                  <input
+                    type="range"
+                    className="lyrics-wfx-range"
+                    aria-label="Word FX peak value"
+                    min={selectedParamSpec.min}
+                    max={selectedParamSpec.max}
+                    step={Math.max(0.001, (selectedParamSpec.max - selectedParamSpec.min) / 100)}
+                    value={Math.max(
+                      selectedParamSpec.min,
+                      Math.min(
+                        selectedParamSpec.max,
+                        wordFxPeakRaw ?? selectedParamSpec.peakRaw,
+                      ),
+                    )}
+                    onChange={(e) => setWordFxPeakRaw(Number(e.target.value))}
+                  />
+                  <span className="lyrics-wfx-val">
+                    {(wordFxPeakRaw ?? selectedParamSpec.peakRaw).toFixed(
+                      selectedParamSpec.max - selectedParamSpec.min >= 20 ? 1 : 2,
+                    )}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="lyrics-wfx-section">
+              <div className="lyrics-wfx-section-head">
+                <span className="lyrics-wfx-label">QUICK THROW</span>
+                <div className="lyrics-wfx-ramps" role="group" aria-label="Envelope ramp time">
+                  {WORD_FX_RAMP_MS.map((ms) => (
+                    <button
+                      key={ms}
+                      type="button"
+                      className={`lyrics-wfx-ramp-btn ${wordFxRampMs === ms ? 'active' : ''}`}
+                      onClick={() => setWordFxRampMs(ms)}
+                    >
+                      {ms}ms
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="lyrics-wfx-quick-row">
+                {WORD_FX_QUICK_STOCK.map((item) => (
+                  <button
+                    key={item.kind}
+                    type="button"
+                    className="lyrics-wfx-pill"
+                    onClick={() => handleQuickMountWordFx(item.kind, activeWordSpan)}
+                  >
+                    + {item.label}
+                  </button>
+                ))}
+                {onOpenCreate && (
+                  <button
+                    type="button"
+                    className="lyrics-wfx-pill is-accent"
+                    onClick={() => {
+                      selectWordForRepaint(
+                        activeWordSpan,
+                        duration || activeWordSpan.endSec + 1,
+                        () => onOpenCreate(),
+                      );
+                      setWordFxOpen(false);
+                    }}
+                  >
+                    <Sparkles size={10} />
+                    <span>Repaint</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </Popover>
 
       <Languages
         isOpen={isLanguageModalOpen}
