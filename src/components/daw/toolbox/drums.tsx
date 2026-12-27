@@ -8,6 +8,7 @@ import {
   Maximize2,
   Plus,
   Shuffle,
+  Sparkles,
   Trash2,
   Volume2,
 } from 'lucide-react';
@@ -20,7 +21,9 @@ import {
   type SequencerVoice,
 } from '@/lib/daw/types';
 import { dawEngine } from '@/lib/daw/engine';
-import { DRUM_OUT_BUS_MAP, encodeDrumVoice } from '@/lib/daw/host';
+import { DRUM_OUT_BUS_MAP, analyzeDrumResynthBuffer, encodeDrumVoice } from '@/lib/daw/host';
+import { decodeAudioFile } from '@/lib/audio/peaks';
+import { getDecodedAudioBuffer } from '@/lib/audio/fetch';
 import { midiHost, midiNoteToDrumVoice } from '@/lib/daw/midi';
 import { DRUM_STEPS } from '@/lib/daw/notes';
 import { GM_DRUM_KIT } from '@/lib/daw/strudel/parse';
@@ -55,13 +58,20 @@ export interface DrumsProps {
 }
 
 export type DrumRateId = 'half' | 'trip' | '1x' | '2x';
-export type DrumKitId = '808' | '909' | 'acoustic';
+export type DrumKitId = '808' | '909' | 'acoustic' | 'fm' | 'modal';
+export type DrumPatternLogic = 'none' | 'or' | 'and' | 'xor';
+export type DrumMapMotion = 'orbit' | 'path' | 'drift' | 'jitter';
 
 export interface DrumVoiceState extends SequencerVoice {
   voiceId?: number;
   chokeGroup?: number; // 0 = OFF, 1..7
   rate?: DrumRateId; // non-destructive per-lane playback rate
   stepOffsetsMs?: number[]; // per-step micro-timing nudge (-40..+40 ms)
+  probability?: number[]; // per-step trigger probability (0..1)
+  ratchet?: number[]; // per-step ratchet subdivisions (1..8)
+  stepLength?: number; // per-lane step count (1..64)
+  patternLogic?: DrumPatternLogic; // OR / AND / XOR combinator
+  pLocks?: Record<number, Record<string, number>>; // per-step pitch/decay/pan locks
 }
 
 export interface DrumVoiceSpec {
@@ -87,15 +97,37 @@ export const POLY_RATES: ReadonlyArray<{
   { id: '2x', label: '2×', factor: 2, desc: 'Double-time 1/32 lane rate (preserves all steps)' },
 ] as const;
 
-const DRUM_KITS: ReadonlyArray<{ id: DrumKitId; label: string }> = [
-  { id: '808', label: '808' },
-  { id: '909', label: '909' },
-  { id: 'acoustic', label: 'ACOUSTIC' },
+export const DRUM_KITS: ReadonlyArray<{ id: DrumKitId; label: string; code: number }> = [
+  { id: '808', label: '808', code: 0 },
+  { id: '909', label: '909', code: 1 },
+  { id: 'acoustic', label: 'ACOUSTIC', code: 2 },
+  { id: 'fm', label: 'FM', code: 3 },
+  { id: 'modal', label: 'MODAL', code: 4 },
 ] as const;
 
+export const KIT_PRESETS = DRUM_KITS;
+
 const CHOKE_GROUP_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
+const RATCHET_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
+const PATTERN_LOGIC_OPTIONS: ReadonlyArray<{ id: DrumPatternLogic; label: string }> = [
+  { id: 'none', label: 'OFF' },
+  { id: 'or', label: 'OR' },
+  { id: 'and', label: 'AND' },
+  { id: 'xor', label: 'XOR' },
+] as const;
+const MAP_MOTION_OPTIONS: ReadonlyArray<{ id: DrumMapMotion; label: string }> = [
+  { id: 'orbit', label: 'ORBIT' },
+  { id: 'path', label: 'PATH' },
+  { id: 'drift', label: 'DRIFT' },
+  { id: 'jitter', label: 'JITTER' },
+] as const;
+const BEAT_MAP_GRID = 17;
+const MAX_LANE_STEPS = 64;
 const MAX_OFFSET_MS = 40;
 const VOICES_PER_BANK = 8;
+const VOICE_BASE_HZ: readonly number[] = [
+  55, 195, 7200, 6800, 1200, 950, 92, 132, 178, 5200, 4800, 560, 2400, 8200, 240, 48,
+];
 
 const DRUM_VOICE_META: ReadonlyArray<{
   name: string;
@@ -161,17 +193,54 @@ function clampOffsetMs(val: unknown): number {
   return Math.max(-MAX_OFFSET_MS, Math.min(MAX_OFFSET_MS, n));
 }
 
+function clampProb(val: unknown): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : 1;
+  return Math.max(0, Math.min(1, Number(n.toFixed(2))));
+}
+
+function clampRatchet(val: unknown): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? Math.round(val) : 1;
+  return Math.max(1, Math.min(8, n));
+}
+
+function clampStepLength(val: unknown, fallback = DRUM_STEPS): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? Math.round(val) : fallback;
+  return Math.max(1, Math.min(MAX_LANE_STEPS, n));
+}
+
+function normalizePatternLogic(val: unknown): DrumPatternLogic {
+  if (val === 'or' || val === 'and' || val === 'xor') return val;
+  return 'none';
+}
+
+function normalizeDrumKit(raw: unknown): DrumKitId {
+  if (raw === '808' || raw === '909' || raw === 'acoustic' || raw === 'fm' || raw === 'modal') {
+    return raw;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.max(0, Math.min(DRUM_KITS.length - 1, Math.round(raw)));
+    return DRUM_KITS[idx]?.id ?? '909';
+  }
+  return '909';
+}
+
 function createEmptyVoices16(stepCount = DRUM_STEPS): DrumVoiceState[] {
+  const len = clampStepLength(stepCount, DRUM_STEPS);
   return DRUM_KIT_16.map((spec) => ({
     voiceId: spec.voiceId,
     name: spec.name,
-    steps: new Array<boolean>(stepCount).fill(false),
-    velocity: new Array<number>(stepCount).fill(spec.defaultVel),
+    steps: new Array<boolean>(len).fill(false),
+    velocity: new Array<number>(len).fill(spec.defaultVel),
     muted: false,
     volume: 1,
     chokeGroup: spec.defaultChoke,
     rate: '1x',
-    stepOffsetsMs: new Array<number>(stepCount).fill(0),
+    stepOffsetsMs: new Array<number>(len).fill(0),
+    probability: new Array<number>(len).fill(1),
+    ratchet: new Array<number>(len).fill(1),
+    stepLength: len,
+    patternLogic: 'none',
+    pLocks: {},
   }));
 }
 
@@ -193,9 +262,12 @@ export function normalizeVoices16(
   chokeParam?: unknown,
 ): DrumVoiceState[] {
   const persistedChokes = parseChokeMapParam(chokeParam);
-  const stepLen = Math.max(
+  const stepLen = clampStepLength(
+    Math.max(
+      DRUM_STEPS,
+      ...(existing ?? []).map((v) => Math.max(v.steps?.length ?? DRUM_STEPS, v.stepLength ?? 0)),
+    ),
     DRUM_STEPS,
-    ...(existing ?? []).map((v) => v.steps?.length ?? DRUM_STEPS),
   );
   const base = createEmptyVoices16(stepLen);
   if (persistedChokes) {
@@ -217,12 +289,29 @@ export function normalizeVoices16(
     if (targetId < 0 || targetId >= DRUM_KIT_16.length) return;
 
     const spec = DRUM_KIT_16[targetId];
-    const steps = Array.from({ length: stepLen }, (_, s) => Boolean(raw.steps?.[s]));
-    const velocity = Array.from({ length: stepLen }, (_, s) => {
+    const laneLen = clampStepLength(ext.stepLength ?? raw.steps?.length ?? stepLen, stepLen);
+    const allocLen = Math.max(stepLen, laneLen);
+    const steps = Array.from({ length: allocLen }, (_, s) => Boolean(raw.steps?.[s]));
+    const velocity = Array.from({ length: allocLen }, (_, s) => {
       const v = raw.velocity?.[s];
       return typeof v === 'number' && Number.isFinite(v) ? Math.max(0.05, Math.min(1, v)) : spec.defaultVel;
     });
-    const stepOffsetsMs = Array.from({ length: stepLen }, (_, s) => clampOffsetMs(ext.stepOffsetsMs?.[s]));
+    const stepOffsetsMs = Array.from({ length: allocLen }, (_, s) => clampOffsetMs(ext.stepOffsetsMs?.[s]));
+    const probability = Array.from({ length: allocLen }, (_, s) => clampProb(ext.probability?.[s]));
+    const ratchet = Array.from({ length: allocLen }, (_, s) => clampRatchet(ext.ratchet?.[s]));
+    const pLocks: Record<number, Record<string, number>> = {};
+    if (ext.pLocks && typeof ext.pLocks === 'object') {
+      for (const [k, locks] of Object.entries(ext.pLocks)) {
+        const stepIdx = Number(k);
+        if (!Number.isInteger(stepIdx) || stepIdx < 0 || stepIdx >= allocLen) continue;
+        if (!locks || typeof locks !== 'object') continue;
+        const clean: Record<string, number> = {};
+        for (const [lk, lv] of Object.entries(locks)) {
+          if (typeof lv === 'number' && Number.isFinite(lv)) clean[lk] = lv;
+        }
+        if (Object.keys(clean).length > 0) pLocks[stepIdx] = clean;
+      }
+    }
     const chokeGroup =
       typeof ext.chokeGroup === 'number'
         ? clampChokeGroup(ext.chokeGroup, spec.defaultChoke)
@@ -244,6 +333,11 @@ export function normalizeVoices16(
       chokeGroup,
       rate: normalizeRateId(ext.rate),
       stepOffsetsMs,
+      probability,
+      ratchet,
+      stepLength: laneLen,
+      patternLogic: normalizePatternLogic(ext.patternLogic),
+      pLocks,
     };
   });
 
@@ -335,6 +429,71 @@ function computeEuclidean(hits: number, steps: number, rotation = 0): boolean[] 
   return out;
 }
 
+/**
+ * Deterministic 17x17 bilinear beat-map synthesizer morphing 4 corner groove archetypes
+ * (HOUSE [0,0], TRAP [1,0], BREAKS [0,1], AFRO [1,1]) + timbre coordinates.
+ */
+function buildBeatMapPattern(
+  mapX: number,
+  mapY: number,
+  stepCount: number,
+): {
+  stepsByVoice: boolean[][];
+  timbre: { punch: number; tone: number; subBody: number; rotHat: number; liveVar: number };
+} {
+  const u = Math.max(0, Math.min(1, mapX));
+  const v = Math.max(0, Math.min(1, mapY));
+  const c00 = GROOVE_PRESETS[0].pattern; // House
+  const c10 = GROOVE_PRESETS[2].pattern; // Trap
+  const c01 = GROOVE_PRESETS[3].pattern; // Breaks
+  const c11 = GROOVE_PRESETS[4].pattern; // Afro
+
+  const w00 = (1 - u) * (1 - v);
+  const w10 = u * (1 - v);
+  const w01 = (1 - u) * v;
+  const w11 = u * v;
+
+  const stepsByVoice: boolean[][] = Array.from({ length: DRUM_KIT_16.length }, (_, voiceIdx) => {
+    const s00 = new Set(c00[voiceIdx] ?? []);
+    const s10 = new Set(c10[voiceIdx] ?? []);
+    const s01 = new Set(c01[voiceIdx] ?? []);
+    const s11 = new Set(c11[voiceIdx] ?? []);
+    return Array.from({ length: stepCount }, (_, stepIdx) => {
+      const m = stepIdx % DRUM_STEPS;
+      const weight =
+        (s00.has(m) ? w00 : 0) +
+        (s10.has(m) ? w10 : 0) +
+        (s01.has(m) ? w01 : 0) +
+        (s11.has(m) ? w11 : 0);
+      const bias = ((voiceIdx * 7 + m * 13) % 17) / 68;
+      return weight >= 0.42 + bias * 0.16;
+    });
+  });
+
+  const timbre = {
+    punch: Number((0.45 + 0.45 * (0.6 * u + 0.4 * (1 - v))).toFixed(2)),
+    tone: Number((0.28 + 0.62 * (0.5 * u + 0.5 * v)).toFixed(2)),
+    subBody: Number((0.15 + 0.7 * (u * (1 - 0.35 * v))).toFixed(2)),
+    rotHat: Number((0.1 + 0.75 * v).toFixed(2)),
+    liveVar: Number((0.08 + 0.55 * (v * (0.5 + 0.5 * u))).toFixed(2)),
+  };
+
+  return { stepsByVoice, timbre };
+}
+
+function buildGrooveBendOffsets(
+  preset: 'push' | 'drag' | 'sbend' | 'flat',
+  stepCount: number,
+): number[] {
+  return Array.from({ length: stepCount }, (_, s) => {
+    const phase = (s % DRUM_STEPS) / DRUM_STEPS;
+    if (preset === 'flat') return 0;
+    if (preset === 'push') return Math.round(-Math.sin(phase * Math.PI) * 22);
+    if (preset === 'drag') return Math.round(Math.sin(phase * Math.PI) * 24);
+    return Math.round(Math.sin(phase * Math.PI * 2) * 26);
+  });
+}
+
 const isExplicitDrumTrack = (t: DAWTrack) =>
   t.type === 'sequencer' ||
   t.instrumentKind === 'drums' ||
@@ -367,11 +526,33 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
   const [isKeyRecEnabled, setIsKeyRecEnabled] = useState<boolean>(true);
   const [stepCursor, setStepCursor] = useState<number>(0);
   const [stepPage, setStepPage] = useState<number>(0);
-  const [subMode, setSubMode] = useState<'matrix' | 'pads' | 'euclid'>('matrix');
+  const [subMode, setSubMode] = useState<'matrix' | 'pads' | 'euclid' | 'map'>('matrix');
+  const [grooveMode, setGrooveMode] = useState<'swing' | 'bend'>('swing');
+  const [bendScope, setBendScope] = useState<'lane' | 'all'>('lane');
+  const [pLockOpen, setPLockOpen] = useState<boolean>(false);
+  const [logicPartnerIdx, setLogicPartnerIdx] = useState<number>(1);
+  const [mapCoord, setMapCoord] = useState<{ x: number; y: number }>({ x: 0.25, y: 0.25 });
+  const [mapMotion, setMapMotion] = useState<DrumMapMotion>('orbit');
+  const [mapRunning, setMapRunning] = useState<boolean>(false);
+  const [mapTarget, setMapTarget] = useState<'both' | 'pattern' | 'timbre'>('both');
+  const [mapPath, setMapPath] = useState<Array<{ x: number; y: number }>>([
+    { x: 0.2, y: 0.2 },
+    { x: 0.8, y: 0.25 },
+    { x: 0.75, y: 0.8 },
+    { x: 0.25, y: 0.75 },
+  ]);
+  const [resynthing, setResynthing] = useState<boolean>(false);
   const [activePadState, setActivePadState] = useState<{ voiceId: number; vel: number } | null>(null);
   const [euclidHits, setEuclidHits] = useState<number>(5);
   const [euclidRot, setEuclidRot] = useState<number>(0);
   const padTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resynthInputRef = useRef<HTMLInputElement | null>(null);
+  const bendCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mapPosRef = useRef<{ x: number; y: number }>({ x: 0.25, y: 0.25 });
+  const mapPhaseRef = useRef<number>(0);
+  const mapLastPatchRef = useRef<number>(0);
+  const mapDragPathRef = useRef<boolean>(false);
 
   const sequencerTrack =
     (track && isExplicitDrumTrack(track) ? track : null) ||
@@ -379,12 +560,15 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
     tracks.find((t) => isPopulatedStoreDrumTrack(t));
 
   const drumDevice = (sequencerTrack?.devices ?? []).find((d) => d.kind === 'drums') ?? null;
-  const kitRaw = drumDevice?.params?.kit;
-  const kit: DrumKitId =
-    kitRaw === '808' || kitRaw === '909' || kitRaw === 'acoustic' ? kitRaw : '909';
+  const kit: DrumKitId = normalizeDrumKit(drumDevice?.params?.kit);
   const punch = typeof drumDevice?.params?.punch === 'number' ? drumDevice.params.punch : 0.6;
   const tone = typeof drumDevice?.params?.tone === 'number' ? drumDevice.params.tone : 0.5;
   const swing = typeof drumDevice?.params?.swing === 'number' ? drumDevice.params.swing : 0;
+  const liveVar = typeof drumDevice?.params?.liveVar === 'number' ? drumDevice.params.liveVar : 0;
+  const loadGlitch =
+    typeof drumDevice?.params?.loadGlitch === 'number' ? drumDevice.params.loadGlitch : 0;
+  const subBody = typeof drumDevice?.params?.subBody === 'number' ? drumDevice.params.subBody : 0;
+  const rotHat = typeof drumDevice?.params?.rotHat === 'number' ? drumDevice.params.rotHat : 0;
 
   const { isModalOpen, setIsModalOpen } = useInstrumentModal({
     tool: 'sequencer',
@@ -447,6 +631,17 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
   const activePreviewSpec = DRUM_KIT_16[safeVoiceIdx] ?? DRUM_KIT_16[0];
   const selectedStepOffsetMs = clampOffsetMs(activePreviewVoice?.stepOffsetsMs?.[safeStepIdx]);
   const selectedStepVelocity = activePreviewVoice?.velocity?.[safeStepIdx] ?? activePreviewSpec.defaultVel;
+  const selectedStepProb = clampProb(activePreviewVoice?.probability?.[safeStepIdx]);
+  const selectedStepRatchet = clampRatchet(activePreviewVoice?.ratchet?.[safeStepIdx]);
+  const selectedVoiceLen = clampStepLength(
+    activePreviewVoice?.stepLength ?? activePreviewVoice?.steps?.length ?? DRUM_STEPS,
+    DRUM_STEPS,
+  );
+  const selectedVoiceLogic = normalizePatternLogic(activePreviewVoice?.patternLogic);
+  const selectedStepPLock = activePreviewVoice?.pLocks?.[safeStepIdx] ?? null;
+  const hasSelectedStepPLock = Boolean(
+    selectedStepPLock && Object.keys(selectedStepPLock).length > 0,
+  );
   const selectedVoiceChoke = clampChokeGroup(
     activePreviewVoice?.chokeGroup,
     activePreviewSpec.defaultChoke,
@@ -765,6 +960,572 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
     },
     [ensureDrumTrack, voices, chokeMapParam, commitVoices],
   );
+
+  const handleSetStepProb = useCallback(
+    (voiceIdx: number, stepIdx: number, prob: number) => {
+      const clamped = clampProb(prob);
+      const target = ensureDrumTrack();
+      const baseVoices = normalizeVoices16(
+        target.drumPattern ?? target.sequencerVoices ?? voices,
+        chokeMapParam,
+      );
+      const nextVoices = baseVoices.map((v, idx) => {
+        if (idx !== voiceIdx) return v;
+        const nextProb = Array.from({ length: v.steps.length }, (_, s) =>
+          s === stepIdx ? clamped : clampProb(v.probability?.[s]),
+        );
+        return { ...v, probability: nextProb };
+      });
+      commitVoices(target, nextVoices);
+    },
+    [ensureDrumTrack, voices, chokeMapParam, commitVoices],
+  );
+
+  const handleSetStepRatchet = useCallback(
+    (voiceIdx: number, stepIdx: number, ratchetVal: number) => {
+      const clamped = clampRatchet(ratchetVal);
+      const target = ensureDrumTrack();
+      const baseVoices = normalizeVoices16(
+        target.drumPattern ?? target.sequencerVoices ?? voices,
+        chokeMapParam,
+      );
+      const nextVoices = baseVoices.map((v, idx) => {
+        if (idx !== voiceIdx) return v;
+        const nextRatchet = Array.from({ length: v.steps.length }, (_, s) =>
+          s === stepIdx ? clamped : clampRatchet(v.ratchet?.[s]),
+        );
+        return { ...v, ratchet: nextRatchet };
+      });
+      commitVoices(target, nextVoices);
+      if (clamped > 1 && baseVoices[voiceIdx]?.steps[stepIdx]) {
+        const spec = DRUM_KIT_16[voiceIdx];
+        const stepMs = Math.max(25, Math.round((60_000 / Math.max(40, bpm) / 4) / clamped));
+        for (let r = 0; r < clamped; r++) {
+          setTimeout(() => {
+            if (spec) handleVoiceAudition(voiceIdx, Math.max(0.25, selectedStepVelocity * (1 - r * 0.06)));
+          }, r * stepMs);
+        }
+      }
+    },
+    [ensureDrumTrack, voices, chokeMapParam, commitVoices, bpm, handleVoiceAudition, selectedStepVelocity],
+  );
+
+  const handleSetStepPLock = useCallback(
+    (voiceIdx: number, stepIdx: number, key: 'pitch' | 'decay' | 'pan', val: number) => {
+      const target = ensureDrumTrack();
+      const baseVoices = normalizeVoices16(
+        target.drumPattern ?? target.sequencerVoices ?? voices,
+        chokeMapParam,
+      );
+      const nextVoices = baseVoices.map((v, idx) => {
+        if (idx !== voiceIdx) return v;
+        const prevLocks = { ...(v.pLocks ?? {}) };
+        const stepLock = { ...(prevLocks[stepIdx] ?? {}), [key]: val };
+        prevLocks[stepIdx] = stepLock;
+        return { ...v, pLocks: prevLocks };
+      });
+      commitVoices(target, nextVoices);
+      const paramKey =
+        key === 'pitch'
+          ? `voicePitch${voiceIdx}`
+          : key === 'decay'
+            ? `voiceDecay${voiceIdx}`
+            : `voicePan${voiceIdx}`;
+      patchDrumDevice({ [paramKey]: val });
+    },
+    [ensureDrumTrack, voices, chokeMapParam, commitVoices, patchDrumDevice],
+  );
+
+  const handleClearStepPLock = useCallback(
+    (voiceIdx: number, stepIdx: number) => {
+      const target = ensureDrumTrack();
+      const baseVoices = normalizeVoices16(
+        target.drumPattern ?? target.sequencerVoices ?? voices,
+        chokeMapParam,
+      );
+      const nextVoices = baseVoices.map((v, idx) => {
+        if (idx !== voiceIdx) return v;
+        const nextLocks = { ...(v.pLocks ?? {}) };
+        delete nextLocks[stepIdx];
+        return { ...v, pLocks: nextLocks };
+      });
+      commitVoices(target, nextVoices);
+    },
+    [ensureDrumTrack, voices, chokeMapParam, commitVoices],
+  );
+
+  const handleSetLaneStepLength = useCallback(
+    (voiceIdx: number, nextLen: number) => {
+      const clamped = clampStepLength(nextLen, DRUM_STEPS);
+      const target = ensureDrumTrack();
+      const baseVoices = normalizeVoices16(
+        target.drumPattern ?? target.sequencerVoices ?? voices,
+        chokeMapParam,
+      );
+      const nextMax = Math.max(
+        DRUM_STEPS,
+        clamped,
+        ...baseVoices.map((v, i) => (i === voiceIdx ? clamped : clampStepLength(v.stepLength ?? v.steps.length))),
+      );
+      const nextVoices = baseVoices.map((v, idx) => {
+        const spec = DRUM_KIT_16[idx];
+        const laneLen = idx === voiceIdx ? clamped : clampStepLength(v.stepLength ?? v.steps.length);
+        const steps = Array.from({ length: nextMax }, (_, s) =>
+          s < laneLen ? Boolean(v.steps[s]) : false,
+        );
+        const velocity = Array.from({ length: nextMax }, (_, s) => v.velocity[s] ?? spec.defaultVel);
+        const stepOffsetsMs = Array.from({ length: nextMax }, (_, s) => clampOffsetMs(v.stepOffsetsMs?.[s]));
+        const probability = Array.from({ length: nextMax }, (_, s) => clampProb(v.probability?.[s]));
+        const ratchet = Array.from({ length: nextMax }, (_, s) => clampRatchet(v.ratchet?.[s]));
+        return {
+          ...v,
+          steps,
+          velocity,
+          stepOffsetsMs,
+          probability,
+          ratchet,
+          stepLength: laneLen,
+        };
+      });
+      commitVoices(target, nextVoices);
+      if (stepCursor >= clamped) {
+        setStepCursor(Math.max(0, clamped - 1));
+      }
+    },
+    [ensureDrumTrack, voices, chokeMapParam, commitVoices, stepCursor],
+  );
+
+  const handleApplyPatternLogic = useCallback(
+    (voiceIdx: number, logic: DrumPatternLogic, partnerIdx: number) => {
+      const target = ensureDrumTrack();
+      const baseVoices = normalizeVoices16(
+        target.drumPattern ?? target.sequencerVoices ?? voices,
+        chokeMapParam,
+      );
+      const partner = baseVoices[Math.max(0, Math.min(DRUM_KIT_16.length - 1, partnerIdx))];
+      const nextVoices = baseVoices.map((v, idx) => {
+        if (idx !== voiceIdx) return v;
+        if (logic === 'none' || !partner) {
+          return { ...v, patternLogic: 'none' as DrumPatternLogic };
+        }
+        const laneLen = clampStepLength(v.stepLength ?? v.steps.length);
+        const pLen = clampStepLength(partner.stepLength ?? partner.steps.length);
+        const nextSteps = v.steps.map((a, s) => {
+          if (s >= laneLen) return false;
+          const b = Boolean(partner.steps[s % pLen]);
+          if (logic === 'or') return a || b;
+          if (logic === 'and') return a && b;
+          return a !== b;
+        });
+        return {
+          ...v,
+          steps: nextSteps,
+          patternLogic: logic,
+        };
+      });
+      pushHistory();
+      commitVoices(target, nextVoices);
+      if (logic !== 'none') {
+        const pSpec = DRUM_KIT_16[partnerIdx];
+        toast.success(
+          `Applied ${logic.toUpperCase()} (${DRUM_KIT_16[voiceIdx]?.label ?? 'Lane'} ${logic.toUpperCase()} ${pSpec?.label ?? 'Partner'})`,
+        );
+      }
+    },
+    [ensureDrumTrack, voices, chokeMapParam, pushHistory, commitVoices],
+  );
+
+  const handleApplyGrooveBendPreset = useCallback(
+    (preset: 'push' | 'drag' | 'sbend' | 'flat') => {
+      const target = ensureDrumTrack();
+      const baseVoices = normalizeVoices16(
+        target.drumPattern ?? target.sequencerVoices ?? voices,
+        chokeMapParam,
+      );
+      const offsets = buildGrooveBendOffsets(preset, totalSteps);
+      const nextVoices = baseVoices.map((v, idx) => {
+        if (bendScope === 'lane' && idx !== safeVoiceIdx) return v;
+        return {
+          ...v,
+          stepOffsetsMs: v.steps.map((_, s) => offsets[s] ?? 0),
+        };
+      });
+      pushHistory();
+      commitVoices(target, nextVoices);
+    },
+    [ensureDrumTrack, voices, chokeMapParam, totalSteps, bendScope, safeVoiceIdx, pushHistory, commitVoices],
+  );
+
+  const applyBeatMapPoint = useCallback(
+    (x: number, y: number, commitPattern: boolean) => {
+      const cx = Math.max(0, Math.min(1, x));
+      const cy = Math.max(0, Math.min(1, y));
+      mapPosRef.current = { x: cx, y: cy };
+      setMapCoord({ x: cx, y: cy });
+      const { stepsByVoice, timbre } = buildBeatMapPattern(cx, cy, totalSteps);
+      if (mapTarget === 'both' || mapTarget === 'timbre') {
+        patchDrumDevice(timbre);
+      }
+      if (commitPattern && (mapTarget === 'both' || mapTarget === 'pattern')) {
+        const target = ensureDrumTrack();
+        const baseVoices = normalizeVoices16(
+          target.drumPattern ?? target.sequencerVoices ?? voices,
+          chokeMapParam,
+        );
+        const nextVoices = baseVoices.map((v, idx) => ({
+          ...v,
+          steps: stepsByVoice[idx] ?? v.steps,
+        }));
+        commitVoices(target, nextVoices);
+      }
+    },
+    [totalSteps, mapTarget, patchDrumDevice, ensureDrumTrack, voices, chokeMapParam, commitVoices],
+  );
+
+  const runDrumResynthFromBuffer = useCallback(
+    async (buf: AudioBuffer, sourceLabel: string) => {
+      if (!buf || buf.length < 64) {
+        toast.info('Audio clip is too short to resynthesize');
+        return;
+      }
+      setResynthing(true);
+      try {
+        const sr = Math.max(8000, Math.round(buf.sampleRate || 48000));
+        const len = Math.min(buf.length, Math.round(sr * 2));
+        const ch0 = buf.getChannelData(0);
+        const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+        const mono = new Float32Array(len);
+        for (let i = 0; i < len; i++) {
+          mono[i] = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+        }
+        const model = await analyzeDrumResynthBuffer(mono, sr);
+        const validPitch = Array.from(model.pitchHz).filter((hz) => hz > 25 && hz < 4200);
+        const f0 =
+          model.partials[0]?.freqHz ??
+          (validPitch.length > 0 ? validPitch[Math.floor(validPitch.length / 2)] : VOICE_BASE_HZ[safeVoiceIdx]);
+        const baseHz = VOICE_BASE_HZ[safeVoiceIdx] || 55;
+        const pitchSemi = Math.max(-12, Math.min(12, Math.round(12 * Math.log2(Math.max(20, f0) / baseHz))));
+        const topPartials = model.partials.slice(0, 6);
+        const ampSum = topPartials.reduce((acc, p) => acc + p.amp, 0);
+        const weightedDecay =
+          ampSum > 1e-6
+            ? topPartials.reduce((acc, p) => acc + p.decaySec * p.amp, 0) / ampSum
+            : 0.25;
+        const decayScale = Math.max(0.1, Math.min(2.0, Number((weightedDecay / 0.24).toFixed(2))));
+        const centroidHz =
+          ampSum > 1e-6
+            ? topPartials.reduce((acc, p) => acc + p.freqHz * p.amp, 0) / ampSum
+            : 1200;
+        const noisePeak = Array.from(model.noiseEnv).reduce((m, v) => Math.max(m, v), 0);
+        const toneVal = Math.max(
+          0,
+          Math.min(1, Number((Math.log2(Math.max(80, centroidHz) / 80) / 8 + noisePeak * 0.25).toFixed(2))),
+        );
+        const pitchDrop =
+          validPitch.length >= 2 && validPitch[validPitch.length - 1] > 0
+            ? validPitch[0] / validPitch[validPitch.length - 1]
+            : 1.2;
+        const punchVal = Math.max(
+          0.25,
+          Math.min(1, Number((0.4 + Math.min(0.6, Math.max(0, pitchDrop - 1) * 0.45 + noisePeak * 0.2)).toFixed(2))),
+        );
+        const subEnergy = model.partials
+          .filter((p) => p.freqHz < 120)
+          .reduce((acc, p) => acc + p.amp, 0);
+        const subVal = Math.max(0, Math.min(1, Number((ampSum > 1e-6 ? subEnergy / ampSum : 0.2).toFixed(2))));
+        const ratio =
+          model.partials.length >= 2 && f0 > 0 ? model.partials[1].freqHz / f0 : 1.5;
+        const targetKit: DrumKitId = Math.abs(ratio - Math.round(ratio)) > 0.14 ? 'modal' : 'fm';
+
+        patchDrumDevice({
+          kit: targetKit,
+          punch: punchVal,
+          tone: toneVal,
+          subBody: subVal,
+          [`voicePitch${safeVoiceIdx}`]: pitchSemi,
+          [`voiceDecay${safeVoiceIdx}`]: decayScale,
+        });
+        handleVoiceAudition(safeVoiceIdx);
+        toast.success(
+          `Resynthesized ${sourceLabel}: ${Math.round(f0)} Hz · ${model.partials.length} partials → ${targetKit.toUpperCase()}`,
+        );
+      } catch (err) {
+        console.warn('[Drums] Resynth failed:', err);
+        toast.error('Could not analyze drum audio hit');
+      } finally {
+        setResynthing(false);
+      }
+    },
+    [safeVoiceIdx, patchDrumDevice, handleVoiceAudition],
+  );
+
+  const handleResynthAction = useCallback(async () => {
+    if (resynthing) return;
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    if (sel && sel.end > sel.start + 0.02) {
+      const srcTrack =
+        st.tracks.find((t) => t.id === st.selectedTrackId && t.clips.length > 0) ??
+        st.tracks.find((t) => t.clips.length > 0);
+      const clip = srcTrack?.clips.find(
+        (c) => c.startTime < sel.end && c.startTime + c.duration > sel.start,
+      ) ?? srcTrack?.clips[0];
+      if (srcTrack && clip) {
+        const buf =
+          clip.buffer ??
+          dawEngine.getClipAudioBuffer(srcTrack.id, clip.id) ??
+          (clip.url ? await getDecodedAudioBuffer(clip.url, 'high').catch(() => undefined) : undefined);
+        if (buf) {
+          const sr = buf.sampleRate || 48000;
+          const relStart = Math.max(0, Math.round((sel.start - clip.startTime + (clip.offset || 0)) * sr));
+          const relEnd = Math.min(buf.length, Math.max(relStart + 128, Math.round((sel.end - clip.startTime + (clip.offset || 0)) * sr)));
+          const sliceLen = Math.max(64, relEnd - relStart);
+          const monoSlice = new Float32Array(sliceLen);
+          const ch0 = buf.getChannelData(0);
+          for (let i = 0; i < sliceLen && relStart + i < buf.length; i++) {
+            monoSlice[i] = ch0[relStart + i];
+          }
+          const sliceBuf = {
+            sampleRate: sr,
+            length: sliceLen,
+            duration: sliceLen / sr,
+            numberOfChannels: 1,
+            getChannelData: () => monoSlice,
+          } as unknown as AudioBuffer;
+          await runDrumResynthFromBuffer(sliceBuf, srcTrack.name || 'selection');
+          return;
+        }
+      }
+    }
+    resynthInputRef.current?.click();
+  }, [resynthing, runDrumResynthFromBuffer]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPaletteResynth = () => {
+      setIsModalOpen(true);
+      setTimeout(() => {
+        void handleResynthAction();
+      }, 60);
+    };
+    window.addEventListener('daw:drum-resynth', onPaletteResynth);
+    return () => window.removeEventListener('daw:drum-resynth', onPaletteResynth);
+  }, [handleResynthAction, setIsModalOpen]);
+
+  // Paint inline SWING | BEND groove curve canvas (100% token palette)
+  useEffect(() => {
+    if (grooveMode !== 'bend' || (!isModalOpen && !inline)) return;
+    const canvas = bendCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+    const w = Math.max(160, Math.round(canvas.clientWidth || 320));
+    const h = Math.max(36, Math.round(canvas.clientHeight || 44));
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const pal = readPluginPalette();
+    const offsets = activePreviewVoice?.stepOffsetsMs ?? [];
+    const steps = visibleStepCount;
+    const stepW = w / Math.max(1, steps);
+    const midY = h * 0.5;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = pal.surface0;
+    ctx.fillRect(0, 0, w, h);
+
+    // Zero center line & beat dividers
+    ctx.strokeStyle = pal.border;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, midY + 0.5);
+    ctx.lineTo(w, midY + 0.5);
+    for (let i = 0; i <= steps; i += 4) {
+      const gx = Math.round(i * stepW) + 0.5;
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, h);
+    }
+    ctx.stroke();
+
+    // Curve line & step offset handles
+    ctx.strokeStyle = pal.accent;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i < steps; i++) {
+      const sIdx = pageStart + i;
+      const ms = clampOffsetMs(offsets[sIdx]);
+      const cx = (i + 0.5) * stepW;
+      const cy = midY - (ms / MAX_OFFSET_MS) * (midY - 6);
+      if (i === 0) ctx.moveTo(cx, cy);
+      else ctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
+
+    for (let i = 0; i < steps; i++) {
+      const sIdx = pageStart + i;
+      const ms = clampOffsetMs(offsets[sIdx]);
+      const cx = (i + 0.5) * stepW;
+      const cy = midY - (ms / MAX_OFFSET_MS) * (midY - 6);
+      const isSelected = sIdx === safeStepIdx;
+      ctx.fillStyle = ms !== 0 ? pal.amber : pal.borderHi;
+      ctx.fillRect(cx - 1, Math.min(midY, cy), 2, Math.max(1, Math.abs(cy - midY)));
+      ctx.beginPath();
+      ctx.arc(cx, cy, isSelected ? 4 : 3, 0, Math.PI * 2);
+      ctx.fillStyle = isSelected ? pal.primary : ms !== 0 ? pal.accent : pal.inkDim;
+      ctx.fill();
+    }
+    ctx.restore();
+  }, [grooveMode, isModalOpen, inline, activePreviewVoice, visibleStepCount, pageStart, safeStepIdx]);
+
+  // Paint & animate 17x17 2D MAP canvas (Orbit / Path / Drift / Jitter)
+  const paintBeatMapCanvas = useCallback(
+    (pos: { x: number; y: number }) => {
+      const canvas = mapCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+      const size = Math.max(120, Math.round(canvas.clientWidth || 168));
+      if (canvas.width !== Math.round(size * dpr) || canvas.height !== Math.round(size * dpr)) {
+        canvas.width = Math.round(size * dpr);
+        canvas.height = Math.round(size * dpr);
+      }
+      const pal = readPluginPalette();
+      const pad = 10;
+      const inner = size - pad * 2;
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = pal.surface0;
+      ctx.fillRect(0, 0, size, size);
+
+      // 17x17 beat-map lattice dots
+      for (let gx = 0; gx < BEAT_MAP_GRID; gx++) {
+        for (let gy = 0; gy < BEAT_MAP_GRID; gy++) {
+          const px = pad + (gx / (BEAT_MAP_GRID - 1)) * inner;
+          const py = pad + (gy / (BEAT_MAP_GRID - 1)) * inner;
+          const isMajor = gx % 4 === 0 && gy % 4 === 0;
+          ctx.fillStyle = isMajor ? colorAlpha(pal.accent, 0.45) : colorAlpha(pal.borderHi, 0.7);
+          ctx.fillRect(px - (isMajor ? 1.2 : 0.7), py - (isMajor ? 1.2 : 0.7), isMajor ? 2.4 : 1.4, isMajor ? 2.4 : 1.4);
+        }
+      }
+
+      // Corner labels
+      ctx.font = 'bold 9px "Courier New", monospace';
+      ctx.fillStyle = pal.inkDim;
+      ctx.textAlign = 'left';
+      ctx.fillText('HOUSE', 4, 10);
+      ctx.textAlign = 'right';
+      ctx.fillText('TRAP', size - 4, 10);
+      ctx.textAlign = 'left';
+      ctx.fillText('BREAKS', 4, size - 4);
+      ctx.textAlign = 'right';
+      ctx.fillText('AFRO', size - 4, size - 4);
+
+      // Path overlay when in Path mode
+      if (mapMotion === 'path' && mapPath.length > 1) {
+        ctx.strokeStyle = colorAlpha(pal.amber, 0.7);
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        mapPath.forEach((pt, i) => {
+          const px = pad + pt.x * inner;
+          const py = pad + pt.y * inner;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.stroke();
+      }
+
+      // Current 2D cursor
+      const cx = pad + pos.x * inner;
+      const cy = pad + pos.y * inner;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 10, 0, Math.PI * 2);
+      ctx.fillStyle = colorAlpha(pal.primary, 0.18);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = pal.primary;
+      ctx.fill();
+      ctx.strokeStyle = pal.ink;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+    },
+    [mapMotion, mapPath],
+  );
+
+  useEffect(() => {
+    if (subMode !== 'map' || (!isModalOpen && !inline)) return;
+    paintBeatMapCanvas(mapCoord);
+  }, [subMode, isModalOpen, inline, mapCoord, paintBeatMapCanvas]);
+
+  useEffect(() => {
+    if (subMode !== 'map' || !mapRunning || (!isModalOpen && !inline)) return;
+    let raf = 0;
+    let prevTs = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.08, Math.max(0.001, (now - prevTs) / 1000));
+      prevTs = now;
+      const rateHz = (bpm / 60) * 0.25;
+      mapPhaseRef.current = (mapPhaseRef.current + dt * rateHz) % 1;
+      const ph = mapPhaseRef.current;
+
+      let nx = mapPosRef.current.x;
+      let ny = mapPosRef.current.y;
+      if (mapMotion === 'orbit') {
+        nx = 0.5 + 0.36 * Math.cos(ph * Math.PI * 2);
+        ny = 0.5 + 0.36 * Math.sin(ph * Math.PI * 2);
+      } else if (mapMotion === 'path' && mapPath.length >= 2) {
+        const segFloat = ph * mapPath.length;
+        const idx0 = Math.floor(segFloat) % mapPath.length;
+        const idx1 = (idx0 + 1) % mapPath.length;
+        const frac = segFloat - Math.floor(segFloat);
+        nx = mapPath[idx0].x + (mapPath[idx1].x - mapPath[idx0].x) * frac;
+        ny = mapPath[idx0].y + (mapPath[idx1].y - mapPath[idx0].y) * frac;
+      } else if (mapMotion === 'drift') {
+        nx = 0.5 + 0.42 * Math.sin(ph * Math.PI * 2);
+        ny = 0.5 + 0.42 * Math.sin(ph * Math.PI * 6 + 0.7);
+      } else {
+        const s = Math.sin(now * 0.017) * 0.08;
+        const c = Math.cos(now * 0.023) * 0.08;
+        nx = Math.max(0.04, Math.min(0.96, mapCoord.x + s));
+        ny = Math.max(0.04, Math.min(0.96, mapCoord.y + c));
+      }
+
+      mapPosRef.current = { x: nx, y: ny };
+      paintBeatMapCanvas(mapPosRef.current);
+
+      if (now - mapLastPatchRef.current >= 140) {
+        mapLastPatchRef.current = now;
+        const { timbre } = buildBeatMapPattern(nx, ny, totalSteps);
+        if (mapTarget === 'both' || mapTarget === 'timbre') {
+          patchDrumDevice(timbre);
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [
+    subMode,
+    mapRunning,
+    isModalOpen,
+    inline,
+    bpm,
+    mapMotion,
+    mapPath,
+    mapCoord.x,
+    mapCoord.y,
+    mapTarget,
+    totalSteps,
+    patchDrumDevice,
+    paintBeatMapCanvas,
+  ]);
 
   const handleApplyGroove = (grooveId: string) => {
     const preset = GROOVE_PRESETS.find((g) => g.id === grooveId);
