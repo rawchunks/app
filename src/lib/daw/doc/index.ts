@@ -1,7 +1,9 @@
 /**
- * Real Loro CRDT v1.18.0 Document & Scoped UndoManager (`doc/index.ts`)
- * - Backed directly by Rust/WASM `LoroDoc` + `UndoManager` from `loro-crdt@1.18.0`
- * - Deterministic mergeable maps (`ensureMergeableMap`) for concurrent peer edits
+ * Real Loro CRDT v1.21.3 Document & Scoped UndoManager (`doc/index.ts`)
+ * - Backed directly by Rust/WASM `LoroDoc` + `UndoManager` from `loro-crdt@1.21.3`
+ * - Uses `LoroMovableList` for concurrent track/project collections (`pianoRollNotes`, `devices`,
+ *   `clips`, `automationLanes`, `sectionEdits`, `sequencerVoices`, `samplerZones`, `takeLanes`)
+ *   and `LoroText` for concurrent character-level merges (`strudelCode`, `lyrics`)
  * - Strict event origin distinction (`by: 'local' | 'import' | 'checkout'`) to prevent remote-echo storms
  * - Scoped local `UndoManager` that undoes ONLY this peer's local transactions while preserving remote edits
  * - Real binary snapshot & incremental delta sync (`exportLoroSnapshot`, `exportLoroUpdates`, `importLoroBytes`)
@@ -11,9 +13,12 @@ import {
   LoroDoc,
   UndoManager,
   VersionVector,
+  isContainer,
   type ImportStatus,
   type LoroEventBatch,
   type LoroMap,
+  type LoroMovableList,
+  type LoroText,
   type PeerID,
   type Value,
 } from 'loro-crdt';
@@ -43,6 +48,8 @@ import {
   type PianoRollNote,
   type PitchBlob,
   type ReviewComment,
+  type Revision,
+  type Revisions,
   type SamplerZone,
   type SectionEditRegion,
   type SequencerVoice,
@@ -81,6 +88,7 @@ export interface LoroProjectState {
   bpm: number;
   duration?: number;
   timeSignature?: [number, number];
+  lyrics?: string;
   tracks: DAWTrack[];
   sectionEdits?: SectionEditRegion[];
   automationLanes?: AutomationLane[];
@@ -233,8 +241,142 @@ function stripTrackClipsForDoc(clips: readonly DAWClip[] | undefined): DAWClip[]
   });
 }
 
+const TRACK_MOVABLE_LIST_KEYS = new Set<string>([
+  'pianoRollNotes',
+  'midiNotes',
+  'devices',
+  'clips',
+  'sequencerVoices',
+  'drumPattern',
+  'samplerZones',
+  'takeLanes',
+]);
+
+const TRACK_TEXT_KEYS = new Set<string>(['strudelCode', 'patternCode']);
+
+function extractStableItemKey(item: Value): string | null {
+  if (item && typeof item === 'object' && !Array.isArray(item) && !(item instanceof Uint8Array)) {
+    const id = (item as Record<string, unknown>).id;
+    if (typeof id === 'string' && id.trim().length > 0) return id;
+  }
+  return null;
+}
+
+function hasUniqueStableKeys(items: readonly Value[]): string[] | null {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const k = extractStableItemKey(item);
+    if (!k || seen.has(k)) return null;
+    seen.add(k);
+    keys.push(k);
+  }
+  return keys;
+}
+
+function getOrMigrateMovableList(target: LoroMap, key: string): { list: LoroMovableList; migrated: boolean } {
+  const cur = target.get(key);
+  let migrated = false;
+  if (cur !== undefined && (!isContainer(cur) || cur.kind() !== 'MovableList')) {
+    target.delete(key);
+    migrated = true;
+  }
+  return { list: target.ensureMergeableMovableList(key), migrated };
+}
+
+function syncMovableListField(target: LoroMap, key: string, rawItems: readonly unknown[]): boolean {
+  const cleanItems = rawItems.map((item) => sanitizeForLoro(item));
+  const { list, migrated } = getOrMigrateMovableList(target, key);
+  const current = list.toArray() as Value[];
+  let dirty = migrated;
+
+  if (
+    !dirty &&
+    current.length === cleanItems.length &&
+    current.every((item, idx) => stableJson(item) === stableJson(cleanItems[idx]))
+  ) {
+    return false;
+  }
+
+  const curKeys = hasUniqueStableKeys(current);
+  const nextKeys = hasUniqueStableKeys(cleanItems);
+
+  if (curKeys && nextKeys) {
+    const nextKeySet = new Set(nextKeys);
+    const liveKeys = [...curKeys];
+
+    // 1. Delete removed items from back to front so indices stay stable
+    for (let i = liveKeys.length - 1; i >= 0; i -= 1) {
+      if (!nextKeySet.has(liveKeys[i])) {
+        list.delete(i, 1);
+        liveKeys.splice(i, 1);
+        dirty = true;
+      }
+    }
+
+    // 2. Insert new items, move reordered items, and update modified items in place
+    for (let targetIdx = 0; targetIdx < cleanItems.length; targetIdx += 1) {
+      const nextKey = nextKeys[targetIdx];
+      const nextVal = cleanItems[targetIdx];
+      const curIdx = liveKeys.indexOf(nextKey);
+      if (curIdx === -1) {
+        list.insert(targetIdx, nextVal);
+        liveKeys.splice(targetIdx, 0, nextKey);
+        dirty = true;
+      } else {
+        if (curIdx !== targetIdx) {
+          list.move(curIdx, targetIdx);
+          const [moved] = liveKeys.splice(curIdx, 1);
+          liveKeys.splice(targetIdx, 0, moved);
+          dirty = true;
+        }
+        const existingVal = list.get(targetIdx);
+        if (stableJson(existingVal) !== stableJson(nextVal)) {
+          list.set(targetIdx, nextVal);
+          dirty = true;
+        }
+      }
+    }
+    return dirty;
+  }
+
+  // Fallback for keyless arrays: reconcile element-by-element without clear()
+  const shared = Math.min(current.length, cleanItems.length);
+  for (let i = 0; i < shared; i += 1) {
+    if (stableJson(current[i]) !== stableJson(cleanItems[i])) {
+      list.set(i, cleanItems[i]);
+      dirty = true;
+    }
+  }
+  if (cleanItems.length > current.length) {
+    for (let i = current.length; i < cleanItems.length; i += 1) {
+      list.push(cleanItems[i]);
+      dirty = true;
+    }
+  } else if (current.length > cleanItems.length) {
+    list.delete(cleanItems.length, current.length - cleanItems.length);
+    dirty = true;
+  }
+  return dirty;
+}
+
+function syncTextField(target: LoroMap, key: string, nextValue: string): boolean {
+  const cur = target.get(key);
+  let dirty = false;
+  if (cur !== undefined && (!isContainer(cur) || cur.kind() !== 'Text')) {
+    target.delete(key);
+    dirty = true;
+  }
+  const text: LoroText = target.ensureMergeableText(key);
+  if (text.toString() !== nextValue) {
+    text.update(nextValue);
+    dirty = true;
+  }
+  return dirty;
+}
+
 /**
- * Local-first collaborative DAW document backed by real `loro-crdt@1.18.0` (`LoroDoc` + scoped `UndoManager`).
+ * Local-first collaborative DAW document backed by real `loro-crdt@1.21.3` (`LoroDoc` + scoped `UndoManager`).
  */
 export class DawDoc {
   public readonly peer: string;
@@ -260,6 +402,17 @@ export class DawDoc {
 
   public get numericPeerId(): PeerID {
     return this.currentPeerId;
+  }
+
+  /**
+   * Updates the active Loro PeerID (e.g. applying the RoomHub leased PeerID before publishing).
+   */
+  public setPeerId(peerId: PeerID | bigint | string): void {
+    const raw = typeof peerId === 'bigint' ? peerId.toString() : String(peerId).trim();
+    const resolved = peerStringToLoroPeerId(raw);
+    if (resolved === this.currentPeerId) return;
+    this.currentPeerId = resolved;
+    this.doc.setPeerId(resolved);
   }
 
   private initInnerDoc(): void {
@@ -482,10 +635,20 @@ export class DawDoc {
     setIfChanged(nodeMap, 'deleted', false);
 
     const metaMap = nodeMap.ensureMergeableMap('meta');
-    const cleanMeta = sanitizeForLoro(meta) as Record<string, Value>;
     const existingKeys = new Set<string>(metaMap.keys().map(String));
-    for (const [k, v] of Object.entries(cleanMeta)) {
-      setIfChanged(metaMap, k, v);
+    for (const [k, rawVal] of Object.entries(meta)) {
+      if (rawVal === undefined) continue;
+      if (TRACK_MOVABLE_LIST_KEYS.has(k) && Array.isArray(rawVal)) {
+        if (syncMovableListField(metaMap, k, rawVal)) {
+          dirty = true;
+        }
+      } else if (TRACK_TEXT_KEYS.has(k) && typeof rawVal === 'string') {
+        if (syncTextField(metaMap, k, rawVal)) {
+          dirty = true;
+        }
+      } else {
+        setIfChanged(metaMap, k, sanitizeForLoro(rawVal));
+      }
       existingKeys.delete(k);
     }
     for (const staleKey of existingKeys) {
@@ -731,6 +894,7 @@ export class DawDoc {
       bpm: number;
       duration?: number;
       timeSignature?: [number, number];
+      lyrics?: string;
       tracks: DAWTrack[];
       sectionEdits?: SectionEditRegion[];
       automationLanes?: AutomationLane[];
@@ -774,8 +938,15 @@ export class DawDoc {
     if (Array.isArray(state.timeSignature) && state.timeSignature.length === 2) {
       setProjectKey('timeSignature', state.timeSignature);
     }
-    if (state.sectionEdits) setProjectKey('sectionEdits', state.sectionEdits);
-    if (state.automationLanes) setProjectKey('automationLanes', state.automationLanes);
+    if (typeof state.lyrics === 'string') {
+      if (syncTextField(proj, 'lyrics', state.lyrics)) dirty = true;
+    }
+    if (Array.isArray(state.sectionEdits)) {
+      if (syncMovableListField(proj, 'sectionEdits', state.sectionEdits)) dirty = true;
+    }
+    if (Array.isArray(state.automationLanes)) {
+      if (syncMovableListField(proj, 'automationLanes', state.automationLanes)) dirty = true;
+    }
     if (state.modRoutes) setProjectKey('modRoutes', state.modRoutes);
     if (state.auxReturns) setProjectKey('auxReturns', state.auxReturns);
     if (state.auxBuses) setProjectKey('auxBuses', state.auxBuses);
@@ -847,6 +1018,48 @@ export class DawDoc {
                 ...(track.frozen.opfsKey ? { opfsKey: track.frozen.opfsKey } : {}),
                 clips: stripTrackClipsForDoc(track.frozen.clips),
                 devices: track.frozen.devices,
+                ...(track.frozen.fx ? { fx: track.frozen.fx } : {}),
+                ...(track.frozen.spatial ? { spatial: track.frozen.spatial } : {}),
+                ...(track.frozen.sculpt ? { sculpt: track.frozen.sculpt } : {}),
+              },
+            }
+          : {}),
+        ...(track.revisions
+          ? {
+              revisions: {
+                active: track.revisions.active,
+                main: {
+                  clips: stripTrackClipsForDoc(track.revisions.main.clips),
+                  devices: track.revisions.main.devices,
+                  ...(track.revisions.main.sculpt ? { sculpt: track.revisions.main.sculpt } : {}),
+                  ...(track.revisions.main.pianoRollNotes
+                    ? { pianoRollNotes: track.revisions.main.pianoRollNotes }
+                    : {}),
+                  ...(track.revisions.main.sequencerVoices
+                    ? { sequencerVoices: track.revisions.main.sequencerVoices }
+                    : {}),
+                  ...(track.revisions.main.strudelCode !== undefined
+                    ? { strudelCode: track.revisions.main.strudelCode }
+                    : {}),
+                },
+                ...(track.revisions.alt
+                  ? {
+                      alt: {
+                        clips: stripTrackClipsForDoc(track.revisions.alt.clips),
+                        devices: track.revisions.alt.devices,
+                        ...(track.revisions.alt.sculpt ? { sculpt: track.revisions.alt.sculpt } : {}),
+                        ...(track.revisions.alt.pianoRollNotes
+                          ? { pianoRollNotes: track.revisions.alt.pianoRollNotes }
+                          : {}),
+                        ...(track.revisions.alt.sequencerVoices
+                          ? { sequencerVoices: track.revisions.alt.sequencerVoices }
+                          : {}),
+                        ...(track.revisions.alt.strudelCode !== undefined
+                          ? { strudelCode: track.revisions.alt.strudelCode }
+                          : {}),
+                      },
+                    }
+                  : {}),
               },
             }
           : {}),
@@ -950,7 +1163,46 @@ export class DawDoc {
         ...(m.inputChannel === 'stereo' || m.inputChannel === 'left' || m.inputChannel === 'right'
           ? { inputChannel: m.inputChannel }
           : {}),
-        ...(m.frozen && typeof m.frozen === 'object' ? { frozen: m.frozen as Freeze } : {}),
+        ...(m.frozen && typeof m.frozen === 'object'
+          ? {
+              frozen: {
+                ...(typeof (m.frozen as Freeze).opfsKey === 'string'
+                  ? { opfsKey: (m.frozen as Freeze).opfsKey }
+                  : {}),
+                clips: Array.isArray((m.frozen as Freeze).clips) ? (m.frozen as Freeze).clips : [],
+                devices: Array.isArray((m.frozen as Freeze).devices) ? (m.frozen as Freeze).devices : [],
+                ...((m.frozen as Freeze).fx && typeof (m.frozen as Freeze).fx === 'object'
+                  ? { fx: { ...DEFAULT_FX, ...(m.frozen as Freeze).fx } }
+                  : {}),
+                ...((m.frozen as Freeze).spatial && typeof (m.frozen as Freeze).spatial === 'object'
+                  ? { spatial: { ...DEFAULT_SPATIAL, ...(m.frozen as Freeze).spatial } }
+                  : {}),
+                ...((m.frozen as Freeze).sculpt && typeof (m.frozen as Freeze).sculpt === 'object'
+                  ? { sculpt: (m.frozen as Freeze).sculpt as WaveSculptState }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(m.revisions && typeof m.revisions === 'object' && (m.revisions as Revisions).main
+          ? (() => {
+              const rev = m.revisions as Revisions;
+              const hydrateRev = (r: Revision): Revision => ({
+                clips: Array.isArray(r.clips) ? r.clips : [],
+                devices: Array.isArray(r.devices) ? r.devices : [],
+                ...(r.sculpt && typeof r.sculpt === 'object' ? { sculpt: r.sculpt as WaveSculptState } : {}),
+                ...(Array.isArray(r.pianoRollNotes) ? { pianoRollNotes: r.pianoRollNotes } : {}),
+                ...(Array.isArray(r.sequencerVoices) ? { sequencerVoices: r.sequencerVoices } : {}),
+                ...(typeof r.strudelCode === 'string' ? { strudelCode: r.strudelCode } : {}),
+              });
+              return {
+                revisions: {
+                  active: rev.active === 'Alt' ? ('Alt' as const) : ('Main' as const),
+                  main: hydrateRev(rev.main),
+                  ...(rev.alt && typeof rev.alt === 'object' ? { alt: hydrateRev(rev.alt) } : {}),
+                },
+              };
+            })()
+          : {}),
       };
     });
 
@@ -970,6 +1222,7 @@ export class DawDoc {
         ? { duration: project.duration }
         : {}),
       ...(timeSignature ? { timeSignature } : {}),
+      ...(typeof project.lyrics === 'string' ? { lyrics: project.lyrics } : {}),
       tracks,
       ...(Array.isArray(project.sectionEdits)
         ? { sectionEdits: project.sectionEdits as SectionEditRegion[] }

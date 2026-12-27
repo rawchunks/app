@@ -79,7 +79,7 @@ export function isSharedBufferIsolated(): boolean {
 export class SharedFloatRing {
   public readonly buffer: SharedArrayBuffer;
   public readonly capacity: number;
-  private readonly ctrl: Int32Array;
+  private readonly ctrl: Uint32Array;
   private readonly data: Float32Array;
 
   constructor(capacityOrBuffer: number | SharedArrayBuffer) {
@@ -87,7 +87,7 @@ export class SharedFloatRing {
       const cap = Math.max(64, 1 << Math.ceil(Math.log2(capacityOrBuffer)));
       this.capacity = cap;
       this.buffer = new SharedArrayBuffer((SAB_RING_HEADER_WORDS + cap) * 4);
-      this.ctrl = new Int32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
+      this.ctrl = new Uint32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
       this.data = new Float32Array(this.buffer, SAB_RING_HEADER_WORDS * 4, cap);
       Atomics.store(this.ctrl, 0, 0);
       Atomics.store(this.ctrl, 1, 0);
@@ -95,7 +95,7 @@ export class SharedFloatRing {
       Atomics.store(this.ctrl, 3, 0);
     } else {
       this.buffer = capacityOrBuffer;
-      this.ctrl = new Int32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
+      this.ctrl = new Uint32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
       const cap = Atomics.load(this.ctrl, 2) || Math.floor((this.buffer.byteLength - SAB_RING_HEADER_WORDS * 4) / 4);
       this.capacity = cap;
       this.data = new Float32Array(this.buffer, SAB_RING_HEADER_WORDS * 4, cap);
@@ -105,7 +105,7 @@ export class SharedFloatRing {
   public availableRead(): number {
     const w = Atomics.load(this.ctrl, 0);
     const r = Atomics.load(this.ctrl, 1);
-    return Math.max(0, w - r);
+    return Math.min(this.capacity, (w - r) >>> 0);
   }
 
   public availableWrite(): number {
@@ -130,7 +130,7 @@ export class SharedFloatRing {
     if (toWrite > first) {
       this.data.set(samples.subarray(first, toWrite), 0);
     }
-    Atomics.store(this.ctrl, 0, w + toWrite);
+    Atomics.store(this.ctrl, 0, (w + toWrite) >>> 0);
     return toWrite;
   }
 
@@ -147,12 +147,12 @@ export class SharedFloatRing {
     if (toRead > first) {
       dst.set(this.data.subarray(0, toRead - first), first);
     }
-    Atomics.store(this.ctrl, 1, r + toRead);
+    Atomics.store(this.ctrl, 1, (r + toRead) >>> 0);
     return toRead;
   }
 
   public droppedCount(): number {
-    return Atomics.load(this.ctrl, 3);
+    return Atomics.load(this.ctrl, 3) >>> 0;
   }
 }
 
@@ -162,7 +162,7 @@ export class SharedFloatRing {
 export class SharedCommandRing {
   public readonly buffer: SharedArrayBuffer;
   public readonly capacity: number;
-  private readonly ctrl: Int32Array;
+  private readonly ctrl: Uint32Array;
   private readonly i32: Int32Array;
   private readonly f32: Float32Array;
 
@@ -171,7 +171,7 @@ export class SharedCommandRing {
       const cap = Math.max(16, 1 << Math.ceil(Math.log2(capacityOrBuffer)));
       this.capacity = cap;
       this.buffer = new SharedArrayBuffer((SAB_RING_HEADER_WORDS + cap * SAB_CMD_STRIDE_WORDS) * 4);
-      this.ctrl = new Int32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
+      this.ctrl = new Uint32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
       this.i32 = new Int32Array(this.buffer, SAB_RING_HEADER_WORDS * 4, cap * SAB_CMD_STRIDE_WORDS);
       this.f32 = new Float32Array(this.buffer, SAB_RING_HEADER_WORDS * 4, cap * SAB_CMD_STRIDE_WORDS);
       Atomics.store(this.ctrl, 0, 0);
@@ -180,7 +180,7 @@ export class SharedCommandRing {
       Atomics.store(this.ctrl, 3, 0);
     } else {
       this.buffer = capacityOrBuffer;
-      this.ctrl = new Int32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
+      this.ctrl = new Uint32Array(this.buffer, 0, SAB_RING_HEADER_WORDS);
       const cap = Atomics.load(this.ctrl, 2) || SAB_CMD_CAPACITY;
       this.capacity = cap;
       this.i32 = new Int32Array(this.buffer, SAB_RING_HEADER_WORDS * 4, cap * SAB_CMD_STRIDE_WORDS);
@@ -191,7 +191,7 @@ export class SharedCommandRing {
   public pushNote(cmd: RealtimeNoteCommand): boolean {
     const w = Atomics.load(this.ctrl, 0);
     const r = Atomics.load(this.ctrl, 1);
-    if (w - r >= this.capacity) {
+    if (((w - r) >>> 0) >= this.capacity) {
       Atomics.add(this.ctrl, 3, 1);
       return false;
     }
@@ -206,18 +206,18 @@ export class SharedCommandRing {
     this.f32[base + 7] = cmd.pitchBend;
     this.f32[base + 8] = cmd.slide;
     this.f32[base + 9] = cmd.pressure;
-    Atomics.store(this.ctrl, 0, w + 1);
+    Atomics.store(this.ctrl, 0, (w + 1) >>> 0);
     return true;
   }
 
   public popNote(): RealtimeNoteCommand | null {
     const r = Atomics.load(this.ctrl, 1);
     const w = Atomics.load(this.ctrl, 0);
-    if (r >= w) return null;
+    if (((w - r) >>> 0) === 0) return null;
     const base = (r & (this.capacity - 1)) * SAB_CMD_STRIDE_WORDS;
     const op = this.i32[base + 0];
     if (op !== CMD_OP_NOTE) {
-      Atomics.store(this.ctrl, 1, r + 1);
+      Atomics.store(this.ctrl, 1, (r + 1) >>> 0);
       return null;
     }
     const cmd: RealtimeNoteCommand = {
@@ -231,12 +231,12 @@ export class SharedCommandRing {
       slide: this.f32[base + 8],
       pressure: this.f32[base + 9],
     };
-    Atomics.store(this.ctrl, 1, r + 1);
+    Atomics.store(this.ctrl, 1, (r + 1) >>> 0);
     return cmd;
   }
 
   public pendingCount(): number {
-    return Math.max(0, Atomics.load(this.ctrl, 0) - Atomics.load(this.ctrl, 1));
+    return Math.min(this.capacity, (Atomics.load(this.ctrl, 0) - Atomics.load(this.ctrl, 1)) >>> 0);
   }
 }
 

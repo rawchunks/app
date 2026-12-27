@@ -24,7 +24,7 @@ import {
   type HistorySnapshot,
 } from '../types';
 
-export const MAX_HISTORY = 30;
+export const MAX_HISTORY = 200;
 
 export function getActiveMasterTakeId(state: Pick<DAWState, 'tracks' | 'takes'>): string | null {
   const activeBase = state.takes.find((t) => isMasterTargetTake(t) && t.is_active);
@@ -443,6 +443,8 @@ export function createHistorySlice(
       return true;
     };
 
+    let pendingLoroEditSync = false;
+
     return {
       past: [],
       future: [],
@@ -458,8 +460,15 @@ export function createHistorySlice(
           past: [...state.past.slice(-(MAX_HISTORY - 1)), snap],
           future: [],
         }));
-        if (!runtime.isGestureActive() && roomSync.getRole() !== 'viewer') {
-          syncStoreToLoro('local:edit', true);
+        // Defer Loro sync until after the caller's synchronous Zustand `set(...)` mutation completes.
+        if (!runtime.isGestureActive() && roomSync.getRole() !== 'viewer' && !pendingLoroEditSync) {
+          pendingLoroEditSync = true;
+          queueMicrotask(() => {
+            pendingLoroEditSync = false;
+            if (!runtime.isApplying() && !isHydratingFromLoro() && roomSync.getRole() !== 'viewer') {
+              syncStoreToLoro('local:edit', true);
+            }
+          });
         }
       },
 
