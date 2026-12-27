@@ -1,8 +1,6 @@
 /**
  * Dedicated OffscreenCanvas UI Worker & Sandboxed Webview Bridge (`plugins.ts`)
- * - Renders live 60 Hz Canvas2D/OffscreenCanvas visualizers for all 13 studio plugins:
- *   Amp, Voice Clean, Balance, De-Ess, Align, Phase, Tuner, Orbit, Synth,
- *   Multiband Transient, Vocoder, Split, and Formant
+ * - Renders live 60 Hz Canvas2D/OffscreenCanvas visualizers for all 23 studio plugins
  * - Reads live CSS design tokens via `theme.ts` (`TokenPalette`) with zero hardcoded color literals
  * - Provides opt-in `<iframe sandbox="allow-scripts">` plugin view bridge (strictly NO `allow-same-origin`)
  */
@@ -27,6 +25,16 @@ export type PluginUiKind =
   | 'vocoder'
   | 'split'
   | 'formant'
+  | 'repair'
+  | 'plate'
+  | 'conv'
+  | 'gate'
+  | 'granule'
+  | 'midifx'
+  | 'shift'
+  | 'glitch'
+  | 'modal'
+  | 'swarm'
   | 'generic';
 
 export interface PluginUiState {
@@ -51,7 +59,7 @@ interface PitchNoteReadout {
 }
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
-const CAB_LABELS = ['4x12 BRIT', '2x12 TWIN', '1x15 BASS', 'DIRECT', 'USER IR'] as const;
+const CAB_LABELS = ['4x12 BRIT', '2x12 OPEN', '1x15 BASS', 'DIRECT', 'USER IR'] as const;
 const AMP_MODELS = ['CLEAN', 'CRUNCH', 'LEAD', 'USER'] as const;
 
 const WEBVIEW_SANDBOX_ATTR = 'allow-scripts' as const;
@@ -163,6 +171,7 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
   iframe.setAttribute('title', title || 'Plugin View');
   iframe.style.border = '0';
   iframe.style.display = 'block';
+  iframe.style.maxWidth = '100%';
   iframe.style.width = width ? `${Math.max(120, Math.round(width))}px` : '100%';
   iframe.style.height = height ? `${Math.max(64, Math.round(height))}px` : '100%';
   iframe.style.background = 'var(--surface-0)';
@@ -178,6 +187,8 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
   let disposed = false;
   let loaded = false;
   const pendingBinary: ArrayBuffer[] = [];
+  let lastReportedW = 0;
+  let lastReportedH = 0;
 
   const sendStructured = (payload: Record<string, unknown>, transfer?: Transferable[]): void => {
     if (disposed) return;
@@ -195,6 +206,44 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
       }
     } catch (err) {
       console.warn('[pluginui] Could not post message to plugin view:', err);
+    }
+  };
+
+  const syncContainerSize = (rectWidth?: number, rectHeight?: number): void => {
+    if (disposed) return;
+    const rawW =
+      typeof rectWidth === 'number' && Number.isFinite(rectWidth) && rectWidth > 0
+        ? rectWidth
+        : container.clientWidth || container.getBoundingClientRect().width || 0;
+    const rawH =
+      typeof rectHeight === 'number' && Number.isFinite(rectHeight) && rectHeight > 0
+        ? rectHeight
+        : container.clientHeight || container.getBoundingClientRect().height || 0;
+    const measuredW = Math.floor(rawW);
+    const measuredH = Math.floor(rawH);
+
+    const targetW = width
+      ? measuredW > 0
+        ? Math.min(Math.round(width), measuredW)
+        : Math.max(120, Math.round(width))
+      : measuredW;
+    const targetH = height ? Math.max(64, Math.round(height)) : measuredH;
+
+    if (width) {
+      iframe.style.width = targetW > 0 ? `${targetW}px` : '100%';
+    } else {
+      iframe.style.width = '100%';
+    }
+    if (height) {
+      iframe.style.height = `${targetH}px`;
+    } else {
+      iframe.style.height = targetH > 0 ? `${targetH}px` : '100%';
+    }
+
+    if (loaded && targetW > 0 && targetH > 0 && (targetW !== lastReportedW || targetH !== lastReportedH)) {
+      lastReportedW = targetW;
+      lastReportedH = targetH;
+      sendStructured({ type: 'resize', instanceId, width: targetW, height: targetH });
     }
   };
 
@@ -297,9 +346,21 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
       const next = pendingBinary.shift();
       if (next) deliverBinary(next);
     }
+    syncContainerSize();
   };
   iframe.addEventListener('load', onLoad);
   container.appendChild(iframe);
+  syncContainerSize();
+
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      syncContainerSize(entry.contentRect.width, entry.contentRect.height);
+    });
+    resizeObserver.observe(container);
+  }
 
   return {
     iframe,
@@ -323,6 +384,8 @@ export function mountPluginWebview(options: MountPluginWebviewOptions): PluginWe
       if (disposed) return;
       disposed = true;
       pendingBinary.length = 0;
+      resizeObserver?.disconnect();
+      resizeObserver = null;
       iframe.removeEventListener('load', onLoad);
       win?.removeEventListener('message', onWindowMessage);
       if (channel) {
@@ -1112,10 +1175,10 @@ function renderPluginVisualizer(
       maxHeaderW,
     );
   } else if (state.uiKind === 'synth') {
-    const engineIdx = Math.max(0, Math.min(4, Math.round(readParam(p, ['0', 'engine'], 0))));
+    const engineIdx = Math.max(0, Math.min(7, Math.round(readParam(p, ['0', 'engine'], 0))));
     const shape = Math.max(0, Math.min(1, readParam(p, ['1', 'shape'], 0.65)));
     const detune = Math.max(0, Math.min(50, readParam(p, ['3', 'detune'], 8)));
-    const filtMode = Math.max(0, Math.min(3, Math.round(readParam(p, ['6', 'filterMode'], 0))));
+    const filtMode = Math.max(0, Math.min(7, Math.round(readParam(p, ['6', 'filterMode'], 0))));
     const cutoffHz = Math.max(40, Math.min(18000, readParam(p, ['7', 'cutoff'], 4200)));
     const res = Math.max(0, Math.min(0.95, readParam(p, ['8', 'resonance'], 0.2)));
     const ampAtk = Math.max(0.001, Math.min(4, readParam(p, ['11', 'ampAttack'], 0.008)));
@@ -1131,7 +1194,7 @@ function renderPluginVisualizer(
     const midY = Math.round((h + 14) * 0.5);
     const waveAmp = Math.max(10, (h - 28) * 0.42);
 
-    // Left half: live oscillator waveform preview (VA Dual / TZFM / Wavetable / SuperSaw / Warm Rhodes FM)
+    // Left half: live oscillator waveform preview (VA Dual / TZFM / Wavetable / SuperSaw / Warm Tine FM)
     ctx.strokeStyle = pal.primary;
     ctx.lineWidth = 1.7;
     ctx.beginPath();
@@ -1163,10 +1226,25 @@ function renderPluginVisualizer(
           acc += (2 * fDet - 1) * w;
         }
         s = Math.max(-1, Math.min(1, acc / 4.2));
-      } else {
+      } else if (engineIdx === 4) {
         const tine = Math.sin(ph * Math.PI * 14) * (0.18 + shape * 0.38) * Math.exp(-t * 1.4);
         const body = Math.sin(ph * Math.PI * 2 + (0.25 + shape * 0.9) * Math.sin(ph * Math.PI * 2));
         s = Math.max(-1, Math.min(1, body * 0.78 + tine));
+      } else if (engineIdx === 5) {
+        const saw = 2 * frac - 1;
+        const acidSq = frac < 0.38 ? 0.92 : -0.82 + 0.35 * (frac - 0.38);
+        s = Math.max(-1, Math.min(1, saw * (1 - shape) + acidSq * shape));
+      } else if (engineIdx === 6) {
+        const spread = 0.012 + (detune / 50) * 0.18;
+        let acc = 0;
+        for (let k = -4; k <= 4; k++) {
+          const pDet = ph * (1 + k * spread * (0.6 + shape * 0.8)) + k * 0.17;
+          acc += Math.sin(pDet * Math.PI * 2) * (k === 0 ? 1 : 0.42);
+        }
+        s = Math.max(-1, Math.min(1, acc / 3.6));
+      } else {
+        const foldGain = 1 + shape * 3.5;
+        s = Math.sin(foldGain * Math.PI * 0.5 * Math.sin(ph * Math.PI * 2));
       }
       const cy = midY - s * waveAmp;
       if (px === 4) ctx.moveTo(px, cy);
@@ -1199,21 +1277,28 @@ function renderPluginVisualizer(
     ctx.lineTo(fX0 + fW, fBottom);
     ctx.stroke();
 
+    const evalFilterMag = (dist: number): number => {
+      if (filtMode === 0 || filtMode === 1 || filtMode === 4 || filtMode === 6 || filtMode === 7) {
+        const slope =
+          filtMode === 0 ? 18 : filtMode === 4 ? 14 : filtMode === 1 ? 11 : filtMode === 7 ? 10 : 9;
+        return dist <= 0 ? 0.58 : 0.58 / (1 + Math.pow(dist * slope, 2));
+      }
+      if (filtMode === 2) {
+        return 0.62 * Math.exp(-Math.pow(dist / 0.16, 2));
+      }
+      if (filtMode === 5) {
+        return 0.54 * (0.65 / (1 + Math.pow(Math.max(0, dist) * 12, 2)) + 0.55 * Math.exp(-Math.pow(dist / 0.14, 2)));
+      }
+      return dist >= 0 ? 0.58 : 0.58 / (1 + Math.pow(-dist * 12, 2));
+    };
+
     ctx.fillStyle = colorAlpha(pal.accent, 0.16);
     ctx.beginPath();
     ctx.moveTo(fX0, fBottom);
     for (let i = 0; i <= 40; i++) {
       const u = i / 40;
       const dist = u - cutNorm;
-      let mag = 0.58;
-      if (filtMode === 0 || filtMode === 1) {
-        const slope = filtMode === 0 ? 18 : 11;
-        mag = dist <= 0 ? 0.58 : 0.58 / (1 + Math.pow(dist * slope, 2));
-      } else if (filtMode === 2) {
-        mag = 0.62 * Math.exp(-Math.pow(dist / 0.16, 2));
-      } else {
-        mag = dist >= 0 ? 0.58 : 0.58 / (1 + Math.pow(-dist * 12, 2));
-      }
+      const mag = evalFilterMag(dist);
       const peak = res * 0.42 * Math.exp(-Math.pow(dist / 0.055, 2));
       const y = fBottom - Math.min(1, mag + peak) * fH;
       ctx.lineTo(fX0 + u * fW, y);
@@ -1228,15 +1313,7 @@ function renderPluginVisualizer(
     for (let i = 0; i <= 40; i++) {
       const u = i / 40;
       const dist = u - cutNorm;
-      let mag = 0.58;
-      if (filtMode === 0 || filtMode === 1) {
-        const slope = filtMode === 0 ? 18 : 11;
-        mag = dist <= 0 ? 0.58 : 0.58 / (1 + Math.pow(dist * slope, 2));
-      } else if (filtMode === 2) {
-        mag = 0.62 * Math.exp(-Math.pow(dist / 0.16, 2));
-      } else {
-        mag = dist >= 0 ? 0.58 : 0.58 / (1 + Math.pow(-dist * 12, 2));
-      }
+      const mag = evalFilterMag(dist);
       const peak = res * 0.42 * Math.exp(-Math.pow(dist / 0.055, 2));
       const y = fBottom - Math.min(1, mag + peak) * fH;
       if (i === 0) ctx.moveTo(fX0 + u * fW, y);
@@ -1244,7 +1321,7 @@ function renderPluginVisualizer(
     }
     ctx.stroke();
 
-    const engNames = ['VA DUAL', 'TZFM', 'WAVETABLE', 'SUPERSAW', 'RHODES FM'] as const;
+    const engNames = ['VA DUAL', 'TZFM', 'WAVETABLE', 'SUPERSAW', 'TINE FM', 'ACID', 'DELTA', 'FOLDFM'] as const;
     const voiceModeNames = ['POLY', 'MONO', 'LEG'] as const;
     const noteWaveNames = ['SIN', 'TRI', 'SAW', 'SQR', 'RHO', 'SSW'] as const;
     const cutStr = cutoffHz >= 1000 ? `${(cutoffHz / 1000).toFixed(1)}kHz` : `${Math.round(cutoffHz)}Hz`;
@@ -1436,12 +1513,12 @@ function renderPluginVisualizer(
       maxHeaderW,
     );
   } else if (state.uiKind === 'split') {
-    const modeIdx = Math.max(0, Math.min(2, Math.round(readParam(p, ['0', 'mode'], 0))));
+    const modeIdx = Math.max(0, Math.min(3, Math.round(readParam(p, ['0', 'mode'], 0))));
     const lowMidHz = Math.max(60, Math.min(1000, readParam(p, ['1', 'lowMid'], 250)));
     const midHighHz = Math.max(1000, Math.min(12000, readParam(p, ['2', 'midHigh'], 3000)));
     const bands = [
       {
-        label: modeIdx === 1 ? 'MID' : modeIdx === 2 ? 'CH A' : 'LOW',
+        label: modeIdx === 1 ? 'MID' : modeIdx === 2 ? 'CH A' : modeIdx === 3 ? 'HARM' : 'LOW',
         gainDb: Math.max(-24, Math.min(12, readParam(p, ['3'], 0))),
         width: Math.max(0, Math.min(2, readParam(p, ['4'], 1))),
         drive: Math.max(0, Math.min(1, readParam(p, ['5'], 0))),
@@ -1449,7 +1526,7 @@ function renderPluginVisualizer(
         mute: readParam(p, ['7'], 0) >= 0.5,
       },
       {
-        label: modeIdx === 1 ? 'SIDE' : modeIdx === 2 ? 'CH B' : 'MID',
+        label: modeIdx === 1 ? 'SIDE' : modeIdx === 2 ? 'CH B' : modeIdx === 3 ? 'PERC' : 'MID',
         gainDb: Math.max(-24, Math.min(12, readParam(p, ['8'], 0))),
         width: Math.max(0, Math.min(2, readParam(p, ['9'], 1))),
         drive: Math.max(0, Math.min(1, readParam(p, ['10'], 0))),
@@ -1457,7 +1534,7 @@ function renderPluginVisualizer(
         mute: readParam(p, ['12'], 0) >= 0.5,
       },
       {
-        label: modeIdx === 1 ? 'AIR' : modeIdx === 2 ? 'CH C' : 'HIGH',
+        label: modeIdx === 1 ? 'AIR' : modeIdx === 2 ? 'CH C' : modeIdx === 3 ? 'RESID' : 'HIGH',
         gainDb: Math.max(-24, Math.min(12, readParam(p, ['13'], 0))),
         width: Math.max(0, Math.min(2, readParam(p, ['14'], 1))),
         drive: Math.max(0, Math.min(1, readParam(p, ['15'], 0))),
@@ -1544,7 +1621,7 @@ function renderPluginVisualizer(
       ctx.restore();
     });
 
-    const modeNames = ['MULTIBAND', 'MID-SIDE', 'PARALLEL'] as const;
+    const modeNames = ['MULTIBAND', 'MID-SIDE', 'PARALLEL', 'HPSS'] as const;
     const xoSuffix =
       modeIdx === 0 ? ` · ${Math.round(lowMidHz)}Hz / ${(midHighHz / 1000).toFixed(1)}kHz` : '';
     ctx.fillStyle = pal.primary;
@@ -1634,6 +1711,298 @@ function renderPluginVisualizer(
     drawClampedText(
       ctx,
       `FORMANT · ${throatSt >= 0 ? '+' : ''}${throatSt.toFixed(1)}st · GEN ${gender >= 0 ? '+' : ''}${Math.round(gender * 100)}%${presenceDb !== 0 ? ` · AIR ${presenceDb > 0 ? '+' : ''}${presenceDb.toFixed(1)}dB` : ''}${delta ? ' · Δ' : ''}`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'repair') {
+    const deClick = Math.max(0, Math.min(1, readParam(p, ['1'], 0.5)));
+    const deClip = Math.max(0, Math.min(1, readParam(p, ['3'], 0)));
+    const deHum = Math.max(0, Math.min(1, readParam(p, ['6'], 0)));
+    const dePlosive = Math.max(0, Math.min(1, readParam(p, ['8'], 0)));
+    const hum60 = readParam(p, ['4'], 1) >= 0.5;
+    const delta = readParam(p, ['11'], 0) >= 0.5;
+    const stages = [
+      { label: 'CLICK', val: deClick, col: pal.accent },
+      { label: 'CLIP', val: deClip, col: pal.amber },
+      { label: hum60 ? '60HZ' : '50HZ', val: deHum, col: pal.secondary },
+      { label: 'PLOS', val: dePlosive, col: pal.primary },
+    ];
+    const innerW = Math.max(48, plotW - 12);
+    const colW = innerW / stages.length;
+    const baseY = h - 12;
+    const maxH = Math.max(14, h - 30);
+    stages.forEach((st, idx) => {
+      const bx = 8 + idx * colW;
+      const bw = Math.max(8, colW - 8);
+      const bh = Math.max(2, Math.round(st.val * maxH));
+      ctx.fillStyle = colorAlpha(st.col, 0.22);
+      ctx.fillRect(bx, baseY - maxH, bw, maxH);
+      ctx.fillStyle = st.col;
+      ctx.fillRect(bx, baseY - bh, bw, bh);
+      ctx.save();
+      ctx.fillStyle = pal.inkSec;
+      ctx.font = '600 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(st.label, bx + bw / 2, h - 2);
+      ctx.restore();
+    });
+    ctx.fillStyle = delta ? pal.secondary : pal.accent;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      `REPAIR · CLK ${Math.round(deClick * 100)}% · HUM ${Math.round(deHum * 100)}% · PLS ${Math.round(dePlosive * 100)}%${delta ? ' · Δ' : ''}`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'plate' || state.uiKind === 'conv') {
+    const isPlate = state.uiKind === 'plate';
+    const modeIdx = Math.round(readParam(p, ['0'], 0));
+    const decay = isPlate
+      ? Math.max(0.2, Math.min(16, readParam(p, ['2'], 2.4)))
+      : Math.max(0.05, Math.min(2.5, readParam(p, ['1'], 0.85)));
+    const revIr = !isPlate && readParam(p, ['9'], 0) >= 0.5;
+    const innerW = Math.max(48, plotW - 12);
+    const baseY = h - 10;
+    const topY = 18;
+    const plotH = Math.max(14, baseY - topY);
+    ctx.fillStyle = colorAlpha(isPlate ? pal.amber : pal.accent, 0.16);
+    ctx.beginPath();
+    ctx.moveTo(6, baseY);
+    for (let i = 0; i <= 48; i++) {
+      const u = i / 48;
+      const t = revIr ? 1 - u : u;
+      const env = Math.exp(-t * (isPlate ? 18 / Math.max(0.5, decay) : 4.5 / Math.max(0.2, decay)));
+      const ripple = 0.82 + 0.18 * Math.sin(u * 26);
+      const y = baseY - Math.max(0.02, env * ripple) * plotH;
+      ctx.lineTo(6 + u * innerW, y);
+    }
+    ctx.lineTo(6 + innerW, baseY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = isPlate ? pal.amber : pal.accent;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i <= 48; i++) {
+      const u = i / 48;
+      const t = revIr ? 1 - u : u;
+      const env = Math.exp(-t * (isPlate ? 18 / Math.max(0.5, decay) : 4.5 / Math.max(0.2, decay)));
+      const y = baseY - Math.max(0.02, env) * plotH;
+      if (i === 0) ctx.moveTo(6 + u * innerW, y);
+      else ctx.lineTo(6 + u * innerW, y);
+    }
+    ctx.stroke();
+    const plateModes = ['STEEL', 'SPRING', 'SHIMMER', 'PRESET'] as const;
+    const convModes = ['CHORD', 'TAPS', 'REV', 'DISP', 'VOWEL', 'SWEEP', 'RAIN', 'ROOM', 'FILE', 'LIVE'] as const;
+    ctx.fillStyle = isPlate ? pal.amber : pal.accent;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      isPlate
+        ? `PLATE · ${plateModes[Math.max(0, Math.min(3, modeIdx))]} · ${decay.toFixed(1)}s`
+        : `CONVOLVE · ${convModes[Math.max(0, Math.min(9, modeIdx))]} · ${decay.toFixed(2)}s${revIr ? ' · REV' : ''}`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'gate') {
+    const modeIdx = Math.max(0, Math.min(2, Math.round(readParam(p, ['0'], 0))));
+    const threshDb = Math.max(-72, Math.min(0, readParam(p, ['1'], -36)));
+    const duck = readParam(p, ['10'], 0) >= 0.5;
+    const delta = readParam(p, ['26'], 0) >= 0.5;
+    const innerW = Math.max(48, plotW - 12);
+    const baseY = h - 10;
+    const topY = 18;
+    const plotH = Math.max(14, baseY - topY);
+    const threshY = baseY - ((threshDb + 72) / 72) * plotH;
+    ctx.strokeStyle = colorAlpha(pal.danger, 0.65);
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(6, threshY);
+    ctx.lineTo(6 + innerW, threshY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = delta ? pal.secondary : pal.primary;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i < grHistory.length; i++) {
+      const idx = (grHead + i) % grHistory.length;
+      const depth = Math.min(1, Math.abs(grHistory[idx]) / 36);
+      const x = 6 + (i / Math.max(1, grHistory.length - 1)) * innerW;
+      const y = topY + depth * plotH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    const modeNames = ['GATE', 'RHYTHM', 'SPECTRAL'] as const;
+    ctx.fillStyle = delta ? pal.secondary : pal.primary;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      `GATE · ${modeNames[modeIdx]} · THR ${Math.round(threshDb)}dB${duck ? ' · DUCK' : ''}${delta ? ' · Δ' : ''}`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'granule') {
+    const pos = Math.max(0, Math.min(1, readParam(p, ['0'], 0.15)));
+    const sizeMs = Math.max(8, Math.min(500, readParam(p, ['1'], 110)));
+    const density = Math.max(1, Math.min(80, readParam(p, ['2'], 16)));
+    const spray = Math.max(0, Math.min(1, readParam(p, ['4'], 0.2)));
+    const freeze = readParam(p, ['16'], 0) >= 0.5;
+    const innerW = Math.max(48, plotW - 12);
+    const grainCount = Math.min(24, Math.max(4, Math.round(density / 3)));
+    for (let i = 0; i < grainCount; i++) {
+      const frac = i / Math.max(1, grainCount);
+      const gx = 6 + Math.max(0, Math.min(1, pos + (frac - 0.5) * (0.12 + spray * 0.75))) * innerW;
+      const gw = Math.max(3, (sizeMs / 500) * 26);
+      const gy = 22 + ((i * 19) % Math.max(12, h - 34));
+      ctx.fillStyle = colorAlpha(freeze ? pal.accent : pal.primary, 0.24 + (i % 3) * 0.16);
+      ctx.fillRect(gx - gw * 0.5, gy, gw, 5);
+    }
+    ctx.strokeStyle = pal.accent;
+    ctx.lineWidth = 1.5;
+    const headX = 6 + pos * innerW;
+    ctx.beginPath();
+    ctx.moveTo(headX, 18);
+    ctx.lineTo(headX, h - 8);
+    ctx.stroke();
+    ctx.fillStyle = freeze ? pal.accent : pal.primary;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      `GRANULE · ${Math.round(sizeMs)}ms · DENS ${Math.round(density)} · SPR ${Math.round(spray * 100)}%${freeze ? ' · FRZ' : ''}`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'midifx') {
+    const modeIdx = Math.max(0, Math.min(6, Math.round(readParam(p, ['0'], 0))));
+    const steps = Math.max(1, Math.min(32, Math.round(readParam(p, ['13'], 16))));
+    const pulses = Math.max(0, Math.min(steps, Math.round(readParam(p, ['14'], 9))));
+    const innerW = Math.max(48, plotW - 12);
+    const cellW = innerW / steps;
+    const midY = Math.round(h * 0.56);
+    for (let i = 0; i < steps; i++) {
+      const hit = pulses > 0 && (i * pulses) % steps < pulses;
+      ctx.fillStyle = hit ? pal.primary : colorAlpha(pal.ink, 0.14);
+      const bh = hit ? Math.max(12, h - 38) : 6;
+      ctx.fillRect(6 + i * cellW + 1, midY - bh * 0.5, Math.max(2, cellW - 2), bh);
+    }
+    const modeNames = ['ARP', 'CHORD', 'SCALE', 'ACID', 'AMALGAM', 'TRIO', 'MUTATE'] as const;
+    ctx.fillStyle = pal.primary;
+    ctx.font = '600 10px monospace';
+    drawClampedText(ctx, `MIDIFX · ${modeNames[modeIdx]} · E(${pulses},${steps})`, 6, 13, maxHeaderW);
+  } else if (state.uiKind === 'shift') {
+    const shiftHz = Math.max(-2000, Math.min(2000, readParam(p, ['0'], 0)));
+    const fineHz = Math.max(-20, Math.min(20, readParam(p, ['1'], 0)));
+    const fb = Math.max(0, Math.min(0.95, readParam(p, ['11'], 0)));
+    const innerW = Math.max(48, plotW - 12);
+    const midY = Math.round(h * 0.56);
+    const amp = Math.max(10, h * 0.28);
+    ctx.strokeStyle = pal.accent;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    const freq = 2 + Math.abs(shiftHz) / 320;
+    for (let i = 0; i <= 64; i++) {
+      const u = i / 64;
+      const y = midY - Math.sin(u * Math.PI * 2 * freq + (shiftHz < 0 ? Math.PI : 0)) * amp * (0.65 + fb * 0.35);
+      if (i === 0) ctx.moveTo(6 + u * innerW, y);
+      else ctx.lineTo(6 + u * innerW, y);
+    }
+    ctx.stroke();
+    ctx.fillStyle = pal.accent;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      `SHIFT · ${shiftHz >= 0 ? '+' : ''}${shiftHz.toFixed(1)}Hz (${fineHz >= 0 ? '+' : ''}${fineHz.toFixed(1)}) · FB ${Math.round(fb * 100)}%`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'glitch') {
+    const modeIdx = Math.max(0, Math.min(2, Math.round(readParam(p, ['0'], 0))));
+    const xyX = Math.max(0, Math.min(1, readParam(p, ['6'], 0.5)));
+    const xyY = Math.max(0, Math.min(1, readParam(p, ['7'], 0.5)));
+    const prob = Math.max(0, Math.min(1, readParam(p, ['9'], 0.55)));
+    const innerW = Math.max(48, plotW - 12);
+    const innerH = Math.max(24, h - 26);
+    const px = 6 + xyX * innerW;
+    const py = 18 + (1 - xyY) * innerH;
+    ctx.strokeStyle = colorAlpha(pal.secondary, 0.4);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px, 18);
+    ctx.lineTo(px, 18 + innerH);
+    ctx.moveTo(6, py);
+    ctx.lineTo(6 + innerW, py);
+    ctx.stroke();
+    ctx.fillStyle = pal.secondary;
+    ctx.beginPath();
+    ctx.arc(px, py, 5, 0, Math.PI * 2);
+    ctx.fill();
+    const modes = ['SEQ', 'AUTO', 'XY'] as const;
+    ctx.fillStyle = pal.secondary;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      `GLITCH · ${modes[modeIdx]} · XY(${Math.round(xyX * 100)},${Math.round(xyY * 100)}) · PROB ${Math.round(prob * 100)}%`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'modal') {
+    const modeIdx = Math.max(0, Math.min(2, Math.round(readParam(p, ['0'], 0))));
+    const harmonic = Math.max(1, Math.min(24, readParam(p, ['3'], 1)));
+    const res = Math.max(0, Math.min(0.98, readParam(p, ['7'], 0.7)));
+    const innerW = Math.max(48, plotW - 12);
+    const baseY = h - 10;
+    const maxH = Math.max(14, h - 28);
+    for (let k = 1; k <= 12; k++) {
+      const ratio = Math.pow(k, 0.72 + (harmonic / 24) * 0.45);
+      const u = Math.min(0.98, Math.log10(1 + ratio) / Math.log10(18));
+      const x = 6 + u * innerW;
+      const bh = Math.max(4, Math.round(maxH * Math.pow(res, (k - 1) * 0.25)));
+      ctx.fillStyle = k % 2 === 0 ? pal.accent : pal.primary;
+      ctx.fillRect(x, baseY - bh, 3, bh);
+    }
+    const modes = ['MATRIX', 'BANK', 'ATOMIC'] as const;
+    ctx.fillStyle = pal.accent;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      `MODAL · ${modes[modeIdx]} · HARM ${Math.round(harmonic)} · RES ${Math.round(res * 100)}%`,
+      6,
+      13,
+      maxHeaderW,
+    );
+  } else if (state.uiKind === 'swarm') {
+    const engIdx = Math.max(0, Math.min(3, Math.round(readParam(p, ['0'], 0))));
+    const agents = Math.max(4, Math.min(24, Math.round(readParam(p, ['1'], 12))));
+    const cohesion = Math.max(0, Math.min(1, readParam(p, ['2'], 0.5)));
+    const scatter = Math.max(0, Math.min(1, readParam(p, ['3'], 0.35)));
+    const freeze = readParam(p, ['20'], 0) >= 0.5;
+    const cx = 6 + (plotW - 12) * 0.5;
+    const cy = 18 + (h - 26) * 0.5;
+    const rx = Math.max(12, (plotW - 24) * (0.15 + scatter * 0.35));
+    const ry = Math.max(8, (h - 32) * (0.18 + (1 - cohesion) * 0.32));
+    for (let i = 0; i < agents; i++) {
+      const ang = (i / agents) * Math.PI * 2 + strobePhase * 2;
+      const rScale = 0.45 + 0.55 * Math.sin(i * 2.3 + cohesion * 4);
+      const ax = cx + Math.cos(ang) * rx * rScale;
+      const ay = cy + Math.sin(ang) * ry * rScale;
+      ctx.fillStyle = i % 3 === 0 ? pal.accent : pal.primary;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const engNames = ['FLOCK', 'WALK', 'FOLD', 'TERRAIN'] as const;
+    ctx.fillStyle = freeze ? pal.accent : pal.primary;
+    ctx.font = '600 10px monospace';
+    drawClampedText(
+      ctx,
+      `SWARM · ${engNames[engIdx]} · ${agents} AGENTS · COH ${Math.round(cohesion * 100)}%${freeze ? ' · FRZ' : ''}`,
       6,
       13,
       maxHeaderW,

@@ -189,8 +189,8 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
     expect(screen.getByRole('slider', { name: 'Wavetable morph' })).toBeTruthy();
   });
 
-  it('wires all 13 studio plugins in shelf v0.4.0 and binary RCST state asset loaders (Amp, Balance, Orbit)', async () => {
-    expect(SHELF_JSON.plugins.length).toBe(13);
+  it('wires all 23 studio plugins in shelf v0.5.0 and binary RCST state asset loaders (Amp, Balance, Orbit)', async () => {
+    expect(SHELF_JSON.plugins.length).toBe(23);
     const pluginNames = SHELF_JSON.plugins.map((p) => p.name);
     expect(pluginNames).toEqual(
       expect.arrayContaining([
@@ -207,6 +207,16 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
         'Vocoder',
         'Split',
         'Formant',
+        'Repair',
+        'Plate',
+        'Convolve',
+        'Gate',
+        'Granule',
+        'MidiFX',
+        'Shift',
+        'Glitch',
+        'Modal',
+        'Swarm',
       ]),
     );
 

@@ -847,10 +847,10 @@ describe('Pass 1 App Core Remediation Proof Suite (Items #1–#13)', () => {
     expect(imported.title).toBe('Deflate Proof');
   });
 
-  it('#10 [P1 wclap.ts DFN3 & 13 CLAP 1.2.11 Plugins] aligns denoise chunk ID and 13 studio plugins', async () => {
+  it('#10 [P1 wclap.ts DFN3 & 23 CLAP 1.2.11 Plugins] aligns denoise chunk ID and 23 studio plugins', async () => {
     expect(RCST_CHUNKS.DFN3).toBe('DFN3');
     const shelf = await fetchPluginShelf();
-    expect(shelf).toHaveLength(13);
+    expect(shelf).toHaveLength(23);
     const mem = new WebAssembly.Memory({ initial: 1 });
     let off = 128;
     const hostPtr = allocClapHost(mem, (sz) => {

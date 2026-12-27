@@ -30,14 +30,24 @@ const DSP_DIST_DIR = path.dirname(nodeRequire.resolve('@rawchunks/dsp/engine.was
 const EXPECTED_PLUGINS = [
   'space.rawchunks.align',
   'space.rawchunks.amp',
+  'space.rawchunks.conv',
   'space.rawchunks.deess',
   'space.rawchunks.denoise',
   'space.rawchunks.formant',
+  'space.rawchunks.gate',
+  'space.rawchunks.glitch',
+  'space.rawchunks.granule',
+  'space.rawchunks.midifx',
+  'space.rawchunks.modal',
   'space.rawchunks.mtrans',
   'space.rawchunks.phase',
+  'space.rawchunks.plate',
+  'space.rawchunks.repair',
   'space.rawchunks.sculptor',
+  'space.rawchunks.shift',
   'space.rawchunks.space',
   'space.rawchunks.split',
+  'space.rawchunks.swarm',
   'space.rawchunks.synth',
   'space.rawchunks.tuner',
   'space.rawchunks.vocoder',
@@ -212,19 +222,21 @@ function installWorkletHarness() {
   };
 }
 
-describe('Zero-Redundancy 14 Stock + 13 .wclap + BLAKE3 HRIR Roster Proofs', () => {
+describe('Zero-Redundancy 15 Stock + 23 .wclap + BLAKE3 HRIR Roster Proofs', () => {
   afterEach(() => {
     clearMemoryAudioCaches();
     clearHrirCache();
     wclapHost.destroyAll();
   });
 
-  it('1. verifies exact 14 stock core devices, exact 13 studio plugins, size budgets (<1.8 MiB engine, <150 KB space), and HRIR BLAKE3 integrity (fail-closed)', async () => {
+  it('1. verifies exact 15 stock core devices, exact 23 studio plugins, size budgets (<2.0 MiB engine, <150 KB space), and HRIR BLAKE3 integrity (fail-closed)', async () => {
     const stockKeys = Object.keys(DEVICE_KIND_MAP);
     const distinctRustIds = new Set(Object.values(DEVICE_KIND_MAP).filter((v) => v > 0));
-    expect(distinctRustIds.size).toBe(14);
+    expect(distinctRustIds.size).toBe(15);
+    expect(distinctRustIds.has(15)).toBe(true);
     expect(distinctRustIds.has(10)).toBe(false);
     expect(distinctRustIds.has(11)).toBe(false);
+    expect(stockKeys).toContain('clipper');
     expect(stockKeys).not.toContain('spatial');
     expect(stockKeys).not.toContain('synth');
 
@@ -235,8 +247,8 @@ describe('Zero-Redundancy 14 Stock + 13 .wclap + BLAKE3 HRIR Roster Proofs', () 
       assets: { hrir: { path: string; blake3: string } };
       plugins: Array<{ id: string; license: string }>;
     };
-    expect(shelfRaw.version).toBe('0.4.1');
-    expect(shelfRaw.plugins).toHaveLength(13);
+    expect(shelfRaw.version).toBe('0.5.0');
+    expect(shelfRaw.plugins).toHaveLength(23);
     const ids = shelfRaw.plugins.map((p) => p.id).sort();
     expect(ids).toEqual([...EXPECTED_PLUGINS].sort());
     for (const retired of RETIRED_PLUGINS) {
@@ -253,7 +265,7 @@ describe('Zero-Redundancy 14 Stock + 13 .wclap + BLAKE3 HRIR Roster Proofs', () 
     const engineSize = fs.statSync(path.join(DSP_DIST_DIR, 'engine.wasm')).size;
     const spaceSize = fs.statSync(path.join(DSP_DIST_DIR, 'plugins', 'space.wasm')).size;
     const hrirBytes = new Uint8Array(fs.readFileSync(path.join(DSP_DIST_DIR, 'assets', 'hrir.bin')));
-    expect(engineSize).toBeLessThan(1.8 * 1024 * 1024);
+    expect(engineSize).toBeLessThan(2.0 * 1024 * 1024);
     expect(spaceSize).toBeLessThan(150 * 1024);
     expect(hrirBytes.byteLength).toBeGreaterThan(50 * 1024);
 
@@ -264,7 +276,7 @@ describe('Zero-Redundancy 14 Stock + 13 .wclap + BLAKE3 HRIR Roster Proofs', () 
       expect(hrirCheck.ok).toBe(true);
 
       const shelf = await fetchPluginShelf();
-      expect(shelf).toHaveLength(13);
+      expect(shelf).toHaveLength(23);
       const loaded = await fetchHrirBytes();
       expect(loaded.byteLength).toBe(hrirBytes.byteLength);
       expect(loaded[0]).toBe(0x52); // 'R'
