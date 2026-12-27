@@ -607,7 +607,7 @@ function buildMinimalWavBuffer(durationSec = 2, sr = 24000, freqHz = 220) {
 }
 
 async function runUiAndLayoutAudit(browserName, browserType) {
-  console.log(`\n  [${browserName.toUpperCase()}] Auditing live /editor & /video on Desktop (1440x900) & Mobile (390x844)`);
+  console.log(`\n  [${browserName.toUpperCase()}] Auditing live /editor & /video on Desktop (1440x900) & Mobile (390x844 & 390x664)`);
 
   const wavBytes = buildMinimalWavBuffer(2, 24000, 220);
   const mockSongPayload = {
@@ -642,6 +642,7 @@ async function runUiAndLayoutAudit(browserName, browserType) {
     for (const vp of [
       { label: 'desktop', width: 1440, height: 900 },
       { label: 'mobile', width: 390, height: 844 },
+      { label: 'mobile-compact', width: 390, height: 664 },
     ]) {
       const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
       const page = await context.newPage();
@@ -679,7 +680,7 @@ async function runUiAndLayoutAudit(browserName, browserType) {
 
       // Switch to INSTR (Desktop) or INST (Mobile) tab inside the real live Workbench
       const instBtnSelector =
-        vp.label === 'mobile'
+        vp.label.startsWith('mobile')
           ? '.wb-m-pill:has-text("INST")'
           : '.wb-tab:has-text("INSTR")';
       const instTab = page.locator(instBtnSelector).first();

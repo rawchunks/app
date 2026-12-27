@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Crosshair,
+  History,
   Layers,
   Link2,
   Loader2,
@@ -31,8 +32,16 @@ import { Range } from '@/components/wave/range';
 import { Popover } from '@/components/ui/popover';
 import { Tooltip } from '@/components/ui/tooltip';
 import { useCoarse, useMobile, useSize } from '@/hooks/use-viewport';
+import { getCachedDecodedAudioBuffer, getDecodedAudioBuffer } from '@/lib/audio/fetch';
 import { dawEngine } from '@/lib/daw/engine';
-import { dspHost } from '@/lib/daw/host';
+import {
+  automationValueToNorm,
+  dspHost,
+  normalizeDeviceParam,
+  resolveWclapParamDescriptor,
+  volumeToAutomationNorm,
+} from '@/lib/daw/host';
+import { audioLogger, createStereoAudioBuffer } from '@/lib/daw/logger';
 import {
   WORD_FX_PRESETS,
   applyWordFxThrow,
@@ -42,9 +51,18 @@ import {
   toggleTrackVocalTune,
   type WordSpan,
 } from '@/lib/daw/lyrics';
+import { transcribePolyphonicOnnx } from '@/lib/daw/neural';
 import { formatTrackBadgeCode } from '@/lib/daw/palette';
 import { formatTimecode, secondsPerBar } from '@/lib/daw/snap';
 import { isMasterLocallyModified, useDawStore } from '@/lib/daw/store';
+import {
+  buildRetrospectiveAutomationLanes,
+  clearRetrospectiveGestures,
+  getRetrospectiveGestureSummary,
+  isDeviceParamAutomatable,
+  recordAutomationGesture,
+  subscribeRetrospectiveGestures,
+} from '@/lib/daw/window';
 import {
   interval,
   isBase,
@@ -74,7 +92,7 @@ import {
   type SpectralDraft,
   type StageTool,
 } from '../clip/clip';
-import { setPhaseLockedGroupIds } from '../clip/stage';
+import { getPhaseLockedGroupIds, setPhaseLockedGroupIds } from '../clip/stage';
 import { BoardPlayheadLine, BoardRuler } from './chrome';
 import { LaneStage } from './lane';
 import { MasterStage } from './master';
@@ -86,6 +104,9 @@ import {
   buildTrackAutomationTargets,
   clearNonMasterSolos,
   getExtractedTakeInterval,
+  readTrackParamNorm,
+  setTrackAutoPassMode,
+  useTrackAutoPassMode,
   type AutomationTargetOption,
   type ClipDragState,
   type ExtractedTakeDrag,
@@ -235,6 +256,12 @@ export const Board: React.FC<BoardProps> = ({
   const [activeAutoParamByTrack, setActiveAutoParamByTrack] = useState<Record<string, string>>({});
   const [phaseLocked, setPhaseLocked] = useState(false);
   const [isAligningPhase, setIsAligningPhase] = useState(false);
+  const [abMatchByTrack, setAbMatchByTrack] = useState<Record<string, boolean>>({});
+  const [isExtractingMidi, setIsExtractingMidi] = useState(false);
+  const [isCapturingRetro, setIsCapturingRetro] = useState(false);
+  const [retroAudioSec, setRetroAudioSec] = useState(() => Math.floor(audioLogger.getState().bufferedSec));
+  const [retroGestureCount, setRetroGestureCount] = useState(() => getRetrospectiveGestureSummary().count);
+  const isCommittingRetroRef = useRef(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lanesStackRef = useRef<HTMLDivElement | null>(null);
@@ -1382,12 +1409,482 @@ export const Board: React.FC<BoardProps> = ({
       !focusedPitchDevice.bypassed &&
       Boolean(focusedPitchDevice.params?.scaleLock),
   );
+  const focusedAbMatchActive = Boolean(abMatchByTrack[focusedAutoTrackId]);
+  const focusedAutoPassMode = useTrackAutoPassMode(focusedAutoTrackId);
+  const focusedTrimDb = Number.isFinite(focusedAutoLane?.trimDb)
+    ? Number(focusedAutoLane!.trimDb)
+    : Number(((focusedAutoLane?.trimOffset ?? 0) * 24).toFixed(1));
+  const focusedTrimLabel = focusedAutoTargetMeta?.isDb
+    ? `${focusedTrimDb >= 0 ? '+' : ''}${focusedTrimDb.toFixed(1)}dB`
+    : `${focusedTrimDb >= 0 ? '+' : ''}${Math.round((focusedTrimDb / 24) * 100)}%`;
+
+  // Subscribe to retrospective audio logger + knob/parameter automation gesture ring buffer
+  useEffect(() => {
+    const unsubAudio = audioLogger.subscribe((sec) => {
+      setRetroAudioSec((prev) => (prev === sec ? prev : sec));
+    });
+    const unsubGestures = subscribeRetrospectiveGestures((count) => {
+      setRetroGestureCount((prev) => (prev === count ? prev : count));
+    });
+    return () => {
+      unsubAudio();
+      unsubGestures();
+    };
+  }, []);
+
+  // Capture user mixer, bus, spatial & device parameter moves into the bounded retrospective gesture ring
+  useEffect(() => {
+    const BUS_KEYS = ['width', 'trimDb', 'hpfHz', 'sendA', 'sendB'] as const;
+    const SPATIAL_KEYS = ['azimuth', 'elevation', 'distance', 'roomSize', 'spread'] as const;
+    return useDawStore.subscribe((state, prev) => {
+      if (isCommittingRetroRef.current) return;
+      if (state.tracks === prev.tracks || state.tracks.length !== prev.tracks.length) return;
+      if (state.past !== prev.past || state.future !== prev.future) return;
+
+      const tSec = dspHost.isPlaying() ? dspHost.getPlayhead() : state.playhead;
+      const nowMs = Date.now();
+      for (let i = 0; i < state.tracks.length; i++) {
+        const cur = state.tracks[i];
+        const old = prev.tracks[i];
+        if (!cur || !old || cur.id !== old.id || cur === old) continue;
+
+        const curVol = cur.mixer?.volume ?? cur.volume ?? 1;
+        const oldVol = old.mixer?.volume ?? old.volume ?? 1;
+        if (Math.abs(curVol - oldVol) > 1e-4) {
+          recordAutomationGesture({
+            trackId: cur.id,
+            param: 'volume',
+            valueNorm: volumeToAutomationNorm(curVol),
+            timeSec: tSec,
+            wallMs: nowMs,
+          });
+        }
+
+        const curPan = cur.mixer?.pan ?? cur.pan ?? 0;
+        const oldPan = old.mixer?.pan ?? old.pan ?? 0;
+        if (Math.abs(curPan - oldPan) > 1e-4) {
+          recordAutomationGesture({
+            trackId: cur.id,
+            param: 'pan',
+            valueNorm: automationValueToNorm('pan', curPan),
+            timeSec: tSec,
+            wallMs: nowMs,
+          });
+        }
+
+        if (cur.bus && old.bus && cur.bus !== old.bus) {
+          for (const key of BUS_KEYS) {
+            const cv = cur.bus[key];
+            const ov = old.bus[key];
+            if (typeof cv === 'number' && typeof ov === 'number' && Math.abs(cv - ov) > 1e-4) {
+              recordAutomationGesture({
+                trackId: cur.id,
+                param: key,
+                valueNorm: automationValueToNorm(key, cv),
+                timeSec: tSec,
+                wallMs: nowMs,
+              });
+            }
+          }
+        }
+
+        if (cur.spatial && old.spatial && cur.spatial !== old.spatial) {
+          for (const key of SPATIAL_KEYS) {
+            const cv = cur.spatial[key];
+            const ov = old.spatial[key];
+            if (typeof cv === 'number' && typeof ov === 'number' && Math.abs(cv - ov) > 1e-4) {
+              recordAutomationGesture({
+                trackId: cur.id,
+                param: `spatial:${key}`,
+                paramKey: key,
+                valueNorm: normalizeDeviceParam('spatial', key, cv),
+                timeSec: tSec,
+                wallMs: nowMs,
+              });
+            }
+          }
+        }
+
+        const curDevs = cur.devices ?? [];
+        const oldDevs = old.devices ?? [];
+        if (curDevs !== oldDevs && curDevs.length === oldDevs.length) {
+          for (let d = 0; d < curDevs.length; d++) {
+            const cd = curDevs[d];
+            const od = oldDevs[d];
+            if (!cd || !od || cd.id !== od.id || cd.params === od.params) continue;
+            for (const [k, rawVal] of Object.entries(cd.params ?? {})) {
+              if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) continue;
+              const prevVal = od.params?.[k];
+              if (typeof prevVal !== 'number' || Math.abs(rawVal - prevVal) <= 1e-4) continue;
+              const spec =
+                cd.kind === 'wclap' ? resolveWclapParamDescriptor(cd.pluginId, k) : null;
+              const pKey = spec ? String(spec.id) : k;
+              if (!isDeviceParamAutomatable(cd.kind, pKey)) continue;
+              recordAutomationGesture({
+                trackId: cur.id,
+                param: `device:${cd.id}:${pKey}`,
+                deviceId: cd.id,
+                paramKey: pKey,
+                valueNorm: normalizeDeviceParam(cd.kind, pKey, rawVal, cd.pluginId),
+                timeSec: tSec,
+                wallMs: nowMs,
+              });
+            }
+          }
+        }
+      }
+    });
+  }, []);
+
+  const commitCapturedAutomationGestures = useCallback(
+    (preferredTrackId?: string): { capturedPoints: number; laneCount: number } => {
+      const st = useDawStore.getState();
+      const targetId = preferredTrackId || focusedAutoTrackId;
+      const trackSummary = getRetrospectiveGestureSummary(targetId);
+      const scopeTrackId = trackSummary.count > 0 ? targetId : undefined;
+      const built = buildRetrospectiveAutomationLanes({
+        trackId: scopeTrackId,
+        existingLanes: st.automationLanes,
+        tracks: st.tracks,
+        totalDuration,
+      });
+      if (built.lanes.length === 0) {
+        return { capturedPoints: 0, laneCount: 0 };
+      }
+      isCommittingRetroRef.current = true;
+      try {
+        st.pushHistory();
+        for (const lane of built.lanes) {
+          st.upsertAutomationLane(lane);
+          const tr = st.tracks.find((t) => t.id === lane.trackId);
+          const dev = lane.deviceId
+            ? tr?.devices?.find((d) => d.id === lane.deviceId)
+            : undefined;
+          dawEngine.setAutomationLane(lane, dev?.kind, dev?.pluginId);
+        }
+        st.setAutomationVisible(true);
+        const firstLane = built.lanes[0];
+        if (firstLane) {
+          setActiveAutoParamByTrack((prev) => ({
+            ...prev,
+            [firstLane.trackId]: firstLane.param,
+          }));
+        }
+        clearRetrospectiveGestures(scopeTrackId);
+      } finally {
+        isCommittingRetroRef.current = false;
+      }
+      return { capturedPoints: built.capturedPoints, laneCount: built.lanes.length };
+    },
+    [focusedAutoTrackId, totalDuration],
+  );
+
+  // Sync header .c1-retro-btn clicks so header capture ALSO commits buffered knob/parameter gestures
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onHeaderRetroClick = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const btn = target?.closest?.('header .c1-retro-btn');
+      if (!btn) return;
+      const summary = getRetrospectiveGestureSummary();
+      if (summary.count <= 0) return;
+      const committed = commitCapturedAutomationGestures(focusedAutoTrackId);
+      if (committed.capturedPoints > 0) {
+        toast.success(
+          `Captured ${committed.capturedPoints} automation point${committed.capturedPoints === 1 ? '' : 's'} (${committed.laneCount} lane${committed.laneCount === 1 ? '' : 's'})`,
+        );
+      }
+    };
+    document.addEventListener('click', onHeaderRetroClick, true);
+    return () => {
+      document.removeEventListener('click', onHeaderRetroClick, true);
+    };
+  }, [commitCapturedAutomationGestures, focusedAutoTrackId]);
+
+  const handleRetrospectiveCapture = useCallback(async () => {
+    if (isCapturingRetro) return;
+    setIsCapturingRetro(true);
+    try {
+      const st = useDawStore.getState();
+      const armed = st.tracks.find((t) => t.id !== 'master' && Boolean(t.armed ?? t.recordArmed));
+      const selected = st.tracks.find((t) => t.id === st.selectedTrackId && t.id !== 'master');
+      const audioTarget =
+        armed ?? selected ?? st.tracks.find((t) => t.id !== 'master') ?? st.tracks[0];
+      const [capturedAudio, capturedAuto] = await Promise.all([
+        dawEngine.commitRetrospectiveAudio(audioTarget?.id, 60),
+        Promise.resolve(commitCapturedAutomationGestures(focusedAutoTrackId)),
+      ]);
+      const parts: string[] = [];
+      if (capturedAudio) {
+        const secs =
+          capturedAudio.duration >= 10
+            ? Math.round(capturedAudio.duration)
+            : Number(capturedAudio.duration.toFixed(1));
+        parts.push(`${secs}s audio`);
+      }
+      if (capturedAuto.capturedPoints > 0) {
+        parts.push(
+          `${capturedAuto.capturedPoints} automation point${capturedAuto.capturedPoints === 1 ? '' : 's'}`,
+        );
+      }
+      if (parts.length > 0) {
+        toast.success(`Captured ${parts.join(' + ')}`);
+      } else {
+        toast.info('No recent live audio or parameter gestures to capture yet');
+      }
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not capture recent audio or automation'));
+    } finally {
+      setIsCapturingRetro(false);
+    }
+  }, [isCapturingRetro, commitCapturedAutomationGestures, focusedAutoTrackId]);
+
+  const applyFocusedTrimDb = useCallback(
+    (nextRawDb: number) => {
+      const clamped = Math.max(-24, Math.min(24, Number(nextRawDb.toFixed(1))));
+      const st = useDawStore.getState();
+      const exists = st.automationLanes.some(
+        (l) => l.trackId === focusedAutoTrackId && l.param === focusedAutoParam,
+      );
+      if (!exists) {
+        const baseNorm = focusedAutoTrack
+          ? readTrackParamNorm(focusedAutoTrack, focusedAutoParam)
+          : 0.5;
+        st.upsertAutomationLane({
+          id: `auto-${focusedAutoTrackId}-${focusedAutoParam}`,
+          trackId: focusedAutoTrackId,
+          param: focusedAutoParam,
+          ...(focusedAutoTargetMeta?.deviceId ? { deviceId: focusedAutoTargetMeta.deviceId } : {}),
+          ...(focusedAutoTargetMeta?.paramKey ? { paramKey: focusedAutoTargetMeta.paramKey } : {}),
+          mode: focusedAutoTrack?.autoMode ?? 'read',
+          visible: true,
+          trimOffset: Number((clamped / 24).toFixed(4)),
+          trimDb: clamped,
+          points: [
+            { id: 'pt-start', time: 0, value: baseNorm },
+            { id: 'pt-end', time: Number(totalDuration.toFixed(2)), value: baseNorm },
+          ],
+        });
+        return;
+      }
+      st.trimAutomationLane(focusedAutoTrackId, focusedAutoParam, clamped);
+    },
+    [
+      focusedAutoTrackId,
+      focusedAutoParam,
+      focusedAutoTrack,
+      focusedAutoTargetMeta?.deviceId,
+      focusedAutoTargetMeta?.paramKey,
+      totalDuration,
+    ],
+  );
+
+  const startBoardTrimDrag = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const startY = e.clientY;
+      const originDb = focusedTrimDb;
+      const onMove = (ev: PointerEvent) => {
+        applyFocusedTrimDb(originDb + (startY - ev.clientY) * 0.25);
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [focusedTrimDb, applyFocusedTrimDb],
+  );
 
   const handleToggleVocalTune = useCallback(() => {
     const targetId = focusedAutoTrackId;
     const enabled = toggleTrackVocalTune(targetId);
+    if (enabled) {
+      useDawStore.getState().setActiveWorkbenchTab('fx');
+      onOpenTool?.('dsp');
+    }
     toast.success(enabled ? 'Vocal Tune enabled' : 'Vocal Tune bypassed');
+  }, [focusedAutoTrackId, onOpenTool]);
+
+  const handleSplitSelection = useCallback(() => {
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    if (!sel || sel.end <= sel.start + 0.05) return;
+    const locked = getPhaseLockedGroupIds();
+    const targetIds = locked.includes(focusedAutoTrackId) ? locked : [focusedAutoTrackId];
+    let cuts = 0;
+    for (const tid of targetIds) {
+      if (st.splitClipAt(tid, null, sel.end)) cuts += 1;
+      if (st.splitClipAt(tid, null, sel.start)) cuts += 1;
+    }
+    if (cuts > 0) {
+      toast.success(`Split clips at selection edges (${cuts} cut${cuts === 1 ? '' : 's'})`);
+    } else {
+      toast.info('No clip spans the selection edges');
+    }
   }, [focusedAutoTrackId]);
+
+  const handleReverseSelection = useCallback(() => {
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    const tr = st.tracks.find((t) => t.id === focusedAutoTrackId);
+    if (!sel || !tr) return;
+    const overlapping = tr.clips.filter(
+      (c) => c.startTime < sel.end - 0.01 && c.startTime + c.duration > sel.start + 0.01,
+    );
+    if (overlapping.length === 0) {
+      toast.info('No audio clip inside selection to reverse');
+      return;
+    }
+    const nextReversed = !overlapping.every((c) => Boolean(c.reversed));
+    st.pushHistory();
+    for (const clip of overlapping) {
+      st.updateClip(tr.id, clip.id, { reversed: nextReversed });
+    }
+    toast.success(
+      nextReversed
+        ? `Reversed ${overlapping.length} clip${overlapping.length === 1 ? '' : 's'} on ${tr.name}`
+        : `Restored forward playback on ${tr.name}`,
+    );
+  }, [focusedAutoTrackId]);
+
+  const handleToggleMatchRef = useCallback(() => {
+    const next = !abMatchByTrack[focusedAutoTrackId];
+    dawEngine.setTrackAbMatch(focusedAutoTrackId, next);
+    setAbMatchByTrack((prev) => ({ ...prev, [focusedAutoTrackId]: next }));
+    toast.success(next ? 'Match Reference ON' : 'Match Reference OFF');
+  }, [abMatchByTrack, focusedAutoTrackId]);
+
+  const handleRepaintSelection = useCallback(() => {
+    if (onEditSection) {
+      onEditSection();
+      return;
+    }
+    useDawStore.getState().setActiveRightTab('create');
+    onOpenTool?.('studio', 'edit');
+  }, [onEditSection, onOpenTool]);
+
+  const handleAddLayerSelection = useCallback(() => {
+    useDawStore.getState().setActiveRightTab('create');
+    onOpenTool?.('studio', 'lego');
+  }, [onOpenTool]);
+
+  const handleExtractSelectionToMidi = useCallback(async () => {
+    if (isExtractingMidi) return;
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    if (!sel || sel.end <= sel.start + 0.05) return;
+
+    const sourceTrack =
+      st.tracks.find(
+        (t) =>
+          t.id === focusedAutoTrackId &&
+          t.clips.some((c) => c.startTime < sel.end && c.startTime + c.duration > sel.start),
+      ) ??
+      st.tracks.find(
+        (t) =>
+          t.id === 'master' &&
+          t.clips.some((c) => c.startTime < sel.end && c.startTime + c.duration > sel.start),
+      ) ??
+      st.tracks.find((t) => t.clips.length > 0);
+    const sourceClip =
+      sourceTrack?.clips.find((c) => c.startTime < sel.end && c.startTime + c.duration > sel.start) ??
+      sourceTrack?.clips[0];
+    if (!sourceTrack || !sourceClip) {
+      toast.info('No audio clip available in selection for note extraction');
+      return;
+    }
+
+    setIsExtractingMidi(true);
+    try {
+      let fullBuf =
+        sourceClip.buffer ?? dawEngine.getClipAudioBuffer(sourceTrack.id, sourceClip.id);
+      if (!fullBuf && sourceClip.url) {
+        fullBuf =
+          getCachedDecodedAudioBuffer(sourceClip.url) ??
+          (await getDecodedAudioBuffer(sourceClip.url, 'high'));
+      }
+      if (!fullBuf || fullBuf.length === 0) {
+        toast.error('Audio clip is still loading — try again in a moment');
+        return;
+      }
+
+      const sr = fullBuf.sampleRate || 48000;
+      const clipOffset = Math.max(0, sourceClip.offset || 0);
+      const localStartSec = Math.max(0, sel.start - sourceClip.startTime);
+      const localEndSec = Math.min(sourceClip.duration, sel.end - sourceClip.startTime);
+      const startSample = Math.max(0, Math.min(fullBuf.length - 1, Math.floor((clipOffset + localStartSec) * sr)));
+      const endSample = Math.max(startSample + 1, Math.min(fullBuf.length, Math.ceil((clipOffset + localEndSec) * sr)));
+      const srcL = fullBuf.getChannelData(0);
+      const srcR = fullBuf.numberOfChannels > 1 ? fullBuf.getChannelData(1) : srcL;
+      const slicedBuf = createStereoAudioBuffer(
+        srcL.subarray(startSample, endSample),
+        srcR.subarray(startSample, endSample),
+        sr,
+      );
+
+      const instrumentHint = sourceTrack.stemType || sourceTrack.instrumentKind;
+      const { notes } = await transcribePolyphonicOnnx(
+        slicedBuf,
+        st.bpm || 120,
+        instrumentHint ? { instrument: instrumentHint } : undefined,
+      );
+
+      if (notes.length === 0) {
+        toast.info('No pitched notes detected in selection');
+        return;
+      }
+
+      const stepsPerSec = ((st.bpm || 120) / 60) * 4;
+      const offsetSteps = sel.start * stepsPerSec;
+      const positionedNotes = notes.slice(0, 128).map((n, idx) => ({
+        ...n,
+        id: `sel-midi-${Date.now().toString(36)}-${idx}`,
+        startTime: Number((n.startTime + offsetSteps).toFixed(2)),
+      }));
+
+      const latest = useDawStore.getState();
+      latest.pushHistory();
+      let targetMidi = latest.tracks.find((t) => t.type === 'pianoroll' || t.instrumentKind === 'keys');
+      if (!targetMidi) {
+        targetMidi = latest.addInstrumentTrack('keys', `${sourceTrack.name} MIDI`);
+      }
+      const targetMidiId = targetMidi.id;
+      useDawStore.setState((state) => ({
+        tracks: state.tracks.map((t) => {
+          if (t.id !== targetMidiId) return t;
+          const nextNotes = [...(t.pianoRollNotes ?? t.midiNotes ?? []), ...positionedNotes];
+          return {
+            ...t,
+            isWip: true,
+            mounted: true,
+            muted: false,
+            mixer: t.mixer ? { ...t.mixer, muted: false } : undefined,
+            pianoRollNotes: nextNotes,
+            midiNotes: nextNotes,
+          };
+        }),
+      }));
+      const updatedMidi = useDawStore.getState().tracks.find((t) => t.id === targetMidiId);
+      if (updatedMidi) {
+        dawEngine.scheduleTrack(updatedMidi);
+        dawEngine.updateTrackMixer(targetMidiId, updatedMidi.mixer);
+      }
+      selectTrack(targetMidiId);
+      useDawStore.getState().setActiveWorkbenchTab('instruments');
+      onOpenTool?.('keys');
+      toast.success(`Extracted ${positionedNotes.length} notes to ${targetMidi.name}`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not extract notes from selection'));
+    } finally {
+      setIsExtractingMidi(false);
+    }
+  }, [isExtractingMidi, focusedAutoTrackId, selectTrack, onOpenTool]);
 
   const handleWordPresetClick = useCallback(
     (word: WordSpan, preset: (typeof WORD_FX_PRESETS)[number]['id']) => {
@@ -1457,6 +1954,26 @@ export const Board: React.FC<BoardProps> = ({
       : effectiveFocusId
     : (expandedTakesTrackId ?? (isMasterFocused ? 'master' : effectiveFocusId));
 
+  const hasLaneLayerTakes = useCallback(
+    (track: DAWTrack | undefined): boolean => {
+      if (!track) return false;
+      const slug = (track.layerName || track.name || '')
+        .trim()
+        .toLowerCase()
+        .split(' ')
+        .filter(Boolean)
+        .join('_');
+      return takes.some(
+        (t) =>
+          isLayerTake(t) &&
+          !t.provenance?.mergedInto &&
+          !t.is_active &&
+          (layerTrackName(t) ?? 'other') === slug,
+      );
+    },
+    [takes],
+  );
+
   const handleMobileBarTrackClick = useCallback(
     (targetId: string) => {
       selectTrack(targetId);
@@ -1470,7 +1987,7 @@ export const Board: React.FC<BoardProps> = ({
           const hasLanes =
             targetId === 'master'
               ? masterRemixTakes.length > 0 || (targetTrack.takeLanes?.length ?? 0) > 1
-              : (targetTrack.takeLanes?.length ?? 0) > 1;
+              : (targetTrack.takeLanes?.length ?? 0) > 1 || hasLaneLayerTakes(targetTrack);
           if (hasLanes) {
             toggleTakeLanes(targetId);
           }
@@ -1485,6 +2002,7 @@ export const Board: React.FC<BoardProps> = ({
       masterTrack,
       visibleStemLanes,
       masterRemixTakes.length,
+      hasLaneLayerTakes,
     ],
   );
 
@@ -1492,8 +2010,14 @@ export const Board: React.FC<BoardProps> = ({
     if (isMasterFocused) {
       return masterRemixTakes.length > 0 || (masterTrack?.takeLanes?.length ?? 0) > 1;
     }
-    return (selectedLane?.takeLanes?.length ?? 0) > 1;
-  }, [isMasterFocused, masterRemixTakes.length, masterTrack?.takeLanes?.length, selectedLane?.takeLanes?.length]);
+    return (selectedLane?.takeLanes?.length ?? 0) > 1 || hasLaneLayerTakes(selectedLane);
+  }, [
+    isMasterFocused,
+    masterRemixTakes.length,
+    masterTrack?.takeLanes?.length,
+    selectedLane,
+    hasLaneLayerTakes,
+  ]);
 
   const wordDockStemId =
     !isSingleTrack && vocalTrack && renderedStemLanes.some((t) => t.id === vocalTrack.id)
@@ -2006,8 +2530,18 @@ export const Board: React.FC<BoardProps> = ({
                 neighborLayout={focusedNeighborLayout}
                 laneKind={isMasterFocused ? 'master' : 'stem'}
                 isSpectral={isSpectralActive}
-                onEditSection={onEditSection}
+                targetTrackId={focusedAutoTrackId}
+                abMatchActive={focusedAbMatchActive}
+                vocalTuneActive={vocalTuneActive}
+                isExtractingMidi={isExtractingMidi}
+                onEditSection={handleRepaintSelection}
                 onCaptureVoice={onCaptureVoice}
+                onSplitSelection={handleSplitSelection}
+                onExtractToMidi={() => void handleExtractSelectionToMidi()}
+                onToggleVocalTune={handleToggleVocalTune}
+                onToggleMatchRef={handleToggleMatchRef}
+                onReverseSelection={handleReverseSelection}
+                onAddLayer={handleAddLayerSelection}
               />
             )}
           </div>
@@ -2481,6 +3015,76 @@ export const Board: React.FC<BoardProps> = ({
             </button>
           </Tooltip>
 
+          {automationVisible && (
+            <div className="c1-strip-trim-group c1-desktop-only" role="group" aria-label="Trim automation">
+              <Tooltip
+                title={focusedAutoPassMode === 'trim' ? 'Trim Mode Active' : 'Trim Automation Mode'}
+                description="Toggle relative Trim mode to offset curves without flattening shape"
+              >
+                <button
+                  type="button"
+                  className={`c1-btn c1-btn-xs ${focusedAutoPassMode === 'trim' ? 'c1-btn-cyan' : ''}`}
+                  aria-label="Toggle Trim Automation Mode"
+                  aria-pressed={focusedAutoPassMode === 'trim'}
+                  onClick={() =>
+                    setTrackAutoPassMode(
+                      focusedAutoTrackId,
+                      focusedAutoPassMode === 'trim' ? null : 'trim',
+                    )
+                  }
+                >
+                  TR
+                </button>
+              </Tooltip>
+              <Tooltip
+                title={`Trim Offset (${focusedTrimLabel})`}
+                description="Drag up or down to offset automation curve · Double-click to reset"
+              >
+                <button
+                  type="button"
+                  className={`c1-btn c1-btn-xs c1-auto-trim-btn ${Math.abs(focusedTrimDb) >= 0.1 ? 'c1-btn-cyan' : ''}`}
+                  aria-label={`Trim ${focusedAutoParam} lane (${focusedTrimLabel})`}
+                  onPointerDown={startBoardTrimDrag}
+                  onDoubleClick={() => applyFocusedTrimDb(0)}
+                >
+                  {focusedTrimLabel}
+                </button>
+              </Tooltip>
+            </div>
+          )}
+
+          {(automationVisible || retroGestureCount > 0 || retroAudioSec > 0) && (
+            <Tooltip
+              title="Retrospective Capture"
+              description={
+                retroGestureCount > 0 && retroAudioSec > 0
+                  ? `Commit ${Math.min(60, retroAudioSec)}s audio + ${retroGestureCount} parameter moves`
+                  : retroGestureCount > 0
+                    ? `Commit ${retroGestureCount} recent knob/parameter moves into automation`
+                    : `Commit last ${Math.min(60, retroAudioSec)}s of live audio`
+              }
+            >
+              <button
+                type="button"
+                className={`c1-btn c1-btn-xs c1-retro-btn c1-desktop-only ${
+                  retroGestureCount > 0 || retroAudioSec > 0 ? 'c1-btn-green' : ''
+                }`}
+                disabled={isCapturingRetro}
+                aria-label="Capture recent audio and automation gestures"
+                onClick={() => void handleRetrospectiveCapture()}
+              >
+                <History size={11} />
+                <span>
+                  {retroGestureCount > 0
+                    ? `CAP (${retroGestureCount})`
+                    : retroAudioSec > 0
+                      ? `CAP ${Math.min(60, retroAudioSec)}s`
+                      : 'CAP'}
+                </span>
+              </button>
+            </Tooltip>
+          )}
+
           <div className="c1-mobile-only c1-stage-tool-wrap">
             <Tooltip
               title="Stage Tools"
@@ -2529,6 +3133,28 @@ export const Board: React.FC<BoardProps> = ({
                   <span>Spectral Editor</span>
                   <span className="board-take-sheet-meta">
                     {spectralMode !== 'wave' ? 'Active' : 'Sculpt frequencies'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isCapturingRetro}
+                  className={`board-mobile-tool-item ${
+                    retroGestureCount > 0 || retroAudioSec > 0 ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    setIsStageToolMenuOpen(false);
+                    void handleRetrospectiveCapture();
+                  }}
+                >
+                  <History size={14} />
+                  <span>Retrospective Capture</span>
+                  <span className="board-take-sheet-meta">
+                    {retroGestureCount > 0
+                      ? `${retroGestureCount} moves`
+                      : retroAudioSec > 0
+                        ? `${Math.min(60, retroAudioSec)}s audio`
+                        : 'Audio & automation'}
                   </span>
                 </button>
                 <button
