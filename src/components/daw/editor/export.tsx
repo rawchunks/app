@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
+import { defaultSidecarFilename, signExportAudio } from '@/lib/api/provenance';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { Tooltip } from '@/components/ui/tooltip';
@@ -595,6 +596,24 @@ export async function hydrateImportedDawProject(
   };
 }
 
+function resolveStoredMasterContainer(tracks: readonly DAWTrack[]): {
+  ext: string;
+  format: ExportFormat;
+} {
+  const master = tracks.find((t) => t.id === 'master');
+  const rawUrl = (master?.originalUrl || master?.clips?.[0]?.url || '').trim();
+  const cleanPath = rawUrl.split('?')[0].split('#')[0].toLowerCase();
+  if (cleanPath.endsWith('.flac')) return { ext: 'flac', format: 'flac' };
+  if (cleanPath.endsWith('.mp3')) return { ext: 'mp3', format: 'mp3' };
+  if (cleanPath.endsWith('.m4a') || cleanPath.endsWith('.aac') || cleanPath.endsWith('.mp4')) {
+    return { ext: 'm4a', format: 'aac' };
+  }
+  if (cleanPath.endsWith('.webm') || cleanPath.endsWith('.opus') || cleanPath.endsWith('.ogg')) {
+    return { ext: cleanPath.endsWith('.ogg') ? 'ogg' : 'webm', format: 'opus' };
+  }
+  return { ext: 'wav', format: 'wav' };
+}
+
 export const Export: React.FC<Props> = ({
   isOpen,
   onClose,
@@ -641,6 +660,7 @@ export const Export: React.FC<Props> = ({
   const [loadingDisclosure, setLoadingDisclosure] = useState(false);
   const [downloadingXml, setDownloadingXml] = useState(false);
   const [provPage, setProvPage] = useState(0);
+  const [deliveryMode, setDeliveryMode] = useState<'signed' | 'local'>('local');
   const [mobileTab, setMobileTab] = useState<'format' | 'options' | 'credits'>('format');
 
   const projectInputRef = useRef<HTMLInputElement | null>(null);
@@ -920,7 +940,9 @@ export const Export: React.FC<Props> = ({
       }
       const zipBlob = buildAlternatePassBundle(songTitle, entries);
       downloadBlob(zipBlob, `${sanitizeFilename(songTitle)}-delivery-pack.zip`);
-      toast.success(`Exported ${entries.length} delivery pass${entries.length === 1 ? '' : 'es'}`);
+      toast.success(
+        `Exported ${entries.length} delivery pass${entries.length === 1 ? '' : 'es'} (Local Unverified Archive)`,
+      );
       onClose();
     } catch (err) {
       console.warn('[Export] Batch alternate-pass export failed:', err);
@@ -1036,7 +1058,7 @@ export const Export: React.FC<Props> = ({
         }
         const zipBlob = buildStemsZipBlob(renderedStems);
         downloadBlob(zipBlob, `${baseName}-stems.zip`);
-        toast.success(`Exported ${renderedStems.length} isolated stems`);
+        toast.success(`Exported ${renderedStems.length} isolated stems (Local Unverified Archive)`);
         onClose();
         return;
       }
@@ -1069,8 +1091,48 @@ export const Export: React.FC<Props> = ({
             : scope === 'track' && selectedTrack
               ? `-${sanitizeFilename(selectedTrack.name)}`
               : '';
-        downloadBlob(admBlob, `${baseName}${suffix}.adm.wav`);
-        toast.success('Exported ADM BWF Spatial Master');
+        const admFilename = `${baseName}${suffix}.adm.wav`;
+        downloadBlob(admBlob, admFilename);
+        toast.success('Exported ADM BWF Spatial Master (Local Unverified Render)');
+        onClose();
+        return;
+      }
+
+      const outExt = resolvedExt;
+      const canSignCurrentRelease = Boolean(
+        songId && disclosureVerified && activeSpec.audio && scope === 'mix' && !admBwfEnabled,
+      );
+      if (canSignCurrentRelease && deliveryMode === 'signed' && songId) {
+        const signed = await signExportAudio({
+          songId,
+          title: songTitle,
+          mode: 'auto',
+        });
+        const cleanMime = (signed.blob.type || '').split(';')[0].trim().toLowerCase();
+        const mimeExtMap: Record<string, string> = {
+          'audio/wav': 'wav',
+          'audio/x-wav': 'wav',
+          'audio/wave': 'wav',
+          'audio/flac': 'flac',
+          'audio/x-flac': 'flac',
+          'audio/mpeg': 'mp3',
+          'audio/mp3': 'mp3',
+          'audio/mp4': 'm4a',
+          'audio/m4a': 'm4a',
+          'audio/aac': 'm4a',
+          'audio/ogg': 'ogg',
+          'audio/opus': 'ogg',
+          'audio/webm': 'webm',
+        };
+        const actualExt = signed.extension || mimeExtMap[cleanMime] || storedMasterContainer.ext;
+        const outFilename = `${baseName}.${actualExt}`;
+        if (signed.mode === 'sidecar') {
+          downloadBlob(signed.blob, signed.sidecarFilename || defaultSidecarFilename(outFilename));
+          toast.success(`Exported Signed Sidecar (${actualExt.toUpperCase()})`);
+        } else {
+          downloadBlob(signed.blob, outFilename);
+          toast.success(`Exported Signed Release (${actualExt.toUpperCase()})`);
+        }
         onClose();
         return;
       }
@@ -1091,7 +1153,6 @@ export const Export: React.FC<Props> = ({
       }
 
       let outBlob: Blob;
-      const outExt = resolvedExt;
       let detailNote = loudnessNote;
       if (format === 'wav') {
         outBlob = await encodeWavBlobOffThread(
@@ -1119,8 +1180,9 @@ export const Export: React.FC<Props> = ({
           : scope === 'track' && selectedTrack
             ? `-${sanitizeFilename(selectedTrack.name)}`
             : '';
-      downloadBlob(outBlob, `${baseName}${suffix}.${outExt}`);
-      toast.success(`Exported ${activeSpec.label}${detailNote}`);
+      const outFilename = `${baseName}${suffix}.${outExt}`;
+      downloadBlob(outBlob, outFilename);
+      toast.success(`Exported ${activeSpec.label}${detailNote} (Local Unverified Render)`);
       onClose();
     } catch (err) {
       toast.error(sanitizeUiError(err, 'Export failed'));
@@ -1129,15 +1191,32 @@ export const Export: React.FC<Props> = ({
     }
   };
 
+  const storedMasterContainer = useMemo(() => resolveStoredMasterContainer(tracks), [tracks]);
+  const isLocalArchiveFormat =
+    format === 'stems' || format === 'dawproject' || format === 'score';
+  const canSignRelease = Boolean(
+    songId && disclosureVerified && activeSpec.audio && scope === 'mix' && !admBwfEnabled,
+  );
+  const effectiveDeliveryMode: 'signed' | 'local' = canSignRelease ? deliveryMode : 'local';
+  const exportActionExt = effectiveDeliveryMode === 'signed' ? storedMasterContainer.ext : resolvedExt;
+  const showsSignedSeal =
+    disclosureVerified && !isLocalArchiveFormat && (!activeSpec.audio || effectiveDeliveryMode === 'signed');
+
   const headerMeta = (
     <div className="c1-export-hdr-meta">
       <span className="c1-key-pill">
         {songKey ? `${songKey} · ` : ''}
         {Math.round(bpm)} BPM · {formatTimecode(duration, false)}
       </span>
-      <span className={`c1-prov-seal-pill ${disclosureVerified ? '' : 'is-unverified'}`}>
-        {disclosureVerified ? <ShieldCheck size={11} /> : <AlertCircle size={11} />}
-        <span>{disclosureVerified ? 'Verified Provenance' : 'Unverified Local Export'}</span>
+      <span className={`c1-prov-seal-pill ${showsSignedSeal ? '' : 'is-unverified'}`}>
+        {showsSignedSeal ? <ShieldCheck size={11} /> : <AlertCircle size={11} />}
+        <span>
+          {showsSignedSeal
+            ? 'Verified Provenance'
+            : isLocalArchiveFormat
+              ? 'Unverified Local Archive'
+              : 'Unverified Local Export'}
+        </span>
       </span>
     </div>
   );
@@ -1207,7 +1286,12 @@ export const Export: React.FC<Props> = ({
                     aria-checked={active}
                     disabled={disabled}
                     className={`c1-export-tile ${active ? 'active' : ''}`}
-                    onClick={() => setFormat(spec.id)}
+                    onClick={() => {
+                      setFormat(spec.id);
+                      if (deliveryMode === 'signed' && spec.id !== storedMasterContainer.format) {
+                        setDeliveryMode('local');
+                      }
+                    }}
                   >
                     <div className="c1-export-tile-top">
                       <Icon size={13} />
@@ -1560,14 +1644,19 @@ export const Export: React.FC<Props> = ({
                         );
                       })}
                       {deliveryPasses.length > 0 && (
-                        <button
-                          type="button"
-                          className="c1-btn c1-btn-xs c1-btn-cyan"
-                          disabled={batchExporting || exporting}
-                          onClick={() => void handleBatchDeliveryExport()}
+                        <Tooltip
+                          title="Local Delivery Archive"
+                          description="Bundles selected alternate passes into an unsigned local ZIP archive"
                         >
-                          {batchExporting ? 'PACKING…' : `EXPORT PACK (${deliveryPasses.length})`}
-                        </button>
+                          <button
+                            type="button"
+                            className="c1-btn c1-btn-xs c1-btn-cyan"
+                            disabled={batchExporting || exporting}
+                            onClick={() => void handleBatchDeliveryExport()}
+                          >
+                            {batchExporting ? 'PACKING…' : `EXPORT LOCAL PACK (${deliveryPasses.length})`}
+                          </button>
+                        </Tooltip>
                       )}
                     </div>
                   </div>
@@ -1639,6 +1728,38 @@ export const Export: React.FC<Props> = ({
           )}
 
           <div className="c1-prov-actions">
+            {activeSpec.audio && songId && (
+              <div className="c1-export-pills" role="group" aria-label="Signing mode">
+                <Tooltip
+                  title={canSignRelease ? 'Signed Release Audio' : 'Verified Full Mix Required'}
+                  description={
+                    canSignRelease
+                      ? 'Signs and downloads the verified stored release audio from the server'
+                      : 'Requires a verified release snapshot and Full Mix scope (local selections, single tracks, and ADM BWF export as local renders)'
+                  }
+                >
+                  <button
+                    type="button"
+                    className={`c1-btn c1-btn-xs ${effectiveDeliveryMode === 'signed' ? 'c1-btn-green' : ''}`}
+                    disabled={!canSignRelease}
+                    onClick={() => {
+                      setFormat(storedMasterContainer.format);
+                      setDeliveryMode('signed');
+                    }}
+                  >
+                    <ShieldCheck size={10} />
+                    <span>SIGNED RELEASE ({storedMasterContainer.ext.toUpperCase()})</span>
+                  </button>
+                </Tooltip>
+                <button
+                  type="button"
+                  className={`c1-btn c1-btn-xs ${effectiveDeliveryMode === 'local' ? 'c1-btn-cyan' : ''}`}
+                  onClick={() => setDeliveryMode('local')}
+                >
+                  <span>LOCAL RENDER</span>
+                </button>
+              </div>
+            )}
             <Tooltip
               title={disclosureVerified ? 'Download Disclosure XML' : 'Signed Disclosure Required'}
               description={
@@ -1690,7 +1811,13 @@ export const Export: React.FC<Props> = ({
             </Button>
             <Button size="sm" variant="primary" onClick={() => void handleExport()} disabled={exporting}>
               {exporting ? <Loader2 size={13} className="song-spin" /> : <Download size={13} />}
-              <span>{exporting ? 'RENDERING…' : `RENDER & EXPORT .${resolvedExt.toUpperCase()}`}</span>
+              <span>
+                {exporting
+                  ? 'RENDERING…'
+                  : effectiveDeliveryMode === 'signed'
+                    ? `DOWNLOAD SIGNED .${exportActionExt.toUpperCase()}`
+                    : `RENDER & EXPORT .${exportActionExt.toUpperCase()}`}
+              </span>
             </Button>
           </div>
         </div>
