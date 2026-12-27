@@ -6,6 +6,8 @@ export const DEMUCS_STEMS: ReadonlySet<string> = new Set([
   'vocals',
   'drums',
   'bass',
+  'guitar',
+  'piano',
   'other',
   'instrumental',
 ]);

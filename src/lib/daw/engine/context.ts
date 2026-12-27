@@ -1,6 +1,7 @@
 import type {
   AutomationLane,
   AuxReturns,
+  ClipCasManifest,
   ControlRoomState,
   DAWClip,
   DAWTrack,
@@ -19,6 +20,7 @@ import { bus } from '../../bus';
 import { DspHost, dspHost } from '../host';
 
 export interface SessionState {
+  songId?: string;
   tracks: DAWTrack[];
   takes: Take[];
   duration: number;
@@ -71,6 +73,11 @@ export interface Session {
     clip: DAWClip,
     opts?: { overdub?: boolean },
   ) => { overdubLaneId?: string } | void;
+  attachClipCasManifest?: (
+    trackId: string,
+    clipId: string,
+    manifest: ClipCasManifest,
+  ) => void;
   armTrack?: (trackId: string, armed: boolean) => void;
 }
 

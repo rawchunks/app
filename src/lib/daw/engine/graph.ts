@@ -11,6 +11,7 @@ import {
   type FadeCurve,
   type Spatial,
   type WarpMarker,
+  type WarpMode,
 } from '../types';
 import type { ClipPlacement, TrackMixerPayload } from '../host';
 import type { EngineContext, SessionState } from './context';
@@ -27,6 +28,7 @@ export interface ClipHandle {
   fadeCurve?: FadeCurve;
   gainDb?: number;
   pan?: number;
+  warpMode?: WarpMode;
   warpMarkers?: WarpMarker[];
   muted?: boolean;
   disposed: boolean;

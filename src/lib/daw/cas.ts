@@ -6,6 +6,7 @@
  */
 
 import { api } from '../api/client';
+import type { ClipCasManifest } from './types';
 import { computeStreamingBlake3Hex } from './worker/opfs';
 import { opfsStore } from './worker/pool';
 
@@ -392,4 +393,77 @@ export async function fetchCasChunk(
       console.warn('[cas] local audio cache write failed:', err);
     });
   return ab;
+}
+
+export type CasAssetKind = 'spectral' | 'freeze' | 'pitch';
+
+const syncedOpfsManifests = new Map<string, ClipCasManifest>();
+
+/**
+ * Syncs a local OPFS audio asset (spectral edit, frozen track bounce, or pitch-resynthed clip)
+ * to R2 Content-Addressed Storage, deduplicating identical hashes and returning a serializable
+ * `ClipCasManifest` suitable for Loro CRDT cross-peer hydration.
+ */
+export async function syncOpfsAssetToCas(
+  songId: string,
+  opfsKey: string,
+  _kind: CasAssetKind,
+  contentType = 'audio/wav',
+  opts?: { signal?: AbortSignal },
+): Promise<ClipCasManifest | null> {
+  const trimmedSong = songId.trim();
+  const trimmedKey = opfsKey.trim();
+  if (!trimmedSong || !trimmedKey) return null;
+  const cacheKey = `${trimmedSong}:${trimmedKey}`;
+  const cached = syncedOpfsManifests.get(cacheKey);
+  if (cached) return cached;
+
+  const uploaded = await uploadOpfsAssetToCas(
+    trimmedSong,
+    trimmedKey,
+    contentType,
+    CAS_CHUNK_BYTES,
+    opts,
+  );
+  const manifest: ClipCasManifest = {
+    hash: uploaded.hash,
+    totalBytes: uploaded.totalBytes,
+    contentType: uploaded.contentType,
+    chunkSize: uploaded.chunkSize,
+    chunkHashes: uploaded.chunks.map((c) => c.hash),
+  };
+  syncedOpfsManifests.set(cacheKey, manifest);
+  return manifest;
+}
+
+/**
+ * Reconstructs a multi-chunk CAS asset into local OPFS from a peer's `ClipCasManifest`,
+ * verifying every chunk's BLAKE3 digest fail-closed via `fetchCasChunk`.
+ */
+export async function hydrateOpfsAssetFromCas(
+  opfsKey: string,
+  manifest: ClipCasManifest,
+  songId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<ArrayBuffer> {
+  const existing = await opfsStore.get(opfsKey);
+  if (existing.bytes && existing.bytes.byteLength === manifest.totalBytes) {
+    return existing.bytes;
+  }
+  const buffers: Uint8Array[] = [];
+  let total = 0;
+  for (const chunkHash of manifest.chunkHashes) {
+    const ab = await fetchCasChunk(chunkHash, songId, opts);
+    const u8 = new Uint8Array(ab);
+    buffers.push(u8);
+    total += u8.byteLength;
+  }
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const part of buffers) {
+    merged.set(part, off);
+    off += part.byteLength;
+  }
+  await opfsStore.put(opfsKey, merged, manifest.contentType || 'audio/wav');
+  return merged.buffer;
 }

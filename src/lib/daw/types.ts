@@ -33,7 +33,56 @@ export interface StemRefreshTask {
 export type TrackType = 'stem' | 'sample' | 'sequencer' | 'pianoroll' | 'strudel' | 'aux' | 'bus';
 
 export type FadeCurve = 'linear' | 'equalPower' | 'exp' | 'log';
-export type WarpMode = 'elastic' | 'sliced' | 'spectral' | 'granular';
+export type WarpMode =
+  | 'off'
+  | 'repitch'
+  | 'transient'
+  | 'polyphonic'
+  | 'solo'
+  | 'elastic'
+  | 'sliced'
+  | 'spectral'
+  | 'granular';
+
+/**
+ * Maps client `WarpMode` (or numeric placement code) to `@rawchunks/dsp` placement `warp_mode`:
+ * `0=Off/Repitch`, `1=Transient` (sliced/beats), `2=Polyphonic` (elastic/complex/granular), `3=Solo` (spectral/vocal).
+ */
+export function encodeWarpMode(mode?: WarpMode | number | null): 0 | 1 | 2 | 3 {
+  if (typeof mode === 'number' && Number.isFinite(mode)) {
+    const n = Math.round(mode);
+    if (n <= 0) return 0;
+    if (n === 1) return 1;
+    if (n >= 3) return 3;
+    return 2;
+  }
+  if (!mode) return 0;
+  switch (mode) {
+    case 'off':
+    case 'repitch':
+      return 0;
+    case 'transient':
+    case 'sliced':
+      return 1;
+    case 'solo':
+    case 'spectral':
+      return 3;
+    case 'polyphonic':
+    case 'elastic':
+    case 'granular':
+    default:
+      return 2;
+  }
+}
+
+export function resolveClipWarpMode(
+  clip?: Pick<DAWClip, 'warpMode' | 'warpMarkers'> | null,
+): 0 | 1 | 2 | 3 {
+  if (!clip) return 0;
+  if (clip.warpMode !== undefined) return encodeWarpMode(clip.warpMode);
+  if (clip.warpMarkers && clip.warpMarkers.length > 0) return 2;
+  return 0;
+}
 export type TrackMonitorMode = 'off' | 'in' | 'auto';
 export type AutoMode = 'read' | 'touch' | 'latch' | 'write';
 export type InstrumentKind = 'keys' | 'drums' | 'sampler' | 'pattern' | 'wclap';
@@ -91,6 +140,9 @@ export interface SamplerZone {
   reversed?: boolean;
   rrGroup?: number;
   rrIndex?: number;
+  chokeGroup?: number;
+  sliceOp?: number;
+  stemMask?: number;
 }
 
 export interface PitchParams {
@@ -270,7 +322,7 @@ export interface EditGroup {
 
 export interface GlobalModSource {
   id: number;
-  kind: 'lfo' | 'env' | 'snh' | 'macro' | 'mpe' | 'sidechain';
+  kind: 'lfo' | 'env' | 'snh' | 'macro' | 'mpe' | 'sidechain' | 'chaos' | 'physics' | 'gesture';
   p0: number;
   p1: number;
   p2: number;
@@ -285,8 +337,17 @@ export interface GlobalModRoute {
   targetParam: string | number;
   depth: number;
   bipolar?: boolean;
+  curve?: number;
   deviceName?: string;
   deviceKind?: DeviceKind;
+}
+
+export interface ClipCasManifest {
+  hash: string;
+  totalBytes: number;
+  contentType: string;
+  chunkSize: number;
+  chunkHashes: string[];
 }
 
 export interface DAWClip {
@@ -294,6 +355,7 @@ export interface DAWClip {
   name: string;
   url: string;
   opfsKey?: string;
+  cas?: ClipCasManifest;
   startTime: number;
   duration: number;
   origin?: number;
@@ -344,6 +406,11 @@ export interface SequencerVoice {
   chokeGroup?: number;
   rate?: 'half' | 'trip' | '1x' | '2x' | 0.5 | 0.75 | 1 | 2;
   stepOffsetsMs?: number[];
+  probability?: number[];
+  ratchet?: number[];
+  stepLength?: number;
+  patternLogic?: 'none' | 'or' | 'and' | 'xor';
+  pLocks?: Record<number, Record<string, number>>;
 }
 
 export interface PianoRollNote {
@@ -356,6 +423,9 @@ export interface PianoRollNote {
   pitchBend?: number;
   slide?: number;
   pressure?: number;
+  mod?: number;
+  accent?: boolean;
+  glide?: boolean;
 }
 
 export interface DSPFxConfig {
@@ -440,6 +510,7 @@ export type DeviceKind =
   | 'drums'
   | 'sampler'
   | 'filter'
+  | 'clipper'
   | 'wclap'
   | 'exciter';
 
@@ -452,10 +523,20 @@ export const MTRANS_PLUGIN_ID = 'space.rawchunks.mtrans' as const;
 export const VOCODER_PLUGIN_ID = 'space.rawchunks.vocoder' as const;
 export const SPLIT_PLUGIN_ID = 'space.rawchunks.split' as const;
 export const FORMANT_PLUGIN_ID = 'space.rawchunks.formant' as const;
+export const REPAIR_PLUGIN_ID = 'space.rawchunks.repair' as const;
+export const PLATE_PLUGIN_ID = 'space.rawchunks.plate' as const;
+export const CONV_PLUGIN_ID = 'space.rawchunks.conv' as const;
+export const GATE_PLUGIN_ID = 'space.rawchunks.gate' as const;
+export const GRANULE_PLUGIN_ID = 'space.rawchunks.granule' as const;
+export const MIDIFX_PLUGIN_ID = 'space.rawchunks.midifx' as const;
+export const SHIFT_PLUGIN_ID = 'space.rawchunks.shift' as const;
+export const GLITCH_PLUGIN_ID = 'space.rawchunks.glitch' as const;
+export const MODAL_PLUGIN_ID = 'space.rawchunks.modal' as const;
+export const SWARM_PLUGIN_ID = 'space.rawchunks.swarm' as const;
 
 export function isInstrumentPlugin(pluginId?: string | null, category?: string | null): boolean {
   if (category === 'instrument') return true;
-  if (pluginId === SYNTH_PLUGIN_ID) return true;
+  if (pluginId === SYNTH_PLUGIN_ID || pluginId === SWARM_PLUGIN_ID) return true;
   return false;
 }
 
@@ -738,6 +819,24 @@ export interface Freeze {
   opfsKey?: string;
   clips: Array<Omit<DAWClip, 'buffer'>>;
   devices: Device[];
+  fx?: DSPFxConfig;
+  spatial?: Spatial;
+  sculpt?: WaveSculptState;
+}
+
+export interface Revision {
+  clips: Array<Omit<DAWClip, 'buffer'>>;
+  devices: Device[];
+  sculpt?: WaveSculptState;
+  pianoRollNotes?: PianoRollNote[];
+  sequencerVoices?: SequencerVoice[];
+  strudelCode?: string;
+}
+
+export interface Revisions {
+  active: 'Main' | 'Alt';
+  main: Revision;
+  alt?: Revision;
 }
 
 export interface DAWTrack {
@@ -749,6 +848,7 @@ export interface DAWTrack {
   type: TrackType;
   kind?: 'bus';
   frozen?: Freeze;
+  revisions?: Revisions;
   color: string;
   volume: number;
   pan: number;
@@ -859,6 +959,14 @@ export interface ProjectSession {
   operations: DAWOperation[];
   bpm: number;
   controlRoom?: ControlRoomState;
+  tempoMap?: TempoNode[];
+  meterMap?: MeterNode[];
+  vcaGroups?: VcaStrip[];
+  auxBuses?: Record<number, string>;
+  modMacros?: [number, number, number, number];
+  modSources?: GlobalModSource[];
+  globalModRoutes?: GlobalModRoute[];
+  dimSolo?: boolean;
 }
 
 export interface HistorySnapshot {
@@ -1200,7 +1308,9 @@ export interface DAWState {
     clipId: string,
     markers: ReadonlyArray<Omit<WarpMarker, 'id'> & { id?: string }>,
   ) => WarpMarker[];
+  setClipWarpMode: (trackId: string, clipId: string, warpMode: WarpMode) => void;
   removeClipWarpMarker: (trackId: string, clipId: string, markerId: string) => void;
+  toggleTrackVersion: (trackId: string) => 'Main' | 'Alt' | null;
   setClipPitchBlobs: (trackId: string, clipId: string, blobs: readonly PitchBlob[]) => void;
 
   // Sequencer actions
@@ -1439,6 +1549,17 @@ export const DEFAULT_DEVICE_PARAMS: Record<DeviceKind, Record<string, number | s
   filter: {
     cutoff: 4200, resonance: 1.0, mode: 'lowpass', drive: 0, wet: 1.0,
   },
+  clipper: {
+    ceiling: -0.3,
+    drive: 0,
+    knee: 0.15,
+    mode: 'knee',
+    bias: 0,
+    wet: 1.0,
+    output: 0,
+    delta: false,
+    osMode: 'auto',
+  },
   wclap: {
     mix: 1.0,
   },
@@ -1539,6 +1660,22 @@ export const SYNTH_WAVE_PRESETS: Readonly<Record<string, Readonly<Record<string,
     '0': 0, '1': 0.02, '2': 0.15, '3': 0, '4': 0.55, '7': 1600, '8': 0.05, '9': 0.15,
     '11': 0.008, '12': 0.35, '13': 0.78, '14': 0.3, '19': 0.05, '20': 0.0, '21': -2,
   },
+  acid: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 5, '1': 0.72, '2': 0.2, '3': 2, '4': 0.15, '6': 4, '7': 950, '8': 0.78, '9': 0.75,
+    '11': 0.002, '12': 0.24, '13': 0.2, '14': 0.14, '15': 0.002, '16': 0.22, '17': 0.12, '18': 0.14,
+    '19': 0.42, '20': 0.05, '21': -2, '26': 0.06, '27': 2, '35': 0.65,
+  },
+  delta: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 6, '1': 0.52, '2': 0.48, '3': 12, '4': 0.3, '6': 1, '7': 4600, '8': 0.28, '9': 0.45,
+    '11': 0.006, '12': 0.45, '13': 0.68, '14': 0.35, '19': 0.22, '20': 0.32, '21': -3, '39': 0.25, '41': 0.35,
+  },
+  foldfm: {
+    ...DEFAULT_SYNTH_PLUGIN_PARAMS,
+    '0': 7, '1': 0.6, '2': 0.55, '3': 10, '4': 0.25, '6': 5, '7': 5200, '8': 0.32, '9': 0.55,
+    '11': 0.004, '12': 0.38, '13': 0.58, '14': 0.28, '19': 0.35, '20': 0.22, '21': -3, '32': 4, '33': 0.45, '37': 0.35,
+  },
 };
 
 export function resolveSynthWaveParams(waveOrPatch?: string): Record<string, number> {
@@ -1585,6 +1722,7 @@ const DEFAULT_DEVICE_NAMES: Record<DeviceKind, string> = {
   drums: 'Drum Synth',
   sampler: 'Multi-Zone Sampler',
   filter: 'Multimode Filter',
+  clipper: 'Clipper',
   wclap: 'Audio Plugin',
   exciter: 'Harmonic Exciter',
 };
