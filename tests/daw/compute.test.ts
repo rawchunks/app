@@ -623,4 +623,471 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
     expect(masterTrack.bus?.dim).toBe(false);
     expect(masterTrack.bus?.mono).toBe(false);
   });
+
+  it('11. maps automated reverb.damping & saturator.tone to real Hz and enforces exact host parameter ranges', () => {
+    // reverb.damping: [0, 1] -> 600 + (1 - raw) * 17400 Hz (18000..600 Hz)
+    expect(scaleDeviceAutomationPoint('reverb', 'damping', 0)).toBeCloseTo(18000, 4);
+    expect(scaleDeviceAutomationPoint('reverb', 'damping', 0.5)).toBeCloseTo(9300, 4);
+    expect(scaleDeviceAutomationPoint('reverb', 'damping', 1)).toBeCloseTo(600, 4);
+
+    // saturator.tone: [0, 1] -> 800 + raw * 19200 Hz (800..20000 Hz)
+    expect(scaleDeviceAutomationPoint('saturator', 'tone', 0)).toBeCloseTo(800, 4);
+    expect(scaleDeviceAutomationPoint('saturator', 'tone', 0.5)).toBeCloseTo(10400, 4);
+    expect(scaleDeviceAutomationPoint('saturator', 'tone', 1)).toBeCloseTo(20000, 4);
+
+    // Dead keys removed; synced eq & sculpt ranges
+    expect(getDeviceParamRange('eq', 'masterMode')).toBeNull();
+    expect(getDeviceParamRange('reverb', 'modulation')).toBeNull();
+    expect(getDeviceParamRange('eq', 'low')).toEqual({ min: -18, max: 18 });
+    expect(getDeviceParamRange('eq', 'mid')).toEqual({ min: -18, max: 18 });
+    expect(getDeviceParamRange('eq', 'high')).toEqual({ min: -18, max: 18 });
+    expect(getDeviceParamRange('eq', 'b1Gain')).toEqual({ min: -18, max: 18 });
+    expect(getDeviceParamRange('eq', 'b1DynRange')).toEqual({ min: -18, max: 18 });
+    expect(getDeviceParamRange('eq', 'b1DynAttack')).toEqual({ min: 0.5, max: 250 });
+    expect(getDeviceParamRange('eq', 'b1DynAttackMs')).toEqual({ min: 0.5, max: 250 });
+    expect(getDeviceParamRange('sculpt', 'durationHint')).toEqual({ min: 0, max: 600 });
+  });
+
+  it('12. parses CLAP_PARAM_IS_HIDDEN (1<<2) from live synth.wasm and propagates hidden specs from shelf.json', async () => {
+    const nodeRequire = createRequire(import.meta.url);
+    const engineWasmPath = nodeRequire.resolve('@rawchunks/dsp/engine.wasm');
+    const dspDistDir = path.dirname(engineWasmPath);
+    const synthBytes = fs.readFileSync(path.join(dspDistDir, 'plugins/synth.wasm'));
+    const probe = await probeWclapModule(synthBytes);
+
+    for (const hiddenId of [28, 29, 30, 31]) {
+      const p = probe.params.find((prm) => prm.id === hiddenId);
+      expect(p, `synth param ${hiddenId} must exist`).toBeDefined();
+      expect(p?.hidden, `synth param ${hiddenId} must be hidden`).toBe(true);
+    }
+    expect(probe.params.find((prm) => prm.id === 0)?.hidden).toBeUndefined();
+    expect(probe.params.find((prm) => prm.id === 7)?.hidden).toBeUndefined();
+
+    // fetchPluginShelf propagates explicit hidden: true from shelf.json
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        plugins: [
+          {
+            id: 'space.rawchunks.synth',
+            name: 'Synth',
+            vendor: 'RawChunks',
+            license: 'MIT',
+            category: 'instrument',
+            format: 'wclap',
+            summary: 'Synth',
+            moduleWasmUrl: 'plugins/synth.wasm',
+            params: [
+              { id: 0, key: '0', name: 'Engine', min: 0, max: 7, default: 0 },
+              { id: 28, key: '28', name: 'Note Wave', min: -1, max: 5, default: -1, hidden: true },
+            ],
+          },
+        ],
+      }),
+    } as unknown as Response);
+    const shelf = await fetchPluginShelf('https://example.test/custom-shelf.json');
+    fetchSpy.mockRestore();
+    expect(shelf[0].params.find((p) => p.id === 0)?.hidden).toBeUndefined();
+    expect(shelf[0].params.find((p) => p.id === 28)?.hidden).toBe(true);
+  });
+
+  it('13. round-trips frozen.{fx, spatial, sculpt} and clip.cas across LoroDoc and WIP snapshot/hydration', () => {
+    const casManifest: ClipCasManifest = {
+      hash: 'b'.repeat(64),
+      totalBytes: 4096,
+      contentType: 'audio/wav',
+      chunkSize: 4096,
+      chunkHashes: ['c'.repeat(64)],
+    };
+    const frozenFx = { ...structuredClone(DEFAULT_FX), reverb: 0.42, hpf: 120 };
+    const frozenSpatial = { ...DEFAULT_SPATIAL, azimuth: 35, elevation: 18, distance: 2.5 };
+    const frozenSculpt = { ...createDefaultWaveSculpt(), drive: 0.62, gainDb: 2.5, texture: -0.3 };
+
+    const stemFrozenTrack = makeTrack('vox', {
+      layerName: 'vocals',
+      originalUrl: 'https://example.test/vox.wav',
+      clips: [
+        {
+          id: 'clip-vox-frozen',
+          name: 'Vox Frozen',
+          url: `cas://${casManifest.hash}`,
+          opfsKey: 'freeze:vox:k1',
+          cas: casManifest,
+          startTime: 0,
+          offset: 0,
+          duration: 12,
+        },
+      ],
+      frozen: {
+        opfsKey: 'freeze:vox:k1',
+        clips: [
+          {
+            id: 'clip-vox-orig',
+            name: 'Vox Original',
+            url: 'https://example.test/vox.wav',
+            cas: casManifest,
+            startTime: 0,
+            offset: 0,
+            duration: 12,
+          },
+        ],
+        devices: [createDefaultDevice('eq')],
+        fx: frozenFx,
+        spatial: frozenSpatial,
+        sculpt: frozenSculpt,
+      },
+    });
+    const synthFrozenTrack = makeTrack('inst-1', {
+      type: 'pianoroll',
+      instrumentKind: 'keys',
+      clips: [
+        {
+          id: 'clip-inst-frozen',
+          name: 'Keys Frozen',
+          url: 'opfs://freeze:inst-1:k1',
+          opfsKey: 'freeze:inst-1:k1',
+          cas: casManifest,
+          startTime: 0,
+          offset: 0,
+          duration: 8,
+        },
+      ],
+      frozen: {
+        opfsKey: 'freeze:inst-1:k1',
+        clips: [],
+        devices: [createDefaultDevice('reverb')],
+        fx: frozenFx,
+        spatial: frozenSpatial,
+        sculpt: frozenSculpt,
+      },
+    });
+
+    // 1. LoroDoc round-trip (syncFromProjectState -> exportLoroSnapshot -> importLoroBytes -> extractProjectState)
+    const peerA = createDawDoc('freeze-a');
+    const peerB = createDawDoc('freeze-b');
+    peerA.syncFromProjectState({
+      songId: 'song-freeze',
+      bpm: 120,
+      tracks: [makeTrack('master'), stemFrozenTrack, synthFrozenTrack],
+    });
+    peerB.importLoroBytes(peerA.exportLoroSnapshot());
+    const extracted = peerB.extractProjectState()!;
+    const loroVox = extracted.tracks.find((t) => t.id === 'vox')!;
+    expect(loroVox.frozen?.fx?.reverb).toBeCloseTo(0.42, 4);
+    expect(loroVox.frozen?.spatial?.azimuth).toBeCloseTo(35, 4);
+    expect(loroVox.frozen?.sculpt?.drive).toBeCloseTo(0.62, 4);
+    expect(loroVox.clips[0].cas).toEqual(casManifest);
+    peerA.dispose();
+    peerB.dispose();
+
+    // 2. WIP snapshot -> hydrateWipSnapshot round-trip
+    vi.spyOn(dawEngine, 'setBpm').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAuxReturns').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMetronome').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
+
+    useDawStore.setState({
+      songId: 'song-freeze',
+      duration: 12,
+      tracks: [makeTrack('master'), stemFrozenTrack, synthFrozenTrack],
+    });
+    const wip = useDawStore.getState().buildWipSnapshot();
+    expect(wip.trackEdits.vocals.frozen.sculpt.drive).toBeCloseTo(0.62, 4);
+    expect(wip.synthTracks[0].frozen.sculpt.drive).toBeCloseTo(0.62, 4);
+
+    // Reset tracks to clean pre-hydration base and hydrate from WIP snapshot
+    useDawStore.setState({
+      songId: 'song-freeze',
+      duration: 12,
+      tracks: [
+        makeTrack('master'),
+        makeTrack('vox', { layerName: 'vocals', originalUrl: 'https://example.test/vox.wav', clips: [] }),
+      ],
+    });
+    useDawStore.getState().hydrateWipSnapshot(wip);
+
+    const hydratedVox = useDawStore.getState().tracks.find((t) => t.id === 'vox')!;
+    const hydratedInst = useDawStore.getState().tracks.find((t) => t.id === 'inst-1')!;
+    expect(hydratedVox.frozen?.fx?.reverb).toBeCloseTo(0.42, 4);
+    expect(hydratedVox.frozen?.spatial?.azimuth).toBeCloseTo(35, 4);
+    expect(hydratedVox.frozen?.sculpt?.drive).toBeCloseTo(0.62, 4);
+    expect(hydratedVox.clips[0].cas).toEqual(casManifest);
+    expect(hydratedInst.frozen?.sculpt?.drive).toBeCloseTo(0.62, 4);
+  });
+
+  it('14. renders unclamped synth (0..7) & split HPSS (0..3) visualizers and enforces >= 44px coarse touch targets', () => {
+    const pluginsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/daw/plugins.ts'), 'utf8');
+    expect(pluginsSrc).toContain("Math.max(0, Math.min(7, Math.round(readParam(p, ['0', 'engine'], 0))))");
+    expect(pluginsSrc).toContain("Math.max(0, Math.min(7, Math.round(readParam(p, ['6', 'filterMode'], 0))))");
+    expect(pluginsSrc).toContain("['VA DUAL', 'TZFM', 'WAVETABLE', 'SUPERSAW', 'TINE FM', 'ACID', 'DELTA', 'FOLDFM']");
+    expect(pluginsSrc).toContain("Math.max(0, Math.min(3, Math.round(readParam(p, ['0', 'mode'], 0))))");
+    expect(pluginsSrc).toContain("['MULTIBAND', 'MID-SIDE', 'PARALLEL', 'HPSS']");
+    expect(pluginsSrc).toContain("modeIdx === 3 ? 'HARM'");
+    expect(pluginsSrc).toContain("modeIdx === 3 ? 'PERC'");
+    expect(pluginsSrc).toContain("modeIdx === 3 ? 'RESID'");
+
+    const songsCss = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/songs.css'), 'utf8');
+    const toolboxCss = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/daw/toolbox.css'), 'utf8');
+    const coarseIdx1 = songsCss.indexOf('@media (pointer: coarse) {');
+    const coarseEnd1 = songsCss.indexOf('@media (max-width: 768px)', coarseIdx1);
+    expect(songsCss.slice(coarseIdx1, coarseEnd1)).not.toMatch(/36px/);
+    const coarseIdx2 = songsCss.indexOf('@media (max-height: 540px) and (pointer: coarse) {');
+    const coarseEnd2 = songsCss.indexOf('.publish-match-hold', coarseIdx2);
+    expect(songsCss.slice(coarseIdx2, coarseEnd2)).not.toMatch(/3[24]px/);
+    expect(toolboxCss).not.toContain('calc(var(--touch-target) - 4px)');
+    const eqCoarseIdx = toolboxCss.indexOf('.wb-mobile-eq-card .wb-color-slider {');
+    expect(toolboxCss.slice(eqCoarseIdx, eqCoarseIdx + 240)).toContain('height: var(--touch-target)');
+  });
+
+  it('15. forwards RT clip.warp (with warpMode) and clip.warpMode messages to the AudioWorklet end-to-end', () => {
+    expect(encodeWarpMode('off')).toBe(0);
+    expect(encodeWarpMode('repitch')).toBe(0);
+    expect(encodeWarpMode('transient')).toBe(1);
+    expect(encodeWarpMode('sliced')).toBe(1);
+    expect(encodeWarpMode('polyphonic')).toBe(2);
+    expect(encodeWarpMode('elastic')).toBe(2);
+    expect(encodeWarpMode('granular')).toBe(2);
+    expect(encodeWarpMode('solo')).toBe(3);
+    expect(encodeWarpMode('spectral')).toBe(3);
+
+    const posted: Array<Record<string, unknown>> = [];
+    const host = new DspHost();
+    (host as unknown as { workletNode: unknown; ready: boolean }).workletNode = {
+      port: { postMessage: (msg: Record<string, unknown>) => posted.push(msg), onmessage: null },
+    };
+    (host as unknown as { ready: boolean }).ready = true;
+
+    const numId = host.getNumericTrackId('vox');
+    host.uploadedClipMeta.set('vox:c1', { clipId: 1, durationSec: 4, signature: 'sig1' });
+    const ops = host.buildTrackPlacementsOps('vox', [
+      {
+        clipKey: 'vox:c1',
+        clipId: 'c1',
+        startSec: 0,
+        offsetSec: 0,
+        durationSec: 4,
+        warpMode: 'solo',
+        warpMarkers: [{ timelineSec: 2, sourceSec: 1.8 }],
+      },
+    ]);
+    expect(ops).toContainEqual(
+      expect.objectContaining({ type: 'clip.warpMode', trackId: numId, placementIdx: 0, warpMode: 3 }),
+    );
+
+    posted.length = 0;
+    host.setClipWarpMarkers('vox', 'c1', [{ timelineSec: 1.5, sourceSec: 1.25 }], 'transient');
+    expect(posted).toContainEqual({
+      type: 'clip.warp',
+      trackId: numId,
+      placementIdx: 0,
+      markers: [{ timelineSec: 1.5, sourceSec: 1.25 }],
+      warpMode: 1,
+    });
+
+    posted.length = 0;
+    host.setClipWarpMode('vox', 'c1', 'solo');
+    expect(posted).toContainEqual({
+      type: 'clip.warpMode',
+      trackId: numId,
+      placementIdx: 0,
+      warpMode: 3,
+    });
+
+    // Store action updates clip.warpMode, calls dawEngine.setClipWarpMode, and supports undo/redo
+    const modeSpy = vi.spyOn(dawEngine, 'setClipWarpMode').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    useDawStore.setState({
+      tracks: [
+        makeTrack('master'),
+        makeTrack('vox', {
+          clips: [
+            {
+              id: 'c1',
+              name: 'Vox',
+              url: 'https://example.test/vox.wav',
+              startTime: 0,
+              offset: 0,
+              duration: 4,
+              warpMode: 'elastic',
+              warpMarkers: [{ id: 'w1', timelineSec: 2, sourceSec: 1.8 }],
+            },
+          ],
+        }),
+      ],
+    });
+    useDawStore.getState().setClipWarpMode('vox', 'c1', 'solo');
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'vox')?.clips[0].warpMode).toBe('solo');
+    expect(modeSpy).toHaveBeenCalledWith('vox', 'c1', 'solo');
+  });
+
+  it('16. deduplicates ClapOfflineInstance & ClapWorkerInstance onto single canonical ClapInstance in clap.ts', () => {
+    expect(ClapOfflineInstance).toBe(ClapInstance);
+    expect(ClapWorkerInstance).toBe(ClapInstance);
+    const renderSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/daw/engine/render.ts'), 'utf8');
+    const bounceSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/daw/worker/bounce.ts'), 'utf8');
+    expect(renderSrc).not.toContain('export class ClapOfflineInstance');
+    expect(bounceSrc).not.toContain('export class ClapWorkerInstance');
+  });
+
+  it('17. persists Main/Alt track revisions canonically on DAWTrack across undo/redo, WIP hydration, Loro CRDT & diff hunks', () => {
+    const laneSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/daw/board/lane.tsx'), 'utf8');
+    expect(laneSrc).not.toContain('trackVersionStore');
+
+    vi.spyOn(dawEngine, 'setBpm').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAuxReturns').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMetronome').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
+
+    const mainDev = { ...createDefaultDevice('eq'), id: 'dev-eq-main' };
+    const altDev = { ...createDefaultDevice('reverb'), id: 'dev-rev-alt' };
+    useDawStore.setState({
+      songId: 'song-rev',
+      duration: 8,
+      tracks: [
+        makeTrack('master'),
+        makeTrack('vox', {
+          layerName: 'vocals',
+          originalUrl: 'https://example.test/vox.wav',
+          devices: [mainDev],
+          clips: [
+            {
+              id: 'clip-vox',
+              name: 'Vox Main',
+              url: 'https://example.test/vox.wav',
+              startTime: 0,
+              offset: 0,
+              duration: 8,
+            },
+          ],
+        }),
+      ],
+    });
+
+    // Switch Main -> Alt, modify devices on Alt, switch back & forth
+    expect(useDawStore.getState().toggleTrackVersion('vox')).toBe('Alt');
+    useDawStore.getState().setTrackDevices('vox', [altDev]);
+    expect(useDawStore.getState().toggleTrackVersion('vox')).toBe('Main');
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'vox')?.devices?.[0]?.id).toBe('dev-eq-main');
+    expect(useDawStore.getState().toggleTrackVersion('vox')).toBe('Alt');
+    const altTrack = useDawStore.getState().tracks.find((t) => t.id === 'vox')!;
+    expect(altTrack.revisions?.active).toBe('Alt');
+    expect(altTrack.revisions?.main.devices[0]?.id).toBe('dev-eq-main');
+    expect(altTrack.revisions?.alt?.devices[0]?.id).toBe('dev-rev-alt');
+
+    // Undo / Redo restores active revision cleanly
+    useDawStore.getState().undo();
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'vox')?.revisions?.active).toBe('Main');
+    useDawStore.getState().redo();
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'vox')?.revisions?.active).toBe('Alt');
+
+    // LoroDoc CRDT round-trip
+    const peerA = createDawDoc('rev-a');
+    const peerB = createDawDoc('rev-b');
+    peerA.syncFromProjectState({
+      songId: 'song-rev',
+      bpm: 120,
+      tracks: useDawStore.getState().tracks,
+    });
+    peerB.importLoroBytes(peerA.exportLoroSnapshot());
+    const extracted = peerB.extractProjectState()!;
+    const loroVox = extracted.tracks.find((t) => t.id === 'vox')!;
+    expect(loroVox.revisions?.active).toBe('Alt');
+    expect(loroVox.revisions?.main.devices[0]?.id).toBe('dev-eq-main');
+    expect(loroVox.revisions?.alt?.devices[0]?.id).toBe('dev-rev-alt');
+    peerA.dispose();
+    peerB.dispose();
+
+    // WIP snapshot -> hydrateWipSnapshot round-trip
+    const wip = useDawStore.getState().buildWipSnapshot();
+    expect(wip.trackEdits.vocals.revisions.active).toBe('Alt');
+    useDawStore.setState({
+      songId: 'song-rev',
+      duration: 8,
+      tracks: [
+        makeTrack('master'),
+        makeTrack('vox', { layerName: 'vocals', originalUrl: 'https://example.test/vox.wav', clips: [] }),
+      ],
+    });
+    useDawStore.getState().hydrateWipSnapshot(wip);
+    const hydratedVox = useDawStore.getState().tracks.find((t) => t.id === 'vox')!;
+    expect(hydratedVox.revisions?.active).toBe('Alt');
+    expect(hydratedVox.revisions?.main.devices[0]?.id).toBe('dev-eq-main');
+    expect(hydratedVox.revisions?.alt?.devices[0]?.id).toBe('dev-rev-alt');
+
+    // Acoustic Git diff hunks cover track revisions
+    const baseSnap: BranchStateSnapshot = { tracks: [makeTrack('vox')] };
+    const nextSnap: BranchStateSnapshot = { tracks: [hydratedVox] };
+    const hunks = computeStateHunks(baseSnap, nextSnap);
+    const revHunk = hunks.find((h) => h.id === 'track:vox:revisions');
+    expect(revHunk).toBeDefined();
+    const merged = applySelectedHunks(baseSnap, nextSnap, [revHunk!.id]);
+    expect(merged.tracks?.[0].revisions?.active).toBe('Alt');
+  });
+
+  it('18. renders dynamic Aux 3-16 return mini-strips with bounded pagination on Desktop GroupBusColumn & Mobile .wb-aux-dock', () => {
+    vi.spyOn(dawEngine, 'updateTrackBus').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setAuxBus').mockImplementation(() => {});
+
+    useDawStore.setState({
+      songId: 'song-aux',
+      mixerRoutingOpen: true,
+      selectedTrackId: 'vox',
+      tracks: [makeTrack('master'), makeTrack('vox')],
+      auxBuses: {},
+    });
+    const aux3 = useDawStore.getState().ensureDynamicAuxTrack(2);
+    const aux5 = useDawStore.getState().ensureDynamicAuxTrack(4);
+    expect(aux3.id).toBe('aux-2');
+    expect(aux5.id).toBe('aux-4');
+
+    // Desktop routing pane (GroupBusColumn)
+    const desk = render(React.createElement(Mixer, { mobile: false }));
+    const busCol = desk.container.querySelector('.wb-bus-aux-col') as HTMLElement;
+    expect(busCol).toBeTruthy();
+    expect(within(busCol).getByText('AUX A')).toBeTruthy();
+    expect(within(busCol).getByText('AUX B')).toBeTruthy();
+    expect(within(busCol).getByText('1/2')).toBeTruthy();
+    fireEvent.click(within(busCol).getByLabelText('Next aux returns page'));
+    expect(within(busCol).getByText('AUX 3')).toBeTruthy();
+    expect(within(busCol).getByText('AUX 5')).toBeTruthy();
+    expect(within(busCol).getByLabelText('AUX 3 return gain')).toBeTruthy();
+    fireEvent.click(within(busCol).getByLabelText('Mute AUX 3'));
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'aux-2')?.muted).toBe(true);
+    desk.unmount();
+
+    // Mobile channel sheet (.wb-aux-dock.is-mobile)
+    const mob = render(React.createElement(Mixer, { mobile: true }));
+    const auxDock = document.body.querySelector('.wb-aux-dock.is-mobile') as HTMLElement;
+    expect(auxDock).toBeTruthy();
+    expect(within(auxDock).getByText('AUX A')).toBeTruthy();
+    expect(within(auxDock).getByText('AUX B')).toBeTruthy();
+    fireEvent.click(within(auxDock).getByLabelText('Next aux returns page'));
+    expect(within(auxDock).getByText('AUX 3')).toBeTruthy();
+    expect(within(auxDock).getByText('AUX 5')).toBeTruthy();
+    fireEvent.click(within(auxDock).getByLabelText('Solo AUX 5'));
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'aux-4')?.solo).toBe(true);
+    mob.unmount();
+  });
 });
