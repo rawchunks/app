@@ -132,6 +132,8 @@ export interface StageWaveProps {
   showAutomation?: boolean;
   automationLane?: AutomationLane | null;
   interactive?: boolean;
+  readOnly?: boolean;
+  frozen?: boolean;
   guideAnchor?: string;
   spectralDraft?: SpectralDraft | null;
   spectralRevision?: number;
@@ -190,6 +192,8 @@ export const StageWave: React.FC<StageWaveProps> = ({
   showAutomation = false,
   automationLane = null,
   interactive = true,
+  readOnly = false,
+  frozen = false,
   guideAnchor,
   spectralDraft: controlledSpectralDraft,
   spectralRevision = 0,
@@ -226,6 +230,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
   const splitClipAt = useDawStore((s) => s.splitClipAt);
   const slipClipContent = useDawStore((s) => s.slipClipContent);
   const setClipWarpMarkers = useDawStore((s) => s.setClipWarpMarkers);
+  const setClipWarpMode = useDawStore((s) => s.setClipWarpMode);
   const upsertClipWarpMarker = useDawStore((s) => s.upsertClipWarpMarker);
   const removeClipWarpMarker = useDawStore((s) => s.removeClipWarpMarker);
   const sculptMode = useDawStore((s) => s.sculptMode);
@@ -240,6 +245,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
   const pushHistory = useDawStore((s) => s.pushHistory);
 
   const safeDur = Math.max(totalDuration, 1);
+  const isClipLocked = Boolean(frozen || readOnly || track?.frozen);
 
   const stageClips = useMemo<DAWClip[]>(() => {
     const raw =
@@ -1345,11 +1351,12 @@ export const StageWave: React.FC<StageWaveProps> = ({
 
   const commitClipGainEnvelope = useCallback(
     (clipId: string, points: ClipGainPoint[]) => {
+      if (isClipLocked) return;
       const sorted = [...points].sort((a, b) => a.relSec - b.relSec);
       updateClip(trackId, clipId, { gainEnvelope: sorted });
       dawEngine.setPlacementGainEnvelope(trackId, clipId, sorted);
     },
-    [trackId, updateClip],
+    [isClipLocked, trackId, updateClip],
   );
 
   const hitTestClipGainNode = useCallback(
@@ -1720,6 +1727,15 @@ export const StageWave: React.FC<StageWaveProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!isClipLocked) return;
+    setFxPopoverClipId(null);
+    setHoverSculptPeak(null);
+    setSplitGuideSec(null);
+    setActiveFadeDrag(null);
+    setSlipPreview(null);
+  }, [isClipLocked]);
+
   const applyClipFadeLive = useCallback(
     (
       targetClip: DAWClip,
@@ -1733,6 +1749,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
         fadeOutBend?: number;
       },
     ) => {
+      if (isClipLocked) return;
       const clamped = clampClipFades(
         targetClip.duration,
         patch.fadeIn ?? targetClip.fadeIn ?? 0,
@@ -1755,20 +1772,22 @@ export const StageWave: React.FC<StageWaveProps> = ({
       });
       dspHost.setClipFades(trackId, targetClip.id, clamped.fadeIn, clamped.fadeOut, nextCurve, shapes);
     },
-    [trackId, updateClipFades],
+    [isClipLocked, trackId, updateClipFades],
   );
 
   const applyClipGainLive = useCallback(
     (targetClip: DAWClip, nextGainDb: number) => {
+      if (isClipLocked) return;
       const clampedDb = Math.max(-24, Math.min(12, Number(nextGainDb.toFixed(1))));
       updateClipGainPan(trackId, targetClip.id, { gainDb: clampedDb });
       dspHost.setClipGainPan(trackId, targetClip.id, clampedDb, targetClip.pan ?? 0);
     },
-    [trackId, updateClipGainPan],
+    [isClipLocked, trackId, updateClipGainPan],
   );
 
   const toggleClipFx = useCallback(
     (targetClip: DAWClip, kind: DeviceKind) => {
+      if (isClipLocked) return;
       const existing = targetClip.devices ?? [];
       const foundIdx = existing.findIndex((d) => d.kind === kind);
       if (foundIdx >= 0) {
@@ -1799,7 +1818,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
         toast.success(`Added clip ${created.name}`);
       }
     },
-    [trackId, updateClip],
+    [isClipLocked, trackId, updateClip],
   );
 
   const updateClipFxParams = useCallback(
@@ -1808,6 +1827,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
       kind: DeviceKind,
       paramPatch: Record<string, number | string | boolean>,
     ) => {
+      if (isClipLocked) return;
       const existing = targetClip.devices ?? [];
       const foundIdx = existing.findIndex((d) => d.kind === kind);
       let nextDevices: typeof existing;
@@ -1832,11 +1852,12 @@ export const StageWave: React.FC<StageWaveProps> = ({
       }
       updateClip(trackId, targetClip.id, { devices: nextDevices });
     },
-    [trackId, updateClip],
+    [isClipLocked, trackId, updateClip],
   );
 
   const handleAutoWarpClip = useCallback(
     async (targetClip: DAWClip) => {
+      if (isClipLocked) return;
       try {
         const buf =
           targetClip.buffer ??
@@ -1861,18 +1882,19 @@ export const StageWave: React.FC<StageWaveProps> = ({
           duration: warpedDurationSec,
           warpMode: nextMode,
         });
-        dspHost.setClipWarpMarkers(trackId, targetClip.id, markers);
+        dspHost.setClipWarpMarkers(trackId, targetClip.id, markers, nextMode);
         toast.success(`Auto-warped ${Math.round(detected.bpm)} -> ${Math.round(targetBpm)} BPM`);
       } catch (err) {
         console.warn('[clip] auto-warp failed:', err);
         toast.error('Could not auto-warp clip');
       }
     },
-    [bpm, setClipWarpMarkers, trackId, updateClip],
+    [bpm, isClipLocked, setClipWarpMarkers, trackId, updateClip],
   );
 
   const handleSliceTransients = useCallback(
     async (targetClip: DAWClip) => {
+      if (isClipLocked) return;
       try {
         const buf =
           targetClip.buffer ??
@@ -1888,15 +1910,17 @@ export const StageWave: React.FC<StageWaveProps> = ({
           sourceSec: Number(((targetClip.offset || 0) + tSec).toFixed(4)),
           timelineSec: Number(((targetClip.startTime || 0) + tSec).toFixed(4)),
         }));
+        const nextMode = targetClip.warpMode ?? 'transient';
         setClipWarpMarkers(trackId, targetClip.id, markers);
-        dspHost.setClipWarpMarkers(trackId, targetClip.id, markers);
+        setClipWarpMode(trackId, targetClip.id, nextMode);
+        dspHost.setClipWarpMarkers(trackId, targetClip.id, markers, nextMode);
         toast.success(`Marked ${markers.length} transient warp anchors`);
       } catch (err) {
         console.warn('[clip] transient slicing failed:', err);
         toast.error('Could not slice clip transients');
       }
     },
-    [setClipWarpMarkers, trackId, updateClip],
+    [isClipLocked, setClipWarpMarkers, setClipWarpMode, trackId],
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1905,6 +1929,21 @@ export const StageWave: React.FC<StageWaveProps> = ({
     const canvas = e.currentTarget;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+
+    if (isClipLocked) {
+      e.stopPropagation();
+      selectTrack();
+      if (
+        spectralMode !== 'wave' ||
+        stageTool === 'split' ||
+        stageTool === 'warp' ||
+        stageTool === 'slip' ||
+        stageTool === 'sculpt'
+      ) {
+        toast.info('Unfreeze track to edit clips');
+      }
+      return;
+    }
 
     e.preventDefault();
     e.stopPropagation();
@@ -2603,7 +2642,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
         .tracks.find((t) => t.id === trackId)
         ?.clips.find((c) => c.id === active.clip.id);
       if (updatedClip?.warpMarkers) {
-        dspHost.setClipWarpMarkers(trackId, active.clip.id, updatedClip.warpMarkers);
+        dspHost.setClipWarpMarkers(trackId, active.clip.id, updatedClip.warpMarkers, updatedClip.warpMode ?? 'elastic');
       }
       return;
     }
@@ -2688,7 +2727,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
         .tracks.find((t) => t.id === trackId)
         ?.clips.find((c) => c.id === active.clip.id);
       if (latestClip?.warpMarkers) {
-        dspHost.setClipWarpMarkers(trackId, latestClip.id, latestClip.warpMarkers);
+        dspHost.setClipWarpMarkers(trackId, latestClip.id, latestClip.warpMarkers, latestClip.warpMode ?? 'elastic');
       }
       suppressTrailingClick();
       return;
@@ -2818,6 +2857,11 @@ export const StageWave: React.FC<StageWaveProps> = ({
       processDragMove(e, e.nativeEvent);
       return;
     }
+    if (isClipLocked) {
+      if (splitGuideSec !== null) setSplitGuideSec(null);
+      if (hoverSculptPeak !== null) setHoverSculptPeak(null);
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width > 0) {
       const hoverSec = clientToSec(e.clientX, rect, stageTool === 'split' && snapToGrid);
@@ -2900,7 +2944,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!interactive) return;
+    if (!interactive || isClipLocked) return;
     e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
 
@@ -2989,7 +3033,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
             .tracks.find((t) => t.id === trackId)
             ?.clips.find((c) => c.id === hitClip.id);
           if (updatedClip?.warpMarkers) {
-            dspHost.setClipWarpMarkers(trackId, hitClip.id, updatedClip.warpMarkers);
+            dspHost.setClipWarpMarkers(trackId, hitClip.id, updatedClip.warpMarkers, updatedClip.warpMode ?? 'elastic');
           }
           toast.success(`Warp pin added at ${formatTimecode(clickSec, true)}`);
         }
@@ -2998,7 +3042,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
   };
 
   const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!interactive) return;
+    if (!interactive || isClipLocked) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const hitPin = hitTestWarpPin(e.clientX, rect);
     if (hitPin) {
@@ -3010,7 +3054,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
         .tracks.find((t) => t.id === trackId)
         ?.clips.find((c) => c.id === hitPin.clip.id);
       const nextMarkers = updatedClip?.warpMarkers ?? [];
-      dspHost.setClipWarpMarkers(trackId, hitPin.clip.id, nextMarkers);
+      dspHost.setClipWarpMarkers(trackId, hitPin.clip.id, nextMarkers, updatedClip?.warpMode);
       toast.message('Warp pin removed');
     }
   };
@@ -3024,6 +3068,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
     spectralMode,
     showAutomation,
     sculptMode,
+    isClipLocked,
     resolveClipOwnSculpt,
     commitClipOrTrackSculpt,
     pushHistory,
@@ -3035,6 +3080,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
     spectralMode,
     showAutomation,
     sculptMode,
+    isClipLocked,
     resolveClipOwnSculpt,
     commitClipOrTrackSculpt,
     pushHistory,
@@ -3046,6 +3092,7 @@ export const StageWave: React.FC<StageWaveProps> = ({
       // Alt+Wheel over a granular sculpt anchor adjusts its radius
       const ws = wheelSculptRef.current;
       if (
+        !ws.isClipLocked &&
         e.altKey &&
         !e.ctrlKey &&
         !e.metaKey &&
@@ -3105,14 +3152,14 @@ export const StageWave: React.FC<StageWaveProps> = ({
 
   const span = Math.max(0.01, viewEnd - viewStart);
   const showClipHandles =
-    interactive && !showAutomation && spectralMode === 'wave' && stageTool === 'select' && cssH >= 32;
+    interactive && !isClipLocked && !showAutomation && spectralMode === 'wave' && stageTool === 'select' && cssH >= 32;
 
   const startHandleDrag = (
     e: React.PointerEvent<HTMLButtonElement>,
     kind: 'fadeIn' | 'fadeOut' | 'fadeInCurve' | 'fadeOutCurve' | 'clipGain' | 'touchFade',
     targetClip: DAWClip,
   ) => {
-    if (e.button !== 0) return;
+    if (isClipLocked || e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     const wrap = wrapRef.current;
@@ -3276,14 +3323,17 @@ export const StageWave: React.FC<StageWaveProps> = ({
     window.addEventListener('pointercancel', onUp);
   };
 
-  const fxPopoverClip = fxPopoverClipId
-    ? stageClips.find((c) => c.id === fxPopoverClipId) ?? null
-    : null;
+  const fxPopoverClip =
+    !isClipLocked && fxPopoverClipId
+      ? stageClips.find((c) => c.id === fxPopoverClipId) ?? null
+      : null;
 
   return (
     <div
       ref={wrapRef}
-      className={`c1-stage-wave${showAutomation ? ' is-auto-priority' : ''}`}
+      data-frozen={isClipLocked ? 'true' : undefined}
+      data-readonly={isClipLocked ? 'true' : undefined}
+      className={`c1-stage-wave${showAutomation ? ' is-auto-priority' : ''}${isClipLocked ? ' is-frozen' : ''}`}
       onPointerLeave={() => {
         setHoveredClipId(null);
         setSplitGuideSec(null);
@@ -3645,6 +3695,35 @@ export const StageWave: React.FC<StageWaveProps> = ({
               >
                 SLICE TRANSIENTS
               </button>
+            </div>
+
+            <div className="wb-pill-strip" role="group" aria-label="Clip warp mode">
+              {(
+                [
+                  { id: 'off', label: 'OFF' },
+                  { id: 'transient', label: 'TRANSIENT' },
+                  { id: 'polyphonic', label: 'POLY' },
+                  { id: 'solo', label: 'SOLO' },
+                ] as const
+              ).map((wm) => {
+                const curMode = fxPopoverClip.warpMode;
+                const active =
+                  (wm.id === 'off' && (curMode === 'off' || curMode === 'repitch' || (!curMode && !(fxPopoverClip.warpMarkers?.length)))) ||
+                  (wm.id === 'transient' && (curMode === 'transient' || curMode === 'sliced')) ||
+                  (wm.id === 'polyphonic' && (curMode === 'polyphonic' || curMode === 'elastic' || curMode === 'granular' || (!curMode && Boolean(fxPopoverClip.warpMarkers?.length)))) ||
+                  (wm.id === 'solo' && (curMode === 'solo' || curMode === 'spectral'));
+                return (
+                  <button
+                    key={wm.id}
+                    type="button"
+                    aria-pressed={active}
+                    className={`wb-preset-pill ${active ? 'active' : ''}`}
+                    onClick={() => setClipWarpMode(trackId, fxPopoverClip.id, wm.id)}
+                  >
+                    {wm.label}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="wb-pill-strip" role="tablist" aria-label="Per-clip FX selector">

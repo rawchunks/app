@@ -25,18 +25,14 @@ import { useDawStore } from '@/lib/daw/store';
 import { applyScopedTrackParam } from '@/lib/daw/store/scope';
 import { getActiveSectionSelection, readScopedTrackMixer } from '@/lib/daw/window';
 import { isLayerTake, layerTrackName } from '@/lib/daw/takes';
+import { mmss } from '@/lib/format';
 import {
   VOLUME_BOUNDS,
   isIdentityWaveSculpt,
   type AutomationLane,
-  type DAWClip,
   type DAWTrack,
-  type Device,
-  type PianoRollNote,
-  type SequencerVoice,
   type SpectralMode,
   type TrackMonitorMode,
-  type WaveSculptState,
 } from '@/lib/daw/types';
 import { StageWave, type SpectralDraft, type StageTool } from '../clip/clip';
 import { Notes } from '../notes';
@@ -44,6 +40,7 @@ import { SynthVersionPills } from '../toolbox/shared';
 import { TrackMeter } from './chrome';
 import {
   AutomationControls,
+  ClipDragBar,
   TakeCompStrip,
   linearToLogSlider,
   logSliderToLinear,
@@ -52,31 +49,6 @@ import {
   type AutomationTargetOption,
   type ClipDragState,
 } from './overlays';
-
-interface TrackSnapshot {
-  clips: DAWClip[];
-  devices: Device[];
-  sculpt?: WaveSculptState;
-  pianoRollNotes?: PianoRollNote[];
-  sequencerVoices?: SequencerVoice[];
-  strudelCode?: string;
-}
-
-const trackVersionStore = new Map<
-  string,
-  { active: 'Main' | 'Alt'; main: TrackSnapshot; alt?: TrackSnapshot }
->();
-
-function snapshotTrackState(track: DAWTrack): TrackSnapshot {
-  return {
-    clips: track.clips.map((c) => ({ ...c })),
-    devices: (track.devices ?? []).map((d) => ({ ...d, params: { ...d.params } })),
-    ...(track.sculpt ? { sculpt: structuredClone(track.sculpt) } : {}),
-    ...(track.pianoRollNotes ? { pianoRollNotes: structuredClone(track.pianoRollNotes) } : {}),
-    ...(track.sequencerVoices ? { sequencerVoices: structuredClone(track.sequencerVoices) } : {}),
-    ...(track.strudelCode !== undefined ? { strudelCode: track.strudelCode } : {}),
-  };
-}
 
 function resolveLaneColor(track: DAWTrack): string {
   const token = resolveLaneToken(
@@ -184,6 +156,7 @@ export const LaneStage: React.FC<LaneStageProps> = ({
   totalDuration,
   viewStart,
   viewEnd,
+  laneViewport,
   isManualSelection,
   isCompactPro = false,
   isAutoExpanded = false,
@@ -197,9 +170,11 @@ export const LaneStage: React.FC<LaneStageProps> = ({
   combHarmonics = 8,
   onSpectralDraftChange,
   onSpectralApplied,
+  clipDrag,
   masterHorizon,
   onSelectTrack,
   onZoomWheel,
+  onClipDragChange,
   onClearActiveExtracted,
 }) => {
   const takes = useDawStore((s) => s.takes);
@@ -223,10 +198,9 @@ export const LaneStage: React.FC<LaneStageProps> = ({
   const toggleTrackArm = useDawStore((s) => s.toggleTrackArm);
   const setTrackMonitor = useDawStore((s) => s.setTrackMonitor);
   const toggleTakeLanes = useDawStore((s) => s.toggleTakeLanes);
+  const toggleTrackVersion = useDawStore((s) => s.toggleTrackVersion);
 
-  const [trackVersion, setTrackVersion] = useState<'Main' | 'Alt'>(
-    () => trackVersionStore.get(trackItem.id)?.active ?? 'Main',
-  );
+  const trackVersion: 'Main' | 'Alt' = trackItem.revisions?.active ?? 'Main';
   const isFrozen = Boolean(trackItem.frozen);
   const [isFreezing, setIsFreezing] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -460,51 +434,10 @@ export const LaneStage: React.FC<LaneStageProps> = ({
   const handleToggleTrackVersion = (e: React.MouseEvent) => {
     e.stopPropagation();
     selectLane();
-    const state = useDawStore.getState();
-    const live = state.tracks.find((t) => t.id === trackItem.id);
-    if (!live) return;
-
-    const currentSnap = snapshotTrackState(live);
-    const record = trackVersionStore.get(trackItem.id) ?? {
-      active: 'Main' as const,
-      main: currentSnap,
-    };
-
-    if (record.active === 'Main') {
-      record.main = currentSnap;
-      if (!record.alt) {
-        record.alt = snapshotTrackState(live);
-      }
-      record.active = 'Alt';
-    } else {
-      record.alt = currentSnap;
-      record.active = 'Main';
+    const next = toggleTrackVersion(trackItem.id);
+    if (next) {
+      toast.success(`${trackItem.name}: ${next} version`);
     }
-    trackVersionStore.set(trackItem.id, record);
-
-    const target = record.active === 'Main' ? record.main : record.alt!;
-    useDawStore.setState((s) => ({
-      tracks: s.tracks.map((t) =>
-        t.id !== trackItem.id
-          ? t
-          : {
-              ...t,
-              clips: target.clips.map((c) => ({ ...c })),
-              devices: target.devices.map((d) => ({ ...d, params: { ...d.params } })),
-              ...(target.sculpt ? { sculpt: structuredClone(target.sculpt) } : {}),
-              ...(target.pianoRollNotes ? { pianoRollNotes: structuredClone(target.pianoRollNotes) } : {}),
-              ...(target.sequencerVoices ? { sequencerVoices: structuredClone(target.sequencerVoices) } : {}),
-              ...(target.strudelCode !== undefined ? { strudelCode: target.strudelCode } : {}),
-            },
-      ),
-    }));
-    const updated = useDawStore.getState().tracks.find((t) => t.id === trackItem.id);
-    if (updated) {
-      dawEngine.syncTrackClips(updated);
-      dawEngine.updateTrackDevices(updated.id, updated.devices ?? []);
-    }
-    setTrackVersion(record.active);
-    toast.success(`${trackItem.name}: ${record.active} version`);
   };
 
   const handleToggleFreeze = async (e: React.MouseEvent) => {
@@ -578,6 +511,30 @@ export const LaneStage: React.FC<LaneStageProps> = ({
 
   const monitorDesktopLabel = monitorMode === 'in' ? 'MON IN' : 'MON';
   const monitorMobileLabel = monitorMode === 'in' ? 'IN' : 'MON';
+
+  const liveLaneClips = useMemo(() => {
+    if (!clipDrag || clipDrag.trackId !== trackItem.id) return trackItem.clips;
+    return trackItem.clips
+      .map((c) => (c.id === clipDrag.clipId ? { ...c, startTime: clipDrag.startTime } : c))
+      .sort((a, b) => a.startTime - b.startTime);
+  }, [trackItem.clips, trackItem.id, clipDrag]);
+
+  const safeTotal = Math.max(0.01, totalDuration);
+  const safeSpan = Math.max(0.01, viewEnd - viewStart);
+  const zoomOverlayStyle = useMemo<React.CSSProperties>(() => {
+    const scale = safeTotal / safeSpan;
+    const offsetPct = -(viewStart / safeSpan) * 100;
+    return {
+      left: `${offsetPct}%`,
+      width: `${scale * 100}%`,
+    };
+  }, [safeTotal, safeSpan, viewStart]);
+
+  const baseDur = duration > 0 ? duration : 60;
+  const isSeparatedLaneClips =
+    liveLaneClips.length > 1 ||
+    (liveLaneClips.length === 1 &&
+      (liveLaneClips[0].startTime > 0.02 || liveLaneClips[0].duration < baseDur - 0.1));
 
   return (
     <>
@@ -1262,9 +1219,9 @@ export const LaneStage: React.FC<LaneStageProps> = ({
             songId={songId}
             track={trackItem}
             trackId={trackItem.id}
-            clip={trackItem.clips[0]}
-            clips={trackItem.clips}
-            audioUrl={trackItem.clips[0]?.url || trackItem.originalUrl}
+            clip={liveLaneClips[0]}
+            clips={liveLaneClips}
+            audioUrl={liveLaneClips[0]?.url || trackItem.originalUrl}
             totalDuration={totalDuration}
             viewStart={viewStart}
             viewEnd={viewEnd}
@@ -1274,6 +1231,8 @@ export const LaneStage: React.FC<LaneStageProps> = ({
             spectralMode={spectralMode}
             stageTool={stageTool}
             isFocused={isSelected}
+            readOnly={isFrozen}
+            frozen={isFrozen}
             showAutomation={isAutoExpanded}
             automationLane={automationLane}
             spectralDraft={spectralDraft}
@@ -1286,6 +1245,25 @@ export const LaneStage: React.FC<LaneStageProps> = ({
             onClearActiveExtracted={onClearActiveExtracted}
             onZoomWheel={onZoomWheel}
           />
+
+          {!isAutoExpanded && !isFrozen && isSelected && isSeparatedLaneClips && (
+            <div className="c1-zoom-overlay-layer" style={zoomOverlayStyle}>
+              {liveLaneClips.map((clip, idx) => (
+                <ClipDragBar
+                  key={`${trackItem.id}-drag-${clip.id}`}
+                  trackId={trackItem.id}
+                  clip={clip}
+                  liveStart={clip.startTime}
+                  totalDuration={totalDuration}
+                  zoomFactor={laneViewport?.zoomFactor ?? 1}
+                  color={laneColor}
+                  ariaLabel={`Drag ${trackItem.name} clip ${idx + 1} (${mmss(clip.startTime)} – ${mmss(clip.startTime + clip.duration)})`}
+                  isDragging={clipDrag?.trackId === trackItem.id && clipDrag.clipId === clip.id}
+                  onDragChange={(next) => onClipDragChange?.(next)}
+                />
+              ))}
+            </div>
+          )}
 
           {!isFrozen && (isSynthTrack || isSynthVersionActiveOnStem) && (
             <div className="c1-notes-overlay">
