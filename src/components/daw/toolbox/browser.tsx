@@ -5,6 +5,7 @@ import { extractAcousticEmbedding } from '@/lib/daw/neural';
 import { useDawStore } from '@/lib/daw/store';
 import { addScopedDevice, updateScopedDeviceParams } from '@/lib/daw/store/scope';
 import type { DAWTrack, DeviceKind } from '@/lib/daw/types';
+import { wclapHost } from '@/lib/daw/wclap';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ensureMasterChainDevices } from './chain';
 
@@ -220,7 +221,9 @@ export const Browser: React.FC<BrowserProps> = ({ mode, track, compact = false, 
           dawEngine.updateTrackDevices('master', ensured.devices);
         }
       }
+      let hasWclapDevice = false;
       for (const spec of preset.devices) {
+        if (spec.kind === 'wclap') hasWclapDevice = true;
         const latest = useDawStore.getState().tracks.find((t) => t.id === track.id);
         const existing = (latest?.devices ?? []).find((d) =>
           spec.kind === 'wclap' && spec.pluginId
@@ -242,6 +245,14 @@ export const Browser: React.FC<BrowserProps> = ({ mode, track, compact = false, 
             updateScopedDeviceParams(track.id, added.id, { ...spec.params }, metaPatch);
           }
         }
+      }
+      if (hasWclapDevice) {
+        const nextState = useDawStore.getState();
+        void wclapHost
+          .hydrateTracks(nextState.tracks, nextState.auxReturns, nextState.auxBuses)
+          .catch((err) => {
+            console.warn('[Browser] wclap preset hydration failed:', err);
+          });
       }
       onApplied?.();
     },

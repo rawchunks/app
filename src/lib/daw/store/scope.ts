@@ -1,4 +1,5 @@
 import { useDawStore } from './index';
+import { getDeviceParamRange, type WclapParamDescriptor } from '../host';
 import {
   DEFAULT_SPATIAL,
   type Device,
@@ -92,23 +93,41 @@ export function scopeInstalledWclapPlugin(
   trackId: string,
   deviceId: string,
   initialParams: Record<string, number>,
+  manifestOrSpecs?: { id?: string; params?: readonly WclapParamDescriptor[] } | readonly WclapParamDescriptor[] | string,
 ): boolean {
   const st = useDawStore.getState();
   const win = getActiveSectionSelection(st.selection, st.duration);
   if (!win) return false;
-  const wetKey = findWclapWetParamKey(initialParams);
+  const existingDev = st.tracks
+    .find((t) => t.id === trackId)
+    ?.devices?.find((d) => d.id === deviceId);
+  const manifestObj =
+    manifestOrSpecs && typeof manifestOrSpecs === 'object' && !Array.isArray(manifestOrSpecs)
+      ? (manifestOrSpecs as { id?: string; params?: readonly WclapParamDescriptor[] })
+      : null;
+  const pluginId =
+    (typeof manifestOrSpecs === 'string'
+      ? manifestOrSpecs
+      : typeof manifestObj?.id === 'string'
+        ? manifestObj.id
+        : undefined) ?? existingDev?.pluginId;
+  const wetKey = findWclapWetParamKey(initialParams, manifestOrSpecs ?? pluginId);
   if (!wetKey) return false;
+  const range = getDeviceParamRange('wclap', wetKey, pluginId);
+  const dryBase = range ? range.min : 0;
+  const span = range && range.max > range.min ? range.max - range.min : 1;
+  const rawActive = initialParams[wetKey];
   const activeWet =
-    typeof initialParams[wetKey] === 'number' && Number.isFinite(initialParams[wetKey]) && initialParams[wetKey] > 0.01
-      ? initialParams[wetKey]
-      : 0.5;
-  st.updateTrackDevice(trackId, deviceId, { params: { [wetKey]: 0 } });
+    typeof rawActive === 'number' && Number.isFinite(rawActive) && rawActive > dryBase + span * 0.01
+      ? rawActive
+      : dryBase + span * 0.5;
+  st.updateTrackDevice(trackId, deviceId, { params: { [wetKey]: dryBase } });
   const freshDev = useDawStore
     .getState()
     .tracks.find((t) => t.id === trackId)
     ?.devices?.find((d) => d.id === deviceId);
   if (!freshDev) return false;
-  const lane = buildDeviceParamWindowLane(trackId, freshDev, wetKey, activeWet, null, win, 0);
+  const lane = buildDeviceParamWindowLane(trackId, freshDev, wetKey, activeWet, null, win, dryBase);
   useDawStore.getState().upsertAutomationLane(lane);
   return true;
 }

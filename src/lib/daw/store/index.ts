@@ -9,7 +9,7 @@ import {
 } from '../doc';
 import { dawEngine } from '../engine';
 import { dspHost } from '../host';
-import { migrateRetiredTrackDevices, wclapHost } from '../wclap';
+import { wclapHost } from '../wclap';
 import {
   DEFAULT_AUX_RETURN_CHANNEL,
   DEFAULT_BUS,
@@ -231,7 +231,7 @@ export function hydrateStoreFromLoro(
   const current = useDawStore.getState();
 
   const hasTracks = Array.isArray(extracted.tracks) && extracted.tracks.length > 0;
-  const mergedTracks = hasTracks
+  const nextTracks = hasTracks
     ? mergeIncomingTracksWithLocalBuffers(extracted.tracks as DAWTrack[], current.tracks)
     : current.tracks;
   const normalizedAuxRaw = normalizeAuxReturns(extracted.auxReturns);
@@ -239,8 +239,6 @@ export function hydrateStoreFromLoro(
     extracted.auxBuses && typeof extracted.auxBuses === 'object'
       ? ({ ...(extracted.auxBuses as Record<number, any>) })
       : undefined;
-  const migratedLoro = migrateRetiredTrackDevices(mergedTracks, normalizedAuxRaw, rawAuxBuses);
-  const nextTracks = migratedLoro.tracks;
 
   const removedTrackIds = hasTracks
     ? current.tracks
@@ -272,8 +270,8 @@ export function hydrateStoreFromLoro(
   const nextModRoutes = Array.isArray(extracted.modRoutes)
     ? structuredClone(extracted.modRoutes)
     : undefined;
-  const nextAuxReturns = migratedLoro.auxReturns;
-  const nextAuxBuses = migratedLoro.auxBuses as Record<number, string> | undefined;
+  const nextAuxReturns = normalizedAuxRaw;
+  const nextAuxBuses = rawAuxBuses as Record<number, string> | undefined;
   const nextTempoMap = Array.isArray(extracted.tempoMap)
     ? structuredClone(extracted.tempoMap as TempoNode[])
     : undefined;
@@ -319,6 +317,7 @@ export function hydrateStoreFromLoro(
         bpm: nextBpm,
         duration: nextDuration,
         timeSignature: nextTimeSignature,
+        ...(typeof extracted.lyrics === 'string' ? { lyrics: extracted.lyrics } : {}),
         ...(nextSectionEdits ? { sectionEdits: nextSectionEdits } : {}),
         ...(nextAutomationLanes ? { automationLanes: nextAutomationLanes } : {}),
         ...(nextModRoutes ? { modRoutes: nextModRoutes } : {}),
@@ -463,6 +462,7 @@ export function syncStoreToLoro(origin = 'local:store', recordUndo = false): boo
       bpm: st.bpm,
       duration: st.duration,
       timeSignature: st.timeSignature,
+      ...(typeof st.lyrics === 'string' ? { lyrics: st.lyrics } : {}),
       tracks: st.tracks,
       sectionEdits: st.sectionEdits,
       automationLanes: st.automationLanes,
@@ -576,6 +576,7 @@ dawEngine.connectSession({
   getState: () => {
     const state = useDawStore.getState();
     return {
+      songId: state.songId,
       tracks: state.tracks,
       takes: state.takes,
       duration: state.duration,
@@ -613,6 +614,40 @@ dawEngine.connectSession({
   },
   armTrack: (trackId, armed) => {
     useDawStore.getState().toggleTrackArm(trackId, armed);
+  },
+  attachClipCasManifest: (trackId, clipId, manifest) => {
+    let changed = false;
+    useDawStore.setState((state) => ({
+      tracks: state.tracks.map((track) => {
+        if (track.id !== trackId) return track;
+        let trackChanged = false;
+        const nextClips = track.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          trackChanged = true;
+          return { ...c, cas: manifest };
+        });
+        const nextLanes = track.takeLanes?.map((lane) => {
+          if (!lane.sourceClips?.some((sc) => sc.id === clipId)) return lane;
+          trackChanged = true;
+          return {
+            ...lane,
+            sourceClips: lane.sourceClips.map((sc) =>
+              sc.id === clipId ? { ...sc, cas: manifest } : sc,
+            ),
+          };
+        });
+        if (!trackChanged) return track;
+        changed = true;
+        return {
+          ...track,
+          clips: nextClips,
+          ...(nextLanes ? { takeLanes: nextLanes } : {}),
+        };
+      }),
+    }));
+    if (changed && roomSync.getRole() !== 'viewer') {
+      syncStoreToLoro('local:cas', true);
+    }
   },
   commitRecordedClip: (trackId, clip, opts) => {
     const store = useDawStore.getState();

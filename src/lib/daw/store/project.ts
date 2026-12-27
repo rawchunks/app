@@ -1,6 +1,6 @@
 import type { StateCreator } from 'zustand';
 import { dawEngine } from '../engine';
-import { migrateRetiredTrackDevices, wclapHost } from '../wclap';
+import { wclapHost } from '../wclap';
 import { getStemColor } from '../palette';
 import { retained } from '../takes';
 import {
@@ -191,17 +191,9 @@ export function createProjectSlice(
           ),
         });
         if (project.stems.length) get().syncStems(project.stems);
-        const finalTracksRaw = consolidateCanonicalTracks(get().tracks, true);
-        const migratedProject = migrateRetiredTrackDevices(
-          finalTracksRaw,
-          get().auxReturns,
-          get().auxBuses as Record<number, any>,
-        );
-        const finalTracks = migratedProject.tracks;
+        const finalTracks = consolidateCanonicalTracks(get().tracks, true);
         set({
           tracks: finalTracks,
-          ...(migratedProject.auxReturns ? { auxReturns: migratedProject.auxReturns } : {}),
-          ...(migratedProject.auxBuses ? { auxBuses: migratedProject.auxBuses } : {}),
         });
         const restoredState = get();
         for (const track of finalTracks) {
@@ -239,8 +231,21 @@ export function createProjectSlice(
           }
         }
         if (restoredState.bpm > 0) dawEngine.setBpm(restoredState.bpm);
+        if (Array.isArray(restoredState.tempoMap) && restoredState.tempoMap.length > 0) {
+          dawEngine.setTempoMap(restoredState.tempoMap);
+        }
+        if (Array.isArray(restoredState.meterMap) && restoredState.meterMap.length > 0) {
+          dawEngine.setMeterMap(restoredState.meterMap);
+        }
+        if (Array.isArray(restoredState.vcaGroups) && restoredState.vcaGroups.length > 0) {
+          dawEngine.syncVcaGroups(restoredState.vcaGroups);
+        }
         if (restoredState.auxReturns) dawEngine.syncAuxReturns(restoredState.auxReturns);
+        if (restoredState.auxBuses && typeof restoredState.auxBuses === 'object') {
+          dawEngine.syncAuxBuses(restoredState.auxBuses);
+        }
         dawEngine.setMetronome(Boolean(restoredState.metronomeEnabled));
+        dawEngine.setDimSolo(Boolean(restoredState.dimSolo));
         if (restoredState.monoMaster) {
           dawEngine.updateTrackBus('master', { mono: true });
         }
@@ -252,6 +257,12 @@ export function createProjectSlice(
         }
         dawEngine.syncSectionEdits(restoredState.sectionEdits);
         dawEngine.syncModRoutes(restoredState.modRoutes, finalTracks);
+        dawEngine.syncGlobalMods(
+          restoredState.modMacros ?? createDefaultModMacros(),
+          restoredState.modSources ?? createDefaultModSources(),
+          restoredState.globalModRoutes ?? [],
+          finalTracks,
+        );
         dawEngine.setAbCompare(Boolean(restoredState.abCompareOriginal));
         if (restoredState.controlRoom) {
           dawEngine.setMonitorState(restoredState.controlRoom);

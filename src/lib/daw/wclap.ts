@@ -20,16 +20,20 @@ import {
   resolvePluginUrl,
   type WasmExports,
 } from '@rawchunks/dsp';
-import { dspHost } from './host';
+import {
+  dspHost,
+  registerWclapDevicePlugin,
+  registerWclapParamSpecs,
+} from './host';
 import { isAllowedWebviewUrl } from './plugins';
 import { readThemePalette } from './theme';
 import { opfsStore } from './worker/pool';
 import {
   AMP_PLUGIN_ID,
   DENOISE_PLUGIN_ID,
-  MTRANS_PLUGIN_ID,
   ORBIT_PLUGIN_ID,
   SCULPTOR_PLUGIN_ID,
+  SWARM_PLUGIN_ID,
   SYNTH_PLUGIN_ID,
   VOCODER_PLUGIN_ID,
   type AuxReturns,
@@ -51,6 +55,7 @@ const CLAP_NOTE_DIALECT_MIDI = 1 << 1;
 const CLAP_NOTE_DIALECT_MIDI_MPE = 1 << 2;
 
 const CLAP_PARAM_IS_STEPPED = 1 << 0;
+const CLAP_PARAM_IS_HIDDEN = 1 << 2;
 const CLAP_PARAM_IS_READONLY = 1 << 3;
 const CLAP_PARAM_IS_AUTOMATABLE = 1 << 5;
 
@@ -60,6 +65,12 @@ export const RCST_CHUNKS = {
   REF1: 'REF1',
   ORB1: 'ORB1',
   DFN3: 'DFN3',
+  PLS1: 'PLS1',
+  GLC1: 'GLC1',
+  IR4M: 'IR4M',
+  SCN1: 'SCN1',
+  MOD1: 'MOD1',
+  WTB1: 'WTB1',
 } as const;
 export type RcstChunkTag = (typeof RCST_CHUNKS)[keyof typeof RCST_CHUNKS] | (string & {});
 
@@ -94,6 +105,16 @@ export type PluginUiKind =
   | 'vocoder'
   | 'split'
   | 'formant'
+  | 'repair'
+  | 'plate'
+  | 'conv'
+  | 'gate'
+  | 'granule'
+  | 'midifx'
+  | 'shift'
+  | 'glitch'
+  | 'modal'
+  | 'swarm'
   | 'generic';
 
 export interface PluginParamSpec {
@@ -107,6 +128,7 @@ export interface PluginParamSpec {
   step?: number;
   unit?: string;
   flags?: number;
+  hidden?: boolean;
   readonly?: boolean;
   stepped?: boolean;
   labels?: string[];
@@ -968,6 +990,7 @@ export async function probeWclapModule(
           const min = dvi.getFloat64(infoBuf + 1296, true);
           const max = dvi.getFloat64(infoBuf + 1304, true);
           const def = dvi.getFloat64(infoBuf + 1312, true);
+          const isHidden = (flags & CLAP_PARAM_IS_HIDDEN) !== 0;
           const isReadonly = (flags & CLAP_PARAM_IS_READONLY) !== 0;
           const isStepped = (flags & CLAP_PARAM_IS_STEPPED) !== 0;
           params.push({
@@ -979,6 +1002,7 @@ export async function probeWclapModule(
             default: def,
             defaultValue: def,
             flags,
+            ...(isHidden ? { hidden: true } : {}),
             ...(isReadonly ? { readonly: true } : {}),
             ...(isStepped ? { stepped: true, step: 1 } : {}),
           });
@@ -1201,6 +1225,7 @@ export async function probeWclapModule(
     const isInstrument =
       features.some((f) => f === 'instrument' || f === 'synthesizer' || f === 'sampler') ||
       id === SYNTH_PLUGIN_ID ||
+      id === SWARM_PLUGIN_ID ||
       (!hasAudioEffectFeature && notePorts.inputs.length > 0);
 
     return {
@@ -1478,275 +1503,6 @@ export function resolvePluginWeightAssetKey(pluginId?: string | null): 'amp' | '
   return PLUGIN_WEIGHT_ASSET_KEY[pluginId] ?? null;
 }
 
-export const RETIRED_PLUGIN_IDS = [
-  'space.rawchunks.tape',
-  'space.rawchunks.fold',
-  'space.rawchunks.hall',
-  'space.rawchunks.glue',
-  'space.rawchunks.transient',
-] as const;
-
-function readMigratedNum(
-  params: Record<string, number | string | boolean> | undefined,
-  keys: readonly string[],
-  defaultVal: number,
-): number {
-  if (!params) return defaultVal;
-  for (const k of keys) {
-    const raw = params[k];
-    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      const parsed = Number(raw);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-  }
-  return defaultVal;
-}
-
-function clampMigrated(val: number, lo: number, hi: number): number {
-  return val < lo ? lo : val > hi ? hi : val;
-}
-
-/**
- * Clean one-time session-load migration translating retired duplicate plugin IDs
- * (`tape`/`fold` -> `saturator`, `hall` -> `reverb`, `glue` -> `comp`, `transient` -> `mtrans`)
- * with parameter translation instead of silently dropping devices.
- */
-export function migrateRetiredDevice(dev: Device): Device {
-  if (!dev || dev.kind !== 'wclap' || !dev.pluginId) return dev;
-  const p = dev.params;
-  switch (dev.pluginId) {
-    case 'space.rawchunks.tape': {
-      const drive = clampMigrated(readMigratedNum(p, ['0', 'drive'], 0.35), 0, 1);
-      const bias = clampMigrated(readMigratedNum(p, ['1', 'bias'], 0.15), -1, 1);
-      const rawTone = readMigratedNum(p, ['2', 'tone', 'toneHz'], 11500);
-      const tone =
-        rawTone <= 1
-          ? clampMigrated(rawTone, 0, 1)
-          : clampMigrated((rawTone - 1200) / 16800, 0, 1);
-      const bump = clampMigrated(readMigratedNum(p, ['bump', 'headBump'], 0.5), 0, 1);
-      const flutter = clampMigrated(readMigratedNum(p, ['3', 'flutter', 'wowFlutter'], 0.25), 0, 1);
-      const wet = clampMigrated(readMigratedNum(p, ['4', 'mix', 'wet'], 1), 0, 1);
-      const outputDb = clampMigrated(readMigratedNum(p, ['5', 'output', 'outputDb'], 0), -18, 12);
-      return {
-        ...dev,
-        kind: 'saturator',
-        name: !dev.name || dev.name === 'Tape' ? 'Tape Saturator' : dev.name,
-        pluginId: undefined,
-        stateBase64: undefined,
-        params: {
-          mode: 'tape',
-          drive,
-          bias,
-          tone,
-          bump,
-          flutter,
-          wet,
-          outputDb,
-        },
-      };
-    }
-    case 'space.rawchunks.fold': {
-      const folds = clampMigrated(readMigratedNum(p, ['0', 'folds', 'drive'], 2.2), 1, 6);
-      const drive = clampMigrated((folds - 1) / 5, 0, 1);
-      const bias = clampMigrated(readMigratedNum(p, ['1', 'symmetry', 'bias'], 0), -1, 1);
-      const subBlend = clampMigrated(readMigratedNum(p, ['2', 'sub', 'subBlend'], 0), 0, 1);
-      const tiltDb = clampMigrated(readMigratedNum(p, ['3', 'tilt', 'tiltDb'], 0), -9, 9);
-      const tone = clampMigrated(0.5 + tiltDb / 18, 0, 1);
-      const wet = clampMigrated(readMigratedNum(p, ['4', 'mix', 'wet'], 0.75), 0, 1);
-      const outputDb = clampMigrated(readMigratedNum(p, ['5', 'output', 'outputDb'], 0), -18, 12);
-      return {
-        ...dev,
-        kind: 'saturator',
-        name: !dev.name || dev.name === 'Fold' ? 'Wavefolder' : dev.name,
-        pluginId: undefined,
-        stateBase64: undefined,
-        params: {
-          mode: 'fold',
-          drive,
-          bias,
-          folds,
-          subBlend,
-          tiltDb,
-          tone,
-          wet,
-          outputDb,
-        },
-      };
-    }
-    case 'space.rawchunks.hall': {
-      const decay = clampMigrated(readMigratedNum(p, ['0', 'decay'], 2.8), 0.1, 20);
-      const size = clampMigrated(readMigratedNum(p, ['1', 'size'], 1), 0.2, 2);
-      const rawDamp = readMigratedNum(p, ['2', 'damp', 'dampHz', 'damping'], 6800);
-      const damping =
-        rawDamp <= 1
-          ? clampMigrated(rawDamp, 0, 1)
-          : clampMigrated(1 - (rawDamp - 600) / 14000, 0, 1);
-      const predelayMs = clampMigrated(
-        readMigratedNum(p, ['3', 'predelayMs', 'preDelayMs', 'predelay'], 18),
-        0,
-        200,
-      );
-      const modDepth = clampMigrated(readMigratedNum(p, ['4', 'mod', 'modDepth'], 0.5), 0, 1);
-      const density = clampMigrated(readMigratedNum(p, ['density'], 0.85), 0, 1);
-      const wet = clampMigrated(readMigratedNum(p, ['5', 'mix', 'wet'], 0.35), 0, 1);
-      return {
-        ...dev,
-        kind: 'reverb',
-        name: !dev.name || dev.name === 'Hall' ? 'Hall Reverb' : dev.name,
-        pluginId: undefined,
-        stateBase64: undefined,
-        params: {
-          mode: 0,
-          decay,
-          size,
-          damping,
-          predelayMs,
-          density,
-          modDepth,
-          wet,
-        },
-      };
-    }
-    case 'space.rawchunks.glue': {
-      const threshold = clampMigrated(readMigratedNum(p, ['0', 'threshold', 'thresholdDb'], -14), -60, 0);
-      const ratio = clampMigrated(readMigratedNum(p, ['1', 'ratio'], 4), 1, 20);
-      const attackMs = clampMigrated(readMigratedNum(p, ['2', 'attack', 'attackMs'], 8), 0.1, 200);
-      const releaseMs = clampMigrated(readMigratedNum(p, ['3', 'release', 'releaseMs'], 120), 10, 2000);
-      const scHpfHz = clampMigrated(readMigratedNum(p, ['4', 'scHpfHz'], 80), 20, 500);
-      const mix = clampMigrated(readMigratedNum(p, ['5', 'mix', 'wet'], 1), 0, 1);
-      return {
-        ...dev,
-        kind: 'comp',
-        name: !dev.name || dev.name === 'Glue' ? 'Bus Compressor' : dev.name,
-        pluginId: undefined,
-        stateBase64: undefined,
-        params: {
-          mode: 'bus',
-          threshold,
-          ratio,
-          attackMs,
-          releaseMs,
-          scHpfHz,
-          mix,
-        },
-      };
-    }
-    case 'space.rawchunks.transient': {
-      const attack = clampMigrated(readMigratedNum(p, ['0', 'attack'], 0.25), -1, 1);
-      const sustain = clampMigrated(readMigratedNum(p, ['1', 'sustain'], 0), -1, 1);
-      const ceiling = clampMigrated(readMigratedNum(p, ['2', 'ceiling'], -0.5), -12, 0);
-      const mix = clampMigrated(readMigratedNum(p, ['5', 'mix', 'wet'], 1), 0, 1);
-      return {
-        ...dev,
-        kind: 'wclap',
-        pluginId: MTRANS_PLUGIN_ID,
-        name: !dev.name || dev.name === 'Transient' ? 'Multiband Transient' : dev.name,
-        stateBase64: undefined,
-        params: {
-          '0': 220,
-          '1': 3200,
-          '2': attack,
-          '3': sustain,
-          '4': attack,
-          '5': sustain,
-          '6': attack,
-          '7': sustain,
-          '8': 0,
-          '9': mix,
-          '10': 1,
-          '11': ceiling,
-          '15': 1,
-        },
-      };
-    }
-    default:
-      return dev;
-  }
-}
-
-export function migrateRetiredDevices(devices?: readonly Device[]): { devices: Device[]; changed: boolean } {
-  if (!Array.isArray(devices) || devices.length === 0) {
-    return { devices: [], changed: false };
-  }
-  let changed = false;
-  const out = devices.map((d) => {
-    const migrated = migrateRetiredDevice(d);
-    if (migrated !== d) changed = true;
-    return migrated;
-  });
-  return { devices: out, changed };
-}
-
-export function migrateRetiredTrackDevices<
-  TAuxBuses extends Record<number, string | { id?: string; devices?: Device[] }> = Record<number, string>,
->(
-  tracks: readonly DAWTrack[],
-  auxReturns?: AuxReturns,
-  auxBuses?: TAuxBuses,
-): { tracks: DAWTrack[]; auxReturns?: AuxReturns; auxBuses?: TAuxBuses; changed: boolean } {
-  let changed = false;
-  const nextTracks = tracks.map((t) => {
-    const devRes = migrateRetiredDevices(t.devices);
-    let clipsChanged = false;
-    const nextClips = t.clips.map((c) => {
-      if (!Array.isArray(c.devices) || c.devices.length === 0) return c;
-      const cRes = migrateRetiredDevices(c.devices);
-      if (!cRes.changed) return c;
-      clipsChanged = true;
-      return { ...c, devices: cRes.devices };
-    });
-    const frozenRes =
-      t.frozen && Array.isArray(t.frozen.devices) && t.frozen.devices.length > 0
-        ? migrateRetiredDevices(t.frozen.devices)
-        : { devices: [], changed: false };
-    if (!devRes.changed && !clipsChanged && !frozenRes.changed) return t;
-    changed = true;
-    return {
-      ...t,
-      ...(devRes.changed ? { devices: devRes.devices } : {}),
-      ...(clipsChanged ? { clips: nextClips } : {}),
-      ...(frozenRes.changed && t.frozen
-        ? { frozen: { ...t.frozen, devices: frozenRes.devices } }
-        : {}),
-    };
-  });
-
-  let nextAux = auxReturns;
-  if (auxReturns) {
-    const resA = migrateRetiredDevices(auxReturns.a?.devices);
-    const resB = migrateRetiredDevices(auxReturns.b?.devices);
-    if (resA.changed || resB.changed) {
-      changed = true;
-      nextAux = {
-        a: resA.changed ? { ...auxReturns.a, devices: resA.devices } : auxReturns.a,
-        b: resB.changed ? { ...auxReturns.b, devices: resB.devices } : auxReturns.b,
-      };
-    }
-  }
-
-  let nextAuxBuses = auxBuses;
-  if (auxBuses && typeof auxBuses === 'object') {
-    let auxBusesChanged = false;
-    const updatedBuses: Record<number, string | { id?: string; devices?: Device[] }> = { ...auxBuses };
-    for (const [keyStr, entry] of Object.entries(auxBuses)) {
-      if (entry && typeof entry === 'object' && Array.isArray(entry.devices) && entry.devices.length > 0) {
-        const res = migrateRetiredDevices(entry.devices);
-        if (res.changed) {
-          auxBusesChanged = true;
-          updatedBuses[Number(keyStr)] = { ...entry, devices: res.devices };
-        }
-      }
-    }
-    if (auxBusesChanged) {
-      changed = true;
-      nextAuxBuses = updatedBuses as TAuxBuses;
-    }
-  }
-
-  return { tracks: nextTracks, auxReturns: nextAux, auxBuses: nextAuxBuses, changed };
-}
-
 let cachedShelf: PluginManifest[] | null = null;
 const cachedShelfAssetDigests = new Map<ShelfAssetKey, string>();
 let shelfInFlight: Promise<PluginManifest[]> | null = null;
@@ -1814,10 +1570,29 @@ export async function fetchPluginShelf(url = SHELF_URL): Promise<PluginManifest[
                   p.id === 'space.rawchunks.sculptor' ||
                   p.id === 'space.rawchunks.align' ||
                   p.id === 'space.rawchunks.phase' ||
-                  p.id === 'space.rawchunks.vocoder'),
+                  p.id === 'space.rawchunks.vocoder' ||
+                  p.id === 'space.rawchunks.gate' ||
+                  p.id === 'space.rawchunks.glitch' ||
+                  p.id === 'space.rawchunks.modal'),
               moduleWasmUrl: p.moduleWasmUrl ? resolvePluginUrl(p.moduleWasmUrl) : p.moduleWasmUrl,
+              params: Array.isArray(p.params)
+                ? p.params.map((prm) => {
+                    const isHidden =
+                      Boolean(prm.hidden) ||
+                      (typeof prm.flags === 'number' && (prm.flags & CLAP_PARAM_IS_HIDDEN) !== 0);
+                    return {
+                      ...prm,
+                      ...(isHidden ? { hidden: true } : {}),
+                    };
+                  })
+                : [],
             }))
         : [];
+      for (const plugin of resolved) {
+        if (plugin.id && Array.isArray(plugin.params) && plugin.params.length > 0) {
+          registerWclapParamSpecs(plugin.id, plugin.params);
+        }
+      }
       if (url === SHELF_URL && resolved.length > 0) {
         cachedShelf = resolved;
       }
@@ -2420,8 +2195,31 @@ export class WclapHost {
       }
     }
 
-    const baseParamList =
-      manifest.params.length > 0 ? manifest.params : (probe?.params ?? []);
+    const probeParamById = new Map<number, PluginParamSpec>();
+    for (const pp of probe?.params ?? []) {
+      probeParamById.set(pp.id, pp);
+    }
+    const baseParamList: PluginParamSpec[] =
+      manifest.params.length > 0
+        ? manifest.params.map((p) => {
+            const probed = probeParamById.get(p.id);
+            const flags = p.flags ?? probed?.flags;
+            const isHidden =
+              Boolean(p.hidden) ||
+              Boolean(probed?.hidden) ||
+              (typeof flags === 'number' && (flags & CLAP_PARAM_IS_HIDDEN) !== 0);
+            const isReadonly =
+              Boolean(p.readonly) ||
+              Boolean(probed?.readonly) ||
+              (typeof flags === 'number' && (flags & CLAP_PARAM_IS_READONLY) !== 0);
+            return {
+              ...p,
+              ...(flags !== undefined ? { flags } : {}),
+              ...(isHidden ? { hidden: true } : {}),
+              ...(isReadonly ? { readonly: true } : {}),
+            };
+          })
+        : (probe?.params ?? []);
 
     const params = new Map<string, number>();
     const numericDefaults: Record<number, number> = {};
@@ -2471,11 +2269,31 @@ export class WclapHost {
     const resolvedCapabilities: ClapCapabilities = ack.capabilities ?? capabilities;
     const resolvedNotePorts: ClapNotePortsMeta = ack.notePorts ?? notePorts;
 
+    const ackParamById = new Map<number, { flags?: number }>();
+    for (const ap of ack.params ?? []) {
+      ackParamById.set(ap.id, ap);
+    }
     const resolvedParams: PluginParamSpec[] =
       baseParamList.length > 0
-        ? baseParamList
+        ? baseParamList.map((p) => {
+            const ackParam = ackParamById.get(p.id);
+            const flags = p.flags ?? ackParam?.flags;
+            const isHidden =
+              Boolean(p.hidden) ||
+              (typeof flags === 'number' && (flags & CLAP_PARAM_IS_HIDDEN) !== 0);
+            const isReadonly =
+              Boolean(p.readonly) ||
+              (typeof flags === 'number' && (flags & CLAP_PARAM_IS_READONLY) !== 0);
+            return {
+              ...p,
+              ...(flags !== undefined ? { flags } : {}),
+              ...(isHidden ? { hidden: true } : {}),
+              ...(isReadonly ? { readonly: true } : {}),
+            };
+          })
         : (ack.params ?? []).map((p) => {
             const flags = p.flags ?? CLAP_PARAM_IS_AUTOMATABLE;
+            const isHidden = (flags & CLAP_PARAM_IS_HIDDEN) !== 0;
             const isReadonly = (flags & CLAP_PARAM_IS_READONLY) !== 0;
             const isStepped = (flags & CLAP_PARAM_IS_STEPPED) !== 0;
             return {
@@ -2487,10 +2305,16 @@ export class WclapHost {
               default: p.default,
               defaultValue: p.default,
               flags,
+              ...(isHidden ? { hidden: true } : {}),
               ...(isReadonly ? { readonly: true } : {}),
               ...(isStepped ? { stepped: true, step: 1 } : {}),
             };
           });
+
+    if (resolvedParams.length > 0) {
+      registerWclapParamSpecs(manifest.id, resolvedParams);
+    }
+    registerWclapDevicePlugin(trackId, slotId, manifest.id);
 
     const latencySamples =
       ack.latencySamples ?? probe?.latencySamples ?? manifest.latencySamples ?? 0;
@@ -3100,8 +2924,7 @@ export class WclapHost {
       }
     >();
     const collectDevices = (trackId: string, devices: readonly Device[] | undefined) => {
-      for (const rawDev of devices ?? []) {
-        const dev = migrateRetiredDevice(rawDev);
+      for (const dev of devices ?? []) {
         if (dev.kind !== 'wclap' || !dev.pluginId) continue;
         const numericParams: Record<string, number> = {};
         for (const [k, v] of Object.entries(dev.params ?? {})) {
