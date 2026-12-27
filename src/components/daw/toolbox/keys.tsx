@@ -22,7 +22,9 @@ import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
 import {
   DEFAULT_SYNTH_PLUGIN_PARAMS,
+  MIDIFX_PLUGIN_ID,
   SYNTH_PLUGIN_ID,
+  SYNTH_WAVE_PRESETS,
   isSynthPluginDevice,
   resolveSynthWaveParams,
   type DAWTrack,
@@ -100,17 +102,33 @@ const CHORD_STAMPS = [
   { id: 'min', label: 'Min', intervals: [0, 3, 7] },
   { id: '7th', label: '7th', intervals: [0, 4, 7, 10] },
   { id: 'maj7', label: 'Maj7', intervals: [0, 4, 7, 11] },
+  { id: 'm9', label: 'm9', intervals: [0, 3, 7, 10, 14] },
+  { id: 'min11', label: 'm11', intervals: [0, 3, 7, 10, 14, 17] },
   { id: 'sus2', label: 'Sus2', intervals: [0, 2, 7] },
 ] as const;
 
 type ChordStampId = (typeof CHORD_STAMPS)[number]['id'];
-type ExpressionLaneMode = 'velocity' | 'slide' | 'pitch';
+export type ExpressionLaneMode = 'velocity' | 'slide' | 'pitch' | 'mod';
+
+const MOD_PARAM_TARGETS = [
+  { id: 7, label: 'CUTOFF', scale: 4000 },
+  { id: 1, label: 'SHAPE', scale: 0.5 },
+  { id: 8, label: 'RES', scale: 0.45 },
+  { id: 41, label: 'MORPH', scale: 0.5 },
+  { id: 37, label: 'FM', scale: 0.5 },
+  { id: 19, label: 'DRIVE', scale: 0.5 },
+] as const;
+
+const STRETCH_FACTORS = [0.5, 0.75, 1.25, 1.5, 2] as const;
 
 const SYNTH_PATCHES = [
-  { id: 'rhodes', label: 'WARM RHODES FM', wave: 'rhodes' },
+  { id: 'rhodes', label: 'WARM TINE FM', wave: 'rhodes' },
   { id: 'supersaw', label: 'SUPERSAW PAD', wave: 'supersaw' },
   { id: 'tzfm', label: 'TZFM BELLS', wave: 'tzfm' },
   { id: 'wavetable', label: 'WAVETABLE MORPH', wave: 'wavetable' },
+  { id: 'acid', label: 'ACID BASS', wave: 'acid' },
+  { id: 'delta', label: 'DELTA COMB', wave: 'delta' },
+  { id: 'foldfm', label: 'FOLD FM', wave: 'foldfm' },
   { id: 'sawtooth', label: 'ANALOG SAW', wave: 'sawtooth' },
   { id: 'square', label: 'SQUARE LEAD', wave: 'square' },
   { id: 'sine', label: 'SUB SINE', wave: 'sine' },
@@ -121,8 +139,13 @@ const SYNTH_ENGINE_MODES = [
   { id: 1, label: 'TZFM', patchId: 'tzfm' },
   { id: 2, label: 'WAVETABLE', patchId: 'wavetable' },
   { id: 3, label: 'SUPERSAW', patchId: 'supersaw' },
-  { id: 4, label: 'WARM RHODES FM', patchId: 'rhodes' },
+  { id: 4, label: 'WARM TINE FM', patchId: 'rhodes' },
+  { id: 5, label: 'ACID', patchId: 'acid' },
+  { id: 6, label: 'DELTA', patchId: 'delta' },
+  { id: 7, label: 'FOLDFM', patchId: 'foldfm' },
 ] as const;
+
+const SYNTH_MORPH_KEYS = ['1', '2', '3', '4', '7', '8', '9', '19', '20', '33', '35', '37', '39'] as const;
 
 export const Key = createLucideIcon('Key', [
   ['rect', { x: 3, y: 3, width: 18, height: 18, rx: 1, key: 'keys' }],
@@ -140,11 +163,13 @@ export interface KeysProps {
 export interface NoteMpeData {
   slide: number; // 0..1 (CC74)
   pitch: number; // -12..+12 semitones
+  mod?: number; // -1..+1 per-note parameter modulator offset
 }
 
 type PersistedPianoNote = PianoRollNote & {
   slide?: number;
   pitchBend?: number;
+  mod?: number;
 };
 
 export function readPersistedMpeMap(
@@ -156,12 +181,16 @@ export function readPersistedMpeMap(
   const rawMap = synthDev?.params?.mpeMap;
   if (typeof rawMap === 'string' && rawMap.trim().startsWith('{')) {
     try {
-      const parsed = JSON.parse(rawMap) as Record<string, { slide?: number; pitch?: number }>;
+      const parsed = JSON.parse(rawMap) as Record<
+        string,
+        { slide?: number; pitch?: number; mod?: number }
+      >;
       for (const [id, v] of Object.entries(parsed)) {
         if (!v || typeof v !== 'object') continue;
         out[id] = {
           slide: typeof v.slide === 'number' && Number.isFinite(v.slide) ? v.slide : 0.5,
           pitch: typeof v.pitch === 'number' && Number.isFinite(v.pitch) ? v.pitch : 0,
+          mod: typeof v.mod === 'number' && Number.isFinite(v.mod) ? v.mod : 0,
         };
       }
     } catch (err) {
@@ -169,10 +198,15 @@ export function readPersistedMpeMap(
     }
   }
   for (const n of notes as readonly PersistedPianoNote[]) {
-    if (typeof n.slide === 'number' || typeof n.pitchBend === 'number') {
+    if (
+      typeof n.slide === 'number' ||
+      typeof n.pitchBend === 'number' ||
+      typeof n.mod === 'number'
+    ) {
       out[n.id] = {
         slide: typeof n.slide === 'number' && Number.isFinite(n.slide) ? n.slide : out[n.id]?.slide ?? 0.5,
         pitch: typeof n.pitchBend === 'number' && Number.isFinite(n.pitchBend) ? n.pitchBend : out[n.id]?.pitch ?? 0,
+        mod: typeof n.mod === 'number' && Number.isFinite(n.mod) ? n.mod : out[n.id]?.mod ?? 0,
       };
     }
   }
@@ -186,6 +220,9 @@ export function resolveTrackPatchId(track: DAWTrack | undefined): string {
     return persisted;
   }
   const engine = synthDev?.params?.['0'];
+  if (engine === 7) return 'foldfm';
+  if (engine === 6) return 'delta';
+  if (engine === 5) return 'acid';
   if (engine === 4) return 'rhodes';
   if (engine === 3) return 'supersaw';
   if (engine === 2) return 'wavetable';
@@ -292,6 +329,258 @@ function buildStarterNotes(
   });
 }
 
+export function stretchMidiNotes(
+  list: readonly PianoRollNote[],
+  factor: number,
+  maxSteps = MAX_TOTAL_STEPS,
+): PianoRollNote[] {
+  if (list.length === 0 || !Number.isFinite(factor) || factor <= 0) return list.map((n) => ({ ...n }));
+  const anchor = Math.min(...list.map((n) => n.startTime));
+  return list
+    .map((n) => {
+      const rel = n.startTime - anchor;
+      const nextStart = Number(Math.max(0, Math.min(maxSteps - 0.25, anchor + rel * factor)).toFixed(3));
+      const nextDur = Number(
+        Math.max(0.25, Math.min(maxSteps - nextStart, n.duration * factor)).toFixed(3),
+      );
+      return {
+        ...n,
+        startTime: nextStart,
+        duration: nextDur,
+      };
+    })
+    .filter((n) => n.startTime < maxSteps);
+}
+
+export function mutateMidiNotes(
+  list: readonly PianoRollNote[],
+  rootSemi: number,
+  scaleIntervals: readonly number[],
+  seed: number,
+): PianoRollNote[] {
+  if (list.length === 0) return [];
+  let rng = (seed >>> 0) || 1;
+  const nextRand = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 0xffffffff;
+  };
+  const scaleMidiPool: number[] = [];
+  for (let oct = 2; oct <= 6; oct++) {
+    for (const iv of scaleIntervals) {
+      scaleMidiPool.push((oct + 1) * 12 + rootSemi + iv);
+    }
+  }
+  const snapDegree = (midi: number, degreeShift: number): number => {
+    let bestIdx = 0;
+    let bestDiff = 999;
+    for (let i = 0; i < scaleMidiPool.length; i++) {
+      const d = Math.abs(scaleMidiPool[i] - midi);
+      if (d < bestDiff) {
+        bestDiff = d;
+        bestIdx = i;
+      }
+    }
+    const targetIdx = Math.max(0, Math.min(scaleMidiPool.length - 1, bestIdx + degreeShift));
+    return Math.max(24, Math.min(96, scaleMidiPool[targetIdx]));
+  };
+
+  return list.map((n) => {
+    const isDownbeatAnchor = Math.abs(n.startTime % STEPS_PER_BAR) < 0.05;
+    const roll = nextRand();
+    if (isDownbeatAnchor || roll > 0.38) {
+      return { ...n };
+    }
+    const degStep = nextRand() < 0.5 ? -1 : 1;
+    const nextMidi = snapDegree(n.midi, nextRand() < 0.25 ? degStep * 2 : degStep);
+    const velDelta = (nextRand() * 2 - 1) * 0.14;
+    const nextVel = Math.max(0.25, Math.min(1, Number(((n.velocity ?? 0.8) + velDelta).toFixed(2))));
+    return {
+      ...n,
+      midi: nextMidi,
+      pitch: midiToPitch(nextMidi),
+      velocity: nextVel,
+      accent: nextVel >= 0.9 ? true : n.accent,
+    };
+  });
+}
+
+export function buildMidiFxBurnNotes(
+  sourceNotes: readonly PianoRollNote[],
+  params: Record<string, number | string | boolean> | undefined,
+  viewStartStep: number,
+  visibleSteps: number,
+  scaleInfo: { rootSemi: number; intervals: number[] },
+  baseOctave: number,
+): PianoRollNote[] {
+  const num = (key: string, fallback: number) =>
+    typeof params?.[key] === 'number' && Number.isFinite(params[key] as number)
+      ? (params[key] as number)
+      : fallback;
+
+  const mode = Math.max(0, Math.min(6, Math.round(num('0', sourceNotes.length > 0 ? 0 : 3))));
+  const rateIdx = Math.max(0, Math.min(14, Math.round(num('1', 11))));
+  const rootPc = Math.max(0, Math.min(11, Math.round(num('2', scaleInfo.rootSemi))));
+  const pattern = Math.max(0, Math.min(7, Math.round(num('4', 0))));
+  const octaves = Math.max(1, Math.min(4, Math.round(num('5', 2))));
+  const gate = Math.max(0.15, Math.min(1.2, num('6', 0.72)));
+  const pitchLen = Math.max(1, Math.min(8, Math.round(num('10', 8))));
+  const rhythmLen = Math.max(1, Math.min(8, Math.round(num('11', 8))));
+  const dir = Math.max(0, Math.min(3, Math.round(num('12', 0))));
+  const euclidSteps = Math.max(1, Math.min(32, Math.round(num('13', 16))));
+  const euclidPulses = Math.max(1, Math.min(euclidSteps, Math.round(num('14', 9))));
+  const seed = Math.max(1, Math.round(num('18', 42)));
+
+  const divSteps = [16, 12, 8, 5.333, 6, 4, 2.667, 3, 2, 1.333, 1.5, 1, 0.667, 0.5, 0.333][rateIdx] ?? 1;
+  const intervals = scaleInfo.intervals.length > 0 ? scaleInfo.intervals : [0, 2, 3, 5, 7, 8, 10];
+  let rng = (seed * 2654435761) >>> 0;
+  const nextR = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 0xffffffff;
+  };
+  const scaleMidi = (deg: number, octOff = 0): number => {
+    const len = intervals.length;
+    const wrapped = ((deg % len) + len) % len;
+    const extraOct = Math.floor(deg / len);
+    return Math.max(24, Math.min(96, (baseOctave + octOff + extraOct + 1) * 12 + rootPc + intervals[wrapped]));
+  };
+
+  const out: PianoRollNote[] = [];
+  const totalSlots = Math.max(1, Math.min(64, Math.floor(visibleSteps / Math.max(0.5, divSteps))));
+  const stampId = `burn-${Date.now().toString(36)}`;
+
+  if (mode === 3) {
+    const basePool = [0, 0, 4, 2, 5, 6, 3, 7];
+    for (let i = 0; i < totalSlots; i++) {
+      const r = nextR();
+      if (i % 4 !== 0 && r < 0.24) continue;
+      const deg = basePool[(i + Math.floor(r * 5)) % basePool.length];
+      const octJump = r > 0.78 ? 1 : 0;
+      const midi = scaleMidi(deg, octJump - 1);
+      const isAccent = i % 4 === 0 || r > 0.72;
+      const isGlide = r > 0.58 && r <= 0.78;
+      const startTime = Number((viewStartStep + i * divSteps).toFixed(3));
+      const dur = Number((divSteps * (isGlide ? 1.15 : Math.min(0.92, gate))).toFixed(3));
+      out.push({
+        id: `${stampId}-${i}`,
+        pitch: midiToPitch(midi),
+        midi,
+        startTime,
+        duration: Math.max(0.25, dur),
+        velocity: isAccent ? 0.96 : 0.72,
+        accent: isAccent,
+        glide: isGlide,
+      });
+    }
+    return out;
+  }
+
+  if (mode === 4) {
+    const pitchSeq = Array.from({ length: pitchLen }, (_, idx) => {
+      const rawDeg = (idx * 2 + Math.floor(nextR() * 3)) % intervals.length;
+      return dir === 2 || dir === 3 ? intervals.length - 1 - rawDeg : rawDeg;
+    });
+    if (dir === 1 || dir === 3) pitchSeq.reverse();
+    const rhythmMask = Array.from({ length: euclidSteps }, (_, i) =>
+      Math.floor(((i + 1) * euclidPulses) / euclidSteps) > Math.floor((i * euclidPulses) / euclidSteps),
+    );
+    for (let i = 0; i < totalSlots; i++) {
+      const rIdx = i % Math.min(rhythmLen, euclidSteps);
+      if (!rhythmMask[rIdx]) continue;
+      const pDeg = pitchSeq[i % pitchSeq.length];
+      const midi = scaleMidi(pDeg, 0);
+      out.push({
+        id: `${stampId}-${i}`,
+        pitch: midiToPitch(midi),
+        midi,
+        startTime: Number((viewStartStep + i * divSteps).toFixed(3)),
+        duration: Math.max(0.25, Number((divSteps * gate).toFixed(3))),
+        velocity: i % 4 === 0 ? 0.9 : 0.76,
+      });
+    }
+    return out;
+  }
+
+  if (mode === 1 || mode === 5) {
+    const houseIntervals =
+      pattern === 6 ? [0, 3, 7, 10, 14] : pattern === 7 ? [0, 4, 7, 11] : [0, 3, 7, 10];
+    const seeds =
+      sourceNotes.length > 0
+        ? sourceNotes
+        : [0, 4, 8, 12].map((s, idx) => {
+            const m = scaleMidi([0, 3, 5, 4][idx], 0);
+            return {
+              id: `seed-${idx}`,
+              pitch: midiToPitch(m),
+              midi: m,
+              startTime: viewStartStep + s,
+              duration: 4,
+              velocity: 0.82,
+            };
+          });
+    let seq = 0;
+    for (const base of seeds) {
+      for (const iv of houseIntervals) {
+        const m = Math.max(24, Math.min(96, base.midi + iv));
+        out.push({
+          id: `${stampId}-${seq++}`,
+          pitch: midiToPitch(m),
+          midi: m,
+          startTime: base.startTime,
+          duration: base.duration,
+          velocity: base.velocity,
+        });
+      }
+      if (mode === 5) {
+        const bassMidi = Math.max(24, base.midi - 12);
+        out.push({
+          id: `${stampId}-b-${seq++}`,
+          pitch: midiToPitch(bassMidi),
+          midi: bassMidi,
+          startTime: base.startTime,
+          duration: base.duration,
+          velocity: 0.9,
+        });
+      }
+    }
+    return out;
+  }
+
+  if (mode === 6 && sourceNotes.length > 0) {
+    return mutateMidiNotes(sourceNotes, rootPc, intervals, seed);
+  }
+
+  const pool =
+    sourceNotes.length > 0
+      ? Array.from(new Set(sourceNotes.map((n) => n.midi))).sort((a, b) => a - b)
+      : [0, 2, 4, 6].map((d) => scaleMidi(d, 0));
+  const expanded: number[] = [];
+  for (let oct = 0; oct < Math.min(2, octaves); oct++) {
+    for (const m of pool) {
+      expanded.push(Math.max(24, Math.min(96, m + oct * 12)));
+    }
+  }
+  const ordered =
+    pattern === 1
+      ? [...expanded].reverse()
+      : pattern === 2 && expanded.length > 2
+        ? [...expanded, ...expanded.slice(1, -1).reverse()]
+        : expanded;
+
+  for (let i = 0; i < totalSlots; i++) {
+    const pick =
+      pattern === 3 ? ordered[Math.floor(nextR() * ordered.length)] : ordered[i % ordered.length];
+    out.push({
+      id: `${stampId}-${i}`,
+      pitch: midiToPitch(pick),
+      midi: pick,
+      startTime: Number((viewStartStep + i * divSteps).toFixed(3)),
+      duration: Math.max(0.25, Number((divSteps * gate).toFixed(3))),
+      velocity: i % 4 === 0 ? 0.9 : 0.76,
+    });
+  }
+  return out;
+}
+
 type DragMode =
   | { kind: 'none' }
   | { kind: 'create'; noteId: string; pitchIdx: number; anchorStep: number }
@@ -383,9 +672,14 @@ export const Keys: React.FC<KeysProps> = ({
   const [stepCursor, setStepCursor] = useState<number>(0);
   const [localScaleLock, setLocalScaleLock] = useState<boolean>(true);
   const [patchId, setPatchId] = useState<string>(() => resolveTrackPatchId(pianoTrack));
+  const [sceneBPatchId, setSceneBPatchId] = useState<string>('acid');
   const [synthBank, setSynthBank] = useState<'quick' | 'osc' | 'filt' | 'amp' | 'fenv' | 'fx' | 'mod'>('quick');
   const [chordStamp, setChordStamp] = useState<ChordStampId>('off');
   const [laneMode, setLaneMode] = useState<ExpressionLaneMode>('velocity');
+  const [modParamIdx, setModParamIdx] = useState<number>(0);
+  const [drawAccent, setDrawAccent] = useState<boolean>(false);
+  const [drawGlide, setDrawGlide] = useState<boolean>(false);
+  const [mutateSeq, setMutateSeq] = useState<number>(1);
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(() => new Set());
   const [mpeData, setMpeData] = useState<Record<string, NoteMpeData>>(() =>
     readPersistedMpeMap(pianoTrack, pianoTrack?.midiNotes ?? pianoTrack?.pianoRollNotes ?? EMPTY_NOTES),
@@ -915,14 +1209,25 @@ export const Keys: React.FC<KeysProps> = ({
       ctx.strokeRect(x0 + 0.5, ny + 0.5, Math.max(4, nw - 1), Math.max(3, nh - 1));
 
       // Right-edge resize handle accent
-      ctx.fillStyle = isSel ? pal.ink : color;
+      ctx.fillStyle = isSel ? pal.ink : n.accent ? pal.amber : color;
       ctx.fillRect(x0 + nw - 3, ny + 1, 2.5, Math.max(2, nh - 2));
+
+      // Acid / MPE Accent & Glide markers
+      if (n.accent) {
+        ctx.fillStyle = pal.amber;
+        ctx.fillRect(x0 + 1, ny + 1, 3, Math.max(2, nh - 2));
+      }
+      if (n.glide) {
+        ctx.fillStyle = pal.accent;
+        ctx.fillRect(x0 + 1, ny + nh - 2, Math.max(4, nw - 2), 2);
+      }
 
       if (nw >= 24 && nh >= 10) {
         ctx.font = 'bold 9px "Courier New", monospace';
         ctx.fillStyle = pal.ink;
         ctx.textAlign = 'left';
-        ctx.fillText(n.pitch, x0 + 4, ny + nh * 0.5);
+        const tag = `${n.accent ? '>' : ''}${n.pitch}${n.glide ? '~' : ''}`;
+        ctx.fillText(tag, x0 + (n.accent ? 6 : 4), ny + nh * 0.5);
       }
     });
 
@@ -992,8 +1297,8 @@ export const Keys: React.FC<KeysProps> = ({
       ctx.fillRect(x, 0, 1, h);
     }
 
-    // Center zero line for MPE pitch bend
-    if (laneMode === 'pitch') {
+    // Center zero line for bipolar MPE pitch bend and per-note Event Modulators
+    if (laneMode === 'pitch' || laneMode === 'mod') {
       ctx.fillStyle = colorAlpha(pal.ink, 0.16);
       ctx.fillRect(0, Math.round(h * 0.5), w, 1);
     }
@@ -1006,12 +1311,17 @@ export const Keys: React.FC<KeysProps> = ({
           ? noteColors[idx % noteColors.length]
           : laneMode === 'slide'
             ? pal.accent
-            : pal.secondary;
-      const mpe = mpeData[n.id] ?? { slide: 0.5, pitch: 0 };
+            : laneMode === 'mod'
+              ? pal.amber
+              : pal.secondary;
+      const mpe = mpeData[n.id] ?? { slide: 0.5, pitch: 0, mod: 0 };
 
-      if (laneMode === 'pitch') {
+      if (laneMode === 'pitch' || laneMode === 'mod') {
         const midY = h * 0.5;
-        const norm = Math.max(-1, Math.min(1, mpe.pitch / 12));
+        const norm =
+          laneMode === 'pitch'
+            ? Math.max(-1, Math.min(1, mpe.pitch / 12))
+            : Math.max(-1, Math.min(1, mpe.mod ?? n.mod ?? 0));
         const tipY = midY - norm * (midY - 5);
         ctx.fillStyle = color;
         ctx.fillRect(x - 1, Math.min(midY, tipY), 2.5, Math.max(2, Math.abs(tipY - midY)));
@@ -1198,8 +1508,10 @@ export const Keys: React.FC<KeysProps> = ({
         pitch: midiToPitch(m),
         midi: m,
         startTime: hit.snappedStep,
-        duration: selectedGrid,
-        velocity,
+        duration: drawGlide ? Number((selectedGrid + 0.12).toFixed(2)) : selectedGrid,
+        velocity: drawAccent ? Math.max(0.94, velocity) : velocity,
+        ...(drawAccent ? { accent: true } : {}),
+        ...(drawGlide ? { glide: true } : {}),
       };
     });
 
@@ -1358,15 +1670,36 @@ export const Keys: React.FC<KeysProps> = ({
         pianoTrack.id,
         notes.map((n) => (n.id === targetId ? { ...n, velocity: nextVel } : n)),
       );
+    } else if (laneMode === 'mod') {
+      const prev = mpeData[targetId] ?? { slide: 0.5, pitch: 0, mod: 0 };
+      const modVal = Number((normY * 2 - 1).toFixed(2));
+      const nextMpe: NoteMpeData = { ...prev, mod: modVal };
+      const mergedMpe = { ...mpeData, [targetId]: nextMpe };
+      setMpeData(mergedMpe);
+      const nextNotes = notes.map((n) =>
+        n.id === targetId ? ({ ...n, mod: modVal } as PianoRollNote) : n,
+      );
+      replaceTrackNotes(pianoTrack.id, nextNotes);
+      updateSynthParams({ mpeMap: JSON.stringify(mergedMpe) });
+      const activeModTarget = MOD_PARAM_TARGETS[modParamIdx] ?? MOD_PARAM_TARGETS[0];
+      const activeSynthDev = (pianoTrack.devices ?? []).find((d) => isSynthPluginDevice(d));
+      if (activeSynthDev && typeof dawEngine?.pushWclapNoteMod === 'function') {
+        dawEngine.pushWclapNoteMod(
+          pianoTrack.id,
+          activeSynthDev.id,
+          activeModTarget.id,
+          modVal * activeModTarget.scale,
+          { key: targetNote.midi, channel: 0, noteId: -1 },
+        );
+      }
     } else {
-      const prev = mpeData[targetId] ?? { slide: 0.5, pitch: 0 };
+      const prev = mpeData[targetId] ?? { slide: 0.5, pitch: 0, mod: 0 };
       const nextMpe: NoteMpeData =
         laneMode === 'slide'
           ? { ...prev, slide: Number(normY.toFixed(2)) }
           : { ...prev, pitch: Number(((normY * 2 - 1) * 12).toFixed(1)) };
       const mergedMpe = { ...mpeData, [targetId]: nextMpe };
       setMpeData(mergedMpe);
-      // Persist per-note MPE directly on note objects & synth device params across switches/snapshots
       const nextNotes = notes.map((n) =>
         n.id === targetId
           ? ({ ...n, slide: nextMpe.slide, pitchBend: nextMpe.pitch } as PianoRollNote)
@@ -1629,6 +1962,106 @@ export const Keys: React.FC<KeysProps> = ({
     replaceTrackNotes(target.id, [...existing, ...stamped]);
     toast.success(`Captured ${stamped.length} played notes`);
   }, [bpm, ensurePianoTrack, pushHistory, replaceTrackNotes]);
+
+  const handleBurnMidiFx = useCallback(() => {
+    pushHistory();
+    const target = ensurePianoTrack();
+    const currentNotes = target.midiNotes ?? target.pianoRollNotes ?? [];
+    const midifxDev = (target.devices ?? []).find(
+      (d) => d.kind === 'wclap' && d.pluginId === MIDIFX_PLUGIN_ID && d.enabled && !d.bypassed,
+    );
+    const activeOct = isSingleOctaveView ? singleOctave : baseOctave;
+    const burned = buildMidiFxBurnNotes(
+      currentNotes,
+      midifxDev?.params,
+      viewStartStep,
+      visibleSteps,
+      scaleInfo,
+      activeOct,
+    );
+    if (burned.length === 0) {
+      toast.info('No pattern notes generated to burn');
+      return;
+    }
+    replaceTrackNotes(target.id, burned);
+    if (midifxDev) {
+      updateTrackDevice(target.id, midifxDev.id, { bypassed: true });
+    }
+    toast.success(
+      `Burned ${burned.length} MIDI note${burned.length === 1 ? '' : 's'}${midifxDev ? ' from MidiFX' : ''}`,
+    );
+  }, [
+    pushHistory,
+    ensurePianoTrack,
+    isSingleOctaveView,
+    singleOctave,
+    baseOctave,
+    viewStartStep,
+    visibleSteps,
+    scaleInfo,
+    replaceTrackNotes,
+    updateTrackDevice,
+  ]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPaletteBurn = () => {
+      setIsModalOpen(true);
+      setTimeout(() => {
+        handleBurnMidiFx();
+      }, 60);
+    };
+    window.addEventListener('daw:keys-burn-midifx', onPaletteBurn);
+    return () => window.removeEventListener('daw:keys-burn-midifx', onPaletteBurn);
+  }, [handleBurnMidiFx, setIsModalOpen]);
+
+  const handleToggleNoteFlag = useCallback(
+    (flag: 'accent' | 'glide') => {
+      if (pianoTrack && selectedNoteIds.size > 0) {
+        pushHistory();
+        const selected = notes.filter((n) => selectedNoteIds.has(n.id));
+        const allOn = selected.length > 0 && selected.every((n) => Boolean(n[flag]));
+        const nextVal = !allOn;
+        const nextNotes = notes.map((n) => {
+          if (!selectedNoteIds.has(n.id)) return n;
+          if (flag === 'accent') {
+            return {
+              ...n,
+              accent: nextVal,
+              velocity: nextVal ? Math.max(0.94, n.velocity || 0.85) : Math.min(0.82, n.velocity || 0.82),
+            };
+          }
+          return {
+            ...n,
+            glide: nextVal,
+            duration: nextVal ? Number((n.duration + 0.12).toFixed(2)) : Math.max(0.25, Number((n.duration - 0.12).toFixed(2))),
+          };
+        });
+        replaceTrackNotes(pianoTrack.id, nextNotes);
+        toast.message(`${flag === 'accent' ? 'Accent' : 'Glide'} ${nextVal ? 'On' : 'Off'}`);
+        return;
+      }
+      if (flag === 'accent') setDrawAccent((v) => !v);
+      else setDrawGlide((v) => !v);
+    },
+    [pianoTrack, selectedNoteIds, pushHistory, notes, replaceTrackNotes],
+  );
+
+  const handleSceneMorphChange = useCallback(
+    (morphVal: number) => {
+      const m = Math.max(0, Math.min(1, Number(morphVal.toFixed(2))));
+      const presetA = SYNTH_WAVE_PRESETS[patchId] ?? DEFAULT_SYNTH_PLUGIN_PARAMS;
+      const presetB = SYNTH_WAVE_PRESETS[sceneBPatchId] ?? SYNTH_WAVE_PRESETS.acid ?? DEFAULT_SYNTH_PLUGIN_PARAMS;
+      const blended: Record<string, number> = { '41': m };
+      for (const k of SYNTH_MORPH_KEYS) {
+        const a = presetA[k] ?? DEFAULT_SYNTH_PLUGIN_PARAMS[k] ?? 0;
+        const b = presetB[k] ?? DEFAULT_SYNTH_PLUGIN_PARAMS[k] ?? 0;
+        blended[k] = Number((a + (b - a) * m).toFixed(3));
+      }
+      updateSynthParams(blended);
+    },
+    [patchId, sceneBPatchId, updateSynthParams],
+  );
 
   const handleMidiAiTransform = async (mode: 'reimagine' | 'arrange') => {
     if (aiBusy) return;
@@ -2130,6 +2563,7 @@ export const Keys: React.FC<KeysProps> = ({
           { id: 'velocity', label: 'VEL', desc: 'Edit per-note velocity' },
           { id: 'slide', label: 'SLIDE', desc: 'Edit per-note timbre slide (CC74)' },
           { id: 'pitch', label: 'PITCH', desc: 'Edit per-note pitch bend' },
+          { id: 'mod', label: 'MOD', desc: 'Edit per-note event modulator offset' },
         ] as const).map((m) => (
           <Tooltip key={m.id} title={m.label} description={m.desc}>
             <button
@@ -2142,6 +2576,20 @@ export const Keys: React.FC<KeysProps> = ({
             </button>
           </Tooltip>
         ))}
+        {laneMode === 'mod' && (
+          <select
+            className="wb-mini-select"
+            aria-label="Per-note modulator target"
+            value={modParamIdx}
+            onChange={(e) => setModParamIdx(Number(e.target.value))}
+          >
+            {MOD_PARAM_TARGETS.map((t, i) => (
+              <option key={t.id} value={i}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
       <div className="wb-vel-stage">
         <canvas
@@ -2174,22 +2622,32 @@ export const Keys: React.FC<KeysProps> = ({
       : DEFAULT_SYNTH_PLUGIN_PARAMS[pid];
   const synthEngine =
     typeof synthDevice?.params?.['0'] === 'number'
-      ? Math.max(0, Math.min(4, Math.round(synthDevice.params['0'])))
-      : patchId === 'rhodes'
-        ? 4
-        : patchId === 'supersaw'
-          ? 3
-          : patchId === 'wavetable'
-            ? 2
-            : patchId === 'tzfm'
-              ? 1
-              : 0;
+      ? Math.max(0, Math.min(7, Math.round(synthDevice.params['0'])))
+      : patchId === 'foldfm'
+        ? 7
+        : patchId === 'delta'
+          ? 6
+          : patchId === 'acid'
+            ? 5
+            : patchId === 'rhodes'
+              ? 4
+              : patchId === 'supersaw'
+                ? 3
+                : patchId === 'wavetable'
+                  ? 2
+                  : patchId === 'tzfm'
+                    ? 1
+                    : 0;
   const synthShape = readSynthNum('1');
   const synthOscMix = readSynthNum('2');
   const synthDetune = readSynthNum('3');
   const synthSub = readSynthNum('4');
   const synthNoise = readSynthNum('5');
-  const synthFilterMode = Math.max(0, Math.min(3, Math.round(readSynthNum('6'))));
+  const synthFilterMode = Math.max(0, Math.min(7, Math.round(readSynthNum('6'))));
+  const synthSceneMorph =
+    typeof synthDevice?.params?.['41'] === 'number'
+      ? Math.max(0, Math.min(1, synthDevice.params['41']))
+      : 0;
   const synthCutoff = readSynthNum('7');
   const synthRes = readSynthNum('8');
   const synthEnvDepth = readSynthNum('9');
@@ -2273,6 +2731,74 @@ export const Keys: React.FC<KeysProps> = ({
             <button type="button" className="wb-preset-pill" disabled={notes.length === 0} onClick={() => applyMidiTransform('Strum', (s) => strumNotes(s, 0.18, 'up'))}>STRUM</button>
             <button type="button" className="wb-preset-pill" disabled={notes.length === 0} onClick={() => applyMidiTransform('Arp', (s) => arpeggiateNotes(s, 0.5, 'up'))}>ARP</button>
             <button type="button" className="wb-preset-pill" disabled={notes.length === 0} onClick={() => applyMidiTransform('Invert', (s) => invertChordNotes(s, 1))}>INV</button>
+            <Tooltip title="Half-Time Stretch" description="Compress note timing and lengths to 0.5x">
+              <button type="button" className="wb-preset-pill" disabled={notes.length === 0} onClick={() => applyMidiTransform('Stretch 0.5×', (s) => stretchMidiNotes(s, 0.5))}>½×</button>
+            </Tooltip>
+            <Tooltip title="Double-Time Stretch" description="Expand note timing and lengths to 2x">
+              <button type="button" className="wb-preset-pill" disabled={notes.length === 0} onClick={() => applyMidiTransform('Stretch 2×', (s) => stretchMidiNotes(s, 2))}>2×</button>
+            </Tooltip>
+            <Tooltip title="Custom MIDI Stretch" description="Scale selected or all notes by a custom time multiplier">
+              <select
+                className="wb-mini-select"
+                aria-label="MIDI time stretch"
+                disabled={notes.length === 0}
+                value=""
+                onChange={(e) => {
+                  const f = parseFloat(e.target.value);
+                  if (Number.isFinite(f) && f > 0) {
+                    applyMidiTransform(`Stretch ${f}×`, (s) => stretchMidiNotes(s, f));
+                  }
+                }}
+              >
+                <option value="">STRETCH</option>
+                {STRETCH_FACTORS.map((f) => (
+                  <option key={f} value={String(f)}>
+                    {f}×
+                  </option>
+                ))}
+              </select>
+            </Tooltip>
+            <Tooltip title="Per-Note Accent" description="Toggle acid/velocity accent flag on selected notes (or draw mode)">
+              <button
+                type="button"
+                className={`wb-preset-pill ${drawAccent ? 'active' : ''}`}
+                aria-pressed={drawAccent}
+                onClick={() => handleToggleNoteFlag('accent')}
+              >
+                ACC
+              </button>
+            </Tooltip>
+            <Tooltip title="Per-Note Slide / Glide" description="Toggle legato glide flag on selected notes (or draw mode)">
+              <button
+                type="button"
+                className={`wb-preset-pill ${drawGlide ? 'active' : ''}`}
+                aria-pressed={drawGlide}
+                onClick={() => handleToggleNoteFlag('glide')}
+              >
+                GLIDE
+              </button>
+            </Tooltip>
+            <Tooltip title="Bounded Mutate" description="Scale-locked mutation preserving bar downbeat anchors">
+              <button
+                type="button"
+                className="wb-preset-pill"
+                disabled={notes.length === 0}
+                onClick={() => {
+                  const nextSeed = mutateSeq * 97 + 13;
+                  setMutateSeq((s) => s + 1);
+                  applyMidiTransform('Bounded Mutate', (s) =>
+                    mutateMidiNotes(s, scaleInfo.rootSemi, scaleInfo.intervals, nextSeed),
+                  );
+                }}
+              >
+                MUTATE
+              </button>
+            </Tooltip>
+            <Tooltip title="Burn MidiFX to Notes" description="Commit MidiFX output or generative pattern directly into editable piano roll notes">
+              <button type="button" className="wb-btn-xs is-amber" onClick={handleBurnMidiFx}>
+                BURN
+              </button>
+            </Tooltip>
             <Tooltip title="Capture Recent MIDI" description="Drop the last played MIDI keyboard notes into the piano roll">
               <button type="button" className="wb-btn-xs is-cyan" onClick={handleCaptureRetrospectiveMidi}>
                 CAPTURE MIDI
@@ -2349,18 +2875,20 @@ export const Keys: React.FC<KeysProps> = ({
           <div className="wb-pill-strip">
             {(synthBank === 'quick' || synthBank === 'osc') && (
               <>
-                <Tooltip title="Synth Engine" description="Choose synthesis engine: VA Dual, TZFM, Wavetable, SuperSaw, or Warm Rhodes FM">
+                <Tooltip title="Synth Engine" description="Choose synthesis engine: VA Dual, TZFM, Wavetable, SuperSaw, Warm Tine FM, Acid, Delta, or FoldFM">
                   <select
                     className="wb-mini-select"
                     aria-label="Synth engine"
                     value={synthEngine}
                     onChange={(e) => {
-                      const nextEng = Math.max(0, Math.min(4, Number(e.target.value)));
+                      const nextEng = Math.max(0, Math.min(7, Number(e.target.value)));
                       const matched = SYNTH_ENGINE_MODES.find((m) => m.id === nextEng);
                       updateSynthParams({
+                        ...(matched ? resolveSynthWaveParams(matched.patchId) : {}),
                         '0': nextEng,
                         ...(matched ? { patchId: matched.patchId } : {}),
                       });
+                      if (matched) setPatchId(matched.patchId);
                     }}
                   >
                     {SYNTH_ENGINE_MODES.map((eng) => (
@@ -2370,7 +2898,7 @@ export const Keys: React.FC<KeysProps> = ({
                     ))}
                   </select>
                 </Tooltip>
-                <Tooltip title="Synth Patch" description="Load tuned voice preset across all 5 synth engines">
+                <Tooltip title="Synth Patch (Scene A)" description="Load tuned voice preset across all 8 synth engines">
                   <select
                     className="wb-mini-select"
                     aria-label="Synth patch"
@@ -2389,6 +2917,34 @@ export const Keys: React.FC<KeysProps> = ({
 
             {synthBank === 'quick' && (
               <>
+                <Tooltip title="Scene B Target Patch" description="Choose destination preset for A↔B morph">
+                  <select
+                    className="wb-mini-select"
+                    aria-label="Synth scene B patch"
+                    value={sceneBPatchId}
+                    onChange={(e) => setSceneBPatchId(e.target.value)}
+                  >
+                    {SYNTH_PATCHES.map((sp) => (
+                      <option key={sp.id} value={sp.id}>
+                        B: {sp.label}
+                      </option>
+                    ))}
+                  </select>
+                </Tooltip>
+                <Tooltip title="A↔B Scene Morph" description="Continuously morph between Scene A and Scene B synth timbres">
+                  <label className="wb-inline-select-lbl">
+                    <span>A↔B {Math.round(synthSceneMorph * 100)}%</span>
+                    <input
+                      type="range"
+                      aria-label="Synth scene morph"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={synthSceneMorph}
+                      onChange={(e) => handleSceneMorphChange(Number(e.target.value))}
+                    />
+                  </label>
+                </Tooltip>
                 {synthEngine === 3 ? (
                   <label className="wb-inline-select-lbl">
                     <span>DETUNE {Math.round(synthDetune)}ct</span>
@@ -2582,6 +3138,10 @@ export const Keys: React.FC<KeysProps> = ({
                   <option value={1}>SVF LP</option>
                   <option value={2}>SVF BP</option>
                   <option value={3}>SVF HP</option>
+                  <option value={4}>Diode 18</option>
+                  <option value={5}>Multi 15</option>
+                  <option value={6}>Slew 12</option>
+                  <option value={7}>Vactrol</option>
                 </select>
                 <label className="wb-inline-select-lbl">
                   <span>
