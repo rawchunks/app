@@ -1,32 +1,14 @@
 /**
- * MoQ-over-WebTransport (`@moq/net` MoQ Lite) & Binary WebSocket Live Room Sync (`doc/sync.ts`)
- * - Fetches signed HS256 JWT room tickets from `POST /api/rooms/:songId/ticket`
- * - Prefers native QUIC `WebTransport` via `@moq/net` (`moq-lite-07/06/05`, `congestionControl: 'low-latency'`,
- *   with pinned `serverCertificateHashes` when connecting to the GKE `moq-relay`):
- *     - Publishes per-peer broadcast `peer/<id>` with stream tracks `loro` (CRDT keyframes + deltas) and
- *       `ctrl` (control + presence) plus native QUIC datagram track `opus` (low-latency stereo monitor frames)
- *     - Discovers and subscribes to all remote peer broadcasts announced in the room (`session/<songId>`)
- * - Falls back to binary `WebSocket` (`wsUrl`) on GKE `RoomHub` ONLY when WebTransport/QUIC is unavailable
- * - Enforces `viewer` read-only permissions (no publish origin), clean `kicked`/revoked termination
- *   (`SessionCode.Unauthorized`, zero reconnect loop), strict local-only outbound publishing (zero echo storm),
- *   live peer cursors, and exponential reconnect.
+ * Binary WebSocket Live Room Sync (`doc/sync.ts`)
+ * - Fetches signed HS256 JWT room tickets + leased numeric PeerIDs from `POST /api/rooms/:songId/ticket`
+ * - Connects directly to RoomHub over binary `WebSocket` using `Sec-WebSocket-Protocol`
+ *   (`['room', 'ticket.' + ticket]`) — NEVER placing tickets in URL query strings
+ * - Applies leased PeerID via `doc.setPeerId(BigInt(payload.peerId))` before emitting Loro CRDT updates
+ * - Proactively renews tickets 8 minutes before `expiresAt` with seamless reconnect and zero lost updates
+ * - Enforces `viewer` read-only permissions, clean `kicked`/revoked termination (zero reconnect loop),
+ *   strict local-only outbound publishing (zero echo storm), live peer cursors, and binary Opus monitor frames
  */
 
-import {
-  Clock,
-  Connection,
-  Errors,
-  Origin,
-  Path,
-  SessionCode,
-  StreamCode,
-  Time,
-  type Announce,
-  type Broadcast,
-  type Datagram,
-  type Group,
-  type Track,
-} from '@moq/net';
 import { api } from '../../api/client';
 import {
   base64ToBytes,
@@ -37,7 +19,7 @@ import {
 } from './index';
 
 export type RoomRole = 'owner' | 'editor' | 'viewer';
-export type TransportMode = 'webtransport' | 'websocket' | 'disconnected';
+export type TransportMode = 'websocket' | 'disconnected';
 export type RoomConnectionStatus =
   | 'disconnected'
   | 'connecting'
@@ -77,6 +59,11 @@ export const LORO_CHUNK_HEADER_BYTES = 12;
 export const LORO_CHUNK_DATA_BYTES = MAX_LORO_FRAME_BYTES - LORO_CHUNK_HEADER_BYTES;
 export const MAX_OPUS_DATAGRAM_BYTES = 4096;
 
+/** Proactive ticket renewal lead time before JWT expiry (8 minutes). */
+export const PROACTIVE_TICKET_RENEW_LEAD_MS = 8 * 60_000;
+const MIN_TICKET_RENEW_DELAY_MS = 5_000;
+const DEFAULT_ROOM_SUBPROTOCOL = 'room';
+
 export interface MoqFrame {
   version: number;
   kind: number;
@@ -103,17 +90,15 @@ export interface RoomPresence {
 export interface RoomTicketResponse {
   ticket: string;
   wsUrl?: string;
-  moqUrl?: string;
-  moqCertHash?: string;
-  moqNamespace?: string;
   songId: string;
   userAddress?: string;
   role: RoomRole;
+  peerId?: string | number;
   expiresAt?: number;
+  subprotocol?: string;
   endpoints?: {
     sse?: string;
     ws?: string;
-    moq?: string;
     updates?: string;
     snapshot?: string;
     presence?: string;
@@ -125,23 +110,19 @@ export interface ConnectRoomOptions {
   apiBase?: string;
   authHeaders?: Record<string, string>;
   fetchImpl?: typeof fetch;
-  preferWebTransport?: boolean;
-  webTransportTimeoutMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
 }
 
 export interface DirectConnectOptions {
-  moqUrl?: string;
-  moqCertHash?: string;
-  moqNamespace?: string;
   songId?: string;
   snapshotUrl?: string;
   apiBase?: string;
   authHeaders?: Record<string, string>;
   fetchImpl?: typeof fetch;
-  preferWebTransport?: boolean;
-  webTransportTimeoutMs?: number;
+  expiresAt?: number;
+  peerId?: string | number;
+  subprotocol?: string;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
 }
@@ -151,11 +132,10 @@ export interface RoomConnectionInfo {
   role: RoomRole;
   transport: TransportMode;
   ticket: string;
-  moqUrl?: string;
-  moqCertHash?: string;
-  moqNamespace?: string;
   wsUrl?: string;
+  peerId?: string;
   expiresAt?: number;
+  subprotocol?: string;
 }
 
 export interface RoomStatusEvent {
@@ -165,26 +145,7 @@ export interface RoomStatusEvent {
   reason?: string;
 }
 
-interface MoqPeerSub {
-  path: Path.Valid;
-  peerKey: string;
-  follow: Origin.Following;
-  unwatch: () => void;
-  stopTracks: () => void;
-}
-
-const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
-
-const MOQ_VERSIONS = ['moq-lite-07', 'moq-lite-06', 'moq-lite-05'] as const;
-const MOQ_PEER_PREFIX = 'peer';
-const MOQ_TRACK_LORO = 'loro';
-const MOQ_TRACK_CTRL = 'ctrl';
-const MOQ_TRACK_OPUS = 'opus';
-const MOQ_LORO_MAX_FRAMES_PER_GROUP = 48;
-const MOQ_CTRL_MAX_FRAMES_PER_GROUP = 48;
-const MOQ_LORO_MAX_AGE_SECS = 120;
-const MOQ_CTRL_MAX_AGE_SECS = 15;
 
 const REVOKED_CLOSE_CODES = new Set([1008, 4003, 4401, 4403]);
 const PRESENCE_STALE_MS = 20_000;
@@ -234,7 +195,7 @@ export function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
 }
 
 /**
- * Encodes a 12-byte big-endian MoQ binary frame.
+ * Encodes a 12-byte big-endian binary sync frame.
  */
 export function encodeMoqFrame(
   frame: Omit<MoqFrame, 'version'> & { version?: number },
@@ -252,7 +213,7 @@ export function encodeMoqFrame(
 }
 
 /**
- * Decodes a 12-byte big-endian MoQ binary frame. Returns `null` if invalid.
+ * Decodes a 12-byte big-endian binary sync frame. Returns `null` if invalid.
  */
 export function decodeMoqFrame(raw: Uint8Array): MoqFrame | null {
   if (!(raw instanceof Uint8Array) || raw.byteLength < MOQ_FRAME_HEADER_BYTES) return null;
@@ -424,7 +385,7 @@ export interface DecodedLoroChunk {
 }
 
 /**
- * Splits a Loro payload into 1 standard MoQ frame (when `<= maxFrameBytes`) or multiple
+ * Splits a Loro payload into 1 standard frame (when `<= maxFrameBytes`) or multiple
  * `MOQ_FLAG_CHUNKED` frames (when `> maxFrameBytes`, up to `MAX_LORO_SNAPSHOT_BYTES`),
  * keeping every single frame payload strictly within `MAX_LORO_FRAME_BYTES`.
  */
@@ -616,7 +577,7 @@ export class LoroChunkAssembler {
 }
 
 /**
- * Wraps an encoded MoQ frame with a 4-byte u32 BE length prefix for reliable byte streams.
+ * Wraps an encoded frame with a 4-byte u32 BE length prefix for reliable byte streams.
  */
 export function encodeLengthPrefixedMoqFrame(
   frame: Omit<MoqFrame, 'version'> & { version?: number },
@@ -630,7 +591,7 @@ export function encodeLengthPrefixedMoqFrame(
 }
 
 /**
- * Parses zero or more length-prefixed MoQ frames from an incremental byte stream chunk.
+ * Parses zero or more length-prefixed frames from an incremental byte stream chunk.
  */
 export function decodeLengthPrefixedMoqFrames(
   chunk: Uint8Array,
@@ -653,7 +614,6 @@ export function decodeLengthPrefixedMoqFrames(
     const view = new DataView(combined.buffer, combined.byteOffset + offset, 4);
     const frameLen = view.getUint32(0, false);
     if (frameLen < MOQ_FRAME_HEADER_BYTES || frameLen > MAX_LORO_FRAME_BYTES + MOQ_FRAME_HEADER_BYTES) {
-      // Fallback: treat unframed raw MoQ packet cleanly if single-shot message
       const direct = decodeMoqFrame(combined.subarray(offset));
       if (direct) {
         frames.push(direct);
@@ -690,9 +650,12 @@ function resolveBaseOrigin(apiBase?: string): string {
   return 'https://api.rawchunks.space';
 }
 
-function buildWebSocketUrl(
+/**
+ * Builds the RoomHub WebSocket URL with NO ticket in the query string
+ * (tickets are transmitted strictly via `Sec-WebSocket-Protocol` subprotocols).
+ */
+export function buildWebSocketUrl(
   rawWsUrl: string,
-  ticket: string,
   clientId: string,
   sinceSeq: number,
   apiBase?: string,
@@ -701,90 +664,16 @@ function buildWebSocketUrl(
   const url = new URL(rawWsUrl, baseOrigin);
   if (url.protocol === 'http:') url.protocol = 'ws:';
   else if (url.protocol === 'https:') url.protocol = 'wss:';
-  if (ticket && !url.searchParams.get('ticket')) {
-    url.searchParams.set('ticket', ticket);
-  }
+  url.searchParams.delete('ticket');
   if (clientId) url.searchParams.set('clientId', clientId);
   if (sinceSeq > 0) url.searchParams.set('since', String(sinceSeq));
   return url.toString();
 }
 
-function sanitizeMoqSegment(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return 'peer';
-  let out = '';
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (ch === '/' || ch === '\\' || ch === '*') {
-      out += '-';
-    } else {
-      out += ch;
-    }
-  }
-  return out === '.' || out === '..' ? `p-${out.length}` : out;
-}
-
-function buildMoqSessionUrl(moqUrl: string, moqNamespace: string): URL {
-  const cleanBase = stripTrailingSlashes(moqUrl.trim());
-  const cleanNs = stripLeadingSlashes(moqNamespace.trim());
-  const parsed = new URL(cleanBase);
-  const basePath = stripTrailingSlashes(parsed.pathname);
-  if (cleanNs && basePath !== `/${cleanNs}` && !basePath.endsWith(`/${cleanNs}`)) {
-    parsed.pathname = basePath ? `${basePath}/${cleanNs}` : `/${cleanNs}`;
-  }
-  // Credential is passed via `@moq/net` `tokens` so both `?jwt=` (lite-05/06) and SETUP token (lite-07) carry it.
-  parsed.searchParams.delete('jwt');
-  return parsed;
-}
-
-export function isMoqAuthRevokedError(err: unknown): boolean {
-  if (err instanceof Errors.Session) {
-    if (err.code === SessionCode.Unauthorized || err.code === SessionCode.MalformedAuthToken) {
-      return true;
-    }
-    const msg = (err.message || '').toLowerCase();
-    if (
-      msg.includes('unauthorized') ||
-      msg.includes('revoked') ||
-      msg.includes('refused') ||
-      (err.code === SessionCode.Internal && msg.includes('announce stream failed'))
-    ) {
-      return true;
-    }
-  }
-  if (err instanceof Errors.Stream) {
-    if (err.code === StreamCode.Unauthorized) {
-      return true;
-    }
-    const msg = (err.message || '').toLowerCase();
-    if (msg.includes('unauthorized') || msg.includes('revoked') || msg.includes('refused')) {
-      return true;
-    }
-  }
-  if (err instanceof Error) {
-    const msg = (err.message || '').toLowerCase();
-    if (
-      msg.includes('unauthorized') ||
-      msg.includes('announce stream failed') ||
-      msg.includes('session revoked') ||
-      msg.includes('access revoked')
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isExpectedMoqStreamEnd(err: unknown): boolean {
-  if (err instanceof Errors.Stream) {
-    return (
-      err.code === StreamCode.Cancel ||
-      err.code === StreamCode.SessionClosed ||
-      err.code === StreamCode.GoingAway ||
-      err.code === StreamCode.NotFound
-    );
-  }
-  return err instanceof Errors.Session && err.code === SessionCode.Cancel;
+export function buildRoomSubprotocols(ticket: string, subprotocol = DEFAULT_ROOM_SUBPROTOCOL): string[] {
+  const proto = subprotocol.trim() || DEFAULT_ROOM_SUBPROTOCOL;
+  const cleanTicket = ticket.trim();
+  return cleanTicket ? [proto, `ticket.${cleanTicket}`] : [proto];
 }
 
 function normalizeCursorPresence(raw: Record<string, unknown>, fallbackRole: RoomRole = 'editor'): RoomPresence | null {
@@ -823,25 +712,25 @@ function normalizeCursorPresence(raw: Record<string, unknown>, fallbackRole: Roo
   };
 }
 
+function normalizePeerIdLease(raw: string | number | undefined): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim();
+  if (!s) return undefined;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return undefined;
+  }
+  try {
+    const n = BigInt(s);
+    if (n > 0n) return n.toString();
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export class RoomSync {
   private ws: WebSocket | null = null;
-  private moqSession: Connection.Session | null = null;
-  private moqConnectAbort: AbortController | null = null;
-  private moqPublishOrigin: Origin.Producer | null = null;
-  private moqConsumeOrigin: Origin.Producer | null = null;
-  private moqSelfRoute: Origin.Route | null = null;
-  private moqAnnounced: Announce.Consumer | null = null;
-  private moqPeerSubs = new Map<Path.Valid, MoqPeerSub>();
-  private moqLoroTrack: Track.Producer | null = null;
-  private moqCtrlTrack: Track.Producer | null = null;
-  private moqOpusTrack: Datagram.Producer | null = null;
-  private moqLoroGroup: Group.Producer | null = null;
-  private moqLoroGroupKey = 0n;
-  private moqLoroGroupFrames = 0;
-  private moqCtrlGroup: Group.Producer | null = null;
-  private moqCtrlGroupKey = 0n;
-  private moqCtrlGroupFrames = 0;
-  private moqOpusSeq = 0n;
   private unsubLocal: (() => void) | null = null;
 
   private presence = new Map<string, RoomPresence>();
@@ -859,13 +748,14 @@ export class RoomSync {
   private outboundSeq = 0;
   private outboundTransferId = 0;
   private chunkAssembler = new LoroChunkAssembler();
+  private wsChunkAssembler = new WsLoroChunkAssembler();
   private revoked = false;
   private closedManually = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private renewTimer: ReturnType<typeof setTimeout> | null = null;
+  private renewInFlight = false;
   private connectGen = 0;
-  private wtConnectedAtMs = 0;
-  private wtConsecutiveFailures = 0;
   private lastSnapshotPublishedAtMs = 0;
   private lastPendingSnapshotRequestAtMs = 0;
   private joinSnapshotInFlight = false;
@@ -878,18 +768,16 @@ export class RoomSync {
 
   private lastConnectConfig: {
     wsUrl?: string;
-    moqUrl?: string;
-    moqCertHash?: string;
-    moqNamespace?: string;
     snapshotUrl?: string;
     ticket: string;
     role: RoomRole;
     songId?: string;
+    peerId?: string;
+    expiresAt?: number;
+    subprotocol: string;
     apiBase?: string;
     authHeaders?: Record<string, string>;
     fetchImpl?: typeof fetch;
-    preferWebTransport: boolean;
-    webTransportTimeoutMs: number;
     reconnectBaseMs: number;
     reconnectMaxMs: number;
   } | null = null;
@@ -898,10 +786,6 @@ export class RoomSync {
 
   public getTransportMode(): TransportMode {
     return this.transportMode;
-  }
-
-  public getMoqVersion(): string | null {
-    return this.moqSession?.version ?? null;
   }
 
   public getStatus(): RoomConnectionStatus {
@@ -914,6 +798,10 @@ export class RoomSync {
 
   public getSongId(): string | null {
     return this.songId;
+  }
+
+  public getTicketExpiresAt(): number | undefined {
+    return this.lastConnectConfig?.expiresAt;
   }
 
   public getPresence(): RoomPresence[] {
@@ -1014,6 +902,7 @@ export class RoomSync {
     if (this.revoked) return;
     this.revoked = true;
     this.clearReconnectTimer();
+    this.clearRenewTimer();
     this.teardownTransports();
     this.transportMode = 'disconnected';
     this.setStatus('revoked', reason);
@@ -1033,26 +922,38 @@ export class RoomSync {
     }
   }
 
-  private bindDocSubscription(): void {
-    if (this.unsubLocal) return;
-    // Strictly local deltas ONLY — remote `importLoroBytes` NEVER fires `subscribeLocalUpdates`.
-    this.unsubLocal = this.doc.subscribeLocalUpdates((bytes) => {
-      if (this.role === 'viewer' || this.revoked || bytes.byteLength === 0) return;
-      void this.sendLoroUpdate(bytes);
-    });
+  private clearRenewTimer(): void {
+    if (this.renewTimer !== null) {
+      clearTimeout(this.renewTimer);
+      this.renewTimer = null;
+    }
   }
 
-  /**
-   * Requests a signed room ticket from `POST /api/rooms/:songId/ticket` and connects
-   * using MoQ-over-WebTransport first, seamlessly falling back to binary WebSocket.
-   */
-  public async connectRoom(opts: ConnectRoomOptions): Promise<RoomConnectionInfo> {
-    const cleanSongId = opts.songId.trim();
-    if (!cleanSongId) {
-      throw new Error('Session ID is required to join a live room');
+  private scheduleTicketRenewal(): void {
+    this.clearRenewTimer();
+    const cfg = this.lastConnectConfig;
+    if (!cfg || this.closedManually || this.revoked || !cfg.songId) return;
+    if (typeof cfg.expiresAt !== 'number' || !Number.isFinite(cfg.expiresAt) || cfg.expiresAt <= 0) {
+      return;
     }
+    const renewAt = cfg.expiresAt - PROACTIVE_TICKET_RENEW_LEAD_MS;
+    const delayMs = Math.max(MIN_TICKET_RENEW_DELAY_MS, renewAt - Date.now());
+    this.renewTimer = setTimeout(() => {
+      this.renewTimer = null;
+      void this.renewTicket();
+    }, delayMs);
+    if (typeof (this.renewTimer as unknown as { unref?: () => void }).unref === 'function') {
+      (this.renewTimer as unknown as { unref: () => void }).unref();
+    }
+  }
 
-    const ticketPath = `/api/rooms/${encodeURIComponent(cleanSongId)}/ticket`;
+  private async requestTicketPayload(opts: {
+    songId: string;
+    apiBase?: string;
+    authHeaders?: Record<string, string>;
+    fetchImpl?: typeof fetch;
+  }): Promise<{ status: number; ok: boolean; payload: Partial<RoomTicketResponse> & { error?: string } }> {
+    const ticketPath = `/api/rooms/${encodeURIComponent(opts.songId)}/ticket`;
     let res: Response;
     if (opts.fetchImpl) {
       const target = opts.apiBase
@@ -1060,6 +961,7 @@ export class RoomSync {
         : ticketPath;
       res = await opts.fetchImpl(target, {
         method: 'POST',
+        credentials: 'include',
         headers: {
           ...(opts.authHeaders ?? {}),
         },
@@ -1070,38 +972,116 @@ export class RoomSync {
         ...(opts.authHeaders ? { headers: opts.authHeaders } : {}),
       });
     }
-
     const payload = (await res.json().catch((err) => {
       console.warn('[room-sync] non-JSON room ticket response:', err);
       return {};
-    })) as Partial<RoomTicketResponse> & {
-      error?: string;
-    };
-    if (!res.ok || !payload.ticket) {
+    })) as Partial<RoomTicketResponse> & { error?: string };
+    return { status: res.status, ok: res.ok, payload };
+  }
+
+  private async renewTicket(): Promise<void> {
+    const cfg = this.lastConnectConfig;
+    if (!cfg || !cfg.songId || this.closedManually || this.revoked || this.renewInFlight) return;
+    this.renewInFlight = true;
+    try {
+      const { status, ok, payload } = await this.requestTicketPayload({
+        songId: cfg.songId,
+        apiBase: cfg.apiBase,
+        authHeaders: cfg.authHeaders,
+        fetchImpl: cfg.fetchImpl,
+      });
+      if (this.closedManually || this.revoked) return;
+      if (status === 401 || status === 403) {
+        this.handleRevoked(payload.error || 'Session access revoked');
+        return;
+      }
+      if (!ok || !payload.ticket) {
+        console.warn('[room-sync] proactive ticket renewal failed; retrying before expiry');
+        this.scheduleTicketRenewal();
+        return;
+      }
+      const nextRole: RoomRole =
+        payload.role === 'owner' || payload.role === 'viewer' ? payload.role : cfg.role;
+      const nextPeerId = normalizePeerIdLease(payload.peerId) ?? cfg.peerId;
+      if (nextPeerId) {
+        this.doc.setPeerId(nextPeerId);
+      }
+      this.role = nextRole;
+      cfg.ticket = payload.ticket;
+      cfg.role = nextRole;
+      cfg.peerId = nextPeerId;
+      cfg.expiresAt = typeof payload.expiresAt === 'number' ? payload.expiresAt : cfg.expiresAt;
+      cfg.subprotocol =
+        typeof payload.subprotocol === 'string' && payload.subprotocol.trim()
+          ? payload.subprotocol.trim()
+          : cfg.subprotocol;
+      if (payload.wsUrl || payload.endpoints?.ws) {
+        cfg.wsUrl = payload.wsUrl || payload.endpoints?.ws;
+      }
+      if (payload.endpoints?.snapshot) {
+        cfg.snapshotUrl = payload.endpoints.snapshot;
+      }
+      this.scheduleTicketRenewal();
+
+      // Re-open WebSocket cleanly with the renewed Sec-WebSocket-Protocol ticket
+      this.teardownTransports();
+      await this.establishTransport();
+    } catch (err) {
+      console.warn('[room-sync] ticket renewal error:', err);
+      this.scheduleTicketRenewal();
+    } finally {
+      this.renewInFlight = false;
+    }
+  }
+
+  private bindDocSubscription(): void {
+    if (this.unsubLocal) return;
+    // Strictly local deltas ONLY — remote `importLoroBytes` NEVER fires `subscribeLocalUpdates`.
+    this.unsubLocal = this.doc.subscribeLocalUpdates((bytes) => {
+      if (this.role === 'viewer' || this.revoked || bytes.byteLength === 0) return;
+      void this.sendLoroUpdate(bytes);
+    });
+  }
+
+  /**
+   * Requests a signed room ticket + leased PeerID from `POST /api/rooms/:songId/ticket`
+   * and connects directly to RoomHub over binary WebSocket via `Sec-WebSocket-Protocol`.
+   */
+  public async connectRoom(opts: ConnectRoomOptions): Promise<RoomConnectionInfo> {
+    const cleanSongId = opts.songId.trim();
+    if (!cleanSongId) {
+      throw new Error('Session ID is required to join a live room');
+    }
+
+    const { ok, payload } = await this.requestTicketPayload({
+      songId: cleanSongId,
+      apiBase: opts.apiBase,
+      authHeaders: opts.authHeaders,
+      fetchImpl: opts.fetchImpl,
+    });
+    if (!ok || !payload.ticket) {
       throw new Error(payload.error || 'Could not join live session');
     }
 
     const role: RoomRole =
       payload.role === 'owner' || payload.role === 'viewer' ? payload.role : 'editor';
-    const wsUrl = payload.wsUrl || payload.endpoints?.ws || `/api/rooms/${encodeURIComponent(cleanSongId)}/ws`;
-    const moqUrl = payload.moqUrl;
-    const moqCertHash =
-      typeof payload.moqCertHash === 'string' && payload.moqCertHash.trim()
-        ? payload.moqCertHash.trim()
-        : undefined;
-    const moqNamespace = payload.moqNamespace || `session/${cleanSongId}`;
+    const wsUrl =
+      payload.wsUrl || payload.endpoints?.ws || `/api/rooms/${encodeURIComponent(cleanSongId)}/ws`;
+    const leasedPeerId = normalizePeerIdLease(payload.peerId);
+    const subprotocol =
+      typeof payload.subprotocol === 'string' && payload.subprotocol.trim()
+        ? payload.subprotocol.trim()
+        : DEFAULT_ROOM_SUBPROTOCOL;
 
     await this.connect(wsUrl, payload.ticket, role, {
-      moqUrl,
-      moqCertHash,
-      moqNamespace,
       songId: cleanSongId,
       snapshotUrl: payload.endpoints?.snapshot,
       apiBase: opts.apiBase,
       authHeaders: opts.authHeaders,
       fetchImpl: opts.fetchImpl,
-      preferWebTransport: opts.preferWebTransport ?? true,
-      webTransportTimeoutMs: opts.webTransportTimeoutMs,
+      expiresAt: payload.expiresAt,
+      peerId: leasedPeerId,
+      subprotocol,
       reconnectBaseMs: opts.reconnectBaseMs,
       reconnectMaxMs: opts.reconnectMaxMs,
     });
@@ -1111,17 +1091,16 @@ export class RoomSync {
       role,
       transport: this.transportMode,
       ticket: payload.ticket,
-      moqUrl,
-      moqCertHash,
-      moqNamespace,
       wsUrl,
+      ...(leasedPeerId ? { peerId: leasedPeerId } : {}),
       expiresAt: payload.expiresAt,
+      subprotocol,
     };
   }
 
   /**
-   * Connects directly with a signed room ticket, attempting WebTransport MoQ first (when `moqUrl` is
-   * provided and supported by the runtime) and falling back seamlessly to binary WebSocket.
+   * Connects directly to RoomHub over binary WebSocket with `Sec-WebSocket-Protocol` ticket auth
+   * and proactive 8-minute ticket renewal when `expiresAt` is provided.
    */
   public async connect(
     wsUrl: string,
@@ -1133,8 +1112,6 @@ export class RoomSync {
     this.closedManually = false;
     this.revoked = false;
     this.reconnectAttempt = 0;
-    this.wtConsecutiveFailures = 0;
-    this.wtConnectedAtMs = 0;
     this.lastSeq = 0;
     this.lastSnapshotPublishedAtMs = 0;
     this.lastPendingSnapshotRequestAtMs = 0;
@@ -1147,25 +1124,33 @@ export class RoomSync {
     this.pendingBlobsForRebase = [];
     this.role = role;
     this.songId = opts?.songId ?? null;
+
+    const leasedPeerId = normalizePeerIdLease(opts?.peerId);
+    if (leasedPeerId) {
+      this.doc.setPeerId(leasedPeerId);
+    }
+
     this.lastConnectConfig = {
       wsUrl,
-      moqUrl: opts?.moqUrl,
-      moqCertHash: opts?.moqCertHash,
-      moqNamespace: opts?.moqNamespace,
       snapshotUrl: opts?.snapshotUrl,
       ticket: token,
       role,
       songId: opts?.songId,
+      peerId: leasedPeerId,
+      expiresAt: opts?.expiresAt,
+      subprotocol:
+        typeof opts?.subprotocol === 'string' && opts.subprotocol.trim()
+          ? opts.subprotocol.trim()
+          : DEFAULT_ROOM_SUBPROTOCOL,
       apiBase: opts?.apiBase,
       authHeaders: opts?.authHeaders,
       fetchImpl: opts?.fetchImpl,
-      preferWebTransport: opts?.preferWebTransport ?? true,
-      webTransportTimeoutMs: opts?.webTransportTimeoutMs ?? 4500,
       reconnectBaseMs: opts?.reconnectBaseMs ?? 1000,
       reconnectMaxMs: opts?.reconnectMaxMs ?? 30_000,
     };
 
     this.bindDocSubscription();
+    this.scheduleTicketRenewal();
     await this.establishTransport();
   }
 
@@ -1181,115 +1166,6 @@ export class RoomSync {
       this.transportMode = 'disconnected';
       this.setStatus('error', 'No live transport endpoint available');
     }
-  }
-
-  private encodeLoroPayloadToMoqBuffers(
-    bytes: Uint8Array,
-    isKeyframe: boolean,
-  ): Uint8Array<ArrayBuffer>[] {
-    const startSeq = this.outboundSeq + 1;
-    const transferId = bytes.byteLength > MAX_LORO_FRAME_BYTES ? ++this.outboundTransferId : 0;
-    const frames = encodeChunkedMoqLoroFrames(bytes, {
-      isKeyframe,
-      transferId,
-      startSeq,
-      timestampMs: Date.now() >>> 0,
-    });
-    if (frames.length === 0) return [];
-    this.outboundSeq += frames.length;
-    return frames.map((f) => encodeMoqFrame(f));
-  }
-
-  private writeMoqLoroFrame(bytes: Uint8Array, isKeyframe: boolean): void {
-    const track = this.moqLoroTrack;
-    if (!track) {
-      throw new Error('MoQ Loro track is not active');
-    }
-
-    const encodedFrames = this.encodeLoroPayloadToMoqBuffers(bytes, isKeyframe);
-    if (encodedFrames.length === 0) return;
-
-    const appendBatchToNewGroup = (batch: Uint8Array[]) => {
-      this.moqLoroGroup?.finish();
-      this.moqLoroGroupKey += 1n;
-      this.moqLoroGroup = track.appendGroup({
-        payload: batch[0],
-        timestamp: Time.Timestamp.unscaled(this.moqLoroGroupKey),
-      });
-      for (let i = 1; i < batch.length; i += 1) {
-        this.moqLoroGroup.writeFrame({
-          payload: batch[i],
-          timestamp: Time.Timestamp.unscaled(this.moqLoroGroupKey),
-        });
-      }
-      this.moqLoroGroupFrames = batch.length;
-    };
-
-    if (isKeyframe) {
-      appendBatchToNewGroup(encodedFrames);
-      return;
-    }
-
-    if (
-      this.moqLoroGroup &&
-      this.moqLoroGroupFrames + encodedFrames.length <= MOQ_LORO_MAX_FRAMES_PER_GROUP
-    ) {
-      for (const payload of encodedFrames) {
-        this.moqLoroGroup.writeFrame({
-          payload,
-          timestamp: Time.Timestamp.unscaled(this.moqLoroGroupKey),
-        });
-      }
-      this.moqLoroGroupFrames += encodedFrames.length;
-      return;
-    }
-
-    // Open a fresh group; when rotating a full group, lead with a compacted keyframe snapshot so late joiners converge immediately
-    const rotatingFullGroup = this.moqLoroGroup !== null;
-    this.moqLoroGroup?.finish();
-    this.moqLoroGroup = null;
-
-    if (rotatingFullGroup && this.doc.hasOps()) {
-      const snap = this.doc.exportLoroSnapshot();
-      if (snap.byteLength > 0 && snap.byteLength <= MAX_LORO_SNAPSHOT_BYTES) {
-        const snapFrames = this.encodeLoroPayloadToMoqBuffers(snap, true);
-        if (snapFrames.length > 0) {
-          appendBatchToNewGroup([...snapFrames, ...encodedFrames]);
-          return;
-        }
-      }
-    }
-
-    appendBatchToNewGroup(encodedFrames);
-  }
-
-  private writeMoqCtrlFrame(payload: Record<string, unknown>): void {
-    const track = this.moqCtrlTrack;
-    if (!track) {
-      throw new Error('MoQ control track is not active');
-    }
-    const encoded = encodeMoqFrame({
-      kind: MOQ_FRAME_CONTROL,
-      flags: MOQ_FLAG_RELIABLE,
-      seq: ++this.outboundSeq,
-      timestampMs: Date.now() >>> 0,
-      payload: textEncoder.encode(JSON.stringify(payload)),
-    });
-    if (this.moqCtrlGroup && this.moqCtrlGroupFrames < MOQ_CTRL_MAX_FRAMES_PER_GROUP) {
-      this.moqCtrlGroup.writeFrame({
-        payload: encoded,
-        timestamp: Time.Timestamp.unscaled(this.moqCtrlGroupKey),
-      });
-      this.moqCtrlGroupFrames += 1;
-      return;
-    }
-    this.moqCtrlGroup?.finish();
-    this.moqCtrlGroupKey += 1n;
-    this.moqCtrlGroup = track.appendGroup({
-      payload: encoded,
-      timestamp: Time.Timestamp.unscaled(this.moqCtrlGroupKey),
-    });
-    this.moqCtrlGroupFrames = 1;
   }
 
   private resolveSnapshotUrl(cfg: NonNullable<RoomSync['lastConnectConfig']>): string | null {
@@ -1330,7 +1206,7 @@ export class RoomSync {
     return null;
   }
 
-  private async bootstrapViewerSnapshot(gen: number, reason: string): Promise<boolean> {
+  public async bootstrapViewerSnapshot(gen = this.connectGen, reason = 'viewer-join'): Promise<boolean> {
     const cfg = this.lastConnectConfig;
     if (!cfg || this.revoked || this.closedManually || gen !== this.connectGen) return false;
     if (this.viewerSnapshotInFlight) return false;
@@ -1344,13 +1220,18 @@ export class RoomSync {
     try {
       const headers: Record<string, string> = {
         ...(cfg.authHeaders ?? {}),
-        ...(cfg.ticket ? { 'x-room-ticket': cfg.ticket } : {}),
+        ...(cfg.ticket
+          ? {
+              authorization: `Bearer ${cfg.ticket}`,
+              'x-room-ticket': cfg.ticket,
+            }
+          : {}),
       };
       let res: Response;
       if (cfg.fetchImpl) {
-        res = await cfg.fetchImpl(target, { method: 'GET', headers });
+        res = await cfg.fetchImpl(target, { method: 'GET', credentials: 'include', headers });
       } else if (isHttpUrlString(target)) {
-        res = await fetch(target, { method: 'GET', headers });
+        res = await fetch(target, { method: 'GET', credentials: 'include', headers });
       } else {
         res = await api.fetch(target, { method: 'GET', headers });
       }
@@ -1409,16 +1290,6 @@ export class RoomSync {
     }
     this.lastPendingSnapshotRequestAtMs = now;
     console.warn(`[room-sync] missing causal history (${reason}); requesting full snapshot`);
-    if (this.transportMode === 'webtransport') {
-      if (!this.moqCtrlTrack) {
-        void this.bootstrapViewerSnapshot(this.connectGen, reason);
-        return;
-      }
-      void this.sendControl({ type: 'get_snapshot', peer: this.doc.peer }).catch((err) => {
-        console.warn('[room-sync] failed to send WebTransport snapshot request:', err);
-      });
-      return;
-    }
     this.sendWsJson({ type: 'get_snapshot', peer: this.doc.peer });
   }
 
@@ -1480,7 +1351,7 @@ export class RoomSync {
     }
   }
 
-  private handleMoqFrame(frame: MoqFrame): void {
+  private handleFramedPacket(frame: MoqFrame): void {
     if (frame.seq > this.lastSeq) {
       this.lastSeq = frame.seq;
     }
@@ -1528,8 +1399,9 @@ export class RoomSync {
       return Promise.resolve();
     }
 
-    const wsTarget = buildWebSocketUrl(cfg.wsUrl, cfg.ticket, this.doc.peer, this.lastSeq, cfg.apiBase);
-    const socket = new WebSocket(wsTarget);
+    const wsTarget = buildWebSocketUrl(cfg.wsUrl, this.doc.peer, this.lastSeq, cfg.apiBase);
+    const protocols = buildRoomSubprotocols(cfg.ticket, cfg.subprotocol);
+    const socket = new WebSocket(wsTarget, protocols);
     socket.binaryType = 'arraybuffer';
     this.ws = socket;
 
@@ -1613,12 +1485,12 @@ export class RoomSync {
   private handleWsBinary(bytes: Uint8Array): void {
     if (bytes.byteLength < 2) return;
     const prefix = bytes[0];
-    // 1. Typed WS Opus audio frame (`0x02` + MoQ Opus frame OR raw Opus payload) — NEVER fed into LoroDoc!
+    // 1. Typed WS Opus audio frame (`0x02` + framed Opus OR raw Opus payload) — NEVER fed into LoroDoc!
     if (prefix === WS_FRAME_OPUS) {
       const inner = bytes.subarray(1);
-      const decodedMoq = decodeMoqFrame(inner);
-      if (decodedMoq && decodedMoq.kind === MOQ_FRAME_OPUS) {
-        this.handleMoqFrame(decodedMoq);
+      const decoded = decodeMoqFrame(inner);
+      if (decoded && decoded.kind === MOQ_FRAME_OPUS) {
+        this.handleFramedPacket(decoded);
         return;
       }
       const synthetic: MoqFrame = {
@@ -1629,7 +1501,7 @@ export class RoomSync {
         timestampMs: Date.now() >>> 0,
         payload: inner.slice(),
       };
-      this.handleMoqFrame(synthetic);
+      this.handleFramedPacket(synthetic);
       return;
     }
     // 2. Typed WS Loro CRDT update frame (`0x01` + Loro binary update)
@@ -1637,10 +1509,18 @@ export class RoomSync {
       this.importRemoteBytes(bytes.subarray(1), false);
       return;
     }
-    // 3. Direct MoQ 12-byte framed packet (control / Loro / Opus)
-    const maybeMoq = decodeMoqFrame(bytes);
-    if (maybeMoq) {
-      this.handleMoqFrame(maybeMoq);
+    // 2b. Chunked WS Loro CRDT transfer (`0x03` + header + raw Loro slice)
+    if (prefix === WS_FRAME_LORO_CHUNK) {
+      const assembled = this.wsChunkAssembler.push(bytes);
+      if (assembled && isLoroMagicAt(assembled, 0)) {
+        this.importRemoteBytes(assembled, false);
+      }
+      return;
+    }
+    // 3. Direct 12-byte framed packet (control / Opus)
+    const maybeFramed = decodeMoqFrame(bytes);
+    if (maybeFramed) {
+      this.handleFramedPacket(maybeFramed);
       return;
     }
     // 4. Raw unprefixed Loro update (only when carrying authentic `"loro"` magic header)
@@ -1653,7 +1533,6 @@ export class RoomSync {
     if (!msg || typeof msg !== 'object') return;
     const type = String(msg.type ?? '');
 
-    // Server-authoritative revocation & error events must NEVER be forged by another peer over MoQ
     if (type === 'kicked') {
       if (source !== 'server') return;
       this.handleRevoked(
@@ -1708,6 +1587,12 @@ export class RoomSync {
       }
       if (msg.role === 'owner' || msg.role === 'editor' || msg.role === 'viewer') {
         this.role = msg.role;
+      }
+      const helloPeerId = normalizePeerIdLease(
+        typeof msg.peerId === 'string' || typeof msg.peerId === 'number' ? msg.peerId : undefined,
+      );
+      if (helloPeerId) {
+        this.doc.setPeerId(helloPeerId);
       }
       if (Array.isArray(msg.presence)) {
         for (const item of msg.presence) {
@@ -1806,34 +1691,26 @@ export class RoomSync {
   }
 
   /**
-   * Publishes raw Loro binary update/snapshot bytes over the active transport.
+   * Publishes raw Loro binary update/snapshot bytes over binary WebSocket.
+   * Payloads `<= 1_500_000` bytes use single-frame `WS_FRAME_LORO = 0x01`; larger payloads
+   * (`<= 16 MiB`) split cleanly into `<= 1 MiB` `WS_FRAME_LORO_CHUNK = 0x03` chunks.
    * Blocked automatically when `role === 'viewer'` or revoked.
    */
-  public async sendLoroUpdate(bytes: Uint8Array, isKeyframe = false): Promise<boolean> {
+  public async sendLoroUpdate(bytes: Uint8Array, _isKeyframe = false): Promise<boolean> {
     if (this.role === 'viewer' || this.revoked || bytes.byteLength === 0) return false;
-    if (bytes.byteLength > MAX_LORO_SNAPSHOT_BYTES) return false;
-
-    if (this.transportMode === 'webtransport' && this.moqLoroTrack) {
-      try {
-        this.writeMoqLoroFrame(bytes, isKeyframe);
-        return true;
-      } catch (err) {
-        console.warn('[room-sync] MoQ Loro write failed; queueing update:', err);
-        this.pendingUpdates.push(new Uint8Array(bytes));
-        return false;
-      }
-    }
+    if (bytes.byteLength > WS_LORO_MAX_REASSEMBLED_BYTES) return false;
 
     if (this.transportMode === 'websocket' && this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        if (bytes.byteLength <= MAX_LORO_FRAME_BYTES) {
+        if (bytes.byteLength <= WS_LORO_SINGLE_FRAME_LIMIT_BYTES) {
           const framed = new Uint8Array(1 + bytes.byteLength);
           framed[0] = WS_FRAME_LORO;
           framed.set(bytes, 1);
           this.ws.send(framed);
           return true;
         }
-        const chunkedFrames = this.encodeLoroPayloadToMoqBuffers(bytes, isKeyframe);
+        const transferId = ++this.outboundTransferId >>> 0;
+        const chunkedFrames = encodeWsLoroChunkFrames(bytes, transferId);
         if (chunkedFrames.length === 0) return false;
         for (const frameBuf of chunkedFrames) {
           this.ws.send(frameBuf);
@@ -1851,7 +1728,7 @@ export class RoomSync {
   }
 
   /**
-   * Sends a low-latency unreliable Opus audio frame over WebTransport MoQ datagrams (`MOQ_FRAME_OPUS`).
+   * Sends a low-latency Opus audio frame over binary WebSocket (`WS_FRAME_OPUS`).
    * Blocked automatically for `viewer` role or oversized frames (`> 4096` bytes).
    */
   public async sendOpusDatagram(payload: Uint8Array, timestampMs = Date.now() >>> 0): Promise<boolean> {
@@ -1865,19 +1742,6 @@ export class RoomSync {
       timestampMs,
       payload,
     });
-
-    if (this.transportMode === 'webtransport' && this.moqOpusTrack) {
-      try {
-        this.moqOpusTrack.write({
-          timestamp: Time.Timestamp.unscaled(++this.moqOpusSeq),
-          payload: frame,
-        });
-        return true;
-      } catch (err) {
-        console.warn('[room-sync] MoQ Opus datagram write failed:', err);
-        return false;
-      }
-    }
 
     if (this.transportMode === 'websocket' && this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
@@ -1893,21 +1757,6 @@ export class RoomSync {
     }
 
     return false;
-  }
-
-  private async sendControl(payload: Record<string, unknown>): Promise<boolean> {
-    if (this.revoked) return false;
-    if (this.transportMode === 'webtransport') {
-      if (!this.moqCtrlTrack) return false;
-      try {
-        this.writeMoqCtrlFrame(payload);
-        return true;
-      } catch (err) {
-        console.warn('[room-sync] MoQ control write failed:', err);
-        return false;
-      }
-    }
-    return this.sendWsJson(payload);
   }
 
   private sendWsJson(payload: Record<string, unknown>): boolean {
@@ -1927,8 +1776,6 @@ export class RoomSync {
     for (let i = 0; i < queued.length; i++) {
       const ok = await this.sendLoroUpdate(queued[i]);
       if (!ok) {
-        // sendLoroUpdate re-queued queued[i] at the tail; move queued[i] + remaining unsent items
-        // back to the head in strict FIFO order without losing or duplicating any update!
         const reQueuedIdx = this.pendingUpdates.length - 1;
         if (reQueuedIdx >= 0) {
           this.pendingUpdates.pop();
@@ -1964,21 +1811,6 @@ export class RoomSync {
       updatedAt: Date.now(),
     };
 
-    if (this.transportMode === 'webtransport') {
-      void this.sendControl({
-        type: 'presence',
-        peer: this.doc.peer,
-        displayName: info.label,
-        trackId: info.selectedTrackId,
-        cursorSec: info.playheadSec,
-        playing: info.playing,
-        bpm: info.bpm,
-        selection: info.selection ?? null,
-        presence: info,
-      });
-      return;
-    }
-
     this.sendWsJson({
       type: 'presence',
       clientId: this.doc.peer,
@@ -2003,7 +1835,7 @@ export class RoomSync {
       this.transportMode === 'websocket' &&
       this.ws &&
       this.ws.readyState === WebSocket.OPEN &&
-      snap.byteLength <= MAX_LORO_FRAME_BYTES
+      snap.byteLength <= WS_LORO_SINGLE_FRAME_LIMIT_BYTES
     ) {
       sent = this.sendWsJson({
         type: 'loro_update',
@@ -2042,100 +1874,6 @@ export class RoomSync {
   }
 
   private teardownTransports(): void {
-    if (this.moqConnectAbort) {
-      try {
-        this.moqConnectAbort.abort();
-      } catch (err) {
-        console.warn('[room-sync] failed to abort MoQ connect:', err);
-      }
-      this.moqConnectAbort = null;
-    }
-    if (this.moqAnnounced) {
-      try {
-        this.moqAnnounced.close();
-      } catch (err) {
-        console.warn('[room-sync] failed to close MoQ announce stream:', err);
-      }
-      this.moqAnnounced = null;
-    }
-    for (const path of Array.from(this.moqPeerSubs.keys())) {
-      this.detachMoqPeer(path);
-    }
-    if (this.moqLoroGroup) {
-      try {
-        this.moqLoroGroup.finish();
-      } catch (err) {
-        console.warn('[room-sync] failed to finish MoQ Loro group:', err);
-      }
-      this.moqLoroGroup = null;
-    }
-    if (this.moqCtrlGroup) {
-      try {
-        this.moqCtrlGroup.finish();
-      } catch (err) {
-        console.warn('[room-sync] failed to finish MoQ control group:', err);
-      }
-      this.moqCtrlGroup = null;
-    }
-    if (this.moqLoroTrack) {
-      try {
-        this.moqLoroTrack.finish();
-        this.moqLoroTrack.close();
-      } catch (err) {
-        console.warn('[room-sync] failed to close MoQ Loro track:', err);
-      }
-      this.moqLoroTrack = null;
-    }
-    if (this.moqCtrlTrack) {
-      try {
-        this.moqCtrlTrack.finish();
-        this.moqCtrlTrack.close();
-      } catch (err) {
-        console.warn('[room-sync] failed to close MoQ control track:', err);
-      }
-      this.moqCtrlTrack = null;
-    }
-    if (this.moqOpusTrack) {
-      try {
-        this.moqOpusTrack.finish();
-        this.moqOpusTrack.close();
-      } catch (err) {
-        console.warn('[room-sync] failed to close MoQ Opus track:', err);
-      }
-      this.moqOpusTrack = null;
-    }
-    if (this.moqSelfRoute) {
-      try {
-        this.moqSelfRoute.close();
-      } catch (err) {
-        console.warn('[room-sync] failed to close MoQ self route:', err);
-      }
-      this.moqSelfRoute = null;
-    }
-    if (this.moqPublishOrigin) {
-      try {
-        this.moqPublishOrigin.close();
-      } catch (err) {
-        console.warn('[room-sync] failed to close MoQ publish origin:', err);
-      }
-      this.moqPublishOrigin = null;
-    }
-    if (this.moqConsumeOrigin) {
-      try {
-        this.moqConsumeOrigin.close();
-      } catch (err) {
-        console.warn('[room-sync] failed to close MoQ consume origin:', err);
-      }
-      this.moqConsumeOrigin = null;
-    }
-    if (this.moqSession) {
-      try {
-        this.moqSession.abort();
-      } catch (err) {
-        console.warn('[room-sync] failed to abort MoQ session:', err);
-      }
-      this.moqSession = null;
-    }
     if (this.ws) {
       try {
         this.ws.onopen = null;
@@ -2149,12 +1887,14 @@ export class RoomSync {
       this.ws = null;
     }
     this.chunkAssembler.clear();
+    this.wsChunkAssembler.clear();
   }
 
   public disconnect(): void {
     this.closedManually = true;
     this.connectGen += 1;
     this.clearReconnectTimer();
+    this.clearRenewTimer();
     this.unsubLocal?.();
     this.unsubLocal = null;
     this.teardownTransports();
@@ -2186,8 +1926,6 @@ export interface LiveOpusBusOptions {
 /**
  * Real WebCodecs `AudioEncoder` / `AudioDecoder` low-latency Opus live audio bus
  * over `RoomSync` (`sendOpusDatagram` / `onOpusFrame`).
- * Encodes stereo 48 kHz 20 ms Opus frames and decodes incoming peer frames into an
- * `AudioContext` jitter-buffered monitor stream (zero mocks, zero fallback).
  */
 export class LiveOpusBus {
   private encoder: AudioEncoder | null = null;
