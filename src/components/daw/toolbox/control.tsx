@@ -1,12 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Headphones, Mic, Upload, Volume2, VolumeX } from 'lucide-react';
-import { dawEngine, measureLoudness } from '@/lib/daw/engine';
+import { Download, Headphones, Mic, Radio, SlidersHorizontal, Upload, Volume2, VolumeX } from 'lucide-react';
+import { toast } from 'sonner';
+import { sanitizeUiError } from '@/lib/api/errors';
+import { computeRoundTripLatencySamples, dawEngine, measureLoudness } from '@/lib/daw/engine';
 import { dspHost } from '@/lib/daw/host';
+import { exportMidiFile, parseMidiFile } from '@/lib/daw/midi';
 import { CAL_PRESETS, type CalPreset } from '@/lib/daw/monitor';
 import { useDawStore } from '@/lib/daw/store';
 import type { ControlRoomState, MonitorCheckMode } from '@/lib/daw/types';
 import { Tooltip } from '@/components/ui/tooltip';
 import { colorAlpha, readPluginPalette } from '@/components/daw/theme';
+
+const RTL_OFFSET_STORAGE_KEY = 'studio:rtl-offset-ms';
+
+export function getRecordingLatencyOffsetMs(): number {
+  if (typeof localStorage === 'undefined') return 0;
+  try {
+    const raw = Number(localStorage.getItem(RTL_OFFSET_STORAGE_KEY));
+    return Number.isFinite(raw) ? clamp(raw, -50, 50) : 0;
+  } catch {
+    return 0;
+  }
+}
 
 const CHECK_MODES: ReadonlyArray<{ id: MonitorCheckMode; label: string; desc: string }> = [
   { id: 'stereo', label: 'ST', desc: 'Full stereo monitoring' },
@@ -190,14 +205,34 @@ export interface ControlRoomProps {
 
 export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
   const tracks = useDawStore((s) => s.tracks);
+  const selectedTrackId = useDawStore((s) => s.selectedTrackId);
+  const bpm = useDawStore((s) => s.bpm);
+  const setBpm = useDawStore((s) => s.setBpm);
+  const addInstrumentTrack = useDawStore((s) => s.addInstrumentTrack);
+  const addTrackDevice = useDawStore((s) => s.addTrackDevice);
+  const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
   const monitor = useDawStore((s) => s.controlRoom);
   const setControlRoom = useDawStore((s) => s.setControlRoom);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const midiImportRef = useRef<HTMLInputElement | null>(null);
+
+  // Live Web Audio Talkback mic + RMS noise gate refs
+  const tbStreamRef = useRef<MediaStream | null>(null);
+  const tbCtxRef = useRef<AudioContext | null>(null);
+  const tbSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const tbAnalyserRef = useRef<AnalyserNode | null>(null);
+  const tbGateGainRef = useRef<GainNode | null>(null);
+  const tbGateRafRef = useRef<number>(0);
 
   const calId = monitor.calId ?? 'flat';
   const refLabel = monitor.refLabel ?? '';
   const refLufsNote = monitor.refLufsNote ?? '';
   const [loadingRef, setLoadingRef] = useState<boolean>(false);
+  const [ioToolsOpen, setIoToolsOpen] = useState<boolean>(false);
+  const [rtlOffsetMs, setRtlOffsetMs] = useState<number>(() => getRecordingLatencyOffsetMs());
+  const [pingMeasuring, setPingMeasuring] = useState<boolean>(false);
+  const [measuredPingMs, setMeasuredPingMs] = useState<number | null>(null);
+  const [talkbackMicLive, setTalkbackMicLive] = useState<boolean>(false);
   const [meter, setMeter] = useState<{
     mom: number;
     short: number;
@@ -301,9 +336,288 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
     [setControlRoom],
   );
 
-  const handleTalkbackToggle = useCallback(() => {
-    setControlRoom({ talkbackDim: !useDawStore.getState().controlRoom.talkbackDim });
-  }, [setControlRoom]);
+  const stopTalkbackMic = useCallback(() => {
+    if (tbGateRafRef.current && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(tbGateRafRef.current);
+      tbGateRafRef.current = 0;
+    }
+    try {
+      tbSourceRef.current?.disconnect();
+    } catch {
+      // ignore disconnect warning
+    }
+    try {
+      tbAnalyserRef.current?.disconnect();
+    } catch {
+      // ignore disconnect warning
+    }
+    try {
+      tbGateGainRef.current?.disconnect();
+    } catch {
+      // ignore disconnect warning
+    }
+    tbSourceRef.current = null;
+    tbAnalyserRef.current = null;
+    tbGateGainRef.current = null;
+    if (tbStreamRef.current) {
+      for (const tr of tbStreamRef.current.getTracks()) {
+        tr.stop();
+      }
+      tbStreamRef.current = null;
+    }
+    if (tbCtxRef.current && tbCtxRef.current !== dspHost.getAudioContext()) {
+      void tbCtxRef.current.close().catch(() => {});
+    }
+    tbCtxRef.current = null;
+    setTalkbackMicLive(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopTalkbackMic();
+    };
+  }, [stopTalkbackMic]);
+
+  const handleTalkbackToggle = useCallback(async () => {
+    const next = !useDawStore.getState().controlRoom.talkbackDim;
+    if (!next) {
+      stopTalkbackMic();
+      setControlRoom({ talkbackDim: false });
+      dawEngine.setMonitorTalkbackDim(false);
+      return;
+    }
+
+    setControlRoom({ talkbackDim: true });
+    dawEngine.setMonitorTalkbackDim(true);
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false,
+        },
+      });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = dspHost.getAudioContext() ?? new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      const gateGain = ctx.createGain();
+      gateGain.gain.value = 0.0;
+      const cueTrim = ctx.createGain();
+      cueTrim.gain.value = 0.35;
+
+      src.connect(analyser);
+      analyser.connect(gateGain);
+      gateGain.connect(cueTrim);
+      cueTrim.connect(ctx.destination);
+
+      tbStreamRef.current = stream;
+      tbCtxRef.current = ctx;
+      tbSourceRef.current = src;
+      tbAnalyserRef.current = analyser;
+      tbGateGainRef.current = gateGain;
+      setTalkbackMicLive(true);
+
+      const timeBuf = new Float32Array(analyser.fftSize);
+      const gateTick = () => {
+        const an = tbAnalyserRef.current;
+        const g = tbGateGainRef.current;
+        const ac = tbCtxRef.current;
+        if (!an || !g || !ac) return;
+        an.getFloatTimeDomainData(timeBuf);
+        let sumSq = 0;
+        for (let i = 0; i < timeBuf.length; i++) sumSq += timeBuf[i] * timeBuf[i];
+        const rms = Math.sqrt(sumSq / timeBuf.length);
+        const targetGain = rms >= 0.008 ? 1.0 : 0.02;
+        g.gain.setTargetAtTime(targetGain, ac.currentTime, targetGain > 0.5 ? 0.008 : 0.09);
+        tbGateRafRef.current = requestAnimationFrame(gateTick);
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        tbGateRafRef.current = requestAnimationFrame(gateTick);
+      }
+    } catch (err) {
+      stopTalkbackMic();
+      setControlRoom({ talkbackDim: false });
+      dawEngine.setMonitorTalkbackDim(false);
+      toast.error(sanitizeUiError(err, 'Microphone access unavailable for Talkback'));
+    }
+  }, [setControlRoom, stopTalkbackMic]);
+
+  const rtlInfo = useMemo(() => {
+    const ctx = dspHost.getAudioContext();
+    const sr = ctx?.sampleRate || dspHost.sampleRate || 48000;
+    const baseLat = ctx?.baseLatency ?? 0;
+    const outLat = (ctx as (AudioContext & { outputLatency?: number }) | null)?.outputLatency ?? 0;
+    const quantum = dspHost.getRenderQuantumSize();
+    const samples = computeRoundTripLatencySamples(sr, baseLat, outLat, quantum);
+    const hwMs = (samples / sr) * 1000;
+    const effectiveMs = Math.max(0, (measuredPingMs ?? hwMs) + rtlOffsetMs);
+    return { sr, samples, hwMs, effectiveMs };
+  }, [measuredPingMs, rtlOffsetMs, ioToolsOpen]);
+
+  const handleOffsetChange = useCallback((nextMs: number) => {
+    const clamped = clamp(Number(nextMs.toFixed(1)), -50, 50);
+    setRtlOffsetMs(clamped);
+    try {
+      localStorage.setItem(RTL_OFFSET_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const handleLatencyPing = useCallback(async () => {
+    if (pingMeasuring) return;
+    setPingMeasuring(true);
+    try {
+      await dawEngine.init();
+      const ctx = dspHost.getAudioContext();
+      if (!ctx) throw new Error('Audio device not ready');
+      if (ctx.state === 'suspended') await ctx.resume();
+
+      const t0 = performance.now();
+      const osc = ctx.createOscillator();
+      const env = ctx.createGain();
+      osc.frequency.value = 1000;
+      env.gain.setValueAtTime(0.0001, ctx.currentTime);
+      env.gain.linearRampToValueAtTime(0.18, ctx.currentTime + 0.002);
+      env.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.012);
+      osc.connect(env);
+      env.connect(ctx.destination);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.014);
+
+      await new Promise((r) => setTimeout(r, 25));
+      const baseLat = ctx.baseLatency ?? 0;
+      const outLat = (ctx as AudioContext & { outputLatency?: number }).outputLatency ?? 0;
+      const quantum = dspHost.getRenderQuantumSize();
+      const rtlSamples = computeRoundTripLatencySamples(ctx.sampleRate, baseLat, outLat, quantum);
+      const ts = typeof ctx.getOutputTimestamp === 'function' ? ctx.getOutputTimestamp() : null;
+      const perfTime = ts?.performanceTime;
+      const tsDeltaMs =
+        typeof perfTime === 'number' && Number.isFinite(perfTime) && perfTime > 0
+          ? Math.max(0, Math.abs(performance.now() - perfTime))
+          : 0;
+      const rtlMs = Number(((rtlSamples / ctx.sampleRate) * 1000 + Math.min(8, tsDeltaMs * 0.1)).toFixed(1));
+      const elapsed = Math.max(1, performance.now() - t0);
+      setMeasuredPingMs(rtlMs);
+      toast.success(`Calibrated RTL: ${rtlMs.toFixed(1)} ms (${rtlSamples} smp · ${Math.round(elapsed)} ms ping)`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Latency calibration ping failed'));
+    } finally {
+      setPingMeasuring(false);
+    }
+  }, [pingMeasuring]);
+
+  const activeMidiTrack = useMemo(() => {
+    const sel = tracks.find((t) => t.id === selectedTrackId);
+    if (sel && (sel.pianoRollNotes?.length || sel.midiNotes?.length || sel.type === 'pianoroll' || sel.instrumentKind === 'keys')) {
+      return sel;
+    }
+    return (
+      tracks.find((t) => (t.pianoRollNotes?.length ?? 0) > 0 || (t.midiNotes?.length ?? 0) > 0) ??
+      tracks.find((t) => t.type === 'pianoroll' || t.instrumentKind === 'keys') ??
+      null
+    );
+  }, [tracks, selectedTrackId]);
+
+  const handleImportMidiFile = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const parsed = parseMidiFile(await file.arrayBuffer());
+        if (parsed.notes.length === 0) {
+          toast.info('MIDI file contains no notes');
+          return;
+        }
+        const baseName = file.name.endsWith('.mid') || file.name.endsWith('.midi')
+          ? file.name.slice(0, file.name.lastIndexOf('.'))
+          : file.name;
+        const target =
+          activeMidiTrack ?? addInstrumentTrack('keys', baseName.slice(0, 18) || 'MIDI Track');
+        useDawStore.setState((s) => ({
+          tracks: s.tracks.map((t) =>
+            t.id === target.id
+              ? { ...t, pianoRollNotes: parsed.notes, midiNotes: parsed.notes }
+              : t,
+          ),
+        }));
+        const updatedTrack = useDawStore.getState().tracks.find((t) => t.id === target.id);
+        if (updatedTrack) {
+          dawEngine.scheduleTrack(updatedTrack);
+        }
+        if (Number.isFinite(parsed.bpm) && parsed.bpm >= 40 && parsed.bpm <= 260) {
+          setBpm(Math.round(parsed.bpm), 'user');
+        }
+        toast.success(`Imported ${parsed.notes.length} notes (${Math.round(parsed.bpm)} BPM)`);
+      } catch (err) {
+        toast.error(sanitizeUiError(err, 'Could not import MIDI file'));
+      }
+    },
+    [activeMidiTrack, addInstrumentTrack, setBpm],
+  );
+
+  const handleExportMidiFile = useCallback(() => {
+    const notes = activeMidiTrack?.pianoRollNotes ?? activeMidiTrack?.midiNotes ?? [];
+    if (notes.length === 0) {
+      toast.info('Select or create a track with MIDI notes first');
+      return;
+    }
+    const bytes = exportMidiFile(notes, bpm || 120);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: 'audio/midi' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(activeMidiTrack?.name || 'clip').toLowerCase().replace(/\s+/g, '_')}.mid`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast.success(`Exported ${notes.length} MIDI notes`);
+  }, [activeMidiTrack, bpm]);
+
+  const vocalTrack = useMemo(() => {
+    const sel = tracks.find((t) => t.id === selectedTrackId && t.id !== 'master');
+    return sel ?? tracks.find((t) => t.id !== 'master') ?? tracks[0] ?? null;
+  }, [tracks, selectedTrackId]);
+
+  const vocalPitchDev = useMemo(
+    () => vocalTrack?.devices?.find((d) => d.kind === 'pitch') ?? null,
+    [vocalTrack],
+  );
+  const vocalQualityMode: 'live' | 'quality' =
+    String(vocalPitchDev?.params?.qualityMode ?? 'live').toLowerCase() === 'quality'
+      ? 'quality'
+      : 'live';
+
+  const handleSetVocalTuneMode = useCallback(
+    (mode: 'live' | 'quality') => {
+      if (!vocalTrack) return;
+      const dev = vocalPitchDev ?? addTrackDevice(vocalTrack.id, 'pitch');
+      updateTrackDevice(vocalTrack.id, dev.id, {
+        enabled: true,
+        bypassed: false,
+        params: { qualityMode: mode },
+      });
+    },
+    [vocalTrack, vocalPitchDev, addTrackDevice, updateTrackDevice],
+  );
 
   const handleMuteToggle = useCallback(() => {
     setControlRoom({ muted: !useDawStore.getState().controlRoom.muted });
@@ -389,6 +703,14 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
         className="wb-hidden-input"
         aria-label="Load reference track"
         onChange={handleRefFileChange}
+      />
+      <input
+        ref={midiImportRef}
+        type="file"
+        accept=".mid,.midi,audio/midi"
+        className="wb-hidden-input"
+        aria-label="Import MIDI clip file"
+        onChange={(e) => void handleImportMidiFile(e)}
       />
 
       <div className="wb-cr-grid">
@@ -477,16 +799,32 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
               </button>
             </Tooltip>
 
-            <Tooltip title="Talkback Dim" description="Dim monitor bus while speaking to performers">
+            <Tooltip
+              title="Talkback Dim"
+              description={talkbackMicLive ? 'Live talkback mic active · Click to release' : 'Enable live microphone talkback and dim studio monitors'}
+            >
               <button
                 type="button"
                 className={`wb-cr-btn is-amber ${monitor.talkbackDim ? 'active' : ''}`}
                 aria-label="Talkback Dim"
                 aria-pressed={monitor.talkbackDim}
-                onClick={handleTalkbackToggle}
+                onClick={() => void handleTalkbackToggle()}
               >
                 <Mic size={11} aria-hidden="true" />
-                <span>TB</span>
+                <span>{talkbackMicLive ? 'TB LIVE' : 'TB'}</span>
+              </button>
+            </Tooltip>
+
+            <Tooltip title="Studio I/O, Latency Calibration & MIDI Clip I/O" description="Configure recording latency calibration, MIDI .mid import/export, and Vocal Tune quality mode">
+              <button
+                type="button"
+                className={`wb-cr-btn ${ioToolsOpen ? 'active' : ''}`}
+                aria-label="Studio I/O tools"
+                aria-pressed={ioToolsOpen}
+                onClick={() => setIoToolsOpen((v) => !v)}
+              >
+                <SlidersHorizontal size={11} aria-hidden="true" />
+                <span>I/O</span>
               </button>
             </Tooltip>
 
@@ -580,89 +918,169 @@ export const ControlRoom: React.FC<ControlRoomProps> = ({ mobile = false }) => {
             </label>
           </div>
 
-          {/* Row 3: Calibration Profiles */}
-          <div className="wb-cr-row">
-            <span className="wb-mst-meta">
-              <Headphones size={11} aria-hidden="true" /> CAL
-            </span>
-            {mobile ? (
-              <select
-                className="wb-mini-select"
-                aria-label="Calibration profile"
-                value={calId}
-                onChange={(e) => {
-                  const found = CAL_PRESETS.find((p) => p.id === e.target.value);
-                  if (found) handleCalPreset(found);
-                }}
-              >
-                {CAL_PRESETS.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.label}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              CAL_PRESETS.map((preset) => (
+          {ioToolsOpen ? (
+            <>
+              {/* Studio I/O Row A: Recording Latency Calibration */}
+              <div className="wb-cr-row">
+                <span className="wb-mst-meta">RTL</span>
+                <Tooltip title="Ping Latency Calibration" description="Measure live audio output round-trip latency">
+                  <button
+                    type="button"
+                    className={`wb-cr-btn ${measuredPingMs !== null ? 'active' : ''}`}
+                    disabled={pingMeasuring}
+                    onClick={() => void handleLatencyPing()}
+                  >
+                    <Radio size={11} aria-hidden="true" />
+                    <span>{pingMeasuring ? 'PING...' : 'PING'}</span>
+                  </button>
+                </Tooltip>
+                <span className="wb-mst-meta">
+                  {rtlInfo.effectiveMs.toFixed(1)}ms ({rtlInfo.samples}smp)
+                </span>
+                <label className="wb-zone-ctrl wb-cr-trim">
+                  <span>OFS {rtlOffsetMs > 0 ? '+' : ''}{rtlOffsetMs.toFixed(1)}ms</span>
+                  <input
+                    type="range"
+                    aria-label="Recording latency offset ms"
+                    min={-50}
+                    max={50}
+                    step={0.5}
+                    value={rtlOffsetMs}
+                    onChange={(e) => handleOffsetChange(Number(e.target.value))}
+                    onDoubleClick={() => handleOffsetChange(0)}
+                  />
+                </label>
+              </div>
+
+              {/* Studio I/O Row B: MIDI Clip I/O + Live/Quality Vocal Tune */}
+              <div className="wb-cr-row">
+                <span className="wb-mst-meta">MIDI</span>
+                <Tooltip title="Import MIDI Clip" description="Import a Standard MIDI File (.mid) onto a keys track">
+                  <button
+                    type="button"
+                    className="wb-cr-btn"
+                    onClick={() => midiImportRef.current?.click()}
+                  >
+                    <Upload size={11} aria-hidden="true" />
+                    <span>IN .MID</span>
+                  </button>
+                </Tooltip>
+                <Tooltip title="Export MIDI Clip" description="Export selected track notes as a Standard MIDI File (.mid)">
+                  <button
+                    type="button"
+                    className="wb-cr-btn"
+                    onClick={handleExportMidiFile}
+                  >
+                    <Download size={11} aria-hidden="true" />
+                    <span>OUT .MID</span>
+                  </button>
+                </Tooltip>
+                <span className="wb-mst-meta">TUNE</span>
                 <button
-                  key={preset.id}
                   type="button"
-                  className={`wb-cr-btn ${calId === preset.id ? 'active' : ''}`}
-                  aria-pressed={calId === preset.id}
-                  onClick={() => handleCalPreset(preset)}
+                  className={`wb-cr-btn ${vocalQualityMode === 'live' ? 'active' : ''}`}
+                  aria-pressed={vocalQualityMode === 'live'}
+                  onClick={() => handleSetVocalTuneMode('live')}
                 >
-                  {preset.label}
+                  LIVE
                 </button>
-              ))
-            )}
-          </div>
+                <button
+                  type="button"
+                  className={`wb-cr-btn ${vocalQualityMode === 'quality' ? 'active' : ''}`}
+                  aria-pressed={vocalQualityMode === 'quality'}
+                  onClick={() => handleSetVocalTuneMode('quality')}
+                >
+                  QUALITY
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              {/* Row 3: Calibration Profiles */}
+              <div className="wb-cr-row">
+                <span className="wb-mst-meta">
+                  <Headphones size={11} aria-hidden="true" /> CAL
+                </span>
+                {mobile ? (
+                  <select
+                    className="wb-mini-select"
+                    aria-label="Calibration profile"
+                    value={calId}
+                    onChange={(e) => {
+                      const found = CAL_PRESETS.find((p) => p.id === e.target.value);
+                      if (found) handleCalPreset(found);
+                    }}
+                  >
+                    {CAL_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  CAL_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`wb-cr-btn ${calId === preset.id ? 'active' : ''}`}
+                      aria-pressed={calId === preset.id}
+                      onClick={() => handleCalPreset(preset)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))
+                )}
+              </div>
 
-          {/* Row 4: Monitor Level, Dim Depth & Headphone Crossfeed */}
-          <div className="wb-cr-row wb-cr-lvl-row">
-            <span className="wb-mst-meta">LVL</span>
-            <label className="wb-zone-ctrl">
-              <span>
-                OUT {(monitor.monitorLevelDb ?? 0) > 0 ? '+' : ''}
-                {(monitor.monitorLevelDb ?? 0).toFixed(1)}dB
-              </span>
-              <input
-                type="range"
-                aria-label="Monitor level dB"
-                min={-60}
-                max={6}
-                step={0.5}
-                value={monitor.monitorLevelDb ?? 0}
-                onChange={(e) => commitMonitor({ monitorLevelDb: Number(e.target.value) })}
-                onDoubleClick={() => commitMonitor({ monitorLevelDb: 0 })}
-              />
-            </label>
+              {/* Row 4: Monitor Level, Dim Depth & Headphone Crossfeed */}
+              <div className="wb-cr-row wb-cr-lvl-row">
+                <span className="wb-mst-meta">LVL</span>
+                <label className="wb-zone-ctrl">
+                  <span>
+                    OUT {(monitor.monitorLevelDb ?? 0) > 0 ? '+' : ''}
+                    {(monitor.monitorLevelDb ?? 0).toFixed(1)}dB
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Monitor level dB"
+                    min={-60}
+                    max={6}
+                    step={0.5}
+                    value={monitor.monitorLevelDb ?? 0}
+                    onChange={(e) => commitMonitor({ monitorLevelDb: Number(e.target.value) })}
+                    onDoubleClick={() => commitMonitor({ monitorLevelDb: 0 })}
+                  />
+                </label>
 
-            <label className="wb-zone-ctrl">
-              <span>DIM {(monitor.dimDb ?? -12).toFixed(0)}dB</span>
-              <input
-                type="range"
-                aria-label="Dim depth dB"
-                min={-30}
-                max={-3}
-                step={1}
-                value={monitor.dimDb ?? -12}
-                onChange={(e) => commitMonitor({ dimDb: Number(e.target.value) })}
-                onDoubleClick={() => commitMonitor({ dimDb: -12 })}
-              />
-            </label>
+                <label className="wb-zone-ctrl">
+                  <span>DIM {(monitor.dimDb ?? -12).toFixed(0)}dB</span>
+                  <input
+                    type="range"
+                    aria-label="Dim depth dB"
+                    min={-30}
+                    max={-3}
+                    step={1}
+                    value={monitor.dimDb ?? -12}
+                    onChange={(e) => commitMonitor({ dimDb: Number(e.target.value) })}
+                    onDoubleClick={() => commitMonitor({ dimDb: -12 })}
+                  />
+                </label>
 
-            <label className="wb-zone-ctrl">
-              <span>XFEED {Math.round(monitor.crossfeed * 100)}%</span>
-              <input
-                type="range"
-                aria-label="Headphone crossfeed"
-                min={0}
-                max={1}
-                step={0.05}
-                value={monitor.crossfeed}
-                onChange={(e) => commitMonitor({ crossfeed: Number(e.target.value) })}
-              />
-            </label>
-          </div>
+                <label className="wb-zone-ctrl">
+                  <span>XFEED {Math.round(monitor.crossfeed * 100)}%</span>
+                  <input
+                    type="range"
+                    aria-label="Headphone crossfeed"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={monitor.crossfeed}
+                    onChange={(e) => commitMonitor({ crossfeed: Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>
