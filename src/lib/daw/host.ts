@@ -5,10 +5,14 @@
  * chunked 512KB clip streaming, monotonic `transportSeq` acks, and demand-driven <=60Hz/0Hz telemetry.
  */
 
+import builtinShelf from '@rawchunks/dsp/shelf.json';
 import {
   ORBIT_PLUGIN_ID,
+  SWARM_PLUGIN_ID,
   SYNTH_PLUGIN_ID,
   encodeSynthWave,
+  encodeWarpMode,
+  isInstrumentPlugin,
   isOrbitPluginDevice,
   isSynthPluginDevice,
   resolveSynthWaveParams,
@@ -36,6 +40,7 @@ import {
   type TempoNode,
   type TrackMonitorMode,
   type TrackTelemetry,
+  type WarpMode,
 } from './types';
 import { expandCalBandsForMonitor, MONITOR_CAL_BAND_COUNT } from './monitor';
 import type {
@@ -46,13 +51,17 @@ import type {
 import {
   AUTOMATION_VOLUME_MAX,
   CLIP_CHUNK_SAMPLES,
+  CLIPPER_MODE_MAP,
   COMP_MODE_MAP,
   DELAY_DIV_MAP,
+  DELAY_MODE_MAP,
   DEVICE_KIND_MAP,
   DITHER_SHAPE_MAP,
   DRUM_OUT_BUS_MAP,
   DRUM_VOICE_MAP,
   EQ_CHANNEL_MODE_MAP,
+  EQ_PHASE_MODE_MAP,
+  EQ_SLOPE_MAP,
   ERB_BANDS,
   ERB_BUFFER_LEN,
   ERB_TRACK_STRIDE,
@@ -63,12 +72,14 @@ import {
   GONIO_CORR_OFFSET,
   GONIO_LRA_OFFSET,
   KIT_MODE_MAP,
+  LIMITER_STYLE_MAP,
   MOD_MODE_MAP,
   MOD_SHAPE_MAP,
   MOD_SOURCE_KIND_MAP,
   MONITOR_CHECK_MAP,
   MONITOR_MODE_MAP,
   OS_MODE_MAP,
+  PITCH_QUALITY_MAP,
   PROCESSOR_NAME,
   REVERB_MODE_MAP,
   SAMPLER_MODE_MAP,
@@ -86,6 +97,7 @@ import {
   automationValueToNorm,
   encodeDeviceParams,
   encodeDrumVoice,
+  instantiateEngine,
   resolveDeviceParamId,
   scaleAutomationPoint,
   volumeToAutomationNorm,
@@ -96,13 +108,17 @@ import { WorkletTransport, type TransportMode } from './port';
 export {
   AUTOMATION_VOLUME_MAX,
   CLIP_CHUNK_SAMPLES,
+  CLIPPER_MODE_MAP,
   COMP_MODE_MAP,
   DELAY_DIV_MAP,
+  DELAY_MODE_MAP,
   DEVICE_KIND_MAP,
   DITHER_SHAPE_MAP,
   DRUM_OUT_BUS_MAP,
   DRUM_VOICE_MAP,
   EQ_CHANNEL_MODE_MAP,
+  EQ_PHASE_MODE_MAP,
+  EQ_SLOPE_MAP,
   ERB_BANDS,
   ERB_BUFFER_LEN,
   ERB_TRACK_STRIDE,
@@ -113,12 +129,14 @@ export {
   GONIO_CORR_OFFSET,
   GONIO_LRA_OFFSET,
   KIT_MODE_MAP,
+  LIMITER_STYLE_MAP,
   MOD_MODE_MAP,
   MOD_SHAPE_MAP,
   MOD_SOURCE_KIND_MAP,
   MONITOR_CHECK_MAP,
   MONITOR_MODE_MAP,
   OS_MODE_MAP,
+  PITCH_QUALITY_MAP,
   PROCESSOR_NAME,
   REVERB_MODE_MAP,
   SAMPLER_MODE_MAP,
@@ -147,24 +165,26 @@ export interface ParamRange {
 
 export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string, ParamRange>>>> = {
   eq: {
-    hpfHz: { min: 0, max: 1000 },
-    hpf: { min: 0, max: 1000 },
-    outputDb: { min: -24, max: 24 },
-    outputGainDb: { min: -24, max: 24 },
-    low: { min: -24, max: 24 },
-    mid: { min: -24, max: 24 },
-    high: { min: -24, max: 24 },
+    phaseMode: { min: 0, max: 2 },
+    linearPhase: { min: 0, max: 2 },
+    hpfHz: { min: 0, max: 2000 },
+    hpf: { min: 0, max: 2000 },
+    outputDb: { min: -18, max: 18 },
+    outputGainDb: { min: -18, max: 18 },
+    low: { min: -18, max: 18 },
+    mid: { min: -18, max: 18 },
+    high: { min: -18, max: 18 },
   },
   comp: {
     threshold: { min: -60, max: 0 },
     thresholdDb: { min: -60, max: 0 },
     ratio: { min: 1, max: 20 },
-    attack: { min: 0.0001, max: 0.2 },
-    attackSec: { min: 0.0001, max: 0.2 },
-    attackMs: { min: 0.1, max: 200 },
-    release: { min: 0.01, max: 2.0 },
-    releaseSec: { min: 0.01, max: 2.0 },
-    releaseMs: { min: 10, max: 2000 },
+    attack: { min: 0.0005, max: 0.25 },
+    attackSec: { min: 0.0005, max: 0.25 },
+    attackMs: { min: 0.5, max: 250 },
+    release: { min: 0.01, max: 2.5 },
+    releaseSec: { min: 0.01, max: 2.5 },
+    releaseMs: { min: 10, max: 2500 },
     knee: { min: 0, max: 24 },
     kneeDb: { min: 0, max: 24 },
     makeup: { min: -12, max: 24 },
@@ -173,20 +193,38 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
     sidechainHpf: { min: 20, max: 500 },
     mix: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
+    mode: { min: 0, max: 6 },
     lookaheadMs: { min: 0, max: 20 },
     lookahead: { min: 0, max: 20 },
+    useSidechain: { min: 0, max: 1 },
+    sidechain: { min: 0, max: 1 },
+    xoLowHz: { min: 60, max: 800 },
+    xoHighHz: { min: 1200, max: 10000 },
+    upRatio: { min: 1, max: 20 },
+    upwardRatio: { min: 1, max: 20 },
+    upThreshDb: { min: -60, max: 0 },
+    upThresholdDb: { min: -60, max: 0 },
+    upwardThreshold: { min: -60, max: 0 },
+    hyperDepth: { min: 0, max: 1 },
+    depth: { min: 0, max: 1 },
+    stereoLink: { min: 0, max: 1 },
+    link: { min: 0, max: 1 },
+    msMode: { min: 0, max: 1 },
+    midSide: { min: 0, max: 1 },
+    mbBands: { min: 3, max: 6 },
+    bands: { min: 3, max: 6 },
   },
   limiter: {
-    ceiling: { min: -12, max: 0 },
-    ceilingDb: { min: -12, max: 0 },
-    ceilDb: { min: -12, max: 0 },
-    drive: { min: -6, max: 18 },
-    driveDb: { min: -6, max: 18 },
-    release: { min: 0.01, max: 1.0 },
-    releaseSec: { min: 0.01, max: 1.0 },
-    releaseMs: { min: 10, max: 1000 },
-    lookaheadMs: { min: 0, max: 10 },
-    lookahead: { min: 0, max: 10 },
+    ceiling: { min: -18, max: 0 },
+    ceilingDb: { min: -18, max: 0 },
+    ceilDb: { min: -18, max: 0 },
+    drive: { min: 0, max: 18 },
+    driveDb: { min: 0, max: 18 },
+    release: { min: 0.01, max: 1.5 },
+    releaseSec: { min: 0.01, max: 1.5 },
+    releaseMs: { min: 10, max: 1500 },
+    lookaheadMs: { min: 0.2, max: 10 },
+    lookahead: { min: 0.2, max: 10 },
     targetLufs: { min: -24, max: -5 },
     lufsTarget: { min: -24, max: -5 },
     ditherBits: { min: 0, max: 24 },
@@ -202,50 +240,89 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
     upwardLift: { min: 0, max: 12 },
     deltaListen: { min: 0, max: 1 },
     delta: { min: 0, max: 1 },
+    style: { min: 0, max: 3 },
+    transientLink: { min: 0, max: 1 },
+    releaseLink: { min: 0, max: 1 },
+    unityBypass: { min: 0, max: 1 },
+    unity: { min: 0, max: 1 },
+  },
+  clipper: {
+    ceiling: { min: -18, max: 0 },
+    ceilingDb: { min: -18, max: 0 },
+    ceilDb: { min: -18, max: 0 },
+    drive: { min: -12, max: 24 },
+    driveDb: { min: -12, max: 24 },
+    knee: { min: 0, max: 1 },
+    softness: { min: 0, max: 1 },
+    mode: { min: 0, max: 4 },
+    curve: { min: 0, max: 4 },
+    bias: { min: -1, max: 1 },
+    wet: { min: 0, max: 1 },
+    mix: { min: 0, max: 1 },
+    output: { min: -18, max: 12 },
+    outputDb: { min: -18, max: 12 },
+    delta: { min: 0, max: 1 },
+    deltaListen: { min: 0, max: 1 },
+    osMode: { min: 0, max: 3 },
+    oversample: { min: 0, max: 3 },
   },
   reverb: {
-    decay: { min: 0.1, max: 20 },
-    decaySec: { min: 0.1, max: 20 },
+    decay: { min: 0.2, max: 20 },
+    decaySec: { min: 0.2, max: 20 },
     wet: { min: 0, max: 1 },
     mix: { min: 0, max: 1 },
     damping: { min: 0, max: 1 },
     dampHz: { min: 600, max: 18000 },
-    preDelayMs: { min: 0, max: 200 },
-    predelayMs: { min: 0, max: 200 },
-    preDelay: { min: 0, max: 200 },
-    size: { min: 0.2, max: 2.0 },
-    width: { min: 0, max: 2 },
+    preDelayMs: { min: 0, max: 150 },
+    predelayMs: { min: 0, max: 150 },
+    preDelay: { min: 0, max: 150 },
+    size: { min: 0.3, max: 2.0 },
+    width: { min: 0, max: 1 },
     shimmer: { min: 0, max: 1 },
+    freeze: { min: 0, max: 1 },
     duck: { min: 0, max: 1 },
+    mode: { min: 0, max: 4 },
+    spaceMode: { min: 0, max: 4 },
     density: { min: 0, max: 1 },
     modDepth: { min: 0, max: 1 },
     mod: { min: 0, max: 1 },
-    modulation: { min: 0, max: 1 },
+    shimmerB: { min: -12, max: 12 },
+    shimmerSemi: { min: -12, max: 12 },
+    quantBits: { min: 4, max: 24 },
+    bits: { min: 4, max: 24 },
+    bloom: { min: 0, max: 1 },
+    freezeHpf: { min: 20, max: 2000 },
+    freezeHpfHz: { min: 20, max: 2000 },
   },
   delay: {
-    time: { min: 0.001, max: 2.0 },
-    timeSec: { min: 0.001, max: 2.0 },
-    timeMs: { min: 1, max: 2000 },
+    time: { min: 0.005, max: 4.0 },
+    timeSec: { min: 0.005, max: 4.0 },
+    timeMs: { min: 5, max: 4000 },
     feedback: { min: 0, max: 0.95 },
     wet: { min: 0, max: 1 },
     mix: { min: 0, max: 1 },
-    hpfHz: { min: 20, max: 2000 },
-    hpf: { min: 20, max: 2000 },
-    lpfHz: { min: 500, max: 20000 },
-    lpf: { min: 500, max: 20000 },
-    filterHz: { min: 500, max: 20000 },
+    mode: { min: 0, max: 4 },
+    hpfHz: { min: 20, max: 2500 },
+    hpf: { min: 20, max: 2500 },
+    lpfHz: { min: 600, max: 20000 },
+    lpf: { min: 600, max: 20000 },
+    filterHz: { min: 600, max: 20000 },
     spread: { min: 0, max: 1 },
     duck: { min: 0, max: 1 },
+    throwGate: { min: 0, max: 1 },
+    throw: { min: 0, max: 1 },
+    unmask: { min: 0, max: 1 },
   },
   saturator: {
     drive: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
     mix: { min: 0, max: 1 },
+    mode: { min: 0, max: 11 },
     bias: { min: -1, max: 1 },
     tone: { min: 0, max: 1 },
-    toneHz: { min: 1200, max: 18000 },
-    output: { min: -24, max: 12 },
-    outputDb: { min: -24, max: 12 },
+    toneHz: { min: 800, max: 20000 },
+    output: { min: -18, max: 12 },
+    outputDb: { min: -18, max: 12 },
     bump: { min: 0, max: 1 },
     headBump: { min: 0, max: 1 },
     flutter: { min: 0, max: 1 },
@@ -256,15 +333,38 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
     sub: { min: 0, max: 1 },
     tiltDb: { min: -9, max: 9 },
     tilt: { min: -9, max: 9 },
+    rmBias: { min: -1, max: 1 },
+    rmFb: { min: 0, max: 0.95 },
+    rmFeedback: { min: 0, max: 0.95 },
+    clockHz: { min: 7500, max: 48000 },
+    clock: { min: 7500, max: 48000 },
+    combHz: { min: 30, max: 2000 },
+    comb: { min: 30, max: 2000 },
+    bitRate: { min: 8, max: 320 },
+    kbps: { min: 8, max: 320 },
+    bands: { min: 1, max: 4 },
   },
   filter: {
     cutoff: { min: 20, max: 20000 },
     freq: { min: 20, max: 20000 },
-    resonance: { min: 0.1, max: 18 },
-    q: { min: 0.1, max: 18 },
+    resonance: { min: 0.5, max: 16 },
+    q: { min: 0.5, max: 16 },
+    mode: { min: 0, max: 11 },
     drive: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
     mix: { min: 0, max: 1 },
+    subMode: { min: 0, max: 14 },
+    voicing: { min: 0, max: 14 },
+    accent: { min: 0, max: 1 },
+    envDepth: { min: -1, max: 1 },
+    env: { min: -1, max: 1 },
+    fmDepth: { min: 0, max: 1 },
+    fm: { min: 0, max: 1 },
+    tamer: { min: 0, max: 1 },
+    scEnv: { min: 0, max: 1 },
+    sidechain: { min: 0, max: 1 },
+    stereoInv: { min: 0, max: 1 },
+    invertRight: { min: 0, max: 1 },
   },
   pitch: {
     semitones: { min: -24, max: 24 },
@@ -272,21 +372,27 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
     cents: { min: -100, max: 100 },
     fine: { min: -100, max: 100 },
     formant: { min: -12, max: 12 },
+    qualityMode: { min: 0, max: 1 },
+    quality: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
     mix: { min: 0, max: 1 },
     retuneSpeed: { min: 0, max: 1 },
     retune: { min: 0, max: 1 },
+    formantPreserve: { min: 0, max: 1 },
     humanize: { min: 0, max: 1 },
   },
   modulator: {
-    rate: { min: 0.05, max: 20 },
-    rateHz: { min: 0.05, max: 20 },
+    rate: { min: 0.05, max: 2000 },
+    rateHz: { min: 0.05, max: 2000 },
     depth: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
     mix: { min: 0, max: 1 },
+    mode: { min: 0, max: 9 },
     phase: { min: 0, max: 360 },
     phaseDeg: { min: 0, max: 360 },
-    modAmount: { min: -1, max: 1 },
+    modAmount: { min: -20000, max: 20000 },
+    morph: { min: 0, max: 1 },
+    audioRate: { min: 0, max: 1 },
   },
   sculpt: {
     crest: { min: -1, max: 1 },
@@ -294,20 +400,29 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
     drive: { min: 0, max: 1 },
     fadeIn: { min: 0, max: 60 },
     fadeOut: { min: 0, max: 60 },
-    durationHint: { min: 0.1, max: 3600 },
+    durationHint: { min: 0, max: 600 },
     mix: { min: 0, max: 1 },
     wet: { min: 0, max: 1 },
   },
   drums: {
-    tune: { min: -24, max: 24 },
-    tuneSemi: { min: -24, max: 24 },
-    decay: { min: 0.1, max: 3 },
-    decayScale: { min: 0.1, max: 3 },
+    kit: { min: 0, max: 4 },
+    tune: { min: -12, max: 12 },
+    tuneSemi: { min: -12, max: 12 },
+    decay: { min: 0.2, max: 2.5 },
+    decayScale: { min: 0.2, max: 2.5 },
     drive: { min: 0, max: 1 },
     gain: { min: 0, max: 2 },
     punch: { min: 0, max: 1 },
     tone: { min: 0, max: 1 },
-    swing: { min: 0, max: 0.5 },
+    swing: { min: 0, max: 0.75 },
+    liveVar: { min: 0, max: 1 },
+    variation: { min: 0, max: 1 },
+    loadGlitch: { min: 0, max: 1 },
+    glitch: { min: 0, max: 1 },
+    subBody: { min: 0, max: 1 },
+    sub: { min: 0, max: 1 },
+    rotHat: { min: 0, max: 1 },
+    hatGroove: { min: 0, max: 1 },
   },
   sampler: {
     attack: { min: 0.001, max: 4 },
@@ -317,13 +432,21 @@ export const DEVICE_PARAM_RANGES: Readonly<Record<string, Readonly<Record<string
     cutoff: { min: 40, max: 20000 },
     resonance: { min: 0.5, max: 10 },
     gain: { min: 0, max: 2 },
-    playbackMode: { min: 0, max: 3 },
-    mode: { min: 0, max: 3 },
+    playbackMode: { min: 0, max: 6 },
+    mode: { min: 0, max: 6 },
     grainMs: { min: 10, max: 250 },
     density: { min: 1, max: 32 },
     jitter: { min: 0, max: 1 },
     detune: { min: 0, max: 50 },
     spread: { min: 0, max: 1 },
+    extremaQ: { min: 0, max: 1 },
+    extremaWarp: { min: -1, max: 1 },
+    vintage: { min: 0, max: 1 },
+    playheads: { min: 1, max: 4 },
+    seed: { min: 0, max: 65535 },
+    chaos: { min: 0, max: 1 },
+    crossFm: { min: 0, max: 1 },
+    stemMask: { min: 0, max: 63 },
   },
   exciter: {
     cutoffHz: { min: 2500, max: 14000 },
@@ -359,31 +482,125 @@ export const SPATIAL_PARAM_TO_ORBIT_ID: Readonly<Record<string, number>> = {
   roomSize: 5,
 };
 
+export interface WclapParamDescriptor {
+  id: number;
+  key?: string;
+  name: string;
+  min: number;
+  max: number;
+  default?: number;
+  defaultValue?: number;
+  hidden?: boolean;
+  readonly?: boolean;
+}
+
+const wclapPluginParamSpecs = new Map<string, readonly WclapParamDescriptor[]>();
+const wclapDevicePluginIds = new Map<string, string>();
+
+if (Array.isArray((builtinShelf as { plugins?: unknown }).plugins)) {
+  for (const plugin of (builtinShelf as { plugins: Array<{ id?: string; params?: WclapParamDescriptor[] }> }).plugins) {
+    if (typeof plugin.id === 'string' && plugin.id && Array.isArray(plugin.params)) {
+      wclapPluginParamSpecs.set(plugin.id, plugin.params);
+    }
+  }
+}
+
+export function registerWclapParamSpecs(
+  pluginId: string,
+  params: readonly WclapParamDescriptor[],
+): void {
+  if (!pluginId || !Array.isArray(params) || params.length === 0) return;
+  wclapPluginParamSpecs.set(pluginId, params);
+}
+
+export function registerWclapDevicePlugin(
+  trackId: string,
+  deviceId: string,
+  pluginId: string,
+): void {
+  if (!pluginId || !deviceId) return;
+  if (trackId) wclapDevicePluginIds.set(`${trackId}:${deviceId}`, pluginId);
+  wclapDevicePluginIds.set(deviceId, pluginId);
+}
+
+export function getWclapParamSpecs(
+  pluginId?: string | null,
+): readonly WclapParamDescriptor[] | undefined {
+  if (!pluginId) return undefined;
+  return wclapPluginParamSpecs.get(pluginId);
+}
+
+export function resolveWclapParamDescriptor(
+  pluginId: string | undefined | null,
+  paramKey: string,
+): WclapParamDescriptor | null {
+  if (!pluginId || !paramKey) return null;
+  const specs = wclapPluginParamSpecs.get(pluginId);
+  if (!specs) return null;
+  const trimmed = paramKey.trim();
+  const lower = trimmed.toLowerCase();
+  const asNum = Number(trimmed);
+  for (const p of specs) {
+    if (
+      (p.key ?? String(p.id)) === trimmed ||
+      String(p.id) === trimmed ||
+      (Number.isFinite(asNum) && p.id === asNum) ||
+      p.name.trim().toLowerCase() === lower
+    ) {
+      return p;
+    }
+  }
+  return null;
+}
+
 export function getDeviceParamRange(
   kind: DeviceKind | 'spatial' | undefined,
   paramKey: string,
+  pluginId?: string,
 ): ParamRange | null {
   if (!kind || !paramKey) return null;
   if (kind === 'spatial') {
     return SPATIAL_PARAM_RANGES[paramKey] ?? null;
   }
+  if (kind === 'wclap') {
+    const spec = resolveWclapParamDescriptor(pluginId, paramKey);
+    if (spec && Number.isFinite(spec.min) && Number.isFinite(spec.max) && spec.max > spec.min) {
+      return { min: spec.min, max: spec.max };
+    }
+    return null;
+  }
   if (kind === 'eq' && paramKey.length >= 3) {
     const c0 = paramKey.charCodeAt(0);
-    const c1 = paramKey.charCodeAt(1);
-    if ((c0 === 98 || c0 === 66) && c1 >= 49 && c1 <= 56) {
-      const field = paramKey.slice(2).toLowerCase();
-      if (field === 'freq') return { min: 20, max: 20000 };
-      if (field === 'gain' || field === 'dynrange') return { min: -24, max: 24 };
-      if (field === 'q') return { min: 0.1, max: 18 };
-      if (field === 'dynthreshold') return { min: -60, max: 0 };
+    if (c0 === 98 || c0 === 66) {
+      let digitEnd = 1;
+      while (digitEnd < paramKey.length && digitEnd < 3) {
+        const c = paramKey.charCodeAt(digitEnd);
+        if (c < 48 || c > 57) break;
+        digitEnd += 1;
+      }
+      const bandIdx = digitEnd > 1 ? Number(paramKey.slice(1, digitEnd)) : 0;
+      if (bandIdx >= 1 && bandIdx <= 24) {
+        const field = paramKey.slice(digitEnd).toLowerCase();
+        if (field === 'freq') return { min: 20, max: 20000 };
+        if (field === 'gain' || field === 'dynrange') return { min: -18, max: 18 };
+        if (field === 'q') return { min: 0.1, max: 18 };
+        if (field === 'dynthreshold') return { min: -60, max: 0 };
+        if (field === 'slope') return { min: 0, max: 8 };
+        if (field === 'dynattack' || field === 'dynattackms') return { min: 0.5, max: 250 };
+        if (field === 'dynrelease' || field === 'dynreleasems') return { min: 5, max: 2000 };
+        if (field === 'dynknee' || field === 'dynkneedb') return { min: 0, max: 24 };
+        if (field === 'spectraldyn' || field === 'spectral') return { min: 0, max: 1 };
+      }
     }
   }
   if (kind === 'drums') {
-    if (paramKey.startsWith('voicePitch')) return { min: -12, max: 12 };
-    if (paramKey.startsWith('voiceDecay')) return { min: 0.1, max: 2 };
+    if (paramKey.startsWith('voicePitch')) return { min: -24, max: 24 };
+    if (paramKey.startsWith('voiceDecay')) return { min: 0.15, max: 3 };
     if (paramKey.startsWith('voicePan')) return { min: -1, max: 1 };
     if (paramKey.startsWith('voiceOut')) return { min: -1, max: 15 };
     if (paramKey.startsWith('choke')) return { min: 0, max: 7 };
+    if (paramKey.startsWith('duck')) return { min: 0, max: 65535 };
+    if (paramKey.startsWith('xmod')) return { min: -1, max: 15 };
   }
   return DEVICE_PARAM_RANGES[kind]?.[paramKey] ?? null;
 }
@@ -431,9 +648,10 @@ export function normalizeDeviceParam(
   kind: DeviceKind | 'spatial' | undefined,
   paramKey: string,
   rawValue: number,
+  pluginId?: string,
 ): number {
   if (!Number.isFinite(rawValue)) return 0.5;
-  const range = getDeviceParamRange(kind, paramKey);
+  const range = getDeviceParamRange(kind, paramKey, pluginId);
   if (!range || range.max <= range.min) {
     return Math.max(0, Math.min(1, rawValue));
   }
@@ -451,9 +669,10 @@ export function scaleDeviceAutomationUiValue(
   paramKey: string,
   normValue: number,
   trimOffset = 0,
+  pluginId?: string,
 ): number {
   const safeNorm = Number.isFinite(normValue) ? normValue : 0;
-  const range = getDeviceParamRange(kind, paramKey);
+  const range = getDeviceParamRange(kind, paramKey, pluginId);
   if (!range || range.max <= range.min) {
     return safeNorm + trimOffset;
   }
@@ -466,10 +685,19 @@ export function scaleDeviceAutomationPoint(
   paramKey: string,
   normValue: number,
   trimOffset = 0,
+  pluginId?: string,
 ): number {
-  const raw = scaleDeviceAutomationUiValue(kind, paramKey, normValue, trimOffset);
+  const raw = scaleDeviceAutomationUiValue(kind, paramKey, normValue, trimOffset, pluginId);
   if (kind && kind !== 'spatial' && MS_TO_SEC_AUTOMATION_KEYS[kind]?.has(paramKey)) {
     return raw / 1000;
+  }
+  if (kind === 'reverb' && paramKey === 'damping') {
+    const clamped = Math.max(0, Math.min(1, raw));
+    return 600 + (1 - clamped) * 17400;
+  }
+  if (kind === 'saturator' && paramKey === 'tone') {
+    const clamped = Math.max(0, Math.min(1, raw));
+    return 800 + clamped * 19200;
   }
   return raw;
 }
@@ -561,6 +789,7 @@ export interface ClipPlacement {
   gain?: number;
   gainDb?: number;
   pan?: number;
+  warpMode?: WarpMode | number;
   warpMarkers?: ReadonlyArray<{ timelineSec: number; sourceSec: number }>;
   anchors?: ReadonlyArray<ClipAnchor>;
   gainEnvelope?: ReadonlyArray<ClipGainPoint>;
@@ -906,6 +1135,7 @@ export class DspHost {
     string,
     { width?: number; hpfHz?: number; trimDb?: number; polarity?: boolean; mono?: boolean; sendA?: number; sendB?: number }
   >();
+  private trackUserSends = new Map<string, Map<number, SendSlot>>();
   private activeModRouteSlots = new Map<string, { trackId: string; slotId: number }>();
   private activeModSourceSlots = new Map<string, { trackId: string; slotId: number }>();
   private loadedReverbIrSig = new Map<string, string>();
@@ -1354,6 +1584,7 @@ export class DspHost {
     this.desiredSpatial.delete(trackId);
     this.desiredSpatialOrbSig.delete(trackId);
     this.trackUserStripFx.delete(trackId);
+    this.trackUserSends.delete(trackId);
     this.lastTrackDeviceOrder.delete(trackId);
     this.trackPlacementClipIds.delete(trackId);
     this.trackPlacementEnvShifts.delete(trackId);
@@ -1677,10 +1908,8 @@ export class DspHost {
     if (!ctx) {
       const ctxOpts: AudioContextOptions & { renderSizeHint?: number | string } = {
         latencyHint: 'interactive',
+        renderSizeHint: this.lowLatencyHint || this.armedTrackIds.size > 0 ? 64 : 'hardware',
       };
-      if (this.lowLatencyHint || this.armedTrackIds.size > 0) {
-        ctxOpts.renderSizeHint = 64;
-      }
       try {
         ctx = new AudioCtx(ctxOpts);
       } catch (err) {
@@ -3113,6 +3342,7 @@ export class DspHost {
         ...(p.gain !== undefined ? { gain: p.gain } : {}),
         ...(p.gainDb !== undefined ? { gainDb: p.gainDb } : {}),
         ...(p.pan !== undefined ? { pan: p.pan } : {}),
+        ...(p.warpMode !== undefined ? { warpMode: encodeWarpMode(p.warpMode) } : {}),
         ...(p.warpMarkers && p.warpMarkers.length > 0 ? { warpMarkers: p.warpMarkers } : {}),
         ...(effectiveAnchors && effectiveAnchors.length > 0
           ? {
@@ -3129,6 +3359,14 @@ export class DspHost {
             }
           : {}),
       });
+      if (p.warpMode !== undefined || (p.warpMarkers && p.warpMarkers.length > 0)) {
+        ops.push({
+          type: 'clip.warpMode',
+          trackId: numId,
+          placementIdx,
+          warpMode: p.warpMode !== undefined ? encodeWarpMode(p.warpMode) : 2,
+        });
+      }
       if (p.gainEnvelope && p.gainEnvelope.length > 0) {
         ops.push({
           type: 'placement.gain.set',
@@ -3237,9 +3475,11 @@ export class DspHost {
     trackId: string,
     clipIdOrIndex: string | number,
     markers: ReadonlyArray<{ timelineSec: number; sourceSec: number }>,
+    warpMode?: WarpMode | number,
   ): void {
     const numId = this.getNumericTrackId(trackId);
     const placementIdx = this.resolvePlacementIndex(trackId, clipIdOrIndex);
+    const encodedMode = warpMode !== undefined ? encodeWarpMode(warpMode) : undefined;
     this.post({
       type: 'clip.warp',
       trackId: numId,
@@ -3248,6 +3488,22 @@ export class DspHost {
         timelineSec: Math.max(0, Number.isFinite(m.timelineSec) ? m.timelineSec : 0),
         sourceSec: Math.max(0, Number.isFinite(m.sourceSec) ? m.sourceSec : 0),
       })),
+      ...(encodedMode !== undefined ? { warpMode: encodedMode } : {}),
+    });
+  }
+
+  public setClipWarpMode(
+    trackId: string,
+    clipIdOrIndex: string | number,
+    warpMode: WarpMode | number,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const placementIdx = this.resolvePlacementIndex(trackId, clipIdOrIndex);
+    this.post({
+      type: 'clip.warpMode',
+      trackId: numId,
+      placementIdx,
+      warpMode: encodeWarpMode(warpMode),
     });
   }
 
@@ -3463,6 +3719,35 @@ export class DspHost {
       type: 'reverb.clearIr',
       trackId: numId,
       slotId,
+    });
+  }
+
+  public editReverbIr(
+    trackId: string,
+    deviceId: string,
+    opts: {
+      trimStart?: number;
+      trimEnd?: number;
+      fadeInMs?: number;
+      fadeOutMs?: number;
+      reverse?: boolean;
+      hpfHz?: number;
+      lpfHz?: number;
+    },
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    this.post({
+      type: 'reverb.editIr',
+      trackId: numId,
+      slotId,
+      trimStart: Math.max(0, Math.min(1, Number(opts.trimStart) || 0)),
+      trimEnd: Math.max(0, Math.min(1, opts.trimEnd !== undefined ? Number(opts.trimEnd) : 1)),
+      fadeInMs: Math.max(0, Number(opts.fadeInMs) || 0),
+      fadeOutMs: Math.max(0, Number(opts.fadeOutMs) || 0),
+      reverse: Boolean(opts.reverse),
+      hpfHz: Math.max(0, Number(opts.hpfHz) || 0),
+      lpfHz: Math.max(0, Number(opts.lpfHz) || 0),
     });
   }
 
@@ -3774,7 +4059,11 @@ export class DspHost {
       const key = `${prefix}${dev.id}`;
       const slotId = this.getDeviceSlotId(trackId, dev.id);
       const workletKind = mapDeviceKindForWorklet(dev.kind);
-      const isInstrument = dev.kind === 'drums' || dev.kind === 'sampler' || isSynthPluginDevice(dev);
+      const isInstrument =
+        dev.kind === 'drums' ||
+        dev.kind === 'sampler' ||
+        isSynthPluginDevice(dev) ||
+        (dev.kind === 'wclap' && isInstrumentPlugin(dev.pluginId));
       const prevPluginId = this.devicePluginIds.get(key);
       const prevKind = this.addedDeviceSlots.get(key);
       const pluginSwapped =
@@ -3802,7 +4091,7 @@ export class DspHost {
       if (dev.kind === 'wclap' && dev.pluginId) {
         this.devicePluginIds.set(key, dev.pluginId);
       }
-      if (isSynthPluginDevice(dev)) {
+      if (isSynthPluginDevice(dev) || (dev.kind === 'wclap' && dev.pluginId === SWARM_PLUGIN_ID)) {
         this.instrumentWclapKeys.add(key);
       }
       const alreadyAdded = this.addedDeviceSlots.get(key) === workletKind;
@@ -3874,6 +4163,27 @@ export class DspHost {
     }
 
     this.lastTrackDeviceOrder.set(trackId, nextOrderSig);
+
+    for (const [trackId, sendsMap] of this.trackUserSends.entries()) {
+      const numId = trackId === 'master' ? 0 : this.trackIdToNum.get(trackId);
+      if (numId === undefined) continue;
+      for (const send of sendsMap.values()) {
+        const tap =
+          send.tap !== undefined
+            ? (SEND_TAP_MAP[send.tap as keyof typeof SEND_TAP_MAP] ?? 2)
+            : 2;
+        ops.push({
+          type: 'track.send',
+          trackId: numId,
+          auxIdx: Math.max(0, Math.min(15, Math.round(send.auxIdx))),
+          gain: this.abCompareActive ? 0 : Math.max(0, Math.min(2, Number(send.gain) || 0)),
+          pan: Math.max(-1, Math.min(1, Number(send.pan) || 0)),
+          tap,
+          followPan: send.followPan !== false,
+          muted: Boolean(send.muted),
+        });
+      }
+    }
 
     if (ops.length > 0) {
       this.post({ type: 'batch', ops });
@@ -4030,6 +4340,36 @@ export class DspHost {
       slotId,
       paramId,
       value,
+    });
+  }
+
+  public pushWclapNoteMod(
+    trackId: string,
+    deviceId: string,
+    paramId: number,
+    amount: number,
+    opts?: {
+      sampleOffset?: number;
+      noteId?: number;
+      port?: number;
+      channel?: number;
+      key?: number;
+    },
+  ): void {
+    if (!Number.isFinite(amount)) return;
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = this.getDeviceSlotId(trackId, deviceId);
+    this.post({
+      type: 'wclap.paramMod',
+      trackId: numId,
+      slotId,
+      paramId: paramId >>> 0,
+      amount,
+      sampleOffset: Math.max(0, Math.round(opts?.sampleOffset ?? 0)),
+      ...(opts?.noteId !== undefined ? { noteId: opts.noteId | 0 } : {}),
+      ...(opts?.port !== undefined ? { port: opts.port | 0 } : {}),
+      ...(opts?.channel !== undefined ? { channel: opts.channel | 0 } : {}),
+      ...(opts?.key !== undefined ? { key: opts.key | 0 } : {}),
     });
   }
 
@@ -4235,9 +4575,11 @@ export class DspHost {
     this.addedDeviceSlots.set(fullKey, 'wclap');
     if (opts.pluginId) {
       this.devicePluginIds.set(fullKey, opts.pluginId);
+      registerWclapDevicePlugin(trackId, deviceId, opts.pluginId);
     }
     if (
       opts.pluginId === SYNTH_PLUGIN_ID ||
+      opts.pluginId === SWARM_PLUGIN_ID ||
       opts.capabilities?.isInstrument ||
       (opts.capabilities?.notePorts && (opts.notePorts?.inputs?.length ?? 0) > 0)
     ) {
@@ -4577,6 +4919,27 @@ export class DspHost {
       });
     }
 
+    for (const [trackId, sendsMap] of this.trackUserSends.entries()) {
+      const numId = trackId === 'master' ? 0 : this.trackIdToNum.get(trackId);
+      if (numId === undefined) continue;
+      for (const send of sendsMap.values()) {
+        const tap =
+          send.tap !== undefined
+            ? (SEND_TAP_MAP[send.tap as keyof typeof SEND_TAP_MAP] ?? 2)
+            : 2;
+        ops.push({
+          type: 'track.send',
+          trackId: numId,
+          auxIdx: Math.max(0, Math.min(15, Math.round(send.auxIdx))),
+          gain: this.abCompareActive ? 0 : Math.max(0, Math.min(2, Number(send.gain) || 0)),
+          pan: Math.max(-1, Math.min(1, Number(send.pan) || 0)),
+          tap,
+          followPan: send.followPan !== false,
+          muted: Boolean(send.muted),
+        });
+      }
+    }
+
     if (ops.length > 0) {
       this.post({ type: 'batch', ops });
     }
@@ -4713,12 +5076,37 @@ export class DspHost {
       ops.push(...this.buildMasterOrderOps());
     }
 
+    for (const [trackId, sendsMap] of this.trackUserSends.entries()) {
+      const numId = trackId === 'master' ? 0 : this.trackIdToNum.get(trackId);
+      if (numId === undefined) continue;
+      for (const send of sendsMap.values()) {
+        const tap =
+          send.tap !== undefined
+            ? (SEND_TAP_MAP[send.tap as keyof typeof SEND_TAP_MAP] ?? 2)
+            : 2;
+        ops.push({
+          type: 'track.send',
+          trackId: numId,
+          auxIdx: Math.max(0, Math.min(15, Math.round(send.auxIdx))),
+          gain: this.abCompareActive ? 0 : Math.max(0, Math.min(2, Number(send.gain) || 0)),
+          pan: Math.max(-1, Math.min(1, Number(send.pan) || 0)),
+          tap,
+          followPan: send.followPan !== false,
+          muted: Boolean(send.muted),
+        });
+      }
+    }
+
     if (ops.length > 0) {
       this.post({ type: 'batch', ops });
     }
   }
 
-  public setAutomationLane(lane: AutomationLane, deviceKind?: DeviceKind): void {
+  public setAutomationLane(
+    lane: AutomationLane,
+    deviceKind?: DeviceKind,
+    pluginId?: string,
+  ): void {
     const numId = this.getNumericTrackId(lane.trackId);
     if (lane.param.startsWith('spatial:')) {
       const pKey = lane.param.slice('spatial:'.length);
@@ -4758,6 +5146,11 @@ export class DspHost {
       const inferredKind =
         deviceKind ??
         (this.addedDeviceSlots.get(`${lane.trackId}:${devId}`) as DeviceKind | undefined);
+      const resolvedPluginId =
+        pluginId ??
+        this.devicePluginIds.get(`${lane.trackId}:${devId}`) ??
+        wclapDevicePluginIds.get(`${lane.trackId}:${devId}`) ??
+        wclapDevicePluginIds.get(devId);
       const paramId =
         inferredKind && pKey
           ? (resolveDeviceParamId(inferredKind, pKey) ?? (Number(pKey) || 0))
@@ -4772,7 +5165,7 @@ export class DspHost {
         enabled: lane.mode !== 'read' || lane.points.length > 0,
         points: lane.points.map((p) => ({
           timeSec: p.time,
-          value: scaleDeviceAutomationPoint(inferredKind, pKey, p.value, trim),
+          value: scaleDeviceAutomationPoint(inferredKind, pKey, p.value, trim, resolvedPluginId),
           curve: p.curve ?? 0,
           ...(p.curveMode ? { curveMode: p.curveMode } : {}),
         })),
@@ -4904,6 +5297,36 @@ export class DspHost {
             rrIndex: Math.max(0, Math.min(255, Math.round(zone.rrIndex ?? 0))),
           }
         : {}),
+    });
+    if (zone.chokeGroup !== undefined || zone.sliceOp !== undefined) {
+      this.setSamplerZoneOps(
+        trackId,
+        deviceId,
+        zoneIndex,
+        zone.chokeGroup ?? 0,
+        zone.sliceOp ?? 0,
+      );
+    }
+  }
+
+  public setSamplerZoneOps(
+    trackId: string,
+    deviceId: string | undefined,
+    zoneIdx: number,
+    chokeGroup: number,
+    sliceOp: number,
+  ): void {
+    const numId = this.getNumericTrackId(trackId);
+    const slotId = deviceId
+      ? this.getDeviceSlotId(trackId, deviceId)
+      : this.ensureInstrumentDevice(trackId, 'sampler');
+    this.post({
+      type: 'sampler.zone.ops',
+      trackId: numId,
+      slotId,
+      zoneIdx: Math.max(0, Math.min(63, Math.round(zoneIdx))),
+      chokeGroup: Math.max(0, Math.min(7, Math.round(chokeGroup || 0))),
+      sliceOp: Math.max(0, Math.min(255, Math.round(sliceOp || 0))),
     });
   }
 
@@ -5316,15 +5739,23 @@ export class DspHost {
 
   public setTrackSend(trackId: string, send: SendSlot): void {
     const numId = this.getNumericTrackId(trackId);
+    const auxIdx = Math.max(0, Math.min(15, Math.round(send.auxIdx)));
+    const clampedGain = Math.max(0, Math.min(2, Number(send.gain) || 0));
     const tap =
       send.tap !== undefined
         ? (SEND_TAP_MAP[send.tap as keyof typeof SEND_TAP_MAP] ?? 2)
         : 2;
+    let sends = this.trackUserSends.get(trackId);
+    if (!sends) {
+      sends = new Map<number, SendSlot>();
+      this.trackUserSends.set(trackId, sends);
+    }
+    sends.set(auxIdx, { ...send, auxIdx, gain: clampedGain });
     this.post({
       type: 'track.send',
       trackId: numId,
-      auxIdx: Math.max(0, Math.min(15, Math.round(send.auxIdx))),
-      gain: Math.max(0, Math.min(2, Number(send.gain) || 0)),
+      auxIdx,
+      gain: this.abCompareActive ? 0 : clampedGain,
       pan: Math.max(-1, Math.min(1, Number(send.pan) || 0)),
       tap,
       followPan: send.followPan !== false,
@@ -5345,7 +5776,7 @@ export class DspHost {
     this.post({
       type: 'vca.gain',
       vcaIdx: Math.max(0, Math.min(15, Math.round(vcaIdx))),
-      gain: Math.max(0, Math.min(2.0, Number.isFinite(gain) ? gain : 1.0)),
+      gain: Math.max(0, Math.min(2.5, Number.isFinite(gain) ? gain : 1.0)),
     });
   }
 
@@ -5371,6 +5802,15 @@ export class DspHost {
       type: 'track.soloSafe',
       trackId: numId,
       enabled: Boolean(enabled),
+    });
+  }
+
+  public setTrackAbMatch(trackId: string, enabled: boolean): void {
+    const numId = this.getNumericTrackId(trackId);
+    this.post({
+      type: 'track.abMatch',
+      trackId: numId,
+      mode: enabled ? 1 : 0,
     });
   }
 
@@ -5467,6 +5907,15 @@ export class DspHost {
       targetParam,
       depth: Number(route.depth) || 0,
       bipolar: Boolean(route.bipolar),
+      ...(route.curve !== undefined && Number.isFinite(route.curve) ? { curve: Number(route.curve) } : {}),
+    });
+  }
+
+  public feedModGesture(id: number, value: number): void {
+    this.post({
+      type: 'mod.gesture',
+      id: Math.max(0, Math.min(31, Math.round(id))),
+      value: Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0)),
     });
   }
 
@@ -5652,6 +6101,7 @@ export class DspHost {
     this.masterUserDeviceIds = [];
     this.slotUserBypassed.clear();
     this.trackUserStripFx.clear();
+    this.trackUserSends.clear();
     this.activeModRouteSlots.clear();
     this.activeModSourceSlots.clear();
     this.loadedReverbIrSig.clear();
@@ -5700,6 +6150,118 @@ export class DspHost {
     this.dirtyTime = true;
     this.scheduleUiFlush();
   }
+}
+
+export interface DrumResynthModel {
+  pitchHz: Float32Array;
+  partials: Array<{ freqHz: number; amp: number; decaySec: number }>;
+  noiseEnv: Float32Array;
+}
+
+/**
+ * Deterministic off-RT Rust/WASM drum resynthesis analyzer (`resynth_analyze_clip`):
+ * extracts 16 pitch knots, 32 modal partials `[freqHz, amp, decaySec]`, and 8 HF noise knots.
+ */
+export async function analyzeDrumResynthBuffer(
+  samples: Float32Array,
+  sampleRate = 48000,
+  wasmSource?: BufferSource | URL | string,
+): Promise<DrumResynthModel> {
+  const empty: DrumResynthModel = {
+    pitchHz: new Float32Array(16),
+    partials: [],
+    noiseEnv: new Float32Array(8),
+  };
+  if (!samples || samples.length < 64) return empty;
+  const wasm = await instantiateEngine(wasmSource ?? WASM_URL);
+  const sr = Math.max(8000, Number.isFinite(sampleRate) ? sampleRate : 48000);
+  wasm.engine_init(sr);
+  const frames = Math.min(samples.length, Math.round(sr * 4));
+  const clipId = 1;
+  wasm.clip_begin(clipId, 1, frames, sr);
+  const transferLen = wasm.get_transfer_len();
+  let offset = 0;
+  while (offset < frames) {
+    const count = Math.min(transferLen, frames - offset);
+    const ptr = wasm.get_transfer_ptr();
+    new Float32Array(wasm.memory.buffer, ptr, count).set(samples.subarray(offset, offset + count));
+    wasm.clip_write_chunk(clipId, 0, offset, count);
+    offset += count;
+  }
+  const ok = typeof wasm.resynth_analyze_clip === 'function' ? wasm.resynth_analyze_clip(clipId) : 0;
+  if (!ok || typeof wasm.resynth_get_ptr !== 'function' || typeof wasm.resynth_get_len !== 'function') {
+    return empty;
+  }
+  const len = wasm.resynth_get_len() >>> 0;
+  const ptr = wasm.resynth_get_ptr() >>> 0;
+  if (len < 120 || ptr === 0) return empty;
+  const raw = new Float32Array(wasm.memory.buffer, ptr, len);
+  const pitchHz = new Float32Array(16);
+  pitchHz.set(raw.subarray(0, 16));
+  const partials: Array<{ freqHz: number; amp: number; decaySec: number }> = [];
+  for (let i = 0; i < 32; i++) {
+    const base = 16 + i * 3;
+    const freqHz = raw[base];
+    const amp = raw[base + 1];
+    const decaySec = raw[base + 2];
+    if (freqHz > 0 && amp > 0) {
+      partials.push({ freqHz, amp, decaySec });
+    }
+  }
+  const noiseEnv = new Float32Array(8);
+  noiseEnv.set(raw.subarray(112, 120));
+  return { pitchHz, partials, noiseEnv };
+}
+
+export interface EqInstanceSummary {
+  trackId: string;
+  trackName: string;
+  color: string;
+  deviceId: string;
+  deviceName: string;
+  enabled: boolean;
+  bandsActive: number;
+  peakDb: number;
+  grDb: number;
+}
+
+/**
+ * Collects live cross-instance EQ/dynamics strips across all tracks in deterministic order
+ * paired with real-time track meter telemetry (`dspHost.getTelemetry()`).
+ */
+export function collectEqInstanceList(tracks: readonly DAWTrack[]): EqInstanceSummary[] {
+  const telemetry = dspHost.getTelemetry();
+  const out: EqInstanceSummary[] = [];
+  for (const track of tracks) {
+    const meter = telemetry.trackMeters[track.id];
+    for (const dev of track.devices ?? []) {
+      if (dev.kind !== 'eq' && dev.kind !== 'comp' && dev.kind !== 'limiter' && dev.kind !== 'clipper') {
+        continue;
+      }
+      let bandsActive = 0;
+      if (dev.kind === 'eq') {
+        for (let b = 1; b <= 24; b++) {
+          const g = Number(dev.params?.[`b${b}Gain`] ?? 0);
+          const en = dev.params?.[`b${b}Enabled`];
+          if ((en !== false && en !== 0) && Math.abs(g) > 0.05) {
+            bandsActive += 1;
+          }
+        }
+      }
+      out.push({
+        trackId: track.id,
+        trackName: track.name,
+        color: track.color,
+        deviceId: dev.id,
+        deviceName: dev.name,
+        enabled: Boolean(dev.enabled && !dev.bypassed),
+        bandsActive,
+        peakDb: meter?.peakDb ?? -96,
+        grDb: meter?.grDb ?? 0,
+      });
+    }
+  }
+  return out;
 }
 
 export const dspHost = new DspHost();
