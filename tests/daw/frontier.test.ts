@@ -200,14 +200,15 @@ describe('Frontier DAW Engine, OPFS/CAS, Acoustic Diff, Pro Delivery & Live Bus 
     expect(host.getDimSolo()).toBe(true);
     expect(posted.some((m) => m.type === 'engine.dimSolo' && m.enabled === true)).toBe(true);
 
-    // Bidirectional monoMaster <-> master.bus.mono sync + WCLAP cleanup on removeTrack
+    // Local controlRoom mono monitoring (never mutates master.bus.mono) + WCLAP cleanup on removeTrack
     const destroySpy = vi.spyOn(wclapHost, 'destroyTrack');
     const store = useDawStore.getState();
     store.setTracks([makeTrack('master'), makeTrack('lead')]);
     useDawStore.getState().setMonoMaster(true);
     const masterAfterMono = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
     expect(useDawStore.getState().monoMaster).toBe(true);
-    expect(masterAfterMono.bus?.mono).toBe(true);
+    expect(useDawStore.getState().controlRoom.checkMode).toBe('mono');
+    expect(masterAfterMono.bus?.mono).toBe(false);
 
     useDawStore.getState().removeTrack('lead');
     expect(destroySpy).toHaveBeenCalledWith('lead');

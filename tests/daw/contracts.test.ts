@@ -278,18 +278,16 @@ describe('Atomic Slice 1.2a — Contracts, Storage, Render, AI & Theme Verificat
       );
     }) as typeof fetch;
 
-    // Set direct connect config matching WebTransport viewer session and trigger bootstrapViewerSnapshot
+    // Set direct connect config matching viewer session and trigger bootstrapViewerSnapshot
     (sync as unknown as { lastConnectConfig: Record<string, unknown>; connectGen: number }).lastConnectConfig = {
       wsUrl: 'wss://api.example.com/api/rooms/song-wt-1/ws',
-      moqUrl: 'https://moq.example.com',
       ticket: 'signed-viewer-ticket',
       role: 'viewer',
       songId: 'song-wt-1',
+      subprotocol: 'room',
       snapshotUrl: '/api/rooms/song-wt-1/snapshot',
       apiBase: 'https://api.example.com',
       fetchImpl: mockFetch,
-      preferWebTransport: true,
-      webTransportTimeoutMs: 4500,
       reconnectBaseMs: 1000,
       reconnectMaxMs: 30000,
     };
@@ -370,8 +368,9 @@ describe('Atomic Slice 1.2a — Contracts, Storage, Render, AI & Theme Verificat
     expect(Object.keys(dawClient).some((k) => k.toLowerCase().includes('latent'))).toBe(false);
     expect(Object.keys(dawClient).some((k) => k.toLowerCase().includes('studio'))).toBe(false);
     expect(Object.keys(dawClient)).toEqual(
-      expect.arrayContaining(['editingClient', 'assistantClient', 'mixClient', 'runCompanionTurn']),
+      expect.arrayContaining(['editingClient', 'assistantClient', 'runCompanionTurn']),
     );
+    expect(Object.keys(dawClient)).not.toContain('mixClient');
 
     // All Editor Assistant & Companion endpoints strictly hit /api/editor/*
     const calledUrls: string[] = [];

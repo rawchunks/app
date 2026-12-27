@@ -45,8 +45,8 @@ import {
   type PitchBlob,
   type TrackType,
 } from '@/lib/daw/types';
-import { migrateRetiredDevice, migrateRetiredTrackDevices, wclapHost } from '@/lib/daw/wclap';
-import { stretchWithSignalsmithWasm } from '@/lib/daw/worker/bounce';
+import { wclapHost } from '@/lib/daw/wclap';
+import { stretchWithEngineWasm } from '@/lib/daw/worker/bounce';
 import { runSpectralSurgerySync } from '@/lib/daw/worker/spectral';
 import type { Commit, Task } from '@/lib/schema';
 
@@ -620,51 +620,68 @@ describe('Slice 1.6 P0 Engine Killers (E-R1..E-R6)', () => {
     expect(uploadSpy).toHaveBeenCalled();
   });
 
-  it('E-R6: Signalsmith WASM streams continuously without 5.3ms _seek resets and preserves Strudel waves 0..5', () => {
-    const sr = 48000;
-    const inFrames = sr; // 1.0s 440 Hz stereo sine
-    const srcL = new Float32Array(inFrames);
-    const srcR = new Float32Array(inFrames);
-    for (let i = 0; i < inFrames; i++) {
-      const s = Math.sin((2 * Math.PI * 440 * i) / sr);
-      srcL[i] = s;
-      srcR[i] = s;
-    }
+  it('E-R6: Engine WASM PolyStretch streams continuously without seek resets and preserves Strudel waves 0..5', async () => {
+    const req = createRequire(import.meta.url);
+    const engineWasmBytes = fs.readFileSync(req.resolve('@rawchunks/dsp/engine.wasm'));
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () =>
+        engineWasmBytes.buffer.slice(
+          engineWasmBytes.byteOffset,
+          engineWasmBytes.byteOffset + engineWasmBytes.byteLength,
+        ),
+    })) as unknown as typeof fetch;
 
-    const stretched = stretchWithSignalsmithWasm(
-      srcL,
-      srcR,
-      sr,
-      [{ sourceStartSec: 0, sourceEndSec: 1.0, timelineStartSec: 0, timelineEndSec: 2.0, rate: 0.5 }],
-      { semitones: 0, mode: 'elastic' },
-    );
-
-    expect(stretched.left.length).toBe(sr * 2);
-    // Measure steady-state region [0.3s..1.7s]: phase-coherent 440 Hz sine has RMS ~0.707, zero-crossing freq ~440 Hz, smooth derivative
-    const start = Math.floor(0.3 * sr);
-    const end = Math.floor(1.7 * sr);
-    let sumSq = 0;
-    let zeroCrossings = 0;
-    let maxJump = 0;
-    for (let i = start; i < end; i++) {
-      const v = stretched.left[i];
-      sumSq += v * v;
-      if (i > start) {
-        const prev = stretched.left[i - 1];
-        if (prev <= 0 && v > 0) zeroCrossings++;
-        const jump = Math.abs(v - prev);
-        if (jump > maxJump) maxJump = jump;
+    try {
+      const sr = 48000;
+      const inFrames = sr; // 1.0s 440 Hz stereo sine
+      const srcL = new Float32Array(inFrames);
+      const srcR = new Float32Array(inFrames);
+      for (let i = 0; i < inFrames; i++) {
+        const s = Math.sin((2 * Math.PI * 440 * i) / sr);
+        srcL[i] = s;
+        srcR[i] = s;
       }
-    }
-    const rms = Math.sqrt(sumSq / (end - start));
-    const estHz = zeroCrossings / ((end - start) / sr);
-    expect(rms).toBeGreaterThan(0.55);
-    expect(Math.abs(estHz - 440)).toBeLessThan(15);
-    expect(maxJump).toBeLessThan(0.14);
 
-    // Strudel wave clamp allows waves 0..5 (Sine..SuperSaw)
-    const bounceSrc = fs.readFileSync(path.join(APP_ROOT, 'src/lib/daw/worker/bounce.ts'), 'utf8');
-    expect(bounceSrc).toContain('Math.min(5, Math.round(mpe.wave))');
+      const stretched = await stretchWithEngineWasm(
+        srcL,
+        srcR,
+        sr,
+        [{ sourceStartSec: 0, sourceEndSec: 1.0, timelineStartSec: 0, timelineEndSec: 2.0, rate: 0.5 }],
+        { semitones: 0, mode: 'elastic' },
+      );
+
+      expect(stretched.left.length).toBe(sr * 2);
+      // Measure steady-state region [0.3s..1.7s]: phase-coherent 440 Hz sine has RMS ~0.707, zero-crossing freq ~440 Hz, smooth derivative
+      const start = Math.floor(0.3 * sr);
+      const end = Math.floor(1.7 * sr);
+      let sumSq = 0;
+      let zeroCrossings = 0;
+      let maxJump = 0;
+      for (let i = start; i < end; i++) {
+        const v = stretched.left[i];
+        sumSq += v * v;
+        if (i > start) {
+          const prev = stretched.left[i - 1];
+          if (prev <= 0 && v > 0) zeroCrossings++;
+          const jump = Math.abs(v - prev);
+          if (jump > maxJump) maxJump = jump;
+        }
+      }
+      const rms = Math.sqrt(sumSq / (end - start));
+      const estHz = zeroCrossings / ((end - start) / sr);
+      expect(rms).toBeGreaterThan(0.55);
+      expect(Math.abs(estHz - 440)).toBeLessThan(15);
+      expect(maxJump).toBeLessThan(0.14);
+
+      // Strudel wave clamp allows waves 0..5 (Sine..SuperSaw)
+      const clapSrc = fs.readFileSync(path.join(APP_ROOT, 'src/lib/daw/clap.ts'), 'utf8');
+      expect(clapSrc).toContain('Math.min(5, Math.round(mpe.wave))');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });
 
@@ -1031,70 +1048,11 @@ describe('Slice 1.6 Audit-2 State, Migration & Mock Fixes (A2-1..A2-5)', () => {
     vi.restoreAllMocks();
   });
 
-  it('A2-1: migrateRetiredDevice uses exact stock param keys and migrateRetiredTrackDevices migrates auxBuses[2..15]', () => {
-    const glue = migrateRetiredDevice({
-      id: 'g1',
-      kind: 'wclap',
-      pluginId: 'space.rawchunks.glue',
-      name: 'Glue',
-      enabled: true,
-      params: { '0': -20, '1': 4, '5': 0.85 },
-    });
-    expect(glue.kind).toBe('comp');
-    expect(glue.params.threshold).toBeCloseTo(-20, 4);
-    expect(glue.params.thresholdDb).toBeUndefined();
-
-    const hall = migrateRetiredDevice({
-      id: 'h1',
-      kind: 'wclap',
-      pluginId: 'space.rawchunks.hall',
-      name: 'Hall',
-      enabled: true,
-      params: { '0': 4.2, '1': 1.0, '2': 6500, '3': 35, '5': 0.5 },
-    });
-    expect(hall.kind).toBe('reverb');
-    expect(hall.params.mode).toBe(0);
-    expect(hall.params.predelayMs).toBeCloseTo(35, 4);
-    expect(typeof hall.params.damping).toBe('number');
-    expect(Number(hall.params.damping)).toBeGreaterThanOrEqual(0);
-    expect(Number(hall.params.damping)).toBeLessThanOrEqual(1);
-
-    const tape = migrateRetiredDevice({
-      id: 't1',
-      kind: 'wclap',
-      pluginId: 'space.rawchunks.tape',
-      name: 'Tape',
-      enabled: true,
-      params: { '0': 0.7, '1': 0.3, '2': 0.6, '4': 0.8 },
-    });
-    expect(tape.kind).toBe('saturator');
-    expect(tape.params.toneHz).toBeUndefined();
-    expect(Number(tape.params.tone)).toBeGreaterThanOrEqual(0);
-    expect(Number(tape.params.tone)).toBeLessThanOrEqual(1);
-
-    const res = migrateRetiredTrackDevices(
-      useDawStore.getState().tracks,
-      undefined,
-      {
-        2: {
-          id: 'aux-2',
-          devices: [
-            {
-              id: 'aux-glue',
-              kind: 'wclap',
-              pluginId: 'space.rawchunks.glue',
-              name: 'Glue',
-              enabled: true,
-              params: { '0': -14 },
-            },
-          ],
-        },
-      } as Record<number, { id?: string; devices?: Device[] }>,
-    );
-    expect(res.changed).toBe(true);
-    const aux2 = res.auxBuses?.[2] as { devices?: Device[] } | undefined;
-    expect(aux2?.devices?.[0].kind).toBe('comp');
-    expect(aux2?.devices?.[0].params.threshold).toBeCloseTo(-14, 4);
+  it('A2-1: wclap module removes retired legacy device migration helpers cleanly', async () => {
+    const wclapMod = await import('@/lib/daw/wclap');
+    expect('migrateRetiredDevice' in wclapMod).toBe(false);
+    expect('migrateRetiredDevices' in wclapMod).toBe(false);
+    expect('migrateRetiredTrackDevices' in wclapMod).toBe(false);
   });
 
   it('A2-2: Blobs pitch contour follows real analyzed audio pitch and supports driftAmt in [0, 2] without synthetic sine decoration', () => {
@@ -1208,8 +1166,17 @@ describe('Slice 1.6 Audit-2 State, Migration & Mock Fixes (A2-1..A2-5)', () => {
     const filterOs: Device = { ...createDefaultDevice('filter'), params: { drive: 0.5, oversample: '4x' } };
     const pitchDev: Device = createDefaultDevice('pitch');
 
-    expect(resolveSlotLatencySamples(eqLin, 48000)).toBe(256);
+    const eqLin513: Device = { ...createDefaultDevice('eq'), params: { linearPhase: true, firTaps: 513 } };
+    const eqLinMax: Device = { ...createDefaultDevice('eq'), params: { linearPhase: true, firTaps: 16383 } };
+    const clipperOs: Device = { ...createDefaultDevice('clipper'), params: { osMode: '8x' } };
+    const clipper1x: Device = { ...createDefaultDevice('clipper'), params: { osMode: '1x' } };
+
+    expect(resolveSlotLatencySamples(eqLin, 48000)).toBe(115);
+    expect(resolveSlotLatencySamples(eqLin513, 48000)).toBe(256);
+    expect(resolveSlotLatencySamples(eqLinMax, 48000)).toBe(8703);
     expect(resolveSlotLatencySamples(eqMin, 48000)).toBe(0);
+    expect(resolveSlotLatencySamples(clipperOs, 48000)).toBe(28);
+    expect(resolveSlotLatencySamples(clipper1x, 48000)).toBe(1);
     expect(resolveSlotLatencySamples(limNoClip, 48000)).toBe(96);
     expect(resolveSlotLatencySamples(limWithClip, 48000)).toBe(124);
     expect(resolveSlotLatencySamples(satOs, 48000)).toBe(28);
@@ -1513,73 +1480,6 @@ describe('Regression #16: Layer 2 (@rawchunks/dsp@0.4.1 Host, WCLAP, Match, Stru
 
     expect(maps.saturator.wet).toBe(0.65);
     expect('mix' in maps.saturator).toBe(false);
-  });
-
-  it('migrates retired Tape (param 3 -> flutter, widened bias), Fold (widened bias), Transient (15: 1-Band), and frozen.devices', () => {
-    const tapeDev: Device = {
-      id: 'dev-tape',
-      kind: 'wclap',
-      pluginId: 'space.rawchunks.tape',
-      name: 'Tape',
-      enabled: true,
-      bypassed: false,
-      params: { '0': 0.5, '1': -0.85, '2': 9600, '3': 0.72, '4': 0.9, '5': -2, headBump: 0.33 },
-    };
-    const migTape = migrateRetiredDevice(tapeDev);
-    expect(migTape.kind).toBe('saturator');
-    expect(migTape.params.flutter).toBeCloseTo(0.72, 4);
-    expect(migTape.params.bump).toBeCloseTo(0.33, 4);
-    expect(migTape.params.bias).toBeCloseTo(-0.85, 4);
-
-    const foldDev: Device = {
-      id: 'dev-fold',
-      kind: 'wclap',
-      pluginId: 'space.rawchunks.fold',
-      name: 'Fold',
-      enabled: true,
-      bypassed: false,
-      params: { '0': 3.5, '1': 0.9, '2': 0.2, '3': 3, '4': 0.8, '5': 0 },
-    };
-    const migFold = migrateRetiredDevice(foldDev);
-    expect(migFold.kind).toBe('saturator');
-    expect(migFold.params.bias).toBeCloseTo(0.9, 4);
-
-    const transDev: Device = {
-      id: 'dev-trans',
-      kind: 'wclap',
-      pluginId: 'space.rawchunks.transient',
-      name: 'Transient',
-      enabled: true,
-      bypassed: false,
-      params: { '0': 0.4, '1': -0.2, '2': -1, '5': 0.85 },
-    };
-    const migTrans = migrateRetiredDevice(transDev);
-    expect(migTrans.pluginId).toBe('space.rawchunks.mtrans');
-    expect(migTrans.params['15']).toBe(1);
-
-    const frozenTrack: DAWTrack = {
-      id: 'trk-frz',
-      name: 'Frozen',
-      type: 'stem',
-      color: '#4ef5b8',
-      volume: 1,
-      pan: 0,
-      muted: false,
-      solo: false,
-      fx: { reverb: 0, delay: 0, eqLow: 0, eqMid: 0, eqHigh: 0, filter: 1 },
-      clips: [],
-      devices: [],
-      frozen: {
-        opfsKey: 'frz:1',
-        clips: [],
-        devices: [transDev],
-      },
-    };
-    const trackRes = migrateRetiredTrackDevices([frozenTrack]);
-    expect(trackRes.changed).toBe(true);
-    expect(trackRes.tracks[0].frozen?.opfsKey).toBe('frz:1');
-    expect(trackRes.tracks[0].frozen?.devices[0].pluginId).toBe('space.rawchunks.mtrans');
-    expect(trackRes.tracks[0].frozen?.devices[0].params['15']).toBe(1);
   });
 
   it('WclapHost.destroy calls dspHost.detachExternalPlugin unless skipHostRemove is set', () => {

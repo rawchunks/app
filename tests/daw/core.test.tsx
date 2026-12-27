@@ -46,7 +46,11 @@ import {
   MOQ_FLAG_CHUNKED,
   MOQ_FLAG_KEYFRAME,
   RoomSync,
+  WS_FRAME_LORO_CHUNK,
+  WS_LORO_CHUNK_SLICE_BYTES,
+  WsLoroChunkAssembler,
   decodeMoqFrame,
+  decodeWsLoroChunkFrame,
   encodeChunkedMoqLoroFrames,
   encodeMoqFrame,
 } from '@/lib/daw/doc/sync';
@@ -1840,27 +1844,35 @@ describe('Slice 1.4 — Core Audit Fixes (Items 1–7)', () => {
     expect(assembled?.bytes[4096]).toBe(bigSnapshot[4096]);
     expect(assembled?.bytes[bigSize - 1]).toBe(0xab);
 
-    // RoomSync.sendLoroUpdate accepts > 2 MiB over MoQ & chunks cleanly instead of returning false!
+    // RoomSync.sendLoroUpdate accepts > 2 MiB over WebSocket & chunks via WS_FRAME_LORO_CHUNK = 0x03!
     const sentPayloads: Uint8Array[] = [];
     const sync = new RoomSync(doc);
-    (sync as unknown as Record<string, unknown>).transportMode = 'webtransport';
-    (sync as unknown as Record<string, unknown>).moqLoroTrack = {
-      appendGroup: (item: { payload: Uint8Array }) => {
-        sentPayloads.push(item.payload);
-        return {
-          writeFrame: (next: { payload: Uint8Array }) => sentPayloads.push(next.payload),
-          finish: () => {},
-        };
+    (sync as unknown as Record<string, unknown>).transportMode = 'websocket';
+    (sync as unknown as Record<string, unknown>).ws = {
+      readyState: WebSocket.OPEN,
+      send: (raw: Uint8Array) => {
+        sentPayloads.push(raw);
       },
     };
     const sentOk = await sync.sendLoroUpdate(bigSnapshot, true);
     expect(sentOk).toBe(true);
-    expect(sentPayloads.length).toBe(2);
-    for (const raw of sentPayloads) {
-      const dec = decodeMoqFrame(raw);
+    expect(sentPayloads.length).toBe(Math.ceil(bigSize / WS_LORO_CHUNK_SLICE_BYTES));
+    const wsAssembler = new WsLoroChunkAssembler();
+    let reassembled: Uint8Array | null = null;
+    for (let i = sentPayloads.length - 1; i >= 0; i -= 1) {
+      const raw = sentPayloads[i];
+      expect(raw[0]).toBe(WS_FRAME_LORO_CHUNK);
+      const dec = decodeWsLoroChunkFrame(raw);
       expect(dec).not.toBeNull();
-      expect((dec!.flags & MOQ_FLAG_CHUNKED) !== 0).toBe(true);
-      expect(dec!.payload.byteLength).toBeLessThanOrEqual(MAX_LORO_FRAME_BYTES);
+      expect(dec!.chunkIndex).toBe(i);
+      expect(dec!.chunkCount).toBe(sentPayloads.length);
+      expect(dec!.data.byteLength).toBeLessThanOrEqual(WS_LORO_CHUNK_SLICE_BYTES);
+      reassembled = wsAssembler.push(raw);
     }
+    expect(reassembled).not.toBeNull();
+    expect(reassembled!.byteLength).toBe(bigSize);
+    expect(reassembled![0]).toBe(bigSnapshot[0]);
+    expect(reassembled![4096]).toBe(bigSnapshot[4096]);
+    expect(reassembled![bigSize - 1]).toBe(0xab);
   });
 });
