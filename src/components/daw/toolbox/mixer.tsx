@@ -17,7 +17,7 @@ import {
   type SendSlot,
 } from '@/lib/daw/types';
 import { formatTrackBadgeCode, getStemColor } from '@/lib/daw/palette';
-import { readPluginPalette } from '@/components/daw/theme';
+import { colorAlpha, readPluginPalette } from '@/components/daw/theme';
 import { useGuideOwner } from '@/components/guide/owners';
 import { Modal } from '@/components/ui/modal';
 import { Tooltip } from '@/components/ui/tooltip';
@@ -41,12 +41,142 @@ const OUT_BUS_OPTIONS = [
 
 const GROUP_BUS_IDS = ['group1', 'group2', 'group3', 'group4'] as const;
 const AUX_SENDS_PER_BANK = 4;
-const VCA_INDICES = [0, 1, 2, 3] as const;
+const AUX_RETURNS_PER_PAGE = 2;
+const MAX_VCA_COUNT = 16;
+const VCAS_PER_PAGE = 4;
+const ALL_VCA_INDICES = Array.from({ length: MAX_VCA_COUNT }, (_, i) => i);
 const SEND_TAPS: ReadonlyArray<{ id: NonNullable<SendSlot['tap']>; label: string }> = [
   { id: 'pre-fx', label: 'PRE-FX' },
   { id: 'pre-fader', label: 'PRE' },
   { id: 'post-fader', label: 'POST' },
 ];
+
+const SidechainDuckCanvas: React.FC<{
+  targetTrackId: string;
+  keyTrackId: string;
+  keyLabel: string;
+}> = ({ targetTrackId, keyTrackId, keyLabel }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const keyHistRef = useRef<Float32Array>(new Float32Array(72));
+  const grHistRef = useRef<Float32Array>(new Float32Array(72));
+  const headRef = useRef<number>(0);
+
+  useEffect(() => {
+    keyHistRef.current.fill(0);
+    grHistRef.current.fill(0);
+    headRef.current = 0;
+
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const draw = () => {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+      const w = Math.max(120, Math.round(canvas.clientWidth || 220));
+      const h = Math.max(30, Math.round(canvas.clientHeight || 36));
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+
+      const frame = dspHost.getTelemetry();
+      const keyM = frame.trackMeters[keyTrackId];
+      const tgtM = frame.trackMeters[targetTrackId];
+      const keyLin = Math.max(keyM?.left ?? 0, keyM?.right ?? 0);
+      const keyNorm = Math.max(0, Math.min(1, (20 * Math.log10(Math.max(1e-5, keyLin)) + 54) / 54));
+      const grDb = Math.max(0, Math.abs(tgtM?.grDb ?? 0));
+      const grNorm = Math.max(0, Math.min(1, grDb / 18));
+
+      const histLen = keyHistRef.current.length;
+      const head = headRef.current;
+      keyHistRef.current[head] = keyNorm;
+      grHistRef.current[head] = grNorm;
+      headRef.current = (head + 1) % histLen;
+
+      const pal = readPluginPalette();
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = pal.surface0;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.strokeStyle = colorAlpha(pal.ink, 0.08);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, h * 0.5);
+      ctx.lineTo(w, h * 0.5);
+      ctx.stroke();
+
+      // Sidechain key energy trace (bottom-up cyan)
+      ctx.fillStyle = colorAlpha(pal.accent, 0.16);
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      for (let i = 0; i < histLen; i++) {
+        const idx = (headRef.current + i) % histLen;
+        const x = (i / Math.max(1, histLen - 1)) * w;
+        const y = h - keyHistRef.current[idx] * (h - 6);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+
+      // Target gain-reduction / ducking trace (top-down amber)
+      ctx.fillStyle = colorAlpha(pal.amber, 0.24);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      for (let i = 0; i < histLen; i++) {
+        const idx = (headRef.current + i) % histLen;
+        const x = (i / Math.max(1, histLen - 1)) * w;
+        const y = grHistRef.current[idx] * (h - 4);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(w, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = pal.amber;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let i = 0; i < histLen; i++) {
+        const idx = (headRef.current + i) % histLen;
+        const x = (i / Math.max(1, histLen - 1)) * w;
+        const y = grHistRef.current[idx] * (h - 4);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      ctx.font = '700 9px monospace';
+      ctx.fillStyle = pal.accent;
+      ctx.textAlign = 'left';
+      ctx.fillText(`SC ${keyLabel}`, 4, h - 3);
+      ctx.fillStyle = grDb > 0.1 ? pal.amber : pal.inkSec;
+      ctx.textAlign = 'right';
+      ctx.fillText(`DUCK -${grDb.toFixed(1)}dB`, w - 4, 10);
+      ctx.restore();
+    };
+
+    draw();
+    return dspHost.subscribeTelemetry(draw);
+  }, [targetTrackId, keyTrackId, keyLabel]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={220}
+      height={36}
+      aria-label={`Live sidechain ducking trace keyed by ${keyLabel}`}
+      style={{
+        width: '100%',
+        height: '36px',
+        display: 'block',
+        border: '1px solid var(--border-studio)',
+        borderRadius: '3px',
+      }}
+    />
+  );
+};
 
 /**
  * Console fader taper:
@@ -238,31 +368,124 @@ const ChannelMeterCanvas: React.FC<{ trackId: string; stereo?: boolean; segments
   );
 };
 
+type AuxReturnEntry =
+  | { kind: 'fixed'; id: AuxReturnId; label: string }
+  | { kind: 'dynamic'; id: string; auxIdx: number; label: string; track: DAWTrack };
+
+function collectActiveAuxReturns(
+  tracks: readonly DAWTrack[],
+  auxBuses: Readonly<Record<number, string>>,
+): AuxReturnEntry[] {
+  const entries: AuxReturnEntry[] = [
+    { kind: 'fixed', id: 'a', label: 'AUX A' },
+    { kind: 'fixed', id: 'b', label: 'AUX B' },
+  ];
+  const byIdx = new Map<number, DAWTrack>();
+  for (const [idxStr, tid] of Object.entries(auxBuses ?? {})) {
+    const idx = Number(idxStr);
+    if (!Number.isInteger(idx) || idx < 2 || idx > 15 || !tid) continue;
+    const tr = tracks.find((t) => t.id === tid);
+    if (tr) byIdx.set(idx, tr);
+  }
+  for (const tr of tracks) {
+    if (tr.type !== 'aux') continue;
+    let alreadyMapped = false;
+    for (const mapped of byIdx.values()) {
+      if (mapped.id === tr.id) {
+        alreadyMapped = true;
+        break;
+      }
+    }
+    if (alreadyMapped) continue;
+    if (tr.id.startsWith('aux-')) {
+      const idx = Number(tr.id.slice(4));
+      if (Number.isInteger(idx) && idx >= 2 && idx <= 15 && !byIdx.has(idx)) {
+        byIdx.set(idx, tr);
+      }
+    }
+  }
+  const sortedIndices = Array.from(byIdx.keys()).sort((a, b) => a - b);
+  for (const auxIdx of sortedIndices) {
+    const track = byIdx.get(auxIdx)!;
+    entries.push({
+      kind: 'dynamic',
+      id: track.id,
+      auxIdx,
+      label: `AUX ${auxIdx + 1}`,
+      track,
+    });
+  }
+  return entries;
+}
+
+function formatAuxBankRange(visible: readonly AuxReturnEntry[]): string {
+  if (visible.length === 0) return 'AUX';
+  if (visible.length === 1) return visible[0].label;
+  const first = visible[0].label.replace('AUX ', '');
+  const last = visible[visible.length - 1].label.replace('AUX ', '');
+  return `AUX ${first}–${last}`;
+}
+
 interface AuxReturnMiniStripProps {
-  auxId: AuxReturnId;
+  entry: AuxReturnEntry;
   compact?: boolean;
   inspecting: boolean;
   onToggleInspect: () => void;
+  onOpenFx?: (trackId: string) => void;
 }
 
 const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
-  auxId,
+  entry,
   compact = false,
   inspecting,
   onToggleInspect,
+  onOpenFx,
 }) => {
-  const aux = useDawStore((s) => s.auxReturns[auxId]);
+  const fixedId: AuxReturnId = entry.kind === 'fixed' ? entry.id : 'a';
+  const fixedAux = useDawStore((s) => s.auxReturns[fixedId]);
   const updateAuxReturn = useDawStore((s) => s.updateAuxReturn);
   const addAuxReturnDevice = useDawStore((s) => s.addAuxReturnDevice);
   const updateAuxReturnDevice = useDawStore((s) => s.updateAuxReturnDevice);
   const removeAuxReturnDevice = useDawStore((s) => s.removeAuxReturnDevice);
+  const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
+  const addTrackDevice = useDawStore((s) => s.addTrackDevice);
+  const updateTrackDevice = useDawStore((s) => s.updateTrackDevice);
+  const removeTrackDevice = useDawStore((s) => s.removeTrackDevice);
 
-  const label = auxId === 'a' ? 'AUX A' : 'AUX B';
-  const color = auxId === 'a' ? 'var(--accent)' : 'var(--violet)';
-  const gainPct = Math.max(0, Math.min(100, ((aux.gainDb + 48) / 60) * 100));
-  const activeCount = aux.devices.filter((d) => d.enabled && !d.bypassed).length;
+  const isFixed = entry.kind === 'fixed';
+  const dynTrack = entry.kind === 'dynamic' ? entry.track : null;
+  const label = entry.label;
+  const color = isFixed
+    ? entry.id === 'a'
+      ? 'var(--accent)'
+      : 'var(--violet)'
+    : dynTrack?.color || 'var(--cyan)';
+  const defaultFxKind: 'reverb' | 'delay' = isFixed
+    ? entry.id === 'a'
+      ? 'reverb'
+      : 'delay'
+    : entry.auxIdx % 2 === 0
+      ? 'reverb'
+      : 'delay';
+  const defaultFxShort = defaultFxKind === 'reverb' ? 'REV' : 'DLY';
 
-  const syncAux = () => {
+  const dynVol = dynTrack ? (dynTrack.mixer?.volume ?? dynTrack.volume ?? 1) : 1;
+  const dynFaderNorm = volumeToFaderNorm(dynVol);
+  const gainPct = isFixed
+    ? Math.max(0, Math.min(100, ((fixedAux.gainDb + 48) / 60) * 100))
+    : Math.max(0, Math.min(100, dynFaderNorm * 100));
+  const dbLabel = isFixed
+    ? fixedAux.gainDb <= -47.5
+      ? '-∞'
+      : `${fixedAux.gainDb > 0 ? '+' : ''}${fixedAux.gainDb.toFixed(0)}dB`
+    : `${formatVolDb(dynVol)}dB`;
+  const isMuted = isFixed ? fixedAux.mute : Boolean(dynTrack?.mixer?.muted ?? dynTrack?.muted);
+  const isSolo = isFixed ? fixedAux.solo : Boolean(dynTrack?.mixer?.solo ?? dynTrack?.solo);
+  const panVal = isFixed ? (fixedAux.pan ?? 0) : (dynTrack?.mixer?.pan ?? dynTrack?.pan ?? 0);
+  const devices: readonly Device[] = isFixed ? fixedAux.devices : (dynTrack?.devices ?? []);
+  const activeCount = devices.filter((d) => d.enabled && !d.bypassed).length;
+
+  const syncFixedAux = () => {
     dspHost.syncAuxReturns(useDawStore.getState().auxReturns);
   };
 
@@ -279,50 +502,65 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
           <input
             type="range"
             aria-label={`${label} return gain`}
-            min={-48}
-            max={12}
-            step={0.5}
-            value={aux.gainDb}
+            min={isFixed ? -48 : 0}
+            max={isFixed ? 12 : 1}
+            step={isFixed ? 0.5 : 0.005}
+            value={isFixed ? fixedAux.gainDb : dynFaderNorm}
             onChange={(e) => {
-              updateAuxReturn(auxId, { gainDb: parseFloat(e.target.value) });
-              syncAux();
+              const v = parseFloat(e.target.value);
+              if (isFixed) {
+                updateAuxReturn(entry.id, { gainDb: v });
+                syncFixedAux();
+              } else if (dynTrack) {
+                updateTrackMixer(dynTrack.id, { volume: faderNormToVolume(v) });
+              }
             }}
             onDoubleClick={() => {
-              updateAuxReturn(auxId, { gainDb: 0 });
-              syncAux();
+              if (isFixed) {
+                updateAuxReturn(entry.id, { gainDb: 0 });
+                syncFixedAux();
+              } else if (dynTrack) {
+                updateTrackMixer(dynTrack.id, { volume: VOLUME_BOUNDS.default });
+              }
             }}
           />
         </div>
       </Tooltip>
 
-      <span className="wb-aux-db">
-        {aux.gainDb <= -47.5 ? '-∞' : `${aux.gainDb > 0 ? '+' : ''}${aux.gainDb.toFixed(0)}dB`}
-      </span>
+      <span className="wb-aux-db">{dbLabel}</span>
 
-      <Tooltip title={aux.mute ? `Unmute ${label}` : `Mute ${label}`}>
+      <Tooltip title={isMuted ? `Unmute ${label}` : `Mute ${label}`}>
         <button
           type="button"
-          className={`wb-msr-btn wb-aux-ms ${aux.mute ? 'm-on' : ''}`}
-          aria-pressed={aux.mute}
+          className={`wb-msr-btn wb-aux-ms ${isMuted ? 'm-on' : ''}`}
+          aria-pressed={isMuted}
           aria-label={`Mute ${label}`}
           onClick={() => {
-            updateAuxReturn(auxId, { mute: !aux.mute });
-            syncAux();
+            if (isFixed) {
+              updateAuxReturn(entry.id, { mute: !isMuted });
+              syncFixedAux();
+            } else if (dynTrack) {
+              updateTrackMixer(dynTrack.id, { muted: !isMuted });
+            }
           }}
         >
           M
         </button>
       </Tooltip>
 
-      <Tooltip title={aux.solo ? `Unsolo ${label}` : `Solo ${label}`}>
+      <Tooltip title={isSolo ? `Unsolo ${label}` : `Solo ${label}`}>
         <button
           type="button"
-          className={`wb-msr-btn wb-aux-ms ${aux.solo ? 's-on' : ''}`}
-          aria-pressed={aux.solo}
+          className={`wb-msr-btn wb-aux-ms ${isSolo ? 's-on' : ''}`}
+          aria-pressed={isSolo}
           aria-label={`Solo ${label}`}
           onClick={() => {
-            updateAuxReturn(auxId, { solo: !aux.solo });
-            syncAux();
+            if (isFixed) {
+              updateAuxReturn(entry.id, { solo: !isSolo });
+              syncFixedAux();
+            } else if (dynTrack) {
+              updateTrackMixer(dynTrack.id, { solo: !isSolo });
+            }
           }}
         >
           S
@@ -330,34 +568,38 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
       </Tooltip>
 
       <Tooltip
-        title={aux.devices.length > 0 ? `Inspect ${label} FX` : `Add ${auxId === 'a' ? 'Reverb' : 'Delay'} to ${label}`}
+        title={devices.length > 0 ? `Inspect ${label} FX` : `Add ${defaultFxKind === 'reverb' ? 'Reverb' : 'Delay'} to ${label}`}
         description={
-          aux.devices.length > 0
-            ? `Inspect, edit, bypass, or delete ${aux.devices.length} FX on ${label}`
-            : `Insert a ${auxId === 'a' ? 'Hall Reverb' : 'Tempo Delay'} on ${label} return`
+          devices.length > 0
+            ? `Inspect, edit, bypass, or delete ${devices.length} FX on ${label}`
+            : `Insert a ${defaultFxKind === 'reverb' ? 'Hall Reverb' : 'Tempo Delay'} on ${label} return`
         }
       >
         <button
           type="button"
-          className={`wb-btn-xs ${inspecting || aux.devices.length > 0 ? 'is-cyan' : ''}`}
+          className={`wb-btn-xs ${inspecting || devices.length > 0 ? 'is-cyan' : ''}`}
           aria-expanded={inspecting}
           onClick={() => {
-            if (aux.devices.length === 0) {
-              addAuxReturnDevice(auxId, auxId === 'a' ? 'reverb' : 'delay');
-              syncAux();
+            if (devices.length === 0) {
+              if (isFixed) {
+                addAuxReturnDevice(entry.id, defaultFxKind);
+                syncFixedAux();
+              } else if (dynTrack) {
+                addTrackDevice(dynTrack.id, defaultFxKind);
+              }
             }
             onToggleInspect();
           }}
         >
-          {aux.devices.length > 0 ? (
+          {devices.length > 0 ? (
             <>
               <SlidersHorizontal size={9} />
-              <span>{activeCount}/{aux.devices.length}FX</span>
+              <span>{activeCount}/{devices.length}FX</span>
             </>
           ) : (
             <>
               <Plus size={9} />
-              <span>{auxId === 'a' ? 'REV' : 'DLY'}</span>
+              <span>{defaultFxShort}</span>
             </>
           )}
         </button>
@@ -366,14 +608,14 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
       {inspecting && (
         <div className="wb-aux-inspector" onClick={(e) => e.stopPropagation()}>
           <div className="wb-aux-slot-row">
-            <span className="wb-aux-slot-name">PAN {formatPan(aux.pan ?? 0)}</span>
+            <span className="wb-aux-slot-name">PAN {formatPan(panVal)}</span>
             <div
               className="wb-color-slider is-slim wb-aux-slider"
               style={{ '--band-color': color } as React.CSSProperties}
             >
               <div
                 className="wb-color-slider-fill"
-                style={{ width: `${Math.max(0, Math.min(100, (((aux.pan ?? 0) + 1) / 2) * 100))}%` }}
+                style={{ width: `${Math.max(0, Math.min(100, ((panVal + 1) / 2) * 100))}%` }}
               />
               <input
                 type="range"
@@ -381,14 +623,23 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
                 min={-1}
                 max={1}
                 step={0.02}
-                value={aux.pan ?? 0}
+                value={panVal}
                 onChange={(e) => {
-                  updateAuxReturn(auxId, { pan: parseFloat(e.target.value) });
-                  syncAux();
+                  const v = parseFloat(e.target.value);
+                  if (isFixed) {
+                    updateAuxReturn(entry.id, { pan: v });
+                    syncFixedAux();
+                  } else if (dynTrack) {
+                    updateTrackMixer(dynTrack.id, { pan: v });
+                  }
                 }}
                 onDoubleClick={() => {
-                  updateAuxReturn(auxId, { pan: 0 });
-                  syncAux();
+                  if (isFixed) {
+                    updateAuxReturn(entry.id, { pan: 0 });
+                    syncFixedAux();
+                  } else if (dynTrack) {
+                    updateTrackMixer(dynTrack.id, { pan: 0 });
+                  }
                 }}
               />
             </div>
@@ -397,8 +648,12 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
                 type="button"
                 className="wb-btn-xs"
                 onClick={() => {
-                  addAuxReturnDevice(auxId, 'reverb');
-                  syncAux();
+                  if (isFixed) {
+                    addAuxReturnDevice(entry.id, 'reverb');
+                    syncFixedAux();
+                  } else if (dynTrack) {
+                    addTrackDevice(dynTrack.id, 'reverb');
+                  }
                 }}
               >
                 +REV
@@ -407,16 +662,30 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
                 type="button"
                 className="wb-btn-xs"
                 onClick={() => {
-                  addAuxReturnDevice(auxId, 'delay');
-                  syncAux();
+                  if (isFixed) {
+                    addAuxReturnDevice(entry.id, 'delay');
+                    syncFixedAux();
+                  } else if (dynTrack) {
+                    addTrackDevice(dynTrack.id, 'delay');
+                  }
                 }}
               >
                 +DLY
               </button>
+              {!isFixed && dynTrack && onOpenFx && (
+                <button
+                  type="button"
+                  className="wb-btn-xs is-cyan"
+                  aria-label={`Open ${label} FX rack`}
+                  onClick={() => onOpenFx(dynTrack.id)}
+                >
+                  RACK
+                </button>
+              )}
             </div>
           </div>
 
-          {aux.devices.map((dev) => {
+          {devices.map((dev) => {
             const isOn = dev.enabled && !dev.bypassed;
             const spec = readAuxParamSpec(dev);
             const displayVal =
@@ -429,8 +698,12 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
                   aria-label={`${isOn ? 'Bypass' : 'Enable'} ${dev.name}`}
                   aria-pressed={isOn}
                   onClick={() => {
-                    updateAuxReturnDevice(auxId, dev.id, { enabled: true, bypassed: isOn });
-                    syncAux();
+                    if (isFixed) {
+                      updateAuxReturnDevice(entry.id, dev.id, { enabled: true, bypassed: isOn });
+                      syncFixedAux();
+                    } else if (dynTrack) {
+                      updateTrackDevice(dynTrack.id, dev.id, { enabled: true, bypassed: isOn });
+                    }
                   }}
                 >
                   <Power size={9} />
@@ -446,12 +719,21 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
                     step={spec.step}
                     value={spec.value}
                     onChange={(e) => {
-                      updateAuxReturnDevice(auxId, dev.id, {
-                        enabled: true,
-                        bypassed: false,
-                        params: { [spec.key]: parseFloat(e.target.value) },
-                      });
-                      syncAux();
+                      const val = parseFloat(e.target.value);
+                      if (isFixed) {
+                        updateAuxReturnDevice(entry.id, dev.id, {
+                          enabled: true,
+                          bypassed: false,
+                          params: { [spec.key]: val },
+                        });
+                        syncFixedAux();
+                      } else if (dynTrack) {
+                        updateTrackDevice(dynTrack.id, dev.id, {
+                          enabled: true,
+                          bypassed: false,
+                          params: { ...(dev.params ?? {}), [spec.key]: val },
+                        });
+                      }
                     }}
                   />
                   <span>{displayVal}</span>
@@ -462,8 +744,12 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
                     className="wb-msr-btn"
                     aria-label={`Remove ${dev.name}`}
                     onClick={() => {
-                      removeAuxReturnDevice(auxId, dev.id);
-                      syncAux();
+                      if (isFixed) {
+                        removeAuxReturnDevice(entry.id, dev.id);
+                        syncFixedAux();
+                      } else if (dynTrack) {
+                        removeTrackDevice(dynTrack.id, dev.id);
+                      }
                     }}
                   >
                     <Trash2 size={9} />
@@ -480,8 +766,8 @@ const AuxReturnMiniStrip: React.FC<AuxReturnMiniStripProps> = ({
 
 interface GroupBusColumnProps {
   tracks: readonly DAWTrack[];
-  inspectAuxId: AuxReturnId | null;
-  onToggleInspectAux: (auxId: AuxReturnId) => void;
+  inspectAuxId: string | null;
+  onToggleInspectAux: (auxId: string) => void;
   onOpenFx: (trackId: string) => void;
 }
 
@@ -493,10 +779,62 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
 }) => {
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
   const ensureGroupBusTrack = useDawStore((s) => s.ensureGroupBusTrack);
+  const auxBuses = useDawStore((s) => s.auxBuses);
   const vcaState = useDawStore((s) => s.vcaGroups);
+  const setVcaGroups = useDawStore((s) => s.setVcaGroups);
   const setVcaGain = useDawStore((s) => s.setVcaGain);
   const setVcaMute = useDawStore((s) => s.setVcaMute);
   const setVcaSolo = useDawStore((s) => s.setVcaSolo);
+  const [vcaPage, setVcaPage] = useState(0);
+  const [auxPage, setAuxPage] = useState(0);
+
+  const auxEntries = useMemo(
+    () => collectActiveAuxReturns(tracks, auxBuses),
+    [tracks, auxBuses],
+  );
+  const inspectedEntry = useMemo(
+    () => (inspectAuxId ? auxEntries.find((e) => e.id === inspectAuxId) ?? null : null),
+    [auxEntries, inspectAuxId],
+  );
+  const auxPageCount = Math.max(1, Math.ceil(auxEntries.length / AUX_RETURNS_PER_PAGE));
+  const safeAuxPage = Math.max(0, Math.min(auxPage, auxPageCount - 1));
+  const visibleAuxEntries = useMemo(
+    () =>
+      inspectedEntry
+        ? [inspectedEntry]
+        : auxEntries.slice(
+            safeAuxPage * AUX_RETURNS_PER_PAGE,
+            (safeAuxPage + 1) * AUX_RETURNS_PER_PAGE,
+          ),
+    [auxEntries, inspectedEntry, safeAuxPage],
+  );
+
+  const activeVcaCount = Math.max(4, Math.min(MAX_VCA_COUNT, vcaState.length));
+  const vcaPageCount = Math.max(1, Math.ceil(activeVcaCount / VCAS_PER_PAGE));
+  const safeVcaPage = Math.max(0, Math.min(vcaPage, vcaPageCount - 1));
+  const visibleVcaIndices = useMemo(() => {
+    const start = safeVcaPage * VCAS_PER_PAGE;
+    const end = Math.min(activeVcaCount, start + VCAS_PER_PAGE);
+    const out: number[] = [];
+    for (let i = start; i < end; i++) out.push(i);
+    return out;
+  }, [safeVcaPage, activeVcaCount]);
+
+  const handleAddVca = () => {
+    if (activeVcaCount >= MAX_VCA_COUNT) return;
+    const base = Array.from({ length: activeVcaCount }, (_, idx) => {
+      const found = vcaState.find((v) => v.index === idx) ?? vcaState[idx];
+      return found
+        ? { ...found, index: idx }
+        : { index: idx, name: `VCA ${idx + 1}`, gain: 1, muted: false, solo: false };
+    });
+    const nextIdx = base.length;
+    setVcaGroups([
+      ...base,
+      { index: nextIdx, name: `VCA ${nextIdx + 1}`, gain: 1, muted: false, solo: false },
+    ]);
+    setVcaPage(Math.floor(nextIdx / VCAS_PER_PAGE));
+  };
 
   const handleVcaGain = (idx: number, gain: number) => {
     setVcaGain(idx, gain);
@@ -539,7 +877,7 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
 
   return (
     <div className="wb-bus-aux-col" aria-label="Group Buses and Aux Returns">
-      {!inspectAuxId &&
+      {!inspectedEntry &&
         groups.map((grp) => {
           const isActive = Boolean(grp.busTrack) || grp.members.length > 0;
           const faderPct = Math.max(0, Math.min(100, grp.faderNorm * 100));
@@ -620,29 +958,93 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
           );
         })}
 
-      {(!inspectAuxId || inspectAuxId === 'a') && (
-        <AuxReturnMiniStrip
-          auxId="a"
-          inspecting={inspectAuxId === 'a'}
-          onToggleInspect={() => onToggleInspectAux('a')}
-        />
-      )}
-      {(!inspectAuxId || inspectAuxId === 'b') && (
-        <AuxReturnMiniStrip
-          auxId="b"
-          inspecting={inspectAuxId === 'b'}
-          onToggleInspect={() => onToggleInspectAux('b')}
-        />
+      {!inspectedEntry && auxPageCount > 1 && (
+        <div className="wb-aux-bank-bar" aria-label="Aux return bank selector">
+          <span className="wb-aux-badge">{formatAuxBankRange(visibleAuxEntries)}</span>
+          <div className="wb-aux-slot-actions">
+            <button
+              type="button"
+              className="wb-btn-xs"
+              aria-label="Previous aux returns page"
+              disabled={safeAuxPage <= 0}
+              onClick={() => setAuxPage((p) => Math.max(0, p - 1))}
+            >
+              <ChevronLeft size={9} />
+            </button>
+            <span className="wb-aux-db">
+              {safeAuxPage + 1}/{auxPageCount}
+            </span>
+            <button
+              type="button"
+              className="wb-btn-xs"
+              aria-label="Next aux returns page"
+              disabled={safeAuxPage >= auxPageCount - 1}
+              onClick={() => setAuxPage((p) => Math.min(auxPageCount - 1, p + 1))}
+            >
+              <ChevronRight size={9} />
+            </button>
+          </div>
+        </div>
       )}
 
-      {!inspectAuxId && (
-        <div className="wb-group-strip wb-vca-strip" aria-label="VCA Masters 1 to 4">
+      {visibleAuxEntries.map((entry) => (
+        <AuxReturnMiniStrip
+          key={entry.id}
+          entry={entry}
+          inspecting={inspectedEntry?.id === entry.id}
+          onToggleInspect={() => onToggleInspectAux(entry.id)}
+          onOpenFx={onOpenFx}
+        />
+      ))}
+
+      {!inspectedEntry && (
+        <div className="wb-group-strip wb-vca-strip" aria-label={`VCA Masters 1 to ${activeVcaCount}`}>
           <div className="wb-group-strip-head wb-vca-head">
-            <span className="wb-aux-badge">VCA 1–4</span>
-            <span className="wb-aux-db">MASTERS</span>
+            <span className="wb-aux-badge">
+              VCA {safeVcaPage * VCAS_PER_PAGE + 1}–{Math.min(activeVcaCount, (safeVcaPage + 1) * VCAS_PER_PAGE)}
+            </span>
+            <div className="wb-aux-slot-actions">
+              {vcaPageCount > 1 && (
+                <>
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    aria-label="Previous VCA page"
+                    disabled={safeVcaPage <= 0}
+                    onClick={() => setVcaPage((p) => Math.max(0, p - 1))}
+                  >
+                    <ChevronLeft size={9} />
+                  </button>
+                  <span className="wb-aux-db">
+                    {safeVcaPage + 1}/{vcaPageCount}
+                  </span>
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    aria-label="Next VCA page"
+                    disabled={safeVcaPage >= vcaPageCount - 1}
+                    onClick={() => setVcaPage((p) => Math.min(vcaPageCount - 1, p + 1))}
+                  >
+                    <ChevronRight size={9} />
+                  </button>
+                </>
+              )}
+              {activeVcaCount < MAX_VCA_COUNT && (
+                <Tooltip title={`Add VCA ${activeVcaCount + 1}`} description="Expand VCA masters up to 16 groups">
+                  <button
+                    type="button"
+                    className="wb-btn-xs"
+                    aria-label="Add VCA group"
+                    onClick={handleAddVca}
+                  >
+                    <Plus size={9} />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
           </div>
           <div className="wb-vca-grid">
-            {VCA_INDICES.map((vIdx) => {
+            {visibleVcaIndices.map((vIdx) => {
               const vca =
                 vcaState.find((v) => v.index === vIdx) ??
                 vcaState[vIdx] ?? {
@@ -654,7 +1056,7 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
                 };
               const vcaName = vca.name?.trim() || `VCA ${vIdx + 1}`;
               const membersCount = tracks.filter((t) => t.bus?.vcaIndex === vIdx).length;
-              const pct = Math.max(0, Math.min(100, (vca.gain / 2) * 100));
+              const pct = Math.max(0, Math.min(100, (vca.gain / 2.5) * 100));
               return (
                 <div key={vIdx} className="wb-vca-item">
                   <span
@@ -673,7 +1075,7 @@ const GroupBusColumn: React.FC<GroupBusColumnProps> = ({
                       type="range"
                       aria-label={`${vcaName} gain`}
                       min={0}
-                      max={2}
+                      max={2.5}
                       step={0.02}
                       value={vca.gain}
                       onChange={(e) => handleVcaGain(vIdx, parseFloat(e.target.value))}
@@ -714,8 +1116,8 @@ interface RoutingMatrixPaneProps {
   channels: readonly DAWTrack[];
   allTracks: readonly DAWTrack[];
   selectedTrack?: DAWTrack;
-  inspectAuxId: AuxReturnId | null;
-  onToggleInspectAux: (auxId: AuxReturnId) => void;
+  inspectAuxId: string | null;
+  onToggleInspectAux: (auxId: string) => void;
   onSelectChannel: (trackId: string) => void;
   onOpenFx: (trackId: string) => void;
 }
@@ -732,6 +1134,10 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
   const ensureDynamicAuxTrack = useDawStore((s) => s.ensureDynamicAuxTrack);
   const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
+  const dimSolo = useDawStore((s) => s.dimSolo);
+  const setDimSolo = useDawStore((s) => s.setDimSolo);
+  const setVcaGain = useDawStore((s) => s.setVcaGain);
+  const auxBuses = useDawStore((s) => s.auxBuses);
   const selection = useDawStore((s) => s.selection);
   const duration = useDawStore((s) => s.duration);
   const automationLanes = useDawStore((s) => s.automationLanes);
@@ -798,11 +1204,22 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
     safeAuxBank * AUX_SENDS_PER_BANK,
     (safeAuxBank + 1) * AUX_SENDS_PER_BANK,
   );
-  const primaryTap: NonNullable<SendSlot['tap']> = extraSends[0]?.tap ?? 'post-fader';
+  const getSendTapForAux = (auxIdx: number): NonNullable<SendSlot['tap']> =>
+    extraSends.find((s) => s.auxIdx === auxIdx)?.tap ?? 'post-fader';
+
+  const sendATap = getSendTapForAux(0);
+  const sendBTap = getSendTapForAux(1);
+  const scKeyTrack = useMemo(
+    () => (targetBus.sidechainSource ? allTracks.find((t) => t.id === targetBus.sidechainSource) ?? null : null),
+    [allTracks, targetBus.sidechainSource],
+  );
 
   const handleAssignVca = (rawVal: string) => {
     if (!targetTrack) return;
     const vcaIndex = rawVal === '' ? null : Number(rawVal);
+    if (vcaIndex !== null && vcaIndex >= vcaGroups.length) {
+      setVcaGain(vcaIndex, 1);
+    }
     updateTrackBus(targetTrack.id, { vcaIndex });
     dawEngine.setTrackVca(targetTrack.id, vcaIndex);
   };
@@ -814,23 +1231,44 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
     dawEngine.setTrackSoloSafe(targetTrack.id, next);
   };
 
-  const handleCycleSendTap = () => {
+  const handleToggleSmartSolo = () => {
+    const next = !dimSolo;
+    setDimSolo(next);
+    dawEngine.setDimSolo(next);
+    if (next && targetTrack) {
+      const outBus = targetBus.outBus || 'master';
+      if (outBus !== 'master') {
+        const grpTrack = allTracks.find((t) => t.id === outBus);
+        if (grpTrack && !grpTrack.bus?.soloSafe) {
+          updateTrackBus(grpTrack.id, { soloSafe: true });
+          dawEngine.setTrackSoloSafe(grpTrack.id, true);
+        }
+      }
+    }
+  };
+
+  const handleCycleSlotTap = (auxIdx: number) => {
     if (!targetTrack) return;
-    const idx = SEND_TAPS.findIndex((t) => t.id === primaryTap);
+    const curTap = getSendTapForAux(auxIdx);
+    const idx = SEND_TAPS.findIndex((t) => t.id === curTap);
     const nextTap = SEND_TAPS[(idx + 1) % SEND_TAPS.length].id;
-    const hasAux0 = extraSends.some((s) => s.auxIdx === 0);
-    const hasAux1 = extraSends.some((s) => s.auxIdx === 1);
-    const syncedBase: SendSlot[] = extraSends.map((s) => ({
+    const baseSends: SendSlot[] = extraSends.map((s) => ({
       ...s,
       gain: s.auxIdx === 0 ? targetBus.sendA : s.auxIdx === 1 ? targetBus.sendB : s.gain,
-      tap: nextTap,
     }));
-    if (!hasAux0) syncedBase.unshift({ auxIdx: 0, gain: targetBus.sendA, tap: nextTap });
-    if (!hasAux1) syncedBase.splice(1, 0, { auxIdx: 1, gain: targetBus.sendB, tap: nextTap });
-    updateTrackBus(targetTrack.id, { sends: syncedBase });
-    for (const s of syncedBase) {
-      dawEngine.setTrackSend(targetTrack.id, s);
+    if (!baseSends.some((s) => s.auxIdx === 0)) {
+      baseSends.push({ auxIdx: 0, gain: targetBus.sendA, tap: sendATap });
     }
+    if (!baseSends.some((s) => s.auxIdx === 1)) {
+      baseSends.push({ auxIdx: 1, gain: targetBus.sendB, tap: sendBTap });
+    }
+    const exists = baseSends.some((s) => s.auxIdx === auxIdx);
+    const nextSends: SendSlot[] = exists
+      ? baseSends.map((s) => (s.auxIdx === auxIdx ? { ...s, tap: nextTap } : s))
+      : [...baseSends, { auxIdx, gain: 0.25, tap: nextTap }];
+    updateTrackBus(targetTrack.id, { sends: nextSends });
+    const changed = nextSends.find((s) => s.auxIdx === auxIdx);
+    if (changed) dawEngine.setTrackSend(targetTrack.id, changed);
   };
 
   const handleUpdatePrimarySend = (auxIdx: 0 | 1, gain: number) => {
@@ -840,36 +1278,39 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
       applyScopedTrackParam(targetTrack.id, key, gain);
       return;
     }
-    const hasEntry = extraSends.some((s) => s.auxIdx === auxIdx);
-    const nextSends = hasEntry
-      ? extraSends.map((s) => (s.auxIdx === auxIdx ? { ...s, gain } : s))
-      : undefined;
+    const existingSlot = extraSends.find((s) => s.auxIdx === auxIdx);
+    const nextSlot: SendSlot = existingSlot
+      ? { ...existingSlot, gain }
+      : { auxIdx, gain, tap: 'post-fader' };
+    const nextSends = existingSlot
+      ? extraSends.map((s) => (s.auxIdx === auxIdx ? nextSlot : s))
+      : [...extraSends, nextSlot];
     updateTrackBus(targetTrack.id, {
       [key]: gain,
-      ...(nextSends ? { sends: nextSends } : {}),
+      sends: nextSends,
     });
-    if (nextSends) {
-      const changed = nextSends.find((s) => s.auxIdx === auxIdx);
-      if (changed) dawEngine.setTrackSend(targetTrack.id, changed);
-    }
+    dawEngine.setTrackSend(targetTrack.id, nextSlot);
     recordBusAuto(key, gain);
   };
 
-  const handleAddDynamicAux = () => {
+  const handleAddDynamicAux = (explicitIdx?: number) => {
     if (!targetTrack) return;
     const used = new Set(extraSends.map((s) => s.auxIdx));
-    let nextIdx = 2;
-    while (used.has(nextIdx) && nextIdx < 16) nextIdx += 1;
-    if (nextIdx >= 16) return;
+    let nextIdx = explicitIdx !== undefined ? explicitIdx : 2;
+    if (explicitIdx === undefined) {
+      while (used.has(nextIdx) && nextIdx < 16) nextIdx += 1;
+    }
+    if (nextIdx < 2 || nextIdx >= 16 || used.has(nextIdx)) return;
     const auxTrack = ensureDynamicAuxTrack(nextIdx);
     if (auxTrack.id === targetTrack.id) return;
-    const slot: SendSlot = { auxIdx: nextIdx, gain: 0.25, tap: primaryTap, followPan: true };
+    const slot: SendSlot = { auxIdx: nextIdx, gain: 0.25, tap: 'post-fader', followPan: true };
     const updatedSends = [...extraSends, slot];
     updateTrackBus(targetTrack.id, { sends: updatedSends });
     dawEngine.setAuxBus(nextIdx, auxTrack.id);
     dawEngine.setTrackSend(targetTrack.id, slot);
-    const nextDynamicCount = updatedSends.filter((s) => s.auxIdx >= 2).length;
-    setAuxBankPage(Math.floor((nextDynamicCount - 1) / AUX_SENDS_PER_BANK));
+    const sortedDyn = updatedSends.filter((s) => s.auxIdx >= 2).sort((a, b) => a.auxIdx - b.auxIdx);
+    const pos = sortedDyn.findIndex((s) => s.auxIdx === nextIdx);
+    if (pos >= 0) setAuxBankPage(Math.floor(pos / AUX_SENDS_PER_BANK));
   };
 
   const handleUpdateDynamicSend = (auxIdx: number, patch: Partial<SendSlot>) => {
@@ -946,7 +1387,7 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                 </select>
               </Tooltip>
 
-              <Tooltip title="VCA Group" description="Assign channel to VCA Master 1–4">
+              <Tooltip title="VCA Group" description="Assign channel to VCA Master 1–16">
                 <select
                   className="wb-route-select"
                   aria-label={`${targetTrack.name} VCA group`}
@@ -954,7 +1395,7 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                   onChange={(e) => handleAssignVca(e.target.value)}
                 >
                   <option value="">VCA: OFF</option>
-                  {VCA_INDICES.map((vIdx) => {
+                  {ALL_VCA_INDICES.map((vIdx) => {
                     const vca = vcaGroups.find((v) => v.index === vIdx) ?? vcaGroups[vIdx];
                     return (
                       <option key={vIdx} value={String(vIdx)}>
@@ -978,26 +1419,54 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                     SAFE
                   </button>
                 </Tooltip>
-                <Tooltip title="Send Tap Point" description="Cycle sends between Pre-FX, Pre-Fader, and Post-Fader">
+                <Tooltip
+                  title="Smart Solo"
+                  description="Dim non-soloed tracks (-12 dB) while preserving routed group buses and aux returns"
+                >
                   <button
                     type="button"
-                    className="wb-btn-xs"
-                    aria-label={`${targetTrack.name} send tap`}
-                    onClick={handleCycleSendTap}
+                    className={`wb-btn-xs ${dimSolo ? 'is-cyan' : ''}`}
+                    aria-pressed={dimSolo}
+                    aria-label="Smart Solo"
+                    onClick={handleToggleSmartSolo}
                   >
-                    {SEND_TAPS.find((t) => t.id === primaryTap)?.label ?? 'POST'}
+                    SMART SOLO
                   </button>
                 </Tooltip>
-                <Tooltip title="Add Aux Send (up to 16)" description="Add another dynamic aux send slot on this channel">
+                <Tooltip title="Add Aux Send (up to 16)" description="Add next dynamic Aux bus (Aux 3–16) on this channel">
                   <button
                     type="button"
                     className="wb-btn-xs"
-                    disabled={extraSends.filter((s) => s.auxIdx >= 2).length >= 14}
-                    onClick={handleAddDynamicAux}
+                    disabled={dynamicSends.length >= 14}
+                    onClick={() => handleAddDynamicAux()}
                   >
                     +AUX
                   </button>
                 </Tooltip>
+                {dynamicSends.length < 14 && (
+                  <Tooltip title="Pick Specific Aux Bus (Aux 3–16)" description="Route directly to any specific Aux bus 3 through 16">
+                    <select
+                      className="wb-mini-select"
+                      aria-label="Pick Aux bus 3 to 16"
+                      value=""
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isInteger(val) && val >= 2 && val < 16) {
+                          handleAddDynamicAux(val);
+                        }
+                      }}
+                    >
+                      <option value="">AUX {dynamicSends.length + 2}/16</option>
+                      {Array.from({ length: 14 }, (_, i) => i + 2)
+                        .filter((idx) => !extraSends.some((s) => s.auxIdx === idx))
+                        .map((idx) => (
+                          <option key={idx} value={idx}>
+                            Aux {idx + 1}
+                          </option>
+                        ))}
+                    </select>
+                  </Tooltip>
+                )}
                 <Tooltip title={targetBus.polarity ? 'Polarity Inverted (Ø)' : 'Invert Polarity (Ø)'}>
                   <button
                     type="button"
@@ -1033,12 +1502,23 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
 
             <div className="wb-routing-sliders-grid">
               <Tooltip
-                title={`Send A (${Math.round(targetBus.sendA * 100)}%)`}
-                description="Send signal to Aux A return · Double-click to zero"
+                title={`Send A / Aux 1 (${Math.round(targetBus.sendA * 100)}%)`}
+                description="Send signal to Aux 1 return · Double-click to zero"
               >
                 <div className="wb-routing-slider">
                   <div className="wb-routing-slider-head">
-                    <span>SEND A</span>
+                    <span>AUX 1</span>
+                    <button
+                      type="button"
+                      className="wb-preset-pill"
+                      aria-label={`${targetTrack.name} Aux 1 send tap`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCycleSlotTap(0);
+                      }}
+                    >
+                      {SEND_TAPS.find((t) => t.id === sendATap)?.label ?? 'POST'}
+                    </button>
                     <span>{Math.round(targetBus.sendA * 100)}%</span>
                   </div>
                   <div
@@ -1068,12 +1548,23 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
               </Tooltip>
 
               <Tooltip
-                title={`Send B (${Math.round(targetBus.sendB * 100)}%)`}
-                description="Send signal to Aux B return · Double-click to zero"
+                title={`Send B / Aux 2 (${Math.round(targetBus.sendB * 100)}%)`}
+                description="Send signal to Aux 2 return · Double-click to zero"
               >
                 <div className="wb-routing-slider">
                   <div className="wb-routing-slider-head">
-                    <span>SEND B</span>
+                    <span>AUX 2</span>
+                    <button
+                      type="button"
+                      className="wb-preset-pill"
+                      aria-label={`${targetTrack.name} Aux 2 send tap`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCycleSlotTap(1);
+                      }}
+                    >
+                      {SEND_TAPS.find((t) => t.id === sendBTap)?.label ?? 'POST'}
+                    </button>
                     <span>{Math.round(targetBus.sendB * 100)}%</span>
                   </div>
                   <div
@@ -1236,9 +1727,19 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                 <div className="wb-routing-extra-sends">
                   {visibleDynamicSends.map((slot) => {
                     const auxPct = Math.max(0, Math.min(100, slot.gain * 100));
+                    const slotTap = slot.tap ?? 'post-fader';
+                    const auxTrackId = auxBuses[slot.auxIdx] ?? `aux-${slot.auxIdx}`;
                     return (
                       <div key={slot.auxIdx} className="wb-routing-extra-item">
                         <span className="wb-routing-extra-lbl">AUX {slot.auxIdx + 1}</span>
+                        <button
+                          type="button"
+                          className="wb-preset-pill"
+                          aria-label={`${targetTrack.name} Aux ${slot.auxIdx + 1} tap`}
+                          onClick={() => handleCycleSlotTap(slot.auxIdx)}
+                        >
+                          {SEND_TAPS.find((t) => t.id === slotTap)?.label ?? 'POST'}
+                        </button>
                         <div
                           className="wb-color-slider is-slim wb-routing-extra-slider"
                           style={{ '--band-color': 'var(--mint)' } as React.CSSProperties}
@@ -1258,11 +1759,27 @@ const RoutingMatrixPane: React.FC<RoutingMatrixPaneProps> = ({
                           />
                         </div>
                         <span className="wb-routing-extra-val">{Math.round(auxPct)}%</span>
+                        <button
+                          type="button"
+                          className="wb-btn-xs"
+                          aria-label={`Open Aux ${slot.auxIdx + 1} FX`}
+                          onClick={() => onOpenFx(auxTrackId)}
+                        >
+                          FX
+                        </button>
                       </div>
                     );
                   })}
                 </div>
               </>
+            )}
+
+            {scKeyTrack && (
+              <SidechainDuckCanvas
+                targetTrackId={targetTrack.id}
+                keyTrackId={scKeyTrack.id}
+                keyLabel={formatTrackBadgeCode(scKeyTrack)}
+              />
             )}
           </div>
         </>
@@ -1297,6 +1814,8 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
 }) => {
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
+  const controlRoom = useDawStore((s) => s.controlRoom);
+  const setControlRoom = useDawStore((s) => s.setControlRoom);
   const setAutomationPoint = useDawStore((s) => s.setAutomationPoint);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const pushHistory = useDawStore((s) => s.pushHistory);
@@ -1755,17 +2274,17 @@ const ChannelStrip: React.FC<ChannelStripProps> = ({
         </Tooltip>
         {isMaster ? (
           <Tooltip
-            title={bus.dim ? 'Disable Dim' : 'Dim Master (-12 dB)'}
+            title={controlRoom.dim ? 'Disable Dim' : 'Dim Master (-12 dB)'}
             description="Temporarily lower monitoring output by 12 dB"
           >
             <button
               type="button"
-              className={`wb-msr-btn ${bus.dim ? 'm-on' : ''}`}
-              aria-pressed={bus.dim}
+              className={`wb-msr-btn ${controlRoom.dim ? 'm-on' : ''}`}
+              aria-pressed={Boolean(controlRoom.dim)}
               aria-label="Dim Master (-12 dB)"
               onClick={(e) => {
                 e.stopPropagation();
-                updateTrackBus('master', { dim: !bus.dim });
+                setControlRoom({ dim: !controlRoom.dim });
               }}
             >
               DIM
@@ -1828,6 +2347,7 @@ export const Mixer: React.FC<MixerProps> = ({
   const selection = useDawStore((s) => s.selection);
   const duration = useDawStore((s) => s.duration);
   const automationLanes = useDawStore((s) => s.automationLanes);
+  const auxBuses = useDawStore((s) => s.auxBuses);
 
   const selectChannel = (trackId: string) => {
     setSelectedTrackId(trackId);
@@ -1835,8 +2355,30 @@ export const Mixer: React.FC<MixerProps> = ({
   };
 
   const [bankPage, setBankPage] = useState(0);
-  const [inspectAuxId, setInspectAuxId] = useState<AuxReturnId | null>(null);
+  const [inspectAuxId, setInspectAuxId] = useState<string | null>(null);
+  const [mobileAuxPage, setMobileAuxPage] = useState(0);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+
+  const mobileAuxEntries = useMemo(
+    () => collectActiveAuxReturns(tracks, auxBuses),
+    [tracks, auxBuses],
+  );
+  const mobileInspectedAux = useMemo(
+    () => (inspectAuxId ? mobileAuxEntries.find((e) => e.id === inspectAuxId) ?? null : null),
+    [mobileAuxEntries, inspectAuxId],
+  );
+  const mobileAuxPageCount = Math.max(1, Math.ceil(mobileAuxEntries.length / AUX_RETURNS_PER_PAGE));
+  const safeMobileAuxPage = Math.max(0, Math.min(mobileAuxPage, mobileAuxPageCount - 1));
+  const visibleMobileAuxEntries = useMemo(
+    () =>
+      mobileInspectedAux
+        ? [mobileInspectedAux]
+        : mobileAuxEntries.slice(
+            safeMobileAuxPage * AUX_RETURNS_PER_PAGE,
+            (safeMobileAuxPage + 1) * AUX_RETURNS_PER_PAGE,
+          ),
+    [mobileAuxEntries, mobileInspectedAux, safeMobileAuxPage],
+  );
 
   const { nonMaster, master } = useMemo(() => {
     const mst = tracks.find((t) => t.id === 'master');
@@ -2071,18 +2613,47 @@ export const Mixer: React.FC<MixerProps> = ({
               </div>
 
               <div className="wb-aux-dock is-mobile">
-                <AuxReturnMiniStrip
-                  auxId="a"
-                  compact
-                  inspecting={inspectAuxId === 'a'}
-                  onToggleInspect={() => setInspectAuxId((cur) => (cur === 'a' ? null : 'a'))}
-                />
-                <AuxReturnMiniStrip
-                  auxId="b"
-                  compact
-                  inspecting={inspectAuxId === 'b'}
-                  onToggleInspect={() => setInspectAuxId((cur) => (cur === 'b' ? null : 'b'))}
-                />
+                {!mobileInspectedAux && mobileAuxPageCount > 1 && (
+                  <div className="wb-aux-bank-bar" aria-label="Aux return bank selector">
+                    <span className="wb-aux-badge">{formatAuxBankRange(visibleMobileAuxEntries)}</span>
+                    <div className="wb-aux-slot-actions">
+                      <button
+                        type="button"
+                        className="wb-btn-xs"
+                        aria-label="Previous aux returns page"
+                        disabled={safeMobileAuxPage <= 0}
+                        onClick={() => setMobileAuxPage((p) => Math.max(0, p - 1))}
+                      >
+                        <ChevronLeft size={10} />
+                      </button>
+                      <span className="wb-aux-db">
+                        {safeMobileAuxPage + 1}/{mobileAuxPageCount}
+                      </span>
+                      <button
+                        type="button"
+                        className="wb-btn-xs"
+                        aria-label="Next aux returns page"
+                        disabled={safeMobileAuxPage >= mobileAuxPageCount - 1}
+                        onClick={() => setMobileAuxPage((p) => Math.min(mobileAuxPageCount - 1, p + 1))}
+                      >
+                        <ChevronRight size={10} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {visibleMobileAuxEntries.map((entry) => (
+                  <AuxReturnMiniStrip
+                    key={entry.id}
+                    entry={entry}
+                    compact
+                    inspecting={mobileInspectedAux?.id === entry.id}
+                    onToggleInspect={() => setInspectAuxId((cur) => (cur === entry.id ? null : entry.id))}
+                    onOpenFx={(tid) => {
+                      closeChannelSheet();
+                      onOpenTrackFx?.(tid);
+                    }}
+                  />
+                ))}
               </div>
             </div>
           </Modal>
