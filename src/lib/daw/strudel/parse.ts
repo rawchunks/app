@@ -23,7 +23,7 @@ export interface StrudelEvent {
   voiceId?: number; // Isolated voice/layer index inside stack() or multi-line patterns
   drumVoiceId?: number; // 0..15 matching Phase 1 Rust `drums.rs`
   gmMidi?: number; // GM percussion MIDI note number matching `drums.rs::midi_to_voice`
-  synthSound?: string; // e.g. 'sawtooth', 'square', 'triangle', 'sine', 'supersaw'
+  synthSound?: string; // e.g. 'sawtooth', 'square', 'triangle', 'sine', 'supersaw', 'acid', 'swarm'
   gain?: number;
   lpf?: number;
   hpf?: number;
@@ -32,6 +32,13 @@ export interface StrudelEvent {
   delay?: number;
   speed?: number; // Sample/playback speed (negative values reverse playback!)
   reversed?: boolean; // True when `.speed(v < 0)` reverses playback
+  accent?: boolean; // `.accent()` 303 accent emphasis
+  slide?: boolean; // `.slide()` 303/MPE portamento flag
+  acid?: boolean; // `.acid()` 303 voicing flag
+  vintage?: number; // `.vintage()` clock/12-bit warmth depth
+  hyper?: number; // `.hyper()` parallel upward+downward OTT depth
+  fxPlugin?: 'shift' | 'glitch' | 'modal' | 'swarm';
+  fxAmount?: number;
   cycle?: number;
 }
 
@@ -1429,6 +1436,16 @@ interface LayerPlan {
   catSlots: CatSlot[]; // Multiplicative nested cat() slots (outermost -> innermost)
   seqStart: number; // Sub-cycle time window start from seq(...)
   seqEnd: number; // Sub-cycle time window end from seq(...)
+  acid?: boolean;
+  slide?: boolean;
+  accent?: boolean;
+  euclidMute?: { k: number; n: number };
+  amalgam?: number;
+  timeBend?: number;
+  vintage?: number;
+  hyper?: number;
+  fxPlugin?: 'shift' | 'glitch' | 'modal' | 'swarm';
+  fxAmount?: number;
 }
 
 interface ModifierContext {
@@ -1448,6 +1465,16 @@ interface ModifierContext {
   catSlots: CatSlot[];
   seqStart: number;
   seqEnd: number;
+  acid?: boolean;
+  slide?: boolean;
+  accent?: boolean;
+  euclidMute?: { k: number; n: number };
+  amalgam?: number;
+  timeBend?: number;
+  vintage?: number;
+  hyper?: number;
+  fxPlugin?: 'shift' | 'glitch' | 'modal' | 'swarm';
+  fxAmount?: number;
 }
 
 function defaultModifierContext(): ModifierContext {
@@ -1564,6 +1591,31 @@ function applyModifier(
     }
   } else if (m === 'jux') {
     if (next.jux === undefined) next.jux = parseJuxTransformAst(args, rawArgText);
+  } else if (m === 'acid') {
+    next.acid = true;
+    if (next.synthSound === undefined) next.synthSound = 'acid';
+    if (next.lpf === undefined && num !== null) next.lpf = Math.max(120, Math.min(18000, num));
+  } else if (m === 'slide') {
+    next.slide = num === null ? true : num > 0;
+  } else if (m === 'accent') {
+    next.accent = num === null ? true : num > 0;
+    if (next.gain === undefined) next.gain = num !== null && num > 0 ? Math.min(1.8, 1 + num * 0.4) : 1.25;
+  } else if (m === 'euclidmute') {
+    const k = Math.max(0, Math.round(extractNumberArg(args[0]) ?? 1));
+    const n = Math.max(1, Math.min(64, Math.round(extractNumberArg(args[1]) ?? 16)));
+    next.euclidMute = { k: Math.min(k, n), n };
+  } else if (m === 'amalgam') {
+    next.amalgam = num !== null ? Math.max(0, Math.min(1, num)) : 0.5;
+  } else if (m === 'timebend') {
+    next.timeBend = num !== null ? Math.max(-0.5, Math.min(0.5, num)) : 0.15;
+  } else if (m === 'vintage') {
+    next.vintage = num !== null ? Math.max(0, Math.min(1, num)) : 0.65;
+  } else if (m === 'hyper') {
+    next.hyper = num !== null ? Math.max(0, Math.min(1, num)) : 0.5;
+  } else if (m === 'shift' || m === 'glitch' || m === 'modal' || m === 'swarm') {
+    next.fxPlugin = m;
+    next.fxAmount = num !== null ? num : 0.5;
+    if (m === 'swarm' && next.synthSound === undefined) next.synthSound = 'swarm';
   }
   return next;
 }
@@ -1747,6 +1799,16 @@ function pushLeafPlan(
     catSlots: ctx.catSlots,
     seqStart: ctx.seqStart,
     seqEnd: ctx.seqEnd,
+    ...(ctx.acid ? { acid: true } : {}),
+    ...(ctx.slide ? { slide: true } : {}),
+    ...(ctx.accent ? { accent: true } : {}),
+    ...(ctx.euclidMute ? { euclidMute: ctx.euclidMute } : {}),
+    ...(ctx.amalgam !== undefined ? { amalgam: ctx.amalgam } : {}),
+    ...(ctx.timeBend !== undefined ? { timeBend: ctx.timeBend } : {}),
+    ...(ctx.vintage !== undefined ? { vintage: ctx.vintage } : {}),
+    ...(ctx.hyper !== undefined ? { hyper: ctx.hyper } : {}),
+    ...(ctx.fxPlugin ? { fxPlugin: ctx.fxPlugin } : {}),
+    ...(ctx.fxAmount !== undefined ? { fxAmount: ctx.fxAmount } : {}),
   });
 }
 
@@ -1844,10 +1906,36 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
             const roll = deterministicHash((voiceId + 1) * 7919 + c * 104729 + evCounter * 31);
             if (roll < plan.degradeProb) return;
           }
-          const tInCycle = reverseOverride ? Math.max(0, 1 - normTime - normDur) : normTime;
+          if (plan.euclidMute && plan.euclidMute.k > 0) {
+            const { k, n } = plan.euclidMute;
+            const slotIdx = Math.floor(Math.max(0, Math.min(0.999999, normTime)) * n);
+            if ((slotIdx * k) % n < k) return;
+          }
+          let warpedTime = normTime;
+          if (plan.timeBend && Math.abs(plan.timeBend) > 1e-4) {
+            const u = Math.max(0, Math.min(1, normTime));
+            warpedTime = Math.max(0, Math.min(0.999, u + plan.timeBend * Math.sin(u * Math.PI * 2) * 0.25));
+          }
+          const tInCycle = reverseOverride ? Math.max(0, 1 - warpedTime - normDur) : warpedTime;
           const finalTime = winStart + tInCycle * winSpan;
           const finalDur = normDur * winSpan;
           const finalPan = panOverride !== undefined ? panOverride : plan.pan;
+          const amalgamGain =
+            plan.amalgam !== undefined && plan.amalgam > 0
+              ? 1 - plan.amalgam * 0.35 * ((evCounter + c) % 2)
+              : 1;
+          const baseGain =
+            plan.gain !== undefined
+              ? ev.gain !== undefined
+                ? ev.gain * plan.gain
+                : plan.gain
+              : ev.gain;
+          const finalGain =
+            baseGain !== undefined
+              ? baseGain * amalgamGain
+              : amalgamGain !== 1
+                ? amalgamGain
+                : undefined;
           cycleEvents.push({
             ...ev,
             voiceId,
@@ -1855,9 +1943,7 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
             duration: finalDur,
             cycle: c,
             ...(plan.synthSound ? { synthSound: plan.synthSound } : {}),
-            ...(plan.gain !== undefined
-              ? { gain: ev.gain !== undefined ? ev.gain * plan.gain : plan.gain }
-              : {}),
+            ...(finalGain !== undefined ? { gain: finalGain } : {}),
             ...(plan.lpf !== undefined ? { lpf: plan.lpf } : {}),
             ...(plan.hpf !== undefined ? { hpf: plan.hpf } : {}),
             ...(finalPan !== undefined ? { pan: finalPan } : {}),
@@ -1865,6 +1951,13 @@ export function parseStrudelPattern(code: string): ParsedStrudelPattern {
             ...(plan.delay !== undefined ? { delay: plan.delay } : {}),
             ...(plan.speed !== undefined ? { speed: plan.speed } : {}),
             ...(speedReversed ? { reversed: true } : {}),
+            ...(plan.acid ? { acid: true } : {}),
+            ...(plan.slide ? { slide: true } : {}),
+            ...(plan.accent ? { accent: true } : {}),
+            ...(plan.vintage !== undefined ? { vintage: plan.vintage } : {}),
+            ...(plan.hyper !== undefined ? { hyper: plan.hyper } : {}),
+            ...(plan.fxPlugin ? { fxPlugin: plan.fxPlugin } : {}),
+            ...(plan.fxAmount !== undefined ? { fxAmount: plan.fxAmount } : {}),
           });
         };
 

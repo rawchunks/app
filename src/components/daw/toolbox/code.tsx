@@ -13,10 +13,11 @@ import {
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { useDawStore } from '@/lib/daw/store';
-import type { DAWTrack } from '@/lib/daw/types';
+import type { DAWTrack, PianoRollNote } from '@/lib/daw/types';
 import { dawEngine } from '@/lib/daw/engine';
 import { extractContext } from '@/lib/daw/context';
 import { resolveComposerCredits } from '@/lib/daw/pricing';
+import { NOTE_TO_SEMITONE, SHARP_NOTES } from '@/lib/audio/theory';
 import {
   GM_DRUM_KIT,
   getScaleAndChordReference,
@@ -217,6 +218,85 @@ function insertDrumVoiceToken(currentCode: string, canonicalVoice: string): stri
 }
 
 const formatPercent = (val: number) => `${Math.round(val * 100)}%`;
+
+function parsePitchNameToMidi(raw: string): number {
+  const s = raw.trim().toUpperCase();
+  if (s.length < 2 || s.length > 4) return 60;
+  const c0 = s.charCodeAt(0);
+  if (c0 < 65 || c0 > 71) return 60;
+  let idx = 1;
+  if (idx < s.length && (s[idx] === '#' || s[idx] === 'B')) {
+    idx += 1;
+  }
+  const noteName = s.slice(0, idx);
+  const octStr = s.slice(idx);
+  const semi = NOTE_TO_SEMITONE[noteName];
+  if (semi === undefined || !octStr) return 60;
+  const oct = parseInt(octStr, 10);
+  if (!Number.isFinite(oct)) return 60;
+  return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
+}
+
+function midiNumberToPitch(midi: number): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(midi)));
+  const pc = ((clamped % 12) + 12) % 12;
+  const oct = Math.floor(clamped / 12) - 1;
+  return `${SHARP_NOTES[pc]}${oct}`;
+}
+
+/**
+ * Deterministically extracts concrete `PianoRollNote[]` from parsed pattern note events
+ * so freezing a live pattern track preserves editable MIDI alongside its frozen audio clip.
+ */
+export function extractStrudelMidiNotes(
+  patternCode: string,
+  timeSignature: [number, number] = [4, 4],
+): PianoRollNote[] {
+  const trimmed = patternCode.trim();
+  if (!trimmed) return [];
+  const validation = validateStrudelPattern(trimmed);
+  if (!validation.valid) return [];
+
+  const parsed = validation.pattern;
+  const cycles = parsed.cycles.length > 0 ? parsed.cycles : [parsed.events];
+  const effectiveRate = Math.max(0.1, parsed.effectiveBarRate || 1);
+  const beatsPerBar = Math.max(1, (timeSignature[0] || 4) * (4 / Math.max(1, timeSignature[1] || 4)));
+  const stepsPerCycle = (beatsPerBar * 4) / effectiveRate;
+
+  const extracted: PianoRollNote[] = [];
+  let seq = 0;
+  for (let cyc = 0; cyc < cycles.length; cyc++) {
+    const cycleEvents = cycles[cyc] ?? [];
+    for (const ev of cycleEvents) {
+      if (ev.type !== 'note') continue;
+      const baseMidi = parsePitchNameToMidi(ev.value);
+      const speedVal =
+        typeof ev.speed === 'number' && Number.isFinite(ev.speed) && ev.speed !== 0
+          ? Math.abs(ev.speed)
+          : 1;
+      const speedSemi = speedVal !== 1 ? 12 * Math.log2(speedVal) : 0;
+      const exactMidi = Math.max(0, Math.min(127, baseMidi + speedSemi));
+      const midi = Math.round(exactMidi);
+      const fracBend = Number((exactMidi - midi).toFixed(3));
+      const startTime = Number(((cyc + Math.max(0, ev.time)) * stepsPerCycle).toFixed(3));
+      const duration = Math.max(0.25, Number((Math.max(0.05, ev.duration) * stepsPerCycle).toFixed(3)));
+      const velocity = Math.max(0.05, Math.min(1, Number((ev.gain ?? 0.8).toFixed(3))));
+      extracted.push({
+        id: `frz-midi-${cyc}-${seq++}`,
+        pitch: midiNumberToPitch(midi),
+        midi,
+        startTime,
+        duration,
+        velocity,
+        ...(Math.abs(fracBend) > 1e-3 ? { pitchBend: fracBend } : {}),
+        ...(ev.accent ? { accent: true } : {}),
+        ...(ev.slide ? { glide: true } : {}),
+      });
+    }
+  }
+  extracted.sort((a, b) => a.startTime - b.startTime || a.midi - b.midi);
+  return extracted;
+}
 
 export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
   const { refreshSession, refreshCredits } = useSession();
@@ -521,13 +601,28 @@ export const Strudel: React.FC<StrudelProps> = ({ track, active = true }) => {
       const ok = await useDawStore.getState().freezeTrack(target.id);
       if (ok) {
         setIsRunning(false);
+        const extractedMidi = extractStrudelMidiNotes(trimmed, timeSignature);
+        if (extractedMidi.length > 0) {
+          useDawStore.setState((s) => ({
+            tracks: s.tracks.map((t) =>
+              t.id === target.id
+                ? {
+                    ...t,
+                    midiNotes: extractedMidi,
+                    pianoRollNotes: extractedMidi,
+                  }
+                : t,
+            ),
+          }));
+        }
         const frozenClip = useDawStore
           .getState()
           .tracks.find((t) => t.id === target.id)
           ?.clips?.[0];
         const durTxt = frozenClip ? `${frozenClip.duration.toFixed(1)}s` : 'clip';
-        appendLog('ok', `Frozen pattern clip (${durTxt})`);
-        toast.success(`Frozen "${target.name}" onto timeline clip`);
+        const midiTxt = extractedMidi.length > 0 ? ` · ${extractedMidi.length} MIDI notes` : '';
+        appendLog('ok', `Frozen pattern clip (${durTxt}${midiTxt})`);
+        toast.success(`Frozen "${target.name}" onto timeline clip${midiTxt}`);
       } else {
         toast.info('No pattern events to freeze');
       }
