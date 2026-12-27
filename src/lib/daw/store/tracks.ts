@@ -1,7 +1,10 @@
 import type { StateCreator } from 'zustand';
 import { dirtyRange as computeSculptDirtyRange } from '../../audio/sculpt';
 import { dawEngine } from '../engine';
+import { buildStrudelEvents } from '../engine/synths';
+import { syncOpfsAssetToCas } from '../cas';
 import { dspHost, normalizeDeviceParam, volumeToAutomationNorm } from '../host';
+import { SHARP_NOTES } from '../../audio/theory';
 import { createStereoAudioBuffer } from '../logger';
 import { wclapHost } from '../wclap';
 import { opfsStore } from '../worker/pool';
@@ -44,6 +47,9 @@ import {
   type Freeze,
   type InstrumentKind,
   type ModRoute,
+  type PianoRollNote,
+  type Revision,
+  type Revisions,
   type SequencerVoice,
   type SynthTrackVersion,
   type Take,
@@ -378,7 +384,9 @@ export type TracksSlice = Pick<
   | 'slipClipContent'
   | 'upsertClipWarpMarker'
   | 'setClipWarpMarkers'
+  | 'setClipWarpMode'
   | 'removeClipWarpMarker'
+  | 'toggleTrackVersion'
   | 'setClipPitchBlobs'
   | 'updateTrackSculpt'
   | 'updateClipSculpt'
@@ -1469,13 +1477,16 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
         };
       });
       let resolvedKind: DeviceKind | undefined;
+      let resolvedPluginId: string | undefined;
       if (cloned.deviceId || cloned.param.startsWith('device:')) {
         const devId = cloned.deviceId || cloned.param.split(':')[1] || '';
-        resolvedKind = get()
+        const dev = get()
           .tracks.find((t) => t.id === cloned.trackId)
-          ?.devices?.find((d) => d.id === devId)?.kind;
+          ?.devices?.find((d) => d.id === devId);
+        resolvedKind = dev?.kind;
+        resolvedPluginId = dev?.pluginId;
       }
-      dawEngine.setAutomationLane(cloned, resolvedKind);
+      dawEngine.setAutomationLane(cloned, resolvedKind, resolvedPluginId);
     },
 
     setAutomationPoint: (trackId, param, point) => {
@@ -1578,7 +1589,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
                     .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
                     .map(([k, v]) => ({
                       param: `device:${d.id}:${k}`,
-                      value: normalizeDeviceParam(d.kind, k, Number(v)),
+                      value: normalizeDeviceParam(d.kind, k, Number(v), d.pluginId),
                       deviceId: d.id,
                       paramKey: k,
                     })),
@@ -1638,6 +1649,9 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
             : t,
         ),
       }));
+      if (partial.warpMode !== undefined) {
+        dawEngine.setClipWarpMode(trackId, clipId, partial.warpMode);
+      }
       const updated = get().tracks.find((t) => t.id === trackId);
       if (updated) dawEngine.syncTrackClips(updated);
     },
@@ -1770,6 +1784,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
         return null;
       }
       const { markers, created } = upsertWarpMarker(clip.warpMarkers, marker);
+      const nextMode = clip.warpMode ?? 'elastic';
       get().pushHistory();
       set((state) => ({
         tracks: state.tracks.map((t) =>
@@ -1778,13 +1793,14 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
                 ...t,
                 clips: t.clips.map((c) =>
                   c.id === clipId
-                    ? { ...c, warpMode: c.warpMode ?? 'elastic', warpMarkers: markers }
+                    ? { ...c, warpMode: nextMode, warpMarkers: markers }
                     : c,
                 ),
               }
             : t,
         ),
       }));
+      dawEngine.setClipWarpMarkers(trackId, clipId, markers, nextMode);
       const updated = get().tracks.find((t) => t.id === trackId);
       if (updated) dawEngine.syncTrackClips(updated);
       return created as WarpMarker;
@@ -1802,6 +1818,7 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
           timelineSec: Math.max(0, m.timelineSec),
         }))
         .sort((a, b) => a.timelineSec - b.timelineSec);
+      const nextMode = clip.warpMode ?? 'elastic';
       get().pushHistory();
       set((state) => ({
         tracks: state.tracks.map((t) =>
@@ -1810,16 +1827,43 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
                 ...t,
                 clips: t.clips.map((c) =>
                   c.id === clipId
-                    ? { ...c, warpMode: c.warpMode ?? 'elastic', warpMarkers: sanitized }
+                    ? { ...c, warpMode: nextMode, warpMarkers: sanitized }
                     : c,
                 ),
               }
             : t,
         ),
       }));
+      dawEngine.setClipWarpMarkers(trackId, clipId, sanitized, nextMode);
       const updated = get().tracks.find((t) => t.id === trackId);
       if (updated) dawEngine.syncTrackClips(updated);
       return sanitized;
+    },
+
+    setClipWarpMode: (trackId, clipId, warpMode) => {
+      const track = get().tracks.find((t) => t.id === trackId);
+      const clip = track?.clips.find((c) => c.id === clipId);
+      if (!track || !clip) return;
+      if (clip.warpMode === warpMode) {
+        dawEngine.setClipWarpMode(trackId, clipId, warpMode);
+        return;
+      }
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id === trackId
+            ? {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId ? { ...c, warpMode } : c,
+                ),
+              }
+            : t,
+        ),
+      }));
+      dawEngine.setClipWarpMode(trackId, clipId, warpMode);
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) dawEngine.syncTrackClips(updated);
     },
 
     removeClipWarpMarker: (trackId, clipId, markerId) => {
@@ -1840,8 +1884,70 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
             : t,
         ),
       }));
+      dawEngine.setClipWarpMarkers(trackId, clipId, nextMarkers, clip.warpMode);
       const updated = get().tracks.find((t) => t.id === trackId);
       if (updated) dawEngine.syncTrackClips(updated);
+    },
+
+    toggleTrackVersion: (trackId) => {
+      const live = get().tracks.find((t) => t.id === trackId);
+      if (!live) return null;
+      const snapshot = (tr: DAWTrack): Revision => ({
+        clips: (tr.clips ?? []).map(stripClipBuffer),
+        devices: (tr.devices ?? []).map((d) => ({ ...d, params: { ...d.params } })),
+        ...(tr.sculpt ? { sculpt: structuredClone(tr.sculpt) } : {}),
+        ...(tr.pianoRollNotes ? { pianoRollNotes: structuredClone(tr.pianoRollNotes) } : {}),
+        ...(tr.sequencerVoices ? { sequencerVoices: structuredClone(tr.sequencerVoices) } : {}),
+        ...(tr.strudelCode !== undefined ? { strudelCode: tr.strudelCode } : {}),
+      });
+
+      const currentSnap = snapshot(live);
+      const prev: Revisions = live.revisions
+        ? {
+            active: live.revisions.active === 'Alt' ? 'Alt' : 'Main',
+            main: structuredClone(live.revisions.main),
+            ...(live.revisions.alt ? { alt: structuredClone(live.revisions.alt) } : {}),
+          }
+        : { active: 'Main', main: currentSnap };
+
+      const nextRevisions: Revisions =
+        prev.active === 'Main'
+          ? {
+              active: 'Alt',
+              main: currentSnap,
+              alt: prev.alt ?? snapshot(live),
+            }
+          : {
+              active: 'Main',
+              main: prev.main,
+              alt: currentSnap,
+            };
+
+      const target = nextRevisions.active === 'Main' ? nextRevisions.main : nextRevisions.alt!;
+      get().pushHistory();
+      set((state) => ({
+        tracks: state.tracks.map((t) =>
+          t.id !== trackId
+            ? t
+            : {
+                ...t,
+                clips: target.clips.map((c) => ({ ...c })),
+                devices: target.devices.map((d) => ({ ...d, params: { ...d.params } })),
+                sculpt: target.sculpt ? structuredClone(target.sculpt) : undefined,
+                ...(target.pianoRollNotes ? { pianoRollNotes: structuredClone(target.pianoRollNotes) } : {}),
+                ...(target.sequencerVoices ? { sequencerVoices: structuredClone(target.sequencerVoices) } : {}),
+                ...(target.strudelCode !== undefined ? { strudelCode: target.strudelCode } : {}),
+                revisions: nextRevisions,
+              },
+        ),
+      }));
+      const updated = get().tracks.find((t) => t.id === trackId);
+      if (updated) {
+        dawEngine.syncTrackClips(updated);
+        dawEngine.updateTrackDevices(updated.id, updated.devices ?? []);
+        dawEngine.applyTrackSculpt(updated.id);
+      }
+      return nextRevisions.active;
     },
 
     setClipPitchBlobs: (trackId, clipId, blobs) => {
@@ -2068,10 +2174,16 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
         }
       }
 
+      const preFreezeFx = structuredClone(live.fx ?? DEFAULT_FX);
+      const preFreezeSpatial = live.spatial ? structuredClone(live.spatial) : undefined;
+      const preFreezeSculpt = live.sculpt ? structuredClone(live.sculpt) : undefined;
       const persistedFreeze: Freeze = {
         ...(opfsKey ? { opfsKey } : {}),
         clips: preFreezeClips.map(({ buffer: _buf, ...rest }) => rest),
         devices: preFreezeDevices,
+        fx: preFreezeFx,
+        ...(preFreezeSpatial ? { spatial: preFreezeSpatial } : {}),
+        ...(preFreezeSculpt ? { sculpt: preFreezeSculpt } : {}),
       };
 
       const frozenClip: DAWClip = {
@@ -2085,6 +2197,48 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
         buffer: buf,
       };
       const bypassedDevices = preFreezeDevices.map((d) => ({ ...d, bypassed: true }));
+      const bypassedFx = {
+        ...structuredClone(DEFAULT_FX),
+        eq: { ...DEFAULT_FX.eq, enabled: false },
+      };
+      const bypassedSpatial = live.spatial ? { ...live.spatial, enabled: false } : undefined;
+      const bypassedSculpt = createDefaultWaveSculpt();
+
+      // Preserve editable MIDI notes when freezing a Strudel / pattern track
+      const patternCode = live.patternCode ?? live.strudelCode ?? '';
+      const isStrudelTrack =
+        live.type === 'strudel' ||
+        live.instrumentKind === 'pattern' ||
+        Boolean(patternCode.trim());
+      let extractedMidiNotes: PianoRollNote[] | undefined;
+      if (isStrudelTrack && patternCode.trim()) {
+        const freezeBpm = Math.max(20, state.bpm || 120);
+        const stepSec = 15 / freezeBpm;
+        const { synthNotes } = buildStrudelEvents(patternCode, freezeBpm, renderDur, {
+          timeSignature: state.timeSignature,
+          meterMap: state.meterMap,
+          tempoMap: state.tempoMap,
+        });
+        if (synthNotes.length > 0) {
+          extractedMidiNotes = synthNotes.map((n, idx) => {
+            const midi = Math.max(0, Math.min(127, Math.round(n.midi)));
+            const pitch = `${SHARP_NOTES[midi % 12]}${Math.floor(midi / 12) - 1}`;
+            const startSteps = Math.max(0, (Number(n.startSec) || 0) / stepSec);
+            const durSteps = Math.max(0.25, (Number(n.durationSec) || stepSec) / stepSec);
+            return {
+              id: `strudel-midi-${trackId}-${idx}`,
+              pitch,
+              midi,
+              startTime: Number(startSteps.toFixed(4)),
+              duration: Number(durSteps.toFixed(4)),
+              velocity: Math.max(0.05, Math.min(1, Number(n.velocity) || 0.8)),
+              ...(typeof n.pitchBend === 'number' ? { pitchBend: n.pitchBend } : {}),
+              ...(typeof n.slide === 'number' ? { slide: n.slide } : {}),
+              ...(typeof n.pressure === 'number' ? { pressure: n.pressure } : {}),
+            };
+          });
+        }
+      }
 
       get().pushHistory();
       set((s) => ({
@@ -2095,14 +2249,54 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
                 ...t,
                 clips: [frozenClip],
                 devices: bypassedDevices,
+                fx: bypassedFx,
+                ...(bypassedSpatial ? { spatial: bypassedSpatial } : {}),
+                ...(preFreezeSculpt ? { sculpt: bypassedSculpt } : {}),
+                ...(extractedMidiNotes && extractedMidiNotes.length > 0
+                  ? {
+                      midiNotes: extractedMidiNotes,
+                      pianoRollNotes: extractedMidiNotes,
+                    }
+                  : {}),
                 frozen: persistedFreeze,
               },
         ),
       }));
 
+      // Background OPFS -> R2 CAS sync for frozen track audio when project has a songId
+      if (opfsKey && state.songId) {
+        const targetSongId = state.songId;
+        void syncOpfsAssetToCas(targetSongId, opfsKey, 'freeze', 'audio/wav')
+          .then((casManifest) => {
+            if (!casManifest) return;
+            set((s) => ({
+              tracks: s.tracks.map((t) =>
+                t.id !== trackId
+                  ? t
+                  : {
+                      ...t,
+                      clips: t.clips.map((c) =>
+                        c.id === freezeClipId ? { ...c, cas: casManifest } : c,
+                      ),
+                    },
+              ),
+            }));
+          })
+          .catch((err) => {
+            console.warn('[tracks] background CAS sync for frozen track skipped:', err);
+          });
+      }
+
       const updated = get().tracks.find((t) => t.id === trackId);
       if (updated) {
         dawEngine.syncTrackClips(updated);
+        if (preFreezeSculpt) {
+          dawEngine.applyTrackSculpt(updated.id);
+        }
+        dawEngine.updateTrackFx(updated.id, bypassedFx);
+        if (bypassedSpatial) {
+          dawEngine.updateTrackSpatial(updated.id, bypassedSpatial);
+        }
         dawEngine.updateTrackDevices(updated.id, bypassedDevices);
         dawEngine.scheduleTrack(updated);
       }
@@ -2128,6 +2322,9 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
                 ...t,
                 clips: existingFreeze.clips.map((c) => ({ ...c })),
                 devices: existingFreeze.devices.map((d) => ({ ...d, params: { ...d.params } })),
+                ...(existingFreeze.fx ? { fx: structuredClone(existingFreeze.fx) } : {}),
+                ...(existingFreeze.spatial ? { spatial: structuredClone(existingFreeze.spatial) } : {}),
+                ...(existingFreeze.sculpt ? { sculpt: structuredClone(existingFreeze.sculpt) } : {}),
                 frozen: undefined,
               },
         ),
@@ -2147,8 +2344,19 @@ export const createTracksSlice: StateCreator<DAWState, [], [], TracksSlice> = (s
           }
         }
         dawEngine.syncTrackClips(restored);
+        if (restored.sculpt) {
+          dawEngine.applyTrackSculpt(restored.id);
+        }
+        if (restored.fx) {
+          dawEngine.updateTrackFx(restored.id, restored.fx);
+        }
+        if (restored.spatial) {
+          dawEngine.updateTrackSpatial(restored.id, restored.spatial);
+        }
         dawEngine.updateTrackDevices(restored.id, restored.devices ?? []);
         dawEngine.scheduleTrack(restored);
+        const latest = get();
+        void wclapHost.hydrateTracks(latest.tracks, latest.auxReturns, latest.auxBuses);
       }
 
       // Revoke replaced blob: URLs while keeping OPFS key intact for Undo-after-Unfreeze reload

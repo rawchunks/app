@@ -47,8 +47,6 @@ import {
   clearAssetCache,
   fetchPluginShelf,
   fetchShelfAssetBytes,
-  migrateRetiredDevice,
-  migrateRetiredTrackDevices,
   probeWclapModule,
   resolvePluginWeightAssetKey,
   wclapHost,
@@ -524,7 +522,7 @@ describe('Wave 2 App Audit Remediation Regression Proofs (R1–R4, L5, F4–F5, 
         }),
       );
 
-      // Default format is WAV 24-bit TPDF; click Render & Export
+      // Default format is WAV 24-bit TPDF in LOCAL RENDER mode; click Render & Export directly (zero HTTP 409)
       const exportBtn = screen.getAllByRole('button').find((b) =>
         (b.textContent ?? '').toUpperCase().includes('RENDER & EXPORT'),
       );
@@ -544,49 +542,7 @@ describe('Wave 2 App Audit Remediation Regression Proofs (R1–R4, L5, F4–F5, 
     }
   });
 
-  it('R4 & L5: preserves dynamic Aux 3-16, paste-*, sample tracks, clip.anchors, originals, Sampler scheduling on WIP reload; cold-boots engine state; migrates retired plugins; loads amp/denoise weights fail-closed; renders Strudel per-note overrides & synth LFO/Glide/Mono', async () => {
-    // A. Retired plugin one-time migration with exact param translation
-    const retiredList: DeviceNode[] = [
-      { id: 'r-tape', kind: 'wclap', pluginId: 'space.rawchunks.tape', name: 'Tape', enabled: true, params: { '0': 0.65, '1': 0.25, '4': 0.7 } },
-      { id: 'r-fold', kind: 'wclap', pluginId: 'space.rawchunks.fold', name: 'Fold', enabled: true, params: { '0': 4.0, '4': 0.5 } },
-      { id: 'r-hall', kind: 'wclap', pluginId: 'space.rawchunks.hall', name: 'Hall', enabled: true, params: { '0': 3.6, '1': 1.2, '3': 28, '5': 0.42 } },
-      { id: 'r-glue', kind: 'wclap', pluginId: 'space.rawchunks.glue', name: 'Glue', enabled: true, params: { '0': -18, '1': 6, '5': 0.8 } },
-      { id: 'r-trans', kind: 'wclap', pluginId: 'space.rawchunks.transient', name: 'Transient', enabled: true, params: { '0': 0.65, '1': -0.4, '2': -1.5, '5': 0.75 } },
-    ];
-    const migrated = retiredList.map((d) => migrateRetiredDevice(d));
-    expect(migrated[0].kind).toBe('saturator');
-    expect(migrated[0].pluginId).toBeUndefined();
-    expect(migrated[0].params.mode).toBe('tape');
-    expect(migrated[0].params.wet).toBeCloseTo(0.7, 4);
-
-    expect(migrated[1].kind).toBe('saturator');
-    expect(migrated[1].params.mode).toBe('fold');
-    expect(migrated[1].params.wet).toBeCloseTo(0.5, 4);
-
-    expect(migrated[2].kind).toBe('reverb');
-    expect(migrated[2].params.decay).toBeCloseTo(3.6, 4);
-    expect(migrated[2].params.wet).toBeCloseTo(0.42, 4);
-
-    expect(migrated[3].kind).toBe('comp');
-    expect(migrated[3].params.threshold).toBeCloseTo(-18, 4);
-    expect(migrated[3].params.ratio).toBeCloseTo(6, 4);
-
-    expect(migrated[4].kind).toBe('wclap');
-    expect(migrated[4].pluginId).toBe(MTRANS_PLUGIN_ID);
-    expect(migrated[4].params['0']).toBe(220);
-    expect(migrated[4].params['1']).toBe(3200);
-    expect(migrated[4].params['2']).toBeCloseTo(0.65, 4);
-    expect(migrated[4].params['4']).toBeCloseTo(0.65, 4);
-    expect(migrated[4].params['6']).toBeCloseTo(0.65, 4);
-    expect(migrated[4].params['3']).toBeCloseTo(-0.4, 4);
-    expect(migrated[4].params['9']).toBeCloseTo(0.75, 4);
-    expect(migrated[4].params['11']).toBeCloseTo(-1.5, 4);
-
-    // Track-level migration helper
-    const migratedRes = migrateRetiredTrackDevices([makeTrack('t-mig', 'Guitar', { devices: [retiredList[0]] })]);
-    expect(migratedRes.changed).toBe(true);
-    expect(migratedRes.tracks[0].devices[0].kind).toBe('saturator');
-
+  it('R4 & L5: preserves dynamic Aux 3-16, paste-*, sample tracks, clip.anchors, originals, Sampler scheduling on WIP reload; cold-boots engine state; loads amp/denoise weights fail-closed; renders Strudel per-note overrides & synth LFO/Glide/Mono', async () => {
     // B. WIP snapshot save + reload preserves Aux 3, paste-*, custom sample tracks, clip.anchors, originals, AND schedules Sampler tracks
     const scheduleSpy = vi.spyOn(dawEngine, 'scheduleTrack').mockImplementation(() => {});
     const syncOriginalsSpy = vi.spyOn(dawEngine, 'syncOriginals').mockImplementation(() => {});

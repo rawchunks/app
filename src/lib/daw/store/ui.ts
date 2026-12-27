@@ -263,7 +263,7 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
         ? groups.map((g, idx) => ({
             index: Number.isFinite(g.index) ? Math.max(0, Math.min(15, Math.round(g.index))) : idx,
             name: g.name || `VCA ${idx + 1}`,
-            gain: Math.max(0, Math.min(2.0, Number.isFinite(g.gain) ? g.gain : 1)),
+            gain: Math.max(0, Math.min(2.5, Number.isFinite(g.gain) ? g.gain : 1)),
             muted: Boolean(g.muted),
             solo: Boolean(g.solo),
             ...(g.color ? { color: g.color } : {}),
@@ -275,9 +275,14 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
 
   setVcaGain: (vcaIdx, gain) => {
     const idx = Math.max(0, Math.min(15, Math.round(vcaIdx)));
-    const safeGain = Math.max(0, Math.min(2.0, Number.isFinite(gain) ? gain : 1));
+    const safeGain = Math.max(0, Math.min(2.5, Number.isFinite(gain) ? gain : 1));
     set((state) => {
-      const base = state.vcaGroups.length > idx ? state.vcaGroups : createDefaultVcaGroups();
+      const existing = state.vcaGroups.length > 0 ? state.vcaGroups : createDefaultVcaGroups();
+      const targetLen = Math.min(16, Math.max(existing.length, idx + 1));
+      const base: VcaStrip[] = existing.map((v) => ({ ...v }));
+      for (let i = base.length; i < targetLen; i += 1) {
+        base.push({ index: i, name: `VCA ${i + 1}`, gain: 1, muted: false, solo: false });
+      }
       return {
         vcaGroups: base.map((v, i) => (v.index === idx || i === idx ? { ...v, gain: safeGain } : v)),
       };
@@ -289,7 +294,12 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
     const idx = Math.max(0, Math.min(15, Math.round(vcaIdx)));
     const nextMuted = Boolean(muted);
     set((state) => {
-      const base = state.vcaGroups.length > idx ? state.vcaGroups : createDefaultVcaGroups();
+      const existing = state.vcaGroups.length > 0 ? state.vcaGroups : createDefaultVcaGroups();
+      const targetLen = Math.min(16, Math.max(existing.length, idx + 1));
+      const base: VcaStrip[] = existing.map((v) => ({ ...v }));
+      for (let i = base.length; i < targetLen; i += 1) {
+        base.push({ index: i, name: `VCA ${i + 1}`, gain: 1, muted: false, solo: false });
+      }
       return {
         vcaGroups: base.map((v, i) => (v.index === idx || i === idx ? { ...v, muted: nextMuted } : v)),
       };
@@ -301,7 +311,12 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
     const idx = Math.max(0, Math.min(15, Math.round(vcaIdx)));
     const nextSolo = Boolean(solo);
     set((state) => {
-      const base = state.vcaGroups.length > idx ? state.vcaGroups : createDefaultVcaGroups();
+      const existing = state.vcaGroups.length > 0 ? state.vcaGroups : createDefaultVcaGroups();
+      const targetLen = Math.min(16, Math.max(existing.length, idx + 1));
+      const base: VcaStrip[] = existing.map((v) => ({ ...v }));
+      for (let i = base.length; i < targetLen; i += 1) {
+        base.push({ index: i, name: `VCA ${i + 1}`, gain: 1, muted: false, solo: false });
+      }
       return {
         vcaGroups: base.map((v, i) => (v.index === idx || i === idx ? { ...v, solo: nextSolo } : v)),
       };
@@ -415,7 +430,7 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
 
   resetControlRoom: () => {
     const fresh = createDefaultControlRoomState();
-    set({ controlRoom: fresh });
+    set({ controlRoom: fresh, monoMaster: false });
     dawEngine.setMonitorState(fresh);
     if (fresh.calBands) {
       for (const band of expandCalBandsForMonitor(fresh.calBands)) {
@@ -543,16 +558,15 @@ export const createUiSlice: StateCreator<DAWState, [], [], UiSlice> = (set, get)
   },
   setMonoMaster: (monoMaster) => {
     const next = Boolean(monoMaster);
-    set((state) => ({
-      monoMaster: next,
-      tracks: state.tracks.map((t) =>
-        t.id === 'master'
-          ? { ...t, bus: { ...createDefaultBus(), ...t.bus, mono: next } }
-          : t,
-      ),
-    }));
-    const master = get().tracks.find((t) => t.id === 'master');
-    dawEngine.updateTrackBus('master', master?.bus ?? { mono: next });
+    const prevCr = get().controlRoom;
+    const nextCheckMode: ControlRoomState['checkMode'] = next
+      ? 'mono'
+      : prevCr.checkMode === 'mono'
+        ? 'stereo'
+        : prevCr.checkMode;
+    const nextCr: ControlRoomState = { ...prevCr, checkMode: nextCheckMode };
+    set({ monoMaster: next, controlRoom: nextCr });
+    dawEngine.setMonitorState(nextCr);
   },
   setMidiConnectedDevices: (devices) =>
     set({ midiConnectedDevices: devices.map((d) => ({ id: d.id, name: d.name })) }),

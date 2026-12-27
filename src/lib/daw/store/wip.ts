@@ -4,7 +4,7 @@ import { api } from '../../api/client';
 import { clearWip } from '../../storage/project';
 import { dawEngine } from '../engine';
 import { opfsStore } from '../worker/pool';
-import { migrateRetiredTrackDevices, wclapHost } from '../wclap';
+import { wclapHost } from '../wclap';
 import { stripClipBuffer } from '../clips';
 import { getStemColor } from '../palette';
 import { pruneStaleTakeLanes } from '../takes';
@@ -30,6 +30,8 @@ import {
   type DAWState,
   type DAWTrack,
   type Freeze,
+  type Revision,
+  type Revisions,
   type SynthTrackVersion,
   type WaveSculptState,
 } from '../types';
@@ -37,6 +39,44 @@ import { normalizeSectionEdits } from './sections';
 import { syncActiveSynthVersion } from './synths';
 import { consolidateCanonicalTracks } from './tracks';
 import type { HistoryRuntime } from './history';
+
+function serializeRevision(rev: Revision): Revision {
+  return {
+    clips: (rev.clips ?? []).map(stripClipBuffer),
+    devices: structuredClone(rev.devices ?? []),
+    ...(rev.sculpt ? { sculpt: structuredClone(rev.sculpt) } : {}),
+    ...(rev.pianoRollNotes ? { pianoRollNotes: structuredClone(rev.pianoRollNotes) } : {}),
+    ...(rev.sequencerVoices ? { sequencerVoices: structuredClone(rev.sequencerVoices) } : {}),
+    ...(rev.strudelCode !== undefined ? { strudelCode: rev.strudelCode } : {}),
+  };
+}
+
+function serializeRevisions(revs: Revisions): Revisions {
+  return {
+    active: revs.active === 'Alt' ? 'Alt' : 'Main',
+    main: serializeRevision(revs.main),
+    ...(revs.alt ? { alt: serializeRevision(revs.alt) } : {}),
+  };
+}
+
+function hydrateRevisions(raw: unknown): Revisions | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Partial<Revisions>;
+  if (!obj.main || typeof obj.main !== 'object') return undefined;
+  const cleanRev = (r: Partial<Revision>): Revision => ({
+    clips: Array.isArray(r.clips) ? structuredClone(r.clips) : [],
+    devices: Array.isArray(r.devices) ? structuredClone(r.devices) : [],
+    ...(r.sculpt && typeof r.sculpt === 'object' ? { sculpt: structuredClone(r.sculpt) } : {}),
+    ...(Array.isArray(r.pianoRollNotes) ? { pianoRollNotes: structuredClone(r.pianoRollNotes) } : {}),
+    ...(Array.isArray(r.sequencerVoices) ? { sequencerVoices: structuredClone(r.sequencerVoices) } : {}),
+    ...(typeof r.strudelCode === 'string' ? { strudelCode: r.strudelCode } : {}),
+  });
+  return {
+    active: obj.active === 'Alt' ? 'Alt' : 'Main',
+    main: cleanRev(obj.main),
+    ...(obj.alt && typeof obj.alt === 'object' ? { alt: cleanRev(obj.alt) } : {}),
+  };
+}
 
 export type WipSlice = Pick<DAWState, 'buildWipSnapshot' | 'hydrateWipSnapshot' | 'discardWipEdits'>;
 
@@ -84,9 +124,13 @@ export function createWipSlice(
                   ...(synced.frozen.opfsKey ? { opfsKey: synced.frozen.opfsKey } : {}),
                   clips: synced.frozen.clips.map(stripClipBuffer),
                   devices: structuredClone(synced.frozen.devices),
+                  ...(synced.frozen.fx ? { fx: structuredClone(synced.frozen.fx) } : {}),
+                  ...(synced.frozen.spatial ? { spatial: structuredClone(synced.frozen.spatial) } : {}),
+                  ...(synced.frozen.sculpt ? { sculpt: structuredClone(synced.frozen.sculpt) } : {}),
                 },
               }
             : {}),
+          ...(synced.revisions ? { revisions: serializeRevisions(synced.revisions) } : {}),
           clips: synced.clips.map(stripClipBuffer),
           sequencerVoices: synced.sequencerVoices,
           drumPattern: synced.drumPattern,
@@ -146,9 +190,13 @@ export function createWipSlice(
                 ...(t.frozen.opfsKey ? { opfsKey: t.frozen.opfsKey } : {}),
                 clips: t.frozen.clips.map(stripClipBuffer),
                 devices: structuredClone(t.frozen.devices),
+                ...(t.frozen.fx ? { fx: structuredClone(t.frozen.fx) } : {}),
+                ...(t.frozen.spatial ? { spatial: structuredClone(t.frozen.spatial) } : {}),
+                ...(t.frozen.sculpt ? { sculpt: structuredClone(t.frozen.sculpt) } : {}),
               },
             }
           : {}),
+        ...(t.revisions ? { revisions: serializeRevisions(t.revisions) } : {}),
         clips: t.clips.map(stripClipBuffer),
       }));
 
@@ -192,9 +240,13 @@ export function createWipSlice(
                 ...(t.frozen.opfsKey ? { opfsKey: t.frozen.opfsKey } : {}),
                 clips: t.frozen.clips.map(stripClipBuffer),
                 devices: structuredClone(t.frozen.devices),
+                ...(t.frozen.fx ? { fx: structuredClone(t.frozen.fx) } : {}),
+                ...(t.frozen.spatial ? { spatial: structuredClone(t.frozen.spatial) } : {}),
+                ...(t.frozen.sculpt ? { sculpt: structuredClone(t.frozen.sculpt) } : {}),
               },
             }
           : {}),
+        ...(t.revisions ? { revisions: serializeRevisions(t.revisions) } : {}),
         clips: t.clips.map(stripClipBuffer),
       };
     }
@@ -266,6 +318,7 @@ export function createWipSlice(
           ...(rawSynth.frozen && typeof rawSynth.frozen === 'object'
             ? { frozen: structuredClone(rawSynth.frozen) as Freeze }
             : {}),
+          ...(hydrateRevisions(rawSynth.revisions) ? { revisions: hydrateRevisions(rawSynth.revisions) } : {}),
           hasOriginalStem: false,
           mounted: true,
           isWip: true,
@@ -353,6 +406,7 @@ export function createWipSlice(
         ...(rawSynth.frozen && typeof rawSynth.frozen === 'object'
           ? { frozen: structuredClone(rawSynth.frozen) as Freeze }
           : {}),
+        ...(hydrateRevisions(rawSynth.revisions) ? { revisions: hydrateRevisions(rawSynth.revisions) } : {}),
         hasOriginalStem: false,
         mounted: !muted,
         isWip: true,
@@ -448,6 +502,7 @@ export function createWipSlice(
         ...(rawCustom?.frozen && typeof rawCustom.frozen === 'object'
           ? { frozen: structuredClone(rawCustom.frozen) as Freeze }
           : {}),
+        ...(hydrateRevisions(rawCustom?.revisions) ? { revisions: hydrateRevisions(rawCustom.revisions) } : {}),
         hasOriginalStem: false,
         mounted: rawCustom?.mounted !== false,
         isWip: true,
@@ -586,6 +641,7 @@ export function createWipSlice(
                 name: String(c.name || t.name),
                 url: resolvedUrl,
                 ...(opfsKey ? { opfsKey } : {}),
+                ...(c.cas && typeof c.cas === 'object' ? { cas: structuredClone(c.cas) } : {}),
                 startTime,
                 offset,
                 duration,
@@ -636,6 +692,7 @@ export function createWipSlice(
         ...(edit.frozen && typeof edit.frozen === 'object'
           ? { frozen: structuredClone(edit.frozen) as Freeze }
           : {}),
+        ...(hydrateRevisions(edit.revisions) ? { revisions: hydrateRevisions(edit.revisions) } : {}),
         sculpt,
         clips: restoredClips,
       };
@@ -665,14 +722,11 @@ export function createWipSlice(
           }
         : undefined;
 
-    const rawAuxBuses =
+    const restoredAuxReturns = restoredAuxReturnsRaw;
+    const restoredAuxBuses =
       wip.auxBuses && typeof wip.auxBuses === 'object'
         ? ({ ...wip.auxBuses } as Record<number, any>)
         : undefined;
-    const migrated = migrateRetiredTrackDevices(nextTracks, restoredAuxReturnsRaw, rawAuxBuses);
-    nextTracks = migrated.tracks;
-    const restoredAuxReturns = migrated.auxReturns;
-    const restoredAuxBuses = migrated.auxBuses;
     const restoredOriginals = Array.isArray(wip.originals)
       ? wip.originals
           .filter(
@@ -738,8 +792,13 @@ export function createWipSlice(
     if (typeof wip.metronomeEnabled === 'boolean') {
       dawEngine.setMetronome(hydratedState.metronomeEnabled);
     }
-    if (typeof wip.monoMaster === 'boolean') {
-      dawEngine.updateTrackBus('master', { mono: hydratedState.monoMaster });
+    if (typeof wip.monoMaster === 'boolean' && !(wip.controlRoom && typeof wip.controlRoom === 'object')) {
+      const nextCr = {
+        ...hydratedState.controlRoom,
+        checkMode: (hydratedState.monoMaster ? 'mono' : 'stereo') as typeof hydratedState.controlRoom.checkMode,
+      };
+      set({ controlRoom: nextCr });
+      dawEngine.setMonitorState(nextCr);
     }
     if (typeof wip.dimSolo === 'boolean') {
       dawEngine.setDimSolo(hydratedState.dimSolo);
