@@ -5,10 +5,19 @@ import {
   ChevronLeft,
   ChevronRight,
   GripHorizontal,
+  Layers,
+  Loader2,
   Mic2,
+  Minus,
+  Music,
+  Music2,
   Play,
+  Plus,
+  RotateCcw,
+  Scale,
   Scissors,
   Sparkles,
+  Split,
   Square,
   Trash2,
   X,
@@ -31,8 +40,10 @@ import { dawEngine } from '@/lib/daw/engine';
 import {
   automationValueToNorm,
   getDeviceParamRange,
+  resolveWclapParamDescriptor,
   volumeToAutomationNorm,
 } from '@/lib/daw/host';
+import { toggleTrackVocalTune } from '@/lib/daw/lyrics';
 import { formatTimecode, snapSeconds } from '@/lib/daw/snap';
 import { useDawStore } from '@/lib/daw/store';
 import { interval, preview, taskLabel, type MasterSegment } from '@/lib/daw/takes';
@@ -156,7 +167,7 @@ export function readTrackParamNorm(track: DAWTrack, targetParam: string): number
     const dev = track.devices?.find((d) => d.id === devId);
     const rawVal = dev?.params?.[paramKey];
     if (dev && typeof rawVal === 'number' && Number.isFinite(rawVal)) {
-      const range = getDeviceParamRange(dev.kind, paramKey);
+      const range = getDeviceParamRange(dev.kind, paramKey, dev.pluginId);
       if (range && range.max > range.min) {
         return Math.max(0, Math.min(1, (rawVal - range.min) / (range.max - range.min)));
       }
@@ -1465,8 +1476,18 @@ export interface SegmentHudProps {
   neighborLayout?: NeighborLayout;
   laneKind: 'master' | 'stem';
   isSpectral?: boolean;
+  targetTrackId?: string;
+  abMatchActive?: boolean;
+  vocalTuneActive?: boolean;
+  isExtractingMidi?: boolean;
   onEditSection?: () => void;
   onCaptureVoice?: () => void;
+  onSplitSelection?: () => void;
+  onExtractToMidi?: () => void;
+  onToggleVocalTune?: () => void;
+  onToggleMatchRef?: () => void;
+  onReverseSelection?: () => void;
+  onAddLayer?: () => void;
 }
 
 export const SegmentHud: React.FC<SegmentHudProps> = ({
@@ -1476,20 +1497,46 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
   neighborLayout,
   laneKind,
   isSpectral = false,
+  targetTrackId,
+  abMatchActive = false,
+  vocalTuneActive = false,
+  isExtractingMidi = false,
   onEditSection,
   onCaptureVoice,
+  onSplitSelection,
+  onExtractToMidi,
+  onToggleVocalTune,
+  onToggleMatchRef,
+  onReverseSelection,
+  onAddLayer,
 }) => {
   const selection = useDawStore((s) => s.selection);
+  const tracks = useDawStore((s) => s.tracks);
+  const selectedTrackId = useDawStore((s) => s.selectedTrackId);
   const setSelection = useDawStore((s) => s.setSelection);
   const extractCurrentSection = useDawStore((s) => s.extractCurrentSection);
   const hudRef = useRef<HTMLDivElement | null>(null);
   const { width: segmentHudWidth, height: segmentHudHeight } = useSize(hudRef);
 
+  const effectiveTrackId = targetTrackId || selectedTrackId || 'master';
+  const effectiveTrack =
+    tracks.find((t) => t.id === effectiveTrackId) ??
+    tracks.find((t) => t.id === 'master') ??
+    tracks[0];
+
+  const isSelectionReversed = useMemo(() => {
+    if (!selection || !effectiveTrack || effectiveTrack.clips.length === 0) return false;
+    const overlapping = effectiveTrack.clips.filter(
+      (c) => c.startTime < selection.end - 0.01 && c.startTime + c.duration > selection.start + 0.01,
+    );
+    return overlapping.length > 0 && overlapping.every((c) => Boolean(c.reversed));
+  }, [selection, effectiveTrack]);
+
   if (!selection || selection.end <= selection.start) return null;
 
   const safeDur = Math.max(totalDuration, 1);
   const hudPad = laneWidth > 0 && laneWidth <= 640 ? 4 : 8;
-  const fallbackHudWidth = laneWidth > 0 && laneWidth <= 480 ? 156 : 240;
+  const fallbackHudWidth = laneWidth > 0 && laneWidth <= 480 ? 250 : 380;
   const effectiveHudWidth = segmentHudWidth || fallbackHudWidth;
   const hudPos = computeNeighborHudPosition({
     startRatio: selection.start / safeDur,
@@ -1499,7 +1546,7 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
     laneTop: neighborLayout?.laneTop ?? 0,
     laneBottom: neighborLayout?.laneBottom ?? 0,
     hudWidth: effectiveHudWidth,
-    hudHeight: segmentHudHeight || 30,
+    hudHeight: segmentHudHeight || 32,
     gap: 4,
     pad: hudPad,
     viewport: laneViewport,
@@ -1515,6 +1562,90 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
         )
       : hudPos.leftPx;
 
+  const runSplit = () => {
+    if (onSplitSelection) {
+      onSplitSelection();
+      return;
+    }
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    if (!sel || sel.end <= sel.start + 0.05) return;
+    const locked = getPhaseLockedGroupIds();
+    const targetIds = locked.includes(effectiveTrackId) ? locked : [effectiveTrackId];
+    let splits = 0;
+    for (const tid of targetIds) {
+      if (st.splitClipAt(tid, null, sel.end)) splits += 1;
+      if (st.splitClipAt(tid, null, sel.start)) splits += 1;
+    }
+    if (splits > 0) {
+      toast.success(`Split clip at selection edges (${splits} cut${splits === 1 ? '' : 's'})`);
+    } else {
+      toast.info('No clip spans the selection edges');
+    }
+  };
+
+  const runReverse = () => {
+    if (onReverseSelection) {
+      onReverseSelection();
+      return;
+    }
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    const tr = st.tracks.find((t) => t.id === effectiveTrackId);
+    if (!sel || !tr) return;
+    const overlapping = tr.clips.filter(
+      (c) => c.startTime < sel.end - 0.01 && c.startTime + c.duration > sel.start + 0.01,
+    );
+    if (overlapping.length === 0) {
+      toast.info('No clip inside selection to reverse');
+      return;
+    }
+    const nextRev = !overlapping.every((c) => Boolean(c.reversed));
+    st.pushHistory();
+    for (const c of overlapping) {
+      st.updateClip(tr.id, c.id, { reversed: nextRev });
+    }
+    toast.success(nextRev ? `Reversed ${tr.name} clip` : `Restored ${tr.name} forward playback`);
+  };
+
+  const runVocalTune = () => {
+    if (onToggleVocalTune) {
+      onToggleVocalTune();
+      return;
+    }
+    const next = toggleTrackVocalTune(effectiveTrackId);
+    if (next) {
+      useDawStore.getState().setActiveWorkbenchTab('fx');
+    }
+    toast.success(next ? 'Vocal Tune enabled' : 'Vocal Tune bypassed');
+  };
+
+  const runMatchRef = () => {
+    if (onToggleMatchRef) {
+      onToggleMatchRef();
+      return;
+    }
+    const next = !abMatchActive;
+    dawEngine.setTrackAbMatch(effectiveTrackId, next);
+    toast.success(next ? 'Match Reference ON' : 'Match Reference OFF');
+  };
+
+  const runRepaint = () => {
+    if (onEditSection) {
+      onEditSection();
+      return;
+    }
+    useDawStore.getState().setActiveRightTab('create');
+  };
+
+  const runAddLayer = () => {
+    if (onAddLayer) {
+      onAddLayer();
+      return;
+    }
+    useDawStore.getState().setActiveRightTab('create');
+  };
+
   return (
     <div
       ref={hudRef}
@@ -1523,77 +1654,163 @@ export const SegmentHud: React.FC<SegmentHudProps> = ({
       data-placement={hudPos.placement}
       className="board-segment-hud"
       style={{ left: `${clampedLeftPx}px`, top: `${hudPos.topPx}px` }}
+      role="toolbar"
+      aria-label="Selection contextual actions"
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <Tooltip
-        title="Audition Section"
-        description="Play only the selected time range once"
-        shortcut="Shift+Space"
-      >
-        <button
-          type="button"
-          className="board-segment-hud-btn active"
-          aria-label="Audition Section"
-          onClick={() => {
-            const st = useDawStore.getState();
-            void dawEngine.audition
-              .auditionSelection(selection.start, selection.end, st.selectedTrackId || 'master', false)
-              .catch((error) =>
-                toast.error(sanitizeUiError(error, 'Could not play the section')),
-              );
-          }}
-        >
-          <Play size={12} />
-          <span className="board-segment-hud-label">AUDITION</span>
-        </button>
-      </Tooltip>
-      <Tooltip title="Extract Section" description="Extract selected section as a new take">
-        <button
-          type="button"
-          className="board-segment-hud-btn"
-          aria-label="Extract Section"
-          onClick={() => {
-            void extractCurrentSection();
-          }}
-        >
-          <Scissors size={12} />
-          <span className="board-segment-hud-label">EXTRACT</span>
-        </button>
-      </Tooltip>
-      {onCaptureVoice && (
+      <div className="board-segment-hud-primary">
         <Tooltip
-          title="Save Voice"
-          description="Save this vocal to your library"
+          title="Audition Section"
+          description="Play only the selected time range once"
+          shortcut="Shift+Space"
         >
           <button
             type="button"
-            className="board-segment-hud-btn"
-            aria-label="Save Voice"
-            onClick={onCaptureVoice}
+            className="board-segment-hud-btn active"
+            aria-label="Audition Section"
+            onClick={() => {
+              const st = useDawStore.getState();
+              void dawEngine.audition
+                .auditionSelection(selection.start, selection.end, st.selectedTrackId || 'master', false)
+                .catch((error) =>
+                  toast.error(sanitizeUiError(error, 'Could not play the section')),
+                );
+            }}
           >
-            <Mic2 size={12} />
-            <span className="board-segment-hud-label">VOICE</span>
+            <Play size={12} />
+            <span className="board-segment-hud-label">AUDITION</span>
           </button>
         </Tooltip>
-      )}
-      {onEditSection && (
+        <Tooltip title="Extract Section" description="Extract selected section as a new take">
+          <button
+            type="button"
+            className="board-segment-hud-btn"
+            aria-label="Extract Section"
+            onClick={() => {
+              void extractCurrentSection();
+            }}
+          >
+            <Scissors size={12} />
+            <span className="board-segment-hud-label">EXTRACT</span>
+          </button>
+        </Tooltip>
+        {onCaptureVoice && (
+          <Tooltip
+            title="Save Voice"
+            description="Save this vocal to your library"
+          >
+            <button
+              type="button"
+              className="board-segment-hud-btn"
+              aria-label="Save Voice"
+              onClick={onCaptureVoice}
+            >
+              <Mic2 size={12} />
+              <span className="board-segment-hud-label">VOICE</span>
+            </button>
+          </Tooltip>
+        )}
+      </div>
+
+      <span className="board-segment-hud-div" aria-hidden="true" />
+
+      <div className="board-segment-ctx-strip" role="group" aria-label="Quick region actions">
+        <Tooltip title="Split" description="Split clips at selection start and end edges">
+          <button
+            type="button"
+            className="board-segment-hud-btn board-segment-ctx-btn"
+            aria-label="Split at Selection"
+            onClick={runSplit}
+          >
+            <Split size={12} />
+          </button>
+        </Tooltip>
+
+        <Tooltip title="To MIDI" description="Extract pitched notes from selection onto a MIDI track">
+          <button
+            type="button"
+            className="board-segment-hud-btn board-segment-ctx-btn"
+            aria-label="Extract to MIDI"
+            disabled={isExtractingMidi}
+            onClick={() => onExtractToMidi?.()}
+          >
+            {isExtractingMidi ? <Loader2 size={12} className="spin-icon" /> : <Music size={12} />}
+          </button>
+        </Tooltip>
+
         <Tooltip
-          title="Edit Section"
-          description="Focus AI Studio on this selected section"
+          title="Repaint"
+          description="Open repaint targeted strictly to this selected section"
           shortcut="Shift+R"
         >
           <button
             type="button"
-            className="board-segment-hud-btn accent"
-            aria-label="Edit Section"
-            onClick={onEditSection}
+            className="board-segment-hud-btn board-segment-ctx-btn accent"
+            aria-label="Repaint Selection"
+            onClick={runRepaint}
           >
             <Sparkles size={12} />
-            <span className="board-segment-hud-label">EDIT</span>
           </button>
         </Tooltip>
-      )}
+
+        <Tooltip
+          title={vocalTuneActive ? 'Vocal Tune (ON)' : 'Vocal Tune'}
+          description="Enable and focus formant-preserving pitch correction on this track"
+        >
+          <button
+            type="button"
+            className={`board-segment-hud-btn board-segment-ctx-btn ${vocalTuneActive ? 'active' : ''}`}
+            aria-label="Vocal Tune"
+            aria-pressed={vocalTuneActive}
+            onClick={runVocalTune}
+          >
+            <Music2 size={12} />
+          </button>
+        </Tooltip>
+
+        <Tooltip
+          title={abMatchActive ? 'Match Ref (ON)' : 'Match Ref'}
+          description="Toggle delay-aligned loudness-matched dry/wet reference"
+        >
+          <button
+            type="button"
+            className={`board-segment-hud-btn board-segment-ctx-btn ${abMatchActive ? 'accent' : ''}`}
+            aria-label="Match Reference"
+            aria-pressed={abMatchActive}
+            onClick={runMatchRef}
+          >
+            <Scale size={12} />
+          </button>
+        </Tooltip>
+
+        <Tooltip
+          title={isSelectionReversed ? 'Reverse (ON)' : 'Reverse'}
+          description="Toggle reverse playback on clip(s) inside this selection"
+        >
+          <button
+            type="button"
+            className={`board-segment-hud-btn board-segment-ctx-btn ${isSelectionReversed ? 'is-amber' : ''}`}
+            aria-label="Reverse Selection"
+            aria-pressed={isSelectionReversed}
+            onClick={runReverse}
+          >
+            <RotateCcw size={12} />
+          </button>
+        </Tooltip>
+
+        <Tooltip title="Add Layer" description="Open Add Layer targeted to this selected section">
+          <button
+            type="button"
+            className="board-segment-hud-btn board-segment-ctx-btn"
+            aria-label="Add Layer"
+            onClick={runAddLayer}
+          >
+            <Layers size={12} />
+          </button>
+        </Tooltip>
+      </div>
+
       <Tooltip title="Clear Selection" description="Dismiss selected range">
         <button
           type="button"
@@ -1712,13 +1929,17 @@ export function buildTrackAutomationTargets(track: DAWTrack | undefined): Automa
     const devShort = dev.name.split(' ').join('').slice(0, 4).toUpperCase();
     for (const [key, val] of Object.entries(dev.params ?? {})) {
       if (typeof val !== 'number' || !Number.isFinite(val)) continue;
-      const keyShort = key.slice(0, 5).toUpperCase();
+      const spec = dev.kind === 'wclap' ? resolveWclapParamDescriptor(dev.pluginId, key) : null;
+      if (spec?.readonly) continue;
+      const resolvedKey = spec ? String(spec.id) : key;
+      const displayKey = spec ? spec.name : formatParamDisplay(key);
+      const keyShort = displayKey.split(' ').join('').slice(0, 5).toUpperCase();
       base.push({
-        param: `device:${dev.id}:${key}`,
-        label: `${dev.name} · ${formatParamDisplay(key)}`,
+        param: `device:${dev.id}:${resolvedKey}`,
+        label: `${dev.name} · ${displayKey}`,
         shortLabel: `${devShort}:${keyShort}`,
         deviceId: dev.id,
-        paramKey: key,
+        paramKey: resolvedKey,
       });
     }
   }
@@ -1778,6 +1999,7 @@ export const AutomationControls: React.FC<AutomationControlsProps> = ({
 }) => {
   const setTrackAutoMode = useDawStore((s) => s.setTrackAutoMode);
   const trimAutomationLane = useDawStore((s) => s.trimAutomationLane);
+  const upsertAutomationLane = useDawStore((s) => s.upsertAutomationLane);
   const passMode = useTrackAutoPassMode(trackId);
   const [isTargetOpen, setIsTargetOpen] = useState(false);
   const [targetPage, setTargetPage] = useState(0);
@@ -1801,6 +2023,35 @@ export const AutomationControls: React.FC<AutomationControlsProps> = ({
     ? `${trimDb >= 0 ? '+' : ''}${trimDb.toFixed(1)}dB`
     : `${trimDb >= 0 ? '+' : ''}${Math.round((trimDb / 24) * 100)}%`;
 
+  const applyTrimDb = (nextRawDb: number) => {
+    const clamped = Math.max(-24, Math.min(24, Number(nextRawDb.toFixed(1))));
+    const st = useDawStore.getState();
+    const exists = st.automationLanes.some(
+      (l) => l.trackId === trackId && l.param === activeTarget.param,
+    );
+    if (!exists) {
+      const baseNorm = track ? readTrackParamNorm(track, activeTarget.param) : 0.5;
+      const dur = Math.max(1, st.duration || 60);
+      upsertAutomationLane({
+        id: `auto-${trackId}-${activeTarget.param}`,
+        trackId,
+        param: activeTarget.param,
+        ...(activeTarget.deviceId ? { deviceId: activeTarget.deviceId } : {}),
+        ...(activeTarget.paramKey ? { paramKey: activeTarget.paramKey } : {}),
+        mode: currentMode,
+        visible: true,
+        trimOffset: Number((clamped / 24).toFixed(4)),
+        trimDb: clamped,
+        points: [
+          { id: 'pt-start', time: 0, value: baseNorm },
+          { id: 'pt-end', time: Number(dur.toFixed(2)), value: baseNorm },
+        ],
+      });
+      return;
+    }
+    trimAutomationLane(trackId, activeTarget.param, clamped);
+  };
+
   const startTrimDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0) return;
     e.stopPropagation();
@@ -1810,8 +2061,7 @@ export const AutomationControls: React.FC<AutomationControlsProps> = ({
 
     const onMove = (ev: PointerEvent) => {
       const dy = startY - ev.clientY;
-      const nextDb = Math.max(-24, Math.min(24, Number((originDb + dy * 0.25).toFixed(1))));
-      trimAutomationLane(trackId, activeTarget.param, nextDb);
+      applyTrimDb(originDb + dy * 0.25);
     };
 
     const onUp = () => {
@@ -1913,23 +2163,47 @@ export const AutomationControls: React.FC<AutomationControlsProps> = ({
           )}
         </Popover>
 
-        <Tooltip
-          title={`Automation Trim (${trimLabel})`}
-          description="Drag up or down to offset the entire curve · Double-click to reset"
-        >
-          <button
-            type="button"
-            className={`c1-btn c1-btn-xs c1-auto-trim-btn ${Math.abs(trimDb) >= 0.1 ? 'c1-btn-cyan' : ''}`}
-            aria-label={`Trim automation lane (${trimLabel})`}
-            onPointerDown={startTrimDrag}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              trimAutomationLane(trackId, activeTarget.param, 0);
-            }}
+        <div className="c1-auto-trim-group" role="group" aria-label="Trim automation offset">
+          <Tooltip title="Trim Down (-1 dB)" description="Nudge entire automation curve down while preserving shape">
+            <button
+              type="button"
+              className="c1-btn c1-btn-xs c1-auto-trim-nudge"
+              aria-label="Trim automation down"
+              onClick={() => applyTrimDb(trimDb - 1)}
+            >
+              <Minus size={9} />
+            </button>
+          </Tooltip>
+          <Tooltip
+            title={`Automation Trim (${trimLabel})`}
+            description="Drag up or down to offset the entire curve · Double-click to reset"
           >
-            <span>TRIM {trimLabel}</span>
-          </button>
-        </Tooltip>
+            <button
+              type="button"
+              className={`c1-btn c1-btn-xs c1-auto-trim-btn ${
+                Math.abs(trimDb) >= 0.1 || passMode === 'trim' ? 'c1-btn-cyan' : ''
+              }`}
+              aria-label={`Trim automation lane (${trimLabel})`}
+              onPointerDown={startTrimDrag}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                applyTrimDb(0);
+              }}
+            >
+              <span>TRIM {trimLabel}</span>
+            </button>
+          </Tooltip>
+          <Tooltip title="Trim Up (+1 dB)" description="Nudge entire automation curve up while preserving shape">
+            <button
+              type="button"
+              className="c1-btn c1-btn-xs c1-auto-trim-nudge"
+              aria-label="Trim automation up"
+              onClick={() => applyTrimDb(trimDb + 1)}
+            >
+              <Plus size={9} />
+            </button>
+          </Tooltip>
+        </div>
       </div>
 
       <div className="c1-auto-row-bot">
