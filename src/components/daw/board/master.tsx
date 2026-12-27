@@ -176,6 +176,7 @@ export const MasterStage: React.FC<MasterStageProps> = ({
   const pendingTake = useDawStore((s) => s.pendingTake);
   const isPlaying = useDawStore((s) => s.isPlaying);
   const monoMaster = useDawStore((s) => s.monoMaster);
+  const controlRoom = useDawStore((s) => s.controlRoom);
   const setMonoMaster = useDawStore((s) => s.setMonoMaster);
   const setSelectedTrackId = useDawStore((s) => s.setSelectedTrackId);
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
@@ -240,7 +241,7 @@ export const MasterStage: React.FC<MasterStageProps> = ({
   const volVal = !activeSectionWin && isAutoExpanded && passMode !== null && passVol !== null ? passVol : storedVolVal;
   const panVal = !activeSectionWin && isAutoExpanded && passMode !== null && passPan !== null ? passPan : storedPanVal;
   const bus = masterTrack?.bus;
-  const isMono = Boolean(bus?.mono || monoMaster);
+  const isMono = Boolean(monoMaster || controlRoom.checkMode === 'mono');
   const isInverted = Boolean(bus?.polarity);
   const volLogPos = linearToLogSlider(volVal);
   const volPct = Math.max(0, Math.min(100, volLogPos * 100));
@@ -258,9 +259,7 @@ export const MasterStage: React.FC<MasterStageProps> = ({
   const hasMasterTakeComping = masterTakeLaneCount > 0;
 
   const toggleMasterMono = () => {
-    const next = !isMono;
-    setMonoMaster(next);
-    updateTrackBus('master', { mono: next });
+    setMonoMaster(!isMono);
   };
 
   const safeSpan = Math.max(0.01, viewEnd - viewStart);

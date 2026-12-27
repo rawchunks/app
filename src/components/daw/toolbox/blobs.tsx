@@ -684,15 +684,14 @@ export const Blobs: React.FC<BlobsProps> = ({ track, mobile = false }) => {
         applyClipId: targetClip.id,
       });
       if (pins.length > 0) {
-        setClipWarpMarkers(
-          alignTargetTrack.id,
-          targetClip.id,
-          pins.map((pin, idx) => ({
-            id: `dtw-${idx}`,
-            sourceSec: pin.sourceSec,
-            timelineSec: pin.targetSec,
-          })),
-        );
+        const nextMarkers = pins.map((pin, idx) => ({
+          id: `dtw-${idx}`,
+          sourceSec: pin.sourceSec,
+          timelineSec: pin.targetSec,
+        }));
+        const alignMode = targetClip.warpMode ?? 'solo';
+        setClipWarpMarkers(alignTargetTrack.id, targetClip.id, nextMarkers);
+        useDawStore.getState().setClipWarpMode(alignTargetTrack.id, targetClip.id, alignMode);
       }
       dawEngine.applyVocalAlign(alignTargetTrack.id, targetClip.id);
       setAlignPinCount(pins.length);

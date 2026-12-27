@@ -1,5 +1,6 @@
-import type {
-  AutomationLane,
+import {
+  createDefaultControlRoomState,
+  type AutomationLane,
   AuxReturns,
   Bus,
   ClipAnchor,
@@ -21,6 +22,7 @@ import type {
   TempoNode,
   TrackMonitorMode,
   VcaStrip,
+  WarpMode,
   WaveSculptState,
 } from '../types';
 import { getCachedDecodedAudioBuffer, getDecodedAudioBuffer } from '../../audio/fetch';
@@ -367,12 +369,9 @@ export class Engine {
     if (state.metronomeEnabled !== undefined) {
       this.host.setMetronome(Boolean(state.metronomeEnabled));
     }
-    if (state.monoMaster !== undefined) {
-      this.graph.updateTrackBus('master', { mono: Boolean(state.monoMaster) });
-    }
     if (Array.isArray(state.automationLanes)) {
       for (const lane of state.automationLanes) {
-        this.host.setAutomationLane(lane);
+        this.setAutomationLane(lane);
       }
     }
     if (Array.isArray(state.modRoutes) && state.modRoutes.length > 0) {
@@ -392,6 +391,11 @@ export class Engine {
     }
     if (state.controlRoom) {
       this.host.setMonitorState(state.controlRoom);
+    } else if (state.monoMaster !== undefined) {
+      this.host.setMonitorState({
+        ...createDefaultControlRoomState(),
+        checkMode: state.monoMaster ? 'mono' : 'stereo',
+      });
     }
     if (state.abCompareOriginal) {
       this.host.setAbCompare(true);
@@ -626,8 +630,25 @@ export class Engine {
     this.host.syncModRoutes(routes, tracks ?? this.context.session.getState().tracks);
   }
 
-  public setAutomationLane(lane: AutomationLane, deviceKind?: DeviceKind): void {
-    this.host.setAutomationLane(lane, deviceKind);
+  public setAutomationLane(
+    lane: AutomationLane,
+    deviceKind?: DeviceKind,
+    pluginId?: string,
+  ): void {
+    let resolvedKind = deviceKind;
+    let resolvedPluginId = pluginId;
+    if ((!resolvedKind || !resolvedPluginId) && (lane.deviceId || lane.param.startsWith('device:'))) {
+      const devId = lane.deviceId || lane.param.split(':')[1] || '';
+      const dev = this.context.session
+        .getState()
+        .tracks.find((t) => t.id === lane.trackId)
+        ?.devices?.find((d) => d.id === devId);
+      if (dev) {
+        resolvedKind ??= dev.kind;
+        resolvedPluginId ??= dev.pluginId;
+      }
+    }
+    this.host.setAutomationLane(lane, resolvedKind, resolvedPluginId);
   }
 
   public clearAutomation(trackId: string, target?: string): void {
@@ -899,11 +920,23 @@ export class Engine {
           const ab = await applied.wavBlob.arrayBuffer();
           await opfsStore.put(candidateKey, ab, 'audio/wav');
           opfsKey = candidateKey;
-          const activeSongId = (this.context.session.getState() as SessionState & { songId?: string }).songId;
+          const activeSongId = this.context.session.getState().songId?.trim() || '';
           if (ab.byteLength > CAS_CHUNK_BYTES && activeSongId) {
-            void uploadOpfsAssetToCas(activeSongId, candidateKey, 'audio/wav').catch((casErr) => {
-              console.warn('[dawEngine] background CAS sync skipped for large recording:', casErr);
-            });
+            const targetTrackId = rec.trackId;
+            const targetClipId = applied.clipId;
+            void uploadOpfsAssetToCas(activeSongId, candidateKey, 'audio/wav')
+              .then((manifest) => {
+                this.context.session.attachClipCasManifest?.(targetTrackId, targetClipId, {
+                  hash: manifest.hash,
+                  totalBytes: manifest.totalBytes,
+                  contentType: manifest.contentType,
+                  chunkSize: manifest.chunkSize,
+                  chunkHashes: manifest.chunks.map((chunk) => chunk.hash),
+                });
+              })
+              .catch((casErr) => {
+                console.warn('[dawEngine] background CAS sync skipped for large recording:', casErr);
+              });
           }
         } catch (err) {
           console.error('[dawEngine] failed to persist recorded clip to OPFS', err);
@@ -988,11 +1021,23 @@ export class Engine {
         const ab = await applied.wavBlob.arrayBuffer();
         await opfsStore.put(candidateKey, ab, 'audio/wav');
         opfsKey = candidateKey;
-        const activeSongId = (state as SessionState & { songId?: string }).songId;
+        const activeSongId = state.songId?.trim() || '';
         if (ab.byteLength > CAS_CHUNK_BYTES && activeSongId) {
-          void uploadOpfsAssetToCas(activeSongId, candidateKey, 'audio/wav').catch((casErr) => {
-            console.warn('[dawEngine] background CAS sync skipped for large capture:', casErr);
-          });
+          const targetTrackId = targetTrack.id;
+          const targetClipId = applied.clipId;
+          void uploadOpfsAssetToCas(activeSongId, candidateKey, 'audio/wav')
+            .then((manifest) => {
+              this.context.session.attachClipCasManifest?.(targetTrackId, targetClipId, {
+                hash: manifest.hash,
+                totalBytes: manifest.totalBytes,
+                contentType: manifest.contentType,
+                chunkSize: manifest.chunkSize,
+                chunkHashes: manifest.chunks.map((chunk) => chunk.hash),
+              });
+            })
+            .catch((casErr) => {
+              console.warn('[dawEngine] background CAS sync skipped for large capture:', casErr);
+            });
         }
       } catch (err) {
         console.error('[dawEngine] failed to persist retrospective clip to OPFS', err);
@@ -1541,6 +1586,56 @@ export class Engine {
     this.host.setSamplerZoneRoundRobin(trackId, deviceId, zoneIdx, rrGroup, rrIndex);
   }
 
+  public setSamplerZoneOps(
+    trackId: string,
+    deviceId: string | undefined,
+    zoneIdx: number,
+    chokeGroup: number,
+    sliceOp: number,
+  ): void {
+    this.host.setSamplerZoneOps(trackId, deviceId, zoneIdx, chokeGroup, sliceOp);
+  }
+
+  public setTrackAbMatch(trackId: string, enabled: boolean): void {
+    this.host.setTrackAbMatch(trackId, enabled);
+  }
+
+  public pushWclapNoteMod(
+    trackId: string,
+    deviceId: string,
+    paramId: number,
+    amount: number,
+    opts?: {
+      sampleOffset?: number;
+      noteId?: number;
+      port?: number;
+      channel?: number;
+      key?: number;
+    },
+  ): void {
+    this.host.pushWclapNoteMod(trackId, deviceId, paramId, amount, opts);
+  }
+
+  public editReverbIr(
+    trackId: string,
+    deviceId: string,
+    opts: {
+      trimStart?: number;
+      trimEnd?: number;
+      fadeInMs?: number;
+      fadeOutMs?: number;
+      reverse?: boolean;
+      hpfHz?: number;
+      lpfHz?: number;
+    },
+  ): void {
+    this.host.editReverbIr(trackId, deviceId, opts);
+  }
+
+  public feedModGesture(id: number, value: number): void {
+    this.host.feedModGesture(id, value);
+  }
+
   public addPlacementAnchor(trackId: string, clipId: string, anchor: ClipAnchor): void {
     this.host.addPlacementAnchor(trackId, clipId, anchor);
   }
@@ -1553,8 +1648,17 @@ export class Engine {
     trackId: string,
     clipId: string,
     markers: ReadonlyArray<{ timelineSec: number; sourceSec: number }>,
+    warpMode?: WarpMode | number,
   ): void {
-    this.host.setClipWarpMarkers(trackId, clipId, markers);
+    this.host.setClipWarpMarkers(trackId, clipId, markers, warpMode);
+  }
+
+  public setClipWarpMode(
+    trackId: string,
+    clipId: string,
+    warpMode: WarpMode | number,
+  ): void {
+    this.host.setClipWarpMode(trackId, clipId, warpMode);
   }
 
   public getScopeSamples(): {

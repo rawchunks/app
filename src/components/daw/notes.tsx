@@ -87,6 +87,7 @@ export const Notes = memo(function Notes({
   prev.track.drumPattern === next.track.drumPattern &&
   prev.track.strudelCode === next.track.strudelCode &&
   prev.track.patternCode === next.track.patternCode &&
+  prev.track.clips === next.track.clips &&
   prev.bpm === next.bpm &&
   prev.duration === next.duration &&
   prev.color === next.color &&

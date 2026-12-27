@@ -520,9 +520,18 @@ export class ClipController {
       xfadeInByClip.set(xf.rightClipId, Math.max(xfadeInByClip.get(xf.rightClipId) ?? 0, xf.durationSec));
     }
     const clipMap = new Map((storeTrack?.clips ?? []).map((c) => [c.id, c]));
+    const inactiveTakeClipIds = new Set<string>();
+    for (const lane of storeTrack?.takeLanes ?? []) {
+      for (const sc of lane.sourceClips ?? []) {
+        if (!clipMap.has(sc.id)) {
+          inactiveTakeClipIds.add(sc.id);
+        }
+      }
+    }
     const placements: ClipPlacement[] = [];
     for (const [clipId, handle] of nodes.players.entries()) {
       if (handle.disposed || !handle.loaded) continue;
+      if (inactiveTakeClipIds.has(clipId)) continue;
       const storeClip = clipMap.get(clipId);
       if (storeClip?.muted || handle.muted) continue;
       const clipKey = `${trackId}:${clipId}`;
@@ -554,6 +563,7 @@ export class ClipController {
         (autoFi !== undefined || autoFo !== undefined ? 'equalPower' : undefined);
       const gainDb = storeClip?.gainDb ?? handle.gainDb;
       const pan = storeClip?.pan ?? handle.pan;
+      const warpMode = storeClip?.warpMode ?? handle.warpMode;
       const warpMarkers = storeClip?.warpMarkers ?? handle.warpMarkers;
       const anchors = this.resolvePlacementAnchors(trackId, clipId, storeClip?.anchors);
       const gainEnvelope =
@@ -578,6 +588,7 @@ export class ClipController {
         ...(storeClip?.fadeOutBend !== undefined ? { fadeOutBend: storeClip.fadeOutBend } : {}),
         ...(gainDb !== undefined ? { gainDb } : {}),
         ...(pan !== undefined ? { pan } : {}),
+        ...(warpMode !== undefined ? { warpMode } : {}),
         ...(warpMarkers && warpMarkers.length > 0 ? { warpMarkers } : {}),
         ...(anchors && anchors.length > 0 ? { anchors } : {}),
         ...(gainEnvelope && gainEnvelope.length > 0 ? { gainEnvelope } : {}),
@@ -714,6 +725,8 @@ export class ClipController {
       startTime,
       offset: effectiveOffset,
       duration,
+      warpMode: storeClip?.warpMode,
+      warpMarkers: storeClip?.warpMarkers,
       disposed: false,
     });
 
@@ -1542,7 +1555,7 @@ export class ClipController {
       : '';
     const clipSig = `${trackSculptSig}#${clipsList
       .map((c) => {
-        const warpSig = c.warpMarkers?.map((m) => `${m.timelineSec}:${m.sourceSec}`).join(',') ?? '';
+        const warpSig = `${c.warpMode ?? ''}:${c.warpMarkers?.map((m) => `${m.timelineSec}:${m.sourceSec}`).join(',') ?? ''}`;
         const gainEnvSig =
           c.gainEnvelope?.map((pt) => `${pt.relSec}:${pt.gainDb}:${pt.curve ?? 0}`).join(',') ?? '';
         const devSig =
@@ -1623,6 +1636,7 @@ export class ClipController {
             handle.fadeCurve = clip.fadeCurve;
             handle.gainDb = clip.gainDb;
             handle.pan = clip.pan;
+            handle.warpMode = clip.warpMode;
             handle.warpMarkers = clip.warpMarkers;
             handle.muted = clip.muted;
             placementMetadataUpdated = true;
@@ -1837,6 +1851,7 @@ export class ClipController {
               ...(srcClip?.fadeOutBend !== undefined ? { fadeOutBend: srcClip.fadeOutBend } : {}),
               ...(srcClip?.gainDb !== undefined ? { gainDb: srcClip.gainDb } : {}),
               ...(srcClip?.pan !== undefined ? { pan: srcClip.pan } : {}),
+              ...(srcClip?.warpMode !== undefined ? { warpMode: srcClip.warpMode } : {}),
               ...(srcClip?.warpMarkers && srcClip.warpMarkers.length > 0 ? { warpMarkers: srcClip.warpMarkers } : {}),
               ...(segAnchors && segAnchors.length > 0 ? { anchors: segAnchors } : {}),
               ...(segShiftSec > 1e-6 ? { envShiftSec: segShiftSec } : {}),
