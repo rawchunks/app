@@ -70,6 +70,7 @@ vi.mock('../src/hooks/use-address', () => ({
     userAddress: mocks.account.address,
     readAddress: mocks.account.address,
     accountId: mocks.account.address,
+    signer: mocks.account,
     isReconnecting: false,
   }),
   useAddress: () => ({
@@ -567,7 +568,9 @@ describe('Flow 5 Sampler DOM states & interactions', () => {
 
     // Open DETAILS -> clean Report modal with sampleReport and zero vendor leak
     fireEvent.click(screen.getByRole('button', { name: /^DETAILS$/i }));
-    await screen.findByText('Reference check only, not legal advice.');
+    await screen.findByText(
+      'Automated audio reference scan only — not legal advice, rights clearance, or a guarantee against third-party claims.',
+    );
     expect(document.body.textContent?.toLowerCase()).not.toContain('acrcloud');
 
     // Trigger another async scan and verify unmount aborts cleanly

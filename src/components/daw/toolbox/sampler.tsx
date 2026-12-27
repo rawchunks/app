@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FileText,
   Loader2,
+  Lock,
   Maximize2,
   Mic,
   Mic2,
@@ -12,14 +13,16 @@ import {
   RefreshCw,
   Scissors,
   ShieldAlert,
+  Shuffle,
   Sparkles,
   Square,
   Trash2,
+  Unlock,
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { sanitizeUiError } from '@/lib/api/errors';
-import { useActiveAccount, useActiveWallet, useAdminWallet } from 'thirdweb/react';
+import { useIdentity } from '@/hooks/use-address';
 import { useDawStore } from '@/lib/daw/store';
 import {
   DEFAULT_DEVICE_PARAMS,
@@ -38,16 +41,18 @@ import {
 } from '@/lib/audio/fetch';
 import { decodeAudioFile, extractPeaksFromBuffer } from '@/lib/audio/peaks';
 import {
+  renderSynth,
   submitSampleLicense,
   uploadSample,
   watchSampleScan,
   type SampleEvent,
   type SampleUpload,
+  type SynthRenderNote,
 } from '@/lib/api/editing';
+import { UnpaidError, runPaid } from '@/lib/api/stream';
+import { openGate } from '@/lib/gate';
 import { sanitizeError } from '@/lib/api/voices';
-import { getSmartAccountAdminWallet } from '@/lib/evm/wallet';
 import { formatTrackBadgeCode, getStemColor } from '@/lib/daw/palette';
-import { resolveSigner } from '@/lib/terms';
 import type { Check, LicenseSource, Risk, Scan } from '@/lib/schema';
 import { readTheme } from '@/lib/theme';
 import { useMobile } from '@/hooks/use-viewport';
@@ -109,6 +114,8 @@ export function syncSamplerZonesToHost(
         : 1;
     const rrGroup = Math.max(0, Math.min(16, Math.round(zone.rrGroup ?? 0)));
     const rrIndex = Math.max(0, Math.min(255, Math.round(zone.rrIndex ?? 0)));
+    const chokeGroup = Math.max(0, Math.min(7, Math.round(zone.chokeGroup ?? 0)));
+    const sliceOp = Math.max(0, Math.min(5, Math.round(zone.sliceOp ?? 0)));
     const clipId =
       typeof zone.clipId === 'number' && zone.clipId > 0 ? zone.clipId : fallbackClipId;
     const normalizedZone: SamplerZone = {
@@ -120,6 +127,8 @@ export function syncSamplerZonesToHost(
       reversed: Boolean(zone.reversed),
       rrGroup,
       rrIndex,
+      chokeGroup,
+      sliceOp,
     };
 
     if (typeof dspHost?.setSamplerZone === 'function') {
@@ -136,15 +145,57 @@ export function syncSamplerZonesToHost(
         console.warn('[Sampler] setSamplerZoneRoundRobin deferred until engine init:', err);
       }
     }
+    if (typeof dawEngine?.setSamplerZoneOps === 'function') {
+      try {
+        dawEngine.setSamplerZoneOps(trackId, resolvedDeviceId, idx, chokeGroup, sliceOp);
+      } catch (err) {
+        console.warn('[Sampler] setSamplerZoneOps deferred until engine init:', err);
+      }
+    }
   });
 }
 
 export type SamplerPlayMode = 'oneshot' | 'gate' | 'loop' | 'pingpong';
-export type SamplerEngineMode = 'repitch' | 'sliced' | 'elastic' | 'granular';
+export type SamplerEngineMode =
+  | 'repitch'
+  | 'sliced'
+  | 'elastic'
+  | 'granular'
+  | 'extrema'
+  | 'cycles'
+  | 'pluck';
 
 export interface ExtendedSamplerZone extends SamplerZone {
   playMode?: SamplerPlayMode;
 }
+
+const SLICE_OP_OPTIONS: ReadonlyArray<{
+  readonly code: number;
+  readonly label: string;
+  readonly title: string;
+  readonly desc: string;
+}> = [
+  { code: 1, label: 'RTR', title: 'Retrigger', desc: '1/16 beat-synced slice retrigger roll' },
+  { code: 2, label: 'REV', title: 'Reverse', desc: 'Play this slice backwards' },
+  { code: 3, label: 'TUN', title: 'Tunnel', desc: 'Stereo allpass phase tunnel bounce' },
+  { code: 4, label: 'STP', title: 'Tape Stop', desc: 'Decelerating vinyl/tape brake drop' },
+  { code: 5, label: 'RMP', title: 'Pitch Ramp', desc: 'Upward pitch sweep across slice duration' },
+];
+
+const STEM_MASK_OPTIONS: ReadonlyArray<{
+  readonly id: 'all' | 'drm' | 'bas' | 'vox' | 'oth';
+  readonly label: string;
+  readonly mask: number;
+  readonly desc: string;
+}> = [
+  { id: 'all', label: 'ALL', mask: 63, desc: 'Full-spectrum playback across all bands' },
+  { id: 'drm', label: 'DRM', mask: 35, desc: 'Focus sub kick, punch, and transient top end' },
+  { id: 'bas', label: 'BAS', mask: 3, desc: 'Isolate low sub and bass body bands' },
+  { id: 'vox', label: 'VOX', mask: 28, desc: 'Isolate mid-range vocal presence bands' },
+  { id: 'oth', label: 'OTH', mask: 60, desc: 'Isolate upper harmonic synth, guitar, and air bands' },
+];
+
+const CHOKE_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
 
 const PLAY_MODE_OPTIONS: ReadonlyArray<{
   readonly mode: SamplerPlayMode;
@@ -166,7 +217,33 @@ const ENGINE_MODE_OPTIONS: ReadonlyArray<{
   { mode: 'sliced', label: 'Sliced' },
   { mode: 'elastic', label: 'Elastic' },
   { mode: 'granular', label: 'Granular' },
+  { mode: 'extrema', label: 'Extrema' },
+  { mode: 'cycles', label: 'Cycles' },
+  { mode: 'pluck', label: 'Pluck' },
 ];
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    let part = '';
+    for (let j = 0; j < slice.length; j++) {
+      part += String.fromCharCode(slice[j]);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
 
 function midiToLabel(midi: number): string {
   const clamped = Math.max(0, Math.min(127, Math.round(midi)));
@@ -201,11 +278,19 @@ function playModeToLoopMode(mode: SamplerPlayMode): SamplerLoopMode {
 }
 
 function normalizeEngineMode(raw: unknown): SamplerEngineMode {
-  if (raw === 'sliced' || raw === 'elastic' || raw === 'granular' || raw === 'repitch') {
+  if (
+    raw === 'sliced' ||
+    raw === 'elastic' ||
+    raw === 'granular' ||
+    raw === 'repitch' ||
+    raw === 'extrema' ||
+    raw === 'cycles' ||
+    raw === 'pluck'
+  ) {
     return raw;
   }
   if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const idx = Math.max(0, Math.min(3, Math.round(raw)));
+    const idx = Math.max(0, Math.min(ENGINE_MODE_OPTIONS.length - 1, Math.round(raw)));
     return ENGINE_MODE_OPTIONS[idx]?.mode ?? 'repitch';
   }
   return 'repitch';
@@ -249,6 +334,12 @@ function normalizeSamplerZone(
   const highVel = Math.max(0, Math.min(1, Math.max(rawLowVel, rawHighVel)));
   const rrGroup = Math.max(0, Math.min(16, Math.round(Number(zone.rrGroup) || 0)));
   const rrIndex = Math.max(0, Math.min(255, Math.round(Number(zone.rrIndex) || 0)));
+  const chokeGroup = Math.max(0, Math.min(7, Math.round(Number(zone.chokeGroup) || 0)));
+  const sliceOp = Math.max(0, Math.min(5, Math.round(Number(zone.sliceOp) || 0)));
+  const stemMask =
+    typeof zone.stemMask === 'number' && Number.isFinite(zone.stemMask)
+      ? Math.max(0, Math.min(63, Math.round(zone.stemMask)))
+      : 63;
   const playMode = resolveZonePlayMode(zone);
   return {
     ...zone,
@@ -269,6 +360,9 @@ function normalizeSamplerZone(
     reversed: Boolean(zone.reversed),
     rrGroup,
     rrIndex,
+    chokeGroup,
+    sliceOp,
+    stemMask,
   };
 }
 
@@ -277,13 +371,13 @@ export function buildEqualZones(
   count: number,
   url?: string,
 ): ExtendedSamplerZone[] {
-  const safeCount = Math.max(1, Math.min(16, Math.round(count)));
+  const safeCount = Math.max(1, Math.min(64, Math.round(count)));
   const totalSamples = Math.max(safeCount, buffer.length);
   const step = totalSamples / safeCount;
   return Array.from({ length: safeCount }, (_, idx) => {
     const startSample = Math.round(idx * step);
     const endSample = idx === safeCount - 1 ? totalSamples : Math.max(startSample + 1, Math.round((idx + 1) * step));
-    const key = Math.min(96, 48 + idx);
+    const key = Math.min(127, safeCount > 48 ? 36 + idx : 48 + idx);
     return {
       id: `zone-${idx + 1}`,
       name: `Slice ${idx + 1}`,
@@ -299,6 +393,9 @@ export function buildEqualZones(
       pan: 0,
       loopMode: 'off',
       playMode: 'oneshot',
+      chokeGroup: 0,
+      sliceOp: 0,
+      stemMask: 63,
     };
   });
 }
@@ -308,7 +405,7 @@ export function detectTransientZones(
   maxZones = 16,
   url?: string,
 ): ExtendedSamplerZone[] {
-  const targetMax = Math.max(2, Math.min(16, Math.round(maxZones)));
+  const targetMax = Math.max(2, Math.min(64, Math.round(maxZones)));
   const totalSamples = buffer.length;
   const sr = Math.max(1, buffer.sampleRate || 44100);
   if (totalSamples < 16) return buildEqualZones(buffer, Math.min(4, targetMax), url);
@@ -808,10 +905,7 @@ const CautionGate: React.FC<CautionGateProps> = ({
   onCleared,
   onReplace,
 }) => {
-  const account = useActiveAccount();
-  const activeWallet = useActiveWallet();
-  const rawAdminWallet = useAdminWallet();
-  const adminWallet = getSmartAccountAdminWallet(activeWallet, account, rawAdminWallet);
+  const { signer, userAddress: identityUserAddress, readAddress: identityReadAddress } = useIdentity();
 
   const [proofFile, setProofFile] = useState<File | null>(null);
   const [sourceId, setSourceId] = useState<LicenseChoice['id']>('library');
@@ -841,7 +935,6 @@ const CautionGate: React.FC<CautionGateProps> = ({
 
   const handleSignAndImport = async () => {
     if (!proofFile || submitting) return;
-    const signer = resolveSigner(account, adminWallet);
     if (!signer) {
       toast.error('Connect your account to sign license clearance.');
       return;
@@ -865,7 +958,8 @@ const CautionGate: React.FC<CautionGateProps> = ({
       const signature = await signer.signMessage({ message });
       if (controller.signal.aborted) return;
 
-      const userAddress = (await resolveUserAddress()) ?? signer.address;
+      const userAddress =
+        identityUserAddress ?? identityReadAddress ?? (await resolveUserAddress()) ?? signer.address;
       const result = await submitSampleLicense(scanId, {
         file: proofFile,
         source: selectedSource.value,
@@ -1074,15 +1168,28 @@ export const Sampler: React.FC<SamplerProps> = ({
   const [sustain, setSustain] = useState<number>(0.8);
   const [release, setRelease] = useState<number>(0.25);
 
-  // Granular synthesis state (params 8..12 — Option A Rust defaults)
+  // Granular & Extended Synthesis State (params 8..20)
   const [grainMs, setGrainMs] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.grainMs));
   const [density, setDensity] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.density));
   const [jitter, setJitter] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.jitter));
   const [detune, setDetune] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.detune));
   const [spread, setSpread] = useState<number>(Number(DEFAULT_DEVICE_PARAMS.sampler.spread));
+  const [extremaQ, setExtremaQ] = useState<number>(0.35);
+  const [extremaWarp, setExtremaWarp] = useState<number>(0);
+  const [vintage, setVintage] = useState<number>(0);
+  const [playheads, setPlayheads] = useState<number>(1);
+  const [seed, setSeed] = useState<number>(42);
+  const [seedLocked, setSeedLocked] = useState<boolean>(false);
+  const [chaos, setChaos] = useState<number>(0);
+  const [crossFm, setCrossFm] = useState<number>(0);
+  const [stemMask, setStemMask] = useState<number>(63);
+  const [resampling, setResampling] = useState<boolean>(false);
+  const [cloning, setCloning] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const swapInputRef = useRef<HTMLInputElement | null>(null);
   const sfzInputRef = useRef<HTMLInputElement | null>(null);
+  const cloneAbortRef = useRef<AbortController | null>(null);
   const captureUnsubRef = useRef<(() => void) | null>(null);
   const captureLeftRef = useRef<Float32Array[]>([]);
   const captureRightRef = useRef<Float32Array[]>([]);
@@ -1139,6 +1246,8 @@ export const Sampler: React.FC<SamplerProps> = ({
   useEffect(
     () => () => {
       cancelScan();
+      cloneAbortRef.current?.abort();
+      cloneAbortRef.current = null;
       stopSamplerPreview();
       if (isRecordingRef.current) {
         isRecordingRef.current = false;
@@ -1230,14 +1339,38 @@ export const Sampler: React.FC<SamplerProps> = ({
     [boundSamplerTrack, updateTrackDevice],
   );
 
-  // Sync Granular synthesis parameters (params 8..12) to sampler device
-  const updateGranularParam = useCallback(
-    (key: 'grainMs' | 'density' | 'jitter' | 'detune' | 'spread', value: number) => {
+  // Sync Extended Sampler synthesis parameters (params 8..20) to sampler device
+  const updateSamplerParam = useCallback(
+    (
+      key:
+        | 'grainMs'
+        | 'density'
+        | 'jitter'
+        | 'detune'
+        | 'spread'
+        | 'extremaQ'
+        | 'extremaWarp'
+        | 'vintage'
+        | 'playheads'
+        | 'seed'
+        | 'chaos'
+        | 'crossFm'
+        | 'stemMask',
+      value: number,
+    ) => {
       if (key === 'grainMs') setGrainMs(value);
       if (key === 'density') setDensity(value);
       if (key === 'jitter') setJitter(value);
       if (key === 'detune') setDetune(value);
       if (key === 'spread') setSpread(value);
+      if (key === 'extremaQ') setExtremaQ(value);
+      if (key === 'extremaWarp') setExtremaWarp(value);
+      if (key === 'vintage') setVintage(value);
+      if (key === 'playheads') setPlayheads(value);
+      if (key === 'seed') setSeed(value);
+      if (key === 'chaos') setChaos(value);
+      if (key === 'crossFm') setCrossFm(value);
+      if (key === 'stemMask') setStemMask(value);
       if (boundSamplerTrack) {
         const samplerDev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
         if (samplerDev) {
@@ -1249,6 +1382,8 @@ export const Sampler: React.FC<SamplerProps> = ({
     },
     [boundSamplerTrack, updateTrackDevice],
   );
+
+  const updateGranularParam = updateSamplerParam;
 
   const handleSfzImport = useCallback(
     async (file: File) => {
@@ -1437,6 +1572,30 @@ export const Sampler: React.FC<SamplerProps> = ({
         }
         if (typeof devParams.spread === 'number' && Number.isFinite(devParams.spread)) {
           setSpread(devParams.spread);
+        }
+        if (typeof devParams.extremaQ === 'number' && Number.isFinite(devParams.extremaQ)) {
+          setExtremaQ(devParams.extremaQ);
+        }
+        if (typeof devParams.extremaWarp === 'number' && Number.isFinite(devParams.extremaWarp)) {
+          setExtremaWarp(devParams.extremaWarp);
+        }
+        if (typeof devParams.vintage === 'number' && Number.isFinite(devParams.vintage)) {
+          setVintage(devParams.vintage);
+        }
+        if (typeof devParams.playheads === 'number' && Number.isFinite(devParams.playheads)) {
+          setPlayheads(Math.max(1, Math.min(4, Math.round(devParams.playheads))));
+        }
+        if (typeof devParams.seed === 'number' && Number.isFinite(devParams.seed)) {
+          setSeed(Math.max(0, Math.min(65535, Math.round(devParams.seed))));
+        }
+        if (typeof devParams.chaos === 'number' && Number.isFinite(devParams.chaos)) {
+          setChaos(devParams.chaos);
+        }
+        if (typeof devParams.crossFm === 'number' && Number.isFinite(devParams.crossFm)) {
+          setCrossFm(devParams.crossFm);
+        }
+        if (typeof devParams.stemMask === 'number' && Number.isFinite(devParams.stemMask)) {
+          setStemMask(Math.max(0, Math.min(63, Math.round(devParams.stemMask))));
         }
       }
 
@@ -2156,6 +2315,11 @@ export const Sampler: React.FC<SamplerProps> = ({
         const buf = audioBufferRef.current;
         if (!buf) return;
 
+        const resolvedStemMask =
+          typeof resolvedZone.stemMask === 'number' && Number.isFinite(resolvedZone.stemMask)
+            ? Math.max(0, Math.min(63, Math.round(resolvedZone.stemMask)))
+            : stemMask;
+
         const samplerParams = {
           attack,
           decay,
@@ -2167,6 +2331,14 @@ export const Sampler: React.FC<SamplerProps> = ({
           jitter,
           detune,
           spread,
+          extremaQ,
+          extremaWarp,
+          vintage,
+          playheads,
+          seed,
+          chaos,
+          crossFm,
+          stemMask: resolvedStemMask,
         };
 
         if (playTrackId === DRAFT_SAMPLER_PREVIEW_ID) {
@@ -2292,6 +2464,14 @@ export const Sampler: React.FC<SamplerProps> = ({
       jitter,
       detune,
       spread,
+      extremaQ,
+      extremaWarp,
+      vintage,
+      playheads,
+      seed,
+      chaos,
+      crossFm,
+      stemMask,
       syncZonesToTrack,
       stopSamplerPreview,
     ],
@@ -2345,6 +2525,382 @@ export const Sampler: React.FC<SamplerProps> = ({
     }
     toast.success(`Detected ${detected.length} transient zones`);
   }, [audioBuffer, fileUrl, boundSamplerTrack, syncZonesToTrack]);
+
+  const handleChop64 = useCallback(() => {
+    if (!audioBuffer) return;
+    const detected = detectTransientZones(audioBuffer, 64, fileUrl || undefined);
+    const chopped =
+      detected.length >= 16 ? detected : buildEqualZones(audioBuffer, Math.min(64, Math.max(16, detected.length * 2)), fileUrl || undefined);
+    setZones(chopped);
+    setNumSlices(chopped.length);
+    setActiveSlice(0);
+    setSlicePage(0);
+    if (engineMode !== 'sliced') {
+      updateEngineMode('sliced');
+    }
+    if (boundSamplerTrack) {
+      const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+      syncZonesToTrack(boundSamplerTrack.id, chopped, dev?.id, audioBuffer, fileUrl);
+    }
+    toast.success(`Chopped ${chopped.length} playable hits`);
+  }, [audioBuffer, fileUrl, engineMode, updateEngineMode, boundSamplerTrack, syncZonesToTrack]);
+
+  const handleSwapSource = useCallback(
+    async (file: File) => {
+      if (!audioBufferRef.current) {
+        await handleFileProcess(file, undefined, 'upload');
+        return;
+      }
+      try {
+        cancelScan();
+        stopSamplerPreview();
+        const prevLen = Math.max(1, audioBufferRef.current.length);
+        const prevZones = zonesRef.current.length > 0
+          ? zonesRef.current
+          : buildEqualZones(audioBufferRef.current, numSlices, fileUrlRef.current || undefined);
+
+        const decoded = await decodeAudioFile(file);
+        const nextLen = Math.max(1, decoded.length);
+        const objectUrl = URL.createObjectURL(file);
+        const opfsKey = `sampler:swap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+        const preservedZones: ExtendedSamplerZone[] = prevZones.map((z, idx) => {
+          const startFrac = Math.max(0, Math.min(0.99, z.startSample / prevLen));
+          const endFrac = Math.max(startFrac + 0.005, Math.min(1, z.endSample / prevLen));
+          const startSample = Math.max(0, Math.min(nextLen - 1, Math.round(startFrac * nextLen)));
+          const endSample = Math.max(startSample + 1, Math.min(nextLen, Math.round(endFrac * nextLen)));
+          return {
+            ...z,
+            id: z.id || `zone-${idx + 1}`,
+            url: objectUrl,
+            clipId: undefined,
+            startSample,
+            endSample,
+          };
+        });
+
+        if (fileUrlRef.current && ownsObjectUrlRef.current) {
+          URL.revokeObjectURL(fileUrlRef.current);
+        }
+        ownsObjectUrlRef.current = true;
+        setFileName(file.name);
+        setFileUrl(objectUrl);
+        setSampleOpfsKey(opfsKey);
+        setSourceKind('upload');
+        setSourceClipUrl(null);
+        setGate({ status: 'idle' });
+        setCachedDecodedAudioBuffer(objectUrl, decoded);
+        setAudioBuffer(decoded);
+        setPeaks(extractPeaksFromBuffer(decoded, 128));
+        setZones(preservedZones);
+        setNumSlices(preservedZones.length);
+
+        if (typeof file.arrayBuffer === 'function') {
+          void file
+            .arrayBuffer()
+            .then((ab) => opfsStore.put(opfsKey, ab, file.type || 'audio/wav'))
+            .catch((err) => console.warn('[Sampler] Failed to cache swapped sample:', err));
+        }
+
+        if (boundSamplerTrack) {
+          const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+          if (dev) {
+            updateTrackDevice(boundSamplerTrack.id, dev.id, {
+              params: {
+                sampleUrl: objectUrl,
+                sampleName: file.name,
+                sampleOpfsKey: opfsKey,
+              },
+            });
+          }
+          hydratedSigRef.current = `${boundSamplerTrack.id}|${boundSamplerTrack.clips[0]?.id ?? ''}|${objectUrl}|${opfsKey}`;
+          syncZonesToTrack(boundSamplerTrack.id, preservedZones, dev?.id, decoded, objectUrl);
+        }
+        toast.success(`Swapped source to ${file.name} (preserved ${preservedZones.length} slice ops)`);
+      } catch (err) {
+        console.warn('[Sampler] Swap source failed:', err);
+        toast.error('Could not decode replacement sample');
+      }
+    },
+    [cancelScan, stopSamplerPreview, numSlices, boundSamplerTrack, updateTrackDevice, syncZonesToTrack],
+  );
+
+  const handleResampleTrack = useCallback(async () => {
+    if (resampling) return;
+    const st = useDawStore.getState();
+    const sel = st.selection;
+    const targetTrack =
+      st.tracks.find((t) => t.id === st.selectedTrackId && t.id !== boundSamplerTrack?.id) ??
+      st.tracks.find((t) => t.id === 'master') ??
+      st.tracks[0];
+    if (!targetTrack) {
+      toast.info('No track available to resample');
+      return;
+    }
+    const startSec = sel && sel.end > sel.start + 0.05 ? sel.start : 0;
+    const barSec = (60 / Math.max(40, st.bpm || 120)) * (st.timeSignature?.[0] || 4);
+    const durSec =
+      sel && sel.end > sel.start + 0.05
+        ? Math.min(16, sel.end - sel.start)
+        : Math.min(8, Math.max(1, barSec * 2));
+
+    setResampling(true);
+    try {
+      let decoded: AudioBuffer | null = null;
+      let wavBlob: Blob | null = null;
+      if (typeof dawEngine?.renderPcm === 'function') {
+        const pcm = await dawEngine.renderPcm([targetTrack.id], durSec, startSec);
+        const left = pcm.channels[0] ?? new Float32Array(0);
+        const right = pcm.channels[1] ?? left;
+        if (left.length > 0) {
+          decoded = createStereoAudioBuffer(left, right, pcm.sampleRate);
+          wavBlob = dawEngine.encodeWavBlob([left, right], pcm.sampleRate, left.length, false);
+        }
+      } else if (typeof dawEngine?.render === 'function') {
+        wavBlob = await dawEngine.render([targetTrack.id], durSec, false, startSec);
+        decoded = await decodeAudioFile(wavBlob);
+      }
+      if (!decoded || !wavBlob || decoded.length < 16) {
+        toast.info('Resampled region is silent or unavailable');
+        return;
+      }
+
+      const objectUrl = URL.createObjectURL(wavBlob);
+      const name = `Resample ${targetTrack.name}`;
+      const opfsKey = `sampler:resample-${Date.now()}`;
+      const initialZones = buildEqualZones(decoded, Math.max(4, Math.min(16, numSlices)), objectUrl);
+
+      if (fileUrlRef.current && ownsObjectUrlRef.current) {
+        URL.revokeObjectURL(fileUrlRef.current);
+      }
+      ownsObjectUrlRef.current = true;
+      setSourceKind('mic');
+      setSourceClipUrl(null);
+      setGate({ status: 'idle' });
+      setFileName(name);
+      setFileUrl(objectUrl);
+      setSampleOpfsKey(opfsKey);
+      setCachedDecodedAudioBuffer(objectUrl, decoded);
+      setAudioBuffer(decoded);
+      setPeaks(extractPeaksFromBuffer(decoded, 128));
+      setZones(initialZones);
+      setNumSlices(initialZones.length);
+      setActiveSlice(0);
+      setIsModalOpen(true);
+
+      if (typeof wavBlob.arrayBuffer === 'function') {
+        void wavBlob
+          .arrayBuffer()
+          .then((ab) => opfsStore.put(opfsKey, ab, 'audio/wav'))
+          .catch((err) => console.warn('[Sampler] Failed to cache resampled clip:', err));
+      }
+
+      if (boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        if (dev) {
+          updateTrackDevice(boundSamplerTrack.id, dev.id, {
+            params: { sampleUrl: objectUrl, sampleName: name, sampleOpfsKey: opfsKey },
+          });
+        }
+        syncZonesToTrack(boundSamplerTrack.id, initialZones, dev?.id, decoded, objectUrl);
+      }
+      toast.success(`Resampled ${durSec.toFixed(1)}s from ${targetTrack.name}`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not resample track'));
+    } finally {
+      setResampling(false);
+    }
+  }, [resampling, boundSamplerTrack, numSlices, updateTrackDevice, syncZonesToTrack]);
+
+  const handleRollSeed = useCallback(() => {
+    if (seedLocked) return;
+    const nextSeed = Math.floor(Math.random() * 65536);
+    updateSamplerParam('seed', nextSeed);
+    if (chaos > 0.05 && audioBuffer && effectiveZones.length > 1) {
+      let state = (nextSeed || 1) >>> 0;
+      const nextZones = effectiveZones.map((z, idx) => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        const r = state / 0xffffffff;
+        const op = r < chaos * 0.6 ? (1 + ((state >>> 8) % 5)) : 0;
+        return {
+          ...z,
+          sliceOp: idx === 0 && chaos < 0.7 ? 0 : op,
+        };
+      });
+      setZones(nextZones);
+      if (boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        syncZonesToTrack(boundSamplerTrack.id, nextZones, dev?.id, audioBuffer, fileUrl);
+      }
+    }
+  }, [seedLocked, updateSamplerParam, chaos, audioBuffer, effectiveZones, boundSamplerTrack, syncZonesToTrack, fileUrl]);
+
+  const handleNeuralClone = useCallback(async () => {
+    if (cloning) return;
+    const buf = audioBufferRef.current;
+    if (!buf || buf.length < 64) {
+      toast.info('Load or record a 3-second audio sample first to clone');
+      return;
+    }
+    if (!(await openGate({ steps: ['login', 'terms', 'funding'], action: 'studio' }))) return;
+
+    cloneAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    cloneAbortRef.current = ctrl;
+    setCloning(true);
+
+    try {
+      const sr = Math.max(8000, Math.round(buf.sampleRate || 48000));
+      const maxFrames = Math.min(buf.length, Math.round(sr * 3));
+      const startSample =
+        selectedZone && selectedZone.endSample - selectedZone.startSample >= Math.round(sr * 0.25)
+          ? Math.max(0, Math.min(buf.length - maxFrames, selectedZone.startSample))
+          : 0;
+      const refFrames = Math.max(64, Math.min(maxFrames, buf.length - startSample));
+      const ch0 = buf.getChannelData(0).subarray(startSample, startSample + refFrames);
+      const refWav = dawEngine.encodeWavBlob([ch0], sr, refFrames, false);
+      const refAb = await refWav.arrayBuffer();
+      const refAudioB64 = bytesToBase64(new Uint8Array(refAb));
+
+      const st = useDawStore.getState();
+      const keysTrack = st.tracks.find(
+        (t) =>
+          (t.type === 'pianoroll' || t.instrumentKind === 'keys') &&
+          ((t.midiNotes?.length ?? 0) > 0 || (t.pianoRollNotes?.length ?? 0) > 0),
+      );
+      const secPerStep = 60 / Math.max(40, st.bpm || 120) / 4;
+      let renderNotes: SynthRenderNote[] = [];
+      if (keysTrack) {
+        const srcNotes = keysTrack.midiNotes ?? keysTrack.pianoRollNotes ?? [];
+        renderNotes = srcNotes
+          .filter((n) => n.startTime * secPerStep < 28)
+          .slice(0, 256)
+          .map((n) => ({
+            pitch: Math.max(0, Math.min(127, Math.round(n.midi))),
+            startSec: Number(Math.max(0, n.startTime * secPerStep).toFixed(3)),
+            durationSec: Number(Math.max(0.08, Math.min(8, n.duration * secPerStep)).toFixed(3)),
+            velocity: Math.max(0.05, Math.min(1, Number((n.velocity ?? 0.85).toFixed(3)))),
+            ...(typeof n.pitchBend === 'number' && Number.isFinite(n.pitchBend)
+              ? { bendSemitones: Math.max(-24, Math.min(24, n.pitchBend)) }
+              : {}),
+            ...(typeof n.pressure === 'number' && Number.isFinite(n.pressure)
+              ? { pressure: Math.max(0, Math.min(1, n.pressure)) }
+              : {}),
+            ...(typeof n.slide === 'number' && Number.isFinite(n.slide)
+              ? { slide: Math.max(0, Math.min(1, n.slide)) }
+              : {}),
+          }));
+      }
+      if (renderNotes.length === 0) {
+        const root = Math.max(36, Math.min(72, selectedZone?.rootNote ?? 60));
+        renderNotes = [
+          { pitch: root, startSec: 0, durationSec: 0.7, velocity: 0.9 },
+          { pitch: root + 7, startSec: 0.75, durationSec: 0.7, velocity: 0.84 },
+          { pitch: root + 12, startSec: 1.5, durationSec: 0.7, velocity: 0.88 },
+          { pitch: root + 3, startSec: 2.25, durationSec: 0.7, velocity: 0.82 },
+        ];
+      }
+
+      const maxNoteEnd = renderNotes.reduce((m, n) => Math.max(m, n.startSec + n.durationSec), 3);
+      const durationSec = Number(Math.max(0.5, Math.min(30, maxNoteEnd + 0.35)).toFixed(2));
+      const userAddress = await resolveUserAddress();
+
+      const result = await runPaid(
+        () =>
+          renderSynth(
+            {
+              ...(songId ? { songId } : {}),
+              refAudioB64,
+              notes: renderNotes,
+              durationSec,
+              sampleRate: 48000,
+              eulerSteps: 8,
+              seed,
+              storeInCas: Boolean(songId),
+            },
+            { userAddress, signal: ctrl.signal },
+          ),
+        { action: 'studio', reason: 'Add credits to clone instrument (2 CR)', signal: ctrl.signal },
+      );
+
+      if (ctrl.signal.aborted) return;
+
+      const wavBytes = base64ToUint8Array(result.audioB64);
+      const wavBlob = new Blob([wavBytes.buffer as ArrayBuffer], { type: result.contentType || 'audio/wav' });
+      const decoded = await decodeAudioFile(wavBlob);
+      const resolvedUrl = result.cas?.url || URL.createObjectURL(wavBlob);
+      const ownsNew = !result.cas?.url;
+      const cloneName = `${stripExtension(fileName || 'Sample')} Clone`;
+      const opfsKey = `sampler:clone-${Date.now()}`;
+      const nextZones = buildEqualZones(decoded, Math.min(16, Math.max(4, numSlices)), resolvedUrl);
+
+      if (fileUrlRef.current && ownsObjectUrlRef.current) {
+        URL.revokeObjectURL(fileUrlRef.current);
+      }
+      ownsObjectUrlRef.current = ownsNew;
+      setSourceKind(result.cas?.url ? 'chop' : 'mic');
+      setSourceClipUrl(result.cas?.url ?? null);
+      setGate({ status: 'idle' });
+      setFileName(cloneName);
+      setFileUrl(resolvedUrl);
+      setSampleOpfsKey(opfsKey);
+      setCachedDecodedAudioBuffer(resolvedUrl, decoded);
+      setAudioBuffer(decoded);
+      setPeaks(extractPeaksFromBuffer(decoded, 128));
+      setZones(nextZones);
+      setNumSlices(nextZones.length);
+      setActiveSlice(0);
+
+      void opfsStore.put(opfsKey, wavBytes.buffer as ArrayBuffer, 'audio/wav').catch((err) => {
+        console.warn('[Sampler] Failed to cache cloned instrument audio:', err);
+      });
+
+      if (boundSamplerTrack) {
+        const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
+        if (dev) {
+          updateTrackDevice(boundSamplerTrack.id, dev.id, {
+            params: {
+              sampleUrl: resolvedUrl,
+              sampleName: cloneName,
+              sampleOpfsKey: opfsKey,
+            },
+          });
+        }
+        syncZonesToTrack(boundSamplerTrack.id, nextZones, dev?.id, decoded, resolvedUrl);
+      }
+      toast.success(`Cloned playable instrument (${decoded.duration.toFixed(1)}s)`);
+    } catch (err) {
+      if (err instanceof UnpaidError || ctrl.signal.aborted) return;
+      toast.error(sanitizeUiError(err, 'Could not clone instrument audio'));
+    } finally {
+      if (cloneAbortRef.current === ctrl) cloneAbortRef.current = null;
+      setCloning(false);
+    }
+  }, [
+    cloning,
+    selectedZone,
+    songId,
+    seed,
+    fileName,
+    numSlices,
+    boundSamplerTrack,
+    updateTrackDevice,
+    syncZonesToTrack,
+  ]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPaletteClone = () => {
+      setIsModalOpen(true);
+      if (audioBufferRef.current) {
+        setTimeout(() => {
+          void handleNeuralClone();
+        }, 60);
+      }
+    };
+    window.addEventListener('daw:sampler-clone', onPaletteClone);
+    return () => window.removeEventListener('daw:sampler-clone', onPaletteClone);
+  }, [handleNeuralClone]);
 
   const handleSetSliceCount = useCallback(
     (count: number) => {
@@ -2402,12 +2958,28 @@ export const Sampler: React.FC<SamplerProps> = ({
         return merged;
       });
       setZones(next);
+      if (partial.stemMask !== undefined) {
+        updateSamplerParam('stemMask', Math.max(0, Math.min(63, Math.round(partial.stemMask))));
+      }
       if (boundSamplerTrack) {
         const dev = (boundSamplerTrack.devices ?? []).find((d) => d.kind === 'sampler');
         syncZonesToTrack(boundSamplerTrack.id, next, dev?.id, audioBuffer, fileUrl);
+        if (
+          (partial.chokeGroup !== undefined || partial.sliceOp !== undefined) &&
+          typeof dawEngine?.setSamplerZoneOps === 'function'
+        ) {
+          const updatedZone = next[idx];
+          dawEngine.setSamplerZoneOps(
+            boundSamplerTrack.id,
+            dev?.id,
+            idx,
+            updatedZone?.chokeGroup ?? 0,
+            updatedZone?.sliceOp ?? 0,
+          );
+        }
       }
     },
-    [audioBuffer, numSlices, fileUrl, selectedZoneIdx, boundSamplerTrack, syncZonesToTrack],
+    [audioBuffer, numSlices, fileUrl, selectedZoneIdx, boundSamplerTrack, syncZonesToTrack, updateSamplerParam],
   );
 
   const handleAddVelocityLayer = useCallback(() => {
@@ -2416,8 +2988,8 @@ export const Sampler: React.FC<SamplerProps> = ({
       zonesRef.current.length > 0
         ? zonesRef.current
         : buildEqualZones(audioBuffer, numSlices, fileUrl || undefined);
-    if (base.length >= 16) {
-      toast.info('Maximum 16 zones reached');
+    if (base.length >= 64) {
+      toast.info('Maximum 64 zones reached');
       return;
     }
     const idx = Math.max(0, Math.min(base.length - 1, selectedZoneIdx));
@@ -2617,6 +3189,14 @@ export const Sampler: React.FC<SamplerProps> = ({
           jitter,
           detune,
           spread,
+          extremaQ,
+          extremaWarp,
+          vintage,
+          playheads,
+          seed,
+          chaos,
+          crossFm,
+          stemMask,
           sampleUrl: clipUrl,
           sampleName: fileName,
           ...(sampleOpfsKey ? { sampleOpfsKey } : {}),
@@ -2662,6 +3242,14 @@ export const Sampler: React.FC<SamplerProps> = ({
       jitter,
       detune,
       spread,
+      extremaQ,
+      extremaWarp,
+      vintage,
+      playheads,
+      seed,
+      chaos,
+      crossFm,
+      stemMask,
       sampleOpfsKey,
       syncZonesToTrack,
       onImportComplete,
@@ -2899,6 +3487,18 @@ export const Sampler: React.FC<SamplerProps> = ({
                 </Button>
               </Tooltip>
 
+              <Tooltip title="64-Hit Auto-Slicer" description="Chop breakbeats and loops into up to 64 transient-locked slices">
+                <button
+                  type="button"
+                  className="wb-btn-xs is-cyan"
+                  disabled={isChecking}
+                  onClick={handleChop64}
+                >
+                  <Scissors size={10} />
+                  <span>CHOP</span>
+                </button>
+              </Tooltip>
+
               <Tooltip title="Slice Count" description="Split the loaded sample into equal playable zones">
                 <Select
                   value={String(effectiveSliceCount)}
@@ -2914,7 +3514,7 @@ export const Sampler: React.FC<SamplerProps> = ({
                     <ChevronDown size={11} aria-hidden="true" />
                   </SelectTrigger>
                   <SelectContent sheetTitle="SLICE COUNT">
-                    {[2, 4, 8, 16].map((count) => (
+                    {[2, 4, 8, 16, 32, 64].map((count) => (
                       <SelectItem key={count} value={String(count)}>
                         {count} SLICES
                       </SelectItem>
@@ -2923,7 +3523,7 @@ export const Sampler: React.FC<SamplerProps> = ({
                 </Select>
               </Tooltip>
 
-              <Tooltip title="Time & Pitch Engine" description="Choose how pitched notes stretch or slice audio">
+              <Tooltip title="Time & Pitch Engine" description="Choose how pitched notes stretch, morph, pluck, or slice audio">
                 <Select
                   value={engineMode}
                   onValueChange={(v) => updateEngineMode(normalizeEngineMode(v))}
@@ -2946,6 +3546,30 @@ export const Sampler: React.FC<SamplerProps> = ({
                     ))}
                   </SelectContent>
                 </Select>
+              </Tooltip>
+
+              <Tooltip title="Swap Source Sample" description="Load a new audio file while keeping every slice boundary, op, choke, and zone mapping intact">
+                <button
+                  type="button"
+                  className="wb-btn-xs"
+                  disabled={isChecking}
+                  onClick={() => swapInputRef.current?.click()}
+                >
+                  <RefreshCw size={10} />
+                  <span>SWAP</span>
+                </button>
+              </Tooltip>
+
+              <Tooltip title="Clone 3s Instrument" description="Render a playable instrument phrase from a 3-second sample clip">
+                <button
+                  type="button"
+                  className="wb-btn-xs is-green"
+                  disabled={isChecking || cloning}
+                  onClick={() => void handleNeuralClone()}
+                >
+                  {cloning ? <Loader2 size={10} className="song-spin" /> : <Sparkles size={10} />}
+                  <span>{cloning ? 'CLONING...' : 'CLONE'}</span>
+                </button>
               </Tooltip>
 
               <Tooltip title="Import .sfz Zone Map" description="Load key ranges, velocity layers, and loop regions from an SFZ file">
@@ -2973,6 +3597,18 @@ export const Sampler: React.FC<SamplerProps> = ({
               </Tooltip>
             </>
           )}
+
+          <Tooltip title="Resample Active Track" description="Bounce the current track or selection directly into the sampler">
+            <button
+              type="button"
+              className="wb-btn-xs is-amber"
+              disabled={isChecking || resampling}
+              onClick={() => void handleResampleTrack()}
+            >
+              {resampling ? <Loader2 size={10} className="song-spin" /> : <RefreshCw size={10} />}
+              <span>{resampling ? 'BOUNCING...' : 'RESAMPLE'}</span>
+            </button>
+          </Tooltip>
 
           <Tooltip
             title={isRecording ? 'Stop Capture' : 'Capture Lossless Audio'}
@@ -3410,7 +4046,7 @@ export const Sampler: React.FC<SamplerProps> = ({
                         <button
                           type="button"
                           className="wb-preset-pill"
-                          disabled={effectiveZones.length >= 16}
+                          disabled={effectiveZones.length >= 64}
                           onClick={handleAddVelocityLayer}
                         >
                           + LAYER
@@ -3430,7 +4066,207 @@ export const Sampler: React.FC<SamplerProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {/* Decoupled Slice-Ops, Per-Zone Choke & Per-Slice Stem Mask Row */}
+                  <div className="wb-zone-bar">
+                    <div className="wb-zone-loop-group" role="group" aria-label="Slice operations">
+                      <span className="wb-zone-loop-lbl">OPS</span>
+                      {SLICE_OP_OPTIONS.map((op) => {
+                        const isActiveOp = Math.round(selectedZone.sliceOp ?? 0) === op.code;
+                        return (
+                          <Tooltip key={op.label} title={op.title} description={op.desc}>
+                            <button
+                              type="button"
+                              className={`wb-preset-pill ${isActiveOp ? 'active' : ''}`}
+                              aria-pressed={isActiveOp}
+                              onClick={() =>
+                                updateSelectedZone({
+                                  sliceOp: isActiveOp ? 0 : op.code,
+                                })
+                              }
+                            >
+                              {op.label}
+                            </button>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+
+                    <label className="wb-zone-ctrl">
+                      <span>CHOKE</span>
+                      <select
+                        className="wb-mini-select"
+                        aria-label="Zone choke group"
+                        value={Math.max(0, Math.min(7, Math.round(selectedZone.chokeGroup ?? 0)))}
+                        onChange={(e) =>
+                          updateSelectedZone({
+                            chokeGroup: Math.max(0, Math.min(7, Number(e.target.value) || 0)),
+                          })
+                        }
+                      >
+                        {CHOKE_OPTIONS.map((grp) => (
+                          <option key={grp} value={grp}>
+                            {grp === 0 ? 'OFF' : `C${grp}`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="wb-zone-loop-group" role="group" aria-label="Per-slice stem mask">
+                      <span className="wb-zone-loop-lbl">MASK</span>
+                      {STEM_MASK_OPTIONS.map((stOpt) => {
+                        const curMask = selectedZone.stemMask ?? stemMask;
+                        const activeMask = curMask === stOpt.mask;
+                        return (
+                          <Tooltip key={stOpt.id} title={`Stem Mask: ${stOpt.label}`} description={stOpt.desc}>
+                            <button
+                              type="button"
+                              className={`wb-preset-pill ${activeMask ? 'active' : ''}`}
+                              aria-pressed={activeMask}
+                              onClick={() => updateSelectedZone({ stemMask: stOpt.mask })}
+                            >
+                              {stOpt.label}
+                            </button>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Seed Roll+Lock, Density, Chaos, Vintage Clock, Playheads & Cross-FM Row */}
+                  <div className="wb-zone-bar">
+                    <div className="wb-zone-loop-group" role="group" aria-label="Seed controls">
+                      <Tooltip title="Roll Seed" description="Generate a new deterministic slice/modulation seed (0–65535)">
+                        <button
+                          type="button"
+                          className="wb-btn-xs"
+                          disabled={seedLocked}
+                          onClick={handleRollSeed}
+                        >
+                          <Shuffle size={10} />
+                          <span>SEED #{seed}</span>
+                        </button>
+                      </Tooltip>
+                      <Tooltip title={seedLocked ? 'Unlock Seed' : 'Lock Seed'} description="Freeze current seed against rolls">
+                        <button
+                          type="button"
+                          className={`wb-preset-pill ${seedLocked ? 'active' : ''}`}
+                          aria-label={seedLocked ? 'Unlock seed' : 'Lock seed'}
+                          aria-pressed={seedLocked}
+                          onClick={() => setSeedLocked((v) => !v)}
+                        >
+                          {seedLocked ? <Lock size={10} /> : <Unlock size={10} />}
+                        </button>
+                      </Tooltip>
+                    </div>
+
+                    <label className="wb-zone-ctrl">
+                      <span>DENS {density.toFixed(1)}</span>
+                      <input
+                        type="range"
+                        className="wb-zone-slider"
+                        aria-label="Sampler density"
+                        min={1}
+                        max={32}
+                        step={0.5}
+                        value={density}
+                        onChange={(e) => updateSamplerParam('density', parseFloat(e.target.value))}
+                      />
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>CHAOS {Math.round(chaos * 100)}%</span>
+                      <input
+                        type="range"
+                        className="wb-zone-slider"
+                        aria-label="Sampler chaos"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={chaos}
+                        onChange={(e) => updateSamplerParam('chaos', parseFloat(e.target.value))}
+                      />
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>VINT {Math.round(vintage * 100)}%</span>
+                      <input
+                        type="range"
+                        className="wb-zone-slider"
+                        aria-label="Vintage clock"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={vintage}
+                        onChange={(e) => updateSamplerParam('vintage', parseFloat(e.target.value))}
+                      />
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>HEADS</span>
+                      <select
+                        className="wb-mini-select"
+                        aria-label="Playheads count"
+                        value={playheads}
+                        onChange={(e) => updateSamplerParam('playheads', Number(e.target.value))}
+                      >
+                        {[1, 2, 3, 4].map((h) => (
+                          <option key={h} value={h}>
+                            {h}×
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="wb-zone-ctrl">
+                      <span>X-FM {Math.round(crossFm * 100)}%</span>
+                      <input
+                        type="range"
+                        className="wb-zone-slider"
+                        aria-label="Cross-deck FM"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={crossFm}
+                        onChange={(e) => updateSamplerParam('crossFm', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </div>
                 </>
+              )}
+
+              {/* Extrema Engine Controls (params 13..14) */}
+              {engineMode === 'extrema' && (!isMobile || inModal) && (
+                <div className="wb-sampler-adsr" aria-label="Extrema engine controls">
+                  <Tooltip title="Extrema Prominence Q" description="Filter prominence threshold for zero-FFT local-extrema keyframes">
+                    <label className="wb-adsr-cell">
+                      <span>EXTREMA Q {Math.round(extremaQ * 100)}%</span>
+                      <input
+                        type="range"
+                        aria-label="Extrema Q"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={extremaQ}
+                        onChange={(e) => updateSamplerParam('extremaQ', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                  <Tooltip title="Extrema Warp" description="Nonlinear keyframe waveshaping curvature (-100% to +100%)">
+                    <label className="wb-adsr-cell">
+                      <span>WARP {Math.round(extremaWarp * 100)}%</span>
+                      <input
+                        type="range"
+                        aria-label="Extrema warp"
+                        min={-1}
+                        max={1}
+                        step={0.02}
+                        value={extremaWarp}
+                        onChange={(e) => updateSamplerParam('extremaWarp', parseFloat(e.target.value))}
+                      />
+                    </label>
+                  </Tooltip>
+                </div>
               )}
 
               {/* Granular Engine Controls (params 8..12) */}
@@ -3585,6 +4421,18 @@ export const Sampler: React.FC<SamplerProps> = ({
             void handleFileProcess(e.target.files[0], undefined, 'upload');
           }
           e.target.value = '';
+        }}
+      />
+      <input
+        ref={swapInputRef}
+        type="file"
+        accept="audio/*"
+        className="sample-file-input"
+        aria-label="Swap source sample"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) void handleSwapSource(f);
         }}
       />
       <input
