@@ -3165,7 +3165,7 @@
   }
 
   /* ==========================================================================
-     COARSE-POINTER ERGONOMICS (>=44px Sheet/Modal Targets + Non-Overlapping Hit-Slop)
+     COARSE-POINTER ERGONOMICS (>= 44×44px Real Unclipped Targets)
      ========================================================================== */
   @media (pointer: coarse) {
     .c1-m-sheet-btn,
@@ -3185,16 +3185,76 @@
       min-width: var(--touch-target);
     }
 
-    .c1-m-hdr-btn,
-    .c1-mobile-deck-pill {
-      position: relative;
+    .editor-shortcuts-tab {
+      min-height: var(--touch-target);
     }
 
-    .c1-m-hdr-btn::after,
-    .c1-mobile-deck-pill::after {
-      content: '';
-      position: absolute;
-      inset: -7px -2px;
+    .c1-mobile-deck-bar {
+      height: var(--touch-target);
+      flex: 0 0 var(--touch-target);
+    }
+
+    .c1-mobile-deck-pill,
+    .c1-m-hdr-btn {
+      height: var(--touch-target);
+      min-height: var(--touch-target);
+      min-width: var(--touch-target);
+    }
+
+    .c1-m-hdr-sq,
+    .c1-header-mobile .c1-m-hdr-actions .session-trigger-btn {
+      width: var(--touch-target);
+      min-width: var(--touch-target);
+      height: var(--touch-target);
+      min-height: var(--touch-target);
+    }
+  }
+
+  @media (max-width: 768px) and (pointer: coarse) {
+    .c1-workspace {
+      gap: 4px;
+    }
+
+    .c1-upper-stage.is-single {
+      flex: 0 0 clamp(188px, 31dvh, 224px);
+      min-height: 188px;
+      max-height: 34dvh;
+    }
+
+    .c1-upper-stage.is-multi,
+    .c1-upper-stage.is-pro {
+      flex: 54 1 0;
+      min-height: 0;
+      max-height: 55%;
+    }
+
+    .c1-lower-workbench.is-multi,
+    .c1-lower-workbench.is-pro {
+      flex: 46 1 0;
+      min-height: 0;
+      gap: 3px;
+    }
+  }
+
+  @media (max-width: 768px) and (max-height: 719px) and (pointer: coarse) {
+    .c1-workspace {
+      gap: 3px;
+    }
+
+    .c1-lower-workbench.is-multi,
+    .c1-lower-workbench.is-pro {
+      gap: 2px;
+    }
+
+    .c1-mobile-deck-bar {
+      height: var(--touch-target);
+      flex: 0 0 var(--touch-target);
+    }
+
+    .c1-mobile-deck-pill {
+      height: var(--touch-target);
+      min-height: var(--touch-target);
+      min-width: var(--touch-target);
     }
   }
 }

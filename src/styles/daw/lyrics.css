@@ -121,6 +121,51 @@
     background: color-mix(in srgb, var(--primary) 12%, transparent);
   }
 
+  .lyrics-toolbar-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .lyrics-wordfx-btn {
+    appearance: none;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 3px;
+    border: 1px solid var(--border-hi);
+    background: color-mix(in srgb, var(--text) 3%, transparent);
+    font-family: var(--font-daw);
+    font-size: var(--daw-ctrl-font);
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    color: var(--ink-dim);
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .lyrics-wordfx-btn:hover,
+  .lyrics-wordfx-btn.is-on {
+    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+  }
+
+  .lyrics-sync-host {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
   .lyrics-follow-btn {
     appearance: none;
     height: 22px;
@@ -289,12 +334,13 @@
   .toolbox-lyrics-sync-word {
     color: inherit;
     cursor: pointer;
-    border-radius: 2px;
-    transition: color 0.08s ease, text-shadow 0.08s ease;
+    border-radius: 3px;
+    transition: color 0.08s ease, background-color 0.08s ease, text-shadow 0.08s ease;
   }
 
   .toolbox-lyrics-sync-word:hover {
     color: var(--ink-studio);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
   }
 
   .toolbox-lyrics-canvas-line.is-active-line .toolbox-lyrics-sync-word.is-past-word,
@@ -501,6 +547,217 @@
     color: var(--primary);
     font-weight: 900;
     box-shadow: 0 0 12px color-mix(in srgb, var(--primary) 16%, transparent);
+  }
+
+  /* Word-Targeted FX Popover (Stock Devices & Mounted Plugins — Zero Scroll) */
+  .lyrics-wfx-popover {
+    width: min(92vw, 336px);
+    padding: 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-studio-bright);
+    background: var(--surface-panel);
+    box-shadow: 0 10px 28px color-mix(in srgb, var(--bg) 78%, transparent);
+    font-family: var(--font-daw);
+    color: var(--ink-studio);
+    overflow: hidden;
+  }
+
+  .lyrics-wfx-body {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .lyrics-wfx-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .lyrics-wfx-word-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .lyrics-wfx-word-chip {
+    padding: 2px 7px;
+    border-radius: 3px;
+    border: 1px solid color-mix(in srgb, var(--primary) 52%, transparent);
+    background: color-mix(in srgb, var(--primary) 12%, transparent);
+    color: var(--primary);
+    font-size: var(--font-xs);
+    font-weight: 900;
+    max-width: 140px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .lyrics-wfx-meta {
+    font-size: var(--font-xs);
+    font-weight: 700;
+    color: var(--ink-sec);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .lyrics-wfx-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .lyrics-wfx-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .lyrics-wfx-label {
+    font-size: var(--font-xs);
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    color: var(--ink-sec);
+    white-space: nowrap;
+  }
+
+  .lyrics-wfx-dev-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .lyrics-wfx-pill {
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 3px;
+    border: 1px solid var(--border-hi);
+    background: var(--surface-alt-studio);
+    color: var(--ink-dim);
+    font-family: var(--font-daw);
+    font-size: var(--daw-ctrl-font);
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .lyrics-wfx-pill:hover,
+  .lyrics-wfx-pill.is-selected {
+    border-color: color-mix(in srgb, var(--primary) 60%, transparent);
+    background: color-mix(in srgb, var(--primary) 14%, transparent);
+    color: var(--primary);
+  }
+
+  .lyrics-wfx-pill.is-accent {
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent);
+  }
+
+  .lyrics-wfx-custom {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 6px;
+    border-radius: 3px;
+    border: 1px solid var(--border-studio);
+    background: var(--surface-studio);
+  }
+
+  .lyrics-wfx-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .lyrics-wfx-select {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 26px;
+    padding: 0 6px;
+    border-radius: 3px;
+    border: 1px solid var(--border-hi);
+    background: var(--surface-panel);
+    color: var(--ink-studio);
+    font-family: var(--font-daw);
+    font-size: var(--font-xs);
+    font-weight: 700;
+  }
+
+  .lyrics-wfx-slider-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .lyrics-wfx-range {
+    flex: 1 1 0;
+    min-width: 0;
+    accent-color: var(--primary);
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .lyrics-wfx-val {
+    min-width: 36px;
+    text-align: right;
+    font-size: var(--font-xs);
+    font-weight: 900;
+    color: var(--primary);
+    flex-shrink: 0;
+  }
+
+  .lyrics-wfx-ramps {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .lyrics-wfx-ramp-btn {
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid var(--border-hi);
+    background: var(--surface-alt-studio);
+    color: var(--ink-sec);
+    font-family: var(--font-daw);
+    font-size: var(--font-xs);
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .lyrics-wfx-ramp-btn.active {
+    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+  }
+
+  .lyrics-wfx-quick-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .lyrics-wfx-quick-row > .lyrics-wfx-pill {
+    flex: 1 1 auto;
   }
 
   /* Modal Overlay Badges */
@@ -720,10 +977,15 @@
       font-size: var(--daw-badge-font);
     }
 
-    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-btn {
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-wordfx-btn {
       height: 26px;
       padding: 0 8px;
       font-size: var(--daw-badge-font);
+    }
+
+    .lyrics-wfx-dev-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
     .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-full {
@@ -838,7 +1100,7 @@
     }
   }
 
-  /* >=44px overlay modal controls + non-overlapping hit-slop on compact 3-band dock */
+  /* >= 44×44px real unclipped coarse-pointer controls across overlay & panel modes */
   @media (pointer: coarse) {
     .toolbox-lyrics-sidepanel.is-overlay-mode .toolbox-lyrics-mode-btn,
     .toolbox-lyrics-sidepanel.is-overlay-mode .toolbox-lyrics-tag-btn,
@@ -849,18 +1111,33 @@
       min-width: var(--touch-target);
     }
 
-    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-mode-btn,
-    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-pager-btn,
-    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-btn {
-      position: relative;
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-toolbar,
+    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-sidepanel-footer,
+    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-mobile-footer {
+      height: var(--touch-target);
+      min-height: var(--touch-target);
+      flex: 0 0 var(--touch-target);
     }
 
-    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-mode-btn::after,
-    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-pager-btn::after,
-    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-btn::after {
-      content: '';
-      position: absolute;
-      inset: -6px -1px;
+    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-tag-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-mode-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-pager-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-follow-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .lyrics-wordfx-btn,
+    .toolbox-lyrics-sidepanel.is-panel-mode .deck-mobile-thumb-btn,
+    .lyrics-wfx-popover .lyrics-pager-btn,
+    .lyrics-wfx-popover .lyrics-wfx-pill,
+    .lyrics-wfx-popover .lyrics-wfx-ramp-btn,
+    .lyrics-wfx-popover .lyrics-wfx-select,
+    .lyrics-wfx-popover .toolbox-lyrics-mode-btn {
+      height: var(--touch-target);
+      min-height: var(--touch-target);
+      min-width: var(--touch-target);
+    }
+
+    .toolbox-lyrics-sidepanel.is-panel-mode .toolbox-lyrics-canvas,
+    .toolbox-lyrics-sidepanel.is-panel-mode textarea.toolbox-lyrics-canvas {
+      min-height: var(--touch-target);
     }
   }
 }
