@@ -38,7 +38,6 @@ import { editingClient, roomsClient } from '@/lib/daw/client';
 import * as editorJobs from '@/components/daw/editor/jobs';
 import { Branch } from '@/components/daw/editor/branch';
 import { Export } from '@/components/daw/editor/export';
-import { createInMemoryMoqRelay, stubChromeUserAgent } from './relay';
 
 const FORBIDDEN_UI_JARGON = [
   /\bloro\b/i,
@@ -107,6 +106,7 @@ class MockWebSocket {
   static instances: MockWebSocket[] = [];
 
   public url: string;
+  public protocols: string[];
   public binaryType = 'blob';
   public readyState = MockWebSocket.OPEN;
   public sent: Array<string | Uint8Array> = [];
@@ -115,8 +115,9 @@ class MockWebSocket {
   public onerror: ((ev: Event) => void) | null = null;
   public onclose: ((ev: CloseEvent) => void) | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, protocols?: string | string[]) {
     this.url = url;
+    this.protocols = Array.isArray(protocols) ? protocols : protocols ? [protocols] : [];
     MockWebSocket.instances.push(this);
     queueMicrotask(() => {
       if (this.readyState === MockWebSocket.OPEN) {
@@ -369,29 +370,26 @@ describe('Track 5-Loro-MoQ-UI: MoQ-over-WebTransport & Binary WebSocket RoomSync
     expect(part2.frames[1].kind).toBe(MOQ_FRAME_CONTROL);
   });
 
-  it('prefers WebTransport with low-latency congestionControl, streams MOQ_FRAME_LORO + MOQ_FRAME_OPUS, and enforces zero echo', async () => {
-    const restoreUa = stubChromeUserAgent();
-    const relay = createInMemoryMoqRelay();
-    (globalThis as Record<string, unknown>).WebTransport = relay.WebTransport;
+  it('connects directly over binary WebSocket via Sec-WebSocket-Protocol (zero ?ticket=), streams Loro + Opus frames with zero echo, blocks viewer writes, and stops on revoked/kicked', async () => {
+    const origWs = globalThis.WebSocket;
+    (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
 
-    const docA = createDawDoc('peer-wt-a');
-    const docB = createDawDoc('peer-wt-b');
+    const docA = createDawDoc('peer-ws-a');
+    const docB = createDawDoc('peer-ws-b');
     const syncA = new RoomSync(docA);
     const syncB = new RoomSync(docB);
 
     try {
-      const certHash = 'ab'.repeat(32);
       const mockFetch = vi.fn().mockResolvedValue(
         new Response(
           JSON.stringify({
             ticket: 'signed-ticket-123',
-            wsUrl: 'wss://api.rawchunks.space/api/rooms/song-99/ws?ticket=signed-ticket-123',
-            moqUrl: 'https://34.95.116.61:4443',
-            moqCertHash: certHash,
-            moqNamespace: 'session/song-99',
+            wsUrl: 'wss://api.rawchunks.space/api/rooms/song-99/ws',
             songId: 'song-99',
             role: 'editor',
-            expiresAt: Date.now() + 60_000,
+            peerId: '42001',
+            subprotocol: 'room',
+            expiresAt: Date.now() + 30 * 60_000,
           }),
           { status: 201, headers: { 'Content-Type': 'application/json' } },
         ),
@@ -406,114 +404,75 @@ describe('Track 5-Loro-MoQ-UI: MoQ-over-WebTransport & Binary WebSocket RoomSync
         '/api/rooms/song-99/ticket',
         expect.objectContaining({ method: 'POST' }),
       );
-      expect(info.transport).toBe('webtransport');
-      expect(info.moqCertHash).toBe(certHash);
-      expect(syncA.getTransportMode()).toBe('webtransport');
-      expect(syncA.getMoqVersion()).toBe('moq-lite-07');
-      expect(relay.records).toHaveLength(1);
-      expect(relay.records[0].url).toContain('https://34.95.116.61:4443/session/song-99');
-      expect(relay.records[0].url).toContain('jwt=signed-ticket-123');
-      expect(relay.records[0].options).toMatchObject({
-        congestionControl: 'low-latency',
-        serverCertificateHashes: [{ algorithm: 'sha-256', value: new Uint8Array(32).fill(0xab) }],
-      });
+      expect(info.transport).toBe('websocket');
+      expect(info.peerId).toBe('42001');
+      expect(docA.numericPeerId).toBe('42001');
+      expect(MockWebSocket.instances).toHaveLength(1);
+      const wsA = MockWebSocket.instances[0];
+      expect(wsA.url).not.toContain('ticket=');
+      expect(wsA.protocols).toEqual(['room', 'ticket.signed-ticket-123']);
 
-      // Connect second peer over real @moq/net relay
       await syncB.connect('wss://api.rawchunks.space/api/rooms/song-99/ws', 'signed-ticket-456', 'editor', {
         songId: 'song-99',
-        moqUrl: 'https://34.95.116.61:4443',
-        moqCertHash: certHash,
-        moqNamespace: 'session/song-99',
-        preferWebTransport: true,
+        peerId: '42002',
       });
-      expect(syncB.getTransportMode()).toBe('webtransport');
+      const wsB = MockWebSocket.instances[1];
+      expect(wsB.protocols).toEqual(['room', 'ticket.signed-ticket-456']);
 
-      let localEchoesA = 0;
       let localEchoesB = 0;
-      docA.subscribeLocalUpdates(() => {
-        localEchoesA += 1;
-      });
       docB.subscribeLocalUpdates(() => {
         localEchoesB += 1;
       });
 
-      // Peer A local mutation pushes MOQ_FRAME_LORO over MoQ Lite track -> Peer B converges with ZERO echo
+      // Peer A local mutation -> forward binary frame to Peer B -> Peer B converges with ZERO echo
+      const sentBeforeA = wsA.sent.length;
       docA.setMap('project', 'bpm', 138);
-      await waitFor(() => expect(docB.getMap('project', 'bpm')).toBe(138));
+      await waitFor(() => expect(wsA.sent.length).toBeGreaterThan(sentBeforeA));
+      const loroPacket = wsA.sent[wsA.sent.length - 1] as Uint8Array;
+      wsB.emitBinary(loroPacket);
+      expect(docB.getMap('project', 'bpm')).toBe(138);
       expect(localEchoesB).toBe(0);
 
-      // Peer B local mutation pushes back to Peer A with ZERO echo
-      const echoesABeforeRemote = localEchoesA;
-      docB.setMap('project', 'bpm', 145);
-      await waitFor(() => expect(docA.getMap('project', 'bpm')).toBe(145));
-      expect(localEchoesA).toBe(echoesABeforeRemote);
-
-      // Outbound Opus datagram from Peer A arrives on Peer B via MoQ Lite datagram track
+      // Opus binary frame round-trip over WebSocket
       const receivedOpusB: Uint8Array[] = [];
       syncB.onOpusFrame((frame) => receivedOpusB.push(frame.payload));
       const opusOk = await syncA.sendOpusDatagram(new Uint8Array([0xaa, 0xbb, 0xcc]));
       expect(opusOk).toBe(true);
-      await waitFor(() => expect(receivedOpusB).toHaveLength(1));
+      const opusPacket = wsA.sent[wsA.sent.length - 1] as Uint8Array;
+      wsB.emitBinary(opusPacket);
+      expect(receivedOpusB).toHaveLength(1);
       expect(Array.from(receivedOpusB[0])).toEqual([0xaa, 0xbb, 0xcc]);
 
-      // Incoming Opus datagram from Peer B fires onOpusFrame on Peer A
-      const receivedOpusA: Uint8Array[] = [];
-      syncA.onOpusFrame((frame) => receivedOpusA.push(frame.payload));
-      const opusBOk = await syncB.sendOpusDatagram(new Uint8Array([9, 8, 7]));
-      expect(opusBOk).toBe(true);
-      await waitFor(() => expect(receivedOpusA).toHaveLength(1));
-      expect(Array.from(receivedOpusA[0])).toEqual([9, 8, 7]);
+      // Viewer mutations MUST NEVER be transmitted outbound, and kicked stops without reconnect
+      const docViewer = createDawDoc('viewer-1');
+      const syncViewer = new RoomSync(docViewer);
+      const revokedSpy = vi.fn();
+      syncViewer.onRevoked(revokedSpy);
+
+      await syncViewer.connect('wss://api.rawchunks.space/api/rooms/s1/ws', 'tkt-viewer', 'viewer', {
+        songId: 's1',
+      });
+      const wsViewer = MockWebSocket.instances[2];
+      const sentBefore = wsViewer.sent.length;
+
+      docViewer.setMap('project', 'bpm', 170);
+      const opusBlocked = await syncViewer.sendOpusDatagram(new Uint8Array([1, 2, 3]));
+      expect(opusBlocked).toBe(false);
+      expect(wsViewer.sent.length).toBe(sentBefore);
+
+      wsViewer.emitText({ type: 'kicked', songId: 's1', reason: 'Membership revoked' });
+      expect(revokedSpy).toHaveBeenCalledWith('Membership revoked');
+      expect(syncViewer.getStatus()).toBe('revoked');
+      expect(syncViewer.isConnected()).toBe(false);
+
+      syncViewer.disconnect();
+      docViewer.dispose();
     } finally {
       syncA.disconnect();
       syncB.disconnect();
       docA.dispose();
       docB.dispose();
-      relay.dispose();
-      restoreUa();
-    }
-  });
-
-  it('falls back seamlessly to binary WebSocket when WebTransport fails, blocks viewer writes, and stops on revoked/kicked', async () => {
-    const restoreUa = stubChromeUserAgent();
-    const relay = createInMemoryMoqRelay({ failReady: true });
-    (globalThis as Record<string, unknown>).WebTransport = relay.WebTransport;
-    const origWs = globalThis.WebSocket;
-    (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
-
-    try {
-      const docViewer = createDawDoc('viewer-1');
-      const sync = new RoomSync(docViewer);
-      const revokedSpy = vi.fn();
-      sync.onRevoked(revokedSpy);
-
-      await sync.connect('wss://api.rawchunks.space/api/rooms/s1/ws', 'tkt-viewer', 'viewer', {
-        moqUrl: 'https://moq.rawchunks.space',
-        moqNamespace: 'session/s1',
-      });
-
-      expect(sync.getTransportMode()).toBe('websocket');
-      expect(MockWebSocket.instances).toHaveLength(1);
-      const ws = MockWebSocket.instances[0];
-      const sentBefore = ws.sent.length;
-
-      // Viewer mutations MUST NEVER be transmitted outbound
-      docViewer.setMap('project', 'bpm', 170);
-      const opusBlocked = await sync.sendOpusDatagram(new Uint8Array([1, 2, 3]));
-      expect(opusBlocked).toBe(false);
-      expect(ws.sent.length).toBe(sentBefore);
-
-      // Owner kick immediately revokes session and does NOT reconnect
-      ws.emitText({ type: 'kicked', songId: 's1', reason: 'Membership revoked' });
-      expect(revokedSpy).toHaveBeenCalledWith('Membership revoked');
-      expect(sync.getStatus()).toBe('revoked');
-      expect(sync.isConnected()).toBe(false);
-
-      sync.disconnect();
-      docViewer.dispose();
-    } finally {
       (globalThis as Record<string, unknown>).WebSocket = origWs;
-      relay.dispose();
-      restoreUa();
     }
   });
 });

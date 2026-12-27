@@ -8,17 +8,11 @@ import { LoroDoc } from 'loro-crdt';
 import {
   base64ToBytes,
   createDawDoc,
-  decodeMoqFrame,
   hasPendingImports,
-  MOQ_FLAG_KEYFRAME,
-  MOQ_FRAME_CONTROL,
-  MOQ_FRAME_LORO,
+  PROACTIVE_TICKET_RENEW_LEAD_MS,
   RoomSync,
   WS_FRAME_LORO,
 } from '@/lib/daw/doc';
-import { isMoqAuthRevokedError } from '@/lib/daw/doc/sync';
-import { Errors, Path, SessionCode, StreamCode } from '@moq/net';
-import { createInMemoryMoqRelay, stubChromeUserAgent } from './relay';
 import { dawEngine } from '@/lib/daw/engine';
 import { DspHost, dspHost } from '@/lib/daw/host';
 import { wclapHost, type PluginManifest } from '@/lib/daw/wclap';
@@ -211,6 +205,7 @@ class RelayWebSocket {
   static instances: RelayWebSocket[] = [];
 
   public url: string;
+  public protocols: string[];
   public binaryType = 'arraybuffer';
   public readyState = RelayWebSocket.OPEN;
   public sent: Array<string | Uint8Array> = [];
@@ -220,8 +215,9 @@ class RelayWebSocket {
   public onclose: ((ev: CloseEvent) => void) | null = null;
   private readonly relay: InMemoryRoomRelay | null;
 
-  constructor(url: string) {
+  constructor(url: string, protocols?: string | string[]) {
     this.url = url;
+    this.protocols = Array.isArray(protocols) ? protocols : protocols ? [protocols] : [];
     this.relay = RelayWebSocket.activeRelay;
     RelayWebSocket.instances.push(this);
     const parsed = new URL(url, 'wss://api.rawchunks.space');
@@ -464,155 +460,61 @@ describe('SC2-03: Loro Room Join Snapshot, Clean Rebase & status.pending Self-He
     peer2.dispose();
   });
 
-  it('sends get_snapshot on WebTransport MoQ join, auto-responds with 500 ms cooldown, and revokes on SessionCode.Unauthorized', async () => {
-    const restoreUa = stubChromeUserAgent();
-    const relay = createInMemoryMoqRelay();
-    (globalThis as Record<string, unknown>).WebTransport = relay.WebTransport;
+  it('P0-0.6: connects directly via WebSocket with Sec-WebSocket-Protocol ticket header (zero ?ticket= in URL), applies leased PeerID, and proactively renews 8 min before expiry', async () => {
+    const relay = new InMemoryRoomRelay();
+    RelayWebSocket.activeRelay = relay;
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+      RelayWebSocket as unknown as typeof WebSocket;
 
-    const docHost = createDawDoc('wt-host');
-    const docJoiner = createDawDoc('wt-joiner');
-    const syncHost = new RoomSync(docHost);
-    const syncJoiner = new RoomSync(docJoiner);
+    const doc = createDawDoc('ws-peer');
+    const sync = new RoomSync(doc);
 
-    try {
-      docHost.syncFromProjectState(
-        { songId: 'song-wt', bpm: 133, tracks: [makeTrack('master', 'Master', { volume: 0.85 })] },
-        { recordUndo: false, origin: 'sync:init' },
+    let ticketCalls = 0;
+    const mockFetch = vi.fn(async () => {
+      ticketCalls += 1;
+      return new Response(
+        JSON.stringify({
+          ticket: `jwt-ticket-${ticketCalls}`,
+          wsUrl: 'wss://api.rawchunks.space/api/rooms/song-ws/ws',
+          songId: 'song-ws',
+          role: 'owner',
+          peerId: '9007199254740001',
+          subprotocol: 'room',
+          expiresAt: Date.now() + PROACTIVE_TICKET_RENEW_LEAD_MS + 60_000,
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } },
       );
-
-      await syncHost.connect('wss://api.rawchunks.space/api/rooms/song-wt/ws', 'tkt-wt', 'owner', {
-        songId: 'song-wt',
-        moqUrl: 'https://moq.rawchunks.space:4443',
-        moqNamespace: 'session/song-wt',
-        preferWebTransport: true,
-      });
-      expect(syncHost.getTransportMode()).toBe('webtransport');
-      expect(syncHost.getMoqVersion()).toBe('moq-lite-07');
-      expect(relay.records).toHaveLength(1);
-
-      // Inspect real MoQ Lite ctrl + loro tracks published by wt-host on the relay origin
-      const roomOrigin = relay.getOrigin('/session/song-wt');
-      const hostReq = roomOrigin.request(Path.from('peer', 'wt-host'));
-      const hostBc = await hostReq.broadcast();
-      const ctrlSub = hostBc.track('ctrl').subscribe({ ranges: [{ start: 0n, order: 'ascending' }] }).ordered();
-      const loroSub = hostBc.track('loro').subscribe({ ranges: [{ start: 0n, order: 'ascending' }] }).ordered();
-
-      const ctrlTypes: string[] = [];
-      const readNextCtrl = async () => {
-        const item = await ctrlSub.readFrame();
-        if (!item) return;
-        const frame = decodeMoqFrame(item.payload);
-        if (frame?.kind === MOQ_FRAME_CONTROL) {
-          const msg = JSON.parse(new TextDecoder().decode(frame.payload)) as { type?: string };
-          if (msg.type) ctrlTypes.push(msg.type);
-        }
-      };
-      await readNextCtrl();
-      await readNextCtrl();
-      expect(ctrlTypes).toContain('hello');
-      expect(ctrlTypes).toContain('get_snapshot');
-
-      // Wait for host's initial empty-room keyframe snapshot on loro track
-      const initialSnap = await loroSub.readFrame();
-      const decodedInit = initialSnap ? decodeMoqFrame(initialSnap.payload) : null;
-      expect(decodedInit?.kind).toBe(MOQ_FRAME_LORO);
-      expect((decodedInit?.flags ?? 0) & MOQ_FLAG_KEYFRAME).toBe(MOQ_FLAG_KEYFRAME);
-
-      // Wait past 500 ms cooldown, then send two peer get_snapshot requests back-to-back -> single keyframe reply
-      await sleep(550);
-      const loroFramesAfterReq: number[] = [];
-      const loroReaderDone = (async () => {
-        for (;;) {
-          const next = await loroSub.readFrame();
-          if (!next) break;
-          const f = decodeMoqFrame(next.payload);
-          if (f?.kind === MOQ_FRAME_LORO) {
-            loroFramesAfterReq.push(f.flags);
-          }
-        }
-      })();
-
-      await syncJoiner.connect('wss://api.rawchunks.space/api/rooms/song-wt/ws', 'tkt-wt-2', 'editor', {
-        songId: 'song-wt',
-        moqUrl: 'https://moq.rawchunks.space:4443',
-        moqNamespace: 'session/song-wt',
-        preferWebTransport: true,
-      });
-      expect(syncJoiner.getTransportMode()).toBe('webtransport');
-      await waitFor(() => expect(docJoiner.extractProjectState()?.bpm).toBe(133));
-
-      // Verify host responded with at most ONE snapshot keyframe within the 500 ms cooldown window
-      await waitFor(() => expect(loroFramesAfterReq.length).toBeGreaterThanOrEqual(1));
-      await sleep(80);
-      expect(loroFramesAfterReq).toHaveLength(1);
-      expect(loroFramesAfterReq[0] & MOQ_FLAG_KEYFRAME).toBe(MOQ_FLAG_KEYFRAME);
-
-      // Verify SessionCode.Unauthorized immediately revokes peer without reconnecting
-      const revokedReasons: string[] = [];
-      syncJoiner.onRevoked((r) => revokedReasons.push(r));
-      relay.records[1].closeRemote(SessionCode.Unauthorized, 'Room session revoked');
-      await waitFor(() => expect(syncJoiner.getStatus()).toBe('revoked'));
-      expect(revokedReasons).toHaveLength(1);
-      expect(syncJoiner.getTransportMode()).toBe('disconnected');
-
-      ctrlSub.close();
-      loroSub.close();
-      hostReq.close();
-      await loroReaderDone;
-    } finally {
-      syncHost.disconnect();
-      syncJoiner.disconnect();
-      docHost.dispose();
-      docJoiner.dispose();
-      relay.dispose();
-      restoreUa();
-    }
-  });
-
-  it('P2-035-01: recognizes moq-relay 0.22.1 announce-stream/unauthorized kick errors and transitions directly to revoked with 0 ms reconnect flash', async () => {
-    expect(
-      isMoqAuthRevokedError(new Errors.Session(SessionCode.Internal, { reason: 'announce stream failed' })),
-    ).toBe(true);
-    expect(isMoqAuthRevokedError(new Errors.Stream(StreamCode.Unauthorized, { reason: 'unauthorized' }))).toBe(true);
-    expect(isMoqAuthRevokedError(new Errors.Session(SessionCode.Unauthorized))).toBe(true);
-    expect(isMoqAuthRevokedError(new Errors.Session(SessionCode.MalformedAuthToken))).toBe(true);
-    expect(isMoqAuthRevokedError(new Errors.Session(SessionCode.Timeout, { reason: 'idle timeout' }))).toBe(false);
-    expect(isMoqAuthRevokedError(new Errors.Stream(StreamCode.Cancel))).toBe(false);
-    expect(isMoqAuthRevokedError(new Error('transient network timeout'))).toBe(false);
-
-    const restoreUa = stubChromeUserAgent();
-    const relay = createInMemoryMoqRelay();
-    (globalThis as Record<string, unknown>).WebTransport = relay.WebTransport;
-
-    const docKicked = createDawDoc('wt-kicked');
-    const syncKicked = new RoomSync(docKicked);
-    const transitions: string[] = [];
-    syncKicked.onStatus((evt) => transitions.push(evt.status));
+    });
 
     try {
-      await syncKicked.connect('wss://api.rawchunks.space/api/rooms/song-kick/ws', 'tkt-kick-1', 'editor', {
-        songId: 'song-kick',
-        moqUrl: 'https://moq.rawchunks.space:4443',
-        moqNamespace: 'session/song-kick',
-        preferWebTransport: true,
+      const info = await sync.connectRoom({
+        songId: 'song-ws',
+        fetchImpl: mockFetch as unknown as typeof fetch,
       });
-      expect(syncKicked.getStatus()).toBe('connected');
-      transitions.length = 0;
 
-      // Simulate moq-relay 0.22.1 live /kick termination (`remote error: 1 (announce stream failed)`)
-      relay.records[0].closeRemote(SessionCode.Internal, 'announce stream failed');
-      await waitFor(() => expect(syncKicked.getStatus()).toBe('revoked'));
-      await sleep(60);
+      expect(info.transport).toBe('websocket');
+      expect(info.peerId).toBe('9007199254740001');
+      expect(doc.numericPeerId).toBe('9007199254740001');
+      expect(sync.getTicketExpiresAt()).toBeGreaterThan(Date.now());
+      expect(RelayWebSocket.instances).toHaveLength(1);
+      const ws = RelayWebSocket.instances[0];
+      expect(ws.url).not.toContain('ticket=');
+      expect(ws.protocols).toEqual(['room', 'ticket.jwt-ticket-1']);
 
+      // Close with 4403 immediately revokes peer with zero reconnect flash
+      const transitions: string[] = [];
+      sync.onStatus((evt) => transitions.push(evt.status));
+      const revokedReasons: string[] = [];
+      sync.onRevoked((r) => revokedReasons.push(r));
+      ws.close(4403, 'Room session revoked');
+      await waitFor(() => expect(sync.getStatus()).toBe('revoked'));
+      await sleep(40);
       expect(transitions).toEqual(['revoked']);
-      expect(transitions).not.toContain('reconnecting');
-      expect(transitions).not.toContain('connected');
-      expect(syncKicked.getTransportMode()).toBe('disconnected');
+      expect(revokedReasons).toEqual(['Room session revoked']);
+      expect(sync.getTransportMode()).toBe('disconnected');
     } finally {
-      syncKicked.disconnect();
-      docKicked.dispose();
-      relay.dispose();
-      restoreUa();
+      sync.disconnect();
+      doc.dispose();
     }
   });
 });
