@@ -1,4 +1,4 @@
-export type Route = 'studio' | 'profile' | 'dashboard' | 'market' | 'editor' | 'video' | 'song';
+export type Route = 'studio' | 'profile' | 'dashboard' | 'market' | 'editor' | 'video' | 'song' | 'verify';
 
 const RESERVED_ROOT_SEGMENTS = new Set([
   '',
@@ -9,6 +9,7 @@ const RESERVED_ROOT_SEGMENTS = new Set([
   'market',
   'editor',
   'video',
+  'verify',
   'embed',
   'oembed',
   'api',
@@ -113,6 +114,7 @@ export function parseRoute(pathname: string): Route {
   const clean = pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
   if (clean === 'workspace' || clean === 'profile') return 'profile';
   if (clean === 'dashboard') return 'dashboard';
+  if (clean === 'verify') return 'verify';
   if (clean === 'editor' || /^editor\/[^/]+$/.test(clean)) return 'editor';
   if (clean === 'video' || /^video\/[^/]+$/.test(clean)) return 'video';
   if (marketCreator(pathname) !== null && marketSong(pathname) !== null) return 'song';

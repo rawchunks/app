@@ -55,7 +55,7 @@
       "destination": "https://api.rawchunks.space/embed/:creator/:song"
     },
     {
-      "source": "/:creator((?!(?:studio|profile|my-page|dashboard|market|editor|video|embed|oembed|api|assets|branding|genres|networks|icons|payments|\\.well-known)/)[^/]+)/:song",
+      "source": "/:creator((?!(?:studio|profile|my-page|dashboard|market|editor|video|verify|embed|oembed|api|assets|branding|genres|networks|icons|payments|\\.well-known)/)[^/]+)/:song",
       "destination": "/api/song?creator=:creator&song=:song"
     },
     {

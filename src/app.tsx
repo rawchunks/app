@@ -35,6 +35,7 @@ import './styles/styles.css';
 
 const Editor = lazy(() => import('./pages/editor').then((m) => ({ default: m.Editor })));
 const Video = lazy(() => import('./pages/video').then((m) => ({ default: m.Video })));
+const Verify = lazy(() => import('./pages/verify').then((m) => ({ default: m.Verify })));
 
 function teardownDawEngine(): void {
   bus.release('daw');
@@ -46,6 +47,81 @@ function teardownDawEngine(): void {
     .catch((err) => {
       console.warn('[app] Failed to tear down audio editor engine:', err);
     });
+}
+
+const EDITOR_DIP_ATTEMPT_KEY = 'rc:editor:dip-attempt';
+const EDITOR_RETURN_HANDOFF_KEY = 'rc:editor:return';
+
+interface EditorReturnHandoff {
+  route: Route;
+  path: string | null;
+  song: { creator: string; slug: string; songId?: string } | null;
+}
+
+/**
+ * Determines whether transitioning to `nextRoute` must perform a full document navigation
+ * so the `/editor(.*)` `Document-Isolation-Policy: isolate-and-credentialless` response header
+ * establishes `crossOriginIsolated === true` (enabling `SharedArrayBuffer`).
+ * Guarded by `lastAttemptUrl` so browsers without DIP never enter a reload loop.
+ */
+export function shouldUseIsolatedEditorNavigation(
+  nextRoute: Route,
+  url: string,
+  crossOriginIsolated: boolean,
+  lastAttemptUrl: string | null,
+): boolean {
+  return nextRoute === 'editor' && !crossOriginIsolated && lastAttemptUrl !== url;
+}
+
+function readEditorReturnHandoff(): EditorReturnHandoff | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(EDITOR_RETURN_HANDOFF_KEY);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(EDITOR_RETURN_HANDOFF_KEY);
+    const parsed = JSON.parse(raw) as Partial<EditorReturnHandoff>;
+    if (!parsed || typeof parsed.route !== 'string') return null;
+    return {
+      route: parsed.route as Route,
+      path: typeof parsed.path === 'string' ? parsed.path : null,
+      song: parsed.song && typeof parsed.song.creator === 'string' && typeof parsed.song.slug === 'string'
+        ? parsed.song
+        : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeEditorReturnHandoff(handoff: EditorReturnHandoff): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(EDITOR_RETURN_HANDOFF_KEY, JSON.stringify(handoff));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+function readDipAttemptUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage.getItem(EDITOR_DIP_ATTEMPT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeDipAttemptUrl(url: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (url) {
+      window.sessionStorage.setItem(EDITOR_DIP_ATTEMPT_KEY, url);
+    } else {
+      window.sessionStorage.removeItem(EDITOR_DIP_ATTEMPT_KEY);
+    }
+  } catch {
+    /* ignore storage quota errors */
+  }
 }
 
 function readHistoryDepth(): number {
@@ -112,17 +188,30 @@ export const App: React.FC = () => {
   const [videoSongId, setVideoSongId] = useState(() => videoId(window.location.pathname));
   const [viewSong, setViewSong] = useState(() => readSongTarget(window.location.pathname));
 
+  const initialReturnHandoff = useRef<EditorReturnHandoff | null>(
+    route === 'editor' ? readEditorReturnHandoff() : null,
+  );
   const lastNonSongRouteRef = useRef<Route>(route === 'song' ? 'market' : route);
   const lastNonWorkstationRouteRef = useRef<Route>(
-    route === 'editor' || route === 'video' ? 'profile' : route,
+    route === 'editor'
+      ? (initialReturnHandoff.current?.route ?? 'profile')
+      : route === 'video'
+        ? 'profile'
+        : route,
   );
   const lastWorkstationSongRef = useRef<{ creator: string; slug: string; songId?: string } | null>(
-    route === 'song' ? viewSong : null,
+    route === 'song' ? viewSong : (initialReturnHandoff.current?.song ?? null),
   );
   const lastWorkstationPathRef = useRef<string | null>(
-    route === 'market' ? window.location.pathname : null,
+    route === 'market' ? window.location.pathname : (initialReturnHandoff.current?.path ?? null),
   );
   const appHistoryDepthRef = useRef<number>(readHistoryDepth());
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.crossOriginIsolated) {
+      writeDipAttemptUrl(null);
+    }
+  }, []);
 
   const editor = useWorkstation({
     kind: 'editing',
@@ -211,6 +300,19 @@ export const App: React.FC = () => {
           ? Math.max(0, state.appDepth)
           : Math.max(0, appHistoryDepthRef.current - 1);
       const next = parseRoute(window.location.pathname);
+      const currentPath = `${window.location.pathname}${window.location.search}`;
+      if (
+        shouldUseIsolatedEditorNavigation(
+          next,
+          currentPath,
+          Boolean(window.crossOriginIsolated),
+          readDipAttemptUrl(),
+        )
+      ) {
+        writeDipAttemptUrl(currentPath);
+        window.location.assign(currentPath);
+        return;
+      }
       setRoute(next);
       const edId = editorId(window.location.pathname);
       const vidId = videoId(window.location.pathname);
@@ -331,7 +433,6 @@ export const App: React.FC = () => {
 
   const navigate = (nextRoute: Route, id?: string) => {
     const previousRoute = routeRef.current;
-    setRoute(nextRoute);
     const path = nextRoute === 'profile' ? 'workspace' : nextRoute;
     const url =
       nextRoute === 'editor' && id
@@ -339,6 +440,25 @@ export const App: React.FC = () => {
         : nextRoute === 'video' && id
           ? videoPath(id)
           : `/${path}`;
+    if (
+      typeof window !== 'undefined' &&
+      shouldUseIsolatedEditorNavigation(
+        nextRoute,
+        url,
+        Boolean(window.crossOriginIsolated),
+        readDipAttemptUrl(),
+      )
+    ) {
+      writeEditorReturnHandoff({
+        route: lastNonWorkstationRouteRef.current,
+        path: lastWorkstationPathRef.current,
+        song: lastWorkstationSongRef.current,
+      });
+      writeDipAttemptUrl(url);
+      window.location.assign(url);
+      return;
+    }
+    setRoute(nextRoute);
     const nextDepth = appHistoryDepthRef.current + 1;
     appHistoryDepthRef.current = nextDepth;
     window.history.pushState({ fromApp: true, appDepth: nextDepth }, '', url);
@@ -426,18 +546,28 @@ export const App: React.FC = () => {
   };
 
   return (
-    <GuideProvider activePage={route === 'song' ? 'market' : route === 'video' ? 'editor' : route}>
+    <GuideProvider activePage={route === 'song' ? 'market' : route === 'video' ? 'editor' : route === 'verify' ? 'studio' : route}>
       <Layout current={route} onNavigate={navigate}>
         {route === 'studio' && <Studio onEditSong={handleEditSong} />}
         {route === 'profile' && <Profile onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
         {route === 'dashboard' && <Dashboard onEditSong={handleEditSong} onDirectVideo={handleDirectVideo} onNavigate={navigate} />}
         {route === 'market' && <Market onEditSong={handleEditSong} />}
+        {route === 'verify' && (
+          <Suspense
+            fallback={
+              <WorkstationStatus title="VERIFY AUDIO" label="Loading verifier…" onBack={() => navigate('studio')} />
+            }
+          >
+            <Verify onBack={() => navigate('studio')} />
+          </Suspense>
+        )}
         {route === 'song' && viewSong && (
           <SongPage
             creatorSlug={viewSong.creator}
             songSlug={viewSong.slug}
             songId={viewSong.songId}
             onEditSong={handleEditSong}
+            onOpenVerify={() => navigate('verify')}
             onBack={() => {
               if (canNavigateBackInApp()) {
                 window.history.back();

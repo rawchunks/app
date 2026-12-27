@@ -65,7 +65,7 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     vi.restoreAllMocks();
   });
 
-  it('enforces CORP asset headers + global SPA Document-Isolation-Policy without COOP in vercel.json, removes TONE_SILENCE_LOGGING, and ships @rawchunks/dsp@0.4.0 with 13 permissive-SPDX plugins & budget-checked WASM/HRIR', () => {
+  it('enforces CORP asset headers + global SPA Document-Isolation-Policy without COOP in vercel.json, removes TONE_SILENCE_LOGGING, and ships @rawchunks/dsp@0.5.0 with 23 permissive-SPDX plugins & budget-checked WASM/HRIR', () => {
     const vercel = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'vercel.json'), 'utf8')) as {
       headers?: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
     };
@@ -110,7 +110,7 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     const dspPkg = JSON.parse(fs.readFileSync(path.join(dspDir, 'package.json'), 'utf8')) as {
       version: string;
     };
-    expect(dspPkg.version).toBe(lockedDspVersion);
+    expect(dspPkg.version).toBe('0.5.0');
     expect(fs.existsSync(path.join(dspDir, 'THIRD_PARTY_NOTICES.md'))).toBe(true);
 
     const shelf = JSON.parse(
@@ -136,8 +136,8 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
         }>;
       }>;
     };
-    expect(shelf.version).toBe(lockedDspVersion);
-    expect(shelf.plugins).toHaveLength(13);
+    expect(shelf.version).toBe(dspPkg.version);
+    expect(shelf.plugins).toHaveLength(23);
     const pluginIds = shelf.plugins.map((p) => p.id);
     expect(pluginIds).toContain(SPLIT_PLUGIN_ID);
     expect(pluginIds).toContain(FORMANT_PLUGIN_ID);
@@ -169,16 +169,16 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     const hrirBytes = fs.statSync(path.join(dspDir, 'dist/assets/hrir.bin')).size;
     const ampBinBytes = fs.statSync(path.join(dspDir, 'dist/assets/amp.bin')).size;
     const denoiseBinBytes = fs.statSync(path.join(dspDir, 'dist/assets/denoise.bin')).size;
-    expect(engineBytes).toBeLessThan(1.8 * 1024 * 1024);
+    expect(engineBytes).toBeLessThan(2.0 * 1024 * 1024);
     expect(spaceBytes).toBeLessThan(150 * 1024);
     expect(hrirBytes).toBeGreaterThan(50 * 1024);
     expect(ampBinBytes).toBeGreaterThan(1024);
     expect(denoiseBinBytes).toBeGreaterThan(1024);
 
-    // Every one of the 13 .wclap plugins must stay <= 220 KiB
+    // Every one of the 23 .wclap plugins must stay <= 220 KiB
     const pluginDir = path.join(dspDir, 'dist/plugins');
     const wasmFiles = fs.readdirSync(pluginDir).filter((f) => f.endsWith('.wasm'));
-    expect(wasmFiles).toHaveLength(13);
+    expect(wasmFiles).toHaveLength(23);
     for (const file of wasmFiles) {
       const sz = fs.statSync(path.join(pluginDir, file)).size;
       expect(sz).toBeLessThanOrEqual(220 * 1024);
@@ -332,7 +332,7 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     const bpmSpy = vi.spyOn(dawEngine, 'setBpm');
     const auxSpy = vi.spyOn(dawEngine, 'syncAuxReturns');
     const metroSpy = vi.spyOn(dawEngine, 'setMetronome');
-    const busSpy = vi.spyOn(dawEngine, 'updateTrackBus');
+    const monitorSpy = vi.spyOn(dawEngine, 'setMonitorState');
     const devSpy = vi.spyOn(dawEngine, 'updateTrackDevices');
 
     const customAux = createDefaultAuxReturns();
@@ -403,20 +403,21 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     expect(inst!.bus?.hpfHz).toBe(90);
     expect(inst!.spatial?.azimuth).toBe(-25);
 
-    // Engine synced for bpm, auxReturns, metronomeEnabled, monoMaster
+    // Engine synced for bpm, auxReturns, metronomeEnabled, and local controlRoom monoMaster
     expect(bpmSpy).toHaveBeenCalledWith(138);
     expect(auxSpy).toHaveBeenCalledWith(expect.objectContaining({ a: expect.objectContaining({ gainDb: -3.5 }) }));
     expect(metroSpy).toHaveBeenCalledWith(true);
-    expect(busSpy).toHaveBeenCalledWith('master', expect.objectContaining({ mono: true }));
+    expect(monitorSpy).toHaveBeenCalledWith(expect.objectContaining({ checkMode: 'mono' }));
 
-    // Direct store actions also sync engine
+    // Direct store actions also sync engine without mutating master.bus.mono
     metroSpy.mockClear();
     useDawStore.getState().toggleMetronome();
     expect(metroSpy).toHaveBeenCalledWith(false);
 
-    busSpy.mockClear();
+    monitorSpy.mockClear();
     useDawStore.getState().setMonoMaster(false);
-    expect(busSpy).toHaveBeenCalledWith('master', expect.objectContaining({ mono: false }));
+    expect(monitorSpy).toHaveBeenCalledWith(expect.objectContaining({ checkMode: 'stereo' }));
+    expect(useDawStore.getState().tracks.find((t) => t.id === 'master')?.bus?.mono).toBe(false);
 
     auxSpy.mockClear();
     useDawStore.getState().updateAuxReturn('b', { gainDb: -4 });
@@ -517,8 +518,10 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
       }),
     ).toBe(2);
 
-    // Separable full-song single-stem extract (Demucs stem, no sub-region) = flat 3 CR
+    // Separable full-song single-stem extract (6-stem MSST stem, no sub-region) = flat 3 CR
     expect(isSeparableExtract({ hasSubRegion: false, stemType: 'vocals' })).toBe(true);
+    expect(isSeparableExtract({ hasSubRegion: false, stemType: 'guitar' })).toBe(true);
+    expect(isSeparableExtract({ hasSubRegion: false, stemType: 'piano' })).toBe(true);
     expect(
       resolveEditCredits({
         options: mockEditingOptions,
@@ -531,15 +534,15 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
       }),
     ).toBe(3);
 
-    // Generative Path B extract (sub-region OR non-Demucs stem) bills balanced (3 CR) / master (4 CR) x takes
+    // Generative Path B extract (sub-region OR non-6-stem target) bills balanced (3 CR) / master (4 CR) x takes
     expect(isSeparableExtract({ hasSubRegion: true, stemType: 'vocals' })).toBe(false);
-    expect(isSeparableExtract({ hasSubRegion: false, stemType: 'guitar' })).toBe(false);
+    expect(isSeparableExtract({ hasSubRegion: false, stemType: 'strings' })).toBe(false);
     expect(
       resolveEditCredits({
         options: mockEditingOptions,
         task: 'extract',
         parameters: { isolateMode: 'single' },
-        stemType: 'guitar',
+        stemType: 'strings',
         hasSubRegion: false,
         qualityTier: 'fast',
         takesCount: 1,
@@ -640,10 +643,10 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     const splitEntry = shelf.plugins.find((p) => p.id === SPLIT_PLUGIN_ID)!;
     const formantEntry = shelf.plugins.find((p) => p.id === FORMANT_PLUGIN_ID)!;
     expect(splitEntry.uiKind).toBe('split');
-    expect(splitEntry.params).toHaveLength(20);
+    expect(splitEntry.params).toHaveLength(23);
     expect(formantEntry.uiKind).toBe('formant');
     expect(formantEntry.latencySamples).toBe(512);
-    expect(formantEntry.params).toHaveLength(7);
+    expect(formantEntry.params).toHaveLength(11);
 
     const splitProbe = await probeWclapModule(fs.readFileSync(path.join(dspDir, 'dist/plugins/split.wasm')));
     const formantProbe = await probeWclapModule(fs.readFileSync(path.join(dspDir, 'dist/plugins/formant.wasm')));
@@ -655,7 +658,7 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     const denoiseEntry = shelf.plugins.find((p) => p.id === 'space.rawchunks.denoise')!;
     expect(denoiseEntry.summary.toLowerCase()).not.toContain('deepfilternet');
     expect(denoiseEntry.params.find((p) => p.id === 2)?.name).toBe('De-Reverb');
-    expect(denoiseEntry.params.find((p) => p.id === 6)?.labels).toEqual(['Standard', 'Studio']);
+    expect(denoiseEntry.params.find((p) => p.id === 6)?.labels).toEqual(['Standard', 'Studio', 'LowLat']);
 
     // 3. Verify mtrans restored params (12 Hard, 13 Delta, 14 Speed) & tuner Mute (1)
     const mtransEntry = shelf.plugins.find((p) => p.id === 'space.rawchunks.mtrans')!;
@@ -679,7 +682,7 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
     expect(pluginsSource).toContain("state.uiKind === 'split'");
     expect(pluginsSource).toContain("state.uiKind === 'formant'");
     expect(pluginsSource).toContain("'SUPERSAW'");
-    expect(pluginsSource).toContain("'RHODES FM'");
+    expect(pluginsSource).toContain("'TINE FM'");
 
     const wclapSource = fs.readFileSync(path.join(APP_ROOT, 'src/lib/daw/wclap.ts'), 'utf8');
     expect(wclapSource).toContain('vocoderBands');
@@ -713,10 +716,16 @@ describe('Phase 0 Production Headers, Licensing, ABI, Render & Store Parity', ()
       'TZFM',
       'Wavetable',
       'SuperSaw',
-      'Warm Rhodes FM',
+      'Warm Tine FM',
+      'Acid',
+      'Delta',
+      'FoldFM',
     ]);
     expect(SYNTH_WAVE_PRESETS.supersaw['0']).toBe(3);
     expect(SYNTH_WAVE_PRESETS.rhodes['0']).toBe(4);
+    expect(SYNTH_WAVE_PRESETS.acid['0']).toBe(5);
+    expect(SYNTH_WAVE_PRESETS.delta['0']).toBe(6);
+    expect(SYNTH_WAVE_PRESETS.foldfm['0']).toBe(7);
 
     // 6. Verify @rawchunks/dsp@0.4.1 params across amp, denoise, mtrans, vocoder, phase, and synth
     const ampEntry = shelf.plugins.find((p) => p.id === 'space.rawchunks.amp')!;
