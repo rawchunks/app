@@ -13,6 +13,7 @@ import {
   Minimize2,
   MoreHorizontal,
   Share2,
+  ShieldCheck,
   User,
   UserCheck,
   UserPlus,
@@ -23,8 +24,8 @@ import { navigateToCreator } from '@/lib/routes';
 import type { Song } from '@/lib/schema';
 import { store } from '@/lib/store';
 
-export type CompanionTab = 'lyrics' | 'queue' | 'notes';
-export type MobileStagePane = 'stage' | 'lyrics' | 'queue' | 'notes';
+export type CompanionTab = 'lyrics' | 'queue' | 'notes' | 'record';
+export type MobileStagePane = 'stage' | 'lyrics' | 'queue' | 'notes' | 'record';
 
 export interface SongTopbarProps {
   song: Song;
@@ -169,6 +170,21 @@ export const SongTopbar: React.FC<SongTopbarProps> = ({
                 {totalComments > 0 && <span className="song-pill-count">{totalComments}</span>}
               </button>
             </Tooltip>
+
+            {song.public && (
+              <Tooltip title="Session provenance record">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeRightTab === 'record'}
+                  className={`song-mode-pill ${activeRightTab === 'record' ? 'active' : ''}`}
+                  onClick={() => onToggleDesktopTab('record')}
+                >
+                  <ShieldCheck size={13} />
+                  <span>RECORD</span>
+                </button>
+              </Tooltip>
+            )}
 
             {hasSavedVideo && !videoPaneOpen && hasLyrics && (
               <Tooltip title={showVideoCaptions ? 'Hide video subtitles' : 'Show video subtitles'}>
@@ -378,6 +394,19 @@ export const SongTopbar: React.FC<SongTopbarProps> = ({
           <span>NOTES</span>
           {totalComments > 0 && <span className="song-pill-count">{totalComments}</span>}
         </button>
+
+        {song.public && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'record'}
+            className={`song-mobile-tab ${mobilePane === 'record' ? 'active' : ''}`}
+            onClick={() => onSelectMobilePane('record')}
+          >
+            <ShieldCheck size={12} />
+            <span>RECORD</span>
+          </button>
+        )}
       </div>
     </>
   );

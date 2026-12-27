@@ -9,6 +9,7 @@ import { SongStage } from '@/components/song/stage';
 import { SongTopbar, type CompanionTab, type MobileStagePane } from '@/components/song/topbar';
 import { ShareModal } from '@/components/share/modal';
 import { useLiveTimedComment } from '@/components/songs/comments';
+import { Provenance } from '@/components/songs/record';
 import { useSelectedUserAddress } from '@/hooks/use-address';
 import { usePublicAlbums } from '@/hooks/use-albums';
 import { useProfile } from '@/hooks/use-profile';
@@ -44,6 +45,7 @@ export interface Props {
   songId?: string;
   onBack: () => void;
   onEditSong?: (song: Song) => void;
+  onOpenVerify?: () => void;
 }
 
 function matchesCreatorSlug(song: Song, creatorSlug: string): boolean {
@@ -55,7 +57,14 @@ function matchesCreatorSlug(song: Song, creatorSlug: string): boolean {
   return false;
 }
 
-export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBack, onEditSong }) => {
+export const SongPage: React.FC<Props> = ({
+  creatorSlug,
+  songSlug,
+  songId,
+  onBack,
+  onEditSong,
+  onOpenVerify,
+}) => {
   const queryClient = useQueryClient();
   const { readAddress, evmAddress, svmAddress } = useSelectedUserAddress();
   const { hasStreamBudget } = useSession();
@@ -833,6 +842,7 @@ export const SongPage: React.FC<Props> = ({ creatorSlug, songSlug, songId, onBac
           queuePageSize={queuePageSize}
           queueState={queueState}
           notesPane={notesPane}
+          recordPane={<Provenance song={song} onOpenVerify={onOpenVerify} />}
           onPlayToggle={handlePlayToggle}
           onJump={handleJumpToTimestamp}
         />

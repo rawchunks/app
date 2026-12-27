@@ -74,6 +74,7 @@ export interface SongStageProps {
     'activeSong' | 'isPlaying' | 'queue' | 'userQueue' | 'contextQueue' | 'autoplay' | 'playbackContext'
   >;
   notesPane: React.ReactNode;
+  recordPane?: React.ReactNode;
   onPlayToggle: () => void;
   onJump: (sec: number) => void;
 }
@@ -96,6 +97,7 @@ export const SongStage: React.FC<SongStageProps> = ({
   queuePageSize,
   queueState,
   notesPane,
+  recordPane,
   onPlayToggle,
   onJump,
 }) => {
@@ -126,6 +128,7 @@ export const SongStage: React.FC<SongStageProps> = ({
   const renderCompanion = (tab: CompanionTab) => {
     if (tab === 'lyrics') return renderLyrics();
     if (tab === 'queue') return <Queue state={queueState} variant="panel" pageSize={queuePageSize} />;
+    if (tab === 'record') return recordPane ?? null;
     return notesPane;
   };
 
@@ -232,6 +235,9 @@ export const SongStage: React.FC<SongStageProps> = ({
           </div>
         )}
         {mobilePane === 'notes' && <div className="song-mobile-pane-body">{notesPane}</div>}
+        {mobilePane === 'record' && recordPane && (
+          <div className="song-mobile-pane-body">{recordPane}</div>
+        )}
       </div>
     </section>
   );
