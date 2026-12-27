@@ -231,7 +231,7 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
   it('4. enforces MAX_HISTORY = 200, VCA 2.5 ceiling, and setAbCompare bus.sends bypass/restore', () => {
     expect(MAX_HISTORY).toBe(200);
 
-    vi.spyOn(dawEngine, 'setVcaGain').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setVcaGain').mockImplementation(() => { });
     useDawStore.getState().setVcaGain(0, 2.5);
     expect(useDawStore.getState().vcaGroups[0].gain).toBeCloseTo(2.5, 5);
     useDawStore.getState().setVcaGain(0, 4.0);
@@ -311,12 +311,12 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
       peaks: [0.4],
       wavBlob: new Blob([encodeWav([tone, tone], sr, 16)], { type: 'audio/wav' }),
     });
-    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'scheduleTrack').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'scheduleTrack').mockImplementation(() => { });
     vi.spyOn(opfsStore, 'put').mockResolvedValue({
       key: 'freeze:pat-1:k',
       hash: 'a'.repeat(64),
@@ -612,7 +612,7 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
     expect(mutated).toHaveLength(seedNotes.length);
 
     // 10e. Local Control Room monitoring for Master DIM & MONO (zero master.bus mutation)
-    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => { });
     useDawStore.getState().setTracks([makeTrack('master')]);
     useDawStore.getState().setControlRoom({ dim: true });
     useDawStore.getState().setMonoMaster(true);
@@ -671,7 +671,7 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
           {
             id: 'space.rawchunks.synth',
             name: 'Synth',
-            vendor: 'RawChunks',
+            vendor: 'Rawchunks',
             license: 'MIT',
             category: 'instrument',
             format: 'wclap',
@@ -781,20 +781,20 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
     peerB.dispose();
 
     // 2. WIP snapshot -> hydrateWipSnapshot round-trip
-    vi.spyOn(dawEngine, 'setBpm').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncAuxReturns').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setMetronome').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setBpm').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncAuxReturns').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setMetronome').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => { });
 
     useDawStore.setState({
       songId: 'song-freeze',
@@ -904,8 +904,8 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
     });
 
     // Store action updates clip.warpMode, calls dawEngine.setClipWarpMode, and supports undo/redo
-    const modeSpy = vi.spyOn(dawEngine, 'setClipWarpMode').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
+    const modeSpy = vi.spyOn(dawEngine, 'setClipWarpMode').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
     useDawStore.setState({
       tracks: [
         makeTrack('master'),
@@ -943,20 +943,20 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
     const laneSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/daw/board/lane.tsx'), 'utf8');
     expect(laneSrc).not.toContain('trackVersionStore');
 
-    vi.spyOn(dawEngine, 'setBpm').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncAuxReturns').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setMetronome').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'setBpm').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setTempoMap').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setMeterMap').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncVcaGroups').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncAuxReturns').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncAuxBuses').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setMetronome').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setMonitorState').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'syncTrackClips').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackFx').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackSpatial').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'applyTrackSculpt').mockImplementation(() => { });
 
     const mainDev = { ...createDefaultDevice('eq'), id: 'dev-eq-main' };
     const altDev = { ...createDefaultDevice('reverb'), id: 'dev-rev-alt' };
@@ -1045,10 +1045,10 @@ describe('Wave 2 @rawchunks/dsp@0.5.0 Core, Compute, MIR, CAS, Diff & Freeze Ver
   });
 
   it('18. renders dynamic Aux 3-16 return mini-strips with bounded pagination on Desktop GroupBusColumn & Mobile .wb-aux-dock', () => {
-    vi.spyOn(dawEngine, 'updateTrackBus').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => {});
-    vi.spyOn(dawEngine, 'setAuxBus').mockImplementation(() => {});
+    vi.spyOn(dawEngine, 'updateTrackBus').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackMixer').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'updateTrackDevices').mockImplementation(() => { });
+    vi.spyOn(dawEngine, 'setAuxBus').mockImplementation(() => { });
 
     useDawStore.setState({
       songId: 'song-aux',

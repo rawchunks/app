@@ -181,7 +181,7 @@ describe('Track 4.3-Lib — 1. Hardened WCLAP 1.2.11 Host & All 23 Live Studio P
 
       const probe = await probeWclapModule(bytes);
       expect(probe.id).toBe(p.id);
-      expect(probe.vendor).toBe('RawChunks');
+      expect(probe.vendor).toBe('Rawchunks');
       expect(probe.latencySamples).toBe(p.latencySamples);
       expect(probe.capabilities.clapVersion[0]).toBe(1);
       expect(probe.capabilities.clapVersion[1]).toBe(2);

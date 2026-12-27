@@ -257,7 +257,6 @@ describe('Zero-Redundancy 15 Stock + 23 .wclap + BLAKE3 HRIR Roster Proofs', () 
     const ALLOWED_PERMISSIVE_SPDX = new Set([
       'MIT',
       'MIT AND CC-BY-4.0',
-      'MIT AND BSD-3-Clause',
       'MIT AND BSD-3-Clause-Clear AND AOM-Patent-1.0',
     ]);
     expect(shelfRaw.plugins.every((p) => ALLOWED_PERMISSIVE_SPDX.has(p.license))).toBe(true);

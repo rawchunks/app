@@ -42,7 +42,7 @@ function makeFakeAudioBuffer(left: Float32Array, right: Float32Array, sampleRate
     copyFromChannel: (dst: Float32Array, ch: number, start = 0) => {
       dst.set((ch === 0 ? left : right).subarray(start, start + dst.length));
     },
-    copyToChannel: () => {},
+    copyToChannel: () => { },
   } as unknown as AudioBuffer;
 }
 
@@ -247,7 +247,7 @@ describe('Pass 1 App Core Remediation Proof Suite (Items #1–#13)', () => {
             next.set(curBuf.subarray(0, Math.min(size, curBuf.byteLength)));
             files.set(name, next);
           },
-          flush: () => {},
+          flush: () => { },
           close: () => {
             if (!closed) {
               closed = true;
@@ -333,9 +333,9 @@ describe('Pass 1 App Core Remediation Proof Suite (Items #1–#13)', () => {
         automationLanes: [],
         modRoutes: [],
       }),
-      setPlaying: () => {},
-      setAuditionId: () => {},
-      setSequencerStep: () => {},
+      setPlaying: () => { },
+      setAuditionId: () => { },
+      setSequencerStep: () => { },
     });
 
     const pcm = await engine.renderPcm(['master'], 0.5, 0, { sampleRate: sr });
@@ -442,9 +442,9 @@ describe('Pass 1 App Core Remediation Proof Suite (Items #1–#13)', () => {
         automationLanes: [],
         modRoutes: [],
       }),
-      setPlaying: () => {},
-      setAuditionId: () => {},
-      setSequencerStep: () => {},
+      setPlaying: () => { },
+      setAuditionId: () => { },
+      setSequencerStep: () => { },
     });
 
     const tailPcm = await tailEngine.renderPcm(['master'], 0.25, 0, {
@@ -532,9 +532,9 @@ describe('Pass 1 App Core Remediation Proof Suite (Items #1–#13)', () => {
         ],
         modRoutes: [],
       }),
-      setPlaying: () => {},
-      setAuditionId: () => {},
-      setSequencerStep: () => {},
+      setPlaying: () => { },
+      setAuditionId: () => { },
+      setSequencerStep: () => { },
     });
 
     const pcm = await autoEngine.renderPcm(['master'], dur, 0, { sampleRate: sr });
@@ -603,9 +603,9 @@ describe('Pass 1 App Core Remediation Proof Suite (Items #1–#13)', () => {
         automationLanes: [],
         modRoutes: [],
       }),
-      setPlaying: () => {},
-      setAuditionId: () => {},
-      setSequencerStep: () => {},
+      setPlaying: () => { },
+      setAuditionId: () => { },
+      setSequencerStep: () => { },
     });
 
     const dry = await blobEngine.renderPcm(['master'], 0.5, 0, { dry: true, sampleRate: sr });
@@ -778,7 +778,7 @@ describe('Pass 1 App Core Remediation Proof Suite (Items #1–#13)', () => {
   });
 
   it('#9 [P1 .dawproject DEFLATE & v0.12.0] emits true RFC 1951 DEFLATE method=8 verified by node:zlib and round-trips v0.12.0', async () => {
-    const sampleText = new TextEncoder().encode('<Project version="0.12.0">' + 'RawChunksDAW'.repeat(200) + '</Project>');
+    const sampleText = new TextEncoder().encode('<Project version="0.12.0">' + 'RawchunksDAW'.repeat(200) + '</Project>');
     const rawDeflated = deflateRawBytes(sampleText);
     expect(rawDeflated.byteLength).toBeLessThan(sampleText.byteLength * 0.25);
     expect(Array.from(zlib.inflateRawSync(rawDeflated))).toEqual(Array.from(sampleText));

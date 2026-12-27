@@ -232,7 +232,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
         json: async () => SHELF_JSON,
       })),
     );
-    vi.spyOn(wclapHost, 'mountUiCanvas').mockReturnValue(() => {});
+    vi.spyOn(wclapHost, 'mountUiCanvas').mockReturnValue(() => { });
 
     // 1. Verify Amp renders AMP MODEL + CAB IR loaders
     const ampDev: Device = {
@@ -352,7 +352,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
     expect(parsed.events.some((e) => e.speed !== undefined && e.speed < 0)).toBe(true);
 
     // Confirm previewKeysLayer schedules notes ONCE (not double-scheduled)
-    const schedSpy = vi.spyOn(dspHost, 'scheduleSynthNotes').mockImplementation(() => {});
+    const schedSpy = vi.spyOn(dspHost, 'scheduleSynthNotes').mockImplementation(() => { });
     vi.spyOn(dspHost, 'isReady', 'get').mockReturnValue(true);
     previewKeysLayer({
       trackId: DRAFT_KEYS_PREVIEW_ID,
@@ -385,7 +385,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
     });
     useDawStore.setState({ selectedTrackId: t1.id });
 
-    const setSpatialSpy = vi.spyOn(dspHost, 'setTrackSpatial').mockImplementation(() => {});
+    const setSpatialSpy = vi.spyOn(dspHost, 'setTrackSpatial').mockImplementation(() => { });
     const orbKfSpy = vi.spyOn(wclapHost, 'setOrbitKeyframes').mockResolvedValue('UkNTVA==');
     vi.spyOn(wclapHost, 'getInstance').mockReturnValue({
       instanceId: orbDev.id,
@@ -510,7 +510,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
       buffer: mockBuf,
     });
     vi.spyOn(dawEngine, 'getClipAudioBuffer').mockReturnValue(mockBuf);
-    const zonesSpy = vi.spyOn(dspHost, 'setSamplerZone').mockImplementation(() => {});
+    const zonesSpy = vi.spyOn(dspHost, 'setSamplerZone').mockImplementation(() => { });
 
     const refreshed = useDawStore.getState().tracks.find((t) => t.id === sampleTrack.id)!;
     render(React.createElement(Sampler, { track: refreshed, inline: true }));
@@ -601,7 +601,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
     const orbitManifest: PluginManifest = {
       id: 'space.rawchunks.space',
       name: 'Orbit',
-      vendor: 'RawChunks',
+      vendor: 'Rawchunks',
       license: 'MIT',
       format: 'wclap',
       category: 'space',
@@ -619,7 +619,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
     const ampManifest: PluginManifest = {
       id: 'space.rawchunks.amp',
       name: 'Amp',
-      vendor: 'RawChunks',
+      vendor: 'Rawchunks',
       license: 'MIT',
       format: 'wclap',
       category: 'color',
@@ -657,7 +657,7 @@ describe('Phase 4 Track 4.3-UI — Multi-Instance Instruments, MPE, 11 Plugins &
         latencySamples: manifest.latencySamples ?? 0,
       } as unknown as ReturnType<typeof wclapHost.getInstance>;
     });
-    const mountCanvasSpy = vi.spyOn(wclapHost, 'mountUiCanvas').mockImplementation(() => () => {});
+    const mountCanvasSpy = vi.spyOn(wclapHost, 'mountUiCanvas').mockImplementation(() => () => { });
 
     const vocalTrack = useDawStore.getState().addInstrumentTrack('keys', 'Vocals');
     const orbitDev: Device = {
