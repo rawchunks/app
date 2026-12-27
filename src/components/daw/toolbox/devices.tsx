@@ -18,11 +18,12 @@ import { readScopedDevice } from '@/lib/daw/window';
 import { dawEngine } from '@/lib/daw/engine';
 import {
   DELAY_DIV_MAP,
+  collectEqInstanceList,
   dspHost,
-  encodeIrFloat32Base64,
   getDeviceParamRange,
   normalizeDeviceParam,
 } from '@/lib/daw/host';
+import { applyIrToDevice, decodeIrFile } from '@/lib/daw/ir';
 import { bindWheel } from '@/lib/dom/wheel';
 import { midiHost } from '@/lib/daw/midi';
 import { decodeAudioFile } from '@/lib/audio/peaks';
@@ -82,6 +83,53 @@ const EQ8_DEFAULTS: ReadonlyArray<{ idx: number; id: string; label: string; freq
   { idx: 8, id: 'air', label: 'AIR', freq: 12000, type: 'highshelf', q: 0.7 },
 ];
 
+const EQ24_EXTRA_FREQS: readonly number[] = [
+  35, 85, 120, 220, 480, 680, 1250, 1650,
+  2900, 3600, 6000, 7200, 9800, 11000, 14000, 16500,
+];
+
+const EQ24_DEFAULTS: ReadonlyArray<{ idx: number; id: string; label: string; freq: number; type: EqBand['type']; q: number; defaultEnabled: boolean }> = [
+  ...EQ8_DEFAULTS.map((d) => ({ ...d, defaultEnabled: true })),
+  ...EQ24_EXTRA_FREQS.map((freq, i) => ({
+    idx: 9 + i,
+    id: `b${9 + i}`,
+    label: `B${9 + i}`,
+    freq,
+    type: 'peaking' as EqBand['type'],
+    q: 1.4,
+    defaultEnabled: false,
+  })),
+];
+
+const EQ_PHASE_MODES: ReadonlyArray<{ id: 'minimum' | 'linear' | 'natural'; label: string; desc: string }> = [
+  { id: 'minimum', label: 'MIN', desc: 'Zero-latency minimum-phase EQ' },
+  { id: 'linear', label: 'LIN', desc: 'Linear-phase EQ with zero phase shift' },
+  { id: 'natural', label: 'NAT', desc: 'Natural analog-matched phase response' },
+];
+
+const EQ_SLOPE_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: '6db', label: '6 dB' },
+  { id: '12db', label: '12 dB' },
+  { id: '18db', label: '18 dB' },
+  { id: '24db', label: '24 dB' },
+  { id: '36db', label: '36 dB' },
+  { id: '48db', label: '48 dB' },
+  { id: '72db', label: '72 dB' },
+  { id: '96db', label: '96 dB' },
+  { id: 'brickwall', label: 'Brick' },
+];
+
+const SIDECHAIN_WCLAP_IDS = new Set<string>([
+  'space.rawchunks.deess',
+  'space.rawchunks.sculptor',
+  'space.rawchunks.align',
+  'space.rawchunks.phase',
+  'space.rawchunks.vocoder',
+  'space.rawchunks.gate',
+  'space.rawchunks.glitch',
+  'space.rawchunks.modal',
+]);
+
 function isAllDigits(raw: string): boolean {
   if (!raw) return false;
   for (let i = 0; i < raw.length; i++) {
@@ -100,7 +148,7 @@ function parseBandIndex(bandId: string, fallback: number): number {
     if (c >= 48 && c <= 57) digits += bandId[i];
   }
   const n = Number(digits);
-  return Number.isFinite(n) && n >= 1 && n <= 8 ? n : fallback;
+  return Number.isFinite(n) && n >= 1 && n <= 24 ? n : fallback;
 }
 
 function replaceCaseInsensitive(source: string, search: string, replacement: string): string {
@@ -238,6 +286,34 @@ export function buildEqTypePatch(params: Device['params']): Record<string, strin
   return patch;
 }
 
+function extractEq24Bands(params: Device['params']): EqBand[] {
+  return EQ24_DEFAULTS.map((d) => ({
+    id: `b${d.idx}`,
+    label: String(d.idx),
+    type: parseEqBandType(params[`b${d.idx}Type`], d.type),
+    freq: numParam(params, `b${d.idx}Freq`, d.freq),
+    gainDb: numParam(params, `b${d.idx}Gain`, 0),
+    q: numParam(params, `b${d.idx}Q`, d.q),
+    enabled: boolParam(params, `b${d.idx}Enabled`, d.defaultEnabled),
+  }));
+}
+
+function resolveEqPhaseMode(params: Device['params']): 'minimum' | 'linear' | 'natural' {
+  const raw = params.phaseMode;
+  if (typeof raw === 'string') {
+    const k = raw.trim().toLowerCase();
+    if (k === 'linear') return 'linear';
+    if (k === 'natural') return 'natural';
+    if (k === 'minimum' || k === 'min') return 'minimum';
+  }
+  if (typeof raw === 'number') {
+    if (Math.round(raw) === 1) return 'linear';
+    if (Math.round(raw) === 2) return 'natural';
+    return 'minimum';
+  }
+  return boolParam(params, 'linearPhase', false) ? 'linear' : 'minimum';
+}
+
 function extractEq8Bands(params: Device['params']): EqBand[] {
   return EQ8_DEFAULTS.map((d) => ({
     id: `b${d.idx}`,
@@ -312,11 +388,13 @@ const ParamSlider: React.FC<ParamSliderProps> = ({
   const trackAutoMode = useDawStore((s) =>
     trackId ? (s.tracks.find((t) => t.id === trackId)?.autoMode ?? 'read') : 'read',
   );
-  const trackDeviceKind = useDawStore((s) =>
+  const trackDevice = useDawStore((s) =>
     trackId && deviceId
-      ? s.tracks.find((t) => t.id === trackId)?.devices?.find((d) => d.id === deviceId)?.kind
+      ? s.tracks.find((t) => t.id === trackId)?.devices?.find((d) => d.id === deviceId)
       : undefined,
   );
+  const trackDeviceKind = trackDevice?.kind;
+  const trackDevicePluginId = trackDevice?.pluginId;
 
   const useLog = logScale && min > 0 && max > min;
   const span = Math.max(1e-6, max - min);
@@ -332,12 +410,12 @@ const ParamSlider: React.FC<ParamSliderProps> = ({
 
   const toAutoNorm = useCallback(
     (rawVal: number): number => {
-      if (trackDeviceKind && paramKey && getDeviceParamRange(trackDeviceKind, paramKey)) {
-        return normalizeDeviceParam(trackDeviceKind, paramKey, rawVal);
+      if (trackDeviceKind && paramKey && getDeviceParamRange(trackDeviceKind, paramKey, trackDevicePluginId)) {
+        return normalizeDeviceParam(trackDeviceKind, paramKey, rawVal, trackDevicePluginId);
       }
       return Math.max(0, Math.min(1, (rawVal - min) / span));
     },
-    [trackDeviceKind, paramKey, min, span],
+    [trackDeviceKind, trackDevicePluginId, paramKey, min, span],
   );
 
   const writeDeviceAutoPoint = useCallback(
@@ -701,6 +779,18 @@ const SaturatorCurveCanvas: React.FC<{ drive: number; mode: string; bias: number
         y = biased >= 0 ? Math.tanh(biased * k * 1.2) : Math.tanh(biased * k * 0.85);
       } else if (mode === 'soft') {
         y = (2 / Math.PI) * Math.atan(biased * k * 0.85);
+      } else if (mode === 'ringfold') {
+        y = Math.sin(biased * k * 1.8) * Math.cos(biased * (1 + drive * 4));
+      } else if (mode === 'vintage') {
+        const steps = Math.max(4, Math.round(24 - drive * 18));
+        y = Math.tanh((Math.round(biased * steps) / steps) * (1.2 + drive * 2.5));
+      } else if (mode === 'comb') {
+        y = Math.tanh(biased * k * 0.9 + Math.sin(biased * 8) * 0.25 * drive);
+      } else if (mode === 'codec') {
+        const steps = Math.max(3, Math.round(16 - drive * 12));
+        y = Math.round(Math.tanh(biased * (1 + drive * 2)) * steps) / steps;
+      } else if (mode === 'pll') {
+        y = Math.tanh(biased * (2 + drive * 12)) * 0.75 + (biased >= 0 ? 0.25 : -0.25) * drive;
       } else {
         y = Math.tanh(biased * k) / Math.tanh(Math.max(0.5, k));
       }
@@ -764,20 +854,116 @@ const PluginReadoutChip: React.FC<{ instanceId: string; param: PluginParamSpec }
   );
 };
 
-const PLUGIN_USER_SUMMARIES: Record<string, string> = {
-  'space.rawchunks.amp': 'Guitar & bass amp with tone stack & speaker cabinet voicings',
-  'space.rawchunks.denoise': 'Adaptive vocal noise reduction, voice focus & room de-reverb',
-  'space.rawchunks.sculptor': 'Dynamic multi-band tone balancer with tilt & sidechain carve',
-  'space.rawchunks.deess': 'Lookahead split/wide vocal de-esser with sidechain & listen',
-  'space.rawchunks.align': 'Dynamic vocal timing alignment & multi-track pocket tightening',
-  'space.rawchunks.phase': 'Sub-sample phase alignment, all-pass rotation & auto-lock correlation',
+const ClipperCurveCanvas: React.FC<{
+  ceiling: number;
+  drive: number;
+  knee: number;
+  mode: string;
+  bias: number;
+}> = ({ ceiling, drive, knee, mode, bias }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+    const w = Math.max(80, canvas.clientWidth || 120);
+    const h = Math.max(70, canvas.clientHeight || 96);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+
+    const pal = readPluginPalette();
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = pal.surface0;
+    ctx.fillRect(0, 0, w, h);
+
+    const ceilLin = Math.max(0.12, Math.min(1, Math.pow(10, ceiling / 20)));
+    const drvLin = Math.pow(10, drive / 20);
+    const ceilTopY = h * 0.5 - ceilLin * (h * 0.42);
+    const ceilBotY = h * 0.5 + ceilLin * (h * 0.42);
+
+    ctx.strokeStyle = colorAlpha(pal.ink, 0.1);
+    ctx.beginPath();
+    ctx.moveTo(0, h / 2);
+    ctx.lineTo(w, h / 2);
+    ctx.moveTo(w / 2, 0);
+    ctx.lineTo(w / 2, h);
+    ctx.stroke();
+
+    ctx.strokeStyle = colorAlpha(pal.amber, 0.55);
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(0, ceilTopY);
+    ctx.lineTo(w, ceilTopY);
+    ctx.moveTo(0, ceilBotY);
+    ctx.lineTo(w, ceilBotY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    for (let px = 0; px <= w; px += 2) {
+      const x = ((px / w) * 2 - 1) * drvLin + bias * 0.35;
+      const u = x / ceilLin;
+      let y = u;
+      if (mode === 'quintic') {
+        const s = 0.8 * u;
+        y = Math.abs(s) >= 1 ? Math.sign(s) : s * (1.25 - 0.25 * s * s * s * s);
+      } else if (mode === 'tanh') {
+        y = Math.tanh(u);
+      } else if (mode === 'cubic') {
+        const c = u * (2 / 3);
+        y = Math.abs(c) >= 1 ? Math.sign(c) : 1.5 * c - 0.5 * c * c * c;
+      } else if (mode === 'fold') {
+        y = Math.sin(u * Math.PI * 0.5);
+      } else if (knee <= 1e-3) {
+        y = Math.max(-1, Math.min(1, u));
+      } else {
+        const ax = Math.abs(u);
+        const kw = Math.max(1e-4, 0.5 * knee);
+        const start = Math.max(0, 1 - kw);
+        const out = ax <= start ? u : Math.sign(u) * (start + kw * Math.tanh((ax - start) / kw));
+        y = Math.max(-1, Math.min(1, out));
+      }
+      const py = h * 0.5 - y * ceilLin * (h * 0.42);
+      if (px === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = pal.amber;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+  }, [ceiling, drive, knee, mode, bias]);
+
+  return <canvas ref={canvasRef} className="wb-device-scope-canvas" aria-label="Clipper transfer curve" />;
+};
+
+export const PLUGIN_USER_SUMMARIES: Record<string, string> = {
+  'space.rawchunks.amp': 'Guitar & bass amp with tone stack, dual cabinets & tube sag',
+  'space.rawchunks.denoise': 'Adaptive vocal noise cleanup, voice focus, breath & room de-reverb',
+  'space.rawchunks.sculptor': 'Dynamic multi-band tone balancer with tilt, imprint & sidechain carve',
+  'space.rawchunks.deess': 'Lookahead split or wideband vocal de-esser with sidechain & listen',
+  'space.rawchunks.align': 'Vocal timing alignment & multi-track double tightening',
+  'space.rawchunks.phase': 'Sub-sample phase alignment, wideband rotation & auto-lock correlation',
   'space.rawchunks.tuner': 'Real-time pitch tuner with mute toggle & smooth strobe readout',
-  'space.rawchunks.space': '3D spatial dome & orbit panner with spatial room reflections',
-  'space.rawchunks.synth': '64-voice polyphonic MPE synth with VA, TZFM, wavetable, SuperSaw & Warm Rhodes FM',
-  'space.rawchunks.mtrans': '3-band transient shaper with low/mid/high punch, sustain, speed & delta listen',
-  'space.rawchunks.vocoder': '24-band live vocoder with formant shift, carrier ADSR & sidechain',
-  'space.rawchunks.split': '3-band crossover, Mid-Side & parallel splitter with per-band gain, width & drive',
-  'space.rawchunks.formant': 'Vocal-tract formant sculptor for throat shift, gender, breath, presence & delta',
+  'space.rawchunks.space': '3D spatial dome & orbit panner with room reflections & Doppler',
+  'space.rawchunks.synth': '64-voice expressive synth with dual analog, wavetable, acid, delta & fold engines',
+  'space.rawchunks.mtrans': 'Multi-band & broadband transient shaper for attack, sustain & delta listen',
+  'space.rawchunks.vocoder': '24-band live vocoder with formant shift, band scatter, chords & sidechain',
+  'space.rawchunks.split': '3-band crossover, Mid-Side, parallel & harmonic splitter with Haas width & drive',
+  'space.rawchunks.formant': 'Vocal-tract formant sculptor with scale-locked harmony & character modes',
+  'space.rawchunks.repair': 'Audio restoration suite for de-click, de-clip, harmonic de-hum & de-plosive',
+  'space.rawchunks.plate': 'Steel plate, spring & shimmering dispersive tail reverb with studio presets',
+  'space.rawchunks.conv': 'True-stereo acoustic & creative space convolver with 10 procedural generators & custom impulses',
+  'space.rawchunks.gate': 'Precision dynamics gate & ducker, 16-step trance pulse shaper & spectral gate',
+  'space.rawchunks.granule': '64-grain stereo cloud with 4 playheads, scale snap, vintage textures & morph',
+  'space.rawchunks.midifx': 'Live note generator with arp, chords, acid basslines, Euclidean rhythm & elastic mutate',
+  'space.rawchunks.shift': '3-band stereo frequency shifter with sub-safe crossover, fuzz & note tracking',
+  'space.rawchunks.glitch': 'Dual polymetric 16-step beat stutter with 8 effects, 4-corner XY morph & randomizer',
+  'space.rawchunks.modal': 'Polyphonic cross-feedback delay resonator, 48-band coil filterbank & harmonic modes',
+  'space.rawchunks.swarm': '16-voice expressive flocking wavetable, stochastic walk, harmonic fold & terrain synth',
 };
 
 const SHELF_BASE_CATEGORIES = ['all', 'effect', 'instrument'] as const;
@@ -795,6 +981,9 @@ function sanitizePluginCopy(raw: string): string {
   out = replaceCaseInsensitive(out, 'Load Cab IR', 'Load Cab');
   out = replaceCaseInsensitive(out, 'Cab IR', 'Cab Tone');
   out = replaceCaseInsensitive(out, 'User IR', 'Custom Cab');
+  out = replaceCaseInsensitive(out, 'Warm Rhodes FM', 'Warm Tine FM');
+  out = replaceCaseInsensitive(out, 'Rhodes FM', 'Tine FM');
+  out = replaceCaseInsensitive(out, 'Rhodes', 'Tine EP');
   if (out.includes('HOA')) {
     out = out.split('HOA').join('3D Dome');
   }
@@ -1146,6 +1335,9 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
   const cabIrInputRef = useRef<HTMLInputElement | null>(null);
   const refCurveInputRef = useRef<HTMLInputElement | null>(null);
   const orbitPathInputRef = useRef<HTMLInputElement | null>(null);
+  const convIrInputRef = useRef<HTMLInputElement | null>(null);
+  const allTracks = useDawStore((s) => s.tracks);
+  const updateTrackBus = useDawStore((s) => s.updateTrackBus);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -1243,9 +1435,8 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
         html: resolvedWebviewHtml,
         url: resolvedWebviewUrl,
         initialParams: initParams,
-        width: 380,
-        height: 86,
         onParamChange: (paramKey, value) => {
+          prevWebviewParamsRef.current[paramKey] = value;
           wclapHost.setParam(device.id, paramKey, value);
           onUpdateParamsRef.current({ [paramKey]: value });
         },
@@ -1588,6 +1779,28 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
     }
   };
 
+  const handleLoadConvIrFile = async (file: File) => {
+    if (!activeManifest || assetBusy) return;
+    setAssetBusy(true);
+    try {
+      await dawEngine.init().catch((err) => console.warn('[devices] conv IR init failed:', err));
+      const ir = await decodeIrFile(file);
+      const nextState = await applyIrToDevice(track.id, device.id, 'conv', ir);
+      if (nextState) {
+        writeSavedPluginPreset(activeManifest.id, nextState);
+        onUpdateDevice({ stateBase64: nextState, preset: ir.name.slice(0, 18) });
+        setHasSavedPreset(true);
+      }
+      wclapHost.setParam(device.id, '0', 8);
+      onUpdateParams({ '0': 8 });
+      toast.success(`Loaded Impulse: ${ir.name}`);
+    } catch (err) {
+      toast.error(sanitizeUiError(err, 'Could not decode impulse file'));
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
   useEffect(() => {
     const isPhase =
       activeManifest?.uiKind === 'phase' || activeManifest?.id === 'space.rawchunks.phase';
@@ -1619,13 +1832,23 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
     const isSplit = uiKind === 'split' || activeManifest.id === 'space.rawchunks.split';
     const isOrbit = uiKind === 'space' || activeManifest.id === 'space.rawchunks.space';
     const isMtrans = uiKind === 'mtrans' || activeManifest.id === 'space.rawchunks.mtrans';
+    const isConv = uiKind === 'conv' || activeManifest.id === 'space.rawchunks.conv';
+    const supportsSidechain = Boolean(
+      activeManifest.hasSidechain ||
+      activeManifest.sidechain ||
+      SIDECHAIN_WCLAP_IDS.has(activeManifest.id),
+    );
+    const scCandidates = supportsSidechain
+      ? allTracks.filter((t) => t.id !== track.id && t.id !== 'master')
+      : [];
+    const currentScSource = track.bus?.sidechainSource ?? '';
     const mtransBroadband = isMtrans && numParam(device.params, '15', 0) >= 0.5;
-    const allWritableParams = activeManifest.params.filter((p) => !p.readonly);
+    const allWritableParams = activeManifest.params.filter((p) => !p.readonly && !p.hidden);
     const splitSectionIds: Record<'xover' | 'low' | 'mid' | 'high', readonly number[]> = {
-      xover: [0, 1, 2, 18, 19],
+      xover: [0, 1, 2, 18, 19, 22],
       low: [3, 4, 5, 6, 7],
-      mid: [8, 9, 10, 11, 12],
-      high: [13, 14, 15, 16, 17],
+      mid: [8, 9, 10, 11, 12, 20],
+      high: [13, 14, 15, 16, 17, 21],
     };
     const mtransUnusedIn1Band = new Set([0, 1, 2, 3, 6, 7]);
     const writableParams = isSplit
@@ -1641,6 +1864,7 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
     const readonlyParams = activeManifest.params.filter(
       (p) =>
         p.readonly &&
+        !p.hidden &&
         !(isBalance && p.id >= 100 && p.id <= 131) &&
         !(isVocoder && p.id >= 100 && p.id <= 123),
     );
@@ -1665,7 +1889,7 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
               </span>
             )}
             {paramPageCount > 1 && (
-              <div className="wb-pager-inline wb-param-bank-pager" role="group" aria-label="Plugin parameter banks">
+              <div className="wb-pager-inline wb-device-bank-pager wb-param-bank-pager" role="group" aria-label="Plugin parameter banks">
                 <Tooltip title="Previous Parameter Bank">
                   <button
                     type="button"
@@ -1695,6 +1919,58 @@ const WclapHubEditor: React.FC<DeviceEditorProps> = ({
             )}
           </div>
           <div className="wb-pill-strip">
+            {supportsSidechain && (
+              <Tooltip
+                title="Sidechain Key Input"
+                description="Feed another track into this plugin's sidechain key input"
+              >
+                <label className="wb-inline-select-lbl">
+                  <span>SC KEY</span>
+                  <select
+                    className="wb-mini-select"
+                    aria-label={`${activeManifest.name} sidechain key`}
+                    value={currentScSource}
+                    onChange={(e) => {
+                      const src = e.target.value || null;
+                      updateTrackBus(track.id, { sidechainSource: src });
+                    }}
+                  >
+                    <option value="">INT</option>
+                    {scCandidates.map((kt) => (
+                      <option key={kt.id} value={kt.id}>
+                        {formatTrackBadgeCode(kt)} · {kt.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </Tooltip>
+            )}
+            {isConv && (
+              <>
+                <input
+                  ref={convIrInputRef}
+                  type="file"
+                  accept=".wav,.flac,.ogg,.mp3,audio/*"
+                  className="wb-hidden-input"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleLoadConvIrFile(f);
+                  }}
+                />
+                <Tooltip title="Load Impulse Response" description="Import a room, hall, or creative impulse file into Convolve">
+                  <button
+                    type="button"
+                    className="wb-btn-xs is-cyan"
+                    disabled={assetBusy}
+                    onClick={() => convIrInputRef.current?.click()}
+                  >
+                    <Upload size={10} />
+                    <span>{isCompactViewport ? 'IR' : 'LOAD IR'}</span>
+                  </button>
+                </Tooltip>
+              </>
+            )}
             {isSplit && (
               <div className="wb-pill-strip" role="tablist" aria-label="Split bands">
                 {(['xover', 'low', 'mid', 'high'] as const).map((sec) => (
