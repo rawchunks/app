@@ -65,6 +65,10 @@ const FORBIDDEN_SUBSTRINGS: readonly string[] = [
   'onnxruntime',
   'out of memory',
   // Vendor, model & internal stack identifiers
+  'fireworks',
+  'deepseek',
+  'stripe',
+  'compose',
   'acestep',
   'ace-step',
   'elevenlabs',
