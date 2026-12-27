@@ -577,6 +577,13 @@ export class GpuWaveRenderer {
         });
       }
       if (!device || this.disposed) {
+        if (device) {
+          try {
+            device.destroy();
+          } catch (err) {
+            console.warn('[gpu] Failed to destroy WebGPU device:', err);
+          }
+        }
         return this.activateFallback('WebGPU device request returned null');
       }
 
@@ -587,7 +594,7 @@ export class GpuWaveRenderer {
       this.device = device;
       device.addEventListener('uncapturederror', this.onUncapturedErrorBound);
       void device.lost.then((info) => {
-        if (!this.disposed) {
+        if (!this.disposed && this.device === device) {
           this.degradeToFallback(info?.message || `WebGPU device lost (${info?.reason || 'unknown'})`);
         }
       });
@@ -708,6 +715,22 @@ export class GpuWaveRenderer {
         ],
       });
 
+      // Assign created GPU handles immediately so early-return / catch `releaseGpuResources()` never leaks them.
+      this.specPipeline = specPipeline;
+      this.wavePipeline = wavePipeline;
+      this.sampler = sampler;
+      this.specUniformBuf = specUniformBuf;
+      this.waveUniformBufs = waveUniformBufs;
+      this.waveBindGroups = waveBindGroups;
+      this.waveVertexBuf = waveVertexBuf;
+      this.waveVertexCapacity = initialVertexCapacity;
+      this.lutTex = lutTex;
+      this.magTex = magTex;
+      this.magTexW = 1;
+      this.magTexH = 1;
+      this.magTexIsStorage = false;
+      this.specBindGroup = specBindGroup;
+
       const valErr = await device.popErrorScope();
       const oomErr = await device.popErrorScope();
       if (valErr || oomErr || this.disposed) {
@@ -753,6 +776,8 @@ export class GpuWaveRenderer {
           });
         }
       }
+      this.stftComputePipeline = stftComputePipeline;
+      this.stftParamsBuf = stftParamsBuf;
 
       // ONLY NOW acquire and configure the WebGPU canvas context!
       const ctx = this.canvas.getContext('webgpu') as unknown as WebGpuCanvasContext | null;
@@ -769,22 +794,6 @@ export class GpuWaveRenderer {
 
       this.webgpuAcquiredOnCanvas = true;
       this.context = ctx;
-      this.specPipeline = specPipeline;
-      this.wavePipeline = wavePipeline;
-      this.stftComputePipeline = stftComputePipeline;
-      this.stftParamsBuf = stftParamsBuf;
-      this.sampler = sampler;
-      this.specUniformBuf = specUniformBuf;
-      this.waveUniformBufs = waveUniformBufs;
-      this.waveBindGroups = waveBindGroups;
-      this.waveVertexBuf = waveVertexBuf;
-      this.waveVertexCapacity = initialVertexCapacity;
-      this.lutTex = lutTex;
-      this.magTex = magTex;
-      this.magTexW = 1;
-      this.magTexH = 1;
-      this.magTexIsStorage = false;
-      this.specBindGroup = specBindGroup;
       if (stftComputePipeline && !this.registeredWebGpuSpec) {
         this.registeredWebGpuSpec = true;
         registerWebGpuSpectrogram(true);
@@ -1283,9 +1292,10 @@ export class GpuWaveRenderer {
       this.registeredWebGpuSpec = false;
       registerWebGpuSpectrogram(false);
     }
-    if (this.device) {
+    const dev = this.device;
+    if (dev) {
       try {
-        this.device.removeEventListener('uncapturederror', this.onUncapturedErrorBound);
+        dev.removeEventListener('uncapturederror', this.onUncapturedErrorBound);
       } catch (err) {
         console.warn('[gpu] Failed to remove uncapturederror listener:', err);
       }
@@ -1308,6 +1318,11 @@ export class GpuWaveRenderer {
     this.uploadedSpecId = null;
     this.context = null;
     this.device = null;
+    try {
+      dev?.destroy();
+    } catch (err) {
+      console.warn('[gpu] Failed to destroy WebGPU device:', err);
+    }
   }
 
   public dispose(): void {
@@ -1319,13 +1334,7 @@ export class GpuWaveRenderer {
     if (typeof this.canvas.removeEventListener === 'function') {
       this.canvas.removeEventListener('contentvisibilityautostatechange', this.onContentVisibilityBound);
     }
-    const dev = this.device;
     this.releaseGpuResources();
-    try {
-      dev?.destroy();
-    } catch (err) {
-      console.warn('[gpu] Failed to destroy WebGPU device:', err);
-    }
     this.glFallback?.dispose();
     this.glFallback = null;
     if (this.fallbackCanvas && this.fallbackCanvas.parentElement) {
@@ -1341,4 +1350,333 @@ export function createWaveRenderer(
   opts?: GpuWaveRendererOptions,
 ): GpuWaveRenderer {
   return new GpuWaveRenderer(canvas, opts);
+}
+
+/**
+ * WebGPU Compute Shader for parallel STFT Spectral Surgery (`box` / `brush` / `lasso` / `comb` / `heal` masks):
+ * applies per-frame per-bin mask gains onto complex STFT bins `[re, im]` in parallel across workgroups,
+ * writing both the edited complex spectrum and exact null-sum residual (`orig - edited`) on GPU.
+ */
+export function buildSpectralSurgeryWgsl(fftSize: 2048 | 4096 = 2048): string {
+  const halfBins = (fftSize >> 1) + 1;
+  return /* wgsl */ `
+struct SurgeryUniforms {
+  frameCount: u32,
+  halfBins: u32,
+  targetGain: f32,
+  isHeal: u32,
+};
+
+@group(0) @binding(0) var<uniform> cfg: SurgeryUniforms;
+@group(0) @binding(1) var<storage, read> inSpec: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> maskAlpha: array<f32>;
+@group(0) @binding(3) var<storage, read_write> outSpec: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> residualSpec: array<vec2<f32>>;
+
+fn avgCleanNeighborMag(anchor: i32, dir: i32, b: u32) -> f32 {
+  var sum: f32 = 0.0;
+  var cnt: f32 = 0.0;
+  for (var step: i32 = 0; step < 3; step = step + 1) {
+    let idx = anchor + dir * step;
+    if (idx < 0 || idx >= i32(cfg.frameCount)) {
+      break;
+    }
+    let mIdx = u32(idx) * cfg.halfBins + b;
+    if (maskAlpha[mIdx] >= 0.05) {
+      break;
+    }
+    sum = sum + length(inSpec[mIdx]);
+    cnt = cnt + 1.0;
+  }
+  if (cnt > 0.0) {
+    return sum / cnt;
+  }
+  return 0.0;
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn spectralSurgeryMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let b = gid.x;
+  let f = gid.y;
+  if (b >= cfg.halfBins || b >= ${halfBins}u || f >= cfg.frameCount) {
+    return;
+  }
+  let idx = f * cfg.halfBins + b;
+  let orig = inSpec[idx];
+  let alpha = clamp(maskAlpha[idx], 0.0, 1.0);
+  var edited = orig;
+  if (alpha > 0.0001) {
+    if (cfg.isHeal == 0u) {
+      let gain = 1.0 + alpha * (cfg.targetGain - 1.0);
+      edited = orig * gain;
+    } else {
+      var leftF: i32 = -1;
+      for (var k: i32 = i32(f) - 1; k >= 0; k = k - 1) {
+        if (maskAlpha[u32(k) * cfg.halfBins + b] < 0.05) {
+          leftF = k;
+          break;
+        }
+      }
+      var rightF: i32 = -1;
+      for (var k: i32 = i32(f) + 1; k < i32(cfg.frameCount); k = k + 1) {
+        if (maskAlpha[u32(k) * cfg.halfBins + b] < 0.05) {
+          rightF = k;
+          break;
+        }
+      }
+      var targetMag: f32 = 0.0;
+      if (leftF >= 0 && rightF >= 0) {
+        let lMag = avgCleanNeighborMag(leftF, -1, b);
+        let rMag = avgCleanNeighborMag(rightF, 1, b);
+        let u = f32(i32(f) - leftF) / max(1.0, f32(rightF - leftF));
+        targetMag = mix(lMag, rMag, u);
+      } else if (leftF >= 0) {
+        targetMag = avgCleanNeighborMag(leftF, -1, b);
+      } else if (rightF >= 0) {
+        targetMag = avgCleanNeighborMag(rightF, 1, b);
+      }
+      let curMag = length(orig);
+      let blendedMag = mix(curMag, targetMag, alpha);
+      if (curMag > 0.000001) {
+        edited = orig * (blendedMag / curMag);
+      } else {
+        edited = vec2<f32>(blendedMag, 0.0);
+      }
+    }
+  }
+  outSpec[idx] = edited;
+  residualSpec[idx] = orig - edited;
+}
+`;
+}
+
+export interface GpuSpectralMaskPassInput {
+  frames: number;
+  halfBins: number;
+  fftSize: 2048 | 4096;
+  targetGain: number;
+  isHeal: boolean;
+  inSpec: Float32Array;
+  maskAlpha: Float32Array;
+}
+
+export interface GpuSpectralMaskPassResult {
+  outSpec: Float32Array;
+  residualSpec: Float32Array;
+  backend: 'webgpu' | 'cpu';
+}
+
+const GPU_BUF_MAP_READ = 0x0001;
+const GPU_BUF_COPY_SRC = 0x0004;
+
+/**
+ * Executes the STFT Spectral Surgery mask/heal pass on WebGPU compute when available,
+ * falling back cleanly to exact CPU complex math when WebGPU is unavailable or mapAsync fails.
+ */
+export async function runSpectralMaskComputePass(
+  input: GpuSpectralMaskPassInput,
+  gpuOverride?: WebGpuNavigatorApi | null,
+): Promise<GpuSpectralMaskPassResult> {
+  const count = input.frames * input.halfBins;
+  const runCpu = (): GpuSpectralMaskPassResult => {
+    const outSpec = new Float32Array(count * 2);
+    const residualSpec = new Float32Array(count * 2);
+    for (let f = 0; f < input.frames; f++) {
+      for (let b = 0; b < input.halfBins; b++) {
+        const idx = f * input.halfBins + b;
+        const re = input.inSpec[idx * 2];
+        const im = input.inSpec[idx * 2 + 1];
+        const alpha = Math.max(0, Math.min(1, input.maskAlpha[idx]));
+        let eRe = re;
+        let eIm = im;
+        if (alpha > 1e-4) {
+          if (!input.isHeal) {
+            const g = 1 + alpha * (input.targetGain - 1);
+            eRe = re * g;
+            eIm = im * g;
+          } else {
+            let leftF = -1;
+            for (let k = f - 1; k >= 0; k--) {
+              if (input.maskAlpha[k * input.halfBins + b] < 0.05) {
+                leftF = k;
+                break;
+              }
+            }
+            let rightF = -1;
+            for (let k = f + 1; k < input.frames; k++) {
+              if (input.maskAlpha[k * input.halfBins + b] < 0.05) {
+                rightF = k;
+                break;
+              }
+            }
+            const avgNeighborMag = (anchor: number, dir: -1 | 1): number => {
+              let sum = 0;
+              let cnt = 0;
+              for (let step = 0; step < 3; step++) {
+                const nIdx = anchor + dir * step;
+                if (nIdx < 0 || nIdx >= input.frames) break;
+                const mIdx = nIdx * input.halfBins + b;
+                if (input.maskAlpha[mIdx] >= 0.05) break;
+                sum += Math.hypot(input.inSpec[mIdx * 2], input.inSpec[mIdx * 2 + 1]);
+                cnt++;
+              }
+              return cnt > 0 ? sum / cnt : 0;
+            };
+            let targetMag = 0;
+            if (leftF >= 0 && rightF >= 0) {
+              const lMag = avgNeighborMag(leftF, -1);
+              const rMag = avgNeighborMag(rightF, 1);
+              const u = (f - leftF) / Math.max(1, rightF - leftF);
+              targetMag = lMag * (1 - u) + rMag * u;
+            } else if (leftF >= 0) {
+              targetMag = avgNeighborMag(leftF, -1);
+            } else if (rightF >= 0) {
+              targetMag = avgNeighborMag(rightF, 1);
+            }
+            const curMag = Math.hypot(re, im);
+            const blendedMag = curMag * (1 - alpha) + targetMag * alpha;
+            if (curMag > 1e-6) {
+              const s = blendedMag / curMag;
+              eRe = re * s;
+              eIm = im * s;
+            } else {
+              eRe = blendedMag;
+              eIm = 0;
+            }
+          }
+        }
+        outSpec[idx * 2] = eRe;
+        outSpec[idx * 2 + 1] = eIm;
+        residualSpec[idx * 2] = re - eRe;
+        residualSpec[idx * 2 + 1] = im - eIm;
+      }
+    }
+    return { outSpec, residualSpec, backend: 'cpu' };
+  };
+
+  if (count <= 0) {
+    return { outSpec: new Float32Array(0), residualSpec: new Float32Array(0), backend: 'cpu' };
+  }
+
+  const gpu = getNavigatorGpu(gpuOverride);
+  if (!gpu) return runCpu();
+
+  let device: WebGpuDevice | null = null;
+  try {
+    const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) return runCpu();
+    device = await adapter.requestDevice({ requiredFeatures: [], requiredLimits: {} });
+    if (!device || typeof device.createComputePipeline !== 'function') return runCpu();
+
+    const specBytes = count * 8;
+    const maskBytes = count * 4;
+    const module = device.createShaderModule({
+      label: 'spectral-surgery-wgsl',
+      code: buildSpectralSurgeryWgsl(input.fftSize),
+    });
+    const pipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: { module, entryPoint: 'spectralSurgeryMain' },
+    });
+
+    const uniformBuf = device.createBuffer({
+      size: 16,
+      usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
+    });
+    const uBytes = new ArrayBuffer(16);
+    const uDv = new DataView(uBytes);
+    uDv.setUint32(0, input.frames >>> 0, true);
+    uDv.setUint32(4, input.halfBins >>> 0, true);
+    uDv.setFloat32(8, input.targetGain, true);
+    uDv.setUint32(12, input.isHeal ? 1 : 0, true);
+    device.queue.writeBuffer(uniformBuf, 0, uBytes);
+
+    const inBuf = device.createBuffer({ size: specBytes, usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST });
+    const maskBuf = device.createBuffer({ size: maskBytes, usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST });
+    const outBuf = device.createBuffer({ size: specBytes, usage: GPU_BUF_STORAGE | GPU_BUF_COPY_SRC });
+    const resBuf = device.createBuffer({ size: specBytes, usage: GPU_BUF_STORAGE | GPU_BUF_COPY_SRC });
+    const readOut = device.createBuffer({ size: specBytes, usage: GPU_BUF_MAP_READ | GPU_BUF_COPY_DST }) as WebGpuBuffer & {
+      mapAsync?: (mode: number) => Promise<void>;
+      getMappedRange?: () => ArrayBuffer;
+      unmap?: () => void;
+    };
+    const readRes = device.createBuffer({ size: specBytes, usage: GPU_BUF_MAP_READ | GPU_BUF_COPY_DST }) as WebGpuBuffer & {
+      mapAsync?: (mode: number) => Promise<void>;
+      getMappedRange?: () => ArrayBuffer;
+      unmap?: () => void;
+    };
+
+    const inView =
+      input.inSpec.byteOffset === 0 && input.inSpec.byteLength === specBytes
+        ? input.inSpec
+        : input.inSpec.slice(0, count * 2);
+    const maskView =
+      input.maskAlpha.byteOffset === 0 && input.maskAlpha.byteLength === maskBytes
+        ? input.maskAlpha
+        : input.maskAlpha.slice(0, count);
+    device.queue.writeBuffer(inBuf, 0, inView);
+    device.queue.writeBuffer(maskBuf, 0, maskView);
+
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 1, resource: { buffer: inBuf } },
+        { binding: 2, resource: { buffer: maskBuf } },
+        { binding: 3, resource: { buffer: outBuf } },
+        { binding: 4, resource: { buffer: resBuf } },
+      ],
+    });
+
+    const enc = device.createCommandEncoder({ label: 'spectral-surgery-pass' }) as WebGpuCommandEncoder & {
+      copyBufferToBuffer?: (
+        src: WebGpuBuffer,
+        srcOffset: number,
+        dst: WebGpuBuffer,
+        dstOffset: number,
+        size: number,
+      ) => void;
+    };
+    if (typeof enc.beginComputePass !== 'function' || typeof enc.copyBufferToBuffer !== 'function') {
+      return runCpu();
+    }
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(input.halfBins / 128), input.frames, 1);
+    pass.end();
+    enc.copyBufferToBuffer(outBuf, 0, readOut, 0, specBytes);
+    enc.copyBufferToBuffer(resBuf, 0, readRes, 0, specBytes);
+    device.queue.submit([enc.finish()]);
+
+    if (
+      typeof readOut.mapAsync !== 'function' ||
+      typeof readOut.getMappedRange !== 'function' ||
+      typeof readRes.mapAsync !== 'function' ||
+      typeof readRes.getMappedRange !== 'function'
+    ) {
+      return runCpu();
+    }
+    await Promise.all([readOut.mapAsync(GPU_BUF_MAP_READ), readRes.mapAsync(GPU_BUF_MAP_READ)]);
+    const outSpec = new Float32Array(readOut.getMappedRange().slice(0));
+    const residualSpec = new Float32Array(readRes.getMappedRange().slice(0));
+    readOut.unmap?.();
+    readRes.unmap?.();
+    uniformBuf.destroy();
+    inBuf.destroy();
+    maskBuf.destroy();
+    outBuf.destroy();
+    resBuf.destroy();
+    readOut.destroy();
+    readRes.destroy();
+    return { outSpec, residualSpec, backend: 'webgpu' };
+  } catch {
+    return runCpu();
+  } finally {
+    try {
+      device?.destroy();
+    } catch {
+      // ignore teardown errors
+    }
+  }
 }
