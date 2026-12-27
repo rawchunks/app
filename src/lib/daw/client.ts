@@ -483,51 +483,6 @@ export const assistantClient = {
   },
 };
 
-export const mixClient = {
-  targets: (signal?: AbortSignal) =>
-    api.json<{ targets: Array<Record<string, unknown>>; bands: Array<Record<string, unknown>> }>(
-      '/api/mix/targets',
-      { method: 'GET', ...(signal ? { signal } : {}) },
-      'Failed to load mix targets',
-    ),
-
-  analyze: (payload: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/mix/analyze',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        ...(signal ? { signal } : {}),
-      },
-      'Mix analysis failed',
-    ),
-
-  match: (payload: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/mix/match',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        ...(signal ? { signal } : {}),
-      },
-      'Reference match failed',
-    ),
-
-  master: (payload: Record<string, unknown>, signal?: AbortSignal) =>
-    api.json<Record<string, unknown>>(
-      '/api/mix/master',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        ...(signal ? { signal } : {}),
-      },
-      'Mastering calculation failed',
-    ),
-};
-
 export interface UserSuggestion {
   evmAddress: string;
   svmAddress: string;

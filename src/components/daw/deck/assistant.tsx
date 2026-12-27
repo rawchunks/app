@@ -14,14 +14,19 @@ import { api } from '@/lib/api/client';
 import { sanitizeUiError } from '@/lib/api/errors';
 import { UnpaidError } from '@/lib/api/stream';
 import { decodeAudioBuffer, encodeWav, parseWav, resampleMono } from '@/lib/audio/decode';
-import { assistantClient, mixClient, runCompanionTurn } from '@/lib/daw/client';
+import { assistantClient, runCompanionTurn } from '@/lib/daw/client';
 import { openGate } from '@/lib/gate';
 import { dawEngine } from '@/lib/daw/engine';
 import type { SessionState } from '@/lib/daw/engine/context';
 import { measureLoudness, runReferenceMatchOffThread } from '@/lib/daw/engine/render';
 import type { BranchStateSnapshot } from '@/lib/daw/doc/diff';
 import { automationValueToNorm, dspHost, normalizeDeviceParam } from '@/lib/daw/host';
-import type { MatchResult } from '@/lib/daw/match';
+import {
+  EQ8_BAND_SPECS,
+  LTAS_31_CENTERS_HZ,
+  analyzeReferenceMetrics,
+  type MatchResult,
+} from '@/lib/daw/match';
 import { expandCalBandsForMonitor, mapCalibrationProfileToPreset } from '@/lib/daw/monitor';
 import { getStemColor, inferTrackRole } from '@/lib/daw/palette';
 import { useDawStore } from '@/lib/daw/store';
@@ -88,6 +93,7 @@ export type AssistantDeviceKind =
   | 'eq'
   | 'comp'
   | 'limiter'
+  | 'clipper'
   | 'reverb'
   | 'delay'
   | 'saturator'
@@ -170,7 +176,7 @@ export interface StagedOp {
   dimEnabled?: boolean;
   dimDb?: number;
   monoCheck?: boolean;
-  refSource?: 'mix' | 'ref' | 'delta';
+  refSource?: 'mix' | 'ref' | 'refA' | 'refB' | 'delta';
   calibrationProfile?: 'flat' | 'studio-monitors' | 'headphones-open' | 'headphones-closed' | 'car' | 'phone';
   parameter?: string;
   mode?: 'absolute' | 'trim';
@@ -420,6 +426,7 @@ export const STOCK_DEVICES = new Set<string>([
   'eq',
   'comp',
   'limiter',
+  'clipper',
   'reverb',
   'delay',
   'saturator',
@@ -428,6 +435,63 @@ export const STOCK_DEVICES = new Set<string>([
   'modulator',
   'sculpt',
   'filter',
+]);
+
+export const WCLAP_PLUGIN_NAMES: Readonly<Record<string, string>> = {
+  'space.rawchunks.amp': 'Amp',
+  'space.rawchunks.denoise': 'Voice Clean',
+  'space.rawchunks.sculptor': 'Balance',
+  'space.rawchunks.deess': 'De-Ess',
+  'space.rawchunks.align': 'Align',
+  'space.rawchunks.phase': 'Phase',
+  'space.rawchunks.tuner': 'Tuner',
+  'space.rawchunks.space': 'Orbit',
+  'space.rawchunks.synth': 'Synth',
+  'space.rawchunks.mtrans': 'Multiband Transient',
+  'space.rawchunks.vocoder': 'Vocoder',
+  'space.rawchunks.split': 'Split',
+  'space.rawchunks.formant': 'Formant',
+  'space.rawchunks.repair': 'Repair',
+  'space.rawchunks.plate': 'Plate',
+  'space.rawchunks.conv': 'Convolve',
+  'space.rawchunks.gate': 'Gate',
+  'space.rawchunks.granule': 'Granule',
+  'space.rawchunks.midifx': 'MidiFX',
+  'space.rawchunks.shift': 'Shift',
+  'space.rawchunks.glitch': 'Glitch',
+  'space.rawchunks.modal': 'Modal',
+  'space.rawchunks.swarm': 'Swarm',
+};
+
+export function resolveWclapPluginId(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return '';
+  if (clean in WCLAP_PLUGIN_NAMES) return clean;
+  const lower = clean.toLowerCase();
+  const prefixed = lower.startsWith('space.rawchunks.') ? lower : `space.rawchunks.${lower}`;
+  if (prefixed in WCLAP_PLUGIN_NAMES) return prefixed;
+  for (const [id, name] of Object.entries(WCLAP_PLUGIN_NAMES)) {
+    if (name.toLowerCase() === lower) return id;
+  }
+  return clean;
+}
+
+export function resolveWclapDisplayName(pluginId: string): string {
+  const canonical = resolveWclapPluginId(pluginId);
+  if (canonical in WCLAP_PLUGIN_NAMES) {
+    return WCLAP_PLUGIN_NAMES[canonical];
+  }
+  const shortName = canonical.includes('.')
+    ? canonical.slice(canonical.lastIndexOf('.') + 1)
+    : canonical;
+  return shortName ? shortName.slice(0, 1).toUpperCase() + shortName.slice(1) : 'Plugin';
+}
+
+export const TELEMETRY_DEVICES = new Set<string>([
+  ...STOCK_DEVICES,
+  'wclap',
+  'drums',
+  'sampler',
 ]);
 
 const CANONICAL_BAND_RANGES: readonly (readonly [number, number])[] = [
@@ -443,11 +507,11 @@ const CANONICAL_BAND_RANGES: readonly (readonly [number, number])[] = [
 
 export function filterAssistantDevices(devices: readonly Device[] | undefined): Device[] {
   if (!Array.isArray(devices) || devices.length === 0) return [];
-  return devices.filter((d) => STOCK_DEVICES.has(d.kind));
+  return devices.filter((d) => TELEMETRY_DEVICES.has(d.kind));
 }
 
-function serializeDeviceKind(d: Device): AssistantDeviceKind {
-  return d.kind as AssistantDeviceKind;
+function serializeDeviceKind(d: Device): string {
+  return d.kind;
 }
 
 function toBackendRole(track: DAWTrack): string {
@@ -607,7 +671,7 @@ function shortTrackCode(track?: Pick<DAWTrack, 'id' | 'name' | 'stemType'>): str
 }
 
 /**
- * Converts a local `$0` reference-match result into editable stock-knob staged operations
+ * Converts a reference-match result into editable stock-knob staged operations
  * targeting the canonical Master Bus chain (`eq`, `comp`, `saturator`, `limiter`, and stereo width).
  */
 export function matchResultToStagedPlan(result: MatchResult, referenceName: string): StagedPlan {
@@ -701,7 +765,7 @@ export function matchResultToStagedPlan(result: MatchResult, referenceName: stri
   return {
     id: `match-ref-${Date.now()}`,
     title: 'REFERENCE MATCH',
-    rationale: `Matched "${cleanRef}" tonal balance, dynamics (${result.afterMetrics.lufsI.toFixed(1)} LUFS, ${result.afterMetrics.truePeakDbtp.toFixed(1)} dBTP), and stereo width locally.`,
+    rationale: `Matched "${cleanRef}" tonal balance, dynamics (${result.afterMetrics.lufsI.toFixed(1)} LUFS, ${result.afterMetrics.truePeakDbtp.toFixed(1)} dBTP), and stereo width.`,
     loudnessMatch: {
       targetLufs: result.afterMetrics.lufsI,
       measuredLufs: result.beforeMetrics.lufsI,
@@ -1059,7 +1123,7 @@ export function sanitizeOperationForApi(op: StagedOp): Record<string, unknown> {
     return {
       ...base,
       trackId: op.trackId || 'master',
-      pluginId: op.pluginId || '',
+      pluginId: resolveWclapPluginId(op.pluginId || ''),
       ...(typeof op.slot === 'number' ? { slot: clamp(Math.round(op.slot), 0, 16) } : {}),
       ...(typeof op.bypass === 'boolean' ? { bypass: op.bypass } : {}),
       ...(op.params ? { params: op.params } : {}),
@@ -1069,7 +1133,7 @@ export function sanitizeOperationForApi(op: StagedOp): Record<string, unknown> {
     return {
       ...base,
       trackId: op.trackId || 'master',
-      pluginId: op.pluginId || '',
+      pluginId: resolveWclapPluginId(op.pluginId || ''),
       ...(op.deviceId ? { deviceId: op.deviceId } : {}),
       params: op.params ?? {},
     };
@@ -1103,13 +1167,15 @@ export function sanitizeOperationForApi(op: StagedOp): Record<string, unknown> {
     };
   }
   if (op.op === 'set_control_room') {
+    const apiRefSource =
+      op.refSource === 'refA' || op.refSource === 'refB' ? 'ref' : op.refSource;
     return {
       ...base,
       ...(typeof op.monitorLevelDb === 'number' ? { monitorLevelDb: clamp(op.monitorLevelDb, -60, 6) } : {}),
       ...(typeof op.dimEnabled === 'boolean' ? { dimEnabled: op.dimEnabled } : {}),
       ...(typeof op.dimDb === 'number' ? { dimDb: clamp(op.dimDb, -30, -3) } : {}),
       ...(typeof op.monoCheck === 'boolean' ? { monoCheck: op.monoCheck } : {}),
-      ...(op.refSource ? { refSource: op.refSource } : {}),
+      ...(apiRefSource ? { refSource: apiRefSource } : {}),
       ...(op.calibrationProfile ? { calibrationProfile: op.calibrationProfile } : {}),
     };
   }
@@ -1250,6 +1316,7 @@ export function buildAssistantPayload(opts?: {
     devices: filterAssistantDevices(t.devices).map((d) => ({
       id: d.id,
       device: serializeDeviceKind(d),
+      ...(d.pluginId ? { pluginId: d.pluginId } : {}),
       enabled: d.enabled && !d.bypassed,
       preset: d.preset,
       params: d.params,
@@ -1261,6 +1328,7 @@ export function buildAssistantPayload(opts?: {
       id: d.id,
       trackId: t.id,
       device: serializeDeviceKind(d),
+      ...(d.pluginId ? { pluginId: d.pluginId } : {}),
       enabled: d.enabled && !d.bypassed,
       preset: d.preset,
       params: d.params,
@@ -1288,83 +1356,370 @@ export function buildAssistantPayload(opts?: {
   };
 }
 
-async function measureOfflineSnapshot(): Promise<{
-  master: { lufsI: number; truePeakDbtp: number };
-  tracks: Array<{
-    id: string;
-    name: string;
-    role: string;
-    lufsI: number;
-    peakDbfs: number;
-    rmsDbfs: number;
-    pan: number;
-    volumeDb: number;
-    muted: boolean;
-    solo: boolean;
-  }>;
-} | null> {
-  const state = useDawStore.getState();
-  const masterTrack = state.tracks.find((t) => t.id === 'master') ?? state.tracks[0];
-  const masterClip = masterTrack?.clips[0];
-  const masterBuf =
-    masterTrack && masterClip ? dawEngine.getClipAudioBuffer(masterTrack.id, masterClip.id) : undefined;
-  if (!masterBuf) return null;
+interface LocalScanTrackTelemetry {
+  id: string;
+  name: string;
+  role: string;
+  lufsI: number;
+  peakDbfs: number;
+  rmsDbfs: number;
+  pan: number;
+  volumeDb: number;
+  muted: boolean;
+  solo: boolean;
+  correlation?: number;
+  bands?: number[];
+}
 
-  const ch0 = masterBuf.getChannelData(0);
-  const ch1 = masterBuf.numberOfChannels > 1 ? masterBuf.getChannelData(1) : ch0;
-  const masterMeasured = await measureLoudness([ch0, ch1], masterBuf.sampleRate);
-  if (!Number.isFinite(masterMeasured.lufsIntegrated) || masterMeasured.lufsIntegrated <= -69) {
+interface LocalScanSnapshot {
+  master: {
+    lufsI: number;
+    truePeakDbtp?: number;
+    correlation?: number;
+    width?: number;
+    bands?: number[];
+  };
+  tracks: LocalScanTrackTelemetry[];
+}
+
+const LOCAL_ROLE_PRIORITY: Readonly<Record<string, number>> = {
+  vocals: 100,
+  drums: 85,
+  bass: 80,
+  keys: 60,
+  guitar: 60,
+  synth: 58,
+  other: 45,
+  fx: 40,
+};
+
+const LOCAL_ROLE_CRITICAL_BANDS: Readonly<Record<string, readonly number[]>> = {
+  vocals: [2, 3, 4, 5],
+  drums: [0, 1, 5, 6],
+  bass: [0, 1, 2],
+  keys: [2, 3, 4],
+  guitar: [2, 3, 4, 5],
+  synth: [2, 3, 4, 5],
+  fx: [4, 5, 6],
+  other: [2, 3, 4],
+};
+
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+function ltas31To8Bands(ltas31Db: readonly number[]): number[] {
+  return EQ8_BAND_SPECS.map((spec) => {
+    let power = 0;
+    let count = 0;
+    for (let i = 0; i < Math.min(ltas31Db.length, LTAS_31_CENTERS_HZ.length); i++) {
+      const hz = LTAS_31_CENTERS_HZ[i];
+      if (hz >= spec.rangeHz[0] && hz <= spec.rangeHz[1]) {
+        const db = clamp(ltas31Db[i], -96, 12);
+        power += Math.pow(10, db / 10);
+        count++;
+      }
+    }
+    const mean = count > 0 ? power / count : 1e-9;
+    return round1(clamp(10 * Math.log10(Math.max(mean, 1e-10)), -96, 12));
+  });
+}
+
+function analyzeLocalMixSnapshot(
+  snapshot: LocalScanSnapshot,
+  targetLufs: number,
+): {
+  summary: string;
+  stagedOps: StagedOp[];
+  loudnessMatch: {
+    targetLufs: number;
+    measuredLufs: number;
+    abCompensationDb: number;
+    deltaLufs: number;
+  };
+} {
+  const activeTracks = snapshot.tracks.filter((t) => !t.muted);
+  const soloTracks = activeTracks.filter((t) => t.solo);
+  const evaluatedTracks = soloTracks.length > 0 ? soloTracks : activeTracks;
+
+  const masterPeak =
+    typeof snapshot.master.truePeakDbtp === 'number' && Number.isFinite(snapshot.master.truePeakDbtp)
+      ? snapshot.master.truePeakDbtp
+      : round1(snapshot.master.lufsI + 6);
+  const lufsDeltaDb = round1(targetLufs - snapshot.master.lufsI);
+
+  const enriched = evaluatedTracks.map((track) => {
+    const validBands =
+      Array.isArray(track.bands) && track.bands.length === 8 && Math.max(...track.bands) > -85
+        ? track.bands
+        : null;
+    return {
+      track,
+      role: VALID_ROLES.has(track.role) ? track.role : 'other',
+      bands: validBands,
+    };
+  });
+
+  const masking: Array<{
+    primaryTrackId: string;
+    primaryName: string;
+    maskerTrackId: string;
+    maskerName: string;
+    bandIndex: number;
+    centerHz: number;
+    freqRangeHz: readonly [number, number];
+    overlapDb: number;
+    suggestedCutDb: number;
+    suggestedQ: number;
+  }> = [];
+
+  for (let i = 0; i < enriched.length; i++) {
+    for (let j = i + 1; j < enriched.length; j++) {
+      const a = enriched[i];
+      const b = enriched[j];
+      if (!a.bands || !b.bands) continue;
+      const prioA = LOCAL_ROLE_PRIORITY[a.role] ?? 45;
+      const prioB = LOCAL_ROLE_PRIORITY[b.role] ?? 45;
+      const primary = prioA >= prioB ? a : b;
+      const masker = primary === a ? b : a;
+      const criticalBands = LOCAL_ROLE_CRITICAL_BANDS[primary.role] ?? [2, 3, 4];
+
+      for (const bandIdx of criticalBands) {
+        const pDb = primary.bands![bandIdx];
+        const mDb = masker.bands![bandIdx];
+        if (pDb < -48 || mDb < -48) continue;
+        const marginDb = primary.role === 'vocals' ? 3.0 : 2.0;
+        const overlapDb = round1(mDb - (pDb - marginDb));
+        if (overlapDb < 0.8) continue;
+        const spec = EQ8_BAND_SPECS[bandIdx];
+        const suggestedCutDb = -round1(clamp(overlapDb * 0.65, 1.0, 5.5));
+        const suggestedQ = bandIdx <= 1 ? 1.4 : 2.2;
+        masking.push({
+          primaryTrackId: primary.track.id,
+          primaryName: primary.track.name,
+          maskerTrackId: masker.track.id,
+          maskerName: masker.track.name,
+          bandIndex: bandIdx,
+          centerHz: spec.freq,
+          freqRangeHz: spec.rangeHz,
+          overlapDb,
+          suggestedCutDb,
+          suggestedQ,
+        });
+      }
+    }
+  }
+
+  masking.sort((a, b) => b.overlapDb - a.overlapDb);
+  const topMasking = masking.slice(0, 8);
+  const stagedOps: StagedOp[] = [];
+
+  for (const item of enriched) {
+    const { track, role, bands } = item;
+    const targetHeadroomDb = role === 'drums' ? 3.5 : 4.5;
+    let recommendedTrimDb = 0;
+    let recommendedHpfHz: number | null = null;
+
+    if (track.peakDbfs > -targetHeadroomDb + 1.5) {
+      recommendedTrimDb = round1(-targetHeadroomDb - track.peakDbfs);
+    }
+
+    if (bands && role !== 'bass' && role !== 'drums') {
+      const subDb = bands[0];
+      const midRefDb = (bands[2] + bands[3] + bands[4]) / 3;
+      if (subDb > -38 && subDb > midRefDb - 14) {
+        recommendedHpfHz = role === 'vocals' ? 95 : 85;
+      }
+    }
+
+    if (recommendedTrimDb <= -1.0 || recommendedHpfHz !== null) {
+      const parts: string[] = [];
+      if (recommendedHpfHz !== null) parts.push(`HPF ${recommendedHpfHz} Hz`);
+      if (recommendedTrimDb <= -1.0) parts.push(`Trim ${recommendedTrimDb} dB`);
+      const tag = track.name.trim().toUpperCase().slice(0, 12);
+      stagedOps.push({
+        op: 'set_mixer',
+        trackId: track.id,
+        ...(recommendedTrimDb <= -1.0 ? { trimDb: recommendedTrimDb } : {}),
+        ...(recommendedHpfHz !== null ? { hpfHz: recommendedHpfHz } : {}),
+        label: `${tag} · CHANNEL STRIP`,
+        summary: parts.join(' · '),
+        staged: true,
+      });
+    }
+  }
+
+  for (const m of topMasking.slice(0, 3)) {
+    const maskerTag = m.maskerName.trim().toUpperCase().slice(0, 12);
+    const primaryTag = m.primaryName.trim().toUpperCase().slice(0, 12);
+    stagedOps.push({
+      op: 'set_device_param',
+      trackId: m.maskerTrackId,
+      device: 'eq',
+      bands: [
+        {
+          index: m.bandIndex,
+          id: EQ8_BAND_SPECS[m.bandIndex].id,
+          freqHz: m.centerHz,
+          gainDb: round1(m.suggestedCutDb * 0.5),
+          q: m.suggestedQ,
+          type: 'bell',
+          dynamicDb: round1(m.suggestedCutDb * 0.5),
+          sidechainTrackId: m.primaryTrackId,
+        },
+      ],
+      label: `${maskerTag} · DYNAMIC DUCK`,
+      summary: `Sidechain ${m.suggestedCutDb} dB @ ${m.centerHz >= 1000 ? `${round1(m.centerHz / 1000)} kHz` : `${m.centerHz} Hz`} keyed from ${primaryTag}`,
+      staged: true,
+    });
+  }
+
+  if (typeof snapshot.master.correlation === 'number' && snapshot.master.correlation < 0.15) {
+    const curWidth = typeof snapshot.master.width === 'number' ? snapshot.master.width : 1;
+    const nextWidth = round1(clamp(curWidth * 0.8, 0.5, 1.0));
+    stagedOps.push({
+      op: 'set_mixer',
+      trackId: 'master',
+      width: nextWidth,
+      label: 'MASTER · PHASE FOCUS',
+      summary: `Correlation ${snapshot.master.correlation.toFixed(2)} · Width ${Math.round(nextWidth * 100)}%`,
+      staged: true,
+    });
+  }
+
+  if (Math.abs(lufsDeltaDb) >= 1.0 || masterPeak > -0.8) {
+    const ceilingDbtp = targetLufs <= -20 ? -2.0 : targetLufs >= -10 ? -0.3 : -1.0;
+    stagedOps.push({
+      op: 'match_lufs',
+      targetLufs,
+      ceilingDbtp,
+      makeupGainDb: round1(clamp(lufsDeltaDb, -12, 12)),
+      autoLevelPreview: true,
+      label: 'MASTER · LUFS MATCH',
+      summary: `Target ${targetLufs.toFixed(1)} LUFS · Ceiling ${ceilingDbtp.toFixed(1)} dBTP · Offset ${lufsDeltaDb >= 0 ? '+' : ''}${lufsDeltaDb.toFixed(1)} dB`,
+      staged: true,
+    });
+  }
+
+  const tracksWithBands = enriched.filter((e) => e.bands !== null).length;
+  const summaryParts: string[] = [];
+  if (topMasking.length > 0) {
+    const top = topMasking[0];
+    summaryParts.push(
+      `Measured +${top.overlapDb} dB overlap at ${top.freqRangeHz[0]}–${top.freqRangeHz[1]} Hz between ${top.primaryName} & ${top.maskerName}`,
+    );
+  } else if (tracksWithBands >= 2) {
+    summaryParts.push(`Clean stem separation across ${tracksWithBands} measured tracks`);
+  } else if (evaluatedTracks.length > 0) {
+    summaryParts.push(`Measured loudness & headroom across ${evaluatedTracks.length} active tracks`);
+  } else {
+    summaryParts.push('Measured master loudness & stereo balance');
+  }
+  summaryParts.push(
+    `Master at ${round1(snapshot.master.lufsI)} LUFS / ${round1(masterPeak)} dBTP (target ${targetLufs.toFixed(1)} LUFS)`,
+  );
+
+  return {
+    summary: `${summaryParts.join('. ')}.`,
+    stagedOps,
+    loudnessMatch: {
+      targetLufs,
+      measuredLufs: round1(snapshot.master.lufsI),
+      abCompensationDb: round1(-lufsDeltaDb),
+      deltaLufs: 0.0,
+    },
+  };
+}
+
+async function measureOfflineSnapshot(): Promise<LocalScanSnapshot | null> {
+  const state = useDawStore.getState();
+  const totalDur = Math.max(1, state.duration || 30);
+  const startSec = clamp(state.selection?.start ?? 0, 0, Math.max(0, totalDur - 1));
+  const endSec = clamp(state.selection?.end ?? Math.min(totalDur, startSec + 12), startSec + 1, totalDur);
+  const audibleTrackIds = state.tracks
+    .filter((t) => t.mounted !== false && !(t.muted || t.mixer?.muted) && t.clips.length > 0)
+    .map((t) => t.id);
+
+  let masterLeft: Float32Array | null = null;
+  let masterRight: Float32Array | null = null;
+  let masterSr = 48000;
+
+  if (audibleTrackIds.length > 0) {
+    try {
+      const wavBlob = await dawEngine.render(audibleTrackIds, endSec, false, startSec);
+      const parsed = parseWav(await wavBlob.arrayBuffer(), { strict: false });
+      if (parsed && parsed.totalFrames > 0) {
+        masterSr = parsed.sampleRate;
+        masterLeft = new Float32Array(parsed.totalFrames);
+        masterRight = new Float32Array(parsed.totalFrames);
+        for (let i = 0; i < parsed.totalFrames; i++) {
+          masterLeft[i] = parsed.readSample(i, 0);
+          masterRight[i] = parsed.readSample(i, parsed.channels > 1 ? 1 : 0);
+        }
+      }
+    } catch (renderErr) {
+      console.warn('[assistant] Offline master render skipped for local scan, reading clip buffer:', renderErr);
+    }
+  }
+
+  if (!masterLeft || !masterRight) {
+    const masterTrack = state.tracks.find((t) => t.id === 'master') ?? state.tracks[0];
+    const masterClip = masterTrack?.clips[0];
+    const masterBuf =
+      masterTrack && masterClip ? dawEngine.getClipAudioBuffer(masterTrack.id, masterClip.id) : undefined;
+    if (!masterBuf || masterBuf.length === 0) return null;
+    masterSr = masterBuf.sampleRate || 48000;
+    masterLeft = masterBuf.getChannelData(0);
+    masterRight = masterBuf.numberOfChannels > 1 ? masterBuf.getChannelData(1) : masterLeft;
+  }
+
+  const masterMeasured = await measureLoudness([masterLeft, masterRight], masterSr);
+  const masterMetrics = analyzeReferenceMetrics(masterLeft, masterRight, masterSr, {
+    lufsI: Number.isFinite(masterMeasured.lufsIntegrated) ? masterMeasured.lufsIntegrated : undefined,
+    truePeakDbtp: Number.isFinite(masterMeasured.truePeakDbTp) ? masterMeasured.truePeakDbTp : undefined,
+  });
+  if (!Number.isFinite(masterMetrics.lufsI) || masterMetrics.lufsI <= -69) {
     return null;
   }
 
-  const trackSnapshots: Array<{
-    id: string;
-    name: string;
-    role: string;
-    lufsI: number;
-    peakDbfs: number;
-    rmsDbfs: number;
-    pan: number;
-    volumeDb: number;
-    muted: boolean;
-    solo: boolean;
-  }> = [];
+  const trackSnapshots: LocalScanTrackTelemetry[] = [];
 
   for (const t of state.tracks) {
     if (t.id === 'master' || t.mounted === false) continue;
     const clip = t.clips[0];
     const buf = clip ? dawEngine.getClipAudioBuffer(t.id, clip.id) : undefined;
-    if (!buf) continue;
+    if (!buf || buf.length === 0) continue;
     const l = buf.getChannelData(0);
     const r = buf.numberOfChannels > 1 ? buf.getChannelData(1) : l;
     const measured = await measureLoudness([l, r], buf.sampleRate);
-    if (!Number.isFinite(measured.lufsIntegrated) || measured.lufsIntegrated <= -69) continue;
-    let sumSq = 0;
-    const stride = Math.max(1, Math.floor(l.length / 48000));
-    let n = 0;
-    for (let i = 0; i < l.length; i += stride) {
-      sumSq += (l[i] * l[i] + r[i] * r[i]) * 0.5;
-      n += 1;
-    }
-    const rmsDb = Math.max(-70, Math.min(6, 20 * Math.log10(Math.max(1e-5, Math.sqrt(sumSq / Math.max(1, n))))));
+    const metrics = analyzeReferenceMetrics(l, r, buf.sampleRate, {
+      lufsI: Number.isFinite(measured.lufsIntegrated) ? measured.lufsIntegrated : undefined,
+      truePeakDbtp: Number.isFinite(measured.truePeakDbTp) ? measured.truePeakDbTp : undefined,
+    });
+    if (!Number.isFinite(metrics.lufsI) || metrics.lufsI <= -69) continue;
     trackSnapshots.push({
       id: t.id,
       name: t.name,
       role: toBackendRole(t),
-      lufsI: Math.max(-70, Math.min(0, Math.round(measured.lufsIntegrated * 10) / 10)),
-      peakDbfs: Math.max(-70, Math.min(12, Math.round(measured.truePeakDbTp * 10) / 10)),
-      rmsDbfs: Math.round(rmsDb * 10) / 10,
+      lufsI: clamp(round1(metrics.lufsI), -70, 0),
+      peakDbfs: clamp(round1(metrics.truePeakDbtp), -70, 12),
+      rmsDbfs: clamp(round1(metrics.rmsDb), -70, 6),
       pan: t.pan ?? 0,
       volumeDb: linearToDb(t.mixer?.volume ?? t.volume ?? 1),
       muted: Boolean(t.muted || t.mixer?.muted),
       solo: Boolean(t.solo || t.mixer?.solo),
+      correlation: metrics.correlation,
+      bands: ltas31To8Bands(metrics.ltas31Db),
     });
   }
 
   return {
     master: {
-      lufsI: Math.max(-70, Math.min(0, Math.round(masterMeasured.lufsIntegrated * 10) / 10)),
-      truePeakDbtp: Math.max(-70, Math.min(12, Math.round(masterMeasured.truePeakDbTp * 10) / 10)),
+      lufsI: clamp(round1(masterMetrics.lufsI), -70, 0),
+      truePeakDbtp: clamp(round1(masterMetrics.truePeakDbtp), -70, 12),
+      correlation: masterMetrics.correlation,
+      width: clamp(state.tracks.find((t) => t.id === 'master')?.bus?.width ?? 1, 0, 2),
+      bands: ltas31To8Bands(masterMetrics.ltas31Db),
     },
     tracks: trackSnapshots,
   };
@@ -1581,8 +1936,8 @@ export function buildAuditStateOverride(
     globalModRoutes: state.globalModRoutes,
     abCompareOriginal: false,
     metronomeEnabled: false,
-    dimSolo: state.dimSolo,
-    monoMaster: state.monoMaster,
+    dimSolo: computed.dimSolo,
+    monoMaster: computed.monoMaster,
     controlRoom: nextControlRoom,
   };
 }
@@ -1781,8 +2136,8 @@ export function computeNextStateForOps(
   vcaUpdates: VcaUpdate[];
   auxUpdates: AuxUpdate[];
   controlRoom: Partial<ControlRoomState> | null;
-  dimSolo: boolean | null;
-  monoMaster: boolean | null;
+  dimSolo: boolean;
+  monoMaster: boolean;
   hasWclapUpdates: boolean;
   materializedGroupIds: GroupBusId[];
 } {
@@ -1802,8 +2157,8 @@ export function computeNextStateForOps(
   let matchHasExplicitMakeup = false;
   let primaryBpm: number | null = null;
   let controlRoom: Partial<ControlRoomState> | null = null;
-  const dimSolo: boolean | null = null;
-  const monoMaster: boolean | null = null;
+  const dimSolo: boolean = Boolean(state.dimSolo);
+  let monoMaster: boolean = Boolean(state.monoMaster);
   let hasWclapUpdates = false;
 
   const markGroupIfMissing = (id: string) => {
@@ -1949,7 +2304,10 @@ export function computeNextStateForOps(
       if (typeof op.hpfHz === 'number') bus.hpfHz = clamp(op.hpfHz, 20, 500);
       if (typeof op.width === 'number') bus.width = clamp(op.width, 0, 2);
       if (typeof op.polarity === 'boolean') bus.polarity = op.polarity;
-      if (typeof op.mono === 'boolean') bus.mono = op.mono;
+      if (typeof op.mono === 'boolean') {
+        bus.mono = op.mono;
+        if (targetId === 'master') monoMaster = op.mono;
+      }
       if (typeof op.sendA === 'number') bus.sendA = clamp(op.sendA, 0, 1);
       if (typeof op.sendB === 'number') bus.sendB = clamp(op.sendB, 0, 1);
       if (op.sidechainSource !== undefined) bus.sidechainSource = op.sidechainSource;
@@ -1973,16 +2331,14 @@ export function computeNextStateForOps(
 
     if (op.op === 'set_wclap_device' && op.pluginId) {
       hasWclapUpdates = true;
+      const canonicalId = resolveWclapPluginId(op.pluginId);
       const list = targetId === 'master' ? ensureMasterChain().devices : getDevices(targetId);
-      let dev = list.find((d) => d.kind === 'wclap' && d.pluginId === op.pluginId);
+      let dev = list.find((d) => d.kind === 'wclap' && d.pluginId === canonicalId);
       if (!dev) {
-        const shortName = op.pluginId.includes('.')
-          ? op.pluginId.slice(op.pluginId.lastIndexOf('.') + 1)
-          : op.pluginId;
         dev = {
           ...createDefaultDevice('wclap'),
-          name: shortName.slice(0, 1).toUpperCase() + shortName.slice(1),
-          pluginId: op.pluginId,
+          name: resolveWclapDisplayName(canonicalId),
+          pluginId: canonicalId,
         };
         if (targetId === 'master') {
           trackDevices.set('master', insertBeforeMasterLimiter(list, dev));
@@ -2002,18 +2358,16 @@ export function computeNextStateForOps(
 
     if (op.op === 'set_wclap_param' && op.pluginId) {
       hasWclapUpdates = true;
+      const canonicalId = resolveWclapPluginId(op.pluginId);
       const list = targetId === 'master' ? ensureMasterChain().devices : getDevices(targetId);
       let dev =
         (op.deviceId ? list.find((d) => d.id === op.deviceId) : undefined) ??
-        list.find((d) => d.kind === 'wclap' && d.pluginId === op.pluginId);
+        list.find((d) => d.kind === 'wclap' && d.pluginId === canonicalId);
       if (!dev) {
-        const shortName = op.pluginId.includes('.')
-          ? op.pluginId.slice(op.pluginId.lastIndexOf('.') + 1)
-          : op.pluginId;
         dev = {
           ...createDefaultDevice('wclap'),
-          name: shortName.slice(0, 1).toUpperCase() + shortName.slice(1),
-          pluginId: op.pluginId,
+          name: resolveWclapDisplayName(canonicalId),
+          pluginId: canonicalId,
         };
         if (targetId === 'master') {
           trackDevices.set('master', insertBeforeMasterLimiter(list, dev));
@@ -2195,9 +2549,11 @@ export function computeNextStateForOps(
         if (op.refSource === 'delta') {
           nextMonitor.refDelta = true;
           nextMonitor.refActive = false;
-        } else if (op.refSource === 'ref') {
+        } else if (op.refSource === 'ref' || op.refSource === 'refA' || op.refSource === 'refB') {
           nextMonitor.refActive = true;
           nextMonitor.refDelta = false;
+          if (op.refSource === 'refA') nextMonitor.refLabel = 'Ref A';
+          else if (op.refSource === 'refB') nextMonitor.refLabel = 'Ref B';
         } else {
           nextMonitor.refActive = false;
           nextMonitor.refDelta = false;
@@ -2286,7 +2642,7 @@ export function computeNextStateForOps(
       const toNormValue = (rawVal: number): number => {
         if (resolvedDevice && resolvedParamKey) {
           const eff = isTrim ? baselineRaw + rawVal : rawVal;
-          return normalizeDeviceParam(resolvedDevice.kind, resolvedParamKey, eff);
+          return normalizeDeviceParam(resolvedDevice.kind, resolvedParamKey, eff, resolvedDevice.pluginId);
         }
         if (isSpatialParam) {
           const spKey = rawParam.slice('spatial:'.length);
@@ -2651,6 +3007,12 @@ export function applyStagedOpsToStore(
   if (computed.controlRoom) {
     store.setControlRoom(computed.controlRoom);
   }
+  if (computed.dimSolo !== store.dimSolo) {
+    store.setDimSolo(computed.dimSolo);
+  }
+  if (computed.monoMaster !== store.monoMaster) {
+    store.setMonoMaster(computed.monoMaster);
+  }
   if (computed.hasWclapUpdates) {
     const updated = useDawStore.getState();
     void wclapHost.hydrateTracks(updated.tracks, updated.auxReturns, updated.auxBuses);
@@ -2799,8 +3161,8 @@ function buildPhaseNullSnapshots(
       vcaGroups: nextVcaGroups,
       tempoMap: computed.tempoNodes.length > 0 ? computed.tempoNodes : state.tempoMap,
       meterMap: nextMeterMap,
-      dimSolo: state.dimSolo,
-      monoMaster: state.monoMaster,
+      dimSolo: computed.dimSolo,
+      monoMaster: computed.monoMaster,
     },
   };
 }
@@ -2813,6 +3175,7 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
   const tracks = useDawStore((s) => s.tracks);
   const matchTargetLufs = useDawStore((s) => s.matchTargetLufs);
   const setMatchTargetLufs = useDawStore((s) => s.setMatchTargetLufs);
+  const setControlRoom = useDawStore((s) => s.setControlRoom);
   const ceilDb = useDawStore((s) => {
     const raw = getMasterLimiterDevice(s.tracks)?.params?.ceilingDb;
     return typeof raw === 'number' && Number.isFinite(raw) ? raw : -1.0;
@@ -2836,6 +3199,12 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
   const [maskingHint, setMaskingHint] = useState<string>('Clear');
   const [deltaRendering, setDeltaRendering] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
+  const [refSlots, setRefSlots] = useState<{
+    refA: { clipId: number; name: string; gainDb: number; lufsNote: string } | null;
+    refB: { clipId: number; name: string; gainDb: number; lufsNote: string } | null;
+  }>({ refA: null, refB: null });
+  const [activeRefCompare, setActiveRefCompare] = useState<'mix' | 'refA' | 'refB' | 'delta'>('mix');
+  const pendingRefSlotRef = useRef<'refA' | 'refB'>('refA');
 
   const abortRef = useRef<AbortController | null>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
@@ -3393,38 +3762,29 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
 
     try {
       const payload = buildAssistantPayload({ branchId, priorTurns });
-      const snapshot = payload.meterSnapshot ?? (await measureOfflineSnapshot());
+      const snapshot: LocalScanSnapshot | null = payload.meterSnapshot ?? (await measureOfflineSnapshot());
       if (controller.signal.aborted) return;
       if (!snapshot) {
         setErrorText('Play the track briefly so live loudness and balance can be measured.');
         return;
       }
-      const report = (await mixClient.analyze(
-        {
-          songId: payload.songId,
-          targetLufs: payload.targetLufs,
-          master: snapshot.master,
-          tracks: snapshot.tracks,
-        },
-        controller.signal,
-      )) as Record<string, any>;
+      const report = analyzeLocalMixSnapshot(snapshot, payload.targetLufs);
 
       if (controller.signal.aborted) return;
 
-      const stagedOps = Array.isArray(report?.stagedOps) ? (report.stagedOps as StagedOp[]) : [];
-      const lm = report?.loudnessMatch ?? {};
+      const stagedOps = report.stagedOps;
+      const lm = report.loudnessMatch;
       const nextPlan: StagedPlan = {
         id: `scan_${Date.now().toString(36)}`,
         title: 'MIX DIAGNOSTIC',
         rationale:
-          typeof report?.summary === 'string' && report.summary.trim()
-            ? report.summary.trim()
-            : `Measured ${snapshot.master.lufsI.toFixed(1)} LUFS against ${payload.targetLufs.toFixed(1)} LUFS target.`,
+          report.summary.trim() ||
+          `Measured ${snapshot.master.lufsI.toFixed(1)} LUFS against ${payload.targetLufs.toFixed(1)} LUFS target.`,
         loudnessMatch: {
-          targetLufs: typeof lm.targetLufs === 'number' ? lm.targetLufs : payload.targetLufs,
-          measuredLufs: typeof lm.measuredLufs === 'number' ? lm.measuredLufs : snapshot.master.lufsI,
-          compensationDb: typeof lm.abCompensationDb === 'number' ? lm.abCompensationDb : 0,
-          deltaLufs: typeof lm.deltaLufs === 'number' ? lm.deltaLufs : 0,
+          targetLufs: lm.targetLufs,
+          measuredLufs: lm.measuredLufs,
+          compensationDb: lm.abCompensationDb,
+          deltaLufs: lm.deltaLufs,
         },
         operations: stagedOps,
       };
@@ -3601,7 +3961,7 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
     setAuditResult(null);
     setOpsPage(0);
     setUserPrompt(`Match reference: ${file.name}`);
-    setStatusStep('Analyzing reference tone, loudness & stereo width locally...');
+    setStatusStep('Analyzing reference tone, loudness & stereo width...');
 
     try {
       const refBuf = await decodeAudioBuffer(await file.arrayBuffer());
@@ -3651,6 +4011,11 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
 
       const refLeft = refBuf.getChannelData(0);
       const refRight = refBuf.numberOfChannels > 1 ? refBuf.getChannelData(1) : refLeft;
+      const targetSlot = pendingRefSlotRef.current;
+      const uploadedRef = dspHost.uploadClip(`assistant:${targetSlot}`, file.name, refBuf);
+      const refMeasured = await measureLoudness([refLeft, refRight], refBuf.sampleRate || sampleRate).catch(
+        () => null,
+      );
       const result = await runReferenceMatchOffThread({
         userLeft,
         userRight,
@@ -3660,6 +4025,27 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
       });
       if (controller.signal.aborted) return;
 
+      const refGainDb =
+        refMeasured && Number.isFinite(refMeasured.lufsIntegrated) && refMeasured.lufsIntegrated > -65
+          ? clamp(Number((result.afterMetrics.lufsI - refMeasured.lufsIntegrated).toFixed(1)), -24, 6)
+          : 0;
+      const slotInfo = {
+        clipId: uploadedRef.clipId,
+        name: file.name,
+        gainDb: refGainDb,
+        lufsNote: refMeasured ? `${refMeasured.lufsIntegrated.toFixed(1)} LUFS` : '',
+      };
+      setRefSlots((prev) => ({ ...prev, [targetSlot]: slotInfo }));
+      setActiveRefCompare('mix');
+      setControlRoom({
+        refClipId: slotInfo.clipId,
+        refGainDb: slotInfo.gainDb,
+        refActive: false,
+        refDelta: false,
+        refLabel: `${targetSlot === 'refA' ? 'Ref A' : 'Ref B'}: ${slotInfo.name}`,
+        refLufsNote: slotInfo.lufsNote,
+      });
+
       const staged = matchResultToStagedPlan(result, file.name);
       const allIdx = new Set(staged.operations.map((_, i) => i));
       setPlan(staged);
@@ -3668,7 +4054,7 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
       if (staged.operations.length > 0) {
         applyPreviewAudio(staged, allIdx, false);
       }
-      toast.success('Reference match staged locally ($0)');
+      toast.success(`Reference ${targetSlot === 'refA' ? 'A' : 'B'} ready to compare`);
     } catch (err) {
       if (!controller.signal.aborted) {
         setErrorText(sanitizeUiError(err, 'Reference match failed'));
@@ -3861,6 +4247,51 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
   const selectedCount = plan
     ? plan.operations.reduce((cnt, _, idx) => cnt + (selectedOpIndices.has(idx) ? 1 : 0), 0)
     : 0;
+  const handleSelectRefCompare = (mode: 'mix' | 'refA' | 'refB' | 'delta') => {
+    if (mode === 'refA' && !refSlots.refA) {
+      pendingRefSlotRef.current = 'refA';
+      refFileInputRef.current?.click();
+      return;
+    }
+    if (mode === 'refB' && !refSlots.refB) {
+      pendingRefSlotRef.current = 'refB';
+      refFileInputRef.current?.click();
+      return;
+    }
+    setActiveRefCompare(mode);
+    if (mode === 'mix') {
+      setControlRoom({ refActive: false, refDelta: false });
+    } else if (mode === 'refA' && refSlots.refA) {
+      setControlRoom({
+        refClipId: refSlots.refA.clipId,
+        refGainDb: refSlots.refA.gainDb,
+        refActive: true,
+        refDelta: false,
+        refLabel: `Ref A: ${refSlots.refA.name}`,
+        refLufsNote: refSlots.refA.lufsNote,
+      });
+    } else if (mode === 'refB' && refSlots.refB) {
+      setControlRoom({
+        refClipId: refSlots.refB.clipId,
+        refGainDb: refSlots.refB.gainDb,
+        refActive: true,
+        refDelta: false,
+        refLabel: `Ref B: ${refSlots.refB.name}`,
+        refLufsNote: refSlots.refB.lufsNote,
+      });
+    } else if (mode === 'delta') {
+      const slot = refSlots.refB && activeRefCompare === 'refB' ? refSlots.refB : (refSlots.refA ?? refSlots.refB);
+      if (slot) {
+        setControlRoom({
+          refClipId: slot.clipId,
+          refGainDb: slot.gainDb,
+          refActive: false,
+          refDelta: true,
+        });
+      }
+    }
+  };
+
   const totalOpPages = plan ? Math.max(1, Math.ceil(plan.operations.length / opsPerPage)) : 1;
   const safeOpPage = Math.max(0, Math.min(totalOpPages - 1, opsPage));
   const visibleOps = plan
@@ -4092,6 +4523,43 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
               </div>
             )}
 
+            {(refSlots.refA || refSlots.refB) && (
+              <div className="asst-audit-row" role="group" aria-label="Reference A/B comparison">
+                <button
+                  type="button"
+                  className={`asst-delta-toggle ${activeRefCompare === 'mix' ? 'active' : ''}`}
+                  aria-pressed={activeRefCompare === 'mix'}
+                  onClick={() => handleSelectRefCompare('mix')}
+                >
+                  MIX
+                </button>
+                <button
+                  type="button"
+                  className={`asst-delta-toggle ${activeRefCompare === 'refA' ? 'active' : ''}`}
+                  aria-pressed={activeRefCompare === 'refA'}
+                  onClick={() => handleSelectRefCompare('refA')}
+                >
+                  {refSlots.refA ? 'REF A' : '+ REF A'}
+                </button>
+                <button
+                  type="button"
+                  className={`asst-delta-toggle ${activeRefCompare === 'refB' ? 'active' : ''}`}
+                  aria-pressed={activeRefCompare === 'refB'}
+                  onClick={() => handleSelectRefCompare('refB')}
+                >
+                  {refSlots.refB ? 'REF B' : '+ REF B'}
+                </button>
+                <button
+                  type="button"
+                  className={`asst-delta-toggle ${activeRefCompare === 'delta' ? 'active' : ''}`}
+                  aria-pressed={activeRefCompare === 'delta'}
+                  onClick={() => handleSelectRefCompare('delta')}
+                >
+                  Δ REF
+                </button>
+              </div>
+            )}
+
             {/* Discard / Apply Bar */}
             <div className="ab-card-bar">
               <Tooltip title="Discard staged plan" description="Revert preview and close staged edits">
@@ -4149,16 +4617,19 @@ export const Assistant: React.FC<AssistantProps> = ({ branchId, onStatusChange, 
                 </button>
               </Tooltip>
               <Tooltip
-                title="Match Reference ($0 local)"
-                description="Match tonal balance, dynamics, and stereo width to a local reference audio file"
+                title="Match Reference"
+                description="Match tonal balance, dynamics, and stereo width to a reference audio file"
               >
                 <button
                   type="button"
                   className="asst-scan-btn"
-                  onClick={() => refFileInputRef.current?.click()}
+                  onClick={() => {
+                    pendingRefSlotRef.current = refSlots.refA && !refSlots.refB ? 'refB' : 'refA';
+                    refFileInputRef.current?.click();
+                  }}
                 >
                   <AudioLines size={13} />
-                  <span>MATCH REF</span>
+                  <span>{refSlots.refA && !refSlots.refB ? 'REF B' : 'MATCH REF'}</span>
                 </button>
               </Tooltip>
               <Tooltip

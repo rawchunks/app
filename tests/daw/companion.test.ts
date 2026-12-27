@@ -262,8 +262,8 @@ describe('DAW Companion Client Integration (assistant.tsx)', () => {
     });
     expect(computed.controlRoom?.refGainDb).toBeUndefined();
     expect(computed.controlRoom?.calBands).toHaveLength(6);
-    expect(computed.dimSolo).toBeNull();
-    expect(computed.monoMaster).toBeNull();
+    expect(computed.dimSolo).toBe(false);
+    expect(computed.monoMaster).toBe(false);
 
     // Automation trim preserves -9 dB baseline (-9 dB -> -7 dB -> -9 dB), expands rampSec=1.5 into hold anchor at 42.5s, and maps curve modes
     const voxVolLane = computed.automationLanes.find((l) => l.trackId === 'vox' && l.param === 'volumeDb');
