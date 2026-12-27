@@ -3,7 +3,6 @@ import { CircleAlert, Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Tooltip } from '@/components/ui/tooltip';
 import { NetworkGlyph, NetworkSelector } from '@/components/auth/network';
 import { Report } from './check';
@@ -114,7 +113,6 @@ export const PublishModal: React.FC<PublishModalProps> = ({
     song?.creator,
   );
   const [reportOpen, setReportOpen] = useState(false);
-  const [matchAcknowledged, setMatchAcknowledged] = useState(false);
   const [confirmUnchecked, setConfirmUnchecked] = useState(false);
   const [pendingMint, setPendingMint] = useState<Mint | null>(() =>
     song && isOpen ? readPendingMint(song.id) : null,
@@ -132,7 +130,6 @@ export const PublishModal: React.FC<PublishModalProps> = ({
 
   useEffect(() => {
     setReportOpen(false);
-    setMatchAcknowledged(false);
     setConfirmUnchecked(false);
     setFieldErrors({});
     if (!song || !isOpen) {
@@ -161,7 +158,6 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   }, [song?.id, isOpen, pending]);
 
   useEffect(() => {
-    setMatchAcknowledged(false);
     if (check?.status === 'ready' || isChecking) {
       setConfirmUnchecked(false);
     }
@@ -182,10 +178,10 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   const isAlreadyMinted = Boolean(song.chain_song_id);
   const pricingLocked = pending || Boolean(pendingMint) || isCrossMode || isAlreadyMinted;
   const isUnchecked = Boolean(isEnabled && !isChecking && (!check || check.status === 'error'));
-  const requiresMatchAck = Boolean(
+  const isMatchHeld = Boolean(
     isEnabled && check?.status === 'ready' && check.risk === 'match',
   );
-  const confirmDisabled = pending || isChecking || (requiresMatchAck && !matchAcknowledged);
+  const confirmDisabled = pending || isChecking || isMatchHeld;
   const displayAddress = formattedAddress || formatAddress(activeAddress, '—');
   const firstError = fieldErrors.stream || (!isRemix ? fieldErrors.license || fieldErrors.licenses : undefined);
 
@@ -487,19 +483,46 @@ export const PublishModal: React.FC<PublishModalProps> = ({
             </div>
           )}
 
-          {requiresMatchAck && (
-            <label className="alert-error publish-match-ack">
-              <Checkbox
-                checked={matchAcknowledged}
-                onCheckedChange={(checked) => setMatchAcknowledged(Boolean(checked))}
-                disabled={pending}
-              />
-              <span>
-                High similarity match detected
-                {check?.score != null ? ` (${Math.round(check.score)}%)` : ''}. I confirm I hold
-                rights to publish.
-              </span>
-            </label>
+          {isMatchHeld && (
+            <div className="alert-error publish-match-hold" role="alert">
+              <div className="publish-match-hold-head">
+                <ShieldAlert size={14} aria-hidden="true" />
+                <span>
+                  Publication held — high audio similarity detected
+                  {check?.score != null ? ` (${Math.round(check.score)}%)` : ''}.
+                </span>
+              </div>
+              <p className="publish-match-hold-desc">
+                Inspect the flagged timestamps, rework the overlapping section, and re-scan before
+                publishing. Automated reference scans are not legal advice.
+              </p>
+              <div className="publish-match-hold-actions">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setReportOpen(true)}
+                  disabled={pending}
+                >
+                  INSPECT REPORT
+                </Button>
+                {onEditSection && check?.matches?.[0] && (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="xs"
+                    onClick={() => {
+                      const top = check.matches[0];
+                      onClose();
+                      onEditSection(song, { start: top.start, end: top.end });
+                    }}
+                    disabled={pending}
+                  >
+                    REWORK IN EDITOR
+                  </Button>
+                )}
+              </div>
+            </div>
           )}
 
           <div className="modal-footer-row publish-actions">

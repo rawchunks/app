@@ -108,8 +108,8 @@ function computeVerdict(
   if (matches.length === 0) {
     return {
       level: 'low',
-      label: 'LOW CLAIM RISK',
-      summary: 'No matching commercial recordings or cover melodies detected.',
+      label: 'NO CATALOG MATCH FOUND',
+      summary: 'No matching reference recordings or melodies were detected in this scan.',
     };
   }
   const top = matches[0];
@@ -123,21 +123,21 @@ function computeVerdict(
   if (top.kind === 'audio' || (score !== null && score >= highThreshold)) {
     return {
       level: 'critical',
-      label: 'VERY HIGH CLAIM RISK',
-      summary: `Direct commercial match (${score != null ? `${Math.round(score)}%` : 'exact'} across ${span}s${ownerNote}). Likely to be claimed or blocked on streaming platforms — rework ${formatRange(top.start, top.end)}.`,
+      label: 'HIGH AUDIO OVERLAP',
+      summary: `Close reference match (${score != null ? `${Math.round(score)}%` : 'exact'} across ${span}s${ownerNote}). Rework ${formatRange(top.start, top.end)} and re-scan before release.`,
     };
   }
   if (top.kind === 'derivative' || (score !== null && score >= cautionThreshold)) {
     return {
       level: 'high',
-      label: 'HIGH CLAIM RISK',
-      summary: `Strong ${top.kind === 'derivative' ? 'pitch/tempo' : 'melodic'} overlap (${score != null ? `${Math.round(score)}%` : 'cover'} across ${span}s${ownerNote}). Rework ${formatRange(top.start, top.end)} and re-scan.`,
+      label: 'STRONG SIMILARITY MATCH',
+      summary: `Significant ${top.kind === 'derivative' ? 'pitch/tempo' : 'melodic'} overlap (${score != null ? `${Math.round(score)}%` : 'cover'} across ${span}s${ownerNote}). Review ${formatRange(top.start, top.end)} and re-scan after editing.`,
     };
   }
   return {
     level: 'moderate',
-    label: 'LOW–MODERATE RISK',
-    summary: `Partial melodic similarity (${score != null ? `${Math.round(score)}%` : 'cover'} across ${span}s${ownerNote}). Low risk of automated master takedown; editing ${formatRange(top.start, top.end)} removes the overlap.`,
+    label: 'PARTIAL SIMILARITY MATCH',
+    summary: `Partial melodic similarity (${score != null ? `${Math.round(score)}%` : 'cover'} across ${span}s${ownerNote}). Review ${formatRange(top.start, top.end)} to decide whether to rework.`,
   };
 }
 
@@ -1045,7 +1045,8 @@ export const Report: React.FC<Props> = ({
         )}
 
         <div className="check-footer">
-          Reference check only, not legal advice.
+          Automated audio reference scan only — not legal advice, rights clearance, or a guarantee
+          against third-party claims.
         </div>
       </div>
     </Modal>
