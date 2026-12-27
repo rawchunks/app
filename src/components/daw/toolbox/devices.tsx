@@ -3001,8 +3001,41 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
     const mix = numParam(p, 'mix', 1);
     const xoLowHz = numParam(p, 'xoLowHz', 250);
     const xoHighHz = numParam(p, 'xoHighHz', 3500);
+    const upRatio = numParam(p, 'upRatio', 4);
+    const upThreshDb = numParam(p, 'upThreshDb', -36);
+    const hyperDepth = numParam(p, 'hyperDepth', 0.5);
+    const stereoLink = numParam(p, 'stereoLink', 1);
+    const msMode = boolParam(p, 'msMode', false);
+    const mbBands = Math.max(3, Math.min(6, Math.round(numParam(p, 'mbBands', 3))));
     const bus = track.bus ?? DEFAULT_BUS;
     const keyCandidates = tracks.filter((t) => t.id !== track.id && t.id !== 'master');
+
+    const compControls: React.ReactNode[] = [
+      <ParamSlider key="threshold" {...midiProps} paramKey="threshold" label="THRESH" value={threshold} min={-48} max={0} step={0.5} defaultValue={-18} color="var(--primary)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ threshold: v })} />,
+      <ParamSlider key="ratio" {...midiProps} paramKey="ratio" label="RATIO" value={ratio} min={1} max={20} step={0.5} defaultValue={3.5} color="var(--mint)" format={(v) => `${v.toFixed(1)}:1`} onChange={(v) => onUpdateParams({ ratio: v })} />,
+      <ParamSlider key="knee" {...midiProps} paramKey="knee" label="KNEE" value={knee} min={0} max={24} step={0.5} defaultValue={6} color="var(--violet)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ knee: v })} />,
+      <ParamSlider key="attackMs" {...midiProps} paramKey="attackMs" label="ATTACK" value={attackMs} min={0.5} max={100} step={0.5} defaultValue={10} color="var(--amber)" format={(v) => `${v.toFixed(1)}ms`} onChange={(v) => onUpdateParams({ attackMs: v })} />,
+      <ParamSlider key="releaseMs" {...midiProps} paramKey="releaseMs" label="RELEASE" value={releaseMs} min={10} max={1000} step={10} defaultValue={120} color="var(--amber)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ releaseMs: v })} />,
+      <ParamSlider key="makeupDb" {...midiProps} paramKey="makeupDb" label="MAKEUP" value={makeupDb} min={-6} max={18} step={0.5} defaultValue={0} color="var(--accent)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ makeupDb: v })} />,
+      ...(mode === 'hyper'
+        ? [
+            <ParamSlider key="hyperDepth" {...midiProps} paramKey="hyperDepth" label="HYPER AMT" value={hyperDepth} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ hyperDepth: v })} />,
+            <ParamSlider key="upRatio" {...midiProps} paramKey="upRatio" label="UP RATIO" value={upRatio} min={1} max={20} step={0.5} defaultValue={4} color="var(--primary)" format={(v) => `${v.toFixed(1)}:1`} onChange={(v) => onUpdateParams({ upRatio: v })} />,
+            <ParamSlider key="upThreshDb" {...midiProps} paramKey="upThreshDb" label="UP THRESH" value={upThreshDb} min={-60} max={0} step={0.5} defaultValue={-36} color="var(--mint)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ upThreshDb: v })} />,
+          ]
+        : []),
+      <ParamSlider key="mix" {...midiProps} paramKey="mix" label="MIX" value={mix} min={0} max={1} step={0.02} defaultValue={1} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ mix: v })} />,
+      <ParamSlider key="stereoLink" {...midiProps} paramKey="stereoLink" label="ST LINK" value={stereoLink} min={0} max={1} step={0.02} defaultValue={1} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ stereoLink: v })} />,
+      <ParamSlider key="scHpfHz" {...midiProps} paramKey="scHpfHz" label="SC HPF" value={scHpfHz} min={20} max={500} logScale defaultValue={80} color="var(--primary)" format={(v) => `${Math.round(v)}Hz`} onChange={(v) => onUpdateParams({ scHpfHz: v })} />,
+      <ParamSlider key="lookaheadMs" {...midiProps} paramKey="lookaheadMs" label="LOOKAHEAD" value={lookaheadMs} min={0} max={20} step={0.5} defaultValue={0} color="var(--amber)" format={(v) => `${v.toFixed(1)}ms`} onChange={(v) => onUpdateParams({ lookaheadMs: v })} />,
+      ...(mode === 'multiband' || mode === 'hyper'
+        ? [
+            <ParamSlider key="xoLowHz" {...midiProps} paramKey="xoLowHz" label="XO LOW" value={xoLowHz} min={60} max={800} logScale defaultValue={250} color="var(--accent)" format={formatFreqHz} onChange={(v) => onUpdateParams({ xoLowHz: v })} />,
+            <ParamSlider key="xoHighHz" {...midiProps} paramKey="xoHighHz" label="XO HIGH" value={xoHighHz} min={1200} max={10000} logScale defaultValue={3500} color="var(--secondary)" format={formatFreqHz} onChange={(v) => onUpdateParams({ xoHighHz: v })} />,
+          ]
+        : []),
+    ];
+    const compBank = sliceBank(compControls, 6, 4);
 
     return (
       <div data-guide="fx.module.compressor" className="wb-dev-body wb-dev-comp active-module">
@@ -3010,11 +3043,12 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
           <div className="wb-pill-strip">
             {([
               { id: 'vca', label: 'VCA', desc: 'Clean, punchy precision dynamics control' },
-              { id: 'fet', label: 'FET', desc: 'Fast, aggressive transient grab and character' },
-              { id: 'opto', label: 'OPTO', desc: 'Smooth, musical program-dependent leveling' },
+              { id: 'fet', label: 'FET', desc: 'Fast feedback transient grab and character' },
+              { id: 'opto', label: 'OPTO', desc: 'Smooth nonlinear optical leveling' },
               { id: 'bus', label: 'BUS', desc: 'Glue compression for mix cohesion' },
-              { id: 'multiband', label: '3-BAND', desc: 'Phase-aligned 3-band crossover dynamics (250 Hz / 3.5 kHz)' },
+              { id: 'multiband', label: 'M-BAND', desc: 'Phase-aligned 3 to 6-band crossover dynamics' },
               { id: 'serial', label: 'SERIAL', desc: 'Two-stage Opto leveling into fast FET peak catch' },
+              { id: 'hyper', label: 'HYPER', desc: 'Upward and downward multi-band compression for rave punch' },
             ] as const).map((m) => (
               <Tooltip key={m.id} title={`${m.label} Mode`} description={m.desc}>
                 <button
@@ -3026,59 +3060,142 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                 </button>
               </Tooltip>
             ))}
-            {mode === 'multiband' && (
-              <span className="wb-muted-tag">
-                XO {formatFreqHz(xoLowHz)} / {formatFreqHz(xoHighHz)}
-              </span>
-            )}
-          </div>
-          <Tooltip
-            title="Sidechain Key Input"
-            description="Duck this track using another track's signal or internal detection"
-          >
-            <label className="wb-inline-select-lbl">
-              <span>SC KEY</span>
+            {(mode === 'multiband' || mode === 'hyper') && (
               <select
                 className="wb-mini-select"
-                value={bus.sidechainSource ?? ''}
-                onChange={(e) => {
-                  const src = e.target.value || null;
-                  updateTrackBus(track.id, { sidechainSource: src });
-                  onUpdateParams({ useSidechain: Boolean(src) });
-                }}
+                aria-label="Multiband count"
+                value={mbBands}
+                onChange={(e) => onUpdateParams({ mbBands: Number(e.target.value) })}
               >
-                <option value="">INT</option>
-                {keyCandidates.map((kt) => (
-                  <option key={kt.id} value={kt.id}>
-                    {formatTrackBadgeCode(kt)} · {kt.name}
+                {[3, 4, 5, 6].map((cnt) => (
+                  <option key={cnt} value={cnt}>
+                    {cnt} BANDS
                   </option>
                 ))}
               </select>
-            </label>
-          </Tooltip>
+            )}
+          </div>
+          <div className="wb-pill-strip">
+            <button
+              type="button"
+              className={`wb-btn-xs ${msMode ? 'is-cyan' : ''}`}
+              aria-pressed={msMode}
+              onClick={() => onUpdateParams({ msMode: !msMode })}
+            >
+              {msMode ? 'M/S' : 'L/R'}
+            </button>
+            <Tooltip
+              title="Sidechain Key Input"
+              description="Duck this track using another track's signal or internal detection"
+            >
+              <label className="wb-inline-select-lbl">
+                <span>SC KEY</span>
+                <select
+                  className="wb-mini-select"
+                  value={bus.sidechainSource ?? ''}
+                  onChange={(e) => {
+                    const src = e.target.value || null;
+                    updateTrackBus(track.id, { sidechainSource: src });
+                    onUpdateParams({ useSidechain: Boolean(src) });
+                  }}
+                >
+                  <option value="">INT</option>
+                  {keyCandidates.map((kt) => (
+                    <option key={kt.id} value={kt.id}>
+                      {formatTrackBadgeCode(kt)} · {kt.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </Tooltip>
+            {renderStockBankPager(compBank.safePage, compBank.total)}
+          </div>
         </div>
 
         <div className="wb-dev-split-scope">
           <div className="wb-comp-curve-box">
             <CompTransferCanvas threshold={threshold} ratio={ratio} knee={knee} trackId={track.id} />
           </div>
-          <div className="wb-param-grid-3">
-            <ParamSlider {...midiProps} paramKey="threshold" label="THRESH" value={threshold} min={-48} max={0} step={0.5} defaultValue={-18} color="var(--primary)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ threshold: v })} />
-            <ParamSlider {...midiProps} paramKey="ratio" label="RATIO" value={ratio} min={1} max={20} step={0.5} defaultValue={3.5} color="var(--mint)" format={(v) => `${v.toFixed(1)}:1`} onChange={(v) => onUpdateParams({ ratio: v })} />
-            <ParamSlider {...midiProps} paramKey="knee" label="KNEE" value={knee} min={0} max={24} step={0.5} defaultValue={6} color="var(--violet)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ knee: v })} />
-            <ParamSlider {...midiProps} paramKey="attackMs" label="ATTACK" value={attackMs} min={0.5} max={100} step={0.5} defaultValue={10} color="var(--amber)" format={(v) => `${v.toFixed(1)}ms`} onChange={(v) => onUpdateParams({ attackMs: v })} />
-            <ParamSlider {...midiProps} paramKey="releaseMs" label="RELEASE" value={releaseMs} min={10} max={1000} step={10} defaultValue={120} color="var(--amber)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ releaseMs: v })} />
-            <ParamSlider {...midiProps} paramKey="makeupDb" label="MAKEUP" value={makeupDb} min={-6} max={18} step={0.5} defaultValue={0} color="var(--accent)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ makeupDb: v })} />
-            <ParamSlider {...midiProps} paramKey="scHpfHz" label="SC HPF" value={scHpfHz} min={20} max={500} logScale defaultValue={80} color="var(--primary)" format={(v) => `${Math.round(v)}Hz`} onChange={(v) => onUpdateParams({ scHpfHz: v })} />
-            <ParamSlider {...midiProps} paramKey="lookaheadMs" label="LOOKAHEAD" value={lookaheadMs} min={0} max={20} step={0.5} defaultValue={0} color="var(--amber)" format={(v) => `${v.toFixed(1)}ms`} onChange={(v) => onUpdateParams({ lookaheadMs: v })} />
-            <ParamSlider {...midiProps} paramKey="mix" label="MIX" value={mix} min={0} max={1} step={0.02} defaultValue={1} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ mix: v })} />
-            {mode === 'multiband' && (
-              <>
-                <ParamSlider {...midiProps} paramKey="xoLowHz" label="XO LOW" value={xoLowHz} min={40} max={800} logScale defaultValue={250} color="var(--accent)" format={formatFreqHz} onChange={(v) => onUpdateParams({ xoLowHz: v })} />
-                <ParamSlider {...midiProps} paramKey="xoHighHz" label="XO HIGH" value={xoHighHz} min={1200} max={12000} logScale defaultValue={3500} color="var(--secondary)" format={formatFreqHz} onChange={(v) => onUpdateParams({ xoHighHz: v })} />
-              </>
-            )}
+          <div className="wb-param-grid-3">{compBank.visible}</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (device.kind === 'clipper') {
+    const ceiling = numParam(p, 'ceiling', -0.3);
+    const drive = numParam(p, 'drive', 0);
+    const knee = numParam(p, 'knee', 0.15);
+    const mode = strParam(p, 'mode', 'knee').toLowerCase();
+    const bias = numParam(p, 'bias', 0);
+    const wet = numParam(p, 'wet', 1);
+    const output = numParam(p, 'output', 0);
+    const delta = boolParam(p, 'delta', false);
+    const osMode = strParam(p, 'osMode', 'auto').toLowerCase();
+
+    const clipControls: React.ReactNode[] = [
+      <ParamSlider key="ceiling" {...midiProps} paramKey="ceiling" label="CEILING" value={ceiling} min={-18} max={0} step={0.1} defaultValue={-0.3} color="var(--amber)" format={(v) => `${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ ceiling: v })} />,
+      <ParamSlider key="drive" {...midiProps} paramKey="drive" label="DRIVE" value={drive} min={-12} max={24} step={0.2} defaultValue={0} color="var(--secondary)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ drive: v })} />,
+      <ParamSlider key="knee" {...midiProps} paramKey="knee" label="KNEE" value={knee} min={0} max={1} step={0.02} defaultValue={0.15} color="var(--orange)" format={(v) => (v <= 0.01 ? 'HARD' : `${Math.round(v * 100)}%`)} onChange={(v) => onUpdateParams({ knee: v })} />,
+      <ParamSlider key="bias" {...midiProps} paramKey="bias" label="BIAS" value={bias} min={-1} max={1} step={0.02} defaultValue={0} color="var(--violet)" format={(v) => v.toFixed(2)} onChange={(v) => onUpdateParams({ bias: v })} />,
+      <ParamSlider key="output" {...midiProps} paramKey="output" label="OUTPUT" value={output} min={-18} max={12} step={0.2} defaultValue={0} color="var(--primary)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ output: v })} />,
+      <ParamSlider key="wet" {...midiProps} paramKey="wet" label="MIX" value={wet} min={0} max={1} step={0.02} defaultValue={1} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />,
+    ];
+    const clipBank = sliceBank(clipControls, 6, 4);
+
+    return (
+      <div data-guide="fx.module.distortion" className="wb-dev-body active-module">
+        <div className="wb-dev-subbar">
+          <div className="wb-pill-strip">
+            {([
+              { id: 'knee', label: 'KNEE', desc: 'Variable hard to soft knee peak clipping' },
+              { id: 'quintic', label: 'QUINTIC', desc: 'Smooth 5th-order polynomial soft clipping' },
+              { id: 'tanh', label: 'TANH', desc: 'Warm analog saturation clipping' },
+              { id: 'cubic', label: 'CUBIC', desc: 'Punchy 3rd-order harmonic clipping' },
+              { id: 'fold', label: 'FOLD', desc: 'Harmonic peak wavefolding' },
+            ] as const).map((m) => (
+              <Tooltip key={m.id} title={`${m.label} Curve`} description={m.desc}>
+                <button
+                  type="button"
+                  className={`wb-preset-pill ${mode === m.id ? 'active' : ''}`}
+                  aria-pressed={mode === m.id}
+                  onClick={() => onUpdateParams({ mode: m.id })}
+                >
+                  {m.label}
+                </button>
+              </Tooltip>
+            ))}
           </div>
+          <div className="wb-pill-strip">
+            <select
+              className="wb-mini-select"
+              aria-label="Clipper oversampling"
+              value={osMode}
+              onChange={(e) => onUpdateParams({ osMode: e.target.value })}
+            >
+              <option value="auto">OS: AUTO</option>
+              <option value="1x">OS: 1×</option>
+              <option value="4x">OS: 4×</option>
+              <option value="8x">OS: 8×</option>
+            </select>
+            <Tooltip title="Delta Audition (Δ)" description="Listen only to the clipped peak residual">
+              <button
+                type="button"
+                className={`wb-btn-xs ${delta ? 'is-amber' : ''}`}
+                aria-pressed={delta}
+                onClick={() => onUpdateParams({ delta: !delta })}
+              >
+                Δ {delta ? 'ON' : 'OFF'}
+              </button>
+            </Tooltip>
+            {renderStockBankPager(clipBank.safePage, clipBank.total)}
+          </div>
+        </div>
+        <div className="wb-dev-split-scope">
+          <div className="wb-comp-curve-box">
+            <ClipperCurveCanvas ceiling={ceiling} drive={drive} knee={knee} mode={mode} bias={bias} />
+          </div>
+          <div className="wb-param-grid-3">{clipBank.visible}</div>
         </div>
       </div>
     );
@@ -3098,16 +3215,59 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
     const clipKnee = numParam(p, 'clipKnee', 0);
     const liftDb = numParam(p, 'liftDb', 0);
     const deltaListen = boolParam(p, 'deltaListen', false);
+    const style = strParam(p, 'style', 'transparent').toLowerCase();
+    const transientLink = numParam(p, 'transientLink', 1);
+    const releaseLink = numParam(p, 'releaseLink', 1);
+    const unityBypass = boolParam(p, 'unityBypass', false);
     const ditherBits = Math.round(numParam(p, 'ditherBits', 0));
     const rawShape = strParam(p, 'ditherShape', 'tpdf').toLowerCase();
     const ditherShape: 'none' | 'tpdf' | 'shaped' =
       rawShape === 'none' || rawShape === 'shaped' ? rawShape : 'tpdf';
 
+    const limControls: React.ReactNode[] = [
+      <ParamSlider key="ceilingDb" {...midiProps} paramKey="ceilingDb" label="CEILING" value={ceilingDb} min={-6} max={0} step={0.1} defaultValue={-1} color="var(--amber)" format={(v) => `${v.toFixed(1)}dBTP`} onChange={(v) => onUpdateParams({ ceilingDb: v })} />,
+      <ParamSlider key="driveDb" {...midiProps} paramKey="driveDb" label="DRIVE" value={driveDb} min={-6} max={18} step={0.2} defaultValue={0} color="var(--accent)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ driveDb: v })} />,
+      <ParamSlider key="clipKnee" {...midiProps} paramKey="clipKnee" label="SOFTNESS" value={clipKnee} min={0} max={1} step={0.02} defaultValue={0} color="var(--orange)" format={(v) => (v <= 0.01 ? (clipEnable ? 'HARD' : 'OFF') : `${Math.round(v * 100)}%`)} onChange={(v) => onUpdateParams({ clipKnee: v })} />,
+      <ParamSlider key="liftDb" {...midiProps} paramKey="liftDb" label="UPWARD LIFT" value={liftDb} min={0} max={12} step={0.2} defaultValue={0} color="var(--mint)" format={(v) => `+${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ liftDb: v })} />,
+      <ParamSlider key="releaseMs" {...midiProps} paramKey="releaseMs" label="RELEASE" value={releaseMs} min={10} max={500} step={5} defaultValue={80} color="var(--primary)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ releaseMs: v })} />,
+      <ParamSlider key="lookaheadMs" {...midiProps} paramKey="lookaheadMs" label="LOOKAHEAD" value={lookaheadMs} min={0.2} max={10} step={0.2} defaultValue={2} color="var(--primary)" format={(v) => `${v.toFixed(1)}ms`} onChange={(v) => onUpdateParams({ lookaheadMs: v })} />,
+      <ParamSlider
+        key="targetLufs"
+        {...midiProps}
+        paramKey="targetLufs"
+        label="TARGET"
+        value={lufsActive ? targetLufs : lastLufsRef.current}
+        min={-24}
+        max={-6}
+        step={0.5}
+        defaultValue={-14}
+        color="var(--mint)"
+        format={(v) => (lufsActive ? `${v.toFixed(1)} LUFS` : 'OFF')}
+        onChange={(v) => {
+          lastLufsRef.current = v;
+          onUpdateParams({ targetLufs: v });
+        }}
+      />,
+      <ParamSlider key="transientLink" {...midiProps} paramKey="transientLink" label="TRNS LINK" value={transientLink} min={0} max={1} step={0.02} defaultValue={1} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ transientLink: v })} />,
+      <ParamSlider key="releaseLink" {...midiProps} paramKey="releaseLink" label="REL LINK" value={releaseLink} min={0} max={1} step={0.02} defaultValue={1} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ releaseLink: v })} />,
+    ];
+    const limBank = sliceBank(limControls, 8, 4);
+
     return (
       <div className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
           <div className="wb-pill-strip">
-            <span className="wb-muted-tag">MASTERING CLIPPER + LIMITER</span>
+            <select
+              className="wb-mini-select"
+              aria-label="Limiter style"
+              value={style}
+              onChange={(e) => onUpdateParams({ style: e.target.value })}
+            >
+              <option value="transparent">TRANSPARENT</option>
+              <option value="modern">MODERN</option>
+              <option value="punchy">PUNCHY</option>
+              <option value="bus">BUS</option>
+            </select>
             {([0, 16, 24] as const).map((bits) => (
               <Tooltip
                 key={bits}
@@ -3138,6 +3298,19 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             </Tooltip>
           </div>
           <div className="wb-pill-strip">
+            <Tooltip
+              title="1:1 Unity Gain Audition"
+              description="Match output level to pre-limiter loudness to hear pure limiting character"
+            >
+              <button
+                type="button"
+                className={`wb-btn-xs ${unityBypass ? 'is-cyan' : ''}`}
+                aria-pressed={unityBypass}
+                onClick={() => onUpdateParams({ unityBypass: !unityBypass })}
+              >
+                1:1
+              </button>
+            </Tooltip>
             <Tooltip
               title={lufsActive ? 'Disable LUFS Auto-Level Target' : 'Enable LUFS Auto-Level Target'}
               description="Toggle loudness auto-gain servo targeting -24 to -6 LUFS"
@@ -3174,35 +3347,13 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                 aria-pressed={deltaListen}
                 onClick={() => onUpdateParams({ deltaListen: !deltaListen })}
               >
-                Δ LISTEN {deltaListen ? 'ON' : 'OFF'}
+                Δ {deltaListen ? 'ON' : 'OFF'}
               </button>
             </Tooltip>
+            {renderStockBankPager(limBank.safePage, limBank.total)}
           </div>
         </div>
-        <div className="wb-param-grid-4">
-          <ParamSlider {...midiProps} paramKey="ceilingDb" label="CEILING" value={ceilingDb} min={-6} max={0} step={0.1} defaultValue={-1} color="var(--amber)" format={(v) => `${v.toFixed(1)}dBTP`} onChange={(v) => onUpdateParams({ ceilingDb: v })} />
-          <ParamSlider {...midiProps} paramKey="driveDb" label="DRIVE" value={driveDb} min={-6} max={18} step={0.2} defaultValue={0} color="var(--accent)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ driveDb: v })} />
-          <ParamSlider {...midiProps} paramKey="clipKnee" label="SOFTNESS" value={clipKnee} min={0} max={1} step={0.02} defaultValue={0} color="var(--orange)" format={(v) => (v <= 0.01 ? (clipEnable ? 'HARD' : 'OFF') : `${Math.round(v * 100)}%`)} onChange={(v) => onUpdateParams({ clipKnee: v })} />
-          <ParamSlider {...midiProps} paramKey="liftDb" label="UPWARD LIFT" value={liftDb} min={0} max={12} step={0.2} defaultValue={0} color="var(--mint)" format={(v) => `+${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ liftDb: v })} />
-          <ParamSlider {...midiProps} paramKey="releaseMs" label="RELEASE" value={releaseMs} min={10} max={500} step={5} defaultValue={80} color="var(--primary)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ releaseMs: v })} />
-          <ParamSlider {...midiProps} paramKey="lookaheadMs" label="LOOKAHEAD" value={lookaheadMs} min={0} max={10} step={0.2} defaultValue={2} color="var(--primary)" format={(v) => `${v.toFixed(1)}ms`} onChange={(v) => onUpdateParams({ lookaheadMs: v })} />
-          <ParamSlider
-            {...midiProps}
-            paramKey="targetLufs"
-            label="TARGET"
-            value={lufsActive ? targetLufs : lastLufsRef.current}
-            min={-24}
-            max={-6}
-            step={0.5}
-            defaultValue={-14}
-            color="var(--mint)"
-            format={(v) => (lufsActive ? `${v.toFixed(1)} LUFS` : 'OFF')}
-            onChange={(v) => {
-              lastLufsRef.current = v;
-              onUpdateParams({ targetLufs: v });
-            }}
-          />
-        </div>
+        <div className="wb-param-grid-4">{limBank.visible}</div>
       </div>
     );
   }
