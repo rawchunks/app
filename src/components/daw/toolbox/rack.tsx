@@ -24,7 +24,8 @@ import { useMedia } from '@/hooks/use-viewport';
 import { Tooltip } from '@/components/ui/tooltip';
 import { Browser } from './browser';
 import { ensureMasterChainDevices } from './chain';
-import { DEVICE_CATALOG, DeviceEditor, PluginShelfBrowser } from './devices';
+import { DEVICE_CATALOG, DeviceEditor, PLUGIN_USER_SUMMARIES, PluginShelfBrowser } from './devices';
+export { PLUGIN_USER_SUMMARIES };
 import { ModulateBar } from './modulate';
 import { useTargetTrack } from './target';
 
@@ -38,7 +39,7 @@ export interface RackProps {
   onOpenStage?: () => void;
 }
 
-const GUIDE_KIND_MAP: Record<DeviceKind, keyof typeof FX_STEPS> = {
+export const DEVICE_KIND_TO_FX: Record<DeviceKind, keyof typeof FX_STEPS> = {
   sculpt: 'sculpt',
   eq: 'eq',
   filter: 'filter',
@@ -49,11 +50,14 @@ const GUIDE_KIND_MAP: Record<DeviceKind, keyof typeof FX_STEPS> = {
   reverb: 'reverb',
   comp: 'compressor',
   limiter: 'compressor',
+  clipper: 'distortion',
   pitch: 'eq',
   drums: 'eq',
   sampler: 'eq',
   wclap: 'eq',
 };
+
+const GUIDE_KIND_MAP = DEVICE_KIND_TO_FX;
 
 function resampleChannelLinear(
   input: Float32Array,
@@ -75,7 +79,10 @@ function resampleChannelLinear(
 }
 
 const POLYPHASE_OS_LATENCY_SAMPLES = 28;
-const EQ_LINEAR_PHASE_DEFAULT_LATENCY = 256;
+const EQ_LINEAR_PHASE_DEFAULT_LATENCY = 115;
+const EQ_LP_PARTITION_BLOCK = 512;
+const EQ_MAX_FIR_TAPS = 513;
+const EQ_MAX_LP_TAPS = 16383;
 
 const STALE_DEVICE_PARAM_ALIASES: Partial<Record<DeviceKind, readonly string[]>> = {
   comp: ['thresholdDb', 'kneeDb'],
@@ -187,13 +194,32 @@ export function resolveSlotLatencySamples(
   }
   if (dev.kind === 'pitch') return 2048;
   if (dev.kind === 'eq') {
-    if (!Boolean(dev.params?.linearPhase)) return 0;
+    const phaseRaw = dev.params?.phaseMode ?? dev.params?.linearPhase;
+    const isLinear =
+      phaseRaw === true ||
+      phaseRaw === 1 ||
+      (typeof phaseRaw === 'string' && phaseRaw.trim().toLowerCase() === 'linear');
+    if (!isLinear) return 0;
     const rawTaps = Number(dev.params?.firTaps ?? 0);
     if (Number.isFinite(rawTaps) && rawTaps >= 65) {
-      const clampedTaps = Math.min(513, Math.max(65, Math.round(rawTaps) | 1));
-      return Math.floor((clampedTaps - 1) / 2);
+      const clampedTaps = Math.min(EQ_MAX_LP_TAPS, Math.max(65, Math.round(rawTaps) | 1));
+      const half = Math.floor((clampedTaps - 1) / 2);
+      return clampedTaps > EQ_MAX_FIR_TAPS ? half + EQ_LP_PARTITION_BLOCK : half;
     }
     return EQ_LINEAR_PHASE_DEFAULT_LATENCY;
+  }
+  if (dev.kind === 'clipper') {
+    const wetRaw = dev.params?.wet ?? dev.params?.mix;
+    const wet = wetRaw === undefined ? 1 : Number(wetRaw);
+    const delta = Boolean(dev.params?.delta ?? dev.params?.deltaListen);
+    if (Number.isFinite(wet) && wet <= 1e-6 && !delta) return 0;
+    const osRaw = dev.params?.osMode ?? dev.params?.oversample ?? dev.params?.os;
+    if (osRaw === false || osRaw === 1) return 1;
+    if (typeof osRaw === 'string') {
+      const norm = osRaw.trim().toLowerCase();
+      if (norm === '1x' || norm === 'off' || norm === 'none' || norm === 'false') return 1;
+    }
+    return POLYPHASE_OS_LATENCY_SAMPLES;
   }
   if (dev.kind === 'limiter') {
     const rawLa = Number(dev.params?.lookaheadMs ?? dev.params?.lookahead ?? 2.0);
@@ -279,6 +305,7 @@ export const Rack: React.FC<RackProps> = ({
   const [launcherPage, setLauncherPage] = useState<number>(0);
   const [modOpen, setModOpen] = useState<boolean>(false);
   const [modRouteCount, setModRouteCount] = useState<number>(0);
+  const [abMatchByTrack, setAbMatchByTrack] = useState<Record<string, boolean>>({});
   const [installingPluginId, setInstallingPluginId] = useState<string | null>(null);
   const [, setLatencyTick] = useState<number>(0);
   const refInputRef = useRef<HTMLInputElement | null>(null);
@@ -413,6 +440,14 @@ export const Rack: React.FC<RackProps> = ({
     (safeTrackPage + 1) * tracksPerPage,
   );
 
+  const isAbMatchOn = Boolean(abMatchByTrack[currentTrack.id]);
+
+  const handleToggleTrackAbMatch = () => {
+    const next = !isAbMatchOn;
+    setAbMatchByTrack((prev) => ({ ...prev, [currentTrack.id]: next }));
+    dawEngine.setTrackAbMatch(currentTrack.id, next);
+  };
+
   const handleAddDevice = (kind: DeviceKind) => {
     const created = addScopedDevice(currentTrack.id, kind);
     setSelectedDeviceId(created.id);
@@ -439,7 +474,7 @@ export const Rack: React.FC<RackProps> = ({
         bypassed: false,
         params: nextParams,
       });
-      scopeInstalledWclapPlugin(currentTrack.id, created.id, nextParams);
+      scopeInstalledWclapPlugin(currentTrack.id, created.id, nextParams, inst.manifest);
       setSelectedDeviceId(created.id);
       setShowLauncher(false);
       toast.success(`Loaded ${inst.manifest.name}`);
@@ -696,6 +731,19 @@ export const Rack: React.FC<RackProps> = ({
               </span>
             </Tooltip>
           )}
+          <Tooltip
+            title={isAbMatchOn ? 'Loudness-Matched A/B On' : 'Loudness-Matched A/B'}
+            description="Audition delay-aligned dry vs wet chain at equal loudness"
+          >
+            <button
+              type="button"
+              className={`wb-btn-xs ${isAbMatchOn ? 'is-amber' : ''}`}
+              aria-pressed={isAbMatchOn}
+              onClick={handleToggleTrackAbMatch}
+            >
+              <span>{mobile ? 'A/B' : 'MATCH A/B'}</span>
+            </button>
+          </Tooltip>
           <Tooltip title="Match tonal curve, dynamics & loudness locally to any reference audio file">
             <button
               type="button"

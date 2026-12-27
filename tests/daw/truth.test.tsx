@@ -151,11 +151,13 @@ describe('DAW UI Truth — P0/P1 Engine Parity, Automation, Zero Truncation & In
     expect(Boolean(eqDev?.params?.linearPhase)).toBe(true);
   });
 
-  it('P0-5: Exciter (#17) & all 11 core stock FX tiles fit Page 1 of Rack cleanly while retired stock Spatial is replaced by Orbit plugin', () => {
-    expect(DEVICE_CATALOG).toHaveLength(11);
+  it('P0-5: Exciter (#17), Clipper (#15) & all 12 core stock FX tiles fit Page 1 of Rack cleanly while retired stock Spatial is replaced by Orbit plugin', () => {
+    expect(DEVICE_CATALOG).toHaveLength(12);
     expect(DEVICE_CATALOG.some((d) => d.kind === 'exciter')).toBe(true);
+    expect(DEVICE_CATALOG.some((d) => d.kind === 'clipper')).toBe(true);
     expect(DEVICE_CATALOG.some((d) => (d.kind as string) === 'spatial')).toBe(false);
     expect(STOCK_DEVICES.has('exciter')).toBe(true);
+    expect(STOCK_DEVICES.has('clipper')).toBe(true);
     expect(STOCK_DEVICES.has('spatial')).toBe(false);
 
     const t1 = makeAudioTrack('vox', 'Vocals');

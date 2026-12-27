@@ -3360,37 +3360,61 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
 
   if (device.kind === 'reverb') {
     const freeze = boolParam(p, 'freeze', false);
-    const spaceMode = numParam(p, 'mode', 0) >= 0.5 ? 1 : 0;
+    const rawMode = p.mode;
+    const spaceMode: 'algorithmic' | 'impulse' | 'vintage' | 'bloom' | 'gated' =
+      typeof rawMode === 'string'
+        ? (rawMode === 'impulse' || rawMode === 'vintage' || rawMode === 'bloom' || rawMode === 'gated'
+            ? rawMode
+            : 'algorithmic')
+        : rawMode === 1
+          ? 'impulse'
+          : rawMode === 2
+            ? 'vintage'
+            : rawMode === 3
+              ? 'bloom'
+              : rawMode === 4
+                ? 'gated'
+                : 'algorithmic';
     const irName = strParam(p, 'irName', '');
+    const irTrimStart = numParam(p, 'irTrimStart', 0);
+    const irTrimEnd = numParam(p, 'irTrimEnd', 1);
+    const irFadeInMs = numParam(p, 'irFadeInMs', 0);
+    const irFadeOutMs = numParam(p, 'irFadeOutMs', 20);
+    const irReverse = boolParam(p, 'irReverse', false);
+    const irHpfHz = numParam(p, 'irHpfHz', 0);
+    const irLpfHz = numParam(p, 'irLpfHz', 18000);
+
+    const applyIrEdit = (patch: Record<string, number | boolean>) => {
+      const next = {
+        trimStart: typeof patch.irTrimStart === 'number' ? patch.irTrimStart : irTrimStart,
+        trimEnd: typeof patch.irTrimEnd === 'number' ? patch.irTrimEnd : irTrimEnd,
+        fadeInMs: typeof patch.irFadeInMs === 'number' ? patch.irFadeInMs : irFadeInMs,
+        fadeOutMs: typeof patch.irFadeOutMs === 'number' ? patch.irFadeOutMs : irFadeOutMs,
+        reverse: typeof patch.irReverse === 'boolean' ? patch.irReverse : irReverse,
+        hpfHz: typeof patch.irHpfHz === 'number' ? patch.irHpfHz : irHpfHz,
+        lpfHz: typeof patch.irLpfHz === 'number' ? patch.irLpfHz : irLpfHz,
+      };
+      onUpdateParams(patch);
+      dawEngine.editReverbIr(track.id, device.id, next);
+    };
 
     const handleLoadIrFile = async (file: File) => {
       setLoadingIr(true);
       try {
         await dawEngine.init().catch((err) => console.warn('[devices] reverb IR init failed:', err));
-        const decoded = await decodeAudioFile(file);
-        const channels = Math.max(1, Math.min(2, decoded.numberOfChannels || 1));
-        const frames = Math.min(decoded.length, 48000 * 6);
-        const interleaved = new Float32Array(frames * channels);
-        const ch0 = decoded.getChannelData(0);
-        if (channels === 1) {
-          interleaved.set(ch0.subarray(0, frames));
-        } else {
-          const ch1 = decoded.getChannelData(1);
-          for (let i = 0; i < frames; i++) {
-            interleaved[i * 2] = ch0[i] ?? 0;
-            interleaved[i * 2 + 1] = ch1[i] ?? 0;
-          }
-        }
-        const irBase64 = encodeIrFloat32Base64(interleaved);
-        dspHost.loadReverbIr(track.id, device.id, decoded, decoded.sampleRate);
+        const ir = await decodeIrFile(file);
+        await applyIrToDevice(track.id, device.id, 'reverb', ir);
         onUpdateParams({
-          mode: 1,
-          irName: file.name,
-          irBase64,
-          irChannels: channels,
-          irSampleRate: decoded.sampleRate || 48000,
+          mode: 'impulse',
+          irName: ir.name,
+          irBase64: ir.base64,
+          irChannels: ir.channels,
+          irSampleRate: ir.sampleRate,
+          irTrimStart: 0,
+          irTrimEnd: 1,
+          irReverse: false,
         });
-        toast.success(`Loaded impulse response: ${file.name}`);
+        toast.success(`Loaded impulse response: ${ir.name}`);
       } catch (err) {
         toast.error(sanitizeUiError(err, 'Could not decode impulse response file'));
       } finally {
@@ -3400,43 +3424,70 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
 
     const handleClearIr = () => {
       dspHost.clearReverbIr(track.id, device.id);
-      onUpdateParams({ mode: 0, irName: '', irBase64: '', irChannels: 0, irSampleRate: 0 });
+      setIrEditOpen(false);
+      onUpdateParams({ mode: 'algorithmic', irName: '', irBase64: '', irChannels: 0, irSampleRate: 0 });
       toast.info('Switched back to Algorithmic Reverb');
     };
+
+    const reverbControls: React.ReactNode[] = irEditOpen && spaceMode === 'impulse'
+      ? [
+          <ParamSlider key="irTrimStart" {...midiProps} paramKey="irTrimStart" label="IR START" value={irTrimStart} min={0} max={0.9} step={0.01} defaultValue={0} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => applyIrEdit({ irTrimStart: Math.min(v, irTrimEnd - 0.05) })} />,
+          <ParamSlider key="irTrimEnd" {...midiProps} paramKey="irTrimEnd" label="IR END" value={irTrimEnd} min={0.1} max={1} step={0.01} defaultValue={1} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => applyIrEdit({ irTrimEnd: Math.max(v, irTrimStart + 0.05) })} />,
+          <ParamSlider key="irFadeInMs" {...midiProps} paramKey="irFadeInMs" label="IR FADE IN" value={irFadeInMs} min={0} max={500} step={5} defaultValue={0} color="var(--primary)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => applyIrEdit({ irFadeInMs: v })} />,
+          <ParamSlider key="irFadeOutMs" {...midiProps} paramKey="irFadeOutMs" label="IR FADE OUT" value={irFadeOutMs} min={0} max={1000} step={10} defaultValue={20} color="var(--primary)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => applyIrEdit({ irFadeOutMs: v })} />,
+          <ParamSlider key="irHpfHz" {...midiProps} paramKey="irHpfHz" label="IR HPF" value={irHpfHz} min={0} max={2000} step={10} defaultValue={0} color="var(--amber)" format={(v) => (v < 20 ? 'OFF' : formatFreqHz(v))} onChange={(v) => applyIrEdit({ irHpfHz: v < 20 ? 0 : v })} />,
+          <ParamSlider key="irLpfHz" {...midiProps} paramKey="irLpfHz" label="IR LPF" value={irLpfHz} min={500} max={20000} logScale defaultValue={18000} color="var(--secondary)" format={formatFreqHz} onChange={(v) => applyIrEdit({ irLpfHz: v })} />,
+        ]
+      : [
+          <ParamSlider key="decay" {...midiProps} paramKey="decay" label="DECAY" value={numParam(p, 'decay', 2.2)} min={0.2} max={20} step={0.1} defaultValue={2.2} color="var(--accent)" format={(v) => `${v.toFixed(1)}s`} onChange={(v) => onUpdateParams({ decay: v })} />,
+          <ParamSlider key="predelayMs" {...midiProps} paramKey="predelayMs" label="PRE-DELAY" value={numParam(p, 'predelayMs', 18)} min={0} max={150} step={1} defaultValue={18} color="var(--primary)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ predelayMs: v })} />,
+          <ParamSlider key="size" {...midiProps} paramKey="size" label="SIZE" value={numParam(p, 'size', 0.65)} min={0.3} max={2} step={0.02} defaultValue={0.65} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ size: v })} />,
+          <ParamSlider key="damping" {...midiProps} paramKey="damping" label="DAMPING" value={numParam(p, 'damping', 0.35)} min={0} max={1} step={0.02} defaultValue={0.35} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ damping: v })} />,
+          <ParamSlider key="modDepth" {...midiProps} paramKey="modDepth" label="MOD" value={numParam(p, 'modDepth', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ modDepth: v })} />,
+          <ParamSlider key="width" {...midiProps} paramKey="width" label="WIDTH" value={numParam(p, 'width', 1)} min={0} max={1} step={0.02} defaultValue={1} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ width: v })} />,
+          <ParamSlider key="shimmer" {...midiProps} paramKey="shimmer" label="SHIMMER" value={numParam(p, 'shimmer', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ shimmer: v })} />,
+          <ParamSlider key="wet" {...midiProps} paramKey="wet" label="WET" value={numParam(p, 'wet', 0.28)} min={0} max={1} step={0.02} defaultValue={0.28} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />,
+          <ParamSlider key="shimmerB" {...midiProps} paramKey="shimmerB" label="SHIMMER B" value={numParam(p, 'shimmerB', 0)} min={-12} max={12} step={1} defaultValue={0} color="var(--violet)" format={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}st`} onChange={(v) => onUpdateParams({ shimmerB: v })} />,
+          <ParamSlider key="quantBits" {...midiProps} paramKey="quantBits" label="QUANT BITS" value={numParam(p, 'quantBits', 12)} min={4} max={24} step={1} defaultValue={12} color="var(--orange)" format={(v) => `${Math.round(v)}b`} onChange={(v) => onUpdateParams({ quantBits: v })} />,
+          <ParamSlider key="bloom" {...midiProps} paramKey="bloom" label="BLOOM" value={numParam(p, 'bloom', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ bloom: v })} />,
+          <ParamSlider key="freezeHpf" {...midiProps} paramKey="freezeHpf" label="FREEZE HPF" value={numParam(p, 'freezeHpf', 120)} min={20} max={2000} logScale defaultValue={120} color="var(--accent)" format={formatFreqHz} onChange={(v) => onUpdateParams({ freezeHpf: v })} />,
+          <ParamSlider key="duck" {...midiProps} paramKey="duck" label="DUCK" value={numParam(p, 'duck', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ duck: v })} />,
+        ];
+    const revBank = sliceBank(reverbControls, 8, 4);
 
     return (
       <div data-guide="fx.module.reverb" className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
           <div className="wb-pill-strip">
-            <Tooltip title="Algorithmic Space" description="Classic lush algorithmic hall reverb">
-              <button
-                type="button"
-                className={`wb-preset-pill ${spaceMode === 0 ? 'active' : ''}`}
-                onClick={() => onUpdateParams({ mode: 0 })}
-              >
-                ALGORITHMIC
-              </button>
-            </Tooltip>
-            <Tooltip title="Impulse Reverb" description="Real acoustic space using a loaded .wav impulse response">
-              <button
-                type="button"
-                className={`wb-preset-pill ${spaceMode === 1 ? 'active' : ''}`}
-                onClick={() => {
-                  if (!irName) {
-                    irInputRef.current?.click();
-                  } else {
-                    onUpdateParams({ mode: 1 });
-                  }
-                }}
-              >
-                IMPULSE
-              </button>
-            </Tooltip>
+            {([
+              { id: 'algorithmic', label: 'ALGO', desc: 'Lush algorithmic hall reverb' },
+              { id: 'impulse', label: 'IMPULSE', desc: 'True-stereo acoustic impulse reverb' },
+              { id: 'vintage', label: 'VINTAGE', desc: '12-bit quantized vintage tank reverb' },
+              { id: 'bloom', label: 'BLOOM', desc: 'Late-blooming modulated space tail' },
+              { id: 'gated', label: 'GATED', desc: 'Punchy classic gated room reverb' },
+            ] as const).map((m) => (
+              <Tooltip key={m.id} title={`${m.label} Reverb`} description={m.desc}>
+                <button
+                  type="button"
+                  className={`wb-preset-pill ${spaceMode === m.id ? 'active' : ''}`}
+                  onClick={() => {
+                    if (m.id === 'impulse' && !irName) {
+                      irInputRef.current?.click();
+                    } else {
+                      if (m.id !== 'impulse') setIrEditOpen(false);
+                      onUpdateParams({ mode: m.id });
+                    }
+                  }}
+                >
+                  {m.label}
+                </button>
+              </Tooltip>
+            ))}
 
             <input
               ref={irInputRef}
               type="file"
-              accept=".wav,audio/wav,audio/*"
+              accept=".wav,.flac,.ogg,.mp3,audio/*"
               className="wb-hidden-input"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -3444,7 +3495,7 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                 if (f) void handleLoadIrFile(f);
               }}
             />
-            <Tooltip title="Load Impulse Response (.wav)" description="Import a real room, hall, or plate .wav impulse">
+            <Tooltip title="Load Impulse Response" description="Import a real room, hall, or plate impulse file">
               <button
                 type="button"
                 className="wb-btn-xs is-cyan"
@@ -3452,10 +3503,32 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                 onClick={() => irInputRef.current?.click()}
               >
                 <Upload size={10} />
-                <span>{loadingIr ? 'LOADING...' : irName ? irName.slice(0, 14) : 'LOAD IMPULSE'}</span>
+                <span>{loadingIr ? 'LOADING...' : irName ? irName.slice(0, 12) : 'LOAD IR'}</span>
               </button>
             </Tooltip>
-            {(irName || spaceMode === 1) && (
+            {spaceMode === 'impulse' && irName && (
+              <>
+                <button
+                  type="button"
+                  className={`wb-btn-xs ${irEditOpen ? 'is-amber' : ''}`}
+                  aria-pressed={irEditOpen}
+                  onClick={() => setIrEditOpen((v) => !v)}
+                >
+                  IR EDIT
+                </button>
+                {irEditOpen && (
+                  <button
+                    type="button"
+                    className={`wb-btn-xs ${irReverse ? 'is-cyan' : ''}`}
+                    aria-pressed={irReverse}
+                    onClick={() => applyIrEdit({ irReverse: !irReverse })}
+                  >
+                    REV
+                  </button>
+                )}
+              </>
+            )}
+            {(irName || spaceMode === 'impulse') && (
               <Tooltip title="Clear Impulse Response" description="Remove loaded impulse and return to algorithmic space">
                 <button
                   type="button"
@@ -3469,28 +3542,21 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             )}
           </div>
 
-          <Tooltip title="Freeze Reverb Tail" description="Hold the current reverb space indefinitely as a pad">
-            <button
-              type="button"
-              className={`wb-btn-xs ${freeze ? 'is-cyan' : ''}`}
-              aria-pressed={freeze}
-              onClick={() => onUpdateParams({ freeze: !freeze })}
-            >
-              FREEZE {freeze ? 'ON' : 'OFF'}
-            </button>
-          </Tooltip>
+          <div className="wb-pill-strip">
+            <Tooltip title="Freeze Reverb Tail" description="Hold the current reverb space indefinitely as a pad">
+              <button
+                type="button"
+                className={`wb-btn-xs ${freeze ? 'is-cyan' : ''}`}
+                aria-pressed={freeze}
+                onClick={() => onUpdateParams({ freeze: !freeze })}
+              >
+                FREEZE {freeze ? 'ON' : 'OFF'}
+              </button>
+            </Tooltip>
+            {renderStockBankPager(revBank.safePage, revBank.total)}
+          </div>
         </div>
-        <div className="wb-param-grid-3">
-          <ParamSlider {...midiProps} paramKey="decay" label="DECAY" value={numParam(p, 'decay', 2.2)} min={0.2} max={14} step={0.1} defaultValue={2.2} color="var(--accent)" format={(v) => `${v.toFixed(1)}s`} onChange={(v) => onUpdateParams({ decay: v })} />
-          <ParamSlider {...midiProps} paramKey="predelayMs" label="PRE-DELAY" value={numParam(p, 'predelayMs', 18)} min={0} max={160} step={1} defaultValue={18} color="var(--primary)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ predelayMs: v })} />
-          <ParamSlider {...midiProps} paramKey="size" label="SIZE" value={numParam(p, 'size', 0.65)} min={0.2} max={1.5} step={0.02} defaultValue={0.65} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ size: v })} />
-          <ParamSlider {...midiProps} paramKey="damping" label="DAMPING" value={numParam(p, 'damping', 0.35)} min={0} max={1} step={0.02} defaultValue={0.35} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ damping: v })} />
-          <ParamSlider {...midiProps} paramKey="modDepth" label="MOD" value={numParam(p, 'modDepth', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ modDepth: v })} />
-          <ParamSlider {...midiProps} paramKey="width" label="WIDTH" value={numParam(p, 'width', 1)} min={0} max={2} step={0.05} defaultValue={1} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ width: v })} />
-          <ParamSlider {...midiProps} paramKey="shimmer" label="SHIMMER" value={numParam(p, 'shimmer', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ shimmer: v })} />
-          <ParamSlider {...midiProps} paramKey="duck" label="DUCK" value={numParam(p, 'duck', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ duck: v })} />
-          <ParamSlider {...midiProps} paramKey="wet" label="WET" value={numParam(p, 'wet', 0.28)} min={0} max={1} step={0.02} defaultValue={0.28} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />
-        </div>
+        <div className="wb-param-grid-4">{revBank.visible}</div>
       </div>
     );
   }
@@ -3498,12 +3564,41 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   if (device.kind === 'delay') {
     const sync = boolParam(p, 'sync', true);
     const pingPong = boolParam(p, 'pingPong', true);
+    const delayMode = strParam(p, 'mode', pingPong ? 'pingpong' : 'stereo').toLowerCase();
     const division = strParam(p, 'division', '1/8');
+    const delayControls: React.ReactNode[] = [
+      <ParamSlider key="timeMs" {...midiProps} paramKey="timeMs" label="TIME" value={numParam(p, 'timeMs', 350)} min={5} max={1500} step={5} defaultValue={350} color="var(--accent)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ timeMs: v, sync: false })} />,
+      <ParamSlider key="feedback" {...midiProps} paramKey="feedback" label="FEEDBACK" value={numParam(p, 'feedback', 0.38)} min={0} max={0.95} step={0.02} defaultValue={0.38} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ feedback: v })} />,
+      <ParamSlider key="filterHz" {...midiProps} paramKey="filterHz" label="COLOR LPF" value={numParam(p, 'filterHz', 6500)} min={600} max={16000} logScale defaultValue={6500} color="var(--accent)" format={formatFreqHz} onChange={(v) => onUpdateParams({ filterHz: v })} />,
+      <ParamSlider key="unmask" {...midiProps} paramKey="unmask" label="UNMASK" value={numParam(p, 'unmask', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ unmask: v })} />,
+      <ParamSlider key="hpfHz" {...midiProps} paramKey="hpfHz" label="HPF" value={numParam(p, 'hpfHz', 80)} min={20} max={2500} logScale defaultValue={80} color="var(--primary)" format={formatFreqHz} onChange={(v) => onUpdateParams({ hpfHz: v })} />,
+      <ParamSlider key="spread" {...midiProps} paramKey="spread" label="SPREAD" value={numParam(p, 'spread', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ spread: v })} />,
+      <ParamSlider key="duck" {...midiProps} paramKey="duck" label="DUCK" value={numParam(p, 'duck', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ duck: v })} />,
+      <ParamSlider key="wet" {...midiProps} paramKey="wet" label="WET" value={numParam(p, 'wet', 0.24)} min={0} max={1} step={0.02} defaultValue={0.24} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />,
+    ];
+    const delayBank = sliceBank(delayControls, 8, 4);
+
     return (
       <div data-guide="fx.module.delay" className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
           <div className="wb-pill-strip">
-            {(['1/4', '1/8', '1/8d', '1/16', '1/2'] as const).map((div) => (
+            {([
+              { id: 'stereo', label: 'ST' },
+              { id: 'pingpong', label: 'PING-PONG' },
+              { id: 'tape', label: 'TAPE' },
+              { id: 'bbd', label: 'BBD' },
+              { id: 'cmos', label: 'CMOS' },
+            ] as const).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                className={`wb-preset-pill ${delayMode === m.id ? 'active' : ''}`}
+                onClick={() => onUpdateParams({ mode: m.id, pingPong: m.id === 'pingpong' })}
+              >
+                {m.label}
+              </button>
+            ))}
+            {(['1/4', '1/8', '1/8d', '1/16'] as const).map((div) => (
               <Tooltip key={div} title={`Delay Division ${div}`} description="Sync echo timing to this rhythmic note value">
                 <button
                   type="button"
@@ -3519,69 +3614,127 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
             <Tooltip title="Tempo Sync" description="Lock delay timing to project BPM divisions">
               <button type="button" className={`wb-btn-xs ${sync ? 'is-green' : ''}`} onClick={() => onUpdateParams({ sync: !sync })}>SYNC</button>
             </Tooltip>
-            <Tooltip title="Ping-Pong Stereo" description="Alternate delay repeats across left and right channels">
-              <button type="button" className={`wb-btn-xs ${pingPong ? 'is-cyan' : ''}`} onClick={() => onUpdateParams({ pingPong: !pingPong })}>PING-PONG</button>
-            </Tooltip>
+            {renderStockBankPager(delayBank.safePage, delayBank.total)}
           </div>
         </div>
-        <div className="wb-param-grid-4">
-          <ParamSlider {...midiProps} paramKey="timeMs" label="TIME" value={numParam(p, 'timeMs', 350)} min={20} max={1500} step={5} defaultValue={350} color="var(--accent)" format={(v) => `${Math.round(v)}ms`} onChange={(v) => onUpdateParams({ timeMs: v, sync: false })} />
-          <ParamSlider {...midiProps} paramKey="feedback" label="FEEDBACK" value={numParam(p, 'feedback', 0.38)} min={0} max={0.95} step={0.02} defaultValue={0.38} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ feedback: v })} />
-          <ParamSlider {...midiProps} paramKey="filterHz" label="COLOR LPF" value={numParam(p, 'filterHz', 6500)} min={600} max={16000} logScale defaultValue={6500} color="var(--accent)" format={formatFreqHz} onChange={(v) => onUpdateParams({ filterHz: v })} />
-          <ParamSlider {...midiProps} paramKey="wet" label="WET" value={numParam(p, 'wet', 0.24)} min={0} max={1} step={0.02} defaultValue={0.24} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />
-        </div>
+        <div className="wb-param-grid-4">{delayBank.visible}</div>
       </div>
     );
   }
 
   if (device.kind === 'saturator') {
-    const mode = strParam(p, 'mode', 'tape');
+    const mode = strParam(p, 'mode', 'tape').toLowerCase();
     const drive = numParam(p, 'drive', 0.25);
     const bias = numParam(p, 'bias', 0);
+    const bands = Math.max(1, Math.min(4, Math.round(numParam(p, 'bands', 1))));
+
+    const satModes = [
+      { id: 'tape', label: 'TAPE' },
+      { id: 'tube', label: 'TUBE' },
+      { id: 'diode', label: 'DIODE' },
+      { id: 'soft', label: 'SOFT' },
+      { id: 'hard', label: 'HARD' },
+      { id: 'fold', label: 'FOLD' },
+      { id: 'bitcrush', label: 'CRUSH' },
+      { id: 'ringfold', label: 'RINGFOLD' },
+      { id: 'vintage', label: 'VINTAGE' },
+      { id: 'comb', label: 'COMB' },
+      { id: 'codec', label: 'CODEC' },
+      { id: 'pll', label: 'PLL' },
+    ] as const;
+
+    const satControls: React.ReactNode[] = [
+      <ParamSlider key="drive" {...midiProps} paramKey="drive" label="DRIVE" value={drive} min={0} max={1} step={0.02} defaultValue={0.25} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ drive: v })} />,
+      <ParamSlider key="bias" {...midiProps} paramKey="bias" label="BIAS" value={bias} min={-1} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => v.toFixed(2)} onChange={(v) => onUpdateParams({ bias: v })} />,
+      <ParamSlider key="tone" {...midiProps} paramKey="tone" label="TONE" value={numParam(p, 'tone', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ tone: v })} />,
+      ...(mode === 'tape'
+        ? [
+            <ParamSlider key="bump" {...midiProps} paramKey="bump" label="BUMP" value={numParam(p, 'bump', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--orange)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ bump: v })} />,
+            <ParamSlider key="flutter" {...midiProps} paramKey="flutter" label="FLUTTER" value={numParam(p, 'flutter', 0.25)} min={0} max={1} step={0.02} defaultValue={0.25} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ flutter: v })} />,
+          ]
+        : []),
+      ...(mode === 'fold'
+        ? [
+            <ParamSlider key="folds" {...midiProps} paramKey="folds" label="FOLDS" value={numParam(p, 'folds', 1)} min={1} max={6} step={0.1} defaultValue={1} color="var(--orange)" format={(v) => `${v.toFixed(1)}×`} onChange={(v) => onUpdateParams({ folds: v })} />,
+            <ParamSlider key="subBlend" {...midiProps} paramKey="subBlend" label="SUB" value={numParam(p, 'subBlend', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ subBlend: v })} />,
+            <ParamSlider key="tiltDb" {...midiProps} paramKey="tiltDb" label="TILT" value={numParam(p, 'tiltDb', 0)} min={-9} max={9} step={0.2} defaultValue={0} color="var(--violet)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ tiltDb: v })} />,
+          ]
+        : []),
+      ...(mode === 'ringfold'
+        ? [
+            <ParamSlider key="rmBias" {...midiProps} paramKey="rmBias" label="RM BIAS" value={numParam(p, 'rmBias', 0)} min={-1} max={1} step={0.02} defaultValue={0} color="var(--orange)" format={(v) => v.toFixed(2)} onChange={(v) => onUpdateParams({ rmBias: v })} />,
+            <ParamSlider key="rmFb" {...midiProps} paramKey="rmFb" label="RM FB" value={numParam(p, 'rmFb', 0.25)} min={0} max={0.95} step={0.02} defaultValue={0.25} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ rmFb: v })} />,
+          ]
+        : []),
+      ...(mode === 'vintage'
+        ? [
+            <ParamSlider key="clockHz" {...midiProps} paramKey="clockHz" label="CLOCK" value={numParam(p, 'clockHz', 24000)} min={7500} max={48000} logScale defaultValue={24000} color="var(--orange)" format={formatFreqHz} onChange={(v) => onUpdateParams({ clockHz: v })} />,
+          ]
+        : []),
+      ...(mode === 'comb'
+        ? [
+            <ParamSlider key="combHz" {...midiProps} paramKey="combHz" label="COMB HZ" value={numParam(p, 'combHz', 110)} min={30} max={2000} logScale defaultValue={110} color="var(--mint)" format={formatFreqHz} onChange={(v) => onUpdateParams({ combHz: v })} />,
+          ]
+        : []),
+      ...(mode === 'codec'
+        ? [
+            <ParamSlider key="bitRate" {...midiProps} paramKey="bitRate" label="BITRATE" value={numParam(p, 'bitRate', 64)} min={8} max={320} step={4} defaultValue={64} color="var(--orange)" format={(v) => `${Math.round(v)}k`} onChange={(v) => onUpdateParams({ bitRate: v })} />,
+          ]
+        : []),
+      <ParamSlider key="outputDb" {...midiProps} paramKey="outputDb" label="OUTPUT" value={numParam(p, 'outputDb', 0)} min={-12} max={12} step={0.5} defaultValue={0} color="var(--primary)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ outputDb: v })} />,
+      <ParamSlider key="wet" {...midiProps} paramKey="wet" label="MIX" value={numParam(p, 'wet', 1)} min={0} max={1} step={0.02} defaultValue={1} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />,
+    ];
+    const satBank = sliceBank(satControls, 6, 4);
+
     return (
       <div data-guide="fx.module.distortion" className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
           <div className="wb-pill-strip">
-            {(['tape', 'tube', 'diode', 'soft', 'hard', 'fold', 'bitcrush'] as const).map((m) => {
-              const label = m === 'bitcrush' ? 'CRUSH' : m.toUpperCase();
-              return (
-                <Tooltip key={m} title={`${label} Saturation`} description={`Switch waveshaper curve to ${m === 'bitcrush' ? 'bitcrushed' : m} harmonics`}>
-                  <button
-                    type="button"
-                    className={`wb-preset-pill ${mode === m ? 'active' : ''}`}
-                    onClick={() => onUpdateParams({ mode: m })}
-                  >
-                    {label}
-                  </button>
-                </Tooltip>
-              );
-            })}
+            {(['tape', 'tube', 'fold', 'ringfold', 'vintage', 'comb', 'codec', 'pll'] as const).map((m) => (
+              <Tooltip key={m} title={`${m.toUpperCase()} Saturation`} description={`Switch waveshaper curve to ${m} harmonics`}>
+                <button
+                  type="button"
+                  className={`wb-preset-pill ${mode === m ? 'active' : ''}`}
+                  onClick={() => onUpdateParams({ mode: m })}
+                >
+                  {m === 'ringfold' ? 'RFOLD' : m === 'vintage' ? 'VINT' : m.toUpperCase()}
+                </button>
+              </Tooltip>
+            ))}
+            <select
+              className="wb-mini-select"
+              aria-label="Saturator mode"
+              value={mode}
+              onChange={(e) => onUpdateParams({ mode: e.target.value })}
+            >
+              {satModes.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="wb-pill-strip">
+            <select
+              className="wb-mini-select"
+              aria-label="Saturator multiband count"
+              value={bands}
+              onChange={(e) => onUpdateParams({ bands: Number(e.target.value) })}
+            >
+              {[1, 2, 3, 4].map((b) => (
+                <option key={b} value={b}>
+                  {b === 1 ? '1 BAND' : `${b} BANDS`}
+                </option>
+              ))}
+            </select>
+            {renderStockBankPager(satBank.safePage, satBank.total)}
           </div>
         </div>
         <div className="wb-dev-split-scope">
           <div className="wb-comp-curve-box">
             <SaturatorCurveCanvas drive={drive} mode={mode} bias={bias} />
           </div>
-          <div className="wb-param-grid-3">
-            <ParamSlider {...midiProps} paramKey="drive" label="DRIVE" value={drive} min={0} max={1} step={0.02} defaultValue={0.25} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ drive: v })} />
-            <ParamSlider {...midiProps} paramKey="bias" label="BIAS" value={bias} min={-1} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => v.toFixed(2)} onChange={(v) => onUpdateParams({ bias: v })} />
-            <ParamSlider {...midiProps} paramKey="tone" label="TONE" value={numParam(p, 'tone', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ tone: v })} />
-            {mode === 'tape' && (
-              <>
-                <ParamSlider {...midiProps} paramKey="bump" label="BUMP" value={numParam(p, 'bump', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--orange)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ bump: v })} />
-                <ParamSlider {...midiProps} paramKey="flutter" label="FLUTTER" value={numParam(p, 'flutter', 0.25)} min={0} max={1} step={0.02} defaultValue={0.25} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ flutter: v })} />
-              </>
-            )}
-            {mode === 'fold' && (
-              <>
-                <ParamSlider {...midiProps} paramKey="folds" label="FOLDS" value={numParam(p, 'folds', 1)} min={1} max={6} step={0.1} defaultValue={1} color="var(--orange)" format={(v) => `${v.toFixed(1)}×`} onChange={(v) => onUpdateParams({ folds: v })} />
-                <ParamSlider {...midiProps} paramKey="subBlend" label="SUB" value={numParam(p, 'subBlend', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--mint)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ subBlend: v })} />
-                <ParamSlider {...midiProps} paramKey="tiltDb" label="TILT" value={numParam(p, 'tiltDb', 0)} min={-9} max={9} step={0.2} defaultValue={0} color="var(--violet)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ tiltDb: v })} />
-              </>
-            )}
-            <ParamSlider {...midiProps} paramKey="outputDb" label="OUTPUT" value={numParam(p, 'outputDb', 0)} min={-12} max={12} step={0.5} defaultValue={0} color="var(--primary)" format={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`} onChange={(v) => onUpdateParams({ outputDb: v })} />
-            <ParamSlider {...midiProps} paramKey="wet" label="MIX" value={numParam(p, 'wet', 1)} min={0} max={1} step={0.02} defaultValue={1} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />
-          </div>
+          <div className="wb-param-grid-3">{satBank.visible}</div>
         </div>
       </div>
     );
@@ -3632,30 +3785,90 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   }
 
   if (device.kind === 'filter') {
-    const mode = strParam(p, 'mode', 'lowpass');
+    const mode = strParam(p, 'mode', 'lowpass').toLowerCase();
+    const scEnv = boolParam(p, 'scEnv', false);
+    const stereoInv = boolParam(p, 'stereoInv', false);
+    const filterModes = [
+      { id: 'lowpass', label: 'LOWPASS' },
+      { id: 'highpass', label: 'HIGHPASS' },
+      { id: 'bandpass', label: 'BANDPASS' },
+      { id: 'notch', label: 'NOTCH' },
+      { id: 'acid', label: 'ACID' },
+      { id: 'multi15', label: 'MULTI 15' },
+      { id: 'steep42', label: 'STEEP 42' },
+      { id: 'slew', label: 'SLEW' },
+      { id: 'duallfo', label: 'DUAL LFO' },
+      { id: 'dispersion', label: 'DISPERSION' },
+      { id: 'vowel', label: 'VOWEL' },
+      { id: 'dynamic', label: 'DYNAMIC' },
+    ] as const;
+
+    const filterControls: React.ReactNode[] = [
+      <ParamSlider key="cutoff" {...midiProps} paramKey="cutoff" label="CUTOFF" value={numParam(p, 'cutoff', 4200)} min={20} max={20000} logScale defaultValue={4200} color="var(--primary)" format={formatFreqHz} onChange={(v) => onUpdateParams({ cutoff: v })} />,
+      <ParamSlider key="resonance" {...midiProps} paramKey="resonance" label="RESONANCE" value={numParam(p, 'resonance', 1)} min={0.5} max={16} step={0.1} defaultValue={1} color="var(--secondary)" format={(v) => `${v.toFixed(1)}Q`} onChange={(v) => onUpdateParams({ resonance: v })} />,
+      <ParamSlider key="drive" {...midiProps} paramKey="drive" label="DRIVE" value={numParam(p, 'drive', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ drive: v })} />,
+      <ParamSlider key="wet" {...midiProps} paramKey="wet" label="MIX" value={numParam(p, 'wet', 1)} min={0} max={1} step={0.02} defaultValue={1} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />,
+      <ParamSlider key="accent" {...midiProps} paramKey="accent" label="ACCENT" value={numParam(p, 'accent', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--orange)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ accent: v })} />,
+      <ParamSlider key="envDepth" {...midiProps} paramKey="envDepth" label="ENV DEPTH" value={numParam(p, 'envDepth', 0)} min={-1} max={1} step={0.02} defaultValue={0} color="var(--mint)" format={(v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ envDepth: v })} />,
+      <ParamSlider key="fmDepth" {...midiProps} paramKey="fmDepth" label="FM DEPTH" value={numParam(p, 'fmDepth', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ fmDepth: v })} />,
+      <ParamSlider key="tamer" {...midiProps} paramKey="tamer" label="TAMER" value={numParam(p, 'tamer', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--accent)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ tamer: v })} />,
+      ...(mode === 'multi15'
+        ? [
+            <ParamSlider key="subMode" {...midiProps} paramKey="subMode" label="VOICING" value={numParam(p, 'subMode', 0)} min={0} max={14} step={1} defaultValue={0} color="var(--accent)" format={(v) => `M${Math.round(v) + 1}`} onChange={(v) => onUpdateParams({ subMode: v })} />,
+          ]
+        : []),
+    ];
+    const filterBank = sliceBank(filterControls, 8, 4);
+
     return (
       <div data-guide="fx.module.filter" className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
           <div className="dsp-filter-selector wb-pill-strip">
-            {(['lowpass', 'highpass', 'bandpass', 'notch'] as const).map((m) => (
+            {(['lowpass', 'highpass', 'bandpass', 'notch', 'acid'] as const).map((m) => (
               <Tooltip key={m} title={`${m.toUpperCase()} Filter`} description={`Set filter response to ${m}`}>
                 <button
                   type="button"
                   className={`wb-preset-pill ${mode === m ? 'active transport-btn-active' : ''}`}
                   onClick={() => onUpdateParams({ mode: m })}
                 >
-                  {m.toUpperCase()}
+                  {m === 'lowpass' ? 'LPF' : m === 'highpass' ? 'HPF' : m === 'bandpass' ? 'BPF' : m.toUpperCase()}
                 </button>
               </Tooltip>
             ))}
+            <select
+              className="wb-mini-select"
+              aria-label="Filter mode"
+              value={mode}
+              onChange={(e) => onUpdateParams({ mode: e.target.value })}
+            >
+              {filterModes.map((fm) => (
+                <option key={fm.id} value={fm.id}>
+                  {fm.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="wb-pill-strip">
+            <button
+              type="button"
+              className={`wb-btn-xs ${scEnv ? 'is-cyan' : ''}`}
+              aria-pressed={scEnv}
+              onClick={() => onUpdateParams({ scEnv: !scEnv })}
+            >
+              SC ENV
+            </button>
+            <button
+              type="button"
+              className={`wb-btn-xs ${stereoInv ? 'is-amber' : ''}`}
+              aria-pressed={stereoInv}
+              onClick={() => onUpdateParams({ stereoInv: !stereoInv })}
+            >
+              ST INV
+            </button>
+            {renderStockBankPager(filterBank.safePage, filterBank.total)}
           </div>
         </div>
-        <div className="wb-param-grid-4">
-          <ParamSlider {...midiProps} paramKey="cutoff" label="CUTOFF" value={numParam(p, 'cutoff', 4200)} min={40} max={20000} logScale defaultValue={4200} color="var(--primary)" format={formatFreqHz} onChange={(v) => onUpdateParams({ cutoff: v })} />
-          <ParamSlider {...midiProps} paramKey="resonance" label="RESONANCE" value={numParam(p, 'resonance', 1)} min={0.3} max={16} step={0.1} defaultValue={1} color="var(--secondary)" format={(v) => `${v.toFixed(1)}Q`} onChange={(v) => onUpdateParams({ resonance: v })} />
-          <ParamSlider {...midiProps} paramKey="drive" label="DRIVE" value={numParam(p, 'drive', 0)} min={0} max={1} step={0.02} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ drive: v })} />
-          <ParamSlider {...midiProps} paramKey="wet" label="MIX" value={numParam(p, 'wet', 1)} min={0} max={1} step={0.02} defaultValue={1} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />
-        </div>
+        <div className="wb-param-grid-4">{filterBank.visible}</div>
       </div>
     );
   }
@@ -3667,6 +3880,8 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
     const retuneSpeed = numParam(p, 'retuneSpeed', 0.5);
     const formantPreserve = numParam(p, 'formantPreserve', 0.85);
     const humanize = numParam(p, 'humanize', 0.15);
+    const qualityMode: 'live' | 'quality' =
+      strParam(p, 'qualityMode', 'live').toLowerCase() === 'quality' ? 'quality' : 'live';
 
     return (
       <div className="wb-dev-body active-module">
@@ -3709,6 +3924,28 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
               ))}
             </div>
           </div>
+          <div className="wb-pill-strip" role="group" aria-label="Pitch quality mode">
+            <Tooltip title="Live Monitoring Mode" description="Ultra-low-latency vocal tuning for live tracking">
+              <button
+                type="button"
+                className={`wb-btn-xs ${qualityMode === 'live' ? 'is-green' : ''}`}
+                aria-pressed={qualityMode === 'live'}
+                onClick={() => onUpdateParams({ qualityMode: 'live' })}
+              >
+                LIVE
+              </button>
+            </Tooltip>
+            <Tooltip title="Studio Quality Mode" description="Formant-locked high-fidelity polyphonic vocal tuning">
+              <button
+                type="button"
+                className={`wb-btn-xs ${qualityMode === 'quality' ? 'is-cyan' : ''}`}
+                aria-pressed={qualityMode === 'quality'}
+                onClick={() => onUpdateParams({ qualityMode: 'quality' })}
+              >
+                QUALITY
+              </button>
+            </Tooltip>
+          </div>
         </div>
 
         <div className="wb-param-grid-4">
@@ -3750,11 +3987,24 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
   }
 
   if (device.kind === 'modulator') {
-    const mode = strParam(p, 'mode', 'chorus');
+    const mode = strParam(p, 'mode', 'chorus').toLowerCase();
     const shape = strParam(p, 'shape', 'sine');
     const sync = boolParam(p, 'sync', false);
     const division = strParam(p, 'division', '1/4');
+    const audioRate = boolParam(p, 'audioRate', false);
+    const morph = numParam(p, 'morph', 0);
     const phaserStages = numParam(p, 'phaserStages', 6) <= 4 ? 4 : 6;
+    const modModes = [
+      { id: 'chorus', label: 'CHORUS' },
+      { id: 'flanger', label: 'FLANGER' },
+      { id: 'phaser', label: 'PHASER' },
+      { id: 'tremolo', label: 'TREMOLO' },
+      { id: 'autopan', label: 'AUTOPAN' },
+      { id: 'lfo', label: 'LFO' },
+      { id: 'flangeinv', label: 'FLANGE INV' },
+      { id: 'ensemble', label: 'ENSEMBLE' },
+      { id: 'vibe', label: 'VIBE' },
+    ] as const;
     const modShapes = [
       { id: 'sine', label: 'SIN', desc: 'sine waveform' },
       { id: 'triangle', label: 'TRI', desc: 'triangle waveform' },
@@ -3763,19 +4013,51 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
       { id: 'snh', label: 'S&H', desc: 'stepped sample-and-hold modulation' },
       { id: 'env', label: 'ENV', desc: 'envelope follower dynamics' },
     ] as const;
+
+    const modControls: React.ReactNode[] = [
+      <ParamSlider key="rateHz" {...midiProps} paramKey="rateHz" label="RATE" value={numParam(p, 'rateHz', 1.5)} min={0.05} max={audioRate ? 2000 : 14} step={audioRate ? 1 : 0.05} logScale={audioRate} defaultValue={1.5} color="var(--accent)" format={(v) => (sync ? division : audioRate && v >= 100 ? formatFreqHz(v) : `${v.toFixed(2)}Hz`)} onChange={(v) => onUpdateParams({ rateHz: v, sync: false })} />,
+      <ParamSlider key="depth" {...midiProps} paramKey="depth" label="DEPTH" value={numParam(p, 'depth', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ depth: v })} />,
+      <ParamSlider key="morph" {...midiProps} paramKey="morph" label="MORPH" value={morph} min={0} max={1} step={0.02} defaultValue={0} color="var(--violet)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ morph: v })} />,
+      <ParamSlider key="phase" {...midiProps} paramKey="phase" label="PHASE" value={numParam(p, 'phase', 0)} min={0} max={360} step={5} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v)}°`} onChange={(v) => onUpdateParams({ phase: v })} />,
+      <ParamSlider key="wet" {...midiProps} paramKey="wet" label="MIX" value={numParam(p, 'wet', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />,
+    ];
+    const modBank = sliceBank(modControls, 8, 4);
+
     return (
       <div data-guide="fx.module.chorus" className="wb-dev-body active-module">
         <div className="wb-dev-subbar">
           <div className="wb-pill-strip">
-            {(['chorus', 'flanger', 'phaser', 'tremolo', 'autopan', 'lfo'] as const).map((m) => (
+            {(['chorus', 'flanger', 'phaser', 'flangeinv', 'ensemble', 'vibe'] as const).map((m) => (
               <Tooltip key={m} title={`${m.toUpperCase()} Mode`} description={`Switch modulation processor to ${m}`}>
                 <button type="button" className={`wb-preset-pill ${mode === m ? 'active' : ''}`} onClick={() => onUpdateParams({ mode: m })}>
-                  {m.toUpperCase()}
+                  {m === 'flangeinv' ? 'FLG-INV' : m === 'ensemble' ? 'ENS' : m.toUpperCase()}
                 </button>
               </Tooltip>
             ))}
+            <select
+              className="wb-mini-select"
+              aria-label="Modulator mode"
+              value={mode}
+              onChange={(e) => onUpdateParams({ mode: e.target.value })}
+            >
+              {modModes.map((mm) => (
+                <option key={mm.id} value={mm.id}>
+                  {mm.label}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="wb-pill-strip">
+            <Tooltip title="Audio-Rate Modulation" description="Unlock modulation speed up to 2 kHz for FM-like metallic textures">
+              <button
+                type="button"
+                className={`wb-btn-xs ${audioRate ? 'is-amber' : ''}`}
+                aria-pressed={audioRate}
+                onClick={() => onUpdateParams({ audioRate: !audioRate, ...(audioRate ? {} : { sync: false }) })}
+              >
+                AUDIO RT
+              </button>
+            </Tooltip>
             <Tooltip title="Tempo Sync" description="Lock modulation speed to project BPM rhythmic divisions">
               <button
                 type="button"
@@ -3829,14 +4111,10 @@ export const DeviceEditor: React.FC<DeviceEditorProps> = (props) => {
                 </button>
               </Tooltip>
             ))}
+            {renderStockBankPager(modBank.safePage, modBank.total)}
           </div>
         </div>
-        <div className="wb-param-grid-4">
-          <ParamSlider {...midiProps} paramKey="rateHz" label="RATE" value={numParam(p, 'rateHz', 1.5)} min={0.05} max={14} step={0.05} defaultValue={1.5} color="var(--accent)" format={(v) => (sync ? division : `${v.toFixed(2)}Hz`)} onChange={(v) => onUpdateParams({ rateHz: v, sync: false })} />
-          <ParamSlider {...midiProps} paramKey="depth" label="DEPTH" value={numParam(p, 'depth', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--primary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ depth: v })} />
-          <ParamSlider {...midiProps} paramKey="phase" label="PHASE" value={numParam(p, 'phase', 0)} min={0} max={360} step={5} defaultValue={0} color="var(--amber)" format={(v) => `${Math.round(v)}°`} onChange={(v) => onUpdateParams({ phase: v })} />
-          <ParamSlider {...midiProps} paramKey="wet" label="MIX" value={numParam(p, 'wet', 0.5)} min={0} max={1} step={0.02} defaultValue={0.5} color="var(--secondary)" format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateParams({ wet: v })} />
-        </div>
+        <div className="wb-param-grid-4">{modBank.visible}</div>
       </div>
     );
   }
