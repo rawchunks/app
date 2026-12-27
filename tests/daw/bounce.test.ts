@@ -836,7 +836,7 @@ describe('Phase 0 Client DSP Contracts, Real WASM Bounce, BS.1770-4 & Store Life
       ),
     ).toBe(true);
 
-    // 3. Mix Assistant device filter strips wclap & non-stock kinds, keeps stock devices
+    // 3. Mix Assistant device filter preserves stock devices AND wclap telemetry (never strips plugins)
     const filtered = filterAssistantDevices([
       { id: 'd1', kind: 'eq', name: 'EQ', enabled: true, params: {} },
       { id: 'd2', kind: 'wclap', name: 'Amp', pluginId: 'space.rawchunks.amp', enabled: true, params: {} },
@@ -844,7 +844,7 @@ describe('Phase 0 Client DSP Contracts, Real WASM Bounce, BS.1770-4 & Store Life
       { id: 'd4', kind: 'wclap', name: 'Synth', pluginId: 'space.rawchunks.synth', enabled: true, params: {} },
       { id: 'd5', kind: 'limiter', name: 'Limiter', enabled: true, params: {} },
     ]);
-    expect(filtered.map((d) => d.kind)).toEqual(['eq', 'comp', 'limiter']);
+    expect(filtered.map((d) => d.kind)).toEqual(['eq', 'wclap', 'comp', 'wclap', 'limiter']);
   });
 
   it('bounces clip fades/gain/pan/warp markers, Aux A/B returns, and freezes a Strudel pattern track cleanly', async () => {

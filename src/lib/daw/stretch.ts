@@ -1,13 +1,40 @@
 /**
  * Off-Main-Thread Decoupled Clip Time-Stretching & Elastic Warp (`stretch.ts`)
- * - Routes `elastic` & `spectral` stretching through genuine `signalsmith-stretch@1.3.2` inline WASM
+ * - Routes `elastic`, `spectral`, and `sliced` stretching through clean-room `@rawchunks/dsp` `engine.wasm`
  *   inside the dedicated `worker/bounce.ts` Web Worker (with formant preservation & piecewise warp maps)
  */
 
-import type { ClipAnchor, WarpMarker, WarpMode } from './types';
+import {
+  encodeWarpMode,
+  resolveClipWarpMode,
+  type ClipAnchor,
+  type WarpMarker,
+  type WarpMode,
+} from './types';
 import { createStereoAudioBuffer } from './logger';
 import type { BounceWorkerResponse, WorkerStretchMode } from './worker/bounce';
 import { callBounceWorker } from './worker/pool';
+
+export { encodeWarpMode, resolveClipWarpMode };
+
+function toWorkerStretchMode(mode?: WarpMode): WorkerStretchMode {
+  switch (mode) {
+    case 'transient':
+    case 'sliced':
+      return 'sliced';
+    case 'solo':
+    case 'spectral':
+      return 'spectral';
+    case 'granular':
+      return 'granular';
+    case 'polyphonic':
+    case 'elastic':
+    case 'off':
+    case 'repitch':
+    default:
+      return 'elastic';
+  }
+}
 
 export interface StretchOptions {
   /** Time stretch multiplier (>1.0 = slower/longer, <1.0 = faster/shorter). */
@@ -137,8 +164,8 @@ export function warpMarkersToPlacementAnchors(
 }
 
 /**
- * Executes polyphonic `signalsmith-stretch` WASM time-stretching or piecewise warping off the main thread
- * inside `worker/bounce.ts` with zero-copy ArrayBuffer transfer.
+ * Executes clean-room `@rawchunks/dsp` `engine.wasm` polyphonic time-stretching or piecewise warping
+ * off the main thread inside `worker/bounce.ts` with zero-copy ArrayBuffer transfer.
  */
 export async function stretchPcmOffThread(
   left: Float32Array,
@@ -179,7 +206,7 @@ export async function stretchPcmOffThread(
 }
 
 /**
- * Time-stretches an `AudioBuffer` 100% off the main thread via real `signalsmith-stretch` WASM.
+ * Time-stretches an `AudioBuffer` 100% off the main thread via `@rawchunks/dsp` `engine.wasm`.
  */
 export async function stretchAudioBuffer(
   source: AudioBuffer,
@@ -188,7 +215,7 @@ export async function stretchAudioBuffer(
   const timeRatio = Math.max(0.25, Math.min(4.0, Number(opts.timeRatio) || 1.0));
   const semitones = Number(opts.semitones) || 0;
   const formantSemitones = Number(opts.formantSemitones) || 0;
-  const mode: WorkerStretchMode = opts.mode ?? 'elastic';
+  const mode: WorkerStretchMode = toWorkerStretchMode(opts.mode);
 
   if (
     Math.abs(timeRatio - 1.0) < 1e-3 &&
@@ -295,7 +322,7 @@ export async function warpAudioBuffer(
     targetDurationSec?: number;
   },
 ): Promise<AudioBuffer> {
-  const mode: WorkerStretchMode = opts?.mode ?? 'elastic';
+  const mode: WorkerStretchMode = toWorkerStretchMode(opts?.mode);
   const semitones = Number(opts?.semitones) || 0;
   const formantSemitones = Number(opts?.formantSemitones) || 0;
   const segments = buildWarpSegments(markers, source.duration, opts?.targetDurationSec);

@@ -5,12 +5,20 @@
  * - Pure-Rust lossless FLAC (`flacenc` Apache-2.0), CBR MP3 (`audio2mp3-core` MIT/Apache-2.0), & ITU-R BS.2076 ADM BWF
  * - Browser-native Opus/AAC container muxing via `mediabunny` (`AudioSample` f32-planar — zero `AudioBuffer`)
  * - Exact ITU-R BS.1770-4 integrated LUFS & 4× True-Peak measurement + normalization
- * - Real `signalsmith-stretch@1.3.2` inline WASM polyphonic time-stretching & formant-preserving pitch shifting
+ * - Native clean-room Rust `engine.wasm` polyphonic elastic time-stretching, WSOLA transient preservation & formant-locked pitch shifting
  */
 
 import { DEVICE_KIND_MAP, WASM_URL, encodeDeviceParams } from '@rawchunks/dsp';
-import signalsmithRaw from 'signalsmith-stretch?raw';
+import {
+  ClapInstance as ClapWorkerInstance,
+  MAX_CLAP_EVENTS,
+  SYNTH_PLUGIN_ID,
+  createSandboxedWasiImports,
+  decodeBase64Bytes,
+} from '../clap';
 import type { PitchBlob } from '../types';
+
+export { ClapWorkerInstance };
 import {
   analyzeReferenceMetrics,
   buildStockDeviceParamMaps,
@@ -42,6 +50,49 @@ export interface WorkerCodecWasmExports {
   get_ext_notes_ptr?(): number;
   get_ext_note_count?(): number;
   external_set_tail?(trackId: number, slotId: number, tailSamples: number): number;
+  external_set_sidechain?(trackId: number, slotId: number, hasSidechain: number): number;
+  event_push_note?(
+    trackId: number,
+    pitch: number,
+    velocity: number,
+    isOn: number,
+    sampleOffset: number,
+    channel: number,
+    pitchBend: number,
+    slide: number,
+    pressure: number,
+  ): number;
+  sampler_add_zone_slot?(
+    trackId: number,
+    slotId: number,
+    clipId: number,
+    lowNote: number,
+    highNote: number,
+    rootNote: number,
+    lowVel: number,
+    highVel: number,
+    startSec: number,
+    endSec: number,
+    loopMode: number,
+    gainDb: number,
+    pan: number,
+  ): number;
+  sampler_set_zone_ops?(
+    trackId: number,
+    slotId: number,
+    zoneIdx: number,
+    chokeGroup: number,
+    sliceOp: number,
+  ): number;
+  mod_add_route_curved?(
+    srcId: number,
+    targetTrack: number,
+    targetSlot: number,
+    targetParam: number,
+    depth: number,
+    bipolar: number,
+    curve: number,
+  ): number;
   blobs_set_list?(trackId: number, slotId: number, ptr: number, count: number): number;
   reverb_load_ir?(trackId: number, slotId: number, ptr: number, frames: number, channels: number): number;
   engine_set_render_quality?(offline: number): void;
@@ -62,6 +113,35 @@ export interface WorkerCodecWasmExports {
   adm_bwf_encode?(axmlPtr: number, axmlLen: number): number;
   wasm_alloc?(count: number): number;
   wasm_free?(ptr: number, count: number): void;
+  wasm_alloc_f64?(count: number): number;
+  wasm_free_f64?(ptr: number, count: number): void;
+  stretch_audio_stereo?(
+    inLPtr: number,
+    inRPtr: number,
+    frames: number,
+    sampleRate: number,
+    timeRatio: number,
+    semitones: number,
+    formantSemitones: number,
+    formantPreserve: number,
+    mode: number,
+  ): number;
+  stretch_audio_segments?(
+    inLPtr: number,
+    inRPtr: number,
+    frames: number,
+    sampleRate: number,
+    segsPtr: number,
+    segCount: number,
+    semitones: number,
+    formantSemitones: number,
+    formantPreserve: number,
+    mode: number,
+  ): number;
+  stretch_get_left_ptr?(): number;
+  stretch_get_right_ptr?(): number;
+  stretch_get_frames?(): number;
+  stretch_clear?(): void;
   bounce_begin(startSec: number, durationSec: number): number;
   bounce_begin_opts?(startSec: number, durationSec: number, honorMasterMute: number): number;
   bounce_is_active?(): number;
@@ -138,6 +218,18 @@ export interface OfflineBounceReverbIrSlot {
   samples: Float32Array;
 }
 
+export interface OfflineBounceMpeEvent {
+  sample: number;
+  trackNumId: number;
+  midi: number;
+  velocity: number;
+  isOn: number;
+  channel: number;
+  pitchBend: number;
+  slide: number;
+  pressure: number;
+}
+
 export interface WorkerAdmBwfKeyframe {
   rtimeSec: number;
   durationSec: number;
@@ -183,6 +275,7 @@ export type BounceWorkerRequest =
       wclapSlots?: OfflineBounceWclapSlot[];
       pitchBlobs?: OfflineBouncePitchBlobSlot[];
       reverbIrs?: OfflineBounceReverbIrSlot[];
+      mpeEvents?: OfflineBounceMpeEvent[];
       bpm?: number;
       timeSigNum?: number;
       timeSigDen?: number;
@@ -333,139 +426,6 @@ export type BounceWorkerResponse =
       result: MatchResult;
     }
   | { id: number; ok: false; error: string };
-
-// ---------- Self-Contained Zero-DOM CLAP 1.2.10 C-ABI Worker Host ----------
-
-const MAX_CLAP_BLOCK = 1024;
-const MAX_CLAP_EVENTS = 512;
-const SYNTH_PLUGIN_ID = 'space.rawchunks.synth';
-const CLAP_MAX_STATE_BYTES = 16 * 1024 * 1024;
-const CLAP_PARAM_IS_READONLY = 1 << 3;
-const CLAP_PARAM_IS_MODULATABLE = 1 << 10;
-const PARAM_KIND_MOD = 1;
-
-interface WorkerClapParamMeta {
-  min: number;
-  max: number;
-  default: number;
-  flags: number;
-}
-
-// Portable WASM trampoline for clap_input_events_t (s: size, g: get) + clap_output_events_t (p: try_push)
-const CLAP_EVENTS_TRAMPOLINE_WASM = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x0c, 0x02,
-  0x60, 0x01, 0x7f, 0x01, 0x7f,
-  0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
-  0x02, 0x19, 0x03,
-  0x03, 0x65, 0x6e, 0x76, 0x01, 0x73, 0x00, 0x00,
-  0x03, 0x65, 0x6e, 0x76, 0x01, 0x67, 0x00, 0x01,
-  0x03, 0x65, 0x6e, 0x76, 0x01, 0x70, 0x00, 0x01,
-  0x07, 0x0d, 0x03,
-  0x01, 0x73, 0x00, 0x00,
-  0x01, 0x67, 0x00, 0x01,
-  0x01, 0x70, 0x00, 0x02,
-]);
-
-// Portable WASM trampoline for clap_ostream_t.write / clap_istream_t.read: (i32,i32,i64)->i64
-const CLAP_STREAM_TRAMPOLINE_WASM = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x08, 0x01,
-  0x60, 0x03, 0x7f, 0x7f, 0x7e, 0x01, 0x7e,
-  0x02, 0x11, 0x02,
-  0x03, 0x65, 0x6e, 0x76, 0x01, 0x77, 0x00, 0x00,
-  0x03, 0x65, 0x6e, 0x76, 0x01, 0x72, 0x00, 0x00,
-  0x07, 0x09, 0x02,
-  0x01, 0x77, 0x00, 0x00,
-  0x01, 0x72, 0x00, 0x01,
-]);
-
-let cachedEventsTrampMod: WebAssembly.Module | null = null;
-let cachedStreamTrampMod: WebAssembly.Module | null = null;
-
-function getWorkerEventsTrampoline(): WebAssembly.Module {
-  if (!cachedEventsTrampMod) {
-    cachedEventsTrampMod = new WebAssembly.Module(CLAP_EVENTS_TRAMPOLINE_WASM);
-  }
-  return cachedEventsTrampMod;
-}
-
-function getWorkerStreamTrampoline(): WebAssembly.Module {
-  if (!cachedStreamTrampMod) {
-    cachedStreamTrampMod = new WebAssembly.Module(CLAP_STREAM_TRAMPOLINE_WASM);
-  }
-  return cachedStreamTrampMod;
-}
-
-function createWorkerWasiImports(): WebAssembly.Imports {
-  return {
-    wasi_snapshot_preview1: {
-      proc_exit: () => {},
-      fd_write: () => 0,
-      fd_close: () => 0,
-      fd_seek: () => 0,
-      fd_read: () => 0,
-      environ_sizes_get: () => 0,
-      environ_get: () => 0,
-      args_sizes_get: () => 0,
-      args_get: () => 0,
-      clock_time_get: () => 0,
-      random_get: () => 0,
-    },
-  };
-}
-
-function decodeBase64Worker(b64: string): Uint8Array {
-  if (typeof atob === 'function') {
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-  const buf = Buffer.from(b64, 'base64');
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-}
-
-function writeCStrWorker(memory: WebAssembly.Memory, alloc: (n: number) => number, str: string): number {
-  const ptr = alloc(str.length + 1) >>> 0;
-  const u8 = new Uint8Array(memory.buffer, ptr, str.length + 1);
-  for (let i = 0; i < str.length; i++) u8[i] = str.charCodeAt(i) & 0x7f;
-  u8[str.length] = 0;
-  return ptr;
-}
-
-function readCStrWorker(memory: WebAssembly.Memory, ptr: number, maxLen = 256): string {
-  if (!ptr || ptr >= memory.buffer.byteLength) return '';
-  const u8 = new Uint8Array(memory.buffer);
-  const limit = Math.min(u8.length, ptr + maxLen);
-  let end = ptr;
-  while (end < limit && u8[end] !== 0) end++;
-  let out = '';
-  for (let i = ptr; i < end; i++) out += String.fromCharCode(u8[i]);
-  return out;
-}
-
-function allocZeroedWorker(memory: WebAssembly.Memory, alloc: (n: number) => number, byteLength: number): number {
-  const ptr = alloc(byteLength) >>> 0;
-  if (ptr > 0 && ptr + byteLength <= memory.buffer.byteLength) {
-    new Uint8Array(memory.buffer, ptr, byteLength).fill(0);
-  }
-  return ptr;
-}
-
-interface WorkerClapNoteEvent {
-  sample: number;
-  kind: 'on' | 'off' | 'expr' | 'param';
-  midi: number;
-  velocity: number;
-  channel: number;
-  expressionId?: number;
-  paramId?: number;
-  value?: number;
-}
-
-import { ClapInstance as ClapWorkerInstance } from '../clap';
-export { ClapWorkerInstance };
 
 let cachedWasmModulePromise: Promise<WebAssembly.Module> | null = null;
 let cachedWasmPromise: Promise<WorkerCodecWasmExports> | null = null;
@@ -642,116 +602,11 @@ function loadBouncePlanar(
   writeChan(1, right);
 }
 
-// ---------- Real `signalsmith-stretch@1.3.2` Inline WASM Polyphonic Time/Pitch Stretcher ----------
+// ---------- Native Clean-Room `@rawchunks/dsp` `engine.wasm` Polyphonic Time/Pitch Stretcher ----------
 
-interface SignalsmithWasmExports {
-  e: WebAssembly.Memory;
-  f: () => void; // __wasm_call_ctors
-  h: (channels: number, length: number) => number; // _setBuffers
-  i: () => number; // _blockSamples
-  j: () => number; // _intervalSamples
-  k: () => number; // _inputLatency
-  l: () => number; // _outputLatency
-  m: () => void; // _reset
-  n: (channels: number, sampleRate: number) => void; // _presetDefault
-  o: (channels: number, sampleRate: number) => void; // _presetCheaper
-  p: (channels: number, blockSamples: number, intervalSamples: number, splitComputation: number) => void; // _configure
-  r: (semitones: number, tonalityLimit: number) => void; // _setTransposeSemitones
-  t: (semitones: number, compensatePitch: number) => void; // _setFormantSemitones
-  u: (baseFreqNormalized: number) => void; // _setFormantBase
-  v: (inputSamples: number, playbackRate: number) => void; // _seek
-  w: (inputSamples: number, outputSamples: number) => void; // _process
-  x: (outputSamples: number) => void; // _flush
-  y: (argc: number, argv: number) => number; // _main
-}
-
-let cachedSignalsmithModule: WebAssembly.Module | null = null;
-
-function extractSignalsmithWasmBytes(source: string): Uint8Array {
-  const marker = 'data:application/octet-stream;base64,';
-  const fnIdx = source.indexOf('findWasmBinary()');
-  const startSearch = fnIdx >= 0 ? fnIdx : 0;
-  let b64Idx = source.indexOf(marker, startSearch);
-  if (b64Idx < 0) {
-    // Fallback to second occurrence if findWasmBinary() was minified differently
-    const first = source.indexOf(marker);
-    b64Idx = first >= 0 ? source.indexOf(marker, first + marker.length) : -1;
-  }
-  if (b64Idx < 0) {
-    throw new Error('Time-stretch engine payload is unavailable');
-  }
-  const quote = source[b64Idx - 1] === "'" ? "'" : '"';
-  const payloadStart = b64Idx + marker.length;
-  const payloadEnd = source.indexOf(quote, payloadStart);
-  if (payloadEnd <= payloadStart) {
-    throw new Error('Time-stretch engine payload is malformed');
-  }
-  return decodeBase64Worker(source.slice(payloadStart, payloadEnd));
-}
-
-function getSignalsmithWasmModule(): WebAssembly.Module {
-  if (!cachedSignalsmithModule) {
-    const wasmBytes = extractSignalsmithWasmBytes(signalsmithRaw);
-    const copy = new Uint8Array(wasmBytes.byteLength);
-    copy.set(wasmBytes);
-    cachedSignalsmithModule = new WebAssembly.Module(copy.buffer);
-  }
-  return cachedSignalsmithModule;
-}
-
-function instantiateSignalsmithStretch(): SignalsmithWasmExports {
-  const mod = getSignalsmithWasmModule();
-  let memoryRef: WebAssembly.Memory | null = null;
-  const instance = new WebAssembly.Instance(mod, {
-    a: {
-      // _random_get(buf, size) -> 0
-      a: (buf: number, size: number): number => {
-        if (!memoryRef || size <= 0) return 0;
-        const view = new Uint8Array(memoryRef.buffer, buf >>> 0, size >>> 0);
-        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-          crypto.getRandomValues(view);
-        } else {
-          for (let i = 0; i < view.length; i++) view[i] = (i * 1103515245 + 12345) & 0xff;
-        }
-        return 0;
-      },
-      // _emscripten_resize_heap(requestedSize) -> 1 | 0
-      b: (requestedSize: number): number => {
-        if (!memoryRef) return 0;
-        const want = requestedSize >>> 0;
-        const cur = memoryRef.buffer.byteLength;
-        if (want <= cur) return 1;
-        const pages = Math.ceil((want - cur) / 65536);
-        try {
-          memoryRef.grow(Math.max(1, pages));
-          return 1;
-        } catch (err) {
-          console.warn('[stretch] memory growth failed:', err);
-          return 0;
-        }
-      },
-      // __emscripten_memcpy_js(dest, src, num)
-      c: (dest: number, src: number, num: number): void => {
-        if (!memoryRef || num <= 0) return;
-        const u8 = new Uint8Array(memoryRef.buffer);
-        u8.copyWithin(dest >>> 0, src >>> 0, (src >>> 0) + (num >>> 0));
-      },
-      // __abort_js()
-      d: (): never => {
-        throw new Error('Time-stretch engine halted unexpectedly');
-      },
-    },
-  });
-  const exp = instance.exports as unknown as SignalsmithWasmExports;
-  memoryRef = exp.e;
-  exp.f();
-  exp.y(0, 0);
-  return exp;
-}
-
-export interface SignalsmithStretchParams {
+export interface EngineStretchParams {
   semitones: number;
-  mode: 'elastic' | 'spectral';
+  mode: 'elastic' | 'spectral' | 'sliced';
   formantSemitones?: number;
   formantCompensation?: boolean;
   formantBaseHz?: number;
@@ -759,177 +614,104 @@ export interface SignalsmithStretchParams {
 }
 
 /**
- * Genuine polyphonic phase-vocoder time-stretching, pitch-shifting & piecewise warp
- * powered directly by `signalsmith-stretch@1.3.2` inline WASM (with formant preservation).
+ * Polyphonic stereo-locked IPL phase-vocoder, WSOLA transient preservation & True-Envelope
+ * formant-locked time-stretching executed directly in `@rawchunks/dsp` `engine.wasm`.
  */
-export function stretchWithSignalsmithWasm(
+export async function stretchWithEngineWasm(
   srcL: Float32Array,
   srcR: Float32Array,
   sampleRate: number,
   segments: readonly WorkerWarpSegment[],
-  params: SignalsmithStretchParams,
-): { left: Float32Array; right: Float32Array } {
+  params: EngineStretchParams,
+): Promise<{ left: Float32Array; right: Float32Array }> {
   const frames = Math.min(srcL.length, srcR.length);
   const sr = Math.max(8000, Math.round(sampleRate) || 48000);
   const totalOutSec =
     segments.length > 0
       ? segments[segments.length - 1].timelineEndSec
       : frames / sr;
-  const outFrames = Math.max(1, Math.round(totalOutSec * sr));
-  if (frames === 0 || outFrames === 0) {
-    return { left: new Float32Array(outFrames), right: new Float32Array(outFrames) };
+  const fallbackOutFrames = Math.max(1, Math.round(totalOutSec * sr));
+  if (frames === 0 || fallbackOutFrames === 0) {
+    return { left: new Float32Array(fallbackOutFrames), right: new Float32Array(fallbackOutFrames) };
   }
 
-  const exp = instantiateSignalsmithStretch();
-  const channels = 2;
-  if (params.mode === 'spectral') {
-    const blockSamples = Math.max(256, Math.round(0.12 * sr));
-    const intervalSamples = Math.max(64, Math.round(0.03 * sr));
-    exp.p(channels, blockSamples, intervalSamples, 1);
-    exp.m();
-  } else {
-    exp.n(channels, sr);
+  const wasm = await getWorkerWasm();
+  if (
+    typeof wasm.wasm_alloc !== 'function' ||
+    typeof wasm.wasm_free !== 'function' ||
+    typeof wasm.wasm_alloc_f64 !== 'function' ||
+    typeof wasm.wasm_free_f64 !== 'function' ||
+    typeof wasm.stretch_audio_segments !== 'function' ||
+    typeof wasm.stretch_get_left_ptr !== 'function' ||
+    typeof wasm.stretch_get_right_ptr !== 'function'
+  ) {
+    throw new Error('Time-stretch engine exports are unavailable');
   }
 
-  const inputLat = exp.k() >>> 0;
-  const outputLat = exp.l() >>> 0;
-  const blockSize = 256;
-  const bufLen = Math.max(2048, inputLat + outputLat, blockSize * 4 + 16);
-  const bufPtr = exp.h(channels, bufLen) >>> 0;
-  const lengthBytes = bufLen * 4;
-  const inLPtr = bufPtr;
-  const inRPtr = bufPtr + lengthBytes;
-  const outLPtr = bufPtr + lengthBytes * 2;
-  const outRPtr = bufPtr + lengthBytes * 3;
-
-  const semitones = Number.isFinite(params.semitones) ? Math.max(-48, Math.min(48, params.semitones)) : 0;
-  const tonalityHz =
-    typeof params.tonalityHz === 'number' && Number.isFinite(params.tonalityHz) && params.tonalityHz > 0
-      ? params.tonalityHz
-      : 8000;
+  const semitones = Number.isFinite(params.semitones) ? Math.max(-24, Math.min(24, params.semitones)) : 0;
   const formantSemi =
     typeof params.formantSemitones === 'number' && Number.isFinite(params.formantSemitones)
-      ? Math.max(-24, Math.min(24, params.formantSemitones))
+      ? Math.max(-12, Math.min(12, params.formantSemitones))
       : 0;
-  const formantComp = params.formantCompensation ? 1 : 0;
-  const formantBaseHz =
-    typeof params.formantBaseHz === 'number' && Number.isFinite(params.formantBaseHz) && params.formantBaseHz > 0
-      ? params.formantBaseHz
-      : 0;
+  const formantPreserve = params.formantCompensation || params.mode === 'spectral' ? 1 : 0;
+  // Engine stretch modes: 0 = Transient (WSOLA + verbatim attacks), 1 = Polyphonic (stereo IPL), 2 = Solo (formant-locked)
+  const modeCode = params.mode === 'sliced' ? 0 : params.mode === 'spectral' ? 2 : 1;
 
-  exp.r(semitones, tonalityHz / sr);
-  exp.t(formantSemi, formantComp);
-  exp.u(formantBaseHz / sr);
-
-  const outL = new Float32Array(outFrames);
-  const outR = new Float32Array(outFrames);
-
-  let segIdx = 0;
-  const lastSeg = segments[segments.length - 1];
-  const resolveSegmentIndex = (tSec: number): number => {
-    let idx = segIdx;
-    while (idx < segments.length - 1 && tSec >= segments[idx].timelineEndSec) {
-      idx++;
-    }
-    while (idx > 0 && tSec < segments[idx].timelineStartSec) {
-      idx--;
-    }
-    return idx;
-  };
-  const sourceSampleAtTimelineSec = (tSec: number, idx: number): number => {
-    const seg = segments[idx] ?? lastSeg;
-    const rate = Math.max(0.25, Math.min(4.0, Number.isFinite(seg.rate) && seg.rate > 0 ? seg.rate : 1.0));
-    const dt = Math.max(0, tSec - seg.timelineStartSec);
-    return Math.round((seg.sourceStartSec + dt * rate) * sr) + inputLat;
-  };
-  const fillInputWindow = (srcStart: number, count: number): void => {
-    if (count <= 0) return;
-    const mem = exp.e.buffer;
-    const inL = new Float32Array(mem, inLPtr, count);
-    const inR = new Float32Array(mem, inRPtr, count);
-    inL.fill(0);
-    inR.fill(0);
-    const copySrcStart = Math.max(0, srcStart);
-    const copySrcEnd = Math.min(frames, srcStart + count);
-    if (copySrcEnd > copySrcStart) {
-      const dstOff = copySrcStart - srcStart;
-      inL.set(srcL.subarray(copySrcStart, copySrcEnd), dstOff);
-      inR.set(srcR.subarray(copySrcStart, copySrcEnd), dstOff);
-    }
-  };
-
-  let inCursor = 0;
-  let prevSegIdx = -1;
-
-  for (let outPos = 0; outPos < outFrames; outPos += blockSize) {
-    const count = Math.min(blockSize, outFrames - outPos);
-    const startTimeSec = (outPos + outputLat) / sr;
-    const endTimeSec = (outPos + count + outputLat) / sr;
-    segIdx = resolveSegmentIndex(startTimeSec);
-    const seg = segments[segIdx] ?? lastSeg;
-    const rate = Math.max(0.25, Math.min(4.0, Number.isFinite(seg.rate) && seg.rate > 0 ? seg.rate : 1.0));
-
-    const expectedInStart = sourceSampleAtTimelineSec(startTimeSec, segIdx);
-    const endSegIdx = resolveSegmentIndex(endTimeSec);
-    const targetInEnd = sourceSampleAtTimelineSec(endTimeSec, endSegIdx);
-
-    const maxContinuousDrift = Math.max(8, Math.ceil(rate * 8));
-    const needsSeek =
-      outPos === 0 ||
-      targetInEnd < inCursor ||
-      (segIdx !== prevSegIdx && Math.abs(expectedInStart - inCursor) > maxContinuousDrift);
-
-    if (needsSeek) {
-      fillInputWindow(expectedInStart - bufLen, bufLen);
-      exp.v(bufLen, rate);
-      inCursor = expectedInStart;
-    }
-    prevSegIdx = segIdx;
-
-    const inputCount = Math.max(0, Math.min(bufLen, targetInEnd - inCursor));
-    if (inputCount > 0) {
-      fillInputWindow(inCursor, inputCount);
-      inCursor += inputCount;
-    }
-    exp.w(inputCount, count);
-
-    const outMem = exp.e.buffer;
-    outL.set(new Float32Array(outMem, outLPtr, count), outPos);
-    outR.set(new Float32Array(outMem, outRPtr, count), outPos);
+  const segCount = segments.length;
+  const inLPtr = wasm.wasm_alloc(frames) >>> 0;
+  const inRPtr = wasm.wasm_alloc(frames) >>> 0;
+  const segsPtr = segCount > 0 ? (wasm.wasm_alloc_f64(segCount * 5) >>> 0) : 0;
+  if (!inLPtr || !inRPtr || (segCount > 0 && !segsPtr)) {
+    if (inLPtr) wasm.wasm_free(inLPtr, frames);
+    if (inRPtr) wasm.wasm_free(inRPtr, frames);
+    if (segsPtr) wasm.wasm_free_f64(segsPtr, segCount * 5);
+    throw new Error('Time-stretch buffer allocation failed');
   }
 
-  return { left: outL, right: outR };
-}
-
-function renderSlicedWarpWorker(
-  srcL: Float32Array,
-  srcR: Float32Array,
-  sr: number,
-  segments: readonly WorkerWarpSegment[],
-): { left: Float32Array; right: Float32Array } {
-  const frames = Math.min(srcL.length, srcR.length);
-  const totalOutSec = segments.length > 0 ? segments[segments.length - 1].timelineEndSec : frames / sr;
-  const outFrames = Math.max(128, Math.round(totalOutSec * sr));
-  const outL = new Float32Array(outFrames);
-  const outR = new Float32Array(outFrames);
-  const xfade = Math.min(128, Math.round(sr * 0.004));
-
-  for (const seg of segments) {
-    const dstStart = Math.max(0, Math.round(seg.timelineStartSec * sr));
-    const dstEnd = Math.min(outFrames, Math.round(seg.timelineEndSec * sr));
-    const srcStart = Math.max(0, Math.round(seg.sourceStartSec * sr));
-    const srcAvail = Math.max(1, Math.min(frames - srcStart, Math.round((seg.sourceEndSec - seg.sourceStartSec) * sr)));
-    const dstLen = Math.max(0, dstEnd - dstStart);
-    const copyLen = Math.min(dstLen, srcAvail);
-    for (let i = 0; i < copyLen; i++) {
-      let env = 1;
-      if (i < xfade) env *= 0.5 - 0.5 * Math.cos((Math.PI * i) / xfade);
-      if (copyLen - 1 - i < xfade) env *= 0.5 - 0.5 * Math.cos((Math.PI * (copyLen - 1 - i)) / xfade);
-      outL[dstStart + i] += srcL[srcStart + i] * env;
-      outR[dstStart + i] += srcR[srcStart + i] * env;
+  try {
+    // Re-read wasm.memory.buffer after all allocations so memory.grow never detaches typed views
+    new Float32Array(wasm.memory.buffer, inLPtr, frames).set(srcL.subarray(0, frames));
+    new Float32Array(wasm.memory.buffer, inRPtr, frames).set(srcR.subarray(0, frames));
+    if (segCount > 0) {
+      const segView = new Float64Array(wasm.memory.buffer, segsPtr, segCount * 5);
+      for (let i = 0; i < segCount; i++) {
+        const s = segments[i];
+        const base = i * 5;
+        segView[base] = s.sourceStartSec;
+        segView[base + 1] = s.sourceEndSec;
+        segView[base + 2] = s.timelineStartSec;
+        segView[base + 3] = s.timelineEndSec;
+        segView[base + 4] = s.rate;
+      }
     }
+
+    const rendered = wasm.stretch_audio_segments(
+      inLPtr,
+      inRPtr,
+      frames,
+      sr,
+      segsPtr,
+      segCount,
+      semitones,
+      formantSemi,
+      formantPreserve,
+      modeCode,
+    ) >>> 0;
+    if (rendered === 0) {
+      return { left: new Float32Array(fallbackOutFrames), right: new Float32Array(fallbackOutFrames) };
+    }
+    const outLPtr = wasm.stretch_get_left_ptr() >>> 0;
+    const outRPtr = wasm.stretch_get_right_ptr() >>> 0;
+    const memBuf = wasm.memory.buffer;
+    const left = new Float32Array(memBuf, outLPtr, rendered).slice();
+    const right = new Float32Array(memBuf, outRPtr, rendered).slice();
+    return { left, right };
+  } finally {
+    wasm.wasm_free(inLPtr, frames);
+    wasm.wasm_free(inRPtr, frames);
+    if (segsPtr) wasm.wasm_free_f64(segsPtr, segCount * 5);
+    wasm.stretch_clear?.();
   }
-  return { left: outL, right: outR };
 }
 
 function renderGranularWarpWorker(
@@ -1515,10 +1297,11 @@ export async function handleBounceRequest(
           pluginId: string;
           latencySamples: number;
           tailSamples: number;
+          hasSidechain: boolean;
         }> = [];
 
         if (msg.wclapSlots && msg.wclapSlots.length > 0) {
-          const wasiImports = createWorkerWasiImports();
+          const wasiImports = createSandboxedWasiImports();
           for (const slot of msg.wclapSlots) {
             if (!slot.wasmBytes || slot.wasmBytes.byteLength === 0) continue;
             const copy = new Uint8Array(slot.wasmBytes.byteLength);
@@ -1556,7 +1339,7 @@ export async function handleBounceRequest(
               slot.stateBytes && slot.stateBytes.byteLength > 0
                 ? slot.stateBytes
                 : slot.stateBase64
-                  ? decodeBase64Worker(slot.stateBase64)
+                  ? decodeBase64Bytes(slot.stateBase64)
                   : null;
             if (rawState && rawState.byteLength > 0) {
               clapInst.loadStateBytes(rawState);
@@ -1592,6 +1375,7 @@ export async function handleBounceRequest(
               pluginId: clapInst.pluginId || slot.pluginId || '',
               latencySamples: clapInst.latencySamples,
               tailSamples: clapInst.tailSamples,
+              hasSidechain: clapInst.hasSidechain,
             });
           }
         }
@@ -1651,6 +1435,9 @@ export async function handleBounceRequest(
             }
             if (sl.tailSamples > 0 && typeof wasm.external_set_tail === 'function') {
               wasm.external_set_tail(sl.trackNumId, sl.slotId, sl.tailSamples);
+            }
+            if (typeof wasm.external_set_sidechain === 'function') {
+              wasm.external_set_sidechain(sl.trackNumId, sl.slotId, sl.hasSidechain ? 1 : 0);
             }
           }
           // Load persisted Pitch-Blobs into mounted Pitch devices for exact offline/live parity
@@ -1719,13 +1506,39 @@ export async function handleBounceRequest(
               : wasm.bounce_begin(msg.startSec, msg.durationSec) >>> 0;
           const maxTailSec = Math.max(0, Math.min(30, Number(msg.maxTailSec ?? 0) || 0));
           const maxCapFrames = totalFrames + Math.ceil((maxTailSec + 1) * sr);
+          const mpeEvents =
+            Array.isArray(msg.mpeEvents) && msg.mpeEvents.length > 0
+              ? [...msg.mpeEvents].sort((a, b) => a.sample - b.sample || a.isOn - b.isOn)
+              : [];
+          let mpeCursor = 0;
+          const CHUNK_FRAMES = 4096;
           let rendered = 0;
           while (
             typeof wasm.bounce_is_active === 'function'
               ? wasm.bounce_is_active() !== 0 && rendered < maxCapFrames
               : rendered < totalFrames
           ) {
-            const next = wasm.bounce_chunk(4096) >>> 0;
+            const chunkLen =
+              rendered < totalFrames ? Math.min(CHUNK_FRAMES, totalFrames - rendered) : CHUNK_FRAMES;
+            if (mpeEvents.length > 0 && typeof wasm.event_push_note === 'function') {
+              const chunkEnd = rendered + chunkLen;
+              while (mpeCursor < mpeEvents.length && mpeEvents[mpeCursor].sample < chunkEnd) {
+                const ev = mpeEvents[mpeCursor++];
+                const offset = Math.max(0, Math.min(chunkLen - 1, ev.sample - rendered));
+                wasm.event_push_note(
+                  ev.trackNumId >>> 0,
+                  ev.midi >>> 0,
+                  ev.velocity,
+                  ev.isOn >>> 0,
+                  offset >>> 0,
+                  ev.channel >>> 0,
+                  ev.pitchBend,
+                  ev.slide,
+                  ev.pressure,
+                );
+              }
+            }
+            const next = wasm.bounce_chunk(chunkLen) >>> 0;
             if (next <= rendered) break;
             rendered = next;
           }
@@ -2078,14 +1891,12 @@ export async function handleBounceRequest(
               ];
 
         let stretched: { left: Float32Array; right: Float32Array };
-        if (mode === 'sliced') {
-          stretched = renderSlicedWarpWorker(msg.left, msg.right, sr, segments);
-        } else if (mode === 'granular') {
+        if (mode === 'granular') {
           stretched = renderGranularWarpWorker(msg.left, msg.right, sr, segments);
         } else {
-          stretched = stretchWithSignalsmithWasm(msg.left, msg.right, sr, segments, {
+          stretched = await stretchWithEngineWasm(msg.left, msg.right, sr, segments, {
             semitones: msg.semitones,
-            mode: mode === 'spectral' ? 'spectral' : 'elastic',
+            mode: mode === 'sliced' ? 'sliced' : mode === 'spectral' ? 'spectral' : 'elastic',
             formantSemitones: msg.formantSemitones,
             formantCompensation: msg.formantCompensation,
             formantBaseHz: msg.formantBaseHz,
