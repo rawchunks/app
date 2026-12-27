@@ -225,7 +225,7 @@ describe('Offline Bounce Parity, Routing Truth, Goniometer, AI Inversions & mast
     vi.restoreAllMocks();
   });
 
-  it('honors monoMaster on real engine.wasm offline bounce (anti-phase cancellation & mono sum)', async () => {
+  it('never collapses stereo offline bounce when Master monoMaster or monitor dim is enabled', async () => {
     const sr = 48000;
     const dur = 0.25;
     const frames = Math.round(sr * dur);
@@ -248,35 +248,30 @@ describe('Offline Bounce Parity, Routing Truth, Goniometer, AI Inversions & mast
       0,
       { sampleRate: sr },
     );
-    const monoOut = await makeOfflineEngine(baseSession([antiMaster], dur, { monoMaster: true })).renderPcm(
-      ['master'],
-      dur,
-      0,
-      { sampleRate: sr, allowSilence: true },
-    );
-
-    const stereoRms = measureWindowRms(stereoOut.channels[0], 0.02, 0.22, sr);
-    const monoRms = measureWindowRms(monoOut.channels[0], 0.02, 0.22, sr);
-    expect(stereoRms).toBeGreaterThan(0.25);
-    expect(monoRms).toBeLessThan(1e-4);
-
-    // Hard-left stereo signal becomes identical L === R under monoMaster: true
-    const hardLeftMaster = makeTrack('master', {
-      clips: [{ id: 'c2', name: 'HardL', url: hardLeftUrl, startTime: 0, offset: 0, duration: dur }],
-    });
-    const summed = await makeOfflineEngine(baseSession([hardLeftMaster], dur, { monoMaster: true })).renderPcm(
+    const monitorMonoOut = await makeOfflineEngine(baseSession([antiMaster], dur, { monoMaster: true })).renderPcm(
       ['master'],
       dur,
       0,
       { sampleRate: sr },
     );
-    let maxLrDiff = 0;
-    for (let i = 0; i < summed.channels[0].length; i++) {
-      const d = Math.abs(summed.channels[0][i] - summed.channels[1][i]);
-      if (d > maxLrDiff) maxLrDiff = d;
-    }
-    expect(measureWindowRms(summed.channels[0], 0.02, 0.22, sr)).toBeGreaterThan(0.1);
-    expect(maxLrDiff).toBeLessThan(1e-4);
+
+    const stereoRms = measureWindowRms(stereoOut.channels[0], 0.02, 0.22, sr);
+    const monitorMonoRms = measureWindowRms(monitorMonoOut.channels[0], 0.02, 0.22, sr);
+    expect(stereoRms).toBeGreaterThan(0.25);
+    expect(monitorMonoRms).toBeCloseTo(stereoRms, 3);
+
+    // Hard-left stereo signal remains stereo (L != R) even when monitor monoMaster is toggled on
+    const hardLeftMaster = makeTrack('master', {
+      clips: [{ id: 'c2', name: 'HardL', url: hardLeftUrl, startTime: 0, offset: 0, duration: dur }],
+    });
+    const bounced = await makeOfflineEngine(baseSession([hardLeftMaster], dur, { monoMaster: true })).renderPcm(
+      ['master'],
+      dur,
+      0,
+      { sampleRate: sr },
+    );
+    expect(measureWindowRms(bounced.channels[0], 0.02, 0.22, sr)).toBeGreaterThan(0.25);
+    expect(measureWindowRms(bounced.channels[1], 0.02, 0.22, sr)).toBeLessThan(1e-4);
   });
 
   it('applies TempoMap, VCA Masters 1-4, Global Modulation Matrix, Aux 3-16 Return, and Custom Reverb IR in real engine.wasm offline bounce', async () => {
@@ -959,7 +954,7 @@ describe('Offline Bounce Parity, Routing Truth, Goniometer, AI Inversions & mast
     expect(diffWetRms).toBeGreaterThan(0.05);
   });
 
-  it('enforces offline Master-bus parity (Master mute silence & monoMaster Side cancellation) regardless of exportTargetIds', async () => {
+  it('enforces offline Master-bus parity (Master mute silence while preserving stereo Side when monitor monoMaster is enabled)', async () => {
     const sr = 48000;
     const dur = 0.25;
     const frames = Math.round(sr * dur);
@@ -1009,36 +1004,20 @@ describe('Offline Bounce Parity, Routing Truth, Goniometer, AI Inversions & mast
     expect(measureWindowRms(mutedOut.channels[0], 0.02, 0.22, sr)).toBeLessThan(1e-6);
     expect(measureWindowRms(mutedOut.channels[1], 0.02, 0.22, sr)).toBeLessThan(1e-6);
 
-    // Unmuted Master with monoMaster=true collapses Side 1 kHz to < -180 dBFS even when exportTargetIds omits 'master'
-    const monoSubmix = await makeOfflineEngine(
+    // Unmuted Master with monitor monoMaster=true preserves full stereo Side 1 kHz in offline exports
+    const stereoSubmix = await makeOfflineEngine(
       baseSession([unmutedMaster, vocalTrack], dur, { monoMaster: true }),
     ).renderPcm(['t-voc'], dur, 0, { sampleRate: sr });
-    const diffSide = new Float32Array(monoSubmix.channels[0].length);
+    const diffSide = new Float32Array(stereoSubmix.channels[0].length);
     for (let i = 0; i < diffSide.length; i++) {
-      diffSide[i] = 0.5 * (monoSubmix.channels[0][i] - monoSubmix.channels[1][i]);
+      diffSide[i] = 0.5 * (stereoSubmix.channels[0][i] - stereoSubmix.channels[1][i]);
     }
-    const midRms = measureWindowRms(monoSubmix.channels[0], 0.02, 0.22, sr);
+    const midRms = measureWindowRms(stereoSubmix.channels[0], 0.02, 0.22, sr);
     const sideRms = measureWindowRms(diffSide, 0.02, 0.22, sr);
-    // Measure exact 1 kHz Side tone bin amplitude (matching Phase A -180 dBFS Side rejection gate)
-    const measureToneDb = (buf: Float32Array, freqHz: number, startSec: number, endSec: number) => {
-      const s0 = Math.round(startSec * sr);
-      const s1 = Math.min(buf.length, Math.round(endSec * sr));
-      let re = 0;
-      let im = 0;
-      const n = Math.max(1, s1 - s0);
-      for (let i = s0; i < s1; i++) {
-        const ph = (2 * Math.PI * freqHz * i) / sr;
-        re += buf[i] * Math.cos(ph);
-        im += buf[i] * Math.sin(ph);
-      }
-      const mag = (Math.SQRT2 * Math.hypot(re, im)) / n;
-      return mag > 1e-12 ? 20 * Math.log10(mag) : -240;
-    };
     expect(midRms).toBeGreaterThan(0.1);
-    expect(sideRms).toBeLessThan(1e-7);
-    expect(measureToneDb(diffSide, 1000, 0.05, 0.22)).toBeLessThan(-180);
+    expect(sideRms).toBeGreaterThan(0.18);
 
-    // Even with no 'master' track entry in state.tracks, monoMaster=true collapses Track 0 Side 1 kHz to < -180 dBFS
+    // Even with no 'master' track entry in state.tracks, monitor monoMaster=true preserves Track 0 stereo Side
     const noMasterTrackOut = await makeOfflineEngine(
       baseSession([vocalTrack], dur, { monoMaster: true }),
     ).renderPcm(['t-voc'], dur, 0, { sampleRate: sr });
@@ -1046,8 +1025,7 @@ describe('Offline Bounce Parity, Routing Truth, Goniometer, AI Inversions & mast
     for (let i = 0; i < diffSideNoMaster.length; i++) {
       diffSideNoMaster[i] = 0.5 * (noMasterTrackOut.channels[0][i] - noMasterTrackOut.channels[1][i]);
     }
-    expect(measureWindowRms(diffSideNoMaster, 0.02, 0.22, sr)).toBeLessThan(1e-7);
-    expect(measureToneDb(diffSideNoMaster, 1000, 0.05, 0.22)).toBeLessThan(-180);
+    expect(measureWindowRms(diffSideNoMaster, 0.02, 0.22, sr)).toBeGreaterThan(0.18);
   });
 
   it('renders non-silent Acoustic Diff audio for synth.wasm, Drums, Strudel, spatial:* Orbit automation, and WCLAP automation', async () => {
@@ -1231,7 +1209,7 @@ describe('Offline Bounce Parity, Routing Truth, Goniometer, AI Inversions & mast
 
   it('exposes real modulatable .wclap manifest parameters in ModulateBar even when device.params is empty', async () => {
     const shelf = await fetchPluginShelf();
-    expect(shelf.length).toBe(13);
+    expect(shelf.length).toBe(23);
     const mtransManifest = wclapHost.getManifest('space.rawchunks.mtrans');
     expect(mtransManifest).toBeDefined();
     expect(mtransManifest!.params.length).toBeGreaterThan(0);

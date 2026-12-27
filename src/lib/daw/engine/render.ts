@@ -3,10 +3,12 @@ import {
   DEFAULT_FX,
   DEFAULT_SPATIAL,
   ORBIT_PLUGIN_ID,
+  SWARM_PLUGIN_ID,
   SYNTH_PLUGIN_ID,
   VOCODER_PLUGIN_ID,
   createSynthDevice,
   encodeSynthWave,
+  encodeWarpMode,
   isIdentityWaveSculpt,
   isInstrumentPlugin,
   isOrbitPluginDevice,
@@ -64,9 +66,12 @@ import type {
 import type { MatchOptions, MatchResult } from '../match';
 import { callBounceWorker } from '../worker/pool';
 import {
-  allocClapHost,
-  allocZeroed,
-  base64ToBytes,
+  CLAP_PARAM_IS_MODULATABLE,
+  ClapInstance as ClapOfflineInstance,
+  MAX_CLAP_EVENTS,
+  createSandboxedWasiImports,
+} from '../clap';
+import {
   bytesToBase64,
   encodeOrb1Chunk,
   encodeRcstState,
@@ -74,12 +79,11 @@ import {
   fetchPluginShelf,
   fetchPluginWasmBytes,
   fetchShelfAssetBytes,
-  getEventsTrampolineModule,
-  getStreamTrampolineModule,
-  migrateRetiredDevice,
   resolvePluginWeightAssetKey,
   wclapHost,
 } from '../wclap';
+
+export { CLAP_PARAM_IS_MODULATABLE, ClapOfflineInstance };
 import type { EngineContext, SessionState } from './context';
 import {
   computeReversedOffset,
@@ -154,6 +158,7 @@ interface OfflineEngineWasm {
   get_ext_param_kinds_ptr?(): number;
   get_ext_param_count?(): number;
   external_set_tail?(trackId: number, slotId: number, tailSamples: number): number;
+  external_set_sidechain?(trackId: number, slotId: number, hasSidechain: number): number;
   blobs_set_list?(trackId: number, slotId: number, ptr: number, count: number): number;
   reverb_load_ir?(trackId: number, slotId: number, ptr: number, len: number, channels: number): number;
   wasm_alloc?(count: number): number;
@@ -222,6 +227,7 @@ interface OfflineEngineWasm {
     timelineSec: number,
     sourceSec: number,
   ): number;
+  clip_set_warp_mode?(trackIdx: number, placementIdx: number, warpMode: number): number;
   placement_add_anchor?(
     trackId: number,
     placementIdx: number,
@@ -330,12 +336,34 @@ interface OfflineEngineWasm {
     zoneIdx: number,
     clipId: number,
   ): number;
+  sampler_add_zone_slot?(
+    trackId: number,
+    slotId: number,
+    clipId: number,
+    lowNote: number,
+    highNote: number,
+    rootNote: number,
+    lowVel: number,
+    highVel: number,
+    startSec: number,
+    endSec: number,
+    loopMode: number,
+    gainDb: number,
+    pan: number,
+  ): number;
   sampler_set_zone_rr?(
     trackIdx: number,
     devIdx: number,
     zoneIdx: number,
     rrGroup: number,
     rrIndex: number,
+  ): number;
+  sampler_set_zone_ops?(
+    trackIdx: number,
+    devIdx: number,
+    zoneIdx: number,
+    chokeGroup: number,
+    sliceOp: number,
   ): number;
   engine_set_render_quality?(offline: number): void;
   engine_drum_set_choke_group?(trackId: number, voice: number, group: number): void;
@@ -377,6 +405,15 @@ interface OfflineEngineWasm {
     targetParam: number,
     depth: number,
     bipolar: number,
+  ): number;
+  mod_add_route_curved?(
+    srcId: number,
+    targetTrack: number,
+    targetSlot: number,
+    targetParam: number,
+    depth: number,
+    bipolar: number,
+    curve: number,
   ): number;
   mod_set_macro?(id: number, value: number): number;
   track_set_send?(
@@ -420,9 +457,29 @@ const DEVICE_KIND_TO_RUST: Record<DeviceKind, number> = {
   drums: 12,
   sampler: 13,
   filter: 14,
+  clipper: 15,
   wclap: 16,
   exciter: 17,
 };
+
+/**
+ * Incremental Web Audio 1.1 `OfflineAudioContext.startRendering(chunkSize)` helper:
+ * uses chunked `startRendering(chunkSize)` when exposed by the browser runtime to avoid
+ * monolithic UI freezes on long audio buffers, falling back cleanly to standard `startRendering()`.
+ */
+export async function renderIncrementalOfflineAudioContext(
+  ctx: OfflineAudioContext,
+  chunkSize = 65536,
+): Promise<AudioBuffer> {
+  const ext = ctx as OfflineAudioContext & {
+    startRendering: (size?: number) => Promise<AudioBuffer>;
+  };
+  try {
+    return await ext.startRendering(Math.max(128, Math.round(chunkSize)));
+  } catch {
+    return ctx.startRendering();
+  }
+}
 
 const AUTO_TARGET_TO_RUST: Record<string, number> = {
   volume: 0,
@@ -439,82 +496,7 @@ const AUTO_TARGET_TO_RUST: Record<string, number> = {
   param: 7,
 };
 
-const MAX_CLAP_BLOCK = 1024;
-const MAX_CLAP_EVENTS = 512;
-const CLAP_PARAM_IS_READONLY = 1 << 3;
-export const CLAP_PARAM_IS_MODULATABLE = 1 << 10;
-const PARAM_KIND_MOD = 1;
-
-interface OfflineClapParamMeta {
-  min: number;
-  max: number;
-  default: number;
-  flags: number;
-}
-
-interface OfflineClapNoteEvent {
-  sample: number;
-  kind: 'on' | 'off' | 'expr' | 'param';
-  midi: number;
-  velocity: number;
-  channel: number;
-  exprId?: number;
-  exprVal?: number;
-  paramId?: number;
-  paramVal?: number;
-}
-
 let cachedEngineModule: Promise<WebAssembly.Module> | null = null;
-
-function createSandboxedWasiImports() {
-  return {
-    wasi_snapshot_preview1: {
-      proc_exit: () => {},
-      fd_write: () => 0,
-      fd_close: () => 0,
-      fd_seek: () => 0,
-      fd_read: () => 0,
-      environ_sizes_get: () => 0,
-      environ_get: () => 0,
-      args_sizes_get: () => 0,
-      args_get: () => 0,
-      clock_time_get: () => 0,
-      random_get: () => 0,
-    },
-  };
-}
-
-function writeCStr(memory: WebAssembly.Memory, alloc: (n: number) => number, str: string): number {
-  const ptr = alloc(str.length + 1);
-  const u8 = new Uint8Array(memory.buffer, ptr, str.length + 1);
-  for (let i = 0; i < str.length; i++) u8[i] = str.charCodeAt(i) & 0x7f;
-  u8[str.length] = 0;
-  return ptr;
-}
-
-function readCStr(memory: WebAssembly.Memory, ptr: number, maxLen = 256): string {
-  if (!ptr || ptr >= memory.buffer.byteLength) return '';
-  const u8 = new Uint8Array(memory.buffer);
-  const limit = Math.min(u8.length, ptr + maxLen);
-  let end = ptr;
-  while (end < limit && u8[end] !== 0) end++;
-  let out = '';
-  for (let i = ptr; i < end; i++) out += String.fromCharCode(u8[i]);
-  return out;
-}
-
-interface OfflineClapRawNote {
-  kind: number;
-  key: number;
-  value: number;
-  channel: number;
-  offset: number;
-  exprId: number;
-  port: number;
-}
-
-import { ClapInstance as ClapOfflineInstance } from '../clap';
-export { ClapOfflineInstance };
 
 async function getEngineWasmModule(): Promise<WebAssembly.Module> {
   if (!cachedEngineModule) {
@@ -582,6 +564,7 @@ function createOfflineTapeRecorder(commands: OfflineBounceCommand[]): OfflineEng
     clip_set_gain_pan: rec('clip_set_gain_pan'),
     clip_clear_warp_markers: rec('clip_clear_warp_markers'),
     clip_add_warp_marker: rec('clip_add_warp_marker'),
+    clip_set_warp_mode: rec('clip_set_warp_mode'),
     placement_add_anchor: rec('placement_add_anchor'),
     device_add: rec('device_add'),
     device_set_bypass: rec('device_set_bypass'),
@@ -1138,12 +1121,12 @@ export class RenderController {
       );
     });
 
-    // Offload engine.wasm + WCLAP offline bounces to dedicated `worker/bounce.ts` whenever
-    // Web Workers are available (only sample-accurate per-chunk MPE `event_push_note` runs direct).
+    // Offload ALL engine.wasm + WCLAP + sample-accurate MPE offline bounces to dedicated `worker/bounce.ts`
+    // whenever Web Workers are available (zero main-thread stalls even on MPE tracks!).
     const useWorkerBounce =
       typeof Worker !== 'undefined' &&
-      typeof window !== 'undefined' &&
-      !hasActiveMpeNotes;
+      typeof window !== 'undefined';
+    void hasActiveMpeNotes;
 
     const tapeClips: OfflineBounceClip[] = [];
     const tapeCommands: OfflineBounceCommand[] = [];
@@ -1670,6 +1653,7 @@ export class RenderController {
         if (clapInst.tailSamples > 0) {
           wasm.external_set_tail?.(numId, slotId, clapInst.tailSamples);
         }
+        wasm.external_set_sidechain?.(numId, slotId, clapInst.hasSidechain ? 1 : 0);
       };
 
       // 1. Configure mixer strips, clips, instruments, FX devices, WCLAPs, and spatial per track
@@ -1725,8 +1709,10 @@ export class RenderController {
               ? vol
               : 1.0
           : vol * gainScale;
-        const effectiveMono = !bypassFx && (bus.mono || (isMaster && Boolean(state.monoMaster)));
-        const masterWidth = bypassFx ? 1.0 : effectiveMono ? 0.0 : bus.width;
+        // Master MONO and DIM are Control Room monitor toggles — never collapse stereo width or dim offline bounces.
+        const stripMono = !bypassFx && !isMaster && Boolean(bus.mono);
+        const trackWidth = bypassFx ? 1.0 : stripMono ? 0.0 : bus.width;
+        const stripDim = !bypassFx && !isMaster && Boolean(bus.dim);
 
         wasm.track_set_mixer(
           numId,
@@ -1734,12 +1720,12 @@ export class RenderController {
           isMaster && !applyMasterBus ? 0.0 : pan,
           bypassFx || (isMaster && !applyMasterBus) ? 0 : bus.trimDb,
           bypassFx || (isMaster && !applyMasterBus) ? 0 : bus.hpfHz,
-          masterWidth,
+          trackWidth,
           !bypassFx && (!isMaster || applyMasterBus) && bus.polarity ? 1 : 0,
-          effectiveMono ? 1 : 0,
+          stripMono ? 1 : 0,
           stripMute ? 1 : 0,
           wasmSolo ? 1 : 0,
-          !bypassFx && (!isMaster || applyMasterBus) && bus.dim ? 1 : 0,
+          stripDim ? 1 : 0,
           bypassFx ? 0 : bus.sendA,
           bypassFx ? 0 : bus.sendB,
           outBusNum,
@@ -1965,6 +1951,7 @@ export class RenderController {
                 gain: makeup,
                 gainDb: clip.gainDb,
                 pan: clip.pan,
+                warpMode: clip.warpMode,
                 warpMarkers: clip.warpMarkers,
                 anchors: mergedAnchors,
                 ...(clip.gainEnvelope && clip.gainEnvelope.length > 0
@@ -2039,6 +2026,17 @@ export class RenderController {
                   wasm.clip_add_warp_marker(numId, pIdx >>> 0, m.timelineSec, m.sourceSec);
                 }
               }
+              if (
+                typeof wasm.clip_set_warp_mode === 'function' &&
+                (placement.warpMode !== undefined ||
+                  (placement.warpMarkers && placement.warpMarkers.length > 0))
+              ) {
+                wasm.clip_set_warp_mode(
+                  numId,
+                  pIdx >>> 0,
+                  placement.warpMode !== undefined ? encodeWarpMode(placement.warpMode) : 2,
+                );
+              }
               const srcClip = placement.clipId ? track.clips.find((c) => c.id === placement.clipId) : undefined;
               const effectiveAnchors =
                 placement.anchors && placement.anchors.length > 0
@@ -2102,11 +2100,11 @@ export class RenderController {
         const combinedDevices =
           isMaster && !applyMasterBus
             ? []
-            : fxConfigToDevices(track.id, track.fx ?? DEFAULT_FX, track.devices ?? []).map(
-                migrateRetiredDevice,
-              );
+            : fxConfigToDevices(track.id, track.fx ?? DEFAULT_FX, track.devices ?? []);
         for (const dev of combinedDevices) {
-          const isSynthWclap = isSynthPluginDevice(dev);
+          const isSynthWclap =
+            isSynthPluginDevice(dev) ||
+            (dev.kind === 'wclap' && dev.pluginId === SWARM_PLUGIN_ID);
           const isInst = dev.kind === 'drums' || dev.kind === 'sampler' || isSynthWclap;
           if (!isInst && bypassFx) continue;
           if (options?.bypassSpatial && isOrbitPluginDevice(dev)) continue;
@@ -2310,6 +2308,18 @@ export class RenderController {
                   Math.max(0, Math.min(255, Math.round(z.rrIndex ?? 0))),
                 );
               }
+              if (
+                typeof wasm.sampler_set_zone_ops === 'function' &&
+                ((z.chokeGroup ?? 0) > 0 || (z.sliceOp ?? 0) > 0)
+              ) {
+                wasm.sampler_set_zone_ops(
+                  numId,
+                  smSlotId,
+                  zIdx,
+                  Math.max(0, Math.min(7, Math.round(z.chokeGroup ?? 0))),
+                  Math.max(0, Math.min(255, Math.round(z.sliceOp ?? 0))),
+                );
+              }
             });
           } else if (!track.frozen && !hasExplicitDisabledSampler && instMounted?.has('sampler')) {
             const firstClip = track.clips[0];
@@ -2317,7 +2327,12 @@ export class RenderController {
               (firstClip ? uploadedClipIdByTrackClip.get(`${track.id}:${firstClip.id}`) : undefined) ??
               firstUploadedClipIdByTrack.get(track.id);
             if (cid !== undefined) {
-              wasm.sampler_add_zone(numId, cid, 0, 127, 60, 0, 1, 0, 0, 0, 0, 0);
+              const smSlotId = getSlotId(track.id, activeSamplerDev?.id ?? '__inst_sampler__');
+              if (typeof wasm.sampler_add_zone_slot === 'function') {
+                wasm.sampler_add_zone_slot(numId, smSlotId, cid, 0, 127, 60, 0, 1, 0, 0, 0, 0, 0);
+              } else {
+                wasm.sampler_add_zone(numId, cid, 0, 127, 60, 0, 1, 0, 0, 0, 0, 0);
+              }
             }
           }
 
@@ -2419,7 +2434,7 @@ export class RenderController {
                   });
                 }
 
-                if (hasMpe && !useWorkerBounce && typeof wasm.event_push_note === 'function') {
+                if (hasMpe && (useWorkerBounce || typeof wasm.event_push_note === 'function')) {
                   const noteStartSec = n.startSec ?? 0;
                   const noteEndSec = noteStartSec + Math.max(0.02, n.durationSec ?? 0.25);
                   if (noteEndSec > safeStart && noteStartSec < duration) {
@@ -2611,9 +2626,8 @@ export class RenderController {
         }
       }
 
-      // Ensure Track 0 Master summing bus honors `monoMaster` even when `state.tracks` omits a `'master'` entry
+      // Ensure Track 0 Master summing bus preserves full stereo width during offline bounce (never apply monitor monoMaster/dim)
       if (!requestedTracks.some((t) => t.id === 'master')) {
-        const effectiveMono = !bypassFx && Boolean(state.monoMaster);
         const stripMute = !hasAudibleNonMaster;
         wasm.track_set_mixer(
           0,
@@ -2621,9 +2635,9 @@ export class RenderController {
           0,
           0,
           0,
-          effectiveMono ? 0.0 : 1.0,
+          1.0,
           0,
-          effectiveMono ? 1 : 0,
+          0,
           stripMute ? 1 : 0,
           0,
           0,
@@ -2660,8 +2674,7 @@ export class RenderController {
           if (ch.soloSafe) {
             wasm.track_set_solo_safe?.(auxNumId, 1);
           }
-          for (const rawDev of ch.devices ?? []) {
-            const dev = migrateRetiredDevice(rawDev);
+          for (const dev of ch.devices ?? []) {
             if (!dev.enabled || dev.bypassed) continue;
             const slotId = getSlotId(auxTrackId, dev.id);
             if (dev.kind === 'wclap') {
@@ -2779,14 +2792,26 @@ export class RenderController {
                 ? route.targetParam
                 : resolveDeviceParamId(route.deviceKind ?? targetDev?.kind ?? 'eq', route.targetParam);
             if (targetParamId === null) continue;
-            wasm.mod_add_route?.(
-              Math.max(0, Math.min(31, Math.round(route.srcId))),
-              targetNumId,
-              targetSlotId,
-              targetParamId,
-              Number(route.depth) || 0,
-              route.bipolar ? 1 : 0,
-            );
+            if (route.curve !== undefined && typeof wasm.mod_add_route_curved === 'function') {
+              wasm.mod_add_route_curved(
+                Math.max(0, Math.min(31, Math.round(route.srcId))),
+                targetNumId,
+                targetSlotId,
+                targetParamId,
+                Number(route.depth) || 0,
+                route.bipolar ? 1 : 0,
+                Number(route.curve) || 0,
+              );
+            } else {
+              wasm.mod_add_route?.(
+                Math.max(0, Math.min(31, Math.round(route.srcId))),
+                targetNumId,
+                targetSlotId,
+                targetParamId,
+                Number(route.depth) || 0,
+                route.bipolar ? 1 : 0,
+              );
+            }
           }
         }
       }
@@ -2873,7 +2898,13 @@ export class RenderController {
                 slotId,
                 paramId,
                 pt.time,
-                scaleDeviceAutomationPoint(targetDev.kind, pKey, pt.value, trim),
+                scaleDeviceAutomationPoint(
+                  targetDev.kind,
+                  pKey,
+                  pt.value,
+                  trim,
+                  targetDev.pluginId,
+                ),
                 pt.curve ?? 0,
                 resolveAutoCurveMode(pt.curveMode),
               );
@@ -2945,6 +2976,7 @@ export class RenderController {
             ...(tapeWclapSlots.length > 0 ? { wclapSlots: tapeWclapSlots } : {}),
             ...(tapePitchBlobs.length > 0 ? { pitchBlobs: tapePitchBlobs } : {}),
             ...(tapeReverbIrs.length > 0 ? { reverbIrs: tapeReverbIrs } : {}),
+            ...(offlineMpeEvents.length > 0 ? { mpeEvents: offlineMpeEvents } : {}),
             bpm,
             timeSigNum,
             timeSigDen,
