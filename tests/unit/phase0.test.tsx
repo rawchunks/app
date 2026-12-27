@@ -417,3 +417,223 @@ describe('Phase 0.6 — LoroMovableList / LoroText Concurrent Merges & Ticket Su
   });
 });
 
+describe('Phase 0.4 & 0.7 — /verify, songs/record.tsx, Non-Bypassable Hold, Export Sign & Hygiene', () => {
+  it('routes /verify cleanly and scrubs vendor tokens from UI errors', () => {
+    expect(parseRoute('/verify')).toBe('verify');
+    for (const token of ['fireworks', 'deepseek', 'stripe', 'thirdweb', 'compose']) {
+      expect(sanitizeUiError(`Upstream ${token} failure`, 'Action failed')).toBe('Action failed');
+    }
+  });
+
+  it('renders /verify page and inspects files via POST /api/provenance/verify', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          verified: true,
+          hasManifest: true,
+          mode: 'embedded',
+          songId: 'song-phase0-1',
+          origin: 'composite',
+          watermarkCode: null,
+          watermarkDetected: true,
+          watermarkProbability: 0.96,
+          specVersion: '2.5',
+          merkleRoot: 'ab'.repeat(32),
+          ingredientCount: 3,
+          regionsOfInterest: [{ startSec: 0, endSec: 16 }],
+          validationCodes: ['claimSignature.validated'],
+          sha256: 'cd'.repeat(32),
+          mimeType: 'audio/wav',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    ) as unknown as typeof fetch;
+
+    try {
+      render(<Verify />);
+      const input = screen.getByLabelText('Select audio file to verify');
+      const file = new File([new Uint8Array([1, 2, 3, 4])], 'master.wav', { type: 'audio/wav' });
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await waitFor(() => expect(screen.getByText('SIGNATURE VERIFIED')).toBeTruthy());
+      expect(screen.getByText('Human + AI composite')).toBeTruthy();
+      expect(screen.getByText('Signed Release')).toBeTruthy();
+      expect(screen.getByText('Detected')).toBeTruthy();
+      expect(screen.getByText('SESSION DIGEST')).toBeTruthy();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('renders right-docked Session Provenance Record with observed layers, description cuts & .tech-inspect-block (zero no-op switcher)', () => {
+    const { container } = render(
+      <Provenance
+        song={SAMPLE_SONG}
+        disclosure={{
+          schema: 'c2pa-2.5+ddex-ern-4.3.2',
+          ernVersion: '4.3.2',
+          c2paSpecVersion: '2.5',
+          verified: true,
+          generatedAt: '2026-12-27T00:00:00Z',
+          songId: SAMPLE_SONG.id,
+          title: SAMPLE_SONG.title,
+          creator: SAMPLE_SONG.creator,
+          branch: { id: 'main', name: 'main' },
+          snapshot: {
+            id: 'snap-1234567890abcdef',
+            merkleRoot: 'ef'.repeat(32),
+            provenance: 'composite',
+            createdAt: '2026-12-27T00:00:00Z',
+          },
+          classification: 'composite',
+          c2paDigitalSourceType: 'compositeWithTrainedAlgorithmicMedia',
+          aiDisclosure: {
+            containsAi: true,
+            vocals: 'human',
+            instrumentation: 'ai-assisted',
+            composition: 'human',
+            postProduction: 'human',
+            humanCoverageRatio: 0.65,
+            aiCoverageRatio: 0.35,
+          },
+          regionsOfInterest: [
+            { startSec: 12, endSec: 28, description: 'Chorus Vocal Overdub', origin: 'human' },
+          ],
+          ingredients: [
+            {
+              id: 'ing-1',
+              title: 'Lead Vocals',
+              role: 'vocals',
+              kind: 'recording',
+              origin: 'human',
+              digitalSourceType: 'digitalCapture',
+            },
+          ],
+          softBinding: { algorithm: 'audioseal', boundStemCount: 2 },
+          rootCertUrl: '/.well-known/c2pa.pem',
+        }}
+      />,
+    );
+
+    expect(screen.getByText('SESSION RECORD')).toBeTruthy();
+    expect(screen.queryByText('SIGNED RELEASE FILE')).toBeNull();
+    expect(screen.queryByText('LOCAL RENDER')).toBeNull();
+    expect(screen.getByText('Lead Vocals')).toBeTruthy();
+    expect(screen.getByText('Chorus Vocal Overdub')).toBeTruthy();
+    expect(screen.getByText('SESSION DIGEST')).toBeTruthy();
+    expect(screen.getByText('Signed Release Record')).toBeTruthy();
+    expect(screen.getByText('Verified Issuer Key')).toBeTruthy();
+    expect(screen.getByText('AUDIT JSON')).toBeTruthy();
+    expect(screen.getByText('DISCLOSURE XML')).toBeTruthy();
+    expect(container.querySelector('.tech-inspect-block')).not.toBeNull();
+  });
+
+  it('enforces non-bypassable hold UI in PublishModal when check.risk === match', () => {
+    vi.mocked(useCheck).mockReturnValue({
+      check: {
+        id: 'chk-1',
+        song_id: SAMPLE_SONG.id,
+        status: 'ready',
+        risk: 'match',
+        score: 94,
+        matches: [
+          {
+            title: 'Reference Track',
+            artists: ['Artist'],
+            kind: 'audio',
+            score: 94,
+            start: 10,
+            end: 25,
+            segments: [{ start: 10, end: 25 }],
+          },
+        ],
+      } as unknown as Check,
+      previous: null,
+      isLoading: false,
+      isChecking: false,
+      isEnabled: true,
+      scopes: [],
+      thresholds: { caution: 50, match: 80 },
+      defaultScope: undefined,
+      defaultCredits: 2,
+      run: vi.fn(),
+    } as ReturnType<typeof useCheck>);
+
+    render(
+      <PublishModal
+        isOpen
+        onClose={vi.fn()}
+        song={SAMPLE_SONG}
+        onConfirm={vi.fn(async () => true)}
+      />,
+    );
+
+    expect(screen.getByText(/Publication held/i)).toBeTruthy();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    const confirmBtn = screen.getByRole('button', { name: /CONFIRM & PUBLISH/i });
+    expect((confirmBtn as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('signs verified stored release audio via JSON POST /api/editing/export/sign and fails closed on 503', async () => {
+    const origFetch = globalThis.fetch;
+    let capturedInit: RequestInit | undefined;
+    globalThis.fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedInit = init;
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: {
+          'content-type': 'audio/wav',
+          'x-provenance-mode': 'embedded',
+          'x-provenance-signed': 'true',
+          'x-provenance-sha256': '11'.repeat(32),
+          'x-provenance-manifest-bytes': '1024',
+          'x-provenance-digital-source-type': 'compositeWithTrainedAlgorithmicMedia',
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const signed = await signExportAudio({
+        songId: 'song-1',
+        title: 'Test',
+        format: 'wav',
+        mode: 'auto',
+      });
+      expect(signed.mode).toBe('embedded');
+      expect(signed.signed).toBe(true);
+      expect(signed.manifestBytes).toBe(1024);
+      const headers = new Headers(capturedInit?.headers);
+      expect(headers.get('content-type')).toBe('application/json');
+      expect(headers.get('x-song-id')).toBe('song-1');
+      expect(JSON.parse(String(capturedInit?.body))).toEqual({
+        songId: 'song-1',
+        title: 'Test',
+        format: 'wav',
+        mode: 'auto',
+      });
+
+      globalThis.fetch = vi.fn(async () =>
+        new Response(JSON.stringify({ error: 'Signing service unavailable' }), { status: 503 }),
+      ) as unknown as typeof fetch;
+
+      await expect(
+        signExportAudio({
+          songId: 'song-1',
+          format: 'wav',
+        }),
+      ).rejects.toThrow();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('enforces Phase 0.7 token & wallet hygiene in deck.css and sampler.tsx', () => {
+    const deckCss = fs.readFileSync(path.join(APP_ROOT, 'src/styles/daw/deck.css'), 'utf8');
+    expect(deckCss).not.toContain('rgba(0, 255, 65');
+    const samplerSrc = fs.readFileSync(path.join(APP_ROOT, 'src/components/daw/toolbox/sampler.tsx'), 'utf8');
+    expect(samplerSrc).not.toContain("from 'thirdweb/react'");
+    expect(samplerSrc).not.toContain("from '@/lib/evm/wallet'");
+  });
+});
+
