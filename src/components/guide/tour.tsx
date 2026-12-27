@@ -67,7 +67,9 @@ export function GuideProvider({ activePage, children }: { activePage: GuidePageI
       if (!accountId) return normalizeGuides(readCachedGuides(scope));
       const epoch = epochs.get(scope) ?? 0;
       try {
-        const response = await api.fetch(`/api/user/guides/${encodeURIComponent(accountId)}`);
+        const response = await api.fetch(`/api/user/guides/${encodeURIComponent(accountId)}`, {
+          userAddress: accountId,
+        });
         if (!response.ok) return normalizeGuides(readCachedGuides(scope));
         const data = await response.json();
         const values = normalizeGuides(!pendingWrites.has(scope) && epoch === (epochs.get(scope) ?? 0) ? [...normalizeGuides(readCachedGuides(scope)), ...normalizeGuides(data.guides)] : readCachedGuides(scope));

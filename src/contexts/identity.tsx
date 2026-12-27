@@ -13,6 +13,7 @@ import { purge } from '@/lib/storage/quota';
 import { api, API_URL } from '@/lib/api/client';
 import { bus } from '@/lib/bus';
 import { store } from '@/lib/store';
+import { resolveSigner, type Signer } from '@/lib/terms';
 
 const SYNC_TTL_MS = 30 * 60_000;
 const AUTH_FAILURE_COOLDOWN_MS = 60_000;
@@ -758,6 +759,11 @@ function useIdentityState() {
     };
   };
 
+  const signer = useMemo<Signer | null>(
+    () => resolveSigner(account, adminWallet),
+    [account, adminWallet],
+  );
+
   return {
     userAddress,
     readAddress,
@@ -768,6 +774,7 @@ function useIdentityState() {
     addresses,
     matchesIdentity,
     disconnect,
+    signer,
     evmSignerAddress,
     isActivated,
     isActivating: isCreating,

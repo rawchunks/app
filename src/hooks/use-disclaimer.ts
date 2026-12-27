@@ -13,7 +13,9 @@ export function useDisclaimerConsent() {
     queryFn: async () => {
       if (!activeAddress) return { consented: false, record: null };
       const params = new URLSearchParams({ type: POLICY_TYPE, version: POLICY_VERSION });
-      const response = await api.fetch(`/api/user/consent/${encodeURIComponent(activeAddress)}?${params}`);
+      const response = await api.fetch(`/api/user/consent/${encodeURIComponent(activeAddress)}?${params}`, {
+        userAddress: activeAddress,
+      });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Could not check consent (HTTP ${response.status}).`);
       return result;

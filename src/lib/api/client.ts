@@ -269,7 +269,7 @@ export function isPublicRead(
   if (root === 'market' && segs[1] === 'folds') return true;
   if (root === 'genres' && segs[1] === 'covers') return true;
   if (root === 'editing' && segs[1] === 'peaks') return true;
-  if (root === 'user' && segs.length >= 2) return true;
+  if (root === 'user' && segs.length === 2) return true;
   if (root === 'songs') {
     if (segs.length === 1) {
       const hasCreator = url.searchParams.has('creator');

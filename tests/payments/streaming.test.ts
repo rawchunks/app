@@ -126,13 +126,16 @@ describe('Streaming Session Gate and Playback', () => {
     store.setUserAddress('listener'); store.setActiveSong(song);
     const token = vi.spyOn(compose.keys, 'currentToken').mockReturnValue('session');
     const loaded = vi.spyOn(audio, 'hasSource').mockReturnValue(true);
-    vi.spyOn(api, 'fetch').mockResolvedValueOnce(Response.json({ paymentIntentId: 'intent', url: 'https://cdn.test/song.wav' }));
+    const fetchSpy = vi.spyOn(api, 'fetch')
+      .mockResolvedValueOnce(Response.json({ paymentIntentId: 'intent', url: 'https://cdn.test/song.wav' }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
     expect(await store.setPlaying(true)).toBe(true);
     token.mockReturnValue(null);
     const played = vi.mocked(audio.play).mock.calls.length;
     expect(await store.setPlaying(true)).toBe(false);
     expect(vi.mocked(audio.play).mock.calls.length).toBe(played);
     expect(store.getState().isPlaying).toBe(false);
+    fetchSpy.mockRestore();
     loaded.mockRestore();
   });
 
@@ -145,8 +148,9 @@ describe('Streaming Session Gate and Playback', () => {
     store.setUserAddress('0xListenerNonCreator');
     store.setActiveSong(song);
 
-    // Mock no active token
+    // Mock no active token and no public preview snippet
     vi.spyOn(compose.keys, 'currentToken').mockReturnValue(null);
+    const fetchSpy = vi.spyOn(api, 'fetch').mockResolvedValueOnce(new Response(null, { status: 404 }));
 
     const started = await store.setPlaying(true);
 
@@ -155,6 +159,7 @@ describe('Streaming Session Gate and Playback', () => {
     expect(audio.play).not.toHaveBeenCalled();
     expect(gateOpened).toBe(true);
 
+    fetchSpy.mockRestore();
     window.removeEventListener(GATE_EVENT, listener);
   });
 

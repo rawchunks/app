@@ -112,6 +112,11 @@ export const DisclaimerBody: React.FC<DisclaimerBodyProps> = ({
         throw new Error(errorMessage);
       }
 
+      const savedRecord = await res.json().catch(() => null);
+      queryClient.setQueriesData(
+        { queryKey: ['user-consent'] },
+        { consented: true, record: savedRecord },
+      );
       await queryClient.invalidateQueries({ queryKey: ['user-consent'] });
       const canon = canonical(signingAddress);
       if (canon) {

@@ -368,7 +368,10 @@ export function useSongComments(songId?: string | null, userAddress?: string | n
     enabled: Boolean(id),
     queryFn: async ({ signal }): Promise<Comment[]> => {
       if (!id) return [];
-      const res = await api.fetch(`/api/songs/${encodeURIComponent(id)}/comments`, { signal });
+      const res = await api.fetch(`/api/songs/${encodeURIComponent(id)}/comments`, {
+        signal,
+        ...(addr ? { userAddress: addr } : {}),
+      });
       if (!res.ok) return [];
       const data = await res.json();
       const rows = Array.isArray(data) ? data : Array.isArray(data?.comments) ? data.comments : [];

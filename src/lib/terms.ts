@@ -12,28 +12,28 @@ export interface Point {
 export const POINTS: readonly Point[] = [
   {
     icon: 'cpu',
-    term: 'Technical conduit',
-    text: 'Rawchunks acts solely as a technical relay to generation models operated by independent third-party providers. Rawchunks does not own, operate, or validate those providers.',
+    term: 'Service scope',
+    text: 'Rawchunks provides audio creation, editing, and publishing tools powered by hosted studio engines and external APIs.',
   },
   {
     icon: 'file',
-    term: 'Third-party governance',
-    text: "Your briefs, pictures, and transmitted inputs are governed by each provider's terms of service and privacy policy where they apply.",
+    term: 'External API terms',
+    text: "Inputs sent to external API providers are also subject to those providers' applicable terms of service and privacy policies.",
   },
   {
     icon: 'lock',
-    term: 'Zero training on your data',
-    text: 'Rawchunks does not use your prompts, likeness material, or outputs to train general models, and prohibits upstream providers from doing so on its behalf.',
+    term: 'Model training policy',
+    text: 'Rawchunks does not use your prompts, voice recordings, or tracks to train general models, and configures external APIs with zero-retention or opt-out settings where supported.',
   },
   {
     icon: 'alert',
-    term: 'Probabilistic outputs',
-    text: 'Generated audio, music, and lyrics are probabilistic, may contain inaccuracies, and do not constitute professional advice. You assume the risks of publication.',
+    term: 'No legal or rights warranty',
+    text: 'Generated and edited outputs are probabilistic and not cleared for third-party rights. You are responsible for reviewing outputs and holding rights to anything you publish.',
   },
   {
     icon: 'shield',
-    term: 'Discharge of liability',
-    text: 'Rawchunks is not liable for damages arising from third-party provider acts, service interruptions, model omissions, or data handling.',
+    term: 'Limitation of liability',
+    text: 'To the maximum extent permitted by law, Rawchunks is not liable for service interruptions, output inaccuracies, or unauthorized publication.',
   },
 ] as const;
 
@@ -80,10 +80,10 @@ export function buildTermsMessage(address: string, timestamp: string): string {
     `Timestamp: ${timestamp}`,
     '',
     'By signing this statement, you acknowledge and agree that:',
-    '1. Technical Conduit: Rawchunks acts solely as a technical relay to generation models operated by independent third-party providers. We do not own, operate, or validate these third-party models.',
-    "2. Third-Party Governance: Your prompts, inputs, and transmitted data are governed by each applicable provider's terms of service and privacy policy.",
-    '3. Zero General Training: Rawchunks does not use your data to train general models, and we prohibit upstream providers from doing so on our behalf.',
-    '4. Probabilistic Outputs: Generated outputs are probabilistic, may contain inaccuracies, and do not constitute professional advice. You assume all risks.',
-    '5. Discharge of Liability: Rawchunks disclaims all liability for third-party provider acts, omissions, outages, data handling, and outputs.',
+    '1. Service Scope: Rawchunks provides audio creation, editing, and publishing tools powered by hosted studio engines and external APIs.',
+    "2. External API Terms: Inputs routed to external API providers are also governed by those providers' applicable terms of service and privacy policies.",
+    '3. Model Training Policy: Rawchunks does not use your prompts, voice recordings, or tracks to train general models, and configures external APIs with zero-retention or opt-out settings where supported.',
+    '4. No Legal or Rights Warranty: Generated and edited outputs are probabilistic and not cleared for third-party rights. You are responsible for reviewing and holding rights to anything you publish.',
+    '5. Limitation of Liability: To the maximum extent permitted by law, Rawchunks disclaims liability for service interruptions, output inaccuracies, and unauthorized publication.',
   ].join('\n');
 }
