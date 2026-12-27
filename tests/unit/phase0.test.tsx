@@ -1,0 +1,419 @@
+// @vitest-environment jsdom
+import fs from 'node:fs';
+import path from 'node:path';
+import React from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { isContainer } from 'loro-crdt';
+import { shouldUseIsolatedEditorNavigation } from '@/app';
+import { mountBatchTakesIntoLanes } from '@/components/daw/editor/jobs';
+import { dawEngine } from '@/lib/daw/engine';
+import {
+  DspHost,
+  getDeviceParamRange,
+  normalizeDeviceParam,
+  scaleDeviceAutomationPoint,
+  scaleDeviceAutomationUiValue,
+} from '@/lib/daw/host';
+import { SharedCommandRing, SharedFloatRing } from '@/lib/daw/port';
+import { DEMUCS_STEMS, isSeparableExtract } from '@/lib/daw/pricing';
+import { wclapHost } from '@/lib/daw/wclap';
+import {
+  evaluateAutomationLaneNorm,
+  findWclapWetParamKey,
+  readScopedDevice,
+} from '@/lib/daw/window';
+import { scopeInstalledWclapPlugin } from '@/lib/daw/store/scope';
+import { dawDoc, useDawStore } from '@/lib/daw/store';
+import { createDawDoc } from '@/lib/daw/doc';
+import {
+  PROACTIVE_TICKET_RENEW_LEAD_MS,
+  WS_FRAME_LORO_CHUNK,
+  WsLoroChunkAssembler,
+  buildRoomSubprotocols,
+  buildWebSocketUrl,
+  decodeWsLoroChunkFrame,
+  encodeWsLoroChunkFrames,
+} from '@/lib/daw/doc/sync';
+import { sanitizeUiError } from '@/lib/api/errors';
+import { parseRoute } from '@/lib/routes';
+import { signExportAudio } from '@/lib/api/provenance';
+import { Verify } from '@/pages/verify';
+import { Provenance } from '@/components/songs/record';
+import { PublishModal } from '@/components/songs/publish';
+import {
+  createDefaultBus,
+  createDefaultSpatial,
+  DEFAULT_FX,
+  type AutomationLane,
+  type DAWTrack,
+  type Device,
+  type Take,
+} from '@/lib/daw/types';
+import type { Check, Song } from '@/lib/schema';
+
+vi.mock('@/hooks/use-check', () => ({
+  checkBadgeVariant: (c: Check) => (c.risk === 'match' ? 'danger' : 'primary'),
+  checkStatusLabel: (c: Check) => (c.risk === 'match' ? 'MATCH' : 'CLEAR'),
+  useCheck: vi.fn(),
+}));
+
+vi.mock('@/components/auth/network', () => ({
+  NetworkGlyph: () => null,
+  NetworkSelector: () => React.createElement('span', null, 'Base'),
+}));
+
+import { useCheck } from '@/hooks/use-check';
+
+const APP_ROOT = path.resolve(import.meta.dirname, '../..');
+
+function makeTrack(id: string, name: string, overrides: Partial<DAWTrack> = {}): DAWTrack {
+  return {
+    id,
+    name,
+    type: 'stem',
+    color: 'var(--primary)',
+    volume: 1,
+    pan: 0,
+    muted: false,
+    solo: false,
+    mixer: { volume: 1, pan: 0, muted: false, solo: false },
+    fx: structuredClone(DEFAULT_FX),
+    bus: createDefaultBus(),
+    spatial: createDefaultSpatial(),
+    devices: [],
+    clips: [
+      {
+        id: `clip-${id}-org`,
+        name,
+        url: `https://cdn.rawchunks.space/${id}.wav`,
+        startTime: 0,
+        offset: 0,
+        duration: 32,
+      },
+    ],
+    originalUrl: `https://cdn.rawchunks.space/${id}.wav`,
+    ...overrides,
+  };
+}
+
+const SAMPLE_SONG: Song = {
+  id: 'song-phase0-1',
+  title: 'Midnight Signal',
+  creator: '0x1111111111111111111111111111111111111111',
+  url: 'https://cdn.rawchunks.space/song-phase0-1.wav',
+  public: true,
+  duration: 120,
+  tags: ['electronic'],
+  instruments: [],
+  album_ids: [],
+  stream_price: 0.01,
+  license_price: 5,
+  licenses: 20,
+} as Song;
+
+afterEach(() => {
+  cleanup();
+  useDawStore.getState().resetDaw();
+  vi.restoreAllMocks();
+});
+
+describe('Phase 0.7 — 16e5c95 Comp Lanes, Preload & ORG Preservation', () => {
+  it('materializes section-repaint takeLanes + origSourceClips with allowSingle:true while preserving ORG active (zero auto-replace)', () => {
+    const vocals = makeTrack('vocals', 'Vocals');
+    useDawStore.setState({ tracks: [vocals], duration: 32, selectedTrackId: 'master' });
+
+    const repaintTake: Take = {
+      id: 'tk-sec-1',
+      song_id: 'song-p0',
+      stem_id: 'vocals',
+      take_number: 1,
+      model: 'base',
+      task: 'edit',
+      url: 'https://cdn.rawchunks.space/repaint-sec-1.wav',
+      editing_start: 8,
+      editing_end: 16,
+      is_active: false,
+      created_at: new Date().toISOString(),
+    };
+
+    const lanes = mountBatchTakesIntoLanes([repaintTake], 'vocals', 32, {
+      allowSingle: true,
+      preserveOriginalActive: true,
+    });
+
+    expect(lanes).toHaveLength(2);
+    expect(lanes[0].id).toBe('orig-vocals');
+    expect(lanes[0].compRanges).toEqual([{ start: 0, end: 32 }]);
+    expect(lanes[0].sourceClips?.[0]?.url).toBe('https://cdn.rawchunks.space/vocals.wav');
+
+    expect(lanes[1].id).toBe('take-lane-tk-sec-1');
+    expect(lanes[1].compRanges).toEqual([]);
+    expect(lanes[1].sourceClips?.[0]?.url).toBe('https://cdn.rawchunks.space/repaint-sec-1.wav');
+
+    const updated = useDawStore.getState().tracks.find((t) => t.id === 'vocals')!;
+    // ORG clips untouched — ZERO auto-replace!
+    expect(updated.clips).toHaveLength(1);
+    expect(updated.clips[0].id).toBe('clip-vocals-org');
+    expect(updated.clips[0].url).toBe('https://cdn.rawchunks.space/vocals.wav');
+    expect(updated.takeLanes).toHaveLength(2);
+  });
+
+  it('materializes 2x batch takes eagerly on master while keeping ORG active', () => {
+    const master = makeTrack('master', 'Master');
+    useDawStore.setState({ tracks: [master], duration: 32 });
+    const batch: Take[] = [1, 2].map((n) => ({
+      id: `tk-b-${n}`,
+      song_id: 'song-p0',
+      take_number: n,
+      model: 'base',
+      task: 'remix',
+      url: `https://cdn.rawchunks.space/remix-${n}.wav`,
+      is_active: false,
+      created_at: new Date().toISOString(),
+    }));
+
+    const lanes = mountBatchTakesIntoLanes(batch, 'master', 32, { preserveOriginalActive: true });
+    expect(lanes).toHaveLength(3);
+    expect(lanes[0].id).toBe('orig-master');
+    expect(lanes[0].compRanges).toEqual([{ start: 0, end: 32 }]);
+    expect(lanes[1].compRanges).toEqual([]);
+    expect(lanes[2].compRanges).toEqual([]);
+    const updated = useDawStore.getState().tracks.find((t) => t.id === 'master')!;
+    expect(updated.clips[0].id).toBe('clip-master-org');
+  });
+});
+
+describe('Phase 0.7 — WCLAP Numeric Wet-Key Scoping, [min,max] Automation & Step/Smoothstep Readback', () => {
+  it('resolves exact numeric Mix/Wet param IDs from shelf.json metadata without false-matching Osc Mix', () => {
+    expect(findWclapWetParamKey({ '0': 0, '7': 1 }, 'space.rawchunks.space')).toBe('7');
+    expect(findWclapWetParamKey({ '0': 0.65, '4': 1 }, 'space.rawchunks.denoise')).toBe('4');
+    expect(findWclapWetParamKey({ '0': 0.45, '6': 1 }, 'space.rawchunks.sculptor')).toBe('6');
+    expect(findWclapWetParamKey({ '0': 220, '9': 1 }, 'space.rawchunks.mtrans')).toBe('9');
+    expect(findWclapWetParamKey({ '0': 0, '6': 1 }, 'space.rawchunks.formant')).toBe('6');
+    expect(findWclapWetParamKey({ '0': 0, '19': 1 }, 'space.rawchunks.split')).toBe('19');
+    expect(findWclapWetParamKey({ '0': 0, '5': 1 }, 'space.rawchunks.phase')).toBe('5');
+    expect(findWclapWetParamKey({ '0': 0, '2': 0.5 }, 'space.rawchunks.synth')).toBeNull();
+  });
+
+  it('returns exact [min, max] engineering ranges for WCLAP params and scales automation points to CLAP_EVENT_PARAM_VALUE', () => {
+    expect(getDeviceParamRange('wclap', '0', 'space.rawchunks.space')).toEqual({ min: -180, max: 180 });
+    expect(getDeviceParamRange('wclap', '3', 'space.rawchunks.sculptor')).toEqual({ min: 2000, max: 20000 });
+    expect(getDeviceParamRange('wclap', '0', 'space.rawchunks.formant')).toEqual({ min: -12, max: 12 });
+    const phaseDelayRange = getDeviceParamRange('wclap', '0', 'space.rawchunks.phase');
+    expect(phaseDelayRange).toEqual({ min: 0, max: 5.33 });
+    const phaseLockedRange = getDeviceParamRange('wclap', '7', 'space.rawchunks.phase');
+    expect(phaseLockedRange).toEqual({ min: -5.33, max: 5.33 });
+
+    const azNorm = normalizeDeviceParam('wclap', '0', 90, 'space.rawchunks.space');
+    expect(azNorm).toBeCloseTo(0.75, 5);
+    expect(scaleDeviceAutomationPoint('wclap', '0', azNorm, 0, 'space.rawchunks.space')).toBeCloseTo(90, 4);
+    expect(scaleDeviceAutomationUiValue('wclap', '0', azNorm, 0, 'space.rawchunks.space')).toBeCloseTo(90, 4);
+
+    const pitchNorm = normalizeDeviceParam('wclap', '0', -6, 'space.rawchunks.formant');
+    expect(pitchNorm).toBeCloseTo(0.25, 5);
+    expect(scaleDeviceAutomationPoint('wclap', '0', pitchNorm, 0, 'space.rawchunks.formant')).toBeCloseTo(-6, 4);
+
+    // DspHost.setAutomationLane forwards exact engineering values for externalParam WCLAP lanes
+    const host = new DspHost();
+    const posted: Array<Record<string, unknown>> = [];
+    (host as unknown as { post: (m: Record<string, unknown>) => void }).post = (m) => posted.push(m);
+    const lane: AutomationLane = {
+      id: 'auto-space-az',
+      trackId: 'vocals',
+      param: 'device:dev-space:0',
+      deviceId: 'dev-space',
+      paramKey: '0',
+      mode: 'read',
+      visible: true,
+      points: [
+        { id: 'p1', time: 0, value: 0.25, curve: 0 },
+        { id: 'p2', time: 4, value: 0.75, curve: 0 },
+      ],
+    };
+    host.setAutomationLane(lane, 'wclap', 'space.rawchunks.space');
+    const msg = posted.find((m) => m.type === 'automation.set');
+    expect(msg).toBeDefined();
+    expect(msg?.target).toBe('externalParam');
+    expect(msg?.paramId).toBe(0);
+    const pts = msg?.points as Array<{ value: number }>;
+    expect(pts[0].value).toBeCloseTo(-90, 4);
+    expect(pts[1].value).toBeCloseTo(90, 4);
+  });
+
+  it('scopes installed WCLAP Mix parameter onto active section selection cleanly', () => {
+    const dev: Device = {
+      id: 'dev-sc-1',
+      kind: 'wclap',
+      pluginId: 'space.rawchunks.sculptor',
+      name: 'Balance',
+      enabled: true,
+      params: { '0': 0.5, '6': 0.8 },
+    };
+    useDawStore.setState({
+      tracks: [makeTrack('vocals', 'Vocals', { devices: [dev] })],
+      duration: 32,
+      selection: { start: 8, end: 16 },
+      automationLanes: [],
+    });
+
+    const scoped = scopeInstalledWclapPlugin('vocals', 'dev-sc-1', { '0': 0.5, '6': 0.8 }, 'space.rawchunks.sculptor');
+    expect(scoped).toBe(true);
+    const st = useDawStore.getState();
+    const lane = st.automationLanes.find((l) => l.param === 'device:dev-sc-1:6');
+    expect(lane).toBeDefined();
+    const read = readScopedDevice('vocals', st.tracks[0].devices![0], st.automationLanes, st.selection, 32);
+    expect(Number(read.params['6'])).toBeCloseTo(0.8, 3);
+  });
+
+  it('evaluates Step, Smoothstep, and Quad curves bit-exact with Rust automation.rs', () => {
+    const stepLane: AutomationLane = {
+      id: 'l-step',
+      trackId: 'master',
+      param: 'volume',
+      mode: 'read',
+      visible: true,
+      points: [
+        { id: 's0', time: 0, value: 0.2, curve: 0, curveMode: 'step' },
+        { id: 's1', time: 1, value: 0.9, curve: 0, curveMode: 'quad' },
+      ],
+    };
+    expect(evaluateAutomationLaneNorm(stepLane, 0)).toBeCloseTo(0.2, 6);
+    expect(evaluateAutomationLaneNorm(stepLane, 0.5)).toBeCloseTo(0.2, 6);
+    expect(evaluateAutomationLaneNorm(stepLane, 0.9999)).toBeCloseTo(0.2, 6);
+    expect(evaluateAutomationLaneNorm(stepLane, 1.0)).toBeCloseTo(0.9, 6);
+
+    const smoothLane: AutomationLane = {
+      id: 'l-smooth',
+      trackId: 'master',
+      param: 'volume',
+      mode: 'read',
+      visible: true,
+      points: [
+        { id: 'sm0', time: 0, value: 0.0, curve: 0, curveMode: 'smoothstep' },
+        { id: 'sm1', time: 1, value: 1.0, curve: 0, curveMode: 'quad' },
+      ],
+    };
+    expect(evaluateAutomationLaneNorm(smoothLane, 0.25)).toBeCloseTo(0.15625, 6);
+    expect(evaluateAutomationLaneNorm(smoothLane, 0.5)).toBeCloseTo(0.5, 6);
+    expect(evaluateAutomationLaneNorm(smoothLane, 0.75)).toBeCloseTo(0.84375, 6);
+
+    const quadLane: AutomationLane = {
+      id: 'l-quad',
+      trackId: 'master',
+      param: 'volume',
+      mode: 'read',
+      visible: true,
+      points: [
+        { id: 'q0', time: 0, value: 0.0, curve: 0.8, curveMode: 'quad' },
+        { id: 'q1', time: 1, value: 1.0, curve: 0, curveMode: 'quad' },
+      ],
+    };
+    // u=0.5 -> 0.5 + 0.8 * 0.5 * 0.5 = 0.7
+    expect(evaluateAutomationLaneNorm(quadLane, 0.5)).toBeCloseTo(0.7, 6);
+  });
+});
+
+describe('Phase 0.6 — LoroMovableList / LoroText Concurrent Merges & Ticket Subprotocols', () => {
+  it('merges concurrent pianoRollNotes/devices/automationLanes/sectionEdits LoroMovableList and strudelCode/lyrics LoroText edits cleanly', () => {
+    const docA = createDawDoc('peer-a');
+    const docB = createDawDoc('peer-b');
+
+    const baseTrack = makeTrack('keys', 'Keys', {
+      type: 'pianoroll',
+      pianoRollNotes: [{ id: 'n1', pitch: 'C4', midi: 60, startTime: 0, duration: 4, velocity: 0.8 }],
+      devices: [{ id: 'd1', kind: 'eq', name: 'EQ', enabled: true, params: {} }],
+      strudelCode: 'note("c4 e4")',
+    });
+
+    docA.syncFromProjectState({
+      songId: 'song-crdt',
+      bpm: 124,
+      lyrics: 'line one\nline two',
+      tracks: [baseTrack],
+      automationLanes: [{ id: 'a1', trackId: 'keys', param: 'volume', mode: 'read', visible: true, points: [] }],
+      sectionEdits: [{ id: 'se1', start: 0, end: 8, mixer: { volume: 1, pan: 0 } } as any],
+    });
+
+    // Verify containers are genuinely LoroMovableList & LoroText
+    const projMap = docA.loro.getMap('project');
+    expect(isContainer(projMap.get('automationLanes'))).toBe(true);
+    expect(isContainer(projMap.get('sectionEdits'))).toBe(true);
+    expect(isContainer(projMap.get('lyrics'))).toBe(true);
+    const trackMeta = docA.loro.getMap('nodes').ensureMergeableMap('keys').ensureMergeableMap('meta');
+    expect(isContainer(trackMeta.get('pianoRollNotes'))).toBe(true);
+    expect(isContainer(trackMeta.get('devices'))).toBe(true);
+    expect(isContainer(trackMeta.get('clips'))).toBe(true);
+    expect(isContainer(trackMeta.get('strudelCode'))).toBe(true);
+
+    docB.importLoroBytes(docA.exportLoroSnapshot());
+
+    // Peer A appends note n2 & prefixes strudelCode & lyrics
+    docA.syncFromProjectState({
+      songId: 'song-crdt',
+      bpm: 124,
+      lyrics: 'intro\nline one\nline two',
+      tracks: [
+        {
+          ...baseTrack,
+          pianoRollNotes: [
+            ...baseTrack.pianoRollNotes!,
+            { id: 'n2', pitch: 'E4', midi: 64, startTime: 4, duration: 4, velocity: 0.85 },
+          ],
+          strudelCode: 's("saw").note("c4 e4")',
+        },
+      ],
+      automationLanes: [{ id: 'a1', trackId: 'keys', param: 'volume', mode: 'read', visible: true, points: [] }],
+      sectionEdits: [{ id: 'se1', start: 0, end: 8, mixer: { volume: 1, pan: 0 } } as any],
+    });
+
+    // Peer B concurrently appends note n3 & suffixes strudelCode & lyrics
+    docB.syncFromProjectState({
+      songId: 'song-crdt',
+      bpm: 124,
+      lyrics: 'line one\nline two\noutro',
+      tracks: [
+        {
+          ...baseTrack,
+          pianoRollNotes: [
+            ...baseTrack.pianoRollNotes!,
+            { id: 'n3', pitch: 'G4', midi: 67, startTime: 8, duration: 4, velocity: 0.9 },
+          ],
+          strudelCode: 'note("c4 e4").lpf(900)',
+        },
+      ],
+      automationLanes: [
+        { id: 'a1', trackId: 'keys', param: 'volume', mode: 'read', visible: true, points: [] },
+        { id: 'a2', trackId: 'keys', param: 'pan', mode: 'read', visible: true, points: [] },
+      ],
+      sectionEdits: [{ id: 'se1', start: 0, end: 8, mixer: { volume: 1, pan: 0 } } as any],
+    });
+
+    docA.importLoroBytes(docB.exportLoroUpdates());
+    docB.importLoroBytes(docA.exportLoroUpdates());
+
+    const stateA = docA.extractProjectState()!;
+    const stateB = docB.extractProjectState()!;
+    expect(stateA.lyrics).toBe('intro\nline one\nline two\noutro');
+    expect(stateB.lyrics).toBe(stateA.lyrics);
+    expect(stateA.tracks[0].strudelCode).toBe('s("saw").note("c4 e4").lpf(900)');
+    expect(stateB.tracks[0].strudelCode).toBe(stateA.tracks[0].strudelCode);
+    const noteIdsA = (stateA.tracks[0].pianoRollNotes ?? []).map((n) => n.id).sort();
+    const noteIdsB = (stateB.tracks[0].pianoRollNotes ?? []).map((n) => n.id).sort();
+    expect(noteIdsA).toEqual(['n1', 'n2', 'n3']);
+    expect(noteIdsB).toEqual(['n1', 'n2', 'n3']);
+    expect(stateA.automationLanes?.map((l) => l.id)).toEqual(['a1', 'a2']);
+
+    docA.dispose();
+    docB.dispose();
+  });
+
+  it('keeps tickets out of WS URLs and encodes Sec-WebSocket-Protocol subprotocols cleanly', () => {
+    const wsUrl = buildWebSocketUrl('https://api.rawchunks.space/api/rooms/s1/ws?ticket=leak', 'peer-1', 5);
+    expect(wsUrl).toBe('wss://api.rawchunks.space/api/rooms/s1/ws?clientId=peer-1&since=5');
+    expect(wsUrl).not.toContain('ticket=');
+    expect(buildRoomSubprotocols('jwt.abc.xyz')).toEqual(['room', 'ticket.jwt.abc.xyz']);
+    expect(PROACTIVE_TICKET_RENEW_LEAD_MS).toBe(8 * 60_000);
+  });
+});
+
