@@ -25,7 +25,7 @@ import {
   type EqBand,
   type WaveSculptState,
 } from '@/lib/daw/types';
-import { tokenAlpha, tokenColor } from '@/components/daw/theme';
+import { colorAlpha, readPluginPalette, tokenAlpha, tokenColor } from '@/components/daw/theme';
 import {
   ensureMasterChainDevices,
   getMasterEqDevice,
@@ -486,11 +486,135 @@ export const SpectrumEqCanvas: React.FC<SpectrumEqCanvasProps> = ({
   );
 };
 
+export type ScopeViewMode = 'xy' | 'wave';
+
 export interface GoniometerCanvasProps {
   compact?: boolean;
+  initialMode?: ScopeViewMode;
+  showModeToggle?: boolean;
 }
 
-export const GoniometerCanvas: React.FC<GoniometerCanvasProps> = ({ compact = false }) => {
+function renderOscilloscopeWave(
+  canvas: HTMLCanvasElement,
+  left: Float32Array,
+  right: Float32Array,
+  offset: number,
+  compact: boolean,
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+  const cssW = Math.max(48, Math.round(canvas.clientWidth || (compact ? 96 : 120)));
+  const cssH = Math.max(44, Math.round(canvas.clientHeight || (compact ? 72 : 112)));
+  const bw = Math.round(cssW * dpr);
+  const bh = Math.round(cssH * dpr);
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw;
+    canvas.height = bh;
+  }
+
+  const pal = readPluginPalette();
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = pal.surface0;
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const padX = 4;
+  const padT = compact ? 16 : 18;
+  const padB = compact ? 10 : 12;
+  const plotW = Math.max(24, cssW - padX * 2);
+  const plotH = Math.max(18, cssH - padT - padB);
+  const midY = padT + plotH * 0.5;
+
+  // Graticule (0, ±0.5, vertical quarter divisions)
+  ctx.strokeStyle = colorAlpha(pal.ink, 0.08);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padX, midY - plotH * 0.25);
+  ctx.lineTo(padX + plotW, midY - plotH * 0.25);
+  ctx.moveTo(padX, midY + plotH * 0.25);
+  ctx.lineTo(padX + plotW, midY + plotH * 0.25);
+  for (let i = 1; i < 4; i++) {
+    const gx = padX + (plotW * i) / 4;
+    ctx.moveTo(gx, padT);
+    ctx.lineTo(gx, padT + plotH);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = colorAlpha(pal.ink, 0.18);
+  ctx.beginPath();
+  ctx.moveTo(padX, midY);
+  ctx.lineTo(padX + plotW, midY);
+  ctx.stroke();
+
+  const len = Math.min(left.length, right.length);
+  if (len >= 2) {
+    const safeOff = ((Math.round(offset) % len) + len) % len;
+    const orderedL = new Float32Array(len);
+    const orderedR = new Float32Array(len);
+    let peak = 0;
+    for (let i = 0; i < len; i++) {
+      const idx = (safeOff + i) % len;
+      const lv = Number.isFinite(left[idx]) ? left[idx] : 0;
+      const rv = Number.isFinite(right[idx]) ? right[idx] : 0;
+      orderedL[i] = lv;
+      orderedR[i] = rv;
+      const a = Math.max(Math.abs(lv), Math.abs(rv));
+      if (a > peak) peak = a;
+    }
+
+    // Rising zero-crossing trigger in first half for steady pitch-tracked cycles
+    let trig = 0;
+    const searchEnd = Math.max(1, Math.floor(len * 0.5));
+    for (let i = 1; i < searchEnd; i++) {
+      const prevM = (orderedL[i - 1] + orderedR[i - 1]) * 0.5;
+      const curM = (orderedL[i] + orderedR[i]) * 0.5;
+      if (prevM <= 0 && curM > 0) {
+        trig = i;
+        break;
+      }
+    }
+
+    const drawCount = Math.max(2, len - trig);
+    const scale = peak > 1e-4 ? Math.min(1.6, 0.92 / Math.max(0.25, peak)) : 1;
+
+    const plotChannel = (samples: Float32Array, stroke: string, width: number) => {
+      ctx.beginPath();
+      for (let i = 0; i < drawCount; i++) {
+        const x = padX + (i / (drawCount - 1)) * plotW;
+        const v = Math.max(-1, Math.min(1, samples[trig + i] * scale));
+        const y = midY - v * (plotH * 0.46);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    };
+
+    plotChannel(orderedR, colorAlpha(pal.accent, 0.72), 1.25);
+    plotChannel(orderedL, pal.primary, 1.5);
+
+    const pkDb = peak > 1e-5 ? `${(20 * Math.log10(peak)).toFixed(1)}dB` : '-∞';
+    ctx.font = compact ? '600 8px "Courier New", monospace' : '600 9px "Courier New", monospace';
+    ctx.fillStyle = pal.inkSec;
+    ctx.textAlign = 'left';
+    ctx.fillText('L/R', padX, cssH - 2);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = peak > 0.98 ? pal.danger : pal.primary;
+    ctx.fillText(pkDb, cssW - padX, cssH - 2);
+  }
+
+  ctx.restore();
+}
+
+export const GoniometerCanvas: React.FC<GoniometerCanvasProps> = ({
+  compact = false,
+  initialMode = 'xy',
+  showModeToggle = true,
+}) => {
+  const [scopeMode, setScopeMode] = useState<ScopeViewMode>(initialMode);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const gonioStateRef = useRef<GoniometerState | null>(null);
 
@@ -503,6 +627,19 @@ export const GoniometerCanvas: React.FC<GoniometerCanvasProps> = ({ compact = fa
       const canvas = canvasRef.current;
       if (!canvas || !gonioStateRef.current) return;
       const frame = dspHost.getTelemetry();
+      if (scopeMode === 'wave') {
+        const samples = dspHost.getScopeSamples();
+        const left = samples.left.length >= 2 ? samples.left : (frame.scopeLeft ?? samples.left);
+        const right = samples.right.length >= 2 ? samples.right : (frame.scopeRight ?? left);
+        renderOscilloscopeWave(
+          canvas,
+          left,
+          right,
+          frame.scopeOffset ?? samples.offset ?? 0,
+          compact,
+        );
+        return;
+      }
       renderGoniometer(canvas, {
         xyPairs: frame.xyPairs,
         correlation: frame.correlation ?? frame.phase,
@@ -524,15 +661,66 @@ export const GoniometerCanvas: React.FC<GoniometerCanvasProps> = ({ compact = fa
       unsub();
       observer?.disconnect();
     };
-  }, [compact]);
+  }, [compact, scopeMode]);
 
   return (
-    <canvas
-      ref={canvasRef}
-      className="wb-gonio-canvas"
-      role="img"
-      aria-label="Stereo Goniometer vectorscope, phase correlation, and loudness range"
-    />
+    <div
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+        display: 'flex',
+        minWidth: 0,
+        minHeight: 0,
+      }}
+    >
+      <canvas
+        ref={canvasRef}
+        className="wb-gonio-canvas"
+        role="img"
+        aria-label={
+          scopeMode === 'wave'
+            ? 'Stereo waveform oscilloscope trace'
+            : 'Stereo Goniometer vectorscope, phase correlation, and loudness range'
+        }
+      />
+      {showModeToggle && (
+        <div
+          role="group"
+          aria-label="Scope mode"
+          style={{
+            position: 'absolute',
+            top: '3px',
+            right: '3px',
+            display: 'inline-flex',
+            gap: '2px',
+          }}
+        >
+          <button
+            type="button"
+            className={`wb-preset-pill ${scopeMode === 'xy' ? 'active' : ''}`}
+            aria-pressed={scopeMode === 'xy'}
+            onClick={(e) => {
+              e.stopPropagation();
+              setScopeMode('xy');
+            }}
+          >
+            XY
+          </button>
+          <button
+            type="button"
+            className={`wb-preset-pill ${scopeMode === 'wave' ? 'active' : ''}`}
+            aria-pressed={scopeMode === 'wave'}
+            onClick={(e) => {
+              e.stopPropagation();
+              setScopeMode('wave');
+            }}
+          >
+            {compact ? 'WV' : 'WAVE'}
+          </button>
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -632,6 +820,7 @@ export const PhaseStripBar: React.FC<{ compact?: boolean }> = ({ compact = false
   const masterTrack = useDawStore((s) => s.tracks.find((t) => t.id === 'master'));
   const masterBus = masterTrack?.bus ?? DEFAULT_BUS;
   const monoMaster = useDawStore((s) => s.monoMaster);
+  const controlRoom = useDawStore((s) => s.controlRoom);
   const setMonoMaster = useDawStore((s) => s.setMonoMaster);
   const updateTrackBus = useDawStore((s) => s.updateTrackBus);
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
@@ -663,7 +852,7 @@ export const PhaseStripBar: React.FC<{ compact?: boolean }> = ({ compact = false
     };
   }, []);
 
-  const isMono = Boolean(masterBus.mono || monoMaster);
+  const isMono = Boolean(monoMaster || controlRoom.checkMode === 'mono');
   const isMuted = Boolean(masterTrack?.muted);
 
   return (
@@ -705,11 +894,7 @@ export const PhaseStripBar: React.FC<{ compact?: boolean }> = ({ compact = false
               type="button"
               className={`wb-btn-xs ${isMono ? 'is-cyan' : ''}`}
               aria-pressed={isMono}
-              onClick={() => {
-                const next = !isMono;
-                setMonoMaster(next);
-                updateTrackBus('master', { mono: next });
-              }}
+              onClick={() => setMonoMaster(!isMono)}
             >
               Σ
             </button>
@@ -2098,9 +2283,9 @@ export const CompactMaster: React.FC = () => {
   const abCompareOriginal = useDawStore((s) => s.abCompareOriginal);
   const masterTrack = useDawStore((s) => s.tracks.find((t) => t.id === 'master'));
   const monoMaster = useDawStore((s) => s.monoMaster);
+  const controlRoom = useDawStore((s) => s.controlRoom);
   const setMonoMaster = useDawStore((s) => s.setMonoMaster);
   const updateTrackMixer = useDawStore((s) => s.updateTrackMixer);
-  const updateTrackBus = useDawStore((s) => s.updateTrackBus);
   const pushHistory = useDawStore((s) => s.pushHistory);
   const {
     eqBands,
@@ -2140,7 +2325,7 @@ export const CompactMaster: React.FC = () => {
 
   const shownBands = compactBank === 0 ? eqBands.slice(0, 4) : eqBands.slice(4, 8);
   const isMuted = Boolean(masterTrack?.muted);
-  const isMono = Boolean(masterTrack?.bus?.mono || monoMaster);
+  const isMono = Boolean(monoMaster || controlRoom.checkMode === 'mono');
 
   return (
     <div className="wb-compact-master">
@@ -2175,11 +2360,7 @@ export const CompactMaster: React.FC = () => {
               type="button"
               className={`wb-btn-xs ${isMono ? 'is-cyan' : ''}`}
               aria-pressed={isMono}
-              onClick={() => {
-                const next = !isMono;
-                setMonoMaster(next);
-                updateTrackBus('master', { mono: next });
-              }}
+              onClick={() => setMonoMaster(!isMono)}
             >
               Σ
             </button>
