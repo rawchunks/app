@@ -1862,6 +1862,183 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
         </Tooltip>
       </div>
 
+      {/* Live Variation, Load Glitch, Sub Body, Hat Groove + SWING|BEND Groove Toggle */}
+      <div className="wb-zone-bar">
+        <div className="wb-zone-loop-group" role="group" aria-label="Groove mode">
+          <button
+            type="button"
+            className={`wb-preset-pill ${grooveMode === 'swing' ? 'active' : ''}`}
+            aria-pressed={grooveMode === 'swing'}
+            onClick={() => setGrooveMode('swing')}
+          >
+            SWING
+          </button>
+          <button
+            type="button"
+            className={`wb-preset-pill ${grooveMode === 'bend' ? 'active' : ''}`}
+            aria-pressed={grooveMode === 'bend'}
+            onClick={() => setGrooveMode('bend')}
+          >
+            BEND
+          </button>
+        </div>
+
+        <Tooltip title="Live Variation" description="Subtle per-hit organic pitch, velocity, and timbre drift">
+          <label className="wb-zone-ctrl wb-drum-macro">
+            <span>LIVE {Math.round(liveVar * 100)}%</span>
+            <input
+              type="range"
+              aria-label="Drum Live Variation"
+              min={0}
+              max={1}
+              step={0.02}
+              value={liveVar}
+              onChange={(e) => patchDrumDevice({ liveVar: parseFloat(e.target.value) })}
+            />
+          </label>
+        </Tooltip>
+
+        <Tooltip title="Load Glitch" description="4-beat beat-repeat and bit-drop stutter buffer">
+          <label className="wb-zone-ctrl wb-drum-macro">
+            <span>LOAD {Math.round(loadGlitch * 100)}%</span>
+            <input
+              type="range"
+              aria-label="Drum Load Glitch"
+              min={0}
+              max={1}
+              step={0.02}
+              value={loadGlitch}
+              onChange={(e) => patchDrumDevice({ loadGlitch: parseFloat(e.target.value) })}
+            />
+          </label>
+        </Tooltip>
+
+        <Tooltip title="Sub Body" description="Phase-locked low-end reinforcement on Kick, Toms, and Sub">
+          <label className="wb-zone-ctrl wb-drum-macro">
+            <span>SUB {Math.round(subBody * 100)}%</span>
+            <input
+              type="range"
+              aria-label="Drum Sub Body"
+              min={0}
+              max={1}
+              step={0.02}
+              value={subBody}
+              onChange={(e) => patchDrumDevice({ subBody: parseFloat(e.target.value) })}
+            />
+          </label>
+        </Tooltip>
+
+        <Tooltip title="Rotating Hat Groove" description="Cyclic metallic phase and filter motion on hats and cymbals">
+          <label className="wb-zone-ctrl wb-drum-macro">
+            <span>HAT {Math.round(rotHat * 100)}%</span>
+            <input
+              type="range"
+              aria-label="Drum Rotating Hat"
+              min={0}
+              max={1}
+              step={0.02}
+              value={rotHat}
+              onChange={(e) => patchDrumDevice({ rotHat: parseFloat(e.target.value) })}
+            />
+          </label>
+        </Tooltip>
+      </div>
+
+      {/* Inline Micro-Timing Groove Bend Canvas */}
+      {grooveMode === 'bend' && (
+        <div className="wb-zone-bar">
+          <div className="wb-pill-strip">
+            <span className="wb-zone-pill">BEND · ±{MAX_OFFSET_MS}ms</span>
+            <button
+              type="button"
+              className={`wb-preset-pill ${bendScope === 'lane' ? 'active' : ''}`}
+              onClick={() => setBendScope('lane')}
+            >
+              LANE
+            </button>
+            <button
+              type="button"
+              className={`wb-preset-pill ${bendScope === 'all' ? 'active' : ''}`}
+              onClick={() => setBendScope('all')}
+            >
+              ALL
+            </button>
+            {(['push', 'drag', 'sbend', 'flat'] as const).map((p) => (
+              <button
+                key={p}
+                type="button"
+                className="wb-preset-pill"
+                onClick={() => handleApplyGrooveBendPreset(p)}
+              >
+                {p === 'sbend' ? 'S-BEND' : p.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <canvas
+            ref={bendCanvasRef}
+            className="wb-lane-canvas"
+            style={{ height: '42px', borderRadius: '3px', border: '1px solid var(--border-studio)' }}
+            aria-label="Micro-timing groove bend canvas"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              const rect = e.currentTarget.getBoundingClientRect();
+              const stepOffset = Math.max(
+                0,
+                Math.min(visibleStepCount - 1, Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * visibleStepCount)),
+              );
+              const sIdx = pageStart + stepOffset;
+              const normY = 1 - Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+              const ms = Math.round((normY * 2 - 1) * MAX_OFFSET_MS);
+              setStepCursor(sIdx);
+              if (bendScope === 'all') {
+                const target = ensureDrumTrack();
+                const base = normalizeVoices16(target.drumPattern ?? target.sequencerVoices ?? voices, chokeMapParam);
+                commitVoices(
+                  target,
+                  base.map((v) => ({
+                    ...v,
+                    stepOffsetsMs: v.steps.map((_, i) => (i === sIdx ? ms : clampOffsetMs(v.stepOffsetsMs?.[i]))),
+                  })),
+                );
+              } else {
+                handleSetStepOffsetMs(safeVoiceIdx, sIdx, ms);
+              }
+            }}
+            onPointerMove={(e) => {
+              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const stepOffset = Math.max(
+                0,
+                Math.min(visibleStepCount - 1, Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * visibleStepCount)),
+              );
+              const sIdx = pageStart + stepOffset;
+              const normY = 1 - Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+              const ms = Math.round((normY * 2 - 1) * MAX_OFFSET_MS);
+              if (bendScope === 'all') {
+                const target = ensureDrumTrack();
+                const base = normalizeVoices16(target.drumPattern ?? target.sequencerVoices ?? voices, chokeMapParam);
+                commitVoices(
+                  target,
+                  base.map((v) => ({
+                    ...v,
+                    stepOffsetsMs: v.steps.map((_, i) => (i === sIdx ? ms : clampOffsetMs(v.stepOffsetsMs?.[i]))),
+                  })),
+                );
+              } else {
+                handleSetStepOffsetMs(safeVoiceIdx, sIdx, ms);
+              }
+            }}
+            onPointerUp={(e) => {
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // Ignore release error
+              }
+            }}
+          />
+        </div>
+      )}
+
       <div className="wb-pill-strip">
         {subMode !== 'pads' && (
           <>
@@ -1893,16 +2070,26 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
             </Tooltip>
           </>
         )}
-        {(['matrix', 'pads', 'euclid'] as const).map((m) => (
+        {(['matrix', 'pads', 'euclid', 'map'] as const).map((m) => (
           <Tooltip
             key={m}
-            title={m === 'matrix' ? '16-Voice Matrix' : m === 'pads' ? '16 Velocity Pads' : 'Euclidean Rhythm'}
+            title={
+              m === 'matrix'
+                ? '16-Voice Matrix'
+                : m === 'pads'
+                  ? '16 Velocity Pads'
+                  : m === 'euclid'
+                    ? 'Euclidean Rhythm'
+                    : '2D Beat & Timbre Map'
+            }
             description={
               m === 'matrix'
-                ? 'Program all 16 voices with choke groups, micro-timing, and non-destructive poly-rate'
+                ? 'Program all 16 voices with probability, ratchet, P-locks, micro-timing, and poly-rate'
                 : m === 'pads'
                   ? 'Tap top (hard) to bottom (soft) to play all 16 distinct voices'
-                  : 'Generate evenly distributed rhythmic patterns'
+                  : m === 'euclid'
+                    ? 'Generate evenly distributed rhythmic patterns'
+                    : 'Morph 17x17 groove patterns and drum timbre with Orbit, Path, Drift, or Jitter'
             }
           >
             <button
@@ -1910,7 +2097,7 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
               className={`wb-btn-xs ${subMode === m ? 'is-cyan' : ''}`}
               onClick={() => setSubMode(m)}
             >
-              {m === 'matrix' ? '16-STEP' : m === 'pads' ? '16 PADS' : 'EUCLID'}
+              {m === 'matrix' ? '16-STEP' : m === 'pads' ? '16 PADS' : m === 'euclid' ? 'EUCLID' : 'MAP'}
             </button>
           </Tooltip>
         ))}
@@ -2107,6 +2294,175 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
           </select>
         </label>
       </Tooltip>
+
+      <Tooltip title="Step Probability" description="Chance (0–100%) this step fires on each cycle">
+        <label className="wb-zone-ctrl wb-drum-macro">
+          <span>PROB {Math.round(selectedStepProb * 100)}%</span>
+          <input
+            type="range"
+            aria-label="Step Probability"
+            min={0}
+            max={1}
+            step={0.05}
+            value={selectedStepProb}
+            onChange={(e) => handleSetStepProb(safeVoiceIdx, safeStepIdx, parseFloat(e.target.value))}
+          />
+        </label>
+      </Tooltip>
+
+      <Tooltip title="Step Ratchet" description="Subdivide this step into 1x–8x rapid hits">
+        <label className="wb-zone-ctrl">
+          <span>RATCH</span>
+          <select
+            className="wb-mini-select"
+            aria-label="Step Ratchet"
+            value={selectedStepRatchet}
+            onChange={(e) => handleSetStepRatchet(safeVoiceIdx, safeStepIdx, Number(e.target.value))}
+          >
+            {RATCHET_OPTIONS.map((r) => (
+              <option key={r} value={r}>
+                {r}×
+              </option>
+            ))}
+          </select>
+        </label>
+      </Tooltip>
+
+      <Tooltip title="Lane Step Length" description="Polymetric step count for this lane (1–64)">
+        <label className="wb-zone-ctrl">
+          <span>LEN</span>
+          <select
+            className="wb-mini-select"
+            aria-label="Lane Step Length"
+            value={selectedVoiceLen}
+            onChange={(e) => handleSetLaneStepLength(safeVoiceIdx, Number(e.target.value))}
+          >
+            {Array.from({ length: MAX_LANE_STEPS }, (_, i) => i + 1).map((len) => (
+              <option key={len} value={len}>
+                {len}
+              </option>
+            ))}
+          </select>
+        </label>
+      </Tooltip>
+
+      <Tooltip title="Pattern Logic" description="Combine this lane with a partner lane via OR, AND, or XOR">
+        <label className="wb-zone-ctrl">
+          <span>LOGIC</span>
+          <select
+            className="wb-mini-select"
+            aria-label="Pattern Logic"
+            value={selectedVoiceLogic}
+            onChange={(e) =>
+              handleApplyPatternLogic(safeVoiceIdx, e.target.value as DrumPatternLogic, logicPartnerIdx)
+            }
+          >
+            {PATTERN_LOGIC_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </Tooltip>
+
+      <Tooltip title="Logic Partner Lane" description="Source lane combined when OR/AND/XOR is applied">
+        <select
+          className="wb-mini-select"
+          aria-label="Logic partner lane"
+          value={logicPartnerIdx}
+          onChange={(e) => {
+            const pIdx = Number(e.target.value);
+            setLogicPartnerIdx(pIdx);
+            if (selectedVoiceLogic !== 'none') {
+              handleApplyPatternLogic(safeVoiceIdx, selectedVoiceLogic, pIdx);
+            }
+          }}
+        >
+          {DRUM_KIT_16.map((sp) => (
+            <option key={sp.voiceId} value={sp.voiceId}>
+              L{sp.voiceId + 1} · {sp.triggerKey.toUpperCase()}
+            </option>
+          ))}
+        </select>
+      </Tooltip>
+
+      <Tooltip title="Step Parameter Locks" description="Lock custom pitch, decay, and pan overrides on this step">
+        <button
+          type="button"
+          className={`wb-preset-pill ${pLockOpen || hasSelectedStepPLock ? 'active' : ''}`}
+          aria-pressed={pLockOpen}
+          onClick={() => setPLockOpen((v) => !v)}
+        >
+          P-LOCK{hasSelectedStepPLock ? ' ●' : ''}
+        </button>
+      </Tooltip>
+
+      {pLockOpen && (
+        <div className="wb-pill-strip" style={{ width: '100%', paddingTop: '3px', borderTop: '1px solid var(--border-studio)' }}>
+          <span className="wb-zone-pill">LOCK S{safeStepIdx + 1}</span>
+          <label className="wb-zone-ctrl wb-drum-macro">
+            <span>
+              PITCH {(selectedStepPLock?.pitch ?? selectedVoicePitch) > 0 ? `+${selectedStepPLock?.pitch ?? selectedVoicePitch}` : (selectedStepPLock?.pitch ?? selectedVoicePitch)}st
+            </span>
+            <input
+              type="range"
+              aria-label="Step Lock Pitch"
+              min={-12}
+              max={12}
+              step={1}
+              value={selectedStepPLock?.pitch ?? selectedVoicePitch}
+              onChange={(e) =>
+                handleSetStepPLock(safeVoiceIdx, safeStepIdx, 'pitch', parseInt(e.target.value, 10))
+              }
+            />
+          </label>
+          <label className="wb-zone-ctrl wb-drum-macro">
+            <span>DEC {Math.round((selectedStepPLock?.decay ?? selectedVoiceDecay) * 100)}%</span>
+            <input
+              type="range"
+              aria-label="Step Lock Decay"
+              min={0.1}
+              max={2}
+              step={0.05}
+              value={selectedStepPLock?.decay ?? selectedVoiceDecay}
+              onChange={(e) =>
+                handleSetStepPLock(safeVoiceIdx, safeStepIdx, 'decay', parseFloat(e.target.value))
+              }
+            />
+          </label>
+          <label className="wb-zone-ctrl wb-drum-macro">
+            <span>
+              PAN{' '}
+              {Math.abs(selectedStepPLock?.pan ?? selectedVoicePan) < 0.03
+                ? 'C'
+                : (selectedStepPLock?.pan ?? selectedVoicePan) < 0
+                  ? `L${Math.round(Math.abs(selectedStepPLock?.pan ?? selectedVoicePan) * 100)}`
+                  : `R${Math.round((selectedStepPLock?.pan ?? selectedVoicePan) * 100)}`}
+            </span>
+            <input
+              type="range"
+              aria-label="Step Lock Pan"
+              min={-1}
+              max={1}
+              step={0.05}
+              value={selectedStepPLock?.pan ?? selectedVoicePan}
+              onChange={(e) =>
+                handleSetStepPLock(safeVoiceIdx, safeStepIdx, 'pan', parseFloat(e.target.value))
+              }
+            />
+          </label>
+          {hasSelectedStepPLock && (
+            <button
+              type="button"
+              className="wb-preset-pill"
+              onClick={() => handleClearStepPLock(safeVoiceIdx, safeStepIdx)}
+            >
+              CLR
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 
@@ -2226,16 +2582,22 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
                   const measureIdx = Math.floor(stepIdx / 4);
                   const isAlternatingMeasure = measureIdx % 2 === 1;
                   const offsetMs = clampOffsetMs(voice.stepOffsetsMs?.[stepIdx]);
+                  const stepProb = clampProb(voice.probability?.[stepIdx]);
+                  const stepRatch = clampRatchet(voice.ratchet?.[stepIdx]);
+                  const hasPLock = Boolean(voice.pLocks?.[stepIdx] && Object.keys(voice.pLocks[stepIdx]).length > 0);
+                  const laneLen = clampStepLength(voice.stepLength ?? voice.steps.length);
+                  const outsideLen = stepIdx >= laneLen;
 
                   return (
                     <Tooltip
                       key={stepIdx}
-                      title={`${spec.label} · Step ${stepIdx + 1}${offsetMs !== 0 ? ` (${offsetMs > 0 ? `+${offsetMs}` : offsetMs}ms)` : ''}`}
-                      description={isActive ? 'Click to clear hit' : 'Click to add hit'}
+                      title={`${spec.label} · Step ${stepIdx + 1}${offsetMs !== 0 ? ` (${offsetMs > 0 ? `+${offsetMs}` : offsetMs}ms)` : ''}${stepRatch > 1 ? ` · ${stepRatch}×` : ''}${stepProb < 1 ? ` · ${Math.round(stepProb * 100)}%` : ''}`}
+                      description={outsideLen ? `Beyond lane length (${laneLen})` : isActive ? 'Click to clear hit' : 'Click to add hit'}
                     >
                       <button
                         type="button"
                         className={`sequencer-step-pad ${isActive ? 'active' : ''} ${isMeasureStart ? 'measure-start' : ''} ${isAlternatingMeasure ? 'alt-measure' : ''} ${isCurrent || isCursor ? 'playhead-active' : ''}`}
+                        style={outsideLen ? { opacity: 0.35 } : undefined}
                         onClick={() => handleStepClick(voiceIdx, stepIdx)}
                         aria-pressed={isActive}
                         aria-label={`${spec.name} step ${stepIdx + 1}`}
@@ -2245,7 +2607,7 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
                           style={
                             isActive
                               ? {
-                                  opacity: Math.max(0.35, voice.velocity[stepIdx] ?? spec.defaultVel),
+                                  opacity: Math.max(0.28, (voice.velocity[stepIdx] ?? spec.defaultVel) * Math.max(0.4, stepProb)),
                                   transform:
                                     offsetMs !== 0
                                       ? `translateX(${Math.round((offsetMs / MAX_OFFSET_MS) * 4)}px)`
@@ -2254,7 +2616,19 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
                               : undefined
                           }
                         />
-                        {offsetMs !== 0 && isActive && <span className="wb-step-nudge-dot" aria-hidden="true" />}
+                        {isActive && (offsetMs !== 0 || hasPLock || stepRatch > 1) && (
+                          <span
+                            className="wb-step-nudge-dot"
+                            aria-hidden="true"
+                            style={
+                              hasPLock
+                                ? { background: 'var(--amber)' }
+                                : stepRatch > 1
+                                  ? { background: 'var(--primary)' }
+                                  : undefined
+                            }
+                          />
+                        )}
                       </button>
                     </Tooltip>
                   );
@@ -2488,6 +2862,122 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
     );
   };
 
+  const renderBeatMapView = () => {
+    const cellX = Math.round(mapCoord.x * (BEAT_MAP_GRID - 1));
+    const cellY = Math.round(mapCoord.y * (BEAT_MAP_GRID - 1));
+    const updateFromPointer = (e: React.PointerEvent<HTMLCanvasElement>, commitPattern: boolean) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const pad = 10;
+      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left - pad) / Math.max(1, rect.width - pad * 2)));
+      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top - pad) / Math.max(1, rect.height - pad * 2)));
+      if (mapMotion === 'path' && mapDragPathRef.current) {
+        setMapPath((prev) => [...prev.slice(-24), { x: nx, y: ny }]);
+      }
+      applyBeatMapPoint(nx, ny, commitPattern);
+    };
+
+    return (
+      <div className="wb-euclid-view">
+        <canvas
+          ref={mapCanvasRef}
+          className="wb-euclid-svg"
+          style={{
+            borderRadius: '4px',
+            border: '1px solid var(--border-hi)',
+            cursor: 'crosshair',
+            touchAction: 'none',
+          }}
+          aria-label="17x17 2D beat and timbre map"
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            if (mapMotion === 'path') {
+              mapDragPathRef.current = true;
+              setMapPath([]);
+            }
+            updateFromPointer(e, true);
+          }}
+          onPointerMove={(e) => {
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+            updateFromPointer(e, false);
+          }}
+          onPointerUp={(e) => {
+            mapDragPathRef.current = false;
+            updateFromPointer(e, true);
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            } catch {
+              // Ignore release error
+            }
+          }}
+        />
+
+        <div className="wb-euclid-controls">
+          <div className="wb-pill-strip">
+            <span className="wb-zone-pill">
+              MAP ({cellX},{cellY}) / 17×17
+            </span>
+            <button
+              type="button"
+              className={`wb-btn-xs ${mapRunning ? 'is-green' : ''}`}
+              aria-pressed={mapRunning}
+              onClick={() => setMapRunning((r) => !r)}
+            >
+              {mapRunning ? 'STOP' : 'RUN'}
+            </button>
+          </div>
+
+          <div className="wb-pill-strip" role="group" aria-label="2D map trajectory">
+            {MAP_MOTION_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`wb-preset-pill ${mapMotion === opt.id ? 'active' : ''}`}
+                aria-pressed={mapMotion === opt.id}
+                onClick={() => setMapMotion(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="wb-pill-strip" role="group" aria-label="2D map target">
+            {(
+              [
+                { id: 'both', label: 'BOTH' },
+                { id: 'pattern', label: 'PATTERN' },
+                { id: 'timbre', label: 'TIMBRE' },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`wb-preset-pill ${mapTarget === t.id ? 'active' : ''}`}
+                aria-pressed={mapTarget === t.id}
+                onClick={() => setMapTarget(t.id)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          <Tooltip title="Apply Beat Map" description="Commit the active 17x17 coordinate into the 16-voice drum grid">
+            <button
+              type="button"
+              className="wb-btn-xs is-green"
+              onClick={() => {
+                pushHistory();
+                applyBeatMapPoint(mapPosRef.current.x, mapPosRef.current.y, true);
+                toast.success(`Applied 17×17 beat map (${cellX}, ${cellY})`);
+              }}
+            >
+              COMMIT ({cellX},{cellY})
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+    );
+  };
+
   const handleTogglePlay = useCallback(() => {
     if (isPlaying) {
       clearDraftPreview(DRAFT_DRUMS_PREVIEW_ID);
@@ -2654,6 +3144,19 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
           </Tooltip>
         )}
 
+        <Tooltip title="Resynthesize Drum Hit" description="Extract pitch, modal partials, and noise from an audio hit into FM/Modal drum parameters">
+          <button
+            type="button"
+            className="wb-btn-xs is-cyan"
+            disabled={resynthing}
+            aria-label="Resynthesize drum hit"
+            onClick={() => void handleResynthAction()}
+          >
+            <Sparkles size={11} />
+            <span>{resynthing ? '...' : 'RESYNTH'}</span>
+          </button>
+        </Tooltip>
+
         <Tooltip title="Randomize active bank steps">
           <Button
             size="sm"
@@ -2721,11 +3224,43 @@ export const Drums: React.FC<DrumsProps> = ({ track, inline = false }) => {
       }
       size="lg"
     >
-      <div className="daw-instrument-modal-body">
+      <div
+        className="daw-instrument-modal-body"
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          const f = e.dataTransfer.files?.[0];
+          if (!f) return;
+          e.preventDefault();
+          void decodeAudioFile(f)
+            .then((decoded) => runDrumResynthFromBuffer(decoded, f.name))
+            .catch(() => toast.error('Could not decode dropped drum hit'));
+        }}
+      >
+        <input
+          ref={resynthInputRef}
+          type="file"
+          accept="audio/*"
+          className="wb-hidden-input"
+          aria-label="Resynthesize drum audio file"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            if (!f) return;
+            void decodeAudioFile(f)
+              .then((decoded) => runDrumResynthFromBuffer(decoded, f.name))
+              .catch(() => toast.error('Could not decode drum audio file'));
+          }}
+        />
         <InstrumentModalTabs active="drums" />
         {renderToolbar(false, true)}
         {renderGrooveStrip()}
-        {subMode === 'matrix' ? renderMatrixBody() : subMode === 'pads' ? render16Pads() : renderEuclidRing()}
+        {subMode === 'matrix'
+          ? renderMatrixBody()
+          : subMode === 'pads'
+            ? render16Pads()
+            : subMode === 'euclid'
+              ? renderEuclidRing()
+              : renderBeatMapView()}
         <div className="sequencer-footer daw-qwerty-hint">
           <span className="sequencer-hint">
             <strong>KEYS:</strong> <kbd>1</kbd>–<kbd>4</kbd> / <kbd>Q</kbd>–<kbd>R</kbd> (Bank A) · <kbd>A</kbd>–<kbd>F</kbd> / <kbd>Z</kbd>–<kbd>V</kbd> (Bank B)
