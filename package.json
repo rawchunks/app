@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@compose-market/sdk": "^0.8.55",
-    "@rawchunks/dsp": "^0.4.3",
+    "@rawchunks/dsp": "^0.5.0",
     "@solana/kit": "^8.7.0",
     "@stripe/react-stripe-js": "^8.0.1",
     "@stripe/stripe-js": "^10.5.1",

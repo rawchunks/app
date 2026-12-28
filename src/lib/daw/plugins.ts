@@ -782,12 +782,13 @@ function renderPluginVisualizer(
 
     const dereverb = Math.max(0, Math.min(1, readParam(p, ['2', 'dereverb'], 0.25)));
     const deltaActive = readParam(p, ['5', 'delta'], 0) >= 0.5;
-    const studioMode = readParam(p, ['6', 'mode'], 0) >= 0.5;
+    const modeIdx = Math.round(readParam(p, ['6', 'mode'], 0));
+    const modeLabel = modeIdx >= 2 ? 'LOWLAT' : modeIdx === 1 ? 'STUDIO' : 'STD';
     ctx.fillStyle = deltaActive ? pal.secondary : pal.accent;
     ctx.font = '600 10px monospace';
     drawClampedText(
       ctx,
-      `CLEAN · ${studioMode ? 'STUDIO' : 'STD'} · RED ${Math.round(reduction * 100)}% · REV ${Math.round(dereverb * 100)}%${breath > 0.01 ? ` · BRTH ${Math.round(breath * 100)}%` : ''} · NR -${liveNrDb.toFixed(1)}dB${deltaActive ? ' · Δ' : ''}`,
+      `CLEAN · ${modeLabel} · RED ${Math.round(reduction * 100)}% · REV ${Math.round(dereverb * 100)}%${breath > 0.01 ? ` · BRTH ${Math.round(breath * 100)}%` : ''} · NR -${liveNrDb.toFixed(1)}dB${deltaActive ? ' · Δ' : ''}`,
       6,
       13,
       maxHeaderW,
